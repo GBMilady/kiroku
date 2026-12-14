@@ -141,11 +141,11 @@ pub fn render_boot_brief(payload: &Value, soft_budget: usize) -> String {
                         .map(|a| {
                             let kind = a["kind"].as_str().unwrap_or("anomaly");
                             let it = a["item_type"].as_str().unwrap_or("");
-                            let iid = a["item_id"].as_str().unwrap_or("");
+                            let iid = clip_text(a["item_id"].as_str().unwrap_or(""), 64);
                             if !it.is_empty() && !iid.is_empty() {
                                 format!("{it} `{iid}` ({kind})")
                             } else {
-                                let sc = a["scope"].as_str().unwrap_or("");
+                                let sc = clip_text(a["scope"].as_str().unwrap_or(""), 32);
                                 format!("{sc}:{kind}")
                             }
                         })

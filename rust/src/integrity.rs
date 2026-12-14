@@ -93,6 +93,8 @@ struct AnchorFile {
     #[serde(default)]
     raw_index_count: i64,
     #[serde(default)]
+    raw_index_set_xor: String,
+    #[serde(default)]
     anchor_mac: String,
     #[serde(default)]
     key_fp: String,
@@ -107,9 +109,12 @@ pub enum AnchorReset<'a> {
     Scopes(&'a BTreeSet<String>),
     /// Full reset: initial DB creation, migration, global reseal, or verified restore.
     All,
-    /// Intentional raw_index deduplication purge: decrement `raw_index_count` by ONLY the exact
-    /// count of verified-intact purged rows (never blinding lowering to `db_raw_count`!).
-    RawCountDecrement(i64),
+    /// Incremental `raw_index` update or verified purge: applies ONLY the exact `count_delta` and
+    /// 32-byte XOR set-accumulator delta (NEVER blindly replacing with DB count/set!).
+    RawIndexDelta {
+        count_delta: i64,
+        xor_delta: [u8; 32],
+    },
 }
 
 enum AnchorLoad {
@@ -276,16 +281,75 @@ fn compute_chain_hash(
     }
 }
 
+/// 32-byte order-independent multiset element hash for `raw_index` set-accumulator (`XOR`).
+pub fn raw_index_set_element_hash(id: &str, content_sha256: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(canonical_bytes(&["raw_set:v2", id, content_sha256]));
+    let out = hasher.finalize();
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&out);
+    arr
+}
+
+pub fn xor_bytes_in_place(acc: &mut [u8; 32], other: &[u8; 32]) {
+    for (a, b) in acc.iter_mut().zip(other.iter()) {
+        *a ^= *b;
+    }
+}
+
+fn hex_encode_32(bytes: &[u8; 32]) -> String {
+    let mut s = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+fn hex_decode_32(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+pub fn compute_raw_index_set_xor(conn: &Connection) -> Result<String> {
+    let mut stmt = conn.prepare("SELECT id, content_sha256 FROM raw_index")?;
+    let mut acc = [0u8; 32];
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    for r in rows {
+        let (id, sha) = r?;
+        let elem = raw_index_set_element_hash(&id, &sha);
+        xor_bytes_in_place(&mut acc, &elem);
+    }
+    Ok(hex_encode_32(&acc))
+}
+
+/// Check whether an anchor file at `path` carries a non-empty `anchor_mac` (used by restore to fail closed when unkeyed).
+pub fn anchor_file_is_keyed(path: &Path) -> bool {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<AnchorFile>(&s).ok())
+        .map(|a| !a.anchor_mac.is_empty())
+        .unwrap_or(false)
+}
+
 fn compute_anchor_mac(
     key: &[u8],
     heads: &BTreeMap<String, IntegrityHeadRecord>,
     raw_index_count: i64,
+    raw_index_set_xor: &str,
     kfp: &str,
 ) -> String {
     let mut buf = Vec::new();
     push_field(&mut buf, "kiroku-anchor-v2");
     push_field(&mut buf, kfp);
     push_field(&mut buf, &raw_index_count.to_string());
+    push_field(&mut buf, raw_index_set_xor);
     for (scope, rec) in heads {
         push_field(&mut buf, scope);
         push_field(&mut buf, &rec.head_seq.to_string());
@@ -1094,7 +1158,7 @@ pub fn append_ledger_entry_with_snapshot(
             ));
         }
         (None, None) if algo != ALGO_HMAC_SHA256 && action != "manual_chain_rebuild" => {
-            // Even on a brand-new scope, refuse unkeyed writes if the store is already HMAC-protected!
+            // Even on a brand-new scope (or raw-only HMAC store), refuse unkeyed writes if the store is HMAC-protected!
             let store_has_hmac: bool = conn
                 .query_row(
                     "SELECT 1 FROM integrity_ledger WHERE algo = 'hmac-sha256' LIMIT 1",
@@ -1103,7 +1167,16 @@ pub fn append_ledger_entry_with_snapshot(
                 )
                 .optional()
                 .unwrap_or(None)
-                .unwrap_or(false);
+                .unwrap_or(false)
+                || conn
+                    .query_row(
+                        "SELECT 1 FROM raw_index WHERE content_sha256 LIKE 'hmac:%' LIMIT 1",
+                        [],
+                        |_| Ok(true),
+                    )
+                    .optional()
+                    .unwrap_or(None)
+                    .unwrap_or(false);
             if store_has_hmac {
                 return Err(anyhow!(
                     "Refusing to append unkeyed `{algo}` entry to new scope `{scope}` on an HMAC-protected store (missing KIROKU_INTEGRITY_KEY)."
@@ -1654,20 +1727,36 @@ pub fn sync_anchor_file(
     let kfp = key_fingerprint(key);
     let has_key = key.map(|k| !k.is_empty()).unwrap_or(false);
 
-    let (merged, merged_raw_count) = match reset {
-        AnchorReset::All => (db_heads, db_raw_count),
-        AnchorReset::RawCountDecrement(delta) => match load_anchor_file(data_dir) {
+    let (merged, merged_raw_count, merged_raw_xor) = match reset {
+        AnchorReset::All => {
+            let db_raw_xor = compute_raw_index_set_xor(conn)?;
+            (db_heads, db_raw_count, db_raw_xor)
+        }
+        AnchorReset::RawIndexDelta {
+            count_delta,
+            xor_delta,
+        } => match load_anchor_file(data_dir) {
             AnchorLoad::Missing | AnchorLoad::Corrupt(_) => return Ok(()),
             AnchorLoad::Loaded(anc) => {
                 if has_key {
-                    let expected_mac =
-                        compute_anchor_mac(key.unwrap(), &anc.heads, anc.raw_index_count, &kfp);
+                    let expected_mac = compute_anchor_mac(
+                        key.unwrap(),
+                        &anc.heads,
+                        anc.raw_index_count,
+                        &anc.raw_index_set_xor,
+                        &kfp,
+                    );
                     if anc.anchor_mac.is_empty() || anc.anchor_mac != expected_mac {
                         return Ok(());
                     }
+                } else if !anc.anchor_mac.is_empty() {
+                    // Never strip an existing anchor MAC when running without a key!
+                    return Ok(());
                 }
-                let decremented = anc.raw_index_count.saturating_sub(delta.max(0));
-                (anc.heads, decremented.max(db_raw_count))
+                let next_count = (anc.raw_index_count + count_delta).max(0);
+                let mut acc = hex_decode_32(&anc.raw_index_set_xor).unwrap_or([0u8; 32]);
+                xor_bytes_in_place(&mut acc, &xor_delta);
+                (anc.heads, next_count, hex_encode_32(&acc))
             }
         },
         AnchorReset::Scopes(target_scopes) => match load_anchor_file(data_dir) {
@@ -1683,13 +1772,22 @@ pub fn sync_anchor_file(
             }
             AnchorLoad::Loaded(anc) => {
                 if has_key {
-                    let expected_mac =
-                        compute_anchor_mac(key.unwrap(), &anc.heads, anc.raw_index_count, &kfp);
+                    let expected_mac = compute_anchor_mac(
+                        key.unwrap(),
+                        &anc.heads,
+                        anc.raw_index_count,
+                        &anc.raw_index_set_xor,
+                        &kfp,
+                    );
                     if anc.anchor_mac.is_empty() || anc.anchor_mac != expected_mac {
                         return Err(anyhow!(
                             "Refusing scoped reseal while .integrity_heads.json fails HMAC authentication — run a global `kiroku verify --reseal` instead."
                         ));
                     }
+                } else if !anc.anchor_mac.is_empty() {
+                    return Err(anyhow!(
+                        "Refusing unkeyed scoped reseal on an HMAC-authenticated anchor — supply KIROKU_INTEGRITY_KEY."
+                    ));
                 } else if anc.heads.is_empty() {
                     let ledger_rows: i64 = conn
                         .query_row("SELECT COUNT(*) FROM integrity_ledger", [], |r| r.get(0))
@@ -1711,7 +1809,7 @@ pub fn sync_anchor_file(
                         }
                     }
                 }
-                (out, anc.raw_index_count.max(db_raw_count))
+                (out, anc.raw_index_count, anc.raw_index_set_xor)
             }
         },
         AnchorReset::None => match load_anchor_file(data_dir) {
@@ -1721,12 +1819,20 @@ pub fn sync_anchor_file(
             }
             AnchorLoad::Loaded(anc) => {
                 if has_key {
-                    let expected_mac =
-                        compute_anchor_mac(key.unwrap(), &anc.heads, anc.raw_index_count, &kfp);
+                    let expected_mac = compute_anchor_mac(
+                        key.unwrap(),
+                        &anc.heads,
+                        anc.raw_index_count,
+                        &anc.raw_index_set_xor,
+                        &kfp,
+                    );
                     if anc.anchor_mac.is_empty() || anc.anchor_mac != expected_mac {
                         // Existing anchor failed HMAC auth — refuse to overwrite/re-sign on normal write!
                         return Ok(());
                     }
+                } else if !anc.anchor_mac.is_empty() {
+                    // Never strip an existing anchor MAC when running without a key!
+                    return Ok(());
                 } else if anc.heads.is_empty() {
                     let ledger_rows: i64 = conn
                         .query_row("SELECT COUNT(*) FROM integrity_ledger", [], |r| r.get(0))
@@ -1737,6 +1843,7 @@ pub fn sync_anchor_file(
                     }
                 }
                 let prev_raw_count = anc.raw_index_count;
+                let prev_raw_xor = anc.raw_index_set_xor;
                 let mut out = anc.heads;
                 for (scope, db_rec) in db_heads {
                     match out.get(&scope) {
@@ -1768,13 +1875,15 @@ pub fn sync_anchor_file(
                         }
                     }
                 }
-                (out, prev_raw_count.max(db_raw_count))
+                (out, prev_raw_count, prev_raw_xor)
             }
         },
     };
 
     let mac = match key {
-        Some(k) if !k.is_empty() => compute_anchor_mac(k, &merged, merged_raw_count, &kfp),
+        Some(k) if !k.is_empty() => {
+            compute_anchor_mac(k, &merged, merged_raw_count, &merged_raw_xor, &kfp)
+        }
         _ => String::new(),
     };
     let doc = AnchorFile {
@@ -1782,6 +1891,7 @@ pub fn sync_anchor_file(
         initialized: true,
         heads: merged,
         raw_index_count: merged_raw_count,
+        raw_index_set_xor: merged_raw_xor,
         anchor_mac: mac,
         key_fp: kfp,
     };
@@ -2711,8 +2821,13 @@ fn verify_integrity_inner(
         AnchorLoad::Loaded(anc) => {
             if has_key {
                 let k = key.unwrap();
-                let expected_mac =
-                    compute_anchor_mac(k, &anc.heads, anc.raw_index_count, &active_kfp);
+                let expected_mac = compute_anchor_mac(
+                    k,
+                    &anc.heads,
+                    anc.raw_index_count,
+                    &anc.raw_index_set_xor,
+                    &active_kfp,
+                );
                 if anc.anchor_mac.is_empty() || anc.anchor_mac != expected_mac {
                     anomalies.push(json!({
                         "kind": "anchor_mac_mismatch",
@@ -2745,6 +2860,17 @@ fn verify_integrity_inner(
                         anc.raw_index_count - cur_raw_count
                     ),
                 }));
+            }
+            if !anc.raw_index_set_xor.is_empty() {
+                let cur_raw_xor = compute_raw_index_set_xor(conn)?;
+                if cur_raw_xor != anc.raw_index_set_xor {
+                    anomalies.push(json!({
+                        "kind": "raw_index_set_mismatch",
+                        "scope": "group",
+                        "item_type": "raw_index",
+                        "detail": "raw_index set accumulator disagrees with anchored digest (raw turns deleted, inserted, or altered out-of-band)",
+                    }));
+                }
             }
             Some(anc)
         }
@@ -3143,13 +3269,19 @@ fn forensic_integrity_inner(
             let iid = anom["item_id"].as_str().unwrap_or("");
 
             if kind == "snapshot_tampered_or_erased" {
+                let alert = json!({
+                    "kind": "snapshot_tampered_or_erased",
+                    "item_type": it,
+                    "item_id": clip_str(iid, 96),
+                    "reason": anom["reason"],
+                });
                 if snapshot_suppression_alerts.len() < cap {
-                    snapshot_suppression_alerts.push(json!({
-                        "kind": "snapshot_tampered_or_erased",
-                        "item_type": it,
-                        "item_id": iid,
-                        "reason": anom["reason"],
-                    }));
+                    snapshot_suppression_alerts.push(alert.clone());
+                }
+                if forensic_anomalies.len() < cap {
+                    forensic_anomalies.push(alert);
+                } else {
+                    anomalies_truncated = true;
                 }
                 continue;
             }
@@ -3790,6 +3922,7 @@ pub fn reseal_integrity(
                         key.unwrap(),
                         &anc.heads,
                         anc.raw_index_count,
+                        &anc.raw_index_set_xor,
                         &kfp_check,
                     );
                     if anc.anchor_mac.is_empty() || anc.anchor_mac != expected_mac {
@@ -3797,6 +3930,10 @@ pub fn reseal_integrity(
                             "Refusing scoped reseal while .integrity_heads.json fails HMAC authentication — run a global `kiroku verify --reseal` instead."
                         ));
                     }
+                } else if !anc.anchor_mac.is_empty() {
+                    return Err(anyhow!(
+                        "Refusing unkeyed scoped reseal on an HMAC-authenticated anchor — supply KIROKU_INTEGRITY_KEY."
+                    ));
                 } else if anc.heads.is_empty() {
                     let ledger_rows: i64 = tx
                         .query_row("SELECT COUNT(*) FROM integrity_ledger", [], |r| r.get(0))
@@ -4212,11 +4349,27 @@ pub fn reseal_integrity(
     }
 
     // Record a permanent `manual_reseal_rollback` checkpoint for any scope where reseal is
-    // accepting an anchor rollback, fork, or missing/corrupt anchor — so agents ALWAYS get a review cue!
+    // accepting an anchor rollback, fork, invalid/blanked anchor, or missing/corrupt anchor!
     {
         let db_heads_now = read_db_heads(&tx)?;
         match &anchor_before {
             AnchorLoad::Loaded(anc) => {
+                let mut recorded_rollback = false;
+                let anchor_mac_invalid = has_key && {
+                    let expected = compute_anchor_mac(
+                        key.unwrap(),
+                        &anc.heads,
+                        anc.raw_index_count,
+                        &anc.raw_index_set_xor,
+                        &kfp_check,
+                    );
+                    anc.anchor_mac.is_empty() || anc.anchor_mac != expected
+                };
+                let anchor_blanked = anc.heads.is_empty() && !db_heads_now.is_empty();
+                let cur_raw_xor_now = compute_raw_index_set_xor(&tx)?;
+                let raw_set_diverged =
+                    !anc.raw_index_set_xor.is_empty() && cur_raw_xor_now != anc.raw_index_set_xor;
+
                 for (sc, anc_rec) in &anc.heads {
                     if let Some(f) = scopes_filter
                         && !f.contains(sc)
@@ -4258,7 +4411,38 @@ pub fn reseal_integrity(
                             None,
                             &serde_json::to_string(&detail)?,
                         )?;
+                        recorded_rollback = true;
                     }
+                }
+                if scopes_filter.is_none()
+                    && !recorded_rollback
+                    && (anchor_mac_invalid || anchor_blanked || raw_set_diverged)
+                {
+                    let ck_sha = sha256_hex(&canonical_bytes(&[
+                        "anchor_recovery_reseal:v2",
+                        reason,
+                        recorded_at,
+                    ]));
+                    let detail = json!({
+                        "reason": reason,
+                        "anchored_seq": 0,
+                        "db_seq": 0,
+                        "anchor_mac_invalid": anchor_mac_invalid,
+                        "anchor_blanked": anchor_blanked,
+                        "raw_set_diverged": raw_set_diverged,
+                    });
+                    append_ledger_entry_with_snapshot(
+                        &tx,
+                        key,
+                        "group",
+                        "ledger_checkpoint",
+                        "anchor_recovery",
+                        "manual_reseal_rollback",
+                        &ck_sha,
+                        recorded_at,
+                        None,
+                        &serde_json::to_string(&detail)?,
+                    )?;
                 }
             }
             AnchorLoad::Missing | AnchorLoad::Corrupt(_) if scopes_filter.is_none() => {

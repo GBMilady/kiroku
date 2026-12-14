@@ -2743,13 +2743,19 @@ impl ChronicleStore {
     /// is already present as a native conversation in `raw_index`. Preserves genuinely T3-only threads.
     pub fn purge_duplicate_t3_raw_turns(&self, t3_userdata_dir: &std::path::Path) -> Result<Value> {
         let native_cids = self.existing_native_conversation_ids()?;
-        let mut bare_native: HashSet<String> = HashSet::with_capacity(native_cids.len() * 2);
+        let mut bare_to_native_cids: HashMap<String, Vec<String>> = HashMap::new();
         for cid in &native_cids {
-            bare_native.insert(cid.clone());
+            bare_to_native_cids
+                .entry(cid.clone())
+                .or_default()
+                .push(cid.clone());
             if let Some((_, rest)) = cid.split_once(':')
                 && !rest.is_empty()
             {
-                bare_native.insert(rest.to_string());
+                bare_to_native_cids
+                    .entry(rest.to_string())
+                    .or_default()
+                    .push(cid.clone());
             }
         }
         let native_map = crate::extractor::t3_native_id_map(t3_userdata_dir);
@@ -2764,16 +2770,24 @@ impl ChronicleStore {
                     .collect::<std::result::Result<Vec<String>, _>>()?;
                 rows
             };
-            let mut to_delete: Vec<String> = Vec::new();
+            // Each candidate stores `(cid_to_delete, optional_native_witness_cids)` so we verify
+            // BOTH the candidate AND at least one matching native witness conversation are intact!
+            let mut to_delete: Vec<(String, Vec<String>)> = Vec::new();
             for t3_cid in t3_cids {
                 let tid = t3_cid.strip_prefix("t3:").unwrap_or(&t3_cid);
-                let is_dup = bare_native.contains(tid)
-                    || native_map
-                        .get(tid)
-                        .map(|nids| nids.iter().any(|nid| bare_native.contains(nid)))
-                        .unwrap_or(false);
-                if is_dup {
-                    to_delete.push(t3_cid);
+                let mut witnesses: Vec<String> = Vec::new();
+                if let Some(v) = bare_to_native_cids.get(tid) {
+                    witnesses.extend(v.iter().cloned());
+                }
+                if let Some(nids) = native_map.get(tid) {
+                    for nid in nids {
+                        if let Some(v) = bare_to_native_cids.get(nid) {
+                            witnesses.extend(v.iter().cloned());
+                        }
+                    }
+                }
+                if !witnesses.is_empty() {
+                    to_delete.push((t3_cid, witnesses));
                 }
             }
             // Also prune any self-referential Kiroku sleep-consolidation housekeeping transcripts
@@ -2782,8 +2796,8 @@ impl ChronicleStore {
                     "SELECT DISTINCT conversation_id FROM raw_index WHERE content LIKE '%# Kiroku First-Person Sleep Consolidation%'",
                 )?;
                 for cid in stmt.query_map([], |r| r.get::<_, String>(0))?.flatten() {
-                    if !to_delete.contains(&cid) {
-                        to_delete.push(cid);
+                    if !to_delete.iter().any(|(c, _)| c == &cid) {
+                        to_delete.push((cid, Vec::new()));
                     }
                 }
             }
@@ -2793,21 +2807,50 @@ impl ChronicleStore {
                 let tx = conn.transaction()?;
                 let mut total_rows = 0usize;
                 let mut purged_convs = 0usize;
+                let mut xor_delta = [0u8; 32];
                 {
+                    let mut list_rows = tx.prepare(
+                        "SELECT id, content_sha256 FROM raw_index WHERE conversation_id = ?1",
+                    )?;
                     let mut del_emb = tx.prepare(
                         "DELETE FROM embeddings WHERE item_type = 'raw_index' AND item_id IN (SELECT id FROM raw_index WHERE conversation_id = ?1)",
                     )?;
                     let mut del_raw =
                         tx.prepare("DELETE FROM raw_index WHERE conversation_id = ?1")?;
-                    for cid in &to_delete {
-                        // Only purge conversations whose stored raw_index digests ALL verify intact;
-                        // never delete tampered/unsealed rows (blocks sleep-marker purge attacks)!
+                    for (cid, witnesses) in &to_delete {
+                        // Only purge conversations whose stored raw_index digests ALL verify intact
+                        // (and for T3 dedup, at least one matching native conversation ALSO verifies intact!).
                         if !crate::integrity::verify_raw_conversation_intact(
                             &tx,
                             self.integrity_key(),
                             cid,
                         )? {
                             continue;
+                        }
+                        if !witnesses.is_empty() {
+                            let mut any_intact_witness = false;
+                            for wcid in witnesses {
+                                if crate::integrity::verify_raw_conversation_intact(
+                                    &tx,
+                                    self.integrity_key(),
+                                    wcid,
+                                )? {
+                                    any_intact_witness = true;
+                                    break;
+                                }
+                            }
+                            if !any_intact_witness {
+                                continue;
+                            }
+                        }
+                        let pairs: Vec<(String, String)> = list_rows
+                            .query_map(params![cid], |r| {
+                                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                            })?
+                            .collect::<std::result::Result<Vec<_>, _>>()?;
+                        for (rid, rsha) in &pairs {
+                            let elem = crate::integrity::raw_index_set_element_hash(rid, rsha);
+                            crate::integrity::xor_bytes_in_place(&mut xor_delta, &elem);
                         }
                         del_emb.execute(params![cid])?;
                         let n = del_raw.execute(params![cid])?;
@@ -2828,7 +2871,10 @@ impl ChronicleStore {
                         &conn,
                         &self.config.data_dir,
                         self.integrity_key(),
-                        crate::integrity::AnchorReset::RawCountDecrement(total_rows as i64),
+                        crate::integrity::AnchorReset::RawIndexDelta {
+                            count_delta: -(total_rows as i64),
+                            xor_delta,
+                        },
                     );
                 }
                 (purged_convs, total_rows)
@@ -2847,11 +2893,41 @@ impl ChronicleStore {
         let changed: usize;
         {
             let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+            // Refuse unkeyed raw_index writes onto an HMAC-protected store!
+            if self.integrity_key().is_none() {
+                let store_is_hmac: bool = conn
+                    .query_row(
+                        "SELECT 1 FROM integrity_ledger WHERE algo = 'hmac-sha256' LIMIT 1",
+                        [],
+                        |_| Ok(true),
+                    )
+                    .optional()
+                    .unwrap_or(None)
+                    .unwrap_or(false)
+                    || conn
+                        .query_row(
+                            "SELECT 1 FROM raw_index WHERE content_sha256 LIKE 'hmac:%' LIMIT 1",
+                            [],
+                            |_| Ok(true),
+                        )
+                        .optional()
+                        .unwrap_or(None)
+                        .unwrap_or(false)
+                    || crate::integrity::anchor_file_is_keyed(&crate::integrity::anchor_path(
+                        &self.config.data_dir,
+                    ));
+                if store_is_hmac {
+                    return Err(anyhow!(
+                        "Refusing unkeyed raw_index write on an HMAC-protected store (missing KIROKU_INTEGRITY_KEY)."
+                    ));
+                }
+            }
             let tx = conn.transaction()?;
-            let mut changed_turns: Vec<(&RawTurn, String, &str)> = Vec::new();
+            let mut changed_turns: Vec<(&RawTurn, String, &str, Option<String>)> = Vec::new();
+            let mut batch_prev_sha: HashMap<String, Option<String>> = HashMap::new();
             {
                 let mut existing = tx.prepare(
-                    "SELECT conversation_id, step_index, role, occurred_at, local_date, thread_title, workspace, author_agent, model_name, thread_kind, is_subagent, content FROM raw_index WHERE id = ?1",
+                    "SELECT conversation_id, step_index, role, occurred_at, local_date, thread_title, workspace, author_agent, model_name, thread_kind, is_subagent, content, content_sha256 FROM raw_index WHERE id = ?1",
                 )?;
                 for t in turns {
                     let author = self.resolve_agent(Some(&t.author_agent));
@@ -2860,7 +2936,7 @@ impl ChronicleStore {
                     } else {
                         "direct"
                     };
-                    let same = existing
+                    let ex_row = existing
                         .query_row(params![t.id], |r| {
                             Ok((
                                 r.get::<_, String>(0)?,
@@ -2875,34 +2951,57 @@ impl ChronicleStore {
                                 r.get::<_, String>(9)?,
                                 r.get::<_, i64>(10)?,
                                 r.get::<_, String>(11)?,
+                                r.get::<_, String>(12)?,
                             ))
                         })
-                        .optional()?
+                        .optional()?;
+                    let same = ex_row
+                        .as_ref()
                         .map(
-                            |(cid, si, role, occ, ld, tt, ws, au, mn, rtk, is_sub, ct)| {
-                                cid == t.conversation_id
-                                    && si == t.step_index
-                                    && role == t.role
-                                    && occ == t.occurred_at
-                                    && ld == t.local_date
-                                    && tt == t.thread_title
-                                    && ws == t.workspace
-                                    && au == author
-                                    && mn == t.model_name
+                            |(cid, si, role, occ, ld, tt, ws, au, mn, rtk, is_sub, ct, _)| {
+                                cid == &t.conversation_id
+                                    && *si == t.step_index
+                                    && role == &t.role
+                                    && occ == &t.occurred_at
+                                    && ld == &t.local_date
+                                    && tt == &t.thread_title
+                                    && ws == &t.workspace
+                                    && au == &author
+                                    && mn == &t.model_name
                                     && rtk == tk
-                                    && is_sub == i64::from(t.is_subagent)
-                                    && ct == t.content
+                                    && *is_sub == i64::from(t.is_subagent)
+                                    && ct == &t.content
                             },
                         )
                         .unwrap_or(false);
                     if !same {
-                        changed_turns.push((t, author, tk));
+                        let old_sha = match batch_prev_sha.get(&t.id) {
+                            Some(prev) => prev.clone(),
+                            None => ex_row.map(|r| r.12),
+                        };
+                        let new_sha = crate::integrity::digest_raw_turn(
+                            self.integrity_key(),
+                            &t.id,
+                            &t.conversation_id,
+                            t.step_index,
+                            &t.role,
+                            &t.occurred_at,
+                            &author,
+                            &t.model_name,
+                            &t.thread_title,
+                            &t.workspace,
+                            &t.content,
+                        );
+                        batch_prev_sha.insert(t.id.clone(), Some(new_sha));
+                        changed_turns.push((t, author, tk, old_sha));
                     }
                 }
             }
             changed = changed_turns.len();
             if changed > 0 {
                 let bulk_fts = changed > 256;
+                let mut raw_count_delta = 0i64;
+                let mut raw_xor_delta = [0u8; 32];
                 {
                     let mut ins = tx.prepare(
                         r#"
@@ -2935,7 +3034,7 @@ impl ChronicleStore {
                     let mut ins_fts = tx.prepare(
                         "INSERT INTO raw_index_fts(id, thread_title, content, local_date, role) VALUES (?1, ?2, ?3, ?4, ?5)",
                     )?;
-                    for (t, author, tk) in &changed_turns {
+                    for (t, author, tk, old_sha) in &changed_turns {
                         let raw_sha = crate::integrity::digest_raw_turn(
                             self.integrity_key(),
                             &t.id,
@@ -2949,6 +3048,16 @@ impl ChronicleStore {
                             &t.workspace,
                             &t.content,
                         );
+                        if let Some(prev) = old_sha {
+                            let old_elem =
+                                crate::integrity::raw_index_set_element_hash(&t.id, prev);
+                            crate::integrity::xor_bytes_in_place(&mut raw_xor_delta, &old_elem);
+                        } else {
+                            raw_count_delta += 1;
+                        }
+                        let new_elem =
+                            crate::integrity::raw_index_set_element_hash(&t.id, &raw_sha);
+                        crate::integrity::xor_bytes_in_place(&mut raw_xor_delta, &new_elem);
                         ins.execute(params![
                             t.id,
                             t.conversation_id,
@@ -2991,7 +3100,10 @@ impl ChronicleStore {
                     &conn,
                     &self.config.data_dir,
                     self.integrity_key(),
-                    crate::integrity::AnchorReset::None,
+                    crate::integrity::AnchorReset::RawIndexDelta {
+                        count_delta: raw_count_delta,
+                        xor_delta: raw_xor_delta,
+                    },
                 );
             }
         }

@@ -1351,6 +1351,14 @@ pub fn restore_chronicle(
         safety_backup = Some(sdb.to_string_lossy().to_string());
     }
 
+    // Fail closed BEFORE touching the live DB if the live store is HMAC-protected and no key was supplied!
+    let anchor_file = crate::integrity::anchor_path(&config.data_dir);
+    if config.integrity_key.is_none() && crate::integrity::anchor_file_is_keyed(&anchor_file) {
+        return Err(anyhow!(
+            "Refusing unkeyed `kiroku restore` into an HMAC-protected store (missing KIROKU_INTEGRITY_KEY)."
+        ));
+    }
+
     for suffix in ["-wal", "-shm"] {
         let p = PathBuf::from(format!("{}{suffix}", config.db_path().to_string_lossy()));
         let _ = fs::remove_file(p);
@@ -1365,7 +1373,6 @@ pub fn restore_chronicle(
 
     // Stage-rename existing `.integrity_heads.json` aside (instead of deleting it immediately) so if
     // opening the restored DB fails, BOTH the prior DB and prior anchor are rolled back cleanly!
-    let anchor_file = crate::integrity::anchor_path(&config.data_dir);
     let anchor_backup = config.data_dir.join(".integrity_heads.pre-restore.tmp");
     let had_anchor = anchor_file.exists();
     if had_anchor {
@@ -1376,6 +1383,10 @@ pub fn restore_chronicle(
         Ok(s) => s,
         Err(e) => {
             // Roll back DB & anchor so a failed restore NEVER leaves the data dir unopenable!
+            for suffix in ["-wal", "-shm"] {
+                let p = PathBuf::from(format!("{}{suffix}", config.db_path().to_string_lossy()));
+                let _ = fs::remove_file(p);
+            }
             if let Some(ref sb) = safety_backup {
                 let _ = fs::copy(sb, config.db_path());
             }

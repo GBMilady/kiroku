@@ -4716,13 +4716,137 @@ fn test_audit2_p0_p1_anchor_trust_root_downgrade_agent_restore_and_budget() {
 
     // 15. Audit #3 P1-C: Restoring a pre-v2 (schema v1) backup into a KEYED store succeeds cleanly,
     //     seals under HMAC-SHA256, and verifies ok: true!
+    //     And Savant P2-2: unkeyed restore into an HMAC-protected live store fails closed!
     drop(a3_store);
+    {
+        let mut unkeyed_rest_cfg = ChronicleConfig::for_test(a3_dir.clone());
+        unkeyed_rest_cfg.integrity_key = None;
+        assert!(
+            restore_chronicle(&unkeyed_rest_cfg, &v1_src_cfg.db_path(), true, false).is_err(),
+            "unkeyed restore into HMAC-protected store must fail closed"
+        );
+    }
     let rest_keyed = restore_chronicle(&a3_cfg, &v1_src_cfg.db_path(), true, false).unwrap();
     assert_eq!(rest_keyed["restored"], true);
-    let a3_reopened = ChronicleStore::open(a3_cfg).unwrap();
+    let a3_reopened = ChronicleStore::open(a3_cfg.clone()).unwrap();
     let ver_a3 = a3_reopened.verify_integrity(None, true).unwrap();
     assert_eq!(ver_a3["ok"], true, "keyed v1 restore failed: {ver_a3}");
     assert_eq!(ver_a3["mode"], "hmac-sha256");
+
+    // 16. Audit #4 P1-1: Global reseal over a blanked/forged-MAC anchor MUST record `manual_reseal_rollback`!
+    a3_reopened
+        .acknowledge_integrity(Some("alice"), None, "ack restore")
+        .unwrap();
+    assert_eq!(
+        a3_reopened.boot(Some("alice"), 4, 4, 4, 12).unwrap()["integrity"]["unreviewed_reseal_count"],
+        0
+    );
+    fs::write(
+        &a3_anchor,
+        r#"{"version":2,"initialized":true,"heads":{},"raw_index_count":0}"#,
+    )
+    .unwrap();
+    a3_reopened
+        .reseal_integrity(None, "recover blanked anchor", false)
+        .unwrap();
+    let boot_after_blank_reseal = a3_reopened.boot(Some("alice"), 4, 4, 4, 12).unwrap();
+    assert!(
+        boot_after_blank_reseal["integrity"]["unreviewed_reseal_count"]
+            .as_u64()
+            .unwrap()
+            > 0,
+        "global reseal over blanked anchor must leave review cue: {}",
+        boot_after_blank_reseal["integrity"]
+    );
+    a3_reopened
+        .acknowledge_integrity(Some("alice"), None, "ack blank reseal")
+        .unwrap();
+
+    // 17. Audit #4 P1-2: Deleting 2 raw turns then indexing 3 new turns MUST STILL alert via count + XOR set digest!
+    let mk_turn = |id: &str, cid: &str, step: i64| RawTurn {
+        id: id.into(),
+        conversation_id: cid.into(),
+        step_index: step,
+        role: "user".into(),
+        occurred_at: "2026-12-14T08:50:00Z".into(),
+        local_date: "2026-12-14".into(),
+        thread_title: "T".into(),
+        workspace: "Kiroku".into(),
+        content: format!("Content for {id}"),
+        author_agent: "alice".into(),
+        model_name: "claude-opus-5-5".into(),
+        thread_kind: "direct".into(),
+        is_subagent: false,
+        char_count: 20,
+    };
+    a3_reopened
+        .index_raw_turns(
+            &[
+                mk_turn("del-r1", "c-del", 0),
+                mk_turn("del-r2", "c-del", 1),
+                mk_turn("t3-keep-1", "t3:shared-thread-99", 0),
+                mk_turn("nat-orig-1", "cc:native-other-1", 0),
+            ],
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        a3_reopened.verify_integrity(None, false).unwrap()["ok"],
+        true
+    );
+
+    // Audit #4 P1-3: Tampering a native row's `conversation_id` to collide with `t3:shared-thread-99`
+    // MUST NOT purge the sealed `t3:shared-thread-99` conversation!
+    {
+        let raw_conn = rusqlite::Connection::open(a3_cfg.db_path()).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE raw_index SET conversation_id = 'cc:shared-thread-99' WHERE id = 'nat-orig-1'",
+                [],
+            )
+            .unwrap();
+    }
+    let forged_t3_purge = a3_reopened.purge_duplicate_t3_raw_turns(td.path()).unwrap();
+    assert_eq!(
+        forged_t3_purge["duplicate_t3_turns_removed"], 0,
+        "tampered native witness must not purge sealed t3 conversation"
+    );
+    // Revert native row back to intact, then test P1-2 (delete 2 raw rows, add 3 new ones)!
+    {
+        let raw_conn = rusqlite::Connection::open(a3_cfg.db_path()).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE raw_index SET conversation_id = 'cc:native-other-1' WHERE id = 'nat-orig-1'",
+                [],
+            )
+            .unwrap();
+        raw_conn
+            .execute("DELETE FROM raw_index WHERE id IN ('del-r1', 'del-r2')", [])
+            .unwrap();
+    }
+    a3_reopened
+        .index_raw_turns(
+            &[
+                mk_turn("new-r3", "c-new", 0),
+                mk_turn("new-r4", "c-new", 1),
+                mk_turn("new-r5", "c-new", 2),
+            ],
+            false,
+        )
+        .unwrap();
+    let v_raw_launder = a3_reopened.verify_integrity(None, false).unwrap();
+    assert_eq!(
+        v_raw_launder["ok"], false,
+        "adding 3 new raw turns must NOT launder 2 deleted raw turns: {v_raw_launder}"
+    );
+    assert!(
+        v_raw_launder["anomalies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "raw_index_set_mismatch"),
+        "expected raw_index_set_mismatch: {v_raw_launder}"
+    );
 
     let _ = ep1;
 }
