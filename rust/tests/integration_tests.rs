@@ -2866,8 +2866,14 @@ fn test_epistemic_integrity_hash_chain_hmac_tamper_and_v1_migration() {
     assert!(brief_alert.contains("!! EPISTEMIC INTEGRITY ALERT [caller=alice]"));
     assert!(brief_alert.contains("core_memory `alice:identity`"));
 
+    // Cross-lineage boot visibility: Bob's boot sees the alert because Alice's tampered group-visible
+    // episode appears in `## CREW`, while Bob's scoped `verify_integrity(Some("bob"), false)` stays clean!
     let boot_bob = store.boot(Some("bob"), 4, 4, 4, 12).unwrap();
-    assert_eq!(boot_bob["integrity"]["ok"], true);
+    assert_eq!(boot_bob["integrity"]["ok"], false);
+    assert_eq!(
+        store.verify_integrity(Some("bob"), false).unwrap()["ok"],
+        true
+    );
 
     // Inline read_item immediately warns on tampered episode & raw_index turn
     let rd_ep_bad = store
@@ -4593,7 +4599,7 @@ fn test_audit2_p0_p1_anchor_trust_root_downgrade_agent_restore_and_budget() {
     // 12b. Forged anchor MAC -> scoped reseal refused!
     fs::write(
         &a3_anchor,
-        saved_anchor.replace(r#""raw_index_count": 0"#, r#""raw_index_count": 99"#),
+        saved_anchor.replace(r#""head_seq": 2"#, r#""head_seq": 99"#),
     )
     .unwrap();
     assert!(
@@ -4849,4 +4855,242 @@ fn test_audit2_p0_p1_anchor_trust_root_downgrade_agent_restore_and_budget() {
     );
 
     let _ = ep1;
+}
+
+#[test]
+fn test_mythos_opus_p0_p1_raw_chain_seq_mac_decoy_and_cross_lineage() {
+    let td = tempfile::tempdir().unwrap();
+    let dir = td.path().join("mythos_opus_final");
+    let mut cfg = ChronicleConfig::for_test(dir.clone());
+    cfg.integrity_key = Some(b"mythos-opus-final-key-2026".to_vec());
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+
+    // 1. Mythos P0-1 + Opus P1-1: Lagging anchor after raw_index commit (simulating SIGKILL between
+    //    SQLite commit and anchor rename) MUST verify ok: true with ZERO false alarms!
+    let mk_turn = |id: &str, step: i64| RawTurn {
+        id: id.into(),
+        conversation_id: "c-sigkill".into(),
+        step_index: step,
+        role: "user".into(),
+        occurred_at: "2026-12-14T09:30:00Z".into(),
+        local_date: "2026-12-14".into(),
+        thread_title: "KillTest".into(),
+        workspace: "Kiroku".into(),
+        content: format!("Turn body {id}"),
+        author_agent: "alice".into(),
+        model_name: "claude-opus-5-5".into(),
+        thread_kind: "direct".into(),
+        is_subagent: false,
+        char_count: 18,
+    };
+    store.index_raw_turns(&[mk_turn("k1", 0)], false).unwrap();
+    let anchor_before_kill = fs::read_to_string(kiroku::integrity::anchor_path(&dir)).unwrap();
+    store
+        .index_raw_turns(&[mk_turn("k2", 1), mk_turn("k3", 2)], false)
+        .unwrap();
+    // Restore the lagging pre-commit anchor to simulate a SIGKILL right after tx.commit()!
+    fs::write(kiroku::integrity::anchor_path(&dir), &anchor_before_kill).unwrap();
+    let v_lagging = store.verify_integrity(None, true).unwrap();
+    assert_eq!(
+        v_lagging["ok"], true,
+        "lagging anchor after atomic raw_batch commit must NOT false-alarm: {v_lagging}"
+    );
+    // Scoped reseal over an edited raw turn of `alice` MUST clear cleanly (exit ok)!
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE raw_index SET content = 'Edited raw turn' WHERE id = 'k2'",
+                [],
+            )
+            .unwrap();
+    }
+    let scoped_raw = store
+        .reseal_integrity(Some("alice"), "fix raw turn", false)
+        .unwrap();
+    assert_eq!(
+        scoped_raw["post_verify"]["ok"], true,
+        "scoped reseal over edited raw turn must pass post_verify: {scoped_raw}"
+    );
+
+    // 2. Opus P1-4: Decoy 1-char edit at char 0 MUST NOT hide a real payload at char 5000!
+    let base_body = format!(
+        "X{}PAYLOAD_ORIGINAL_END{}",
+        "m".repeat(5000),
+        "z".repeat(40)
+    );
+    let forged_body = format!(
+        "Y{}PAYLOAD_FORGED_EVIL!{}",
+        "m".repeat(5000),
+        "z".repeat(40)
+    );
+    let ep_decoy = store
+        .record_episode(
+            "Decoy test",
+            &base_body,
+            RecordEpisodeOpts {
+                author_agent: Some("alice"),
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE episodes SET narrative = ?1 WHERE id = ?2",
+                rusqlite::params![forged_body, ep_decoy.id],
+            )
+            .unwrap();
+    }
+    let rep_decoy = store
+        .forensic_integrity_report(Some("alice"), 10, None)
+        .unwrap();
+    let decoy_anom = rep_decoy["active_anomalies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["item_id"] == ep_decoy.id)
+        .expect("decoy anomaly");
+    let after_str = decoy_anom["diff"]["changed_fields"][0]["after"]
+        .as_str()
+        .unwrap();
+    assert!(
+        after_str.contains("PAYLOAD_FORGED_EVIL"),
+        "char-0 decoy hid char-5000 payload in forensic diff: {after_str}"
+    );
+
+    // 3. Mythos P1-4: Cross-lineage visibility — tampering `alice`'s group-visible episode MUST
+    //    alert when `bob` calls `boot`!
+    let bob_boot = store.boot(Some("bob"), 4, 4, 4, 12).unwrap();
+    assert_eq!(
+        bob_boot["integrity"]["ok"], false,
+        "bob boot must detect tampering in alice's group-visible episode: {}",
+        bob_boot["integrity"]
+    );
+    // Restore ep_decoy back to original
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE episodes SET narrative = ?1 WHERE id = ?2",
+                rusqlite::params![base_body, ep_decoy.id],
+            )
+            .unwrap();
+    }
+    assert_eq!(store.verify_integrity(None, true).unwrap()["ok"], true);
+
+    // 4. Opus P1-3: Editing BOTH the episode row AND its ledger `content_sha256` (without HMAC key)
+    //    MUST NOT make `kiroku_read` say `"verified"` and MUST block `amend_item`!
+    let ep_mac = store
+        .record_episode(
+            "Single-item MAC test",
+            "Original body",
+            RecordEpisodeOpts {
+                author_agent: Some("alice"),
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE episodes SET narrative = 'Forged body with matched sha' WHERE id = ?1",
+                rusqlite::params![ep_mac.id],
+            )
+            .unwrap();
+        // Recompute matching content_sha256 and overwrite ledger.content_sha256 WITHOUT updating HMAC chain_hash
+        let forged_sha: String = {
+            let mut st = raw_conn
+                .prepare(
+                    "SELECT id, occurred_at, local_date, title, narrative, author_agent, visibility, category,
+                            reconstructed, archived, pinned, thread_id, tags_json, people_json, projects_json,
+                            significance, mood, created_at
+                     FROM episodes WHERE id = ?1",
+                )
+                .unwrap();
+            st.query_row(rusqlite::params![ep_mac.id], |r| {
+                Ok(kiroku::integrity::digest_episode(
+                    &r.get::<_, String>(0)?,
+                    &r.get::<_, String>(1)?,
+                    &r.get::<_, String>(2)?,
+                    &r.get::<_, String>(3)?,
+                    &r.get::<_, String>(4)?,
+                    &r.get::<_, String>(5)?,
+                    &r.get::<_, String>(6)?,
+                    &r.get::<_, String>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, i64>(9)?,
+                    r.get::<_, i64>(10)?,
+                    r.get::<_, Option<String>>(11)?.as_deref(),
+                    &r.get::<_, String>(12)?,
+                    &r.get::<_, String>(13)?,
+                    &r.get::<_, String>(14)?,
+                    &r.get::<_, String>(15)?,
+                    r.get::<_, Option<String>>(16)?.as_deref(),
+                    &r.get::<_, String>(17)?,
+                ))
+            })
+            .unwrap()
+        };
+        raw_conn
+            .execute(
+                "UPDATE integrity_ledger SET content_sha256 = ?1 WHERE item_type = 'episode' AND item_id = ?2",
+                rusqlite::params![forged_sha, ep_mac.id],
+            )
+            .unwrap();
+    }
+    let rd = store
+        .read_item("episode", &ep_mac.id, 0, false, Some("alice"))
+        .unwrap();
+    assert_ne!(
+        rd["integrity"], "verified",
+        "kiroku_read must authenticate ledger chain_hash MAC: {rd}"
+    );
+    assert!(
+        store
+            .amend_item(
+                "episode",
+                &ep_mac.id,
+                AmendOpts {
+                    pinned: Some(true),
+                    reason: "try launder",
+                    caller_agent: Some("alice"),
+                    ..Default::default()
+                },
+            )
+            .is_err(),
+        "amend_item must refuse episode whose ledger row failed chain_hash MAC"
+    );
+
+    // 5. Opus P1-2: Renumbering a ledger row's `seq` MUST break `hmac_chain_mismatch`!
+    store
+        .reseal_integrity(None, "clean before seq test", true)
+        .unwrap();
+    assert_eq!(store.verify_integrity(None, true).unwrap()["ok"], true);
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        let min_seq: i64 = raw_conn
+            .query_row("SELECT MIN(seq) FROM integrity_ledger", [], |r| r.get(0))
+            .unwrap();
+        raw_conn
+            .execute(
+                "UPDATE integrity_ledger SET seq = seq + 10000 WHERE seq = ?1",
+                rusqlite::params![min_seq],
+            )
+            .unwrap();
+    }
+    let v_renum = store.verify_integrity(None, false).unwrap();
+    assert_eq!(v_renum["ok"], false);
+    assert!(
+        v_renum["anomalies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "hmac_chain_mismatch" || a["kind"] == "chain_hash_mismatch"),
+        "renumbering seq must break chain_hash: {v_renum}"
+    );
 }

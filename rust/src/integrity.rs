@@ -72,7 +72,10 @@ CREATE TABLE IF NOT EXISTS integrity_acks (
     ack_at TEXT NOT NULL,
     note TEXT NOT NULL DEFAULT ''
 );
+CREATE INDEX IF NOT EXISTS idx_raw_index_id_sha ON raw_index(id, content_sha256);
 "#;
+
+pub const RAW_SCOPE: &str = "raw_index";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IntegrityHeadRecord {
@@ -91,10 +94,6 @@ struct AnchorFile {
     initialized: bool,
     heads: BTreeMap<String, IntegrityHeadRecord>,
     #[serde(default)]
-    raw_index_count: i64,
-    #[serde(default)]
-    raw_index_set_xor: String,
-    #[serde(default)]
     anchor_mac: String,
     #[serde(default)]
     key_fp: String,
@@ -109,12 +108,6 @@ pub enum AnchorReset<'a> {
     Scopes(&'a BTreeSet<String>),
     /// Full reset: initial DB creation, migration, global reseal, or verified restore.
     All,
-    /// Incremental `raw_index` update or verified purge: applies ONLY the exact `count_delta` and
-    /// 32-byte XOR set-accumulator delta (NEVER blindly replacing with DB count/set!).
-    RawIndexDelta {
-        count_delta: i64,
-        xor_delta: [u8; 32],
-    },
 }
 
 enum AnchorLoad {
@@ -244,6 +237,7 @@ fn decompress_snapshot(blob: &[u8]) -> Result<Value> {
 
 #[allow(clippy::too_many_arguments)]
 fn compute_chain_hash(
+    seq: i64,
     algo: &str,
     key_fp: &str,
     key: Option<&[u8]>,
@@ -256,8 +250,10 @@ fn compute_chain_hash(
     detail_json: &str,
     recorded_at: &str,
 ) -> Result<String> {
+    let seq_s = seq.to_string();
     let payload = canonical_bytes(&[
         "kiroku-chain-v2",
+        &seq_s,
         algo,
         key_fp,
         prev_chain_hash,
@@ -341,15 +337,11 @@ pub fn anchor_file_is_keyed(path: &Path) -> bool {
 fn compute_anchor_mac(
     key: &[u8],
     heads: &BTreeMap<String, IntegrityHeadRecord>,
-    raw_index_count: i64,
-    raw_index_set_xor: &str,
     kfp: &str,
 ) -> String {
     let mut buf = Vec::new();
     push_field(&mut buf, "kiroku-anchor-v2");
     push_field(&mut buf, kfp);
-    push_field(&mut buf, &raw_index_count.to_string());
-    push_field(&mut buf, raw_index_set_xor);
     for (scope, rec) in heads {
         push_field(&mut buf, scope);
         push_field(&mut buf, &rec.head_seq.to_string());
@@ -680,26 +672,37 @@ fn clip_str(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Center a bounded excerpt around the first differing character between `before` and `after`,
-/// so edits deep inside long narratives (even same-length edits past char 360) are always shown!
+/// Center bounded excerpts around BOTH the first AND last differing regions between `before`
+/// and `after`, so a small decoy edit at char 0 can never hide a forged payload at char 5000!
 fn diff_window_pair(before: &str, after: &str, window: usize) -> (String, String) {
     let bc: Vec<char> = before.chars().collect();
     let ac: Vec<char> = after.chars().collect();
     if bc.len() <= window && ac.len() <= window {
         return (before.to_string(), after.to_string());
     }
-    let mut first_diff = 0usize;
     let min_len = bc.len().min(ac.len());
+    let mut first_diff = 0usize;
     while first_diff < min_len && bc[first_diff] == ac[first_diff] {
         first_diff += 1;
     }
-    let lead = (window / 4).min(40);
-    let start = first_diff.saturating_sub(lead);
-    let slice_fmt = |chars: &[char]| -> String {
-        let end = (start + window).min(chars.len());
-        let mid: String = chars[start..end].iter().collect();
-        let pre = if start > 0 {
-            format!("…[@{start}]")
+    // Scan matching suffix from the end to locate the last differing character!
+    let mut suffix = 0usize;
+    while suffix < (min_len - first_diff) && bc[bc.len() - 1 - suffix] == ac[ac.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let b_last = bc.len().saturating_sub(suffix);
+    let a_last = ac.len().saturating_sub(suffix);
+
+    let lead = (window / 4).min(32);
+    let start1 = first_diff.saturating_sub(lead);
+    let first_covers_both = b_last <= start1 + window && a_last <= start1 + window;
+
+    let fmt_single = |chars: &[char]| -> String {
+        let end = (start1 + window).min(chars.len());
+        let mid: String = chars[start1..end].iter().collect();
+        let pre = if start1 > 0 {
+            format!("…[@{start1}]")
         } else {
             String::new()
         };
@@ -710,7 +713,32 @@ fn diff_window_pair(before: &str, after: &str, window: usize) -> (String, String
         };
         format!("{pre}{mid}{post}")
     };
-    (slice_fmt(&bc), slice_fmt(&ac))
+
+    if first_covers_both || window < 40 {
+        return (fmt_single(&bc), fmt_single(&ac));
+    }
+
+    let half = (window / 2).max(20);
+    let fmt_dual = |chars: &[char], last_end: usize| -> String {
+        let e1 = (start1 + half).min(chars.len());
+        let s2 = last_end.saturating_sub(half).max(e1);
+        let e2 = (s2 + half).min(chars.len());
+        let seg1: String = chars[start1..e1].iter().collect();
+        let seg2: String = chars[s2..e2].iter().collect();
+        let pre = if start1 > 0 {
+            format!("…[@{start1}]")
+        } else {
+            String::new()
+        };
+        let gap = s2.saturating_sub(e1);
+        let post = if e2 < chars.len() {
+            format!("…[+{}c]", chars.len() - e2)
+        } else {
+            String::new()
+        };
+        format!("{pre}{seg1} …[span ~{gap}c @ {s2}]… {seg2}{post}")
+    };
+    (fmt_dual(&bc, b_last), fmt_dual(&ac, a_last))
 }
 
 fn val_as_display(v: Option<&Value>) -> String {
@@ -1027,6 +1055,109 @@ pub fn verify_raw_conversation_intact(
     Ok(seen_any)
 }
 
+/// Read the latest sealed `(raw_count, raw_xor)` state from the `raw_index` ledger scope.
+fn read_latest_raw_state(conn: &Connection) -> Result<Option<(i64, [u8; 32])>> {
+    let dj: Option<String> = conn
+        .query_row(
+            "SELECT detail_json FROM integrity_ledger
+             WHERE scope = ?1 AND item_type = 'raw_state'
+             ORDER BY seq DESC LIMIT 1",
+            params![RAW_SCOPE],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(raw) = dj else {
+        return Ok(None);
+    };
+    let v: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+    let cnt = v.get("raw_count").and_then(Value::as_i64).unwrap_or(0);
+    let xor_hex = v.get("raw_xor").and_then(Value::as_str).unwrap_or("");
+    let xor = hex_decode_32(xor_hex).unwrap_or([0u8; 32]);
+    Ok(Some((cnt, xor)))
+}
+
+/// Atomically seal an incremental `(count_delta, xor_delta)` batch into the `raw_index` ledger
+/// chain inside the caller's active SQLite transaction (ONE atomicity domain — zero SIGKILL or
+/// cross-process race false alarms!).
+pub fn seal_raw_index_delta(
+    conn: &Connection,
+    key: Option<&[u8]>,
+    count_delta: i64,
+    xor_delta: [u8; 32],
+    op: &str,
+    recorded_at: &str,
+) -> Result<()> {
+    let (prev_count, mut acc) = read_latest_raw_state(conn)?.unwrap_or((0, [0u8; 32]));
+    let next_count = (prev_count + count_delta).max(0);
+    xor_bytes_in_place(&mut acc, &xor_delta);
+    let next_xor = hex_encode_32(&acc);
+    let state_sha = sha256_hex(&canonical_bytes(&[
+        "raw_state:v2",
+        &next_count.to_string(),
+        &next_xor,
+    ]));
+    let detail = json!({
+        "raw_count": next_count,
+        "raw_xor": next_xor,
+        "delta": count_delta,
+        "op": op,
+    });
+    append_ledger_entry_with_snapshot(
+        conn,
+        key,
+        RAW_SCOPE,
+        "raw_state",
+        "raw_index",
+        "raw_batch",
+        &state_sha,
+        recorded_at,
+        None,
+        &serde_json::to_string(&detail)?,
+    )?;
+    Ok(())
+}
+
+/// Seal the full current `(count, xor)` of `raw_index` into the `raw_index` ledger scope
+/// (used on v1->v2 genesis migration and explicit reseal / chain rebuild).
+fn seal_raw_index_snapshot(
+    conn: &Connection,
+    key: Option<&[u8]>,
+    action: &str,
+    reason: &str,
+    recorded_at: &str,
+) -> Result<(i64, String)> {
+    let cur_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM raw_index", [], |r| r.get(0))
+        .unwrap_or(0);
+    let cur_xor = compute_raw_index_set_xor(conn)?;
+    let state_sha = sha256_hex(&canonical_bytes(&[
+        "raw_state:v2",
+        &cur_count.to_string(),
+        &cur_xor,
+    ]));
+    let mut detail = json!({
+        "raw_count": cur_count,
+        "raw_xor": cur_xor,
+        "op": action,
+    });
+    if !reason.is_empty() {
+        detail["reason"] = json!(reason);
+    }
+    append_ledger_entry_with_snapshot(
+        conn,
+        key,
+        RAW_SCOPE,
+        "raw_state",
+        "raw_index",
+        action,
+        &state_sha,
+        recorded_at,
+        None,
+        &serde_json::to_string(&detail)?,
+    )?;
+    Ok((cur_count, cur_xor))
+}
+
 /// Record a permanent `manual_restore` checkpoint in `integrity_ledger` (scope `"group"`) so agents
 /// always receive an `[INTEGRITY REVIEW DUE]` cue after a backup restore!
 pub fn record_restore_checkpoint(
@@ -1189,7 +1320,15 @@ pub fn append_ledger_entry_with_snapshot(
     let prev_hash = tail
         .map(|(_, h, _, _)| h)
         .unwrap_or_else(|| GENESIS_PREV_HASH.to_string());
+    // Allocate explicit `seq` inside the active transaction so `seq` itself is cryptographically
+    // bound into `kiroku-chain-v2` (defeating ledger row renumbering attacks!).
+    let seq: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(seq), 0) + 1 FROM integrity_ledger",
+        [],
+        |r| r.get(0),
+    )?;
     let chain_hash = compute_chain_hash(
+        seq,
         algo,
         &kfp,
         key,
@@ -1209,9 +1348,10 @@ pub fn append_ledger_entry_with_snapshot(
     };
 
     conn.execute(
-        "INSERT INTO integrity_ledger(scope, item_type, item_id, action, content_sha256, algo, key_fp, prev_chain_hash, chain_hash, recorded_at, snapshot_gz, detail_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        "INSERT INTO integrity_ledger(seq, scope, item_type, item_id, action, content_sha256, algo, key_fp, prev_chain_hash, chain_hash, recorded_at, snapshot_gz, detail_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
+            seq,
             scope,
             item_type,
             item_id,
@@ -1226,7 +1366,6 @@ pub fn append_ledger_entry_with_snapshot(
             detail_json,
         ],
     )?;
-    let seq = conn.last_insert_rowid();
 
     conn.execute(
         "INSERT INTO integrity_heads(scope, head_seq, head_hash, algo, key_fp, updated_at)
@@ -1703,15 +1842,8 @@ pub fn read_db_heads(conn: &Connection) -> Result<BTreeMap<String, IntegrityHead
 
 /// Write `.integrity_heads.json` under an exclusive advisory lock (`.integrity_heads.lock`) to
 /// prevent concurrent-writer TOCTOU regressions.
-/// - `AnchorReset::None` (normal writes): refuses to create a missing anchor, refuses to overwrite
-///   a corrupt or MAC-invalid anchor, refuses to overwrite an artificially blanked anchor on a
-///   populated DB, and merges monotonically so a rolled-back DB can never erase alerts.
-/// - `AnchorReset::Scopes(set)` (agent-scoped reseal): resets ONLY the listed scopes while keeping
-///   every other lineage's anchor entry strictly monotonic.
-/// - `AnchorReset::RawCountOnly` (intentional raw dedupe): updates ONLY `raw_index_count` if the
-///   existing anchor is valid.
-/// - `AnchorReset::All` (initial DB creation, migration, global reseal, verified restore): writes
-///   the current DB heads and raw count cleanly.
+/// The external anchor holds ONLY lagging, monotonic `(scope -> seq, hash)` checkpoints — every
+/// semantic and `raw_index` state transition happens atomically inside SQLite transactions!
 pub fn sync_anchor_file(
     conn: &Connection,
     data_dir: &Path,
@@ -1721,44 +1853,11 @@ pub fn sync_anchor_file(
     let _anchor_lock =
         crate::daemon::FileLock::acquire_exclusive(&data_dir.join(".integrity_heads.lock"))?;
     let db_heads = read_db_heads(conn)?;
-    let db_raw_count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM raw_index", [], |r| r.get(0))
-        .unwrap_or(0);
     let kfp = key_fingerprint(key);
     let has_key = key.map(|k| !k.is_empty()).unwrap_or(false);
 
-    let (merged, merged_raw_count, merged_raw_xor) = match reset {
-        AnchorReset::All => {
-            let db_raw_xor = compute_raw_index_set_xor(conn)?;
-            (db_heads, db_raw_count, db_raw_xor)
-        }
-        AnchorReset::RawIndexDelta {
-            count_delta,
-            xor_delta,
-        } => match load_anchor_file(data_dir) {
-            AnchorLoad::Missing | AnchorLoad::Corrupt(_) => return Ok(()),
-            AnchorLoad::Loaded(anc) => {
-                if has_key {
-                    let expected_mac = compute_anchor_mac(
-                        key.unwrap(),
-                        &anc.heads,
-                        anc.raw_index_count,
-                        &anc.raw_index_set_xor,
-                        &kfp,
-                    );
-                    if anc.anchor_mac.is_empty() || anc.anchor_mac != expected_mac {
-                        return Ok(());
-                    }
-                } else if !anc.anchor_mac.is_empty() {
-                    // Never strip an existing anchor MAC when running without a key!
-                    return Ok(());
-                }
-                let next_count = (anc.raw_index_count + count_delta).max(0);
-                let mut acc = hex_decode_32(&anc.raw_index_set_xor).unwrap_or([0u8; 32]);
-                xor_bytes_in_place(&mut acc, &xor_delta);
-                (anc.heads, next_count, hex_encode_32(&acc))
-            }
-        },
+    let merged = match reset {
+        AnchorReset::All => db_heads,
         AnchorReset::Scopes(target_scopes) => match load_anchor_file(data_dir) {
             AnchorLoad::Missing => {
                 return Err(anyhow!(
@@ -1772,13 +1871,7 @@ pub fn sync_anchor_file(
             }
             AnchorLoad::Loaded(anc) => {
                 if has_key {
-                    let expected_mac = compute_anchor_mac(
-                        key.unwrap(),
-                        &anc.heads,
-                        anc.raw_index_count,
-                        &anc.raw_index_set_xor,
-                        &kfp,
-                    );
+                    let expected_mac = compute_anchor_mac(key.unwrap(), &anc.heads, &kfp);
                     if anc.anchor_mac.is_empty() || anc.anchor_mac != expected_mac {
                         return Err(anyhow!(
                             "Refusing scoped reseal while .integrity_heads.json fails HMAC authentication — run a global `kiroku verify --reseal` instead."
@@ -1809,7 +1902,7 @@ pub fn sync_anchor_file(
                         }
                     }
                 }
-                (out, anc.raw_index_count, anc.raw_index_set_xor)
+                out
             }
         },
         AnchorReset::None => match load_anchor_file(data_dir) {
@@ -1819,13 +1912,7 @@ pub fn sync_anchor_file(
             }
             AnchorLoad::Loaded(anc) => {
                 if has_key {
-                    let expected_mac = compute_anchor_mac(
-                        key.unwrap(),
-                        &anc.heads,
-                        anc.raw_index_count,
-                        &anc.raw_index_set_xor,
-                        &kfp,
-                    );
+                    let expected_mac = compute_anchor_mac(key.unwrap(), &anc.heads, &kfp);
                     if anc.anchor_mac.is_empty() || anc.anchor_mac != expected_mac {
                         // Existing anchor failed HMAC auth — refuse to overwrite/re-sign on normal write!
                         return Ok(());
@@ -1833,17 +1920,16 @@ pub fn sync_anchor_file(
                 } else if !anc.anchor_mac.is_empty() {
                     // Never strip an existing anchor MAC when running without a key!
                     return Ok(());
-                } else if anc.heads.is_empty() {
+                }
+                if anc.heads.is_empty() {
                     let ledger_rows: i64 = conn
                         .query_row("SELECT COUNT(*) FROM integrity_ledger", [], |r| r.get(0))
                         .unwrap_or(0);
                     if !anc.initialized || ledger_rows > 4 {
-                        // Existing unkeyed anchor was blanked (`heads: {}`) on an already-populated DB — refuse to overwrite!
+                        // Existing anchor was blanked (`heads: {}`) on an already-populated DB — refuse to overwrite!
                         return Ok(());
                     }
                 }
-                let prev_raw_count = anc.raw_index_count;
-                let prev_raw_xor = anc.raw_index_set_xor;
                 let mut out = anc.heads;
                 for (scope, db_rec) in db_heads {
                     match out.get(&scope) {
@@ -1875,23 +1961,19 @@ pub fn sync_anchor_file(
                         }
                     }
                 }
-                (out, prev_raw_count, prev_raw_xor)
+                out
             }
         },
     };
 
     let mac = match key {
-        Some(k) if !k.is_empty() => {
-            compute_anchor_mac(k, &merged, merged_raw_count, &merged_raw_xor, &kfp)
-        }
+        Some(k) if !k.is_empty() => compute_anchor_mac(k, &merged, &kfp),
         _ => String::new(),
     };
     let doc = AnchorFile {
         version: 2,
         initialized: true,
         heads: merged,
-        raw_index_count: merged_raw_count,
-        raw_index_set_xor: merged_raw_xor,
         anchor_mac: mac,
         key_fp: kfp,
     };
@@ -2304,6 +2386,84 @@ fn snapshot_live_semantic_items(
     Ok(items)
 }
 
+/// Fast pre-flight check called BEFORE writing pre-migration rollback backups so repeated
+/// failed keyed-genesis opens or replay attempts never spam duplicate backup directories!
+pub fn check_genesis_seal_preconditions(
+    conn: &Connection,
+    data_dir: &Path,
+    key: Option<&[u8]>,
+    allow_keyed_genesis: bool,
+) -> Result<()> {
+    let table_exists = |name: &str| -> bool {
+        conn.query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1",
+            params![name],
+            |_| Ok(true),
+        )
+        .optional()
+        .unwrap_or(None)
+        .unwrap_or(false)
+    };
+    let existing_ledger: i64 = if table_exists("integrity_ledger") {
+        conn.query_row("SELECT COUNT(*) FROM integrity_ledger", [], |r| r.get(0))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let existing_heads: i64 = if table_exists("integrity_heads") {
+        conn.query_row("SELECT COUNT(*) FROM integrity_heads", [], |r| r.get(0))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let existing_v2_mig: i64 = if table_exists("schema_migrations") {
+        conn.query_row(
+            "SELECT COUNT(*) FROM schema_migrations WHERE version >= 2",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    } else {
+        0
+    };
+    let anchor_exists = anchor_path(data_dir).exists();
+
+    if existing_ledger > 0 || existing_heads > 0 || existing_v2_mig > 0 || anchor_exists {
+        return Err(anyhow!(
+            "Refusing to run genesis_seal migration: integrity metadata already exists (ledger={existing_ledger}, heads={existing_heads}, v2_mig={existing_v2_mig}, anchor={anchor_exists}). Possible PRAGMA user_version downgrade or stale anchor after DB wipe! Inspect with `kiroku verify`, remove stale `.integrity_heads.json` if starting fresh intentionally, or restore from backups/pre-migration/."
+        ));
+    }
+
+    if !allow_keyed_genesis && key.map(|k| !k.is_empty()).unwrap_or(false) {
+        let mut has_data = false;
+        for tbl in [
+            "core_memory",
+            "episodes",
+            "chapters",
+            "facts",
+            "agents",
+            "amendment_history",
+            "raw_index",
+        ] {
+            if table_exists(tbl) {
+                let cnt: i64 = conn
+                    .query_row(&format!("SELECT COUNT(*) FROM {tbl}"), [], |r| r.get(0))
+                    .unwrap_or(0);
+                if cnt > 0 {
+                    has_data = true;
+                    break;
+                }
+            }
+        }
+        if has_data {
+            return Err(anyhow!(
+                "Refusing automatic keyed genesis_seal on non-empty pre-v2 store (protects against PRAGMA user_version=1 downgrade replay). Run `kiroku verify --reseal --force-rebuild-chain --reason \"initial keyed seal\"` explicitly to authorize the initial keyed seal."
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// First-time v1 -> v2 genesis seal. Refuses to launder forged rows if `integrity_ledger`,
 /// `integrity_heads`, `.integrity_heads.json`, or a v2+ `schema_migrations` record already exists
 /// (blocking the `PRAGMA user_version = 1` replay attack!).
@@ -2314,38 +2474,10 @@ pub fn genesis_seal_v1_upgrade(
     recorded_at: &str,
     allow_keyed_genesis: bool,
 ) -> Result<(usize, usize)> {
-    let existing_ledger: i64 =
-        conn.query_row("SELECT COUNT(*) FROM integrity_ledger", [], |r| r.get(0))?;
-    let existing_heads: i64 =
-        conn.query_row("SELECT COUNT(*) FROM integrity_heads", [], |r| r.get(0))?;
-    let existing_v2_mig: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM schema_migrations WHERE version >= 2",
-        [],
-        |r| r.get(0),
-    )?;
-    // ANY pre-existing anchor file (populated, empty, raw-only, or corrupt) blocks genesis replay!
-    let anchor_exists = anchor_path(data_dir).exists();
-
-    if existing_ledger > 0 || existing_heads > 0 || existing_v2_mig > 0 || anchor_exists {
-        return Err(anyhow!(
-            "Refusing to run genesis_seal migration: integrity metadata already exists (ledger={existing_ledger}, heads={existing_heads}, v2_mig={existing_v2_mig}, anchor={anchor_exists}). Possible PRAGMA user_version downgrade attack! Inspect with `kiroku verify` or restore from backups/pre-migration/."
-        ));
-    }
+    check_genesis_seal_preconditions(conn, data_dir, key, allow_keyed_genesis)?;
 
     let live = snapshot_live_semantic_items(conn, None)?;
     let existing_raw: i64 = conn.query_row("SELECT COUNT(*) FROM raw_index", [], |r| r.get(0))?;
-    // Block automatic keyed genesis on any non-empty pre-v2 DB (unless explicitly invoked by a
-    // verified `kiroku restore`) so wiping ledger/heads/anchor + setting `PRAGMA user_version=1`
-    // can NEVER trick Kiroku into HMAC-signing forged content!
-    if !allow_keyed_genesis
-        && key.map(|k| !k.is_empty()).unwrap_or(false)
-        && (!live.is_empty() || existing_raw > 0)
-    {
-        return Err(anyhow!(
-            "Refusing automatic keyed genesis_seal on non-empty pre-v2 store (protects against PRAGMA user_version=1 downgrade replay). Upgrade unkeyed first, or run `kiroku verify --reseal --force-rebuild-chain --reason \"initial keyed seal\"` explicitly."
-        ));
-    }
-
     let mut semantic_sealed = 0usize;
     for row in live {
         append_ledger_entry_with_snapshot(
@@ -2399,6 +2531,9 @@ pub fn genesis_seal_v1_upgrade(
             upd.execute(params![d, id])?;
         }
     }
+    if existing_raw > 0 {
+        seal_raw_index_snapshot(conn, key, "genesis_seal", "", recorded_at)?;
+    }
 
     Ok((semantic_sealed, raw_sealed))
 }
@@ -2420,13 +2555,21 @@ pub fn acknowledge_integrity(
     let max_reseal_seq: i64 = tx
         .query_row(
             "SELECT COALESCE(MAX(seq), 0) FROM integrity_ledger
-             WHERE scope IN (?1, 'group') AND action IN (
+             WHERE action IN (
                 'manual_reseal', 'manual_reseal_deleted', 'manual_reseal_raw_deleted',
                 'manual_reseal_rollback', 'manual_restore', 'manual_chain_rebuild'
              )",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let existing_ack_seq: i64 = tx
+        .query_row(
+            "SELECT ack_seq FROM integrity_acks WHERE agent_id = ?1",
             params![agent_id],
             |r| r.get(0),
         )
+        .optional()?
         .unwrap_or(0);
     let max_ledger_seq: i64 = tx
         .query_row(
@@ -2446,6 +2589,19 @@ pub fn acknowledge_integrity(
         Some(s) => s,
         None => max_reseal_seq,
     };
+
+    // Avoid appending a no-op `integrity_ack` ledger row when there is nothing new to acknowledge!
+    if up_to_seq.is_none() && target_seq <= existing_ack_seq {
+        return Ok(json!({
+            "acknowledged": true,
+            "unchanged": true,
+            "agent_id": agent_id,
+            "ack_seq": existing_ack_seq,
+            "latest_reseal_seq": max_reseal_seq,
+            "ack_at": ack_at,
+            "note": note.trim(),
+        }));
+    }
 
     let detail = json!({
         "ack_seq": target_seq,
@@ -2528,14 +2684,14 @@ pub fn verify_integrity_for_agent(
     // If a concurrent process committed the very first write on a fresh DB in the microsecond
     // window before `.integrity_heads.json` was renamed from its initial `heads: {}` state,
     // retry ONCE cleanly outside the savepoint so the fresh anchor & WAL snapshot stay linearizable.
-    for attempt in 0..2 {
+    for attempt in 0..5 {
         conn.execute_batch("SAVEPOINT kiroku_verify_snap")?;
         let res =
             verify_integrity_inner(conn, data_dir, key, scopes_filter, include_raw, ack_agent);
         let _ = conn.execute_batch("RELEASE SAVEPOINT kiroku_verify_snap");
         match res {
             Ok(v)
-                if attempt == 0
+                if attempt < 4
                     && v["anomalies"]
                         .as_array()
                         .map(|a| {
@@ -2548,7 +2704,7 @@ pub fn verify_integrity_for_agent(
                         })
                         .unwrap_or(false) =>
             {
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                std::thread::sleep(std::time::Duration::from_millis(15));
                 continue;
             }
             other => return other,
@@ -2587,6 +2743,7 @@ fn verify_integrity_inner(
     //    Also track chain-verified `ack_seq` per agent and latest `snapshot_gz` per live item!
     let mut expected_live: HashMap<(String, String, String), (String, Option<Vec<u8>>)> =
         HashMap::new();
+    let mut expected_raw_state: Option<(i64, String)> = None;
     let mut computed_heads: BTreeMap<String, (i64, String, String, String)> = BTreeMap::new();
     let mut scope_prev: HashMap<String, String> = HashMap::new();
     let mut scope_seen_hmac: HashMap<String, bool> = HashMap::new();
@@ -2707,6 +2864,7 @@ fn verify_integrity_inner(
                 }));
             }
             match compute_chain_hash(
+                seq,
                 &algo,
                 &row_kfp,
                 key,
@@ -2752,6 +2910,15 @@ fn verify_integrity_inner(
 
             if action == "manual_reseal_deleted" {
                 expected_live.remove(&(scope, item_type, item_id));
+            } else if scope == RAW_SCOPE && item_type == "raw_state" {
+                if let Ok(dv) = serde_json::from_str::<Value>(&detail_json)
+                    && let (Some(rc), Some(rx)) = (
+                        dv.get("raw_count").and_then(Value::as_i64),
+                        dv.get("raw_xor").and_then(Value::as_str),
+                    )
+                {
+                    expected_raw_state = Some((rc, rx.to_string()));
+                }
             } else if item_type != "ledger_checkpoint" {
                 expected_live.insert((scope, item_type, item_id), (content_sha, snap_gz));
             }
@@ -2812,22 +2979,45 @@ fn verify_integrity_inner(
         }
     }
 
-    // 2. Compare computed ledger heads against `integrity_heads` table and external `.integrity_heads.json`
+    // 2. Compare computed ledger heads against `integrity_heads` table and external `.integrity_heads.json`,
+    //    and verify in-DB transactional `raw_index` state accumulator inside the SAME WAL snapshot!
     let db_heads = read_db_heads(conn)?;
     let cur_raw_count: i64 = conn
         .query_row("SELECT COUNT(*) FROM raw_index", [], |r| r.get(0))
         .unwrap_or(0);
+    let check_raw_scope = scopes_filter.map(|f| f.contains(RAW_SCOPE)).unwrap_or(true);
+    if check_raw_scope && (expected_raw_state.is_some() || cur_raw_count > 0) {
+        let (exp_cnt, exp_xor) = expected_raw_state
+            .clone()
+            .unwrap_or_else(|| (0, GENESIS_PREV_HASH.to_string()));
+        if cur_raw_count < exp_cnt {
+            anomalies.push(json!({
+                "kind": "raw_index_rows_deleted",
+                "scope": RAW_SCOPE,
+                "item_type": "raw_index",
+                "detail": format!(
+                    "raw_index row count dropped from {} (sealed raw_state) to {} — {} raw turn(s) deleted out-of-band",
+                    exp_cnt,
+                    cur_raw_count,
+                    exp_cnt - cur_raw_count
+                ),
+            }));
+        }
+        let cur_raw_xor = compute_raw_index_set_xor(conn)?;
+        if cur_raw_xor != exp_xor {
+            anomalies.push(json!({
+                "kind": "raw_index_set_mismatch",
+                "scope": RAW_SCOPE,
+                "item_type": "raw_index",
+                "detail": "raw_index set accumulator disagrees with sealed raw_state ledger entry (raw turns deleted, inserted, or altered out-of-band)",
+            }));
+        }
+    }
     let anchor = match initial_anchor_load {
         AnchorLoad::Loaded(anc) => {
             if has_key {
                 let k = key.unwrap();
-                let expected_mac = compute_anchor_mac(
-                    k,
-                    &anc.heads,
-                    anc.raw_index_count,
-                    &anc.raw_index_set_xor,
-                    &active_kfp,
-                );
+                let expected_mac = compute_anchor_mac(k, &anc.heads, &active_kfp);
                 if anc.anchor_mac.is_empty() || anc.anchor_mac != expected_mac {
                     anomalies.push(json!({
                         "kind": "anchor_mac_mismatch",
@@ -2847,30 +3037,6 @@ fn verify_integrity_inner(
                     "scope": "anchor",
                     "detail": format!(".integrity_heads.json has empty heads while integrity_ledger is non-empty ({tag})"),
                 }));
-            }
-            if anc.raw_index_count > 0 && cur_raw_count < anc.raw_index_count {
-                anomalies.push(json!({
-                    "kind": "raw_index_rows_deleted",
-                    "scope": "group",
-                    "item_type": "raw_index",
-                    "detail": format!(
-                        "raw_index row count dropped from {} (anchored high-water mark) to {} — {} raw turn(s) deleted out-of-band",
-                        anc.raw_index_count,
-                        cur_raw_count,
-                        anc.raw_index_count - cur_raw_count
-                    ),
-                }));
-            }
-            if !anc.raw_index_set_xor.is_empty() {
-                let cur_raw_xor = compute_raw_index_set_xor(conn)?;
-                if cur_raw_xor != anc.raw_index_set_xor {
-                    anomalies.push(json!({
-                        "kind": "raw_index_set_mismatch",
-                        "scope": "group",
-                        "item_type": "raw_index",
-                        "detail": "raw_index set accumulator disagrees with anchored digest (raw turns deleted, inserted, or altered out-of-band)",
-                    }));
-                }
             }
             Some(anc)
         }
@@ -3634,11 +3800,27 @@ pub fn verify_single_item(
         };
     }
 
-    let expected: Option<(String, String, String)> = conn
+    // Authenticate the latest ledger row's full `chain_hash` (including MAC when keyed!) so
+    // editing both the data row AND its ledger `content_sha256` can NEVER return `"verified"`!
+    let expected: Option<(i64, String, String, String, String, String, String, String, String, String)> = conn
         .query_row(
-            "SELECT content_sha256, algo, key_fp FROM integrity_ledger WHERE item_type = ?1 AND item_id = ?2 ORDER BY seq DESC LIMIT 1",
+            "SELECT seq, scope, action, content_sha256, algo, key_fp, prev_chain_hash, chain_hash, detail_json, recorded_at
+             FROM integrity_ledger WHERE item_type = ?1 AND item_id = ?2 ORDER BY seq DESC LIMIT 1",
             params![item_type, item_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2).unwrap_or_default())),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get::<_, String>(5).unwrap_or_default(),
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get::<_, String>(8).unwrap_or_default(),
+                    r.get(9)?,
+                ))
+            },
         )
         .optional()?;
 
@@ -3795,7 +3977,21 @@ pub fn verify_single_item(
     let active_kfp = key_fingerprint(key);
 
     match (expected, actual) {
-        (Some((exp, algo, kfp)), Some(act)) => {
+        (
+            Some((
+                seq,
+                scope,
+                action,
+                exp,
+                algo,
+                kfp,
+                prev_hash,
+                stored_chain,
+                detail_json,
+                rec_at,
+            )),
+            Some(act),
+        ) => {
             if has_key && algo != ALGO_HMAC_SHA256 {
                 return Ok((
                     "algo_downgrade_detected".into(),
@@ -3811,6 +4007,43 @@ pub fn verify_single_item(
                         "{item_type} `{item_id}` was sealed under a different KIROKU_INTEGRITY_KEY"
                     )),
                 ));
+            }
+            match compute_chain_hash(
+                seq,
+                &algo,
+                &kfp,
+                key,
+                &prev_hash,
+                &scope,
+                item_type,
+                item_id,
+                &action,
+                &exp,
+                &detail_json,
+                &rec_at,
+            ) {
+                Ok(expected_chain) if expected_chain != stored_chain => {
+                    let kind = if algo == ALGO_HMAC_SHA256 {
+                        "hmac_chain_mismatch"
+                    } else {
+                        "chain_hash_mismatch"
+                    };
+                    return Ok((
+                        kind.into(),
+                        Some(format!(
+                            "{item_type} `{item_id}` ledger chain_hash failed authentication (possible ledger tamper or wrong KIROKU_INTEGRITY_KEY)"
+                        )),
+                    ));
+                }
+                Err(e) => {
+                    return Ok((
+                        "hmac_key_missing".into(),
+                        Some(format!(
+                            "{item_type} `{item_id}` requires KIROKU_INTEGRITY_KEY: {e}"
+                        )),
+                    ));
+                }
+                Ok(_) => {}
             }
             if exp == act {
                 Ok(("verified".into(), None))
@@ -3918,13 +4151,7 @@ pub fn reseal_integrity(
             }
             AnchorLoad::Loaded(anc) => {
                 if has_key {
-                    let expected_mac = compute_anchor_mac(
-                        key.unwrap(),
-                        &anc.heads,
-                        anc.raw_index_count,
-                        &anc.raw_index_set_xor,
-                        &kfp_check,
-                    );
+                    let expected_mac = compute_anchor_mac(key.unwrap(), &anc.heads, &kfp_check);
                     if anc.anchor_mac.is_empty() || anc.anchor_mac != expected_mac {
                         return Err(anyhow!(
                             "Refusing scoped reseal while .integrity_heads.json fails HMAC authentication — run a global `kiroku verify --reseal` instead."
@@ -3947,10 +4174,11 @@ pub fn reseal_integrity(
             }
         }
     }
-    let anchored_raw_count = match &anchor_before {
-        AnchorLoad::Loaded(a) => a.raw_index_count,
-        _ => 0,
-    };
+    let prev_raw_state = read_latest_raw_state(&tx)?;
+    let sealed_raw_count_before = prev_raw_state.map(|(c, _)| c).unwrap_or(0);
+    let sealed_raw_xor_before = prev_raw_state
+        .map(|(_, x)| hex_encode_32(&x))
+        .unwrap_or_else(|| GENESIS_PREV_HASH.to_string());
 
     if force_rebuild_chain {
         if let Some(filter) = scopes_filter {
@@ -4023,6 +4251,29 @@ pub fn reseal_integrity(
             let mut upd = tx.prepare("UPDATE raw_index SET content_sha256 = ?1 WHERE id = ?2")?;
             for (id, d) in raw_updates {
                 upd.execute(params![d, id])?;
+            }
+        }
+        if scopes_filter.is_none() {
+            let cur_raw: i64 = tx
+                .query_row("SELECT COUNT(*) FROM raw_index", [], |r| r.get(0))
+                .unwrap_or(0);
+            if cur_raw > 0 {
+                seal_raw_index_snapshot(&tx, key, "manual_chain_rebuild", reason, recorded_at)?;
+            } else if rebuilt_items == 0 {
+                let ck_sha =
+                    sha256_hex(&canonical_bytes(&["empty_rebuild:v2", reason, recorded_at]));
+                append_ledger_entry_with_snapshot(
+                    &tx,
+                    key,
+                    "group",
+                    "ledger_checkpoint",
+                    "chain_rebuild",
+                    "manual_chain_rebuild",
+                    &ck_sha,
+                    recorded_at,
+                    None,
+                    &detail,
+                )?;
             }
         }
         tx.commit()?;
@@ -4251,8 +4502,8 @@ pub fn reseal_integrity(
         }
     }
 
-    // Also reseal any tampered/unsealed raw_index rows and ALWAYS record a checkpoint when raw_resealed > 0!
-    let mut raw_updates: Vec<(String, String)> = Vec::new();
+    // Also reseal any tampered/unsealed raw_index rows and update in-DB `raw_state` atomically!
+    let mut raw_updates: Vec<(String, String, String)> = Vec::new();
     {
         let mut stmt = tx.prepare(
             "SELECT id, conversation_id, step_index, role, occurred_at, author_agent, model_name,
@@ -4281,16 +4532,22 @@ pub fn reseal_integrity(
                     key, &id, &cid, step, &role, &occ, &author, &model, &title, &ws, &content,
                 );
                 if stored != desired {
-                    raw_updates.push((id, desired));
+                    raw_updates.push((id, stored, desired));
                 }
             }
         }
     }
     let raw_resealed = raw_updates.len();
+    let mut touched_raw_scope = false;
     if !raw_updates.is_empty() {
         let mut upd = tx.prepare("UPDATE raw_index SET content_sha256 = ?1 WHERE id = ?2")?;
-        for (id, d) in raw_updates {
-            upd.execute(params![d, id])?;
+        let mut raw_xor_delta = [0u8; 32];
+        for (id, old_sha, new_sha) in &raw_updates {
+            upd.execute(params![new_sha, id])?;
+            let old_e = raw_index_set_element_hash(id, old_sha);
+            let new_e = raw_index_set_element_hash(id, new_sha);
+            xor_bytes_in_place(&mut raw_xor_delta, &old_e);
+            xor_bytes_in_place(&mut raw_xor_delta, &new_e);
         }
         let ck_sha = sha256_hex(&canonical_bytes(&[
             "raw_reseal",
@@ -4313,39 +4570,51 @@ pub fn reseal_integrity(
             None,
             &serde_json::to_string(&detail)?,
         )?;
+        // Update `raw_index` scope by exact XOR delta on scoped reseals so editing/resealing one
+        // agent's raw turn clears the raw mismatch cleanly without hiding other raw deletions!
+        if scopes_filter.is_some() {
+            seal_raw_index_delta(&tx, key, 0, raw_xor_delta, "scoped_reseal", recorded_at)?;
+            touched_raw_scope = true;
+        }
     }
 
-    // Record a permanent audit entry if global reseal is acknowledging out-of-band raw_index deletions!
+    // Record a permanent audit entry if global reseal is acknowledging out-of-band raw_index deletions or divergence!
     let cur_raw_count: i64 = tx
         .query_row("SELECT COUNT(*) FROM raw_index", [], |r| r.get(0))
         .unwrap_or(0);
-    if scopes_filter.is_none() && anchored_raw_count > 0 && cur_raw_count < anchored_raw_count {
-        let deleted_raw = anchored_raw_count - cur_raw_count;
-        let ck_sha = sha256_hex(&canonical_bytes(&[
-            "raw_deleted_reseal",
-            &anchored_raw_count.to_string(),
-            &cur_raw_count.to_string(),
-            reason,
-        ]));
-        let detail = json!({
-            "reason": reason,
-            "anchored_raw_count": anchored_raw_count,
-            "current_raw_count": cur_raw_count,
-            "deleted_raw_turns": deleted_raw,
-        });
-        append_ledger_entry_with_snapshot(
-            &tx,
-            key,
-            "group",
-            "ledger_checkpoint",
-            "raw_index",
-            "manual_reseal_raw_deleted",
-            &ck_sha,
-            recorded_at,
-            None,
-            &serde_json::to_string(&detail)?,
-        )?;
-        acknowledged_deletions += deleted_raw as usize;
+    let cur_raw_xor_now = compute_raw_index_set_xor(&tx)?;
+    let raw_set_diverged = (cur_raw_count > 0 || prev_raw_state.is_some())
+        && (cur_raw_count != sealed_raw_count_before || cur_raw_xor_now != sealed_raw_xor_before);
+    if scopes_filter.is_none() && (raw_set_diverged || raw_resealed > 0) {
+        if sealed_raw_count_before > 0 && cur_raw_count < sealed_raw_count_before {
+            let deleted_raw = sealed_raw_count_before - cur_raw_count;
+            let ck_sha = sha256_hex(&canonical_bytes(&[
+                "raw_deleted_reseal",
+                &sealed_raw_count_before.to_string(),
+                &cur_raw_count.to_string(),
+                reason,
+            ]));
+            let detail = json!({
+                "reason": reason,
+                "anchored_raw_count": sealed_raw_count_before,
+                "current_raw_count": cur_raw_count,
+                "deleted_raw_turns": deleted_raw,
+            });
+            append_ledger_entry_with_snapshot(
+                &tx,
+                key,
+                "group",
+                "ledger_checkpoint",
+                "raw_index",
+                "manual_reseal_raw_deleted",
+                &ck_sha,
+                recorded_at,
+                None,
+                &serde_json::to_string(&detail)?,
+            )?;
+            acknowledged_deletions += deleted_raw as usize;
+        }
+        seal_raw_index_snapshot(&tx, key, "manual_reseal", reason, recorded_at)?;
     }
 
     // Record a permanent `manual_reseal_rollback` checkpoint for any scope where reseal is
@@ -4356,19 +4625,10 @@ pub fn reseal_integrity(
             AnchorLoad::Loaded(anc) => {
                 let mut recorded_rollback = false;
                 let anchor_mac_invalid = has_key && {
-                    let expected = compute_anchor_mac(
-                        key.unwrap(),
-                        &anc.heads,
-                        anc.raw_index_count,
-                        &anc.raw_index_set_xor,
-                        &kfp_check,
-                    );
+                    let expected = compute_anchor_mac(key.unwrap(), &anc.heads, &kfp_check);
                     anc.anchor_mac.is_empty() || anc.anchor_mac != expected
                 };
                 let anchor_blanked = anc.heads.is_empty() && !db_heads_now.is_empty();
-                let cur_raw_xor_now = compute_raw_index_set_xor(&tx)?;
-                let raw_set_diverged =
-                    !anc.raw_index_set_xor.is_empty() && cur_raw_xor_now != anc.raw_index_set_xor;
 
                 for (sc, anc_rec) in &anc.heads {
                     if let Some(f) = scopes_filter
@@ -4416,7 +4676,7 @@ pub fn reseal_integrity(
                 }
                 if scopes_filter.is_none()
                     && !recorded_rollback
-                    && (anchor_mac_invalid || anchor_blanked || raw_set_diverged)
+                    && (anchor_mac_invalid || anchor_blanked)
                 {
                     let ck_sha = sha256_hex(&canonical_bytes(&[
                         "anchor_recovery_reseal:v2",
@@ -4429,7 +4689,6 @@ pub fn reseal_integrity(
                         "db_seq": 0,
                         "anchor_mac_invalid": anchor_mac_invalid,
                         "anchor_blanked": anchor_blanked,
-                        "raw_set_diverged": raw_set_diverged,
                     });
                     append_ledger_entry_with_snapshot(
                         &tx,
@@ -4474,9 +4733,14 @@ pub fn reseal_integrity(
     }
 
     tx.commit()?;
-    let anchor_reset = match scopes_filter {
-        Some(f) => AnchorReset::Scopes(f),
-        None => AnchorReset::All,
+    let mut expanded_scopes: BTreeSet<String> = scopes_filter.cloned().unwrap_or_default();
+    if touched_raw_scope {
+        expanded_scopes.insert(RAW_SCOPE.to_string());
+    }
+    let anchor_reset = if scopes_filter.is_some() {
+        AnchorReset::Scopes(&expanded_scopes)
+    } else {
+        AnchorReset::All
     };
     sync_anchor_file(conn, data_dir, key, anchor_reset)?;
 

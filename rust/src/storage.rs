@@ -608,16 +608,26 @@ impl ChronicleStore {
     }
 
     pub fn open(config: ChronicleConfig) -> Result<Self> {
-        Self::open_internal(config, false)
+        Self::open_internal(config, false, true)
     }
 
-    /// Open a store right after a verified `kiroku restore` swap, allowing a pre-v2 (schema v1)
-    /// backup to be genesis-sealed under the active HMAC key cleanly.
+    /// Open a store inside `run_daemon` (which already holds `.restore.lock` SH + `.daemon.lock` EX).
+    pub fn open_for_daemon(config: ChronicleConfig) -> Result<Self> {
+        Self::open_internal(config, false, false)
+    }
+
+    /// Open a store right after a verified `kiroku restore` swap, or explicit CLI
+    /// `kiroku verify --reseal --force-rebuild-chain`, allowing a pre-v2 (schema v1) store
+    /// to be genesis-sealed under the active HMAC key cleanly.
     pub fn open_for_verified_restore(config: ChronicleConfig) -> Result<Self> {
-        Self::open_internal(config, true)
+        Self::open_internal(config, true, false)
     }
 
-    fn open_internal(config: ChronicleConfig, allow_keyed_genesis: bool) -> Result<Self> {
+    fn open_internal(
+        config: ChronicleConfig,
+        allow_keyed_genesis: bool,
+        lock_and_stop_daemon_on_migrate: bool,
+    ) -> Result<Self> {
         if let Some(ref key_err) = config.integrity_key_error {
             return Err(anyhow!(
                 "{key_err} (failing closed rather than downgrading to unkeyed sha256)"
@@ -652,22 +662,47 @@ impl ChronicleStore {
             ));
         }
 
-        // Non-destructive safety invariant: ALWAYS create a SHA-256-verified rollback snapshot
-        // BEFORE applying any schema migration to an existing database.
+        // Non-destructive safety invariant:
+        // 1. Before migrating any existing DB, serialize on `.restore.lock` (EX) and stop any
+        //    running older daemon so an old daemon can never write unsealed rows after migration!
+        // 2. Re-read `PRAGMA user_version` under the lock so concurrent first-opens never collide.
+        // 3. Validate genesis preconditions BEFORE creating a pre-migration backup (no backup spam!).
+        // 4. Create a SHA-256-verified rollback snapshot BEFORE modifying any schema.
         let mut pre_backup_str = String::new();
+        let mut _mig_lock: Option<crate::daemon::FileLock> = None;
+        let mut db_ver = db_ver;
         if existing_tables > 0 && db_ver < CURRENT_SCHEMA_VERSION {
-            let bk_dir = crate::backup::create_pre_migration_backup(
-                &config,
-                db_ver,
-                CURRENT_SCHEMA_VERSION,
-            )
-            .with_context(|| {
-                format!(
-                    "Refusing to migrate DB from schema v{db_ver} to v{CURRENT_SCHEMA_VERSION}: \
-                     automatic pre-migration rollback backup failed"
+            if lock_and_stop_daemon_on_migrate {
+                _mig_lock = Some(crate::daemon::FileLock::acquire_exclusive(
+                    &crate::daemon::restore_lock_path(&config.data_dir),
+                )?);
+                let _ =
+                    crate::daemon::stop_daemon_if_running(&config.socket_path, &config.data_dir);
+                // Re-read version after acquiring migration lock in case a peer just finished migrating!
+                db_ver = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            }
+            if db_ver < CURRENT_SCHEMA_VERSION {
+                if db_ver < 2 {
+                    crate::integrity::check_genesis_seal_preconditions(
+                        &conn,
+                        &config.data_dir,
+                        config.integrity_key.as_deref(),
+                        allow_keyed_genesis,
+                    )?;
+                }
+                let bk_dir = crate::backup::create_pre_migration_backup(
+                    &config,
+                    db_ver,
+                    CURRENT_SCHEMA_VERSION,
                 )
-            })?;
-            pre_backup_str = bk_dir.to_string_lossy().to_string();
+                .with_context(|| {
+                    format!(
+                        "Refusing to migrate DB from schema v{db_ver} to v{CURRENT_SCHEMA_VERSION}: \
+                         automatic pre-migration rollback backup failed"
+                    )
+                })?;
+                pre_backup_str = bk_dir.to_string_lossy().to_string();
+            }
         }
 
         Self::apply_versioned_migrations(
@@ -778,6 +813,7 @@ impl ChronicleStore {
             let mut set = BTreeSet::new();
             set.insert(a.clone());
             set.insert(GROUP_SCOPE.to_string());
+            set.insert(crate::integrity::RAW_SCOPE.to_string());
             set
         });
         let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
@@ -2864,6 +2900,14 @@ impl ChronicleStore {
                     tx.execute_batch(
                         "DELETE FROM raw_index_fts; INSERT INTO raw_index_fts(id, thread_title, content, local_date, role) SELECT id, thread_title, content, local_date, role FROM raw_index;",
                     )?;
+                    crate::integrity::seal_raw_index_delta(
+                        &tx,
+                        self.integrity_key(),
+                        -(total_rows as i64),
+                        xor_delta,
+                        "purge",
+                        &now_utc_iso(),
+                    )?;
                 }
                 tx.commit()?;
                 if total_rows > 0 {
@@ -2871,10 +2915,7 @@ impl ChronicleStore {
                         &conn,
                         &self.config.data_dir,
                         self.integrity_key(),
-                        crate::integrity::AnchorReset::RawIndexDelta {
-                            count_delta: -(total_rows as i64),
-                            xor_delta,
-                        },
+                        crate::integrity::AnchorReset::None,
                     );
                 }
                 (purged_convs, total_rows)
@@ -3095,15 +3136,20 @@ impl ChronicleStore {
                         "DELETE FROM raw_index_fts; INSERT INTO raw_index_fts(id, thread_title, content, local_date, role) SELECT id, thread_title, content, local_date, role FROM raw_index;",
                     )?;
                 }
+                crate::integrity::seal_raw_index_delta(
+                    &tx,
+                    self.integrity_key(),
+                    raw_count_delta,
+                    raw_xor_delta,
+                    "index",
+                    &now_utc_iso(),
+                )?;
                 tx.commit()?;
                 let _ = crate::integrity::sync_anchor_file(
                     &conn,
                     &self.config.data_dir,
                     self.integrity_key(),
-                    crate::integrity::AnchorReset::RawIndexDelta {
-                        count_delta: raw_count_delta,
-                        xor_delta: raw_xor_delta,
-                    },
+                    crate::integrity::AnchorReset::None,
                 );
             }
         }
@@ -3411,14 +3457,13 @@ impl ChronicleStore {
         let update_notice = crate::setup::read_cached_update(&self.config)
             .filter(|u| u["update_available"].as_bool().unwrap_or(false));
 
-        let mut int_scopes = BTreeSet::new();
-        int_scopes.insert(caller.clone());
-        int_scopes.insert(GROUP_SCOPE.to_string());
+        // Verify ALL semantic scopes + in-DB `raw_index` state inside one WAL snapshot so an agent
+        // never boots `integrity=ok` while a sibling's group-visible episode in `## CREW` was altered!
         let integrity_report = crate::integrity::verify_integrity_for_agent(
             &conn,
             &self.config.data_dir,
             self.integrity_key(),
-            Some(&int_scopes),
+            None,
             false,
             Some(&caller),
         )
@@ -5937,8 +5982,36 @@ impl ChronicleStore {
                 .to_string(),
         };
         let now = now_utc_iso();
-        let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
-        let created_agent = Self::ensure_agent_exists(&conn, &agent_id, self.integrity_key())?;
+        let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+        let (created_agent, stored) = {
+            let tx = conn.transaction()?;
+            let created = Self::ensure_agent_exists(&tx, &agent_id, self.integrity_key())?;
+            tx.execute(
+                r#"
+                INSERT INTO consolidation_state(agent_id, last_reviewed_at, updated_at, notes)
+                VALUES (?1, ?2, ?3, ?4)
+                ON CONFLICT(agent_id) DO UPDATE SET
+                    last_reviewed_at = CASE
+                        WHEN excluded.last_reviewed_at > consolidation_state.last_reviewed_at
+                        THEN excluded.last_reviewed_at
+                        ELSE consolidation_state.last_reviewed_at
+                    END,
+                    updated_at = excluded.updated_at,
+                    notes = CASE
+                        WHEN excluded.notes != '' THEN excluded.notes
+                        ELSE consolidation_state.notes
+                    END
+                "#,
+                params![agent_id, reviewed_at, now, notes.trim()],
+            )?;
+            let st: String = tx.query_row(
+                "SELECT last_reviewed_at FROM consolidation_state WHERE agent_id = ?1",
+                params![agent_id],
+                |r| r.get(0),
+            )?;
+            tx.commit()?;
+            (created, st)
+        };
         if created_agent {
             let _ = crate::integrity::sync_anchor_file(
                 &conn,
@@ -5947,29 +6020,6 @@ impl ChronicleStore {
                 crate::integrity::AnchorReset::None,
             );
         }
-        conn.execute(
-            r#"
-            INSERT INTO consolidation_state(agent_id, last_reviewed_at, updated_at, notes)
-            VALUES (?1, ?2, ?3, ?4)
-            ON CONFLICT(agent_id) DO UPDATE SET
-                last_reviewed_at = CASE
-                    WHEN excluded.last_reviewed_at > consolidation_state.last_reviewed_at
-                    THEN excluded.last_reviewed_at
-                    ELSE consolidation_state.last_reviewed_at
-                END,
-                updated_at = excluded.updated_at,
-                notes = CASE
-                    WHEN excluded.notes != '' THEN excluded.notes
-                    ELSE consolidation_state.notes
-                END
-            "#,
-            params![agent_id, reviewed_at, now, notes.trim()],
-        )?;
-        let stored: String = conn.query_row(
-            "SELECT last_reviewed_at FROM consolidation_state WHERE agent_id = ?1",
-            params![agent_id],
-            |r| r.get(0),
-        )?;
         Ok(json!({
             "agent_id": agent_id,
             "last_reviewed_at": stored,

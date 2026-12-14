@@ -402,7 +402,12 @@ fn main() -> Result<()> {
             force_rebuild_chain,
             reason,
         } => {
-            let store = ChronicleStore::open(cfg)?;
+            let store = if reseal && force_rebuild_chain {
+                // Explicit operator-authorized rebuild allows initial keyed genesis on a pre-v2 store!
+                ChronicleStore::open_for_verified_restore(cfg)?
+            } else {
+                ChronicleStore::open(cfg)?
+            };
             if reseal {
                 let res = store.reseal_integrity(agent.as_deref(), &reason, force_rebuild_chain)?;
                 println!("{}", serde_json::to_string_pretty(&res)?);

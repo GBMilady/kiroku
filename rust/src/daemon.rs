@@ -316,7 +316,7 @@ mod platform {
 
         let db_path = config.db_path();
         let cfg_for_bg = config.clone();
-        let store = Arc::new(ChronicleStore::open(config)?);
+        let store = Arc::new(ChronicleStore::open_for_daemon(config)?);
         let initial_inode = db_file_inode(&db_path);
 
         let listener = UnixListener::bind(&sock)
@@ -675,12 +675,20 @@ mod platform {
         let my_sig = binary_build_signature_for_key(config.integrity_key.as_deref());
 
         if let Ok(mut s) = UnixStream::connect(sock) {
-            // Verify daemon binary signature + health; auto-rotate if daemon is from an older build or unhealthy!
+            // Verify daemon binary signature + health.
+            // "Newer wins": an older client shim NEVER kills a newer running daemon (stops stale-shim
+            // ping-pong loops during in-place upgrades!).
+            let my_ver = env!("CARGO_PKG_VERSION");
             match query_daemon_version(&mut s) {
-                Some((ref sig, true)) if sig == &my_sig => {
-                    let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
-                    let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
-                    return Ok(s);
+                Some((ref sig, true)) => {
+                    let daemon_ver = sig.split(':').next().unwrap_or("");
+                    if sig == &my_sig || crate::setup::is_newer_version(daemon_ver, my_ver) {
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
+                        let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
+                        return Ok(s);
+                    }
+                    drop(s);
+                    let _ = stop_daemon_if_running(sock, &config.data_dir);
                 }
                 _ => {
                     drop(s);
@@ -721,14 +729,15 @@ mod platform {
 
         let _child = cmd.spawn().context("failed to spawn kiroku daemon")?;
 
-        // Wait up to 3 seconds (in 10 ms increments) for socket readiness
-        for _ in 0..300 {
+        // Wait up to 45 seconds (in 25 ms increments) for socket readiness so first-time migrations
+        // on large 500 MB+ v1 stores never time out while fast boots still connect in ~25 ms!
+        for _ in 0..1800 {
             if let Ok(s) = UnixStream::connect(sock) {
                 let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
                 let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
                 return Ok(s);
             }
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(25));
         }
         anyhow::bail!("timed out waiting for daemon socket {}", sock.display())
     }
@@ -1115,7 +1124,7 @@ mod platform {
         let pid_path = sock.with_extension("pid");
         let hb_path = daemon_heartbeat_path(&sock);
         let cfg_for_bg = config.clone();
-        let store = Arc::new(ChronicleStore::open(config)?);
+        let store = Arc::new(ChronicleStore::open_for_daemon(config)?);
 
         let pid_str = std::process::id().to_string();
         let _ = fs::write(&pid_path, &pid_str);
