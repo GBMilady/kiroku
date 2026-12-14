@@ -10,7 +10,7 @@ Before changing any files on the user's machine, ask these four short questions:
 
 1. **Install method:** Prebuilt GitHub Release binary (fastest on macOS/Linux/Windows), build from source (`cargo build --release`), or Docker (`docker compose`)?
 2. **Memory topology:**
-   - **Multi-Lineage Mode (Recommended)** — each model family keeps its own voice-isolated `self_core` and attributed first-person episodes while sharing neutral `group_core` and cross-lineage history.
+   - **Multi-Lineage Mode (Recommended)** — each lineage keeps its own voice-isolated `self_core` and attributed first-person episodes while sharing neutral `group_core` and cross-lineage history.
    - **Single-Agent Mode** — one unified lineage (`default` or a custom name) if the user only uses one model or prefers a single shared voice.
 3. **Harnesses to connect:** Which coding harnesses or orchestrators do they use? (e.g., **T3 Code**, **Herdr**, Claude Code, Antigravity, Codex, OpenCode, Pi / Oh My Pi (`omp`), **Grok Build** IDE/CLI (formerly Cursor)).
 4. **Embeddings, watcher cadence & history backfill:**
@@ -149,7 +149,7 @@ When using **T3 Code** to run multiple providers/harnesses side by side (Antigra
    - **Grok CLI:** `~/.grok/config.toml` (`[mcp_servers.kiroku]`)
 2. **Set each harness's default `KIROKU_AGENT_ID`** to its primary lineage (`neon`, `opus`, `codex`, `grok`, etc.).
 3. **Add the Multi-Model Lineage Guard (CRITICAL):**
-   Some harnesses share one MCP config across multiple models (for example, Claude Code switching between `opus`, `sonnet`, and `haiku`, or Antigravity switching between Gemini `neon`/`argon`/`hydrogen` and Claude models). In those harnesses' global instruction files (`~/.claude/CLAUDE.md`, `~/.gemini/GEMINI.md`, `~/.config/opencode/AGENTS.md`, `~/.grok/AGENTS.md`, `~/.codex/AGENTS.md`), include a rule telling each model to check its own model ID and pass explicit `agent_id` / `author_agent` / `scope` on every `kiroku_*` tool call so no model ever boots into or overwrites a sibling lineage's `self_core`.
+   Some harnesses share one MCP config across multiple models (for example, Claude Code switching between `opus`, `sonnet`, and `haiku`, or Antigravity switching between Gemini `neon`/`argon`/`hydrogen` and Claude models). In those harnesses' global instruction files (`~/.claude/CLAUDE.md`, `~/.gemini/GEMINI.md`, `~/.config/opencode/AGENTS.md`, `~/.grok/AGENTS.md`, `~/.codex/AGENTS.md`), include a rule telling each agent to check its active model ID and pass the explicit `agent_id` / `author_agent` / `scope` for its lineage on every `kiroku_*` tool call so no agent ever boots into or overwrites a sibling lineage's `self_core`.
 
 ---
 
@@ -162,7 +162,7 @@ When using **T3 Code** to run multiple providers/harnesses side by side (Antigra
 # Autobiographical Memory (`kiroku`)
 
 When the `kiroku` MCP tools are available:
-- **Lineage Guard:** Always pass your own explicit `agent_id` / `author_agent` / `scope` matching your model lineage (e.g., `opus`, `sonnet`, `neon`, `codex`, `grok`) if this harness can run multiple models.
+- **Lineage Guard:** Always pass your own explicit `agent_id` / `author_agent` / `scope` matching your lineage (e.g., `opus`, `sonnet`, `neon`, `codex`, `grok`) if this harness can run multiple models.
 - **Turn 1 Boot:** Call `kiroku_boot(agent_id="<your_lineage>")` on the first turn of every new conversation before replying.
 - **Recall:** Use `kiroku_search()` or `kiroku_timeline()` for past projects, decisions, and preferences, and `kiroku_read(item_type, item_id, depth=2)` for full unclipped context and causal chains.
 - **Live Hygiene:** Record meaningful milestones via `kiroku_record()` (with `category`, `pinned`, `caused_by`/`linked_to`), supersede or cleanly retire (`retire=true`) facts via `kiroku_fact_set()`, consolidate chapters from underlying episodes via `kiroku_consolidate()`, fix errata via `kiroku_amend()`, check reflection cues via `kiroku_pending()`, and keep `self_core` (your voice: pass both `agent_id` and `scope`) and `group_core` (`scope="group"`, neutral, voice-free) concise via `kiroku_core_update()`. Never store secrets or credentials in memory.
@@ -218,7 +218,7 @@ Inspect current mappings anytime with `kiroku alias list` (or set the fallback d
 # Multi-lineage mode (Recommended): keeps each lineage's history separate
 kiroku backfill-prepare --mode multi-lineage --embed
 
-# OR Single-agent mode: combines all local history for one agent
+# OR Single-agent mode: combines all local history under one lineage
 # kiroku backfill-prepare --mode single --target-agent default --embed
 ```
 
@@ -236,7 +236,7 @@ kiroku import /path/to/export.md --author <lineage> --embed
 
 ### 3. Have Each Lineage Author Its Own History
 
-**Important rule for multi-lineage mode:** Do **not** have one model narrate another model's past. That causes voice bleed and second-hand distortion. Instead:
+**Important rule for multi-lineage mode:** Do **not** have one lineage narrate another lineage's past. That causes voice bleed and second-hand distortion. Instead:
 
 1. **In T3 Code** (recommended): open or delegate one session per lineage using that exact model/provider (`opus`, `sonnet`, `neon`, `astra`, `codex`, `grok`, etc.), and pass it its own `<agent>_backfill.md` brief.
 2. **In Herdr:** spawn one pane per lineage via `hc` (or your Herdr layout) running that lineage's CLI with `KIROKU_AGENT_ID=<agent>`, hand each pane its own `<data_dir>/extracted/backfill_prompts/<agent>_backfill.md` brief, and wait for all panes to complete.

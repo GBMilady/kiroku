@@ -4,7 +4,7 @@
 
 Most AI memory engines treat the database as an infallible oracle: whatever rows happen to sit in SQLite or a vector store when a session starts are accepted unconditionally as truth. If a migration script truncates a table, a stray query corrupts a row, or someone quietly edits an episode to change what was agreed upon last week, the agent wakes up and treats the altered memory as its own lived experience.
 
-Kiroku (`schema v2`, introduced in `v1.1.0`) takes a different stance: **every lineage should know the state of its own epistemic integrity.**
+Kiroku takes a different stance: **every lineage should know the state of its own epistemic integrity.**
 
 ---
 
@@ -18,7 +18,7 @@ Giving coding agents persistent, voice-isolated autobiographical memory changes 
 
 ---
 
-## How Kiroku Seals Memory (`schema v2`)
+## How Kiroku Seals Memory
 
 Kiroku seals every tier of memory inside the same atomic SQLite transactions that perform writes:
 
@@ -84,7 +84,7 @@ Why Stage 2 matters: if an operator runs `kiroku verify --reseal --reason "fixed
 
 | Mode | Configuration | What It Catches | What It Cannot Defend Against |
 |---|---|---|---|
-| **SHA-256** *(default)* | Zero config — active automatically on `schema v2` | Accidental SQLite corruption, buggy scripts, stale-daemon writes, naive `sqlite3` edits/deletions/inserts, unlogged manual restores | An attacker with write access to `<data_dir>` who intentionally recomputes the unkeyed hash chain and `.integrity_heads.json` |
+| **SHA-256** *(default)* | Zero config — active automatically | Accidental SQLite corruption, buggy scripts, stale-daemon writes, naive `sqlite3` edits/deletions/inserts, unlogged manual restores | An attacker with write access to `<data_dir>` who intentionally recomputes the unkeyed hash chain and `.integrity_heads.json` |
 | **HMAC-SHA256** *(opt-in)* | Set `KIROKU_INTEGRITY_KEY` or `KIROKU_INTEGRITY_KEY_FILE` (outside `<data_dir>`) | Everything above **plus** forging or rewriting the ledger, `raw_index` digests, or `.integrity_heads.json` (`anchor_mac`) without the key; strict anti-downgrade refuses unkeyed writes | Same-OS-user processes that inherit the env var or can read the key file; replaying an older MAC-valid `(chronicle.db, .integrity_heads.json)` pair without comparing against off-box backups or Git vault snapshots |
 
 ### Honest Threat-Model Boundaries
