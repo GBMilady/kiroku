@@ -403,8 +403,9 @@ fn main() -> Result<()> {
             reason,
         } => {
             let store = if reseal && force_rebuild_chain {
-                // Explicit operator-authorized rebuild allows initial keyed genesis on a pre-v2 store!
-                ChronicleStore::open_for_verified_restore(cfg)?
+                // Explicit operator-authorized rebuild: acquires `.restore.lock`, stops any older
+                // daemon, and authorizes initial keyed genesis on a pre-v2 store!
+                ChronicleStore::open_for_keyed_upgrade(cfg)?
             } else {
                 ChronicleStore::open(cfg)?
             };

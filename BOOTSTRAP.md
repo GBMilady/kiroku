@@ -43,7 +43,7 @@ mkdir -p ~/.local/bin
 cp target/release/kiroku ~/.local/bin/kiroku
 ```
 
-*(Note on upgrading in place: copy to `kiroku.new` and atomically `mv -f kiroku.new kiroku` so macOS code-signature caching never kills a running process; run `kiroku verify` once to stop any older daemon and migrate cleanly — or `kiroku verify --reseal --force-rebuild-chain --reason "initial keyed seal"` if enabling `KIROKU_INTEGRITY_KEY` on a pre-v2 store — and restart long-lived harness sessions so every MCP shim picks up the new binary.)*
+*(Note on upgrading in place: copy to `kiroku.new` and atomically `mv -f kiroku.new kiroku` so macOS code-signature caching never kills a running process; on native Windows close open harness sessions first since MCP shims access SQLite in-process; run `kiroku verify` once to stop any older daemon and migrate cleanly — or `kiroku verify --reseal --force-rebuild-chain --reason "initial keyed seal"` if enabling `KIROKU_INTEGRITY_KEY` on a pre-v2 store — and restart long-lived harness sessions so every MCP shim picks up the new binary.)*
 
 ### Option C — Docker (Linux / macOS / Windows Docker Desktop)
 ```bash

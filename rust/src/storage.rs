@@ -616,11 +616,18 @@ impl ChronicleStore {
         Self::open_internal(config, false, false)
     }
 
-    /// Open a store right after a verified `kiroku restore` swap, or explicit CLI
-    /// `kiroku verify --reseal --force-rebuild-chain`, allowing a pre-v2 (schema v1) store
-    /// to be genesis-sealed under the active HMAC key cleanly.
+    /// Open a store right after a verified `kiroku restore` swap (caller already holds `.restore.lock`
+    /// and stopped any daemon), allowing a pre-v2 (schema v1) store to be genesis-sealed under the
+    /// active HMAC key cleanly.
     pub fn open_for_verified_restore(config: ChronicleConfig) -> Result<Self> {
         Self::open_internal(config, true, false)
+    }
+
+    /// Open a store for explicit CLI `kiroku verify --reseal --force-rebuild-chain`, allowing a
+    /// pre-v2 (schema v1) store to be genesis-sealed under the active HMAC key while still acquiring
+    /// `.restore.lock` (EX) and stopping any older running daemon before migrating.
+    pub fn open_for_keyed_upgrade(config: ChronicleConfig) -> Result<Self> {
+        Self::open_internal(config, true, true)
     }
 
     fn open_internal(
@@ -663,23 +670,37 @@ impl ChronicleStore {
         }
 
         // Non-destructive safety invariant:
-        // 1. Before migrating any existing DB, serialize on `.restore.lock` (EX) and stop any
-        //    running older daemon so an old daemon can never write unsealed rows after migration!
-        // 2. Re-read `PRAGMA user_version` under the lock so concurrent first-opens never collide.
-        // 3. Validate genesis preconditions BEFORE creating a pre-migration backup (no backup spam!).
-        // 4. Create a SHA-256-verified rollback snapshot BEFORE modifying any schema.
+        // 1. Before migrating ANY DB (including brand-new empty data_dir first-opens!), serialize
+        //    on `.restore.lock` (EX) and re-read `PRAGMA user_version` + table count under the lock
+        //    so concurrent first-opens never collide or lower `user_version`.
+        // 2. Validate genesis preconditions BEFORE stopping any daemon or creating a backup
+        //    (no needless daemon kill or backup spam when refusing a downgrade or unapproved keyed seal).
+        // 3. For populated DBs, stop any running older daemon (fail-closed if it won't stop!) and
+        //    create a SHA-256-verified rollback snapshot BEFORE modifying any schema.
         let mut pre_backup_str = String::new();
         let mut _mig_lock: Option<crate::daemon::FileLock> = None;
         let mut db_ver = db_ver;
-        if existing_tables > 0 && db_ver < CURRENT_SCHEMA_VERSION {
+        let mut existing_tables = existing_tables;
+        if db_ver < CURRENT_SCHEMA_VERSION {
             if lock_and_stop_daemon_on_migrate {
                 _mig_lock = Some(crate::daemon::FileLock::acquire_exclusive(
                     &crate::daemon::restore_lock_path(&config.data_dir),
                 )?);
-                let _ =
-                    crate::daemon::stop_daemon_if_running(&config.socket_path, &config.data_dir);
-                // Re-read version after acquiring migration lock in case a peer just finished migrating!
+                // Re-read version & table count after acquiring migration lock in case a peer just finished!
                 db_ver = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+                existing_tables = conn.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if db_ver > CURRENT_SCHEMA_VERSION {
+                    return Err(anyhow!(
+                        "Database schema version v{db_ver} is newer than this kiroku binary v{} (supports up to schema v{CURRENT_SCHEMA_VERSION}). \
+                         Upgrade kiroku, or restore a pre-migration rollback snapshot from {}/backups/pre-migration/ via `kiroku restore`.",
+                        env!("CARGO_PKG_VERSION"),
+                        config.data_dir.display(),
+                    ));
+                }
             }
             if db_ver < CURRENT_SCHEMA_VERSION {
                 if db_ver < 2 {
@@ -690,18 +711,29 @@ impl ChronicleStore {
                         allow_keyed_genesis,
                     )?;
                 }
-                let bk_dir = crate::backup::create_pre_migration_backup(
-                    &config,
-                    db_ver,
-                    CURRENT_SCHEMA_VERSION,
-                )
-                .with_context(|| {
-                    format!(
-                        "Refusing to migrate DB from schema v{db_ver} to v{CURRENT_SCHEMA_VERSION}: \
-                         automatic pre-migration rollback backup failed"
+                if existing_tables > 0 {
+                    if lock_and_stop_daemon_on_migrate {
+                        crate::daemon::stop_daemon_if_running(
+                            &config.socket_path,
+                            &config.data_dir,
+                        )
+                        .with_context(|| {
+                            "Refusing to migrate DB while an older kiroku daemon is still running"
+                        })?;
+                    }
+                    let bk_dir = crate::backup::create_pre_migration_backup(
+                        &config,
+                        db_ver,
+                        CURRENT_SCHEMA_VERSION,
                     )
-                })?;
-                pre_backup_str = bk_dir.to_string_lossy().to_string();
+                    .with_context(|| {
+                        format!(
+                            "Refusing to migrate DB from schema v{db_ver} to v{CURRENT_SCHEMA_VERSION}: \
+                             automatic pre-migration rollback backup failed"
+                        )
+                    })?;
+                    pre_backup_str = bk_dir.to_string_lossy().to_string();
+                }
             }
         }
 
@@ -758,6 +790,10 @@ impl ChronicleStore {
                     [],
                 )?;
             }
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_raw_index_id_sha ON raw_index(id, content_sha256)",
+                [],
+            )?;
             let ledger_cols = Self::table_columns(conn, "integrity_ledger")?;
             if !ledger_cols.contains("key_fp") {
                 conn.execute(
@@ -3459,7 +3495,7 @@ impl ChronicleStore {
 
         // Verify ALL semantic scopes + in-DB `raw_index` state inside one WAL snapshot so an agent
         // never boots `integrity=ok` while a sibling's group-visible episode in `## CREW` was altered!
-        let integrity_report = crate::integrity::verify_integrity_for_agent(
+        let mut integrity_report = crate::integrity::verify_integrity_for_agent(
             &conn,
             &self.config.data_dir,
             self.integrity_key(),
@@ -3475,6 +3511,39 @@ impl ChronicleStore {
                 "anomalies": [{ "kind": "verify_error", "detail": e.to_string() }],
             })
         });
+        // Redact other lineages' private episode IDs/details in `anomalies` before returning boot JSON
+        if let Some(arr) = integrity_report
+            .get_mut("anomalies")
+            .and_then(Value::as_array_mut)
+        {
+            for anom in arr.iter_mut() {
+                let it = anom.get("item_type").and_then(Value::as_str).unwrap_or("");
+                let scope = anom.get("scope").and_then(Value::as_str).unwrap_or("");
+                let iid = anom
+                    .get("item_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if it == "episode" && scope != caller && scope != GROUP_SCOPE && !iid.is_empty() {
+                    let is_priv: bool = conn
+                        .query_row(
+                            "SELECT visibility = 'private' FROM episodes WHERE id = ?1",
+                            params![iid],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .unwrap_or(None)
+                        .unwrap_or(false);
+                    if is_priv && let Some(obj) = anom.as_object_mut() {
+                        obj.insert("item_id".into(), json!("<private-episode-redacted>"));
+                        obj.insert(
+                            "detail".into(),
+                            json!("private episode in another lineage failed integrity check (redacted)"),
+                        );
+                    }
+                }
+            }
+        }
 
         Ok(json!({
             "caller_agent": caller,

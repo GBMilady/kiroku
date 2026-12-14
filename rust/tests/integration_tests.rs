@@ -5094,3 +5094,413 @@ fn test_mythos_opus_p0_p1_raw_chain_seq_mac_decoy_and_cross_lineage() {
         "renumbering seq must break chain_hash: {v_renum}"
     );
 }
+
+#[test]
+fn test_final_v1_1_real_v1_migration_reseal_parity_laundering_and_concurrent_open() {
+    let td = tempfile::tempdir().unwrap();
+
+    // 1. P0-1 & Mythos P0-B: Genuine v1.0.2 DB fixture (raw_index WITHOUT content_sha256,
+    //    NO integrity_* tables, user_version = 1) must migrate cleanly on BOTH unkeyed `open`
+    //    AND keyed `open_for_keyed_upgrade`, while unapproved keyed `open` must refuse WITHOUT
+    //    creating a spam pre-migration backup!
+    let make_genuine_v1_dir = |name: &str| {
+        let dir = td.path().join(name);
+        let cfg = ChronicleConfig::for_test(dir.clone());
+        let st = ChronicleStore::open(cfg.clone()).unwrap();
+        st.record_episode(
+            "Pre-v2 real episode",
+            "Recorded on v1.0.2 before schema v2 existed.",
+            RecordEpisodeOpts {
+                author_agent: Some("alice"),
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        drop(st);
+        let _ = fs::remove_file(kiroku::integrity::anchor_path(&dir));
+        let conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS integrity_ledger;
+             DROP TABLE IF EXISTS integrity_heads;
+             DROP TABLE IF EXISTS integrity_acks;
+             DROP INDEX IF EXISTS idx_raw_index_id_sha;
+             DROP TABLE IF EXISTS raw_index;
+             CREATE TABLE raw_index (
+                 id TEXT PRIMARY KEY,
+                 conversation_id TEXT NOT NULL,
+                 step_index INTEGER NOT NULL,
+                 role TEXT NOT NULL,
+                 occurred_at TEXT NOT NULL,
+                 local_date TEXT NOT NULL,
+                 thread_title TEXT NOT NULL,
+                 workspace TEXT NOT NULL,
+                 author_agent TEXT NOT NULL DEFAULT 'neon',
+                 model_name TEXT NOT NULL DEFAULT '',
+                 thread_kind TEXT NOT NULL DEFAULT 'direct',
+                 is_subagent INTEGER NOT NULL DEFAULT 0,
+                 content TEXT NOT NULL,
+                 char_count INTEGER NOT NULL,
+                 UNIQUE(conversation_id, step_index)
+             );
+             INSERT INTO raw_index(id, conversation_id, step_index, role, occurred_at, local_date,
+                                   thread_title, workspace, author_agent, model_name, thread_kind,
+                                   is_subagent, content, char_count)
+             VALUES ('v1-raw-1', 'v1-conv', 0, 'user', '2026-12-10T10:00:00Z', '2026-12-10',
+                     'v1 session', 'Kiroku', 'alice', 'claude-opus-5-5', 'direct', 0,
+                     'Genuine v1.0.2 turn without content_sha256', 42);
+             DELETE FROM schema_migrations WHERE version >= 2;
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        dir
+    };
+
+    // 1a. Unkeyed real v1.0.2 upgrade
+    let v1_unkeyed_dir = make_genuine_v1_dir("v1_real_unkeyed");
+    let v1_unkeyed_cfg = ChronicleConfig::for_test(v1_unkeyed_dir.clone());
+    let v1_store = ChronicleStore::open(v1_unkeyed_cfg.clone()).unwrap();
+    let v1_ver = v1_store.verify_integrity(None, true).unwrap();
+    assert_eq!(
+        v1_ver["ok"], true,
+        "real v1.0.2 upgrade must verify ok: {v1_ver}"
+    );
+    assert_eq!(v1_ver["raw_turns_checked"], 1);
+    {
+        let conn = rusqlite::Connection::open(v1_unkeyed_cfg.db_path()).unwrap();
+        let has_idx: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_raw_index_id_sha'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            has_idx, 1,
+            "idx_raw_index_id_sha must be created after ALTER"
+        );
+    }
+
+    // 1b. Keyed real v1.0.2 upgrade: unapproved `open` refuses with 0 pre-migration backups,
+    //     explicit `open_for_keyed_upgrade` succeeds with HMAC!
+    let v1_keyed_dir = make_genuine_v1_dir("v1_real_keyed");
+    let mut v1_keyed_cfg = ChronicleConfig::for_test(v1_keyed_dir.clone());
+    v1_keyed_cfg.integrity_key = Some(b"real-v1-keyed-secret".to_vec());
+    assert!(
+        ChronicleStore::open(v1_keyed_cfg.clone()).is_err(),
+        "unapproved keyed open on populated v1 DB must fail closed"
+    );
+    let pre_mig_dir = v1_keyed_dir.join("backups").join("pre-migration");
+    let pre_mig_count = if pre_mig_dir.exists() {
+        fs::read_dir(&pre_mig_dir).unwrap().count()
+    } else {
+        0
+    };
+    assert_eq!(
+        pre_mig_count, 0,
+        "refused keyed genesis must NOT write spam pre-migration backups"
+    );
+    let v1_keyed_store = ChronicleStore::open_for_keyed_upgrade(v1_keyed_cfg.clone()).unwrap();
+    let v1_kver = v1_keyed_store.verify_integrity(None, true).unwrap();
+    assert_eq!(
+        v1_kver["ok"], true,
+        "keyed v1.0.2 upgrade must verify ok: {v1_kver}"
+    );
+    assert_eq!(v1_kver["mode"], "hmac-sha256");
+    assert_eq!(v1_kver["raw_turns_checked"], 1);
+
+    // 2. P0-2: Global `--reseal` on a healthy store with raw turns MUST NOT tombstone `raw_state`
+    //    or trigger false `raw_index_set_mismatch` on the next import!
+    let p02_dir = td.path().join("p02_global_reseal");
+    let mut p02_cfg = ChronicleConfig::for_test(p02_dir.clone());
+    p02_cfg.integrity_key = Some(b"p02-key-secret".to_vec());
+    let p02_store = ChronicleStore::open(p02_cfg.clone()).unwrap();
+    p02_store
+        .index_raw_turns(
+            &[RawTurn {
+                id: "p02-r1".into(),
+                conversation_id: "p02-c1".into(),
+                step_index: 0,
+                role: "user".into(),
+                occurred_at: "2026-12-14T10:00:00Z".into(),
+                local_date: "2026-12-14".into(),
+                thread_title: "P0-2".into(),
+                workspace: "Kiroku".into(),
+                content: "Initial sealed turn".into(),
+                author_agent: "alice".into(),
+                model_name: "claude-opus-5-5".into(),
+                thread_kind: "direct".into(),
+                is_subagent: false,
+                char_count: 19,
+            }],
+            false,
+        )
+        .unwrap();
+    let reseal_res = p02_store
+        .reseal_integrity(None, "routine global reseal", false)
+        .unwrap();
+    assert_eq!(reseal_res["post_verify"]["ok"], true);
+    p02_store
+        .index_raw_turns(
+            &[RawTurn {
+                id: "p02-r2".into(),
+                conversation_id: "p02-c1".into(),
+                step_index: 1,
+                role: "assistant".into(),
+                occurred_at: "2026-12-14T10:01:00Z".into(),
+                local_date: "2026-12-14".into(),
+                thread_title: "P0-2".into(),
+                workspace: "Kiroku".into(),
+                content: "Follow-up turn after global reseal".into(),
+                author_agent: "alice".into(),
+                model_name: "claude-opus-5-5".into(),
+                thread_kind: "direct".into(),
+                is_subagent: false,
+                char_count: 34,
+            }],
+            false,
+        )
+        .unwrap();
+    let v_after_import = p02_store.verify_integrity(None, true).unwrap();
+    assert_eq!(
+        v_after_import["ok"], true,
+        "import after global reseal must stay ok: {v_after_import}"
+    );
+
+    // 3. P1-1: Boot ↔ `kiroku_pending(action="integrity")` parity across sibling & raw events,
+    //    PLUS private episode redaction in cross-lineage forensic reports!
+    let ep_pub = p02_store
+        .record_episode(
+            "Alice public work",
+            "Public original body",
+            RecordEpisodeOpts {
+                author_agent: Some("alice"),
+                visibility: "group",
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let ep_priv = p02_store
+        .record_episode(
+            "Alice private diary",
+            "SUPER-SECRET-PRIVATE-TOKEN-999",
+            RecordEpisodeOpts {
+                author_agent: Some("alice"),
+                visibility: "private",
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    // Tamper alice's private episode & delete a raw turn -> bob's boot AND forensic report MUST
+    // BOTH show alert, while bob's forensic report MUST redact alice's private episode text/ID!
+    {
+        let conn = rusqlite::Connection::open(p02_cfg.db_path()).unwrap();
+        conn.execute(
+            "UPDATE episodes SET narrative = 'FORGED-PRIVATE-BODY' WHERE id = ?1",
+            rusqlite::params![ep_priv.id],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM raw_index WHERE id = 'p02-r2'", [])
+            .unwrap();
+    }
+    let bob_boot = p02_store.boot(Some("bob"), 5, 5, 5, 8).unwrap();
+    let bob_rep = p02_store
+        .forensic_integrity_report(Some("bob"), 8, None)
+        .unwrap();
+    assert_eq!(bob_boot["integrity"]["ok"], false);
+    assert!(
+        !serde_json::to_string(&bob_boot)
+            .unwrap()
+            .contains(&ep_priv.id),
+        "bob's boot JSON must also redact alice's private episode ID"
+    );
+    assert_eq!(bob_rep["stage"], "alert");
+    assert_eq!(bob_rep["ok"], false);
+    let rep_str = serde_json::to_string(&bob_rep).unwrap();
+    assert!(
+        !rep_str.contains("SUPER-SECRET-PRIVATE-TOKEN-999")
+            && !rep_str.contains("FORGED-PRIVATE-BODY")
+            && !rep_str.contains(&ep_priv.id),
+        "bob's forensic report must redact alice's private episode: {rep_str}"
+    );
+    assert!(
+        rep_str.contains("<private-episode-redacted>"),
+        "redaction placeholder should appear in bob's report: {rep_str}"
+    );
+    // Reseal globally -> bob's forensic report must enter review_due with non-zero latest_reseal_seq,
+    // and default ack must clear it back to ok!
+    p02_store
+        .reseal_integrity(None, "recover after tamper", false)
+        .unwrap();
+    let bob_rev = p02_store
+        .forensic_integrity_report(Some("bob"), 8, None)
+        .unwrap();
+    assert_eq!(
+        bob_rev["stage"], "review_due",
+        "expected review_due: {bob_rev}"
+    );
+    let rev_str = serde_json::to_string(&bob_rev).unwrap();
+    assert!(
+        !rev_str.contains("SUPER-SECRET-PRIVATE-TOKEN-999")
+            && !rev_str.contains("FORGED-PRIVATE-BODY")
+            && !rev_str.contains(&ep_priv.id),
+        "bob's post-reseal forensic review must also redact alice's private episode: {rev_str}"
+    );
+    assert!(bob_rev["latest_reseal_seq"].as_i64().unwrap_or(0) > 0);
+    p02_store
+        .acknowledge_integrity(Some("bob"), None, "reviewed")
+        .unwrap();
+    let bob_ok = p02_store
+        .forensic_integrity_report(Some("bob"), 8, None)
+        .unwrap();
+    assert_eq!(
+        bob_ok["stage"], "ok",
+        "default ack must clear review_due: {bob_ok}"
+    );
+
+    // 4. P1-2: Laundering refusal without HMAC key:
+    //    (a) Editing tail raw_state detail_json before an import must be refused by index_raw_turns!
+    //    (b) Mutating item_id on the newest ledger row of an amended episode must be refused by amend_item!
+    p02_store
+        .amend_item(
+            "episode",
+            &ep_pub.id,
+            AmendOpts {
+                body: Some("Public amended v2"),
+                reason: "legit v2",
+                caller_agent: Some("alice"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    {
+        let conn = rusqlite::Connection::open(p02_cfg.db_path()).unwrap();
+        // (a) Forge raw_state tail detail_json
+        conn.execute(
+            "UPDATE integrity_ledger SET detail_json = '{\"raw_count\":0,\"raw_xor\":\"0000000000000000000000000000000000000000000000000000000000000000\"}'
+             WHERE seq = (SELECT MAX(seq) FROM integrity_ledger WHERE scope = 'raw_index' AND item_type = 'raw_state')",
+            [],
+        )
+        .unwrap();
+    }
+    assert!(
+        p02_store
+            .index_raw_turns(
+                &[RawTurn {
+                    id: "p02-r3".into(),
+                    conversation_id: "p02-c1".into(),
+                    step_index: 2,
+                    role: "user".into(),
+                    occurred_at: "2026-12-14T10:02:00Z".into(),
+                    local_date: "2026-12-14".into(),
+                    thread_title: "P0-2".into(),
+                    workspace: "Kiroku".into(),
+                    content: "Must refuse over tampered raw_state".into(),
+                    author_agent: "alice".into(),
+                    model_name: "claude-opus-5-5".into(),
+                    thread_kind: "direct".into(),
+                    is_subagent: false,
+                    char_count: 35,
+                }],
+                false,
+            )
+            .is_err(),
+        "index_raw_turns must refuse to extend a tampered raw_state ledger tail"
+    );
+    // Repair raw_state, then test (b) mutating item_id on ep_pub's newest ledger row!
+    p02_store
+        .reseal_integrity(None, "repair raw_state", true)
+        .unwrap();
+    p02_store
+        .amend_item(
+            "episode",
+            &ep_pub.id,
+            AmendOpts {
+                body: Some("Public amended v3"),
+                reason: "legit v3",
+                caller_agent: Some("alice"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    {
+        let conn = rusqlite::Connection::open(p02_cfg.db_path()).unwrap();
+        conn.execute(
+            "UPDATE episodes SET narrative = 'Public amended v2' WHERE id = ?1",
+            rusqlite::params![ep_pub.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE integrity_ledger SET item_id = 'decoy-id'
+             WHERE seq = (SELECT MAX(seq) FROM integrity_ledger WHERE item_type = 'episode' AND item_id = ?1)",
+            rusqlite::params![ep_pub.id],
+        )
+        .unwrap();
+    }
+    assert!(
+        p02_store
+            .amend_item(
+                "episode",
+                &ep_pub.id,
+                AmendOpts {
+                    pinned: Some(true),
+                    reason: "try rollback launder",
+                    caller_agent: Some("alice"),
+                    ..Default::default()
+                },
+            )
+            .is_err(),
+        "amend_item must refuse when scope chain has a broken item_id row"
+    );
+
+    // 5. Mythos P1-1: Scoped `--force-rebuild-chain` over an edited raw turn must keep global verify ok!
+    p02_store
+        .reseal_integrity(None, "clean before scoped rebuild", true)
+        .unwrap();
+    assert_eq!(p02_store.verify_integrity(None, true).unwrap()["ok"], true);
+    {
+        let conn = rusqlite::Connection::open(p02_cfg.db_path()).unwrap();
+        conn.execute(
+            "UPDATE raw_index SET content = 'Edited alice raw turn' WHERE id = 'p02-r1'",
+            [],
+        )
+        .unwrap();
+    }
+    assert_eq!(p02_store.verify_integrity(None, true).unwrap()["ok"], false);
+    let scoped_rb = p02_store
+        .reseal_integrity(Some("alice"), "rebuild alice raw", true)
+        .unwrap();
+    assert_eq!(
+        scoped_rb["post_verify"]["ok"], true,
+        "scoped force rebuild post_verify must be ok: {scoped_rb}"
+    );
+    let global_after_scoped = p02_store.verify_integrity(None, true).unwrap();
+    assert_eq!(
+        global_after_scoped["ok"], true,
+        "global verify after scoped force rebuild over edited raw turn must be ok: {global_after_scoped}"
+    );
+
+    // 6. P1-4: 8 concurrent first-opens on a brand-new empty data_dir must ALL succeed cleanly!
+    let conc_dir = td.path().join("concurrent_fresh_open");
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let d = conc_dir.clone();
+        let b = std::sync::Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            let cfg = ChronicleConfig::for_test(d);
+            let st = ChronicleStore::open(cfg)?;
+            let v = st.verify_integrity(None, true)?;
+            assert_eq!(v["ok"], true, "concurrent open verify failed: {v}");
+            anyhow::Ok(())
+        }));
+    }
+    for h in handles {
+        h.join().unwrap().unwrap();
+    }
+    let final_conc = ChronicleStore::open(ChronicleConfig::for_test(conc_dir)).unwrap();
+    assert_eq!(final_conc.verify_integrity(None, true).unwrap()["ok"], true);
+}
