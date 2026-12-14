@@ -168,7 +168,7 @@ jobs:
     if: ${{ needs.plan.outputs.run_tests == 'true' }}
     runs-on: ${{ needs.plan.outputs.test_os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && needs.plan.outputs.tag || github.ref }}
       - name: Verify Cargo.toml version matches release tag
@@ -207,7 +207,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && needs.plan.outputs.tag || github.ref }}
 
@@ -338,7 +338,7 @@ jobs:
           Remove-Item -Recurse -Force "dist/$stage", "dist/$fullStage", "$env:TEMP/ort-dl"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: kiroku-${{ matrix.target }}
           path: |
@@ -351,7 +351,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Download built artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
