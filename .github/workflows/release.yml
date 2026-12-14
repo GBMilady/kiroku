@@ -177,11 +177,15 @@ jobs:
         shell: bash
         run: |
           python3 - <<'PY'
-          import os, re, tomllib
+          import os, re
           tag = os.environ["RELEASE_TAG"]
           expected = tag.lstrip("v").split("-", 1)[0]
-          with open("rust/Cargo.toml", "rb") as f:
-              actual = tomllib.load(f)["package"]["version"]
+          with open("rust/Cargo.toml", "r", encoding="utf-8") as f:
+              text = f.read()
+          m = re.search(r'(?ms)^\[package\].*?^\s*version\s*=\s*"([^"]+)"', text)
+          if not m:
+              raise SystemExit("Could not read [package].version from rust/Cargo.toml")
+          actual = m.group(1)
           if actual != expected:
               raise SystemExit(f"Cargo.toml version {actual!r} does not match release tag {tag!r} (expected {expected!r})")
           print(f"Version check OK: Cargo.toml={actual} matches tag={tag}")
@@ -214,11 +218,15 @@ jobs:
         shell: bash
         run: |
           python3 - <<'PY'
-          import os, tomllib
+          import os, re
           tag = os.environ["RELEASE_TAG"]
           expected = tag.lstrip("v").split("-", 1)[0]
-          with open("rust/Cargo.toml", "rb") as f:
-              actual = tomllib.load(f)["package"]["version"]
+          with open("rust/Cargo.toml", "r", encoding="utf-8") as f:
+              text = f.read()
+          m = re.search(r'(?ms)^\[package\].*?^\s*version\s*=\s*"([^"]+)"', text)
+          if not m:
+              raise SystemExit("Could not read [package].version from rust/Cargo.toml")
+          actual = m.group(1)
           if actual != expected:
               raise SystemExit(f"Cargo.toml version {actual!r} does not match release tag {tag!r} (expected {expected!r})")
           PY
