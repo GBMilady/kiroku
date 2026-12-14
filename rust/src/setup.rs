@@ -57,15 +57,17 @@ fn download_file_atomic(url: &str, dst: &Path) -> Result<u64> {
 fn platform_ort_release_url() -> Option<(String, &'static str)> {
     let os = env::consts::OS;
     let arch = env::consts::ARCH;
-    let slug = match (os, arch) {
-        ("macos", "aarch64") => "osx-arm64",
-        ("macos", "x86_64") => "osx-x86_64",
-        ("linux", "x86_64") => "linux-x64",
-        ("linux", "aarch64") => "linux-aarch64",
+    let (slug, ext) = match (os, arch) {
+        ("macos", "aarch64") => ("osx-arm64", "tgz"),
+        ("macos", "x86_64") => ("osx-x86_64", "tgz"),
+        ("linux", "x86_64") => ("linux-x64", "tgz"),
+        ("linux", "aarch64") => ("linux-aarch64", "tgz"),
+        ("windows", "x86_64") => ("win-x64", "zip"),
+        ("windows", "aarch64") => ("win-arm64", "zip"),
         _ => return None,
     };
     let url = format!(
-        "https://github.com/microsoft/onnxruntime/releases/download/v{ORT_VERSION}/onnxruntime-{slug}-{ORT_VERSION}.tgz"
+        "https://github.com/microsoft/onnxruntime/releases/download/v{ORT_VERSION}/onnxruntime-{slug}-{ORT_VERSION}.{ext}"
     );
     Some((url, ort_library_filename()))
 }
@@ -85,31 +87,66 @@ fn download_ort_library(lib_dir: &Path) -> Result<PathBuf> {
     }
 
     let td = tempfile::Builder::new().prefix("kiroku-ort-").tempdir()?;
-    let tgz = td.path().join("ort.tgz");
-    download_file_atomic(&url, &tgz)?;
+    let is_zip = url.ends_with(".zip");
+    let archive_path = td.path().join(if is_zip { "ort.zip" } else { "ort.tgz" });
+    download_file_atomic(&url, &archive_path)?;
 
-    let f = File::open(&tgz)?;
-    let dec = GzDecoder::new(f);
-    let mut ar = Archive::new(dec);
     let mut extracted = false;
-    for entry in ar.entries()? {
-        let mut entry = entry?;
-        let path = entry.path()?.to_path_buf();
-        let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        // Match libonnxruntime.dylib / libonnxruntime.1.20.1.dylib / libonnxruntime.so.1.20.1
-        let is_ort = fname == lib_name
-            || fname.starts_with("libonnxruntime.1.")
-            || fname.starts_with("libonnxruntime.so.1.");
-        if is_ort && entry.header().entry_type().is_file() {
-            let tmp = lib_dir.join(format!(".{lib_name}.tmp.{}", std::process::id()));
-            let mut out = File::create(&tmp)?;
-            io::copy(&mut entry, &mut out)?;
-            drop(out);
-            #[cfg(unix)]
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
-            fs::rename(&tmp, &dst_lib)?;
-            extracted = true;
-            break;
+    if is_zip {
+        let f = File::open(&archive_path)?;
+        let mut za = zip::ZipArchive::new(f)?;
+        for i in 0..za.len() {
+            let mut entry = za.by_index(i)?;
+            if entry.is_dir() {
+                continue;
+            }
+            let raw_name = entry.name().to_string();
+            let fname = Path::new(&raw_name)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            if fname.eq_ignore_ascii_case(lib_name) {
+                let tmp = lib_dir.join(format!(".{lib_name}.tmp.{}", std::process::id()));
+                let mut out = File::create(&tmp)?;
+                io::copy(&mut entry, &mut out)?;
+                drop(out);
+                fs::rename(&tmp, &dst_lib)?;
+                extracted = true;
+            } else if fname.eq_ignore_ascii_case("onnxruntime_providers_shared.dll") {
+                let prov_dst = lib_dir.join("onnxruntime_providers_shared.dll");
+                let tmp = lib_dir.join(format!(
+                    ".onnxruntime_providers_shared.dll.tmp.{}",
+                    std::process::id()
+                ));
+                let mut out = File::create(&tmp)?;
+                io::copy(&mut entry, &mut out)?;
+                drop(out);
+                fs::rename(&tmp, &prov_dst)?;
+            }
+        }
+    } else {
+        let f = File::open(&archive_path)?;
+        let dec = GzDecoder::new(f);
+        let mut ar = Archive::new(dec);
+        for entry in ar.entries()? {
+            let mut entry = entry?;
+            let path = entry.path()?.to_path_buf();
+            let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            // Match libonnxruntime.dylib / libonnxruntime.1.20.1.dylib / libonnxruntime.so.1.20.1
+            let is_ort = fname == lib_name
+                || fname.starts_with("libonnxruntime.1.")
+                || fname.starts_with("libonnxruntime.so.1.");
+            if is_ort && entry.header().entry_type().is_file() {
+                let tmp = lib_dir.join(format!(".{lib_name}.tmp.{}", std::process::id()));
+                let mut out = File::create(&tmp)?;
+                io::copy(&mut entry, &mut out)?;
+                drop(out);
+                #[cfg(unix)]
+                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
+                fs::rename(&tmp, &dst_lib)?;
+                extracted = true;
+                break;
+            }
         }
     }
     if !extracted {
@@ -270,37 +307,82 @@ pub fn run_init_with_watcher(
     let mut effective_embed = !skip_model;
 
     if !skip_model {
-        let mdir = config.models_dir();
+        let exe_dir = env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let bundled_mdir = exe_dir
+            .as_ref()
+            .map(|d| d.join("models").join("bge-small-en-v1.5-onnx-Q"));
+        let mdir = config
+            .data_dir
+            .join("models")
+            .join("bge-small-en-v1.5-onnx-Q");
         fs::create_dir_all(&mdir)?;
         for fname in BGE_FILES {
             let dst = mdir.join(fname);
             if !dst.is_file() {
-                let url = format!("{HF_BGE_BASE}/{fname}");
-                eprintln!("Downloading {fname}...");
-                let sz = download_file_atomic(&url, &dst)?;
-                downloaded_model_files.push(json!({"file": fname, "bytes": sz}));
+                if let Some(src) = bundled_mdir
+                    .as_ref()
+                    .map(|d| d.join(fname))
+                    .filter(|p| p.is_file())
+                {
+                    let sz = fs::copy(&src, &dst)?;
+                    downloaded_model_files
+                        .push(json!({"file": fname, "bytes": sz, "source": "bundled"}));
+                } else {
+                    let url = format!("{HF_BGE_BASE}/{fname}");
+                    eprintln!("Downloading {fname}...");
+                    let sz = download_file_atomic(&url, &dst)?;
+                    downloaded_model_files.push(json!({"file": fname, "bytes": sz}));
+                }
             }
         }
-        let dylib = config.ort_dylib_path();
-        if dylib.is_file() {
-            ort_status = format!("present ({})", dylib.display());
-        } else if platform_ort_release_url().is_none() {
-            // Graceful fallback on platforms without bundled ORT auto-download (e.g. native Windows)
-            ort_status = format!(
-                "manual_or_fts_only (no prebuilt auto-download for {}/{}; set ORT_DYLIB_PATH or use [embedder] backend=\"http\" / \"none\")",
-                env::consts::OS,
-                env::consts::ARCH
-            );
-            ort_warning = Some(ort_status.clone());
-            effective_embed = false;
+        let lib_name = ort_library_filename();
+        let data_lib_dir = config.data_dir.join("lib");
+        let data_dylib = data_lib_dir.join(lib_name);
+        if !data_dylib.is_file()
+            && let Some(bundled_lib) = exe_dir
+                .as_ref()
+                .map(|d| d.join("lib").join(lib_name))
+                .filter(|p| p.is_file())
+        {
+            fs::create_dir_all(&data_lib_dir)?;
+            fs::copy(&bundled_lib, &data_dylib)?;
+            #[cfg(unix)]
+            let _ = fs::set_permissions(&data_dylib, fs::Permissions::from_mode(0o755));
+            if let Some(prov_src) = exe_dir
+                .as_ref()
+                .map(|d| d.join("lib").join("onnxruntime_providers_shared.dll"))
+                .filter(|p| p.is_file())
+            {
+                let _ = fs::copy(
+                    &prov_src,
+                    data_lib_dir.join("onnxruntime_providers_shared.dll"),
+                );
+            }
+            ort_status = format!("copied_from_bundle ({})", data_dylib.display());
         } else {
-            eprintln!(
-                "Downloading ONNX Runtime v{ORT_VERSION} for {}/{}...",
-                env::consts::OS,
-                env::consts::ARCH
-            );
-            let p = download_ort_library(&config.data_dir.join("lib"))?;
-            ort_status = format!("downloaded ({})", p.display());
+            let dylib = config.ort_dylib_path();
+            if dylib.is_file() {
+                ort_status = format!("present ({})", dylib.display());
+            } else if platform_ort_release_url().is_none() {
+                // Graceful fallback on platforms without bundled ORT auto-download
+                ort_status = format!(
+                    "manual_or_fts_only (no prebuilt auto-download for {}/{}; set ORT_DYLIB_PATH or use [embedder] backend=\"http\" / \"none\")",
+                    env::consts::OS,
+                    env::consts::ARCH
+                );
+                ort_warning = Some(ort_status.clone());
+                effective_embed = false;
+            } else {
+                eprintln!(
+                    "Downloading ONNX Runtime v{ORT_VERSION} for {}/{}...",
+                    env::consts::OS,
+                    env::consts::ARCH
+                );
+                let p = download_ort_library(&data_lib_dir)?;
+                ort_status = format!("downloaded ({})", p.display());
+            }
         }
     }
 

@@ -869,9 +869,22 @@ impl ChronicleConfig {
     }
 
     pub fn models_dir(&self) -> PathBuf {
-        self.data_dir
+        let local = self
+            .data_dir
             .join("models")
-            .join("bge-small-en-v1.5-onnx-Q")
+            .join("bge-small-en-v1.5-onnx-Q");
+        if local.join("model_optimized.onnx").exists() {
+            return local;
+        }
+        if let Ok(exe) = env::current_exe()
+            && let Some(parent) = exe.parent()
+        {
+            let bundled = parent.join("models").join("bge-small-en-v1.5-onnx-Q");
+            if bundled.join("model_optimized.onnx").exists() {
+                return bundled;
+            }
+        }
+        local
     }
 
     pub fn ort_dylib_path(&self) -> PathBuf {
@@ -884,6 +897,14 @@ impl ChronicleConfig {
         let local = self.data_dir.join("lib").join(lib_name);
         if local.exists() {
             return local;
+        }
+        if let Ok(exe) = env::current_exe()
+            && let Some(parent) = exe.parent()
+        {
+            let bundled = parent.join("lib").join(lib_name);
+            if bundled.exists() {
+                return bundled;
+            }
         }
         let root_lib = default_data_dir().join("lib").join(lib_name);
         if root_lib.exists() {

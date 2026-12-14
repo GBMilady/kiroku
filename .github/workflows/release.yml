@@ -8,6 +8,10 @@ on:
 permissions:
   contents: write
 
+env:
+  ORT_VERSION: "1.20.1"
+  HF_BGE_BASE: "https://huggingface.co/Qdrant/bge-small-en-v1.5-onnx-Q/resolve/main"
+
 jobs:
   test:
     name: Verify tests before release
@@ -34,22 +38,37 @@ jobs:
             target: aarch64-apple-darwin
             archive: tar.gz
             bin: kiroku
+            ort_slug: osx-arm64
+            ort_ext: tgz
+            ort_lib: libonnxruntime.dylib
           - os: macos-15
             target: x86_64-apple-darwin
             archive: tar.gz
             bin: kiroku
+            ort_slug: osx-x86_64
+            ort_ext: tgz
+            ort_lib: libonnxruntime.dylib
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
             bin: kiroku
+            ort_slug: linux-x64
+            ort_ext: tgz
+            ort_lib: libonnxruntime.so
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             archive: tar.gz
             bin: kiroku
+            ort_slug: linux-aarch64
+            ort_ext: tgz
+            ort_lib: libonnxruntime.so
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             archive: zip
             bin: kiroku.exe
+            ort_slug: win-x64
+            ort_ext: zip
+            ort_lib: onnxruntime.dll
     steps:
       - uses: actions/checkout@v4
 
@@ -68,31 +87,78 @@ jobs:
         working-directory: rust
         run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Package release archive (Unix)
+      - name: Package light + full offline archives (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
           set -euo pipefail
           STAGE="kiroku-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          FULL_STAGE="${STAGE}-full"
+
+          # 1. Light archive (~5 MB — fast upgrades & standard `kiroku init`)
           mkdir -p "dist/${STAGE}/skills/kiroku"
           cp "rust/target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${STAGE}/${{ matrix.bin }}"
           chmod +x "dist/${STAGE}/${{ matrix.bin }}"
           cp README.md BOOTSTRAP.md LICENSE-MIT LICENSE-APACHE "dist/${STAGE}/"
           cp skills/kiroku/SKILL.md "dist/${STAGE}/skills/kiroku/"
           tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
-          rm -rf "dist/${STAGE}"
 
-      - name: Package release archive (Windows)
+          # 2. Full offline bundle (~70 MB — includes ONNX Runtime + BGE-small-en-v1.5 weights)
+          cp -R "dist/${STAGE}" "dist/${FULL_STAGE}"
+          mkdir -p "dist/${FULL_STAGE}/lib" "dist/${FULL_STAGE}/models/bge-small-en-v1.5-onnx-Q"
+
+          ORT_URL="https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-${{ matrix.ort_slug }}-${ORT_VERSION}.${{ matrix.ort_ext }}"
+          mkdir -p /tmp/ort-dl
+          curl -fsSL --retry 3 "$ORT_URL" -o /tmp/ort-dl/ort.tgz
+          tar -xzf /tmp/ort-dl/ort.tgz -C /tmp/ort-dl
+          ORT_FOUND=$(find /tmp/ort-dl -type f \( -name "${{ matrix.ort_lib }}" -o -name "libonnxruntime.${ORT_VERSION}.dylib" -o -name "libonnxruntime.so.${ORT_VERSION}" \) | head -n 1)
+          test -n "$ORT_FOUND"
+          cp "$ORT_FOUND" "dist/${FULL_STAGE}/lib/${{ matrix.ort_lib }}"
+          chmod +x "dist/${FULL_STAGE}/lib/${{ matrix.ort_lib }}"
+
+          for f in model_optimized.onnx tokenizer.json config.json special_tokens_map.json tokenizer_config.json; do
+            curl -fsSL --retry 3 "${HF_BGE_BASE}/${f}" -o "dist/${FULL_STAGE}/models/bge-small-en-v1.5-onnx-Q/${f}"
+          done
+
+          tar -C dist -czf "dist/${FULL_STAGE}.tar.gz" "${FULL_STAGE}"
+          rm -rf "dist/${STAGE}" "dist/${FULL_STAGE}" /tmp/ort-dl
+
+      - name: Package light + full offline archives (Windows)
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $stage = "kiroku-$env:GITHUB_REF_NAME-${{ matrix.target }}"
+          $fullStage = "$stage-full"
+
+          # 1. Light archive (~5 MB — fast upgrades & standard `kiroku init`)
           New-Item -ItemType Directory -Force -Path "dist/$stage/skills/kiroku" | Out-Null
           Copy-Item "rust/target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/$stage/${{ matrix.bin }}"
           Copy-Item README.md, BOOTSTRAP.md, LICENSE-MIT, LICENSE-APACHE "dist/$stage/"
           Copy-Item skills/kiroku/SKILL.md "dist/$stage/skills/kiroku/"
           Compress-Archive -Path "dist/$stage" -DestinationPath "dist/$stage.zip"
-          Remove-Item -Recurse -Force "dist/$stage"
+
+          # 2. Full offline bundle (~70 MB — includes onnxruntime.dll + BGE-small-en-v1.5 weights)
+          Copy-Item -Recurse "dist/$stage" "dist/$fullStage"
+          New-Item -ItemType Directory -Force -Path "dist/$fullStage/lib" | Out-Null
+          New-Item -ItemType Directory -Force -Path "dist/$fullStage/models/bge-small-en-v1.5-onnx-Q" | Out-Null
+
+          $ortUrl = "https://github.com/microsoft/onnxruntime/releases/download/v$env:ORT_VERSION/onnxruntime-${{ matrix.ort_slug }}-$env:ORT_VERSION.${{ matrix.ort_ext }}"
+          New-Item -ItemType Directory -Force -Path "$env:TEMP/ort-dl" | Out-Null
+          Invoke-WebRequest -Uri $ortUrl -OutFile "$env:TEMP/ort-dl/ort.zip"
+          Expand-Archive -Path "$env:TEMP/ort-dl/ort.zip" -DestinationPath "$env:TEMP/ort-dl/extracted" -Force
+          $ortDll = Get-ChildItem -Path "$env:TEMP/ort-dl/extracted" -Recurse -Filter "onnxruntime.dll" | Select-Object -First 1
+          if (-not $ortDll) { throw "Could not find onnxruntime.dll in $ortUrl" }
+          Copy-Item $ortDll.FullName "dist/$fullStage/lib/onnxruntime.dll"
+          $provDll = Get-ChildItem -Path "$env:TEMP/ort-dl/extracted" -Recurse -Filter "onnxruntime_providers_shared.dll" | Select-Object -First 1
+          if ($provDll) { Copy-Item $provDll.FullName "dist/$fullStage/lib/onnxruntime_providers_shared.dll" }
+
+          foreach ($f in @("model_optimized.onnx", "tokenizer.json", "config.json", "special_tokens_map.json", "tokenizer_config.json")) {
+            Invoke-WebRequest -Uri "$env:HF_BGE_BASE/$f" -OutFile "dist/$fullStage/models/bge-small-en-v1.5-onnx-Q/$f"
+          }
+
+          Compress-Archive -Path "dist/$fullStage" -DestinationPath "dist/$fullStage.zip"
+          Remove-Item -Recurse -Force "dist/$stage", "dist/$fullStage", "$env:TEMP/ort-dl"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

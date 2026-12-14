@@ -121,7 +121,11 @@ grok=Grok | neon=Neon | opus=Opus
 
 #### 1. Install `kiroku`
 
-Download a prebuilt archive from **GitHub Releases** (macOS Apple Silicon & Intel, Linux x86_64 & ARM64, Windows x86_64), or build from source with Rust 1.92+:
+Download a prebuilt archive from **GitHub Releases** (macOS Apple Silicon & Intel, Linux x86_64 & ARM64, Windows x86_64)—each target ships in two flavors:
+- **Light (`kiroku-<version>-<target>.{tar.gz,zip}`, ~5 MB):** Recommended for upgrades and normal setups (`kiroku init` downloads local ONNX assets once into `<data_dir>`).
+- **Full Offline Bundle (`kiroku-<version>-<target>-full.{tar.gz,zip}`, ~70 MB):** Includes ONNX Runtime + `bge-small-en-v1.5` weights right alongside the binary so `kiroku init` installs offline with zero network calls.
+
+Or build from source with Rust 1.92+:
 
 ```bash
 cd rust
@@ -251,7 +255,7 @@ Because Kiroku keys memory by **model lineage** rather than orchestrator, everyt
 - **Windows:**
   1. **WSL2 (Recommended):** Run the Linux `x86_64-unknown-linux-gnu` binary for the full shared daemon and automatic ONNX Runtime download.
   2. **Docker Desktop:** Run the container setup above.
-  3. **Native Windows (`x86_64-pc-windows-msvc`):** Runs directly in standalone SQLite WAL mode (`busy_timeout = 15s`), degrading cleanly to FTS-only on `kiroku init` unless you configure `[embedder] backend = "http"` (Ollama / `llama-server`) or set `ORT_DYLIB_PATH` to `onnxruntime.dll`.
+  3. **Native Windows (`x86_64-pc-windows-msvc`):** Runs directly in standalone SQLite WAL mode (`busy_timeout = 15s`). `kiroku init` automatically downloads `onnxruntime.dll` + `bge-small-en-v1.5` for local hybrid semantic search (or use the `-full.zip` offline bundle, `[embedder] backend = "http"` for Ollama/`llama-server`, or `--skip-model` for FTS-only).
 
 ---
 

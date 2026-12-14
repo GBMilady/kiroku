@@ -1,6 +1,6 @@
 [package]
 name = "kiroku"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT OR Apache-2.0"
@@ -40,6 +40,7 @@ tokenizers = { version = "0.21", default-features = false, features = ["fancy-re
 toml = "0.8"
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 uuid = { version = "1", features = ["v4"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
