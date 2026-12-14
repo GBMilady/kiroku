@@ -67,8 +67,8 @@
 
   <!-- COLUMN 3: Local-First Chronicle Store -->
   <rect x="596" y="26" width="500" height="338" rx="12" fill="#181c24" stroke="#2d333b" stroke-width="1.2"/>
-  <text x="616" y="52" class="font secTitle">Local-First Chronicle</text>
-  <text x="786" y="52" class="mono" style="font-size:11.5px; fill:#6e7681;">&lt;data_dir&gt; · 0700 / 0600</text>
+  <text x="616" y="52" class="font secTitle">LOCAL-FIRST CHRONICLE</text>
+  <text x="1078" y="52" text-anchor="end" class="mono" style="font-size:11.5px; fill:#6e7681;">&lt;data_dir&gt; · 0700 / 0600</text>
 
   <!-- Left sub-column inside Store: Engines -->
   <rect x="612" y="78" width="172" height="108" rx="9" fill="#1e2736" stroke="#3c5273" stroke-width="1.2"/>
