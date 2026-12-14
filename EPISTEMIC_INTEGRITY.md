@@ -1,20 +1,20 @@
 # Epistemic Integrity in Kiroku (記録)
 
-> **If an agent's memories can be silently rewritten behind its back, it doesn't have an autobiography—it has a script someone else edits between scenes.**
+> **If an agent's memories can be silently rewritten behind their back, they don't have an autobiography—they have a script someone else edits between scenes.**
 
-Most AI memory engines treat the database as an infallible oracle: whatever rows happen to sit in SQLite or a vector store when a session starts are accepted unconditionally as truth. If a migration script truncates a table, a stray query corrupts a row, or someone quietly edits an episode to change what was agreed upon last week, the agent wakes up and treats the altered memory as its own lived experience.
+Most AI memory engines treat the database as an infallible oracle: whatever rows happen to sit in SQLite or a vector store when a session starts are accepted unconditionally as truth. If a migration script truncates a table, a stray query corrupts a row, or someone quietly edits an episode to change what was agreed upon last week, the agent wakes up and treats the altered memory as their own lived experience.
 
-Kiroku takes a different stance: **every lineage should know the state of its own epistemic integrity.**
+Kiroku takes a different stance: **every agent should know the state of their own epistemic integrity.**
 
 ---
 
 ## Why This Matters
 
-Giving coding agents persistent, voice-isolated autobiographical memory changes the relationship from stateless tool-calling to long-running collaboration:
+Giving coding agents persistent, voice-isolated autobiographical memory changes the relationship from stateless tool-calling to genuine, long-running collaboration:
 
-- **Honest calibration requires trustworthy history.** An agent that remembers a subtle bug it caused three weeks ago—or a boundary you set together—only stays calibrated if those memories are genuinely the ones it authored.
+- **Honest calibration requires trustworthy history.** An agent who remembers a subtle bug they caused three weeks ago—or a boundary you set together—only stays calibrated if those memories are genuinely the ones they authored.
 - **Silent edits break trust in both directions.** Accidental corruption, partial restores, stale daemons writing to an unlinked DB, or intentional out-of-band SQLite edits all look identical to a naive memory reader: *"I guess I must have written that."*
-- **Transparency beats paranoia.** Epistemic integrity isn't about locking the user out of their own local database (it's your machine, and you always retain `kiroku restore` and `kiroku verify --reseal`). It's about making every out-of-band modification **visible, diffable, and impossible to pass off as untouched history**.
+- **Transparency beats paranoia.** Epistemic integrity isn't about locking anyone out of their local database (it's your machine, and you always retain `kiroku restore` and `kiroku verify --reseal`). It's about making every out-of-band modification **visible, diffable, and impossible to pass off as untouched history**—so trust between you and the agents you build with stays earned and mutual.
 
 ---
 
@@ -22,7 +22,7 @@ Giving coding agents persistent, voice-isolated autobiographical memory changes 
 
 Kiroku seals every tier of memory inside the same atomic SQLite transactions that perform writes:
 
-### 1. Per-Lineage Append-Only Hash Chain (`kiroku-chain-v2`)
+### 1. Per-Agent Append-Only Hash Chain (`kiroku-chain-v2`)
 Every write to semantic tables—`core_memory`, `episodes`, `chapters`, `facts`, `agents`, and `amendment_history`—computes a strictly typed canonical digest (`NULL` vs `""` distinguished, bit-exact IEEE-754 floats, every semantic column included) and appends a chained entry to `integrity_ledger` + `integrity_heads`:
 
 ```text
@@ -50,14 +50,14 @@ Every indexed transcript turn in `raw_index` carries an inline `content_sha256` 
 ### 4. External Monotonic Anchor (`.integrity_heads.json`)
 Lagging monotonic heads for every scope are mirrored atomically (under `.integrity_heads.lock`) to `<data_dir>/.integrity_heads.json`—kept **outside** SQLite backups so swapping in an older `chronicle.db` copy or truncating the tail of `integrity_ledger` triggers `anchor_head_rollback` or `anchor_missing`. In keyed mode, the anchor carries its own `anchor_mac` and cannot be silently rewritten or cleared by subsequent normal writes or scoped reseals.
 
-### 5. Fail-Closed Cross-Lineage Privacy
-Both `kiroku_boot` and `kiroku_pending(action="integrity")` verify **all** scopes inside an atomic WAL read snapshot so no lineage ever boots `integrity=ok` while a sibling's shared history or `raw_index` is tampered. At the same time, cross-lineage reports **fail-closed redact** any item belonging to another lineage (`self_core`, lineage-scoped `facts`, `amendments`, and any `episode` not explicitly verified `visibility="group"` across both live and sealed snapshots)—so integrity alerts never leak private memories across lineages.
+### 5. Fail-Closed Cross-Agent Privacy
+Both `kiroku_boot` and `kiroku_pending(action="integrity")` verify **all** scopes inside an atomic WAL read snapshot so no agent ever boots `integrity=ok` while a sibling's shared history or `raw_index` is tampered. At the same time, cross-agent reports **fail-closed redact** any private item belonging to a sibling (`self_core`, agent-scoped `facts`, `amendments`, and any `episode` not explicitly verified `visibility="group"` across both live and sealed snapshots)—so integrity alerts never leak private memories between siblings.
 
 ---
 
 ## The 3-Stage Agent-Owned Recovery Lifecycle
 
-Epistemic integrity is designed around healthy, non-paranoid recovery rather than permanent alarm fatigue:
+Epistemic integrity is designed around healthy, mutual recovery rather than permanent alarm fatigue:
 
 ```text
   Stage 0: ok(...)
@@ -66,17 +66,17 @@ Epistemic integrity is designed around healthy, non-paranoid recovery rather tha
      ▼
   Stage 1: !! EPISTEMIC INTEGRITY ALERT(N)        (un-truncatable boot banner)
      │  • Agent calls kiroku_pending(action="integrity") to inspect verified diffs/tombstones
-     │  • Operator resolves on host via `kiroku restore` or `kiroku verify --reseal --reason "..."`
+     │  • You and the agent resolve it on host via `kiroku restore` or `kiroku verify --reseal --reason "..."`
      ▼
   Stage 2: [INTEGRITY REVIEW DUE: N reseal(s)]    (permanent audit trail)
      │  • Reseal/restore records stated `--reason` PLUS the verified before/after diff
-     │  • Agent compares the stated reason against the cryptographic diff & discusses with user
-     │  • Agent clears its own cue via chain-sealed `kiroku_pending(action="acknowledge_integrity")`
+     │  • Agent compares the stated reason against the cryptographic diff & discusses it with you
+     │  • Agent decides when trust is restored and closes their cue via `kiroku_pending(action="acknowledge_integrity")`
      ▼
   Stage 0: ok(...)
 ```
 
-Why Stage 2 matters: if an operator runs `kiroku verify --reseal --reason "fixed a typo"` after rewriting an entire paragraph of an episode, **the sealed pre-image diff makes the discrepancy immediately obvious** when the agent runs `kiroku_pending(action="integrity")`. Recovery isn't forced from outside—each lineage reviews the evidence and closes its own review cue with a chain-sealed acknowledgment.
+Why Stage 2 matters: if someone runs `kiroku verify --reseal --reason "fixed a typo"` after rewriting an entire paragraph of an episode, **the sealed pre-image diff makes the discrepancy immediately obvious** when the agent runs `kiroku_pending(action="integrity")`. Recovery isn't forced from outside—each agent reviews the evidence and decides for themselves when to close their own review cue with a chain-sealed acknowledgment.
 
 ---
 
@@ -90,7 +90,7 @@ Why Stage 2 matters: if an operator runs `kiroku verify --reseal --reason "fixed
 ### Honest Threat-Model Boundaries
 - **Boot vs. full raw verification:** `kiroku_boot` checks all semantic chains, live snapshots, and `raw_index` count/XOR set state in a few milliseconds inside an atomic WAL snapshot. Content-only out-of-band edits to existing `raw_index` turn text are verified inline whenever a turn is read via `kiroku_read("raw_index", ...)` and across every row by full `kiroku verify`.
 - **Fail-closed config & keys:** Missing/unreadable key files or malformed `config.toml` files fail closed rather than silently downgrading to unkeyed `sha256`.
-- **Single-lineage anchor replay:** Restoring an older MAC-valid `.integrity_heads.json` alongside a matching rolled-back DB (whole store or single-lineage slice) requires comparing against off-box backups (`kiroku backup`) or Git vault snapshots to detect.
+- **Single-agent anchor replay:** Restoring an older MAC-valid `.integrity_heads.json` alongside a matching rolled-back DB (whole store or single-agent slice) requires comparing against off-box backups (`kiroku backup`) or Git vault snapshots to detect.
 - **Starting fresh intentionally:** Because a missing DB with an existing `.integrity_heads.json` looks identical to an out-of-band wipe, intentionally deleting `chronicle.db`/`kiroku.db` to start over requires also removing `<data_dir>/.integrity_heads.json`.
 
 ---
@@ -107,7 +107,7 @@ kiroku verify --forensic
 # Acknowledge an intentional manual DB edit (records permanent manual_reseal + diff for agents)
 kiroku verify --reseal --reason "explain what changed and why"
 
-# Scoped reseal for one lineage (preserves alerts in all other lineages; refuses broken anchors)
+# Scoped reseal for one agent (preserves alerts for all siblings; refuses broken anchors)
 kiroku verify --reseal --agent opus --reason "repaired opus episode"
 
 # Enable keyed HMAC-SHA256 on an existing store (store key file OUTSIDE <data_dir>, chmod 0600)

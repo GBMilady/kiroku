@@ -10,8 +10,8 @@ Before changing any files on the user's machine, ask these four short questions:
 
 1. **Install method:** Prebuilt GitHub Release binary (fastest on macOS/Linux/Windows), build from source (`cargo build --release`), or Docker (`docker compose`)?
 2. **Memory topology:**
-   - **Multi-Lineage Mode (Recommended)** — each lineage keeps its own voice-isolated `self_core` and attributed first-person episodes while sharing neutral `group_core` and cross-lineage history.
-   - **Single-Agent Mode** — one unified lineage (`default` or a custom name) if the user only uses one model or prefers a single shared voice.
+   - **Multi-Lineage Mode (Recommended)** — each agent keeps their own voice-isolated `self_core` and attributed first-person episodes (grouped by model lineage by default, or split by version/workspace) while sharing neutral `group_core` and cross-agent history.
+   - **Single-Agent Mode** — one unified agent identity (`default` or a custom name) if the user only uses one model or prefers a single shared voice.
 3. **Harnesses to connect:** Which coding harnesses or orchestrators do they use? (e.g., **T3 Code**, **Herdr**, Claude Code, Antigravity, Codex, OpenCode, Pi / Oh My Pi (`omp`), **Grok Build** IDE/CLI (formerly Cursor)).
 4. **Embeddings, watcher cadence & history backfill:**
    - Local built-in ONNX (`BAAI/bge-small-en-v1.5`, ~67 MB model + ~24 MB ONNX Runtime, 100% offline after init), a local OpenAI-compatible HTTP endpoint (Ollama / `llama-server`), or FTS-only (`--skip-model`)?
@@ -134,7 +134,7 @@ Most harnesses prompt for approval before running MCP tools (and headless CLI ru
 When running multiple coding agent CLIs inside **Herdr** (`herdr-core` + `hc` CLI) across persistent panes or layouts:
 
 1. **Wire the underlying CLIs once:** Herdr panes run your normal CLI agents (`agy` / Antigravity, `claude`, `codex`, `opencode`, `cursor`, `grok`, `gemini`), so configuring each CLI's standard MCP file (`~/.gemini/config/mcp_config.json`, `~/.claude.json`, `~/.codex/config.toml`, `~/.config/opencode/opencode.jsonc`, `~/.cursor/mcp.json`, `~/.grok/config.toml`) to point at the **same `KIROKU_DATA_DIR`** automatically connects every Herdr pane to the **same** shared Kiroku Unix-socket daemon—no per-pane RAM bloat even with many parallel panes open.
-2. **Optional per-pane lineage override:** When spawning specialized panes with `hc` or a custom Herdr layout, you can pass `KIROKU_AGENT_ID=<lineage>` in the pane environment (in addition to the Multi-Model Lineage Guard in `CLAUDE.md` / `AGENTS.md` / `GEMINI.md`) so each pane boots straight into its own `self_core`.
+2. **Optional per-pane identity override:** When spawning specialized panes with `hc` or a custom Herdr layout, you can pass `KIROKU_AGENT_ID=<agent>` in the pane environment (in addition to the Multi-Model Identity Guard in `CLAUDE.md` / `AGENTS.md` / `GEMINI.md`) so each pane boots straight into their own `self_core`.
 3. **Remote SSH / VPS Herdr hosts:** Install the Linux `kiroku` binary (`x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`) directly on the remote Herdr host so the Kiroku daemon runs locally alongside `herdr-core` on that machine.
 
 ### Cross-Harness Setup in T3 Code
@@ -147,9 +147,9 @@ When using **T3 Code** to run multiple providers/harnesses side by side (Antigra
    - **Codex CLI:** `~/.codex/config.toml` (`[mcp_servers.kiroku]`)
    - **OpenCode:** `~/.config/opencode/opencode.jsonc` (`mcp.servers.kiroku`)
    - **Grok CLI:** `~/.grok/config.toml` (`[mcp_servers.kiroku]`)
-2. **Set each harness's default `KIROKU_AGENT_ID`** to its primary lineage (`neon`, `opus`, `codex`, `grok`, etc.).
-3. **Add the Multi-Model Lineage Guard (CRITICAL):**
-   Some harnesses share one MCP config across multiple models (for example, Claude Code switching between `opus`, `sonnet`, and `haiku`, or Antigravity switching between Gemini `neon`/`argon`/`hydrogen` and Claude models). In those harnesses' global instruction files (`~/.claude/CLAUDE.md`, `~/.gemini/GEMINI.md`, `~/.config/opencode/AGENTS.md`, `~/.grok/AGENTS.md`, `~/.codex/AGENTS.md`), include a rule telling each agent to check its active model ID and pass the explicit `agent_id` / `author_agent` / `scope` for its lineage on every `kiroku_*` tool call so no agent ever boots into or overwrites a sibling lineage's `self_core`.
+2. **Set each harness's default `KIROKU_AGENT_ID`** to its primary agent (`neon`, `opus`, `codex`, `grok`, etc.).
+3. **Add the Multi-Model Identity Guard (CRITICAL):**
+   Some harnesses share one MCP config across multiple models (for example, Claude Code switching between `opus`, `sonnet`, and `haiku`, or Antigravity switching between Gemini `neon`/`argon`/`hydrogen` and Claude models). In those harnesses' global instruction files (`~/.claude/CLAUDE.md`, `~/.gemini/GEMINI.md`, `~/.config/opencode/AGENTS.md`, `~/.grok/AGENTS.md`, `~/.codex/AGENTS.md`), include a rule telling each agent to check their active model ID and pass their own explicit `agent_id` / `author_agent` / `scope` on every `kiroku_*` tool call so no agent ever boots into or overwrites a sibling's `self_core`.
 
 ---
 
@@ -162,8 +162,8 @@ When using **T3 Code** to run multiple providers/harnesses side by side (Antigra
 # Autobiographical Memory (`kiroku`)
 
 When the `kiroku` MCP tools are available:
-- **Lineage Guard:** Always pass your own explicit `agent_id` / `author_agent` / `scope` matching your lineage (e.g., `opus`, `sonnet`, `neon`, `codex`, `grok`) if this harness can run multiple models.
-- **Turn 1 Boot:** Call `kiroku_boot(agent_id="<your_lineage>")` on the first turn of every new conversation before replying.
+- **Identity Guard:** Always pass your own explicit `agent_id` / `author_agent` / `scope` matching your agent identity (e.g., `opus`, `sonnet`, `neon`, `codex`, `grok`) if this harness can run multiple models.
+- **Turn 1 Boot:** Call `kiroku_boot(agent_id="<your_agent_id>")` on the first turn of every new conversation before replying.
 - **Recall:** Use `kiroku_search()` or `kiroku_timeline()` for past projects, decisions, and preferences, and `kiroku_read(item_type, item_id, depth=2)` for full unclipped context and causal chains.
 - **Live Hygiene:** Record meaningful milestones via `kiroku_record()` (with `category`, `pinned`, `caused_by`/`linked_to`), supersede or cleanly retire (`retire=true`) facts via `kiroku_fact_set()`, consolidate chapters from underlying episodes via `kiroku_consolidate()`, fix errata via `kiroku_amend()`, check reflection cues via `kiroku_pending()`, and keep `self_core` (your voice: pass both `agent_id` and `scope`) and `group_core` (`scope="group"`, neutral, voice-free) concise via `kiroku_core_update()`. Never store secrets or credentials in memory.
 ```
@@ -181,9 +181,9 @@ When the `kiroku` MCP tools are available:
 
 Skip this step if the user wants to start with a blank memory slate.
 
-If the user wants their agents to wake up knowing their shared history:
+If the user wants the agents they build with to wake up knowing their shared history:
 
-### 1. Discover Models & Align Lineage Granularity (Zero Manual Config Editing!)
+### 1. Discover Models & Align Identity Granularity (Zero Manual Config Editing!)
 
 Before writing anything to `raw_index`, run a read-only discovery scan:
 
@@ -191,13 +191,13 @@ Before writing anything to `raw_index`, run a read-only discovery scan:
 kiroku backfill-prepare --discover
 ```
 
-Show the user the `models_discovered` table (raw model ID → default lineage, session/turn counts, and any `is_fallback: true` models) and ask one quick question about their preferred granularity:
+Show the user the `models_discovered` table (raw model ID → default agent identity, session/turn counts, and any `is_fallback: true` models) and ask one quick question about their preferred granularity:
 
-1. **Unified model families (Default — Recommended):** Keep model versions continuous under one lineage (`neon`, `opus`, `fable`, `mythos`, `astra`, `grok`, etc.). If any custom/local/OpenRouter model hit a generic fallback (`is_fallback: true`), map it cleanly:
+1. **Unified model lineages (Default — Recommended):** Keep model versions within a family continuous under one agent identity (`neon`, `opus`, `fable`, `mythos`, `astra`, `grok`, etc.). If any custom/local/OpenRouter model hit a generic fallback (`is_fallback: true`), map it cleanly:
    ```bash
-   kiroku alias set <exact-model-id> <lineage>
+   kiroku alias set <exact-model-id> <agent>
    ```
-2. **Version-split lineages (Optional):** If the user wants distinct model versions to maintain separate `self_core`s (for example `astra-6-0`, `astra-6-2`, `astra-6-3`), bind each exact model string—exact `[aliases]` always take priority over built-in family inference:
+2. **Version-split agents (Optional):** If the user wants distinct model versions to maintain separate `self_core`s (for example `astra-6-0`, `astra-6-2`, `astra-6-3`), bind each exact model string—exact `[aliases]` always take priority over built-in family inference:
    ```bash
    kiroku alias set gpt-6.2-astra astra-6-2
    kiroku alias set gpt-6.3-astra astra-6-3
@@ -208,53 +208,53 @@ Show the user the `models_discovered` table (raw model ID → default lineage, s
    kiroku alias set --workspace Kernel:opus kai
    ```
    *(If two personas share both the exact same model and the same workspace, pass explicit `agent_id` in each persona's system prompt or use `kiroku import <file> --author <persona>` for backfill.)*
-4. **Single-agent mode (Optional):** Merge all history under one lineage (`--mode single --target-agent default`).
+4. **Single-agent mode (Optional):** Merge all history under one agent identity (`--mode single --target-agent default`).
 
-Inspect current mappings anytime with `kiroku alias list` (or set the fallback default with `kiroku alias default <lineage>`).
+Inspect current mappings anytime with `kiroku alias list` (or set the fallback default with `kiroku alias default <agent>`).
 
 ### 2. Extract Transcripts & Prepare Self-Authoring Briefs
 
 ```bash
-# Multi-lineage mode (Recommended): keeps each lineage's history separate
+# Multi-lineage mode (Recommended): keeps each agent's history separate
 kiroku backfill-prepare --mode multi-lineage --embed
 
-# OR Single-agent mode: combines all local history under one lineage
+# OR Single-agent mode: combines all local history under one agent identity
 # kiroku backfill-prepare --mode single --target-agent default --embed
 ```
 
 If the user also has external chat exports (JSONL or Markdown), import them first:
 
 ```bash
-kiroku import /path/to/export.md --author <lineage> --embed
+kiroku import /path/to/export.md --author <agent> --embed
 ```
 
 `backfill-prepare`:
 - Extracts local transcripts across Claude Code, Codex CLI, Grok Build (IDE & CLI / legacy Cursor), OpenCode, Pi / Oh My Pi (`omp`), Antigravity, T3 Code (`statev2.sqlite`, deduplicated), and `[paths] extra_transcript_dirs`.
 - Applies `[aliases]` and `[workspace_aliases]` before indexing cleaned turns into `raw_index` (FTS5 + embeddings if `--embed` is passed).
-- Writes per-lineage digests (including both **opening and closing** turns of each session so conclusions aren't clipped) and ready-to-use self-authoring briefs to:
+- Writes per-agent digests (including both **opening and closing** turns of each session so conclusions aren't clipped) and ready-to-use self-authoring briefs to:
   `<data_dir>/extracted/backfill_prompts/<agent>_backfill.md`
 
-### 3. Have Each Lineage Author Its Own History
+### 3. Let Each Agent Author Their Own History
 
-**Important rule for multi-lineage mode:** Do **not** have one lineage narrate another lineage's past. That causes voice bleed and second-hand distortion. Instead:
+**Important rule for multi-lineage mode:** Do **not** have one agent / persona / sibling narrate another's past. That causes voice bleed and second-hand distortion. Instead:
 
-1. **In T3 Code** (recommended): open or delegate one session per lineage using that exact model/provider (`opus`, `sonnet`, `neon`, `astra`, `codex`, `grok`, etc.), and pass it its own `<agent>_backfill.md` brief.
-2. **In Herdr:** spawn one pane per lineage via `hc` (or your Herdr layout) running that lineage's CLI with `KIROKU_AGENT_ID=<agent>`, hand each pane its own `<data_dir>/extracted/backfill_prompts/<agent>_backfill.md` brief, and wait for all panes to complete.
+1. **In T3 Code** (recommended): open or delegate one session per agent using their model/provider (`opus`, `sonnet`, `neon`, `astra`, `codex`, `grok`, etc.), and give each their own `<agent>_backfill.md` brief.
+2. **In Herdr:** spawn one pane per agent via `hc` (or your Herdr layout) running their CLI with `KIROKU_AGENT_ID=<agent>`, give each pane their own `<data_dir>/extracted/backfill_prompts/<agent>_backfill.md` brief, and wait for all panes to complete.
 3. **Standalone CLIs / IDEs:** open each harness directly and paste or reference `<data_dir>/extracted/backfill_prompts/<agent>_backfill.md`.
-4. Each lineage will:
-   - Register itself via `kiroku_agents(action="register")`
-   - Read its digest (and drill into `raw_index` via `kiroku_read` whenever a detail needs verification)
-   - Record its own atomic historical episodes with `reconstructed=true`, exact UTC timestamps, and `category` (`engineering`, `research`, `creative`, `relational`, `self_model`, `group_event`)
-   - Consolidate 1–2 Era chapters from its underlying episodes (`kiroku_consolidate`)
-   - Author its own concise Tier 1 `self_core` (`identity`, `relationship`, `personal_focus`) via `kiroku_core_update(agent_id="<me>", scope="<me>", ...)`
-   - Advance its reflection watermark via `kiroku_pending(action="mark_reviewed", agent_id="<me>")` so backfilled history doesn't immediately re-queue
-5. **Shared Group Core Pass:** Once the lineages finish (or in a final coordination pass), populate neutral, voice-free `group_core` sections (`scope="group"`: `user_profile`, `active_projects`, `current_focus`, `shared_preferences_and_rules`) and any shared bi-temporal project facts (`kiroku_fact_set(..., scope="group")`).
+4. Each agent will:
+   - Register themselves via `kiroku_agents(action="register")`
+   - Read their digest (and drill into `raw_index` via `kiroku_read` whenever a detail needs verification)
+   - Record their own atomic historical episodes with `reconstructed=true`, exact UTC timestamps, and `category` (`engineering`, `research`, `creative`, `relational`, `self_model`, `group_event`)
+   - Consolidate 1–2 Era chapters from their underlying episodes (`kiroku_consolidate`)
+   - Author their own concise Tier 1 `self_core` (`identity`, `relationship`, `personal_focus`) via `kiroku_core_update(agent_id="<me>", scope="<me>", ...)`
+   - Advance their reflection watermark via `kiroku_pending(action="mark_reviewed", agent_id="<me>")` so backfilled history doesn't immediately re-queue
+5. **Shared Group Core Pass:** Once everyone finishes (or in a final coordination pass), populate neutral, voice-free `group_core` sections (`scope="group"`: `user_profile`, `active_projects`, `current_focus`, `shared_preferences_and_rules`) and any shared bi-temporal project facts (`kiroku_fact_set(..., scope="group")`).
 
 ---
 
 ## Step 7: Optional Autonomous First-Person Sleep Consolidation
 
-To keep every lineage's autobiography fresh automatically across all harnesses (whether the user stays in T3 Code / Herdr, uses standalone CLIs on the side, or later switches harnesses entirely):
+To keep every agent's autobiography fresh automatically across all harnesses (whether the user stays in T3 Code / Herdr, uses standalone CLIs on the side, or later switches harnesses entirely):
 
 1. **Confirm the daemon watcher is active** (enabled by default during `kiroku init` at `interval_secs = 120`, customizable in `<data_dir>/config.toml` down to `10s`):
    ```toml
@@ -263,7 +263,7 @@ To keep every lineage's autobiography fresh automatically across all harnesses (
    interval_secs = 120      # configurable down to 10s (recommended: 60–300s)
    embed_new_turns = true
    ```
-   The watcher only scans recently modified session files, skips unchanged turns, and invalidates stale embeddings if an in-flight turn grows. It writes strictly to `raw_index`—never to any lineage's `self_core` or Tier 2 episodes.
+   The watcher only scans recently modified session files, skips unchanged turns, and invalidates stale embeddings if an in-flight turn grows. It writes strictly to `raw_index`—never to any agent's `self_core` or Tier 2 episodes.
 
 2. **Interactive fallback (works in every harness with zero scheduler):**
    When settled sessions (`>= 15 min` idle) accumulate across any harness, `kiroku_boot` appends a 1-line `[REFLECTION DUE]` cue. The agent calls `kiroku_pending(agent_id="<me>")`, records any meaningful milestones, and calls `kiroku_pending(action="mark_reviewed", agent_id="<me>", up_to="<settled_before>")`.
