@@ -127,7 +127,7 @@ kiroku doctor
 ```
 
 > [!NOTE]
-> **Offline / lightweight start:** Run `kiroku init --skip-model` to start immediately in **FTS-only mode** (`backend = "none"`, `kiroku doctor` passes with zero downloads). Run `kiroku init` later whenever you want local semantic search—it downloads the model, flips `config.toml` to `onnx`, embeds existing rows, and reloads the daemon—or point `[embedder]` at local Ollama or `llama-server`.
+> **Built-in ONNX is strongly recommended (and bundled in `-full`):** Hybrid semantic + FTS5 recall is what lets agents find paraphrased or conceptual memories, not just exact keyword matches. If you already run Ollama or `llama-server`, you can point `[embedder]` at it instead. Only use `kiroku init --skip-model` (FTS-only) as a temporary fallback on constrained machines—running `kiroku init` later upgrades cleanly to local ONNX and embeds existing rows automatically.
 
 #### 3. Wire Up Your Harnesses
 

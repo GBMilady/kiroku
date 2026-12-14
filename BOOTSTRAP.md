@@ -14,7 +14,7 @@ Before changing any files on the user's machine, ask these four short questions:
    - **Single-Agent Mode (Optional):** Works cleanly if the user explicitly wants one merged identity (`default`) across every model they run—just make sure they know Kiroku's richest features are designed for multi-agent continuity so they can opt in deliberately (or switch later).
 3. **Harnesses to connect:** Which coding harnesses or orchestrators do they use? (e.g., **T3 Code**, **Herdr**, Claude Code, Antigravity, Codex, OpenCode, Pi / Oh My Pi (`omp`), **Grok Build** IDE/CLI (formerly Cursor)).
 4. **Embeddings, watcher cadence & history backfill:**
-   - Local built-in ONNX (`BAAI/bge-small-en-v1.5`, ~67 MB model + ~24 MB ONNX Runtime, 100% offline after init), a local OpenAI-compatible HTTP endpoint (Ollama / `llama-server`), or FTS-only (`--skip-model`)?
+   - **Built-in local ONNX (`BAAI/bge-small-en-v1.5` — Default & Strongly Recommended):** Pre-bundled right inside the `-full` release archive for instant, zero-download offline setup (or auto-downloaded once by `kiroku init` on Light/source installs). Alternatively, point `[embedder]` at an existing local OpenAI-compatible HTTP endpoint (Ollama / `llama-server`). Avoid FTS-only (`--skip-model`) unless the machine is strictly constrained—hybrid semantic + FTS5 recall is core to finding paraphrased/conceptual memories, not just exact keywords.
    - Keep the **recommended background transcript watcher enabled** (default `120s` poll interval, configurable down to `10s`; powers live `raw_index` recall and autonomous sleep consolidation across all harnesses), or customize its interval?
    - Do they want to ingest and backpropagate their existing chat transcripts now?
 
@@ -60,13 +60,14 @@ All subsequent `kiroku` commands in this guide can be run via `docker exec -i ki
 Pick one shared `KIROKU_DATA_DIR` (defaults to `$XDG_DATA_HOME/kiroku` or `~/.local/share/kiroku` on macOS/Linux, `%LOCALAPPDATA%\kiroku` on Windows; set `KIROKU_DATA_DIR` consistently across every harness!).
 
 ```bash
-# Recommended: local ONNX semantic + FTS5 hybrid search + 120s background watcher enabled
+# Default (Recommended): installs bundled ONNX assets from `-full` (or downloads once on Light/source)
+# and enables the recommended 120s background watcher
 kiroku init
 
-# Optional: customize watcher interval (minimum 10s), skip model download, or disable watcher:
+# Optional: customize watcher interval (minimum 10s), disable watcher, or (discouraged fallback) FTS-only:
 # kiroku init --watcher-interval 60
-# kiroku init --skip-model
 # kiroku init --no-watcher
+# kiroku init --skip-model
 ```
 
 Verify the installation:
