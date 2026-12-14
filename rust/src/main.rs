@@ -17,9 +17,9 @@ use kiroku::extractor::{
     extract_all_harnesses_with_known, extract_antigravity_transcripts, import_generic_transcript,
 };
 use kiroku::setup::{
-    check_for_updates, run_alias_list, run_alias_remove, run_alias_set,
-    run_backfill_prepare_with_options, run_doctor, run_init_with_watcher, run_install_mcp,
-    run_set_default_agent, run_sleep_consolidation,
+    check_for_updates, emit_docker_sleep_host_helper, run_alias_list, run_alias_remove,
+    run_alias_set, run_backfill_prepare_with_options, run_doctor, run_init_with_watcher,
+    run_install_mcp, run_set_default_agent, run_sleep_consolidation,
 };
 use kiroku::storage::{ChronicleStore, SearchOpts, VALID_SCOPES};
 
@@ -115,6 +115,12 @@ enum Commands {
         /// Preview which lineages are due and the exact CLI commands without spawning any model
         #[arg(long)]
         dry_run: bool,
+        /// Emit ready-to-run host sleep scripts (POSIX sh + PowerShell) & OS scheduler templates (launchd/systemd/cron/Task Scheduler) for Docker setups
+        #[arg(long)]
+        emit_host_helper: bool,
+        /// Docker container name used with `--emit-host-helper` (default: "kiroku")
+        #[arg(long, default_value = "kiroku")]
+        container: String,
     },
 
     /// Inspect or update lineage `[aliases]`, `[workspace_aliases]`, and `[defaults] agent_id` without hand-editing config.toml
@@ -379,8 +385,17 @@ fn main() -> Result<()> {
             let res = run_install_mcp(&cfg, &harness, aid, apply)?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
-        Commands::Sleep { agent, dry_run } => {
-            let res = run_sleep_consolidation(&cfg, None, agent.as_deref(), dry_run)?;
+        Commands::Sleep {
+            agent,
+            dry_run,
+            emit_host_helper,
+            container,
+        } => {
+            let res = if emit_host_helper {
+                emit_docker_sleep_host_helper(&cfg, agent.as_deref(), &container)?
+            } else {
+                run_sleep_consolidation(&cfg, None, agent.as_deref(), dry_run)?
+            };
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
         Commands::Alias { action } => {

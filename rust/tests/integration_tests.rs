@@ -1533,6 +1533,42 @@ fn test_pi_omp_t3_statev2_extra_dirs_and_native_sleep_dry_run() {
     assert_eq!(sonnet_r["pending_sessions"], 0);
     assert_eq!(astra_r["status"], "would_run");
     assert_eq!(astra_r["program"], "codex");
+
+    // Verify `sleep --emit-host-helper` generates per-agent Docker host scripts + all 4 OS scheduler configs
+    let helper = kiroku::setup::emit_docker_sleep_host_helper(&cfg, None, "kiroku-box").unwrap();
+    assert_eq!(helper["container"], "kiroku-box");
+    assert_eq!(helper["agents"].as_array().unwrap().len(), 2);
+    let sh_script = helper["posix_script"].as_str().unwrap();
+    assert!(sh_script.contains("docker exec 'kiroku-box' kiroku pending --agent 'astra'"));
+    assert!(sh_script.contains("'codex' 'exec'"));
+    assert!(sh_script.contains("\"$PROMPT\""));
+    let ps_script = helper["powershell_script"].as_str().unwrap();
+    assert!(ps_script.contains("& docker exec 'kiroku-box' kiroku pending --agent 'astra'"));
+    assert!(ps_script.contains("Local\\KirokuDockerSleep-kiroku-box"));
+    assert!(
+        helper["schedulers"]["macos_launchd"]["plist"]
+            .as_str()
+            .unwrap()
+            .contains("com.kiroku.docker-sleep")
+    );
+    assert!(
+        helper["schedulers"]["linux_systemd"]["timer"]
+            .as_str()
+            .unwrap()
+            .contains("OnUnitActiveSec=")
+    );
+    assert!(
+        helper["schedulers"]["unix_cron"]["crontab_line"]
+            .as_str()
+            .unwrap()
+            .contains("kiroku-docker-sleep.sh")
+    );
+    assert!(
+        helper["schedulers"]["windows_task_scheduler"]["install_cmd"]
+            .as_str()
+            .unwrap()
+            .contains("KirokuDockerSleep")
+    );
 }
 
 #[test]

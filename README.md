@@ -211,7 +211,7 @@ Because Kiroku keys memory by **model lineage** rather than orchestrator, everyt
    model = "claude-opus-5-5"
    ```
 
-   Test safely anytime with `kiroku sleep --dry-run` (or run `kiroku sleep` on demand from cron / launchd / Windows Task Scheduler). For **Docker**, see the 1-line host sleep trigger below.
+   Test safely anytime with `kiroku sleep --dry-run` (or run `kiroku sleep` on demand from cron / launchd / Windows Task Scheduler). For **Docker**, generate ready-to-install host scripts & OS schedules automatically via `docker exec kiroku kiroku sleep --emit-host-helper` (details below).
 3. **Orchestrator-Native Schedules:** In **T3 Code**, schedule a periodic `schedule_task` (`freshSession: true`) per lineage; in **Herdr**, gate on `kiroku pending --exit-code` and spawn short panes via `hc` with `kiroku pending --agent <id> --emit-prompt`.
 
 ---
@@ -233,13 +233,11 @@ Because Kiroku keys memory by **model lineage** rather than orchestrator, everyt
   }
   ```
   > [!NOTE]
-  > **Docker limitations vs. native install:** Native installs (macOS / Linux / WSL2 / Windows) are recommended because the daemon can directly read host transcripts and invoke your installed agent CLIs. Inside Docker, container isolation prevents `kiroku daemon` from reading host files unless you uncomment the `:ro` transcript mounts in [docker-compose.yml](docker-compose.yml), and prevents it from spawning host binaries or accessing host OAuth keychains for unattended `[sleep]`. Interactive `[REFLECTION DUE]` wake-up cues work out of the box over MCP—and if you want automated headless sleep with Docker (no host `kiroku` binary required), schedule a single zero-token-gated host cron / launchd / Task Scheduler line:
+  > **Docker limitations vs. native install:** Native installs (macOS / Linux / WSL2 / Windows) are recommended because the daemon can directly read host transcripts and invoke your installed agent CLIs. Inside Docker, container isolation prevents `kiroku daemon` from reading host files unless you uncomment the `:ro` transcript mounts in [docker-compose.yml](docker-compose.yml), and prevents it from spawning host binaries or accessing host OAuth keychains for unattended `[sleep]`. Interactive `[REFLECTION DUE]` wake-up cues work out of the box over MCP—and if you want automated headless sleep with Docker (no host `kiroku` binary required), generate per-agent scripts and ready-to-install `launchd` / `systemd` / `cron` / Windows Task Scheduler configs from your `[[sleep.agents]]` automatically:
   > ```bash
-  > docker exec kiroku kiroku pending --agent opus --exit-code \
-  >   && docker exec kiroku kiroku pending --agent opus --emit-prompt \
-  >      | claude -p --model claude-opus-5-5 --allowedTools "mcp__kiroku__*"
+  > docker exec kiroku kiroku sleep --emit-host-helper --container kiroku
   > ```
-  > *(If you extend `FROM kiroku` with API-key CLIs inside your container, native `[sleep]` runs inside Docker directly.)*
+  > *(Generates lock-guarded POSIX sh + PowerShell scripts with exact per-harness CLI flags and zero-token `--exit-code` gating—your onboarding agent can wire the host schedule in one step. Or extend `FROM kiroku` with API-key CLIs inside your container to run `[sleep]` natively in Docker.)*
 - **Windows:**
   1. **Native Windows (x86_64):** Full native support—`kiroku mcp` runs directly in SQLite WAL mode (`busy_timeout = 15s`) and quietly auto-spawns the single-instance background `kiroku daemon` service for `[watcher]` + `[sleep]` + `[updates]` (zero console window; disable with `--standalone` / `KIROKU_NO_DAEMON=1`). `kiroku init` automatically downloads `onnxruntime.dll` + `bge-small-en-v1.5` for local hybrid semantic search (or use the `-full.zip` offline bundle, `[embedder] backend = "http"` for Ollama/`llama-server`, or `--skip-model` for FTS-only).
   2. **WSL2:** Run the Linux x86_64 binary for the shared Unix-socket daemon inside WSL2.
