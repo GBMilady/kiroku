@@ -650,6 +650,18 @@ impl ChronicleStore {
         }
 
         let db_path = config.db_path();
+        // Serialize brand-new DB creation + initial `PRAGMA journal_mode = WAL` switch on
+        // `.restore.lock` (EX) so concurrent cold-start openers (especially on Windows NTFS)
+        // never race on SQLite's initial 0-byte journal-mode conversion!
+        let mut _mig_lock: Option<crate::daemon::FileLock> = if lock_and_stop_daemon_on_migrate
+            && (!db_path.exists() || fs::metadata(&db_path).map(|m| m.len() == 0).unwrap_or(true))
+        {
+            Some(crate::daemon::FileLock::acquire_exclusive(
+                &crate::daemon::restore_lock_path(&config.data_dir),
+            )?)
+        } else {
+            None
+        };
         let mut conn = Self::open_connection(&db_path)?;
 
         // Read current PRAGMA user_version & detect whether this is an existing populated DB
@@ -678,11 +690,10 @@ impl ChronicleStore {
         // 3. For populated DBs, stop any running older daemon (fail-closed if it won't stop!) and
         //    create a SHA-256-verified rollback snapshot BEFORE modifying any schema.
         let mut pre_backup_str = String::new();
-        let mut _mig_lock: Option<crate::daemon::FileLock> = None;
         let mut db_ver = db_ver;
         let mut existing_tables = existing_tables;
         if db_ver < CURRENT_SCHEMA_VERSION {
-            if lock_and_stop_daemon_on_migrate {
+            if lock_and_stop_daemon_on_migrate && _mig_lock.is_none() {
                 _mig_lock = Some(crate::daemon::FileLock::acquire_exclusive(
                     &crate::daemon::restore_lock_path(&config.data_dir),
                 )?);
@@ -992,9 +1003,34 @@ impl ChronicleStore {
             let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
         }
         conn.busy_timeout(std::time::Duration::from_secs(15))?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA cache_size = -16000;",
-        )?;
+        // SQLite's initial rollback->WAL journal mode conversion can transiently return SQLITE_BUSY
+        // under heavy concurrent cold-start opens (especially on Windows NTFS); retry cleanly!
+        let mut last_err = None;
+        for attempt in 0..30u32 {
+            match conn.execute_batch(
+                "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA cache_size = -16000;",
+            ) {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(rusqlite::Error::SqliteFailure(err, _))
+                    if matches!(
+                        err.code,
+                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                    ) && attempt < 29 =>
+                {
+                    last_err = Some(rusqlite::Error::SqliteFailure(err, None));
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        15 + u64::from(attempt.min(10)) * 10,
+                    ));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if let Some(e) = last_err {
+            return Err(e.into());
+        }
         Ok(conn)
     }
 
@@ -3511,39 +3547,9 @@ impl ChronicleStore {
                 "anomalies": [{ "kind": "verify_error", "detail": e.to_string() }],
             })
         });
-        // Redact other lineages' private episode IDs/details in `anomalies` before returning boot JSON
-        if let Some(arr) = integrity_report
-            .get_mut("anomalies")
-            .and_then(Value::as_array_mut)
-        {
-            for anom in arr.iter_mut() {
-                let it = anom.get("item_type").and_then(Value::as_str).unwrap_or("");
-                let scope = anom.get("scope").and_then(Value::as_str).unwrap_or("");
-                let iid = anom
-                    .get("item_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                if it == "episode" && scope != caller && scope != GROUP_SCOPE && !iid.is_empty() {
-                    let is_priv: bool = conn
-                        .query_row(
-                            "SELECT visibility = 'private' FROM episodes WHERE id = ?1",
-                            params![iid],
-                            |r| r.get(0),
-                        )
-                        .optional()
-                        .unwrap_or(None)
-                        .unwrap_or(false);
-                    if is_priv && let Some(obj) = anom.as_object_mut() {
-                        obj.insert("item_id".into(), json!("<private-episode-redacted>"));
-                        obj.insert(
-                            "detail".into(),
-                            json!("private episode in another lineage failed integrity check (redacted)"),
-                        );
-                    }
-                }
-            }
-        }
+        // Redact other lineages' private items (`core_memory`, lineage `fact`, `amendment`, and
+        // private/deleted/unproven `episode`s) in `anomalies` before returning boot JSON.
+        crate::integrity::redact_cross_lineage_anomalies(&conn, &caller, &mut integrity_report);
 
         Ok(json!({
             "caller_agent": caller,

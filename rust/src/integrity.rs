@@ -1076,13 +1076,14 @@ fn read_latest_raw_state(conn: &Connection) -> Result<Option<(i64, [u8; 32])>> {
     Ok(Some((cnt, xor)))
 }
 
-/// Authenticate the tail `raw_state` ledger entry's full `chain_hash` (including HMAC when keyed)
-/// and `content_sha256` BEFORE extending it — blocks laundering raw deletions by temporarily
-/// editing the tail `raw_batch`'s `detail_json`!
+/// Authenticate the full `raw_index` ledger scope chain AND the tail `raw_state` entry's
+/// `chain_hash` + `content_sha256` BEFORE extending it — blocks laundering raw deletions by
+/// editing `detail_json` OR hiding the tail via `action`/`item_type` mutations!
 fn read_latest_raw_state_verified(
     conn: &Connection,
     key: Option<&[u8]>,
 ) -> Result<Option<(i64, [u8; 32])>> {
+    verify_scope_chain_intact(conn, key, RAW_SCOPE)?;
     let row: Option<(i64, String, String, String, String, String, String, String, String, String)> =
         conn.query_row(
             "SELECT seq, scope, action, content_sha256, algo, key_fp, prev_chain_hash, chain_hash, detail_json, recorded_at
@@ -3519,6 +3520,110 @@ fn verify_integrity_inner(
     }))
 }
 
+/// Redact cross-lineage private items (`core_memory`, lineage-scoped `fact`, `amendment`, and
+/// private/deleted/unproven `episode`s) inside a `verify_integrity_for_agent` JSON report before
+/// returning it from `kiroku_boot` to `caller`. Fail-closed: if an episode in another lineage's
+/// scope cannot be proven `visibility == "group"` across both live & latest sealed snapshot, redact it.
+pub fn redact_cross_lineage_anomalies(conn: &Connection, caller: &str, report: &mut Value) {
+    let Some(arr) = report.get_mut("anomalies").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for anom in arr.iter_mut() {
+        let it = anom
+            .get("item_type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let scope = anom
+            .get("scope")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let iid = anom
+            .get("item_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if scope.is_empty()
+            || scope == caller
+            || scope == "group"
+            || scope == RAW_SCOPE
+            || iid.is_empty()
+        {
+            continue;
+        }
+        let should_redact = match it.as_str() {
+            "chapter" | "ledger_checkpoint" | "raw_state" | "agent" => false,
+            "episode" => {
+                let live_vis: Option<String> = conn
+                    .query_row(
+                        "SELECT visibility FROM episodes WHERE id = ?1",
+                        params![&iid],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .unwrap_or(None);
+                let sealed_snap: Option<(String, Option<Vec<u8>>)> = conn
+                    .query_row(
+                        "SELECT content_sha256, snapshot_gz FROM integrity_ledger
+                         WHERE item_type = 'episode' AND item_id = ?1 AND action != 'manual_reseal_deleted'
+                         ORDER BY seq DESC LIMIT 1",
+                        params![&iid],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .unwrap_or(None);
+                let sealed_vis = sealed_snap.and_then(|(sha, gz)| {
+                    match verify_snapshot_blob(gz.as_deref(), &sha) {
+                        SnapshotCheck::Verified(v) => v
+                            .get("visibility")
+                            .and_then(Value::as_str)
+                            .map(String::from),
+                        SnapshotCheck::TamperedOrErased(_) => None,
+                    }
+                });
+                // Fail-closed: must have at least one verified visibility AND every present visibility must be "group"
+                let mut saw_any = false;
+                let mut all_group = true;
+                if let Some(v) = live_vis {
+                    saw_any = true;
+                    if v != "group" {
+                        all_group = false;
+                    }
+                }
+                if let Some(v) = sealed_vis {
+                    saw_any = true;
+                    if v != "group" {
+                        all_group = false;
+                    }
+                }
+                !(saw_any && all_group)
+            }
+            _ => true,
+        };
+        if should_redact && let Some(obj) = anom.as_object_mut() {
+            let label = redacted_item_label(&it);
+            obj.insert("item_id".into(), json!(label));
+            obj.insert(
+                "detail".into(),
+                json!(format!(
+                    "private {it} in another lineage failed integrity check (redacted)"
+                )),
+            );
+        }
+    }
+}
+
+fn redacted_item_label(item_type: &str) -> &'static str {
+    match item_type {
+        "episode" => "<private-episode-redacted>",
+        "core_memory" => "<private-core-redacted>",
+        "fact" => "<private-fact-redacted>",
+        "amendment" => "<private-amendment-redacted>",
+        _ => "<private-item-redacted>",
+    }
+}
+
 /// Budget-bounded forensic report for `kiroku_pending(action="integrity")` & `kiroku verify --forensic`.
 /// Verifies ALL scopes (matching `kiroku_boot` so boot and forensic reports never disagree), while
 /// redacting private episodes belonging to OTHER lineages when `agent_id = Some(caller)`.
@@ -3622,20 +3727,26 @@ fn forensic_integrity_inner(
         }
     }
 
-    // Helper: never expose another lineage's private episode title/diff/tombstone in cross-lineage reports!
+    // Fail-closed cross-lineage redaction:
+    // For any item owned by ANOTHER lineage's scope (`scope != caller && scope != "group" && scope != RAW_SCOPE`),
+    // redact EVERYTHING (`core_memory`, lineage-scoped `fact`, `amendment`, private/unknown `episode`)
+    // UNLESS it is a `chapter`/`ledger_checkpoint`/`raw_state`/`agent`, OR an `episode` explicitly
+    // proven `visibility == "group"` in the provided snapshot (if `snap_opt` is `None`, fail closed -> true).
     let is_private_other = |item_type: &str, scope: &str, snap_opt: Option<&Value>| -> bool {
         let Some(caller) = agent_id else {
             return false;
         };
-        if scope == caller || scope == "group" || scope == RAW_SCOPE {
+        if scope.is_empty() || scope == caller || scope == "group" || scope == RAW_SCOPE {
             return false;
         }
-        if item_type == "episode" {
-            if let Some(sv) = snap_opt {
-                return sv.get("visibility").and_then(Value::as_str) == Some("private");
+        match item_type {
+            "chapter" | "ledger_checkpoint" | "raw_state" | "agent" => false,
+            "episode" => {
+                snap_opt.and_then(|sv| sv.get("visibility").and_then(Value::as_str))
+                    != Some("group")
             }
+            _ => true,
         }
-        false
     };
 
     let mut forensic_anomalies: Vec<Value> = Vec::new();
@@ -3648,14 +3759,14 @@ fn forensic_integrity_inner(
             let kind = anom["kind"].as_str().unwrap_or("");
             let it = anom["item_type"].as_str().unwrap_or("");
             let iid = anom["item_id"].as_str().unwrap_or("");
+            let anom_scope = anom["scope"].as_str().unwrap_or("");
 
             if kind == "snapshot_tampered_or_erased" {
-                let live_priv = live_map
-                    .get(&(it.to_string(), iid.to_string()))
-                    .map(|l| is_private_other(it, &l.scope, Some(&l.snapshot)))
-                    .unwrap_or(false);
+                let live_row = live_map.get(&(it.to_string(), iid.to_string()));
+                let eff_scope = live_row.map(|l| l.scope.as_str()).unwrap_or(anom_scope);
+                let live_priv = is_private_other(it, eff_scope, live_row.map(|l| &l.snapshot));
                 let display_id = if live_priv {
-                    "<private-episode-redacted>".to_string()
+                    redacted_item_label(it).to_string()
                 } else {
                     clip_str(iid, 96)
                 };
@@ -3689,17 +3800,20 @@ fn forensic_integrity_inner(
                     (item_history.get(&key_pair), live_map.get(&key_pair))
                     && let Some(last) = hist.last()
                 {
-                    if is_private_other(it, &live.scope, Some(&live.snapshot)) {
-                        if let Some(obj) = enriched.as_object_mut() {
-                            obj.insert("item_id".into(), json!("<private-episode-redacted>"));
-                            obj.insert("detail".into(), json!("private episode in another lineage failed integrity check (redacted)"));
-                        }
-                    } else {
-                        match verify_snapshot_blob(
-                            last.snapshot_gz.as_deref(),
-                            &last.content_sha256,
-                        ) {
-                            SnapshotCheck::Verified(before_val) => {
+                    let live_priv = is_private_other(it, &live.scope, Some(&live.snapshot));
+                    match verify_snapshot_blob(last.snapshot_gz.as_deref(), &last.content_sha256) {
+                        SnapshotCheck::Verified(before_val) => {
+                            if live_priv || is_private_other(it, &last.scope, Some(&before_val)) {
+                                if let Some(obj) = enriched.as_object_mut() {
+                                    obj.insert("item_id".into(), json!(redacted_item_label(it)));
+                                    obj.insert(
+                                        "detail".into(),
+                                        json!(format!(
+                                            "private {it} in another lineage failed integrity check (redacted)"
+                                        )),
+                                    );
+                                }
+                            } else {
                                 let diff =
                                     compute_snapshot_diff(&before_val, &live.snapshot, field_win);
                                 if let Some(obj) = enriched.as_object_mut() {
@@ -3707,18 +3821,39 @@ fn forensic_integrity_inner(
                                     obj.insert("diff".into(), diff);
                                 }
                             }
-                            SnapshotCheck::TamperedOrErased(why) => {
+                        }
+                        SnapshotCheck::TamperedOrErased(why) => {
+                            if live_priv || is_private_other(it, &last.scope, None) {
                                 if let Some(obj) = enriched.as_object_mut() {
-                                    obj.insert("snapshot_verified".into(), json!(false));
+                                    obj.insert("item_id".into(), json!(redacted_item_label(it)));
                                     obj.insert(
-                                        "snapshot_alert".into(),
-                                        json!("snapshot_tampered_or_erased"),
+                                        "detail".into(),
+                                        json!(format!(
+                                            "private {it} in another lineage failed integrity check (redacted)"
+                                        )),
                                     );
-                                    obj.insert("snapshot_reason".into(), json!(why));
                                 }
+                            }
+                            if let Some(obj) = enriched.as_object_mut() {
+                                obj.insert("snapshot_verified".into(), json!(false));
+                                obj.insert(
+                                    "snapshot_alert".into(),
+                                    json!("snapshot_tampered_or_erased"),
+                                );
+                                obj.insert("snapshot_reason".into(), json!(why));
                             }
                         }
                     }
+                } else if is_private_other(it, anom_scope, None)
+                    && let Some(obj) = enriched.as_object_mut()
+                {
+                    obj.insert("item_id".into(), json!(redacted_item_label(it)));
+                    obj.insert(
+                        "detail".into(),
+                        json!(format!(
+                            "private {it} in another lineage failed integrity check (redacted)"
+                        )),
+                    );
                 }
             } else if kind == "sealed_row_deleted" {
                 if let Some(hist) = item_history.get(&key_pair)
@@ -3728,15 +3863,12 @@ fn forensic_integrity_inner(
                         SnapshotCheck::Verified(before_val) => {
                             if is_private_other(it, &last.scope, Some(&before_val)) {
                                 if let Some(obj) = enriched.as_object_mut() {
-                                    obj.insert(
-                                        "item_id".into(),
-                                        json!("<private-episode-redacted>"),
-                                    );
+                                    obj.insert("item_id".into(), json!(redacted_item_label(it)));
                                     obj.insert(
                                         "detail".into(),
-                                        json!(
-                                            "private episode in another lineage deleted (redacted)"
-                                        ),
+                                        json!(format!(
+                                            "private {it} in another lineage deleted (redacted)"
+                                        )),
                                     );
                                 }
                             } else if let Some(obj) = enriched.as_object_mut() {
@@ -3748,6 +3880,17 @@ fn forensic_integrity_inner(
                             }
                         }
                         SnapshotCheck::TamperedOrErased(why) => {
+                            if is_private_other(it, &last.scope, None)
+                                && let Some(obj) = enriched.as_object_mut()
+                            {
+                                obj.insert("item_id".into(), json!(redacted_item_label(it)));
+                                obj.insert(
+                                    "detail".into(),
+                                    json!(format!(
+                                        "private {it} in another lineage deleted (redacted)"
+                                    )),
+                                );
+                            }
                             if let Some(obj) = enriched.as_object_mut() {
                                 obj.insert("snapshot_verified".into(), json!(false));
                                 obj.insert(
@@ -3758,18 +3901,28 @@ fn forensic_integrity_inner(
                             }
                         }
                     }
+                } else if is_private_other(it, anom_scope, None)
+                    && let Some(obj) = enriched.as_object_mut()
+                {
+                    obj.insert("item_id".into(), json!(redacted_item_label(it)));
+                    obj.insert(
+                        "detail".into(),
+                        json!(format!(
+                            "private {it} in another lineage deleted (redacted)"
+                        )),
+                    );
                 }
             } else if kind == "unsealed_row_inserted"
                 && let Some(live) = live_map.get(&key_pair)
                 && let Some(obj) = enriched.as_object_mut()
             {
                 if is_private_other(it, &live.scope, Some(&live.snapshot)) {
-                    obj.insert("item_id".into(), json!("<private-episode-redacted>"));
+                    obj.insert("item_id".into(), json!(redacted_item_label(it)));
                     obj.insert(
                         "detail".into(),
-                        json!(
-                            "private episode in another lineage failed integrity check (redacted)"
-                        ),
+                        json!(format!(
+                            "private {it} in another lineage failed integrity check (redacted)"
+                        )),
                     );
                 } else {
                     obj.insert(
@@ -3777,6 +3930,17 @@ fn forensic_integrity_inner(
                         extract_tombstone(&live.snapshot, field_win),
                     );
                 }
+            } else if !iid.is_empty()
+                && is_private_other(it, anom_scope, live_map.get(&key_pair).map(|l| &l.snapshot))
+                && let Some(obj) = enriched.as_object_mut()
+            {
+                obj.insert("item_id".into(), json!(redacted_item_label(it)));
+                obj.insert(
+                    "detail".into(),
+                    json!(format!(
+                        "private {it} in another lineage failed integrity check (redacted)"
+                    )),
+                );
             }
             forensic_anomalies.push(enriched);
         }
@@ -3831,15 +3995,27 @@ fn forensic_integrity_inner(
             "stated_reason": stated_reason,
         });
 
-        let mut is_priv_entry = live_map
+        // For non-episode private-by-scope types (`core_memory`, lineage `fact`, `amendment`),
+        // `is_private_other` immediately returns true; for `episode`, fail closed unless EVERY
+        // available snapshot (live + sealed) proves `visibility == "group"`.
+        let mut is_priv_entry = if let Some(live) = live_map.get(&key_pair) {
+            is_private_other(&entry.item_type, &entry.scope, Some(&live.snapshot))
+        } else if entry.item_type == "episode" {
+            // Live row may have been deleted; wait for sealed snapshot check below (defaults fail-closed if missing!)
+            false
+        } else {
+            is_private_other(&entry.item_type, &entry.scope, None)
+        };
+        let mut saw_verified_episode_snap = live_map
             .get(&key_pair)
-            .map(|l| is_private_other(&entry.item_type, &entry.scope, Some(&l.snapshot)))
+            .map(|_| entry.item_type == "episode")
             .unwrap_or(false);
 
-        if entry.action == "manual_reseal_deleted" {
+        if entry.action == "manual_reseal_deleted" && entry.item_type != "raw_state" {
             if let Some(prev) = prior {
                 match verify_snapshot_blob(prev.snapshot_gz.as_deref(), &prev.content_sha256) {
                     SnapshotCheck::Verified(before_val) => {
+                        saw_verified_episode_snap = true;
                         if is_private_other(&entry.item_type, &entry.scope, Some(&before_val)) {
                             is_priv_entry = true;
                         }
@@ -3849,6 +4025,9 @@ fn forensic_integrity_inner(
                         }
                     }
                     SnapshotCheck::TamperedOrErased(why) => {
+                        if is_private_other(&entry.item_type, &entry.scope, None) {
+                            is_priv_entry = true;
+                        }
                         rec["snapshot_verified"] = json!(false);
                         rec["snapshot_alert"] = json!("snapshot_tampered_or_erased");
                         rec["snapshot_reason"] = json!(why);
@@ -3857,18 +4036,21 @@ fn forensic_integrity_inner(
                                 "kind": "snapshot_tampered_or_erased",
                                 "seq": prev.seq,
                                 "item_type": entry.item_type,
-                                "item_id": if is_priv_entry { "<private-episode-redacted>" } else { &entry.item_id },
+                                "item_id": if is_priv_entry { redacted_item_label(&entry.item_type) } else { &entry.item_id },
                                 "reason": why,
                             }));
                         }
                     }
                 }
+            } else if is_private_other(&entry.item_type, &entry.scope, None) {
+                is_priv_entry = true;
             }
         } else if entry.item_type != "ledger_checkpoint" && entry.item_type != "raw_state" {
             let after_chk =
                 verify_snapshot_blob(entry.snapshot_gz.as_deref(), &entry.content_sha256);
             match (prior, after_chk) {
                 (Some(prev), SnapshotCheck::Verified(after_val)) => {
+                    saw_verified_episode_snap = true;
                     if is_private_other(&entry.item_type, &entry.scope, Some(&after_val)) {
                         is_priv_entry = true;
                     }
@@ -3884,6 +4066,9 @@ fn forensic_integrity_inner(
                             }
                         }
                         SnapshotCheck::TamperedOrErased(why) => {
+                            if is_private_other(&entry.item_type, &entry.scope, None) {
+                                is_priv_entry = true;
+                            }
                             rec["snapshot_verified"] = json!(false);
                             rec["snapshot_alert"] = json!("snapshot_tampered_or_erased");
                             rec["snapshot_reason"] = json!(why);
@@ -3892,7 +4077,7 @@ fn forensic_integrity_inner(
                                     "kind": "snapshot_tampered_or_erased",
                                     "seq": prev.seq,
                                     "item_type": entry.item_type,
-                                    "item_id": if is_priv_entry { "<private-episode-redacted>" } else { &entry.item_id },
+                                    "item_id": if is_priv_entry { redacted_item_label(&entry.item_type) } else { &entry.item_id },
                                     "reason": why,
                                 }));
                             }
@@ -3900,6 +4085,7 @@ fn forensic_integrity_inner(
                     }
                 }
                 (None, SnapshotCheck::Verified(after_val)) => {
+                    saw_verified_episode_snap = true;
                     if is_private_other(&entry.item_type, &entry.scope, Some(&after_val)) {
                         is_priv_entry = true;
                     }
@@ -3912,6 +4098,9 @@ fn forensic_integrity_inner(
                     }
                 }
                 (_, SnapshotCheck::TamperedOrErased(why)) => {
+                    if is_private_other(&entry.item_type, &entry.scope, None) {
+                        is_priv_entry = true;
+                    }
                     rec["snapshot_verified"] = json!(false);
                     rec["snapshot_alert"] = json!("snapshot_tampered_or_erased");
                     rec["snapshot_reason"] = json!(why);
@@ -3920,7 +4109,7 @@ fn forensic_integrity_inner(
                             "kind": "snapshot_tampered_or_erased",
                             "seq": entry.seq,
                             "item_type": entry.item_type,
-                            "item_id": if is_priv_entry { "<private-episode-redacted>" } else { &entry.item_id },
+                            "item_id": if is_priv_entry { redacted_item_label(&entry.item_type) } else { &entry.item_id },
                             "reason": why,
                         }));
                     }
@@ -3942,8 +4131,14 @@ fn forensic_integrity_inner(
         } else if entry.action == "manual_restore" {
             rec["source"] = detail_v["source"].clone();
         }
+        if entry.item_type == "episode"
+            && !saw_verified_episode_snap
+            && is_private_other(&entry.item_type, &entry.scope, None)
+        {
+            is_priv_entry = true;
+        }
         if is_priv_entry {
-            rec["item_id"] = json!("<private-episode-redacted>");
+            rec["item_id"] = json!(redacted_item_label(&entry.item_type));
             rec["redacted"] = json!(true);
         }
         unreviewed_reseals.push(rec);
@@ -5068,7 +5263,14 @@ pub fn reseal_integrity(
     };
     sync_anchor_file(conn, data_dir, key, anchor_reset)?;
 
-    let post = verify_integrity(conn, data_dir, key, scopes_filter, true)?;
+    let post_scopes: Option<BTreeSet<String>> = if scopes_filter.is_some() {
+        let mut ps = expanded_scopes.clone();
+        ps.insert(RAW_SCOPE.to_string());
+        Some(ps)
+    } else {
+        None
+    };
+    let post = verify_integrity(conn, data_dir, key, post_scopes.as_ref(), true)?;
     Ok(json!({
         "resealed": true,
         "rebuilt_chain": false,

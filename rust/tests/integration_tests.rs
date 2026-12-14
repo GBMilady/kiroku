@@ -5504,3 +5504,227 @@ fn test_final_v1_1_real_v1_migration_reseal_parity_laundering_and_concurrent_ope
     let final_conc = ChronicleStore::open(ChronicleConfig::for_test(conc_dir)).unwrap();
     assert_eq!(final_conc.verify_integrity(None, true).unwrap()["ok"], true);
 }
+
+#[test]
+fn test_final_v1_1_raw_tail_hiding_and_cross_lineage_full_redaction() {
+    let td = tempfile::tempdir().unwrap();
+
+    // 1. Opus P1-1: Hiding the tail `raw_state` row by mutating `action` OR `item_type`
+    //    MUST be refused by `index_raw_turns` in both keyed and unkeyed stores!
+    for (label, key_opt) in [
+        ("keyed", Some(b"opus-p1-1-key-secret".to_vec())),
+        ("unkeyed", None),
+    ] {
+        let dir = td.path().join(format!("raw_tail_hide_{label}"));
+        let mut cfg = ChronicleConfig::for_test(dir.clone());
+        cfg.integrity_key = key_opt;
+        let st = ChronicleStore::open(cfg.clone()).unwrap();
+        let make_turn = |id: &str, step: i64, text: &str| RawTurn {
+            id: id.into(),
+            conversation_id: "c-hide".into(),
+            step_index: step,
+            role: "user".into(),
+            occurred_at: format!("2026-12-14T11:0{step}:00Z"),
+            local_date: "2026-12-14".into(),
+            thread_title: "Hide tail".into(),
+            workspace: "Kiroku".into(),
+            content: text.into(),
+            author_agent: "alice".into(),
+            model_name: "claude-opus-5-5".into(),
+            thread_kind: "direct".into(),
+            is_subagent: false,
+            char_count: text.len(),
+        };
+        st.index_raw_turns(&[make_turn("rt-1", 0, "turn 1")], false)
+            .unwrap();
+        st.index_raw_turns(&[make_turn("rt-2", 1, "turn 2")], false)
+            .unwrap();
+
+        // (a) Hide tail by setting action = 'manual_reseal_deleted'
+        let tail_seq: i64 = {
+            let conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+            let seq: i64 = conn
+                .query_row(
+                    "SELECT MAX(seq) FROM integrity_ledger WHERE scope = 'raw_index'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            conn.execute("DELETE FROM raw_index WHERE id = 'rt-2'", [])
+                .unwrap();
+            conn.execute(
+                "UPDATE integrity_ledger SET action = 'manual_reseal_deleted' WHERE seq = ?1",
+                rusqlite::params![seq],
+            )
+            .unwrap();
+            seq
+        };
+        assert!(
+            st.index_raw_turns(&[make_turn("rt-3", 2, "turn 3")], false)
+                .is_err(),
+            "{label}: index_raw_turns must refuse when raw_index tail action was mutated"
+        );
+
+        // (b) Hide tail by mutating item_type away from 'raw_state'
+        {
+            let conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+            conn.execute(
+                "UPDATE integrity_ledger SET action = 'raw_batch', item_type = 'decoy' WHERE seq = ?1",
+                rusqlite::params![tail_seq],
+            )
+            .unwrap();
+        }
+        assert!(
+            st.index_raw_turns(&[make_turn("rt-3", 2, "turn 3")], false)
+                .is_err(),
+            "{label}: index_raw_turns must refuse when raw_index tail item_type was mutated"
+        );
+    }
+
+    // 2. Mythos-chan P1-1 + Opus P1-2 + Boot deleted private episode:
+    //    Cross-lineage `forensic_integrity_report` AND `boot` JSON MUST redact another lineage's
+    //    `self_core`, lineage-scoped `fact`, `amendment`, AND deleted/tampered private `episode`
+    //    across BOTH `--force-rebuild-chain` AND tamper+delete+reseal flows!
+    let priv_dir = td.path().join("cross_lineage_redaction");
+    let mut priv_cfg = ChronicleConfig::for_test(priv_dir.clone());
+    priv_cfg.integrity_key = Some(b"redaction-key-2026".to_vec());
+    let st = ChronicleStore::open(priv_cfg.clone()).unwrap();
+
+    st.core_update(
+        "personal_notes",
+        "CANARY-ALICE-SELF-CORE-777 secret feelings",
+        "init",
+        Some("alice"),
+    )
+    .unwrap();
+    let priv_fact = st
+        .fact_set(
+            "alice_diary_subject",
+            "secret_pref",
+            "CANARY-ALICE-PRIVATE-FACT-888",
+            "alice",
+            Some("alice"),
+            None,
+            None,
+            None,
+            1.0,
+            "private note",
+            true,
+            false,
+        )
+        .unwrap();
+    let priv_fact_id = priv_fact["fact"]["id"].as_str().unwrap().to_string();
+    let priv_ep = st
+        .record_episode(
+            "SecretDiarySlug555",
+            "CANARY-ALICE-PRIVATE-EP-999 original body",
+            RecordEpisodeOpts {
+                author_agent: Some("alice"),
+                visibility: "private",
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    st.amend_item(
+        "episode",
+        &priv_ep.id,
+        AmendOpts {
+            body: Some("CANARY-ALICE-PRIVATE-EP-AMENDED-666"),
+            reason: "private edit",
+            caller_agent: Some("alice"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let canaries = [
+        "CANARY-ALICE-SELF-CORE-777",
+        "CANARY-ALICE-PRIVATE-FACT-888",
+        "CANARY-ALICE-PRIVATE-EP-999",
+        "CANARY-ALICE-PRIVATE-EP-AMENDED-666",
+        "secretdiaryslug555",
+        "alice_diary_subject",
+    ];
+    let assert_no_leaks = |label: &str, v: &serde_json::Value| {
+        let s = serde_json::to_string(v).unwrap();
+        let sl = s.to_lowercase();
+        for c in canaries {
+            assert!(
+                !sl.contains(&c.to_lowercase()),
+                "{label} leaked canary `{c}`: {s}"
+            );
+        }
+        assert!(
+            !s.contains(&priv_ep.id),
+            "{label} leaked private episode id: {s}"
+        );
+        assert!(
+            !s.contains(&priv_fact_id),
+            "{label} leaked lineage-scoped fact id: {s}"
+        );
+    };
+
+    // Case A: Healthy `--reseal --force-rebuild-chain` (documented keyed upgrade flow)
+    st.reseal_integrity(None, "documented keyed upgrade", true)
+        .unwrap();
+    let bob_after_rebuild = st.forensic_integrity_report(Some("bob"), 20, None).unwrap();
+    assert_eq!(bob_after_rebuild["stage"], "review_due");
+    assert_no_leaks("bob forensic after force-rebuild-chain", &bob_after_rebuild);
+    // Sanity: Alice herself STILL sees her own items
+    let alice_after_rebuild = st
+        .forensic_integrity_report(Some("alice"), 20, None)
+        .unwrap();
+    assert!(
+        serde_json::to_string(&alice_after_rebuild)
+            .unwrap()
+            .contains("CANARY-ALICE-SELF-CORE-777"),
+        "alice must still see her own forensic details"
+    );
+    st.acknowledge_integrity(Some("bob"), None, "ack rebuild")
+        .unwrap();
+
+    // Case B: Tamper alice's self_core + scoped fact, delete amendment_history row, AND DELETE alice's private episode!
+    {
+        let conn = rusqlite::Connection::open(priv_cfg.db_path()).unwrap();
+        conn.execute(
+            "UPDATE core_memory SET content = 'FORGED-CORE-CANARY-ALICE-SELF-CORE-777' WHERE scope = 'alice' AND section = 'personal_notes'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE facts SET object = 'FORGED-FACT-CANARY-ALICE-PRIVATE-FACT-888' WHERE id = ?1",
+            rusqlite::params![priv_fact_id],
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM amendment_history WHERE item_id = ?1",
+            rusqlite::params![priv_ep.id],
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM episodes WHERE id = ?1",
+            rusqlite::params![priv_ep.id],
+        )
+        .unwrap();
+    }
+    let bob_boot_alert = st.boot(Some("bob"), 5, 5, 5, 8).unwrap();
+    let bob_forensic_alert = st.forensic_integrity_report(Some("bob"), 20, None).unwrap();
+    assert_eq!(bob_boot_alert["integrity"]["ok"], false);
+    assert_eq!(bob_forensic_alert["stage"], "alert");
+    assert_no_leaks(
+        "bob boot JSON during alert (incl. deleted private ep)",
+        &bob_boot_alert,
+    );
+    assert_no_leaks("bob forensic report during alert", &bob_forensic_alert);
+
+    // Reseal globally -> bob's post-reseal review_due report must ALSO have zero leaks!
+    st.reseal_integrity(None, "post-tamper reseal", false)
+        .unwrap();
+    let bob_forensic_review = st.forensic_integrity_report(Some("bob"), 20, None).unwrap();
+    assert_eq!(bob_forensic_review["stage"], "review_due");
+    assert_no_leaks(
+        "bob forensic report post-reseal review_due",
+        &bob_forensic_review,
+    );
+}
