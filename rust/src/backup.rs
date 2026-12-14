@@ -1,0 +1,1412 @@
+//! WAL-safe 3-2-1 backup, fail-forward mount/IO isolation, parallel transcript replay mirrors, offsite git vault & verified restore.
+
+use std::collections::{BTreeMap, HashSet};
+#[cfg(unix)]
+use std::ffi::CString;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow};
+use chrono::{Datelike, NaiveDateTime, Utc};
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use rusqlite::{Connection, OpenFlags, backup::Backup};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::config::ChronicleConfig;
+use crate::extractor::extract_all_harnesses;
+use crate::storage::{ChronicleStore, VALID_SCOPES, now_utc_iso};
+
+fn utc_stamp() -> String {
+    Utc::now().format("%Y%m%dT%H%M%SZ").to_string()
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    let mut fh = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = fh.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn gzip_file(src: &Path, dst: &Path) -> Result<u64> {
+    let mut f_in = File::open(src)?;
+    let f_out = File::create(dst)?;
+    let mut enc = GzEncoder::new(f_out, Compression::default());
+    io::copy(&mut f_in, &mut enc)?;
+    enc.finish()?;
+    Ok(dst.metadata()?.len())
+}
+
+fn gunzip_file(src: &Path, dst: &Path) -> Result<u64> {
+    let f_in = File::open(src)?;
+    let mut dec = GzDecoder::new(f_in);
+    let mut f_out = File::create(dst)?;
+    io::copy(&mut dec, &mut f_out)?;
+    Ok(dst.metadata()?.len())
+}
+
+/// Return the external mount root prefix for macOS (`/Volumes/<vol>`) or Linux (`/mnt/<vol>`, `/media/<user>/<vol>`, `/run/media/<user>/<vol>`).
+fn external_mount_root(dest: &Path) -> Option<(PathBuf, PathBuf)> {
+    let parts: Vec<String> = dest
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_string())
+        .collect();
+    if parts.first().map(String::as_str) != Some("/") {
+        return None;
+    }
+    match parts.get(1).map(String::as_str) {
+        Some("Volumes") | Some("mnt") if parts.len() >= 3 => {
+            let parent = PathBuf::from(format!("/{}", parts[1]));
+            let root = parent.join(&parts[2]);
+            Some((parent, root))
+        }
+        Some("media") if parts.len() >= 4 => {
+            let parent = PathBuf::from("/media").join(&parts[2]);
+            let root = parent.join(&parts[3]);
+            Some((parent, root))
+        }
+        Some("run") if parts.get(2).map(String::as_str) == Some("media") && parts.len() >= 5 => {
+            let parent = PathBuf::from("/run/media").join(&parts[3]);
+            let root = parent.join(&parts[4]);
+            Some((parent, root))
+        }
+        _ => None,
+    }
+}
+
+pub fn is_external_mount_path(dest: &Path) -> bool {
+    external_mount_root(dest).is_some()
+}
+
+/// Cross-platform mount check (macOS `/Volumes/<vol>`, Linux `/mnt/<vol>`, `/media/<user>/<vol>`):
+/// verifies the target volume is a real mounted writable filesystem (different `st_dev` than parent).
+#[cfg(unix)]
+pub fn is_mount_available(dest: &Path) -> bool {
+    if let Some((parent, vol_root)) = external_mount_root(dest) {
+        let Ok(vol_meta) = fs::metadata(&vol_root) else {
+            return false;
+        };
+        let Ok(parent_meta) = fs::metadata(&parent) else {
+            return false;
+        };
+        if !vol_meta.is_dir() || vol_meta.dev() == parent_meta.dev() {
+            return false;
+        }
+        if let Ok(cstr) = CString::new(vol_root.as_os_str().as_bytes()) {
+            return unsafe { libc::access(cstr.as_ptr(), libc::W_OK) == 0 };
+        }
+        return false;
+    }
+    true
+}
+
+#[cfg(not(unix))]
+pub fn is_mount_available(dest: &Path) -> bool {
+    let s = dest.to_string_lossy();
+    if s.starts_with("/Volumes/") || s.starts_with("/mnt/") || s.starts_with("/media/") {
+        return dest.exists() || dest.parent().map(|p| p.exists()).unwrap_or(false);
+    }
+    if let Some(root) = dest.ancestors().last() {
+        return root.exists();
+    }
+    true
+}
+
+fn sync_state_path(config: &ChronicleConfig) -> PathBuf {
+    config.data_dir.join("backups").join("sync_state.json")
+}
+
+pub fn load_sync_state(config: &ChronicleConfig) -> Value {
+    let fp = sync_state_path(config);
+    if let Ok(txt) = fs::read_to_string(&fp)
+        && let Ok(mut v) = serde_json::from_str::<Value>(&txt)
+        && let Some(obj) = v.as_object_mut()
+    {
+        for key in ["chronicle", "transcript_replays", "offsite_vault"] {
+            if !obj.get(key).map(Value::is_object).unwrap_or(false) {
+                obj.insert(key.into(), json!({}));
+            }
+        }
+        return v;
+    }
+    json!({
+        "chronicle": {},
+        "transcript_replays": {},
+        "offsite_vault": {},
+    })
+}
+
+fn save_sync_state(config: &ChronicleConfig, state: &Value) -> Result<()> {
+    let fp = sync_state_path(config);
+    if let Some(p) = fp.parent() {
+        fs::create_dir_all(p)?;
+    }
+    let tmp = fp.with_file_name(format!(".sync_state.json.tmp.{}", std::process::id()));
+    fs::write(&tmp, serde_json::to_string_pretty(state)?)?;
+    fs::rename(&tmp, &fp)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_file_mtime(dst: &Path, src_meta: &fs::Metadata) {
+    let Ok(cstr) = CString::new(dst.as_os_str().as_bytes()) else {
+        return;
+    };
+    let times = [
+        libc::timespec {
+            tv_sec: src_meta.atime(),
+            tv_nsec: src_meta.atime_nsec(),
+        },
+        libc::timespec {
+            tv_sec: src_meta.mtime(),
+            tv_nsec: src_meta.mtime_nsec(),
+        },
+    ];
+    unsafe {
+        libc::utimensat(libc::AT_FDCWD, cstr.as_ptr(), times.as_ptr(), 0);
+    }
+}
+
+#[cfg(not(unix))]
+fn set_file_mtime(_dst: &Path, _src_meta: &fs::Metadata) {}
+
+fn atomic_copy(src: &Path, dst: &Path) -> Result<()> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let fname = dst.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+    let tmp = dst.with_file_name(format!(".{fname}.tmp.{}", std::process::id()));
+    let copy_res = (|| -> Result<()> {
+        fs::copy(src, &tmp)?;
+        if let Ok(m) = fs::metadata(src) {
+            set_file_mtime(&tmp, &m);
+        }
+        fs::rename(&tmp, dst)?;
+        Ok(())
+    })();
+    if copy_res.is_err() && tmp.exists() {
+        let _ = fs::remove_file(&tmp);
+    }
+    copy_res
+}
+
+fn copy_if_changed(src: &Path, dst: &Path) -> Result<bool> {
+    let src_m = fs::metadata(src)?;
+    if let Ok(dst_m) = fs::metadata(dst)
+        && dst_m.len() == src_m.len()
+        && dst_m.modified().ok() == src_m.modified().ok()
+    {
+        return Ok(false);
+    }
+    atomic_copy(src, dst)?;
+    Ok(true)
+}
+
+pub fn sqlite_online_backup(src_db: &Path, dst_db: &Path) -> Result<Value> {
+    if !src_db.exists() {
+        return Err(anyhow!("Source SQLite DB not found: {}", src_db.display()));
+    }
+    if let Some(parent) = dst_db.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if dst_db.exists() {
+        let _ = fs::remove_file(dst_db);
+    }
+    let src_conn = Connection::open_with_flags(
+        src_db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    src_conn.busy_timeout(Duration::from_secs(15))?;
+    let mut dst_conn = Connection::open(dst_db)?;
+    dst_conn.busy_timeout(Duration::from_secs(15))?;
+    {
+        // Step -1 copies the entire DB in ONE WAL read-snapshot pass so steady concurrent writers
+        // never restart the backup from page 1 and starve restore/backup!
+        let bk = Backup::new(&src_conn, &mut dst_conn)?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            match bk.step(-1)? {
+                rusqlite::backup::StepResult::Done => break,
+                rusqlite::backup::StepResult::Busy | rusqlite::backup::StepResult::Locked => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(anyhow!("SQLite online backup timed out waiting for lock"));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                rusqlite::backup::StepResult::More => continue,
+                _ => break,
+            }
+        }
+    }
+    let integ: String = dst_conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+    if integ != "ok" {
+        return Err(anyhow!("Snapshot integrity_check failed: {integ}"));
+    }
+    let mut tables = HashSet::new();
+    {
+        let mut stmt = dst_conn.prepare("SELECT name FROM sqlite_master WHERE type='table'")?;
+        for r in stmt.query_map([], |r| r.get::<_, String>(0))?.flatten() {
+            tables.insert(r);
+        }
+    }
+    let mut counts = Map::new();
+    for tbl in [
+        "episodes",
+        "chapters",
+        "facts",
+        "raw_index",
+        "embeddings",
+        "amendment_history",
+    ] {
+        if tables.contains(tbl) {
+            let c: i64 =
+                dst_conn.query_row(&format!("SELECT COUNT(*) FROM {tbl}"), [], |r| r.get(0))?;
+            counts.insert(tbl.to_string(), json!(c));
+        }
+    }
+    drop(dst_conn);
+    drop(src_conn);
+    Ok(json!({
+        "integrity_check": "ok",
+        "size_bytes": dst_db.metadata()?.len(),
+        "counts": counts,
+    }))
+}
+
+fn online_backup_atomic(src_db: &Path, dst_db: &Path) -> Result<Value> {
+    if let Some(parent) = dst_db.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let fname = dst_db.file_name().and_then(|s| s.to_str()).unwrap_or("db");
+    let tmp = dst_db.with_file_name(format!(".{fname}.tmp.{}", std::process::id()));
+    let res = sqlite_online_backup(src_db, &tmp);
+    match res {
+        Ok(info) => {
+            fs::rename(&tmp, dst_db)?;
+            Ok(info)
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+fn make_slim_db(full_db: &Path, slim_db: &Path) -> Result<u64> {
+    fs::copy(full_db, slim_db)?;
+    let conn = Connection::open(slim_db)?;
+    let mut tables = HashSet::new();
+    {
+        let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type='table'")?;
+        for r in stmt.query_map([], |r| r.get::<_, String>(0))?.flatten() {
+            tables.insert(r);
+        }
+    }
+    for tbl in [
+        "embeddings",
+        "episodes_fts",
+        "chapters_fts",
+        "facts_fts",
+        "raw_index_fts",
+    ] {
+        if tables.contains(tbl) {
+            conn.execute(&format!("DELETE FROM {tbl}"), [])?;
+        }
+    }
+    conn.execute_batch("VACUUM;")?;
+    let integ: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+    if integ != "ok" {
+        return Err(anyhow!("Slim snapshot integrity_check failed: {integ}"));
+    }
+    drop(conn);
+    Ok(slim_db.metadata()?.len())
+}
+
+fn tar_markdown(md_dir: &Path, dst_tgz: &Path) -> Result<u64> {
+    let f = File::create(dst_tgz)?;
+    let enc = GzEncoder::new(f, Compression::default());
+    let mut ar = tar::Builder::new(enc);
+    if md_dir.exists() {
+        ar.append_dir_all("markdown", md_dir)?;
+    }
+    let enc = ar.into_inner()?;
+    enc.finish()?;
+    Ok(dst_tgz.metadata()?.len())
+}
+
+fn prune_snapshots(chron_root: &Path, keep_daily: usize, keep_weekly: usize) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(chron_root) else {
+        return Vec::new();
+    };
+    let mut snaps: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir() && p.join("manifest.json").exists())
+        .collect();
+    snaps.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+    if snaps.is_empty() {
+        return Vec::new();
+    }
+
+    // Calendar-day retention: keep all intra-day snapshots from the newest day,
+    // plus the newest snapshot for each of the `keep_daily` most recent calendar days,
+    // plus the newest snapshot for `keep_weekly` distinct older ISO weeks.
+    let newest_day = snaps
+        .first()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .and_then(|n| n.get(..8))
+        .map(str::to_string);
+
+    let mut keep_set: HashSet<PathBuf> = HashSet::new();
+    let mut days_kept: HashSet<String> = HashSet::new();
+    let mut weeks_kept: HashSet<(i32, u32)> = HashSet::new();
+    let daily_cap = keep_daily.max(1);
+
+    for p in &snaps {
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            keep_set.insert(p.clone());
+            continue;
+        };
+        if name.len() >= 16
+            && let Ok(dt) = NaiveDateTime::parse_from_str(&name[..16], "%Y%m%dT%H%M%SZ")
+        {
+            let day_key = &name[..8];
+            if newest_day.as_deref() == Some(day_key) {
+                keep_set.insert(p.clone());
+                days_kept.insert(day_key.to_string());
+                continue;
+            }
+            if days_kept.len() < daily_cap && days_kept.insert(day_key.to_string()) {
+                keep_set.insert(p.clone());
+                continue;
+            }
+            let iso = dt.iso_week();
+            if weeks_kept.len() < keep_weekly && weeks_kept.insert((iso.year(), iso.week())) {
+                keep_set.insert(p.clone());
+            }
+        } else {
+            keep_set.insert(p.clone());
+        }
+    }
+
+    let mut pruned = Vec::new();
+    for p in snaps {
+        if !keep_set.contains(&p)
+            && fs::remove_dir_all(&p).is_ok()
+            && let Some(n) = p.file_name().and_then(|s| s.to_str())
+        {
+            pruned.push(n.to_string());
+        }
+    }
+    pruned
+}
+
+/// Incrementally mirror permanent ONNX model + libonnxruntime.dylib onto external backup volumes
+/// so bare-metal DR is 100% self-contained with zero Python dependency.
+fn mirror_runtime_assets(config: &ChronicleConfig, dest_root: &Path) -> Result<usize> {
+    let mut copied = 0usize;
+    let assets_root = dest_root.join("runtime-assets");
+    for (src_dir, sub_name) in [
+        (config.models_dir(), "models/bge-small-en-v1.5-onnx-Q"),
+        (config.data_dir.join("lib"), "lib"),
+    ] {
+        if !src_dir.is_dir() {
+            continue;
+        }
+        let dst_dir = assets_root.join(sub_name);
+        fs::create_dir_all(&dst_dir)?;
+        for entry in fs::read_dir(&src_dir)?.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let dst = dst_dir.join(entry.file_name());
+            let src_meta = fs::metadata(&p)?;
+            if let Ok(dst_meta) = fs::metadata(&dst)
+                && dst_meta.len() == src_meta.len()
+            {
+                continue;
+            }
+            let tmp = dst_dir.join(format!(
+                ".{}.tmp.{}",
+                entry.file_name().to_string_lossy(),
+                std::process::id()
+            ));
+            fs::copy(&p, &tmp)?;
+            fs::rename(&tmp, &dst)?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
+}
+
+fn catchup_chronicle_snapshots(
+    local_root: &Path,
+    dest_root: &Path,
+    current_stamp: &str,
+    keep_daily: usize,
+) -> Result<Vec<String>> {
+    if !local_root.exists() {
+        return Ok(Vec::new());
+    }
+    if let (Ok(a), Ok(b)) = (fs::canonicalize(local_root), fs::canonicalize(dest_root))
+        && a == b
+    {
+        return Ok(Vec::new());
+    }
+    let mut snaps: Vec<PathBuf> = fs::read_dir(local_root)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.join("manifest.json").exists()
+                && p.file_name().and_then(|s| s.to_str()) != Some(current_stamp)
+        })
+        .collect();
+    snaps.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+    snaps.truncate(keep_daily.saturating_sub(1));
+    snaps.reverse();
+
+    let mut caught_up = Vec::new();
+    for src_snap in snaps {
+        let Some(name) = src_snap.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let dst_snap = dest_root.join(name);
+        if dst_snap.join("manifest.json").exists() {
+            continue;
+        }
+        let stage = dest_root.join(format!(".staging-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&stage);
+        fs::create_dir_all(&stage)?;
+        let res = (|| -> Result<()> {
+            for item in fs::read_dir(&src_snap)?.flatten() {
+                let p = item.path();
+                if p.is_file() {
+                    fs::copy(&p, stage.join(item.file_name()))?;
+                }
+            }
+            fs::rename(&stage, &dst_snap)?;
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = fs::remove_dir_all(&stage);
+            res?;
+        }
+        caught_up.push(name.to_string());
+    }
+    Ok(caught_up)
+}
+
+pub fn backup_chronicle(
+    config: &ChronicleConfig,
+    destinations: &[PathBuf],
+    keep_daily: usize,
+    keep_weekly: usize,
+    include_slim: bool,
+) -> Result<Value> {
+    let stamp = utc_stamp();
+    let created_at = now_utc_iso();
+    // Prefer staging on a mounted external volume so SSD $TMPDIR never accumulates ~150 MB on abort
+    let stage_parent = destinations
+        .iter()
+        .find(|d| is_external_mount_path(d) && is_mount_available(d))
+        .cloned()
+        .unwrap_or_else(|| config.data_dir.join("backups"));
+    let _ = fs::create_dir_all(&stage_parent);
+    let td = tempfile::Builder::new()
+        .prefix(".kiroku-backup-stage-")
+        .tempdir_in(&stage_parent)
+        .or_else(|_| tempfile::Builder::new().prefix("kiroku-backup-").tempdir())?;
+    let tmp = td.path();
+
+    let snap_db = tmp.join("chronicle.db");
+    let snap_info = sqlite_online_backup(&config.db_path(), &snap_db)?;
+
+    let db_gz = tmp.join("chronicle.db.gz");
+    let db_gz_size = gzip_file(&snap_db, &db_gz)?;
+    let md_tgz = tmp.join("markdown.tar.gz");
+    let md_tgz_size = tar_markdown(&config.markdown_dir(), &md_tgz)?;
+
+    let mut artifacts = Map::new();
+    artifacts.insert(
+        "chronicle.db.gz".into(),
+        json!({
+            "size_bytes": db_gz_size,
+            "sha256": sha256_file(&db_gz)?,
+            "uncompressed_bytes": snap_info["size_bytes"],
+        }),
+    );
+    artifacts.insert(
+        "markdown.tar.gz".into(),
+        json!({
+            "size_bytes": md_tgz_size,
+            "sha256": sha256_file(&md_tgz)?,
+        }),
+    );
+
+    let slim_gz = if include_slim {
+        let slim_db = tmp.join("chronicle-slim.db");
+        let slim_uncomp = make_slim_db(&snap_db, &slim_db)?;
+        let s_gz = tmp.join("chronicle-slim.db.gz");
+        let s_sz = gzip_file(&slim_db, &s_gz)?;
+        artifacts.insert(
+            "chronicle-slim.db.gz".into(),
+            json!({
+                "size_bytes": s_sz,
+                "sha256": sha256_file(&s_gz)?,
+                "uncompressed_bytes": slim_uncomp,
+            }),
+        );
+        Some(s_gz)
+    } else {
+        None
+    };
+
+    let manifest = json!({
+        "format_version": 1,
+        "stamp": stamp,
+        "created_at": created_at,
+        "integrity_check": "ok",
+        "counts": snap_info["counts"],
+        "artifacts": artifacts,
+    });
+    let manifest_path = tmp.join("manifest.json");
+    fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
+
+    let mut state = load_sync_state(config);
+    let local_chron_root = config.data_dir.join("backups").join("chronicle");
+    let mut results = Vec::new();
+
+    for dest_p in destinations {
+        let dest_key = dest_p.to_string_lossy().to_string();
+        let mut prev = state["chronicle"]
+            .get(&dest_key)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+
+        if !is_mount_available(dest_p) {
+            prev.insert("last_attempt_at".into(), json!(created_at));
+            prev.insert("last_status".into(), json!("skipped_unmounted"));
+            prev.insert("pending_catchup".into(), json!(true));
+            prev.insert("pending_stamp".into(), json!(stamp));
+            let last_synced = prev
+                .get("last_synced_stamp")
+                .cloned()
+                .unwrap_or(Value::Null);
+            if let Some(obj) = state.get_mut("chronicle").and_then(Value::as_object_mut) {
+                obj.insert(dest_key.clone(), Value::Object(prev));
+            }
+            results.push(json!({
+                "destination": dest_key,
+                "status": "skipped_unmounted",
+                "last_synced_stamp": last_synced,
+            }));
+            continue;
+        }
+
+        let chron_root = dest_p.join("chronicle");
+        let snap_dir = chron_root.join(&stamp);
+        let stage_dir = chron_root.join(format!(".staging-{stamp}-{}", std::process::id()));
+        let write_res: Result<(Vec<String>, Vec<String>)> = (|| {
+            fs::create_dir_all(&chron_root)?;
+            let _ = fs::remove_dir_all(&stage_dir);
+            fs::create_dir_all(&stage_dir)?;
+            fs::copy(&db_gz, stage_dir.join("chronicle.db.gz"))?;
+            fs::copy(&md_tgz, stage_dir.join("markdown.tar.gz"))?;
+            if let Some(ref s_gz) = slim_gz {
+                fs::copy(s_gz, stage_dir.join("chronicle-slim.db.gz"))?;
+            }
+            fs::copy(&manifest_path, stage_dir.join("manifest.json"))?;
+            if snap_dir.exists() {
+                fs::remove_dir_all(&snap_dir)?;
+            }
+            fs::rename(&stage_dir, &snap_dir)?;
+
+            let caught_up =
+                catchup_chronicle_snapshots(&local_chron_root, &chron_root, &stamp, keep_daily)?;
+            let latest_tmp = chron_root.join(format!(".latest.json.tmp.{}", std::process::id()));
+            fs::write(
+                &latest_tmp,
+                serde_json::to_string_pretty(
+                    &json!({ "latest_stamp": stamp, "created_at": created_at }),
+                )?,
+            )?;
+            fs::rename(&latest_tmp, chron_root.join("latest.json"))?;
+            let pruned = prune_snapshots(&chron_root, keep_daily, keep_weekly);
+            // Mirror ONNX model + ORT dylib incrementally onto external volumes for zero-Python DR
+            if is_external_mount_path(dest_p) {
+                let _ = mirror_runtime_assets(config, dest_p);
+            }
+            Ok((caught_up, pruned))
+        })();
+
+        match write_res {
+            Ok((caught_up, pruned)) => {
+                if let Some(obj) = state.get_mut("chronicle").and_then(Value::as_object_mut) {
+                    obj.insert(
+                        dest_key.clone(),
+                        json!({
+                            "last_attempt_at": created_at,
+                            "last_success_at": created_at,
+                            "last_status": "ok",
+                            "last_synced_stamp": stamp,
+                            "pending_catchup": false,
+                            "caught_up_stamps": caught_up,
+                        }),
+                    );
+                }
+                results.push(json!({
+                    "destination": snap_dir.to_string_lossy(),
+                    "status": "ok",
+                    "caught_up": caught_up,
+                    "pruned": pruned,
+                }));
+            }
+            Err(e) => {
+                let _ = fs::remove_dir_all(&stage_dir);
+                prev.insert("last_attempt_at".into(), json!(created_at));
+                prev.insert("last_status".into(), json!("error"));
+                prev.insert("last_error".into(), json!(e.to_string()));
+                prev.insert("pending_catchup".into(), json!(true));
+                prev.insert("pending_stamp".into(), json!(stamp));
+                let last_synced = prev
+                    .get("last_synced_stamp")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                if let Some(obj) = state.get_mut("chronicle").and_then(Value::as_object_mut) {
+                    obj.insert(dest_key.clone(), Value::Object(prev));
+                }
+                results.push(json!({
+                    "destination": dest_key,
+                    "status": "error",
+                    "error": e.to_string(),
+                    "last_synced_stamp": last_synced,
+                }));
+            }
+        }
+    }
+
+    let _ = save_sync_state(config, &state);
+    Ok(json!({
+        "stamp": stamp,
+        "created_at": created_at,
+        "counts": snap_info["counts"],
+        "artifacts": artifacts,
+        "destinations": results,
+    }))
+}
+
+/// Create a SHA-256-verified, WAL-safe pre-migration rollback snapshot before any schema upgrade.
+/// The resulting directory is directly restorable via `kiroku restore <snapshot_dir>`.
+pub fn create_pre_migration_backup(
+    config: &ChronicleConfig,
+    from_version: i64,
+    to_version: i64,
+) -> Result<PathBuf> {
+    let db_path = config.db_path();
+    if !db_path.exists() {
+        return Err(anyhow!(
+            "Cannot take pre-migration backup: DB does not exist at {}",
+            db_path.display()
+        ));
+    }
+    let stamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+    let created_at = now_utc_iso();
+    let pre_root = config.data_dir.join("backups").join("pre-migration");
+    fs::create_dir_all(&pre_root)?;
+
+    let mut snap_name = format!("v{from_version}-to-v{to_version}-{stamp}");
+    let mut final_dir = pre_root.join(&snap_name);
+    if final_dir.exists() {
+        snap_name = format!("{snap_name}-{}", std::process::id());
+        final_dir = pre_root.join(&snap_name);
+    }
+
+    let stage = pre_root.join(format!(".staging-{snap_name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&stage);
+    fs::create_dir_all(&stage)?;
+
+    let res = (|| -> Result<PathBuf> {
+        let snap_db = stage.join("chronicle.db");
+        let snap_info = sqlite_online_backup(&db_path, &snap_db)?;
+        let db_gz = stage.join("chronicle.db.gz");
+        let db_gz_size = gzip_file(&snap_db, &db_gz)?;
+        let _ = fs::remove_file(&snap_db);
+
+        let mut artifacts = Map::new();
+        artifacts.insert(
+            "chronicle.db.gz".into(),
+            json!({
+                "size_bytes": db_gz_size,
+                "sha256": sha256_file(&db_gz)?,
+                "uncompressed_bytes": snap_info["size_bytes"],
+            }),
+        );
+
+        let md_dir = config.markdown_dir();
+        if md_dir.exists() {
+            let md_tgz = stage.join("markdown.tar.gz");
+            let md_sz = tar_markdown(&md_dir, &md_tgz)?;
+            artifacts.insert(
+                "markdown.tar.gz".into(),
+                json!({
+                    "size_bytes": md_sz,
+                    "sha256": sha256_file(&md_tgz)?,
+                }),
+            );
+        }
+
+        let manifest = json!({
+            "format_version": 1,
+            "kind": "pre_migration",
+            "from_schema_version": from_version,
+            "to_schema_version": to_version,
+            "kiroku_version": env!("CARGO_PKG_VERSION"),
+            "stamp": stamp,
+            "created_at": created_at,
+            "integrity_check": "ok",
+            "counts": snap_info["counts"],
+            "artifacts": artifacts,
+        });
+        fs::write(
+            stage.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest)?,
+        )?;
+        fs::rename(&stage, &final_dir)?;
+        Ok(final_dir)
+    })();
+
+    if res.is_err() {
+        let _ = fs::remove_dir_all(&stage);
+    }
+    res
+}
+
+pub fn backup_transcript_replays(
+    config: &ChronicleConfig,
+    destinations: &[PathBuf],
+) -> Result<Value> {
+    let created_at = now_utc_iso();
+    let mut state = load_sync_state(config);
+    let mut results = Vec::new();
+
+    for dest_p in destinations {
+        let dest_key = dest_p.to_string_lossy().to_string();
+        let mut prev = state["transcript_replays"]
+            .get(&dest_key)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+
+        if !is_mount_available(dest_p) {
+            prev.insert("last_attempt_at".into(), json!(created_at));
+            prev.insert("last_status".into(), json!("skipped_unmounted"));
+            prev.insert("pending_catchup".into(), json!(true));
+            let last_ok = prev.get("last_success_at").cloned().unwrap_or(Value::Null);
+            state["transcript_replays"]
+                .as_object_mut()
+                .unwrap()
+                .insert(dest_key.clone(), Value::Object(prev));
+            results.push(json!({
+                "destination": dest_key,
+                "status": "skipped_unmounted",
+                "last_success_at": last_ok,
+            }));
+            continue;
+        }
+
+        let tr_root = dest_p.join("transcript-replays");
+        let run_res: Result<(usize, usize, u64)> = (|| {
+            fs::create_dir_all(&tr_root)?;
+            let mut stats: BTreeMap<&str, (usize, usize, u64)> = BTreeMap::from([
+                ("antigravity", (0, 0, 0)),
+                ("claude_code", (0, 0, 0)),
+                ("opencode", (0, 0, 0)),
+                ("grok", (0, 0, 0)),
+            ]);
+
+            // 1. Antigravity
+            if config.summaries_db_path().exists() {
+                let info = online_backup_atomic(
+                    &config.summaries_db_path(),
+                    &tr_root
+                        .join("antigravity")
+                        .join("conversation_summaries.db"),
+                )?;
+                let e = stats.get_mut("antigravity").unwrap();
+                e.0 += 1;
+                e.1 += 1;
+                e.2 += info["size_bytes"].as_u64().unwrap_or(0);
+            }
+            if config.brain_dir().exists() {
+                for conv in fs::read_dir(config.brain_dir())?.flatten() {
+                    let p = conv.path();
+                    if !p.is_dir() {
+                        continue;
+                    }
+                    let logs = p.join(".system_generated").join("logs");
+                    let src_fp = if logs.join("transcript_full.jsonl").exists() {
+                        logs.join("transcript_full.jsonl")
+                    } else if logs.join("transcript.jsonl").exists() {
+                        logs.join("transcript.jsonl")
+                    } else {
+                        continue;
+                    };
+                    let dst_fp = tr_root
+                        .join("antigravity")
+                        .join("brain")
+                        .join(conv.file_name())
+                        .join(src_fp.file_name().unwrap());
+                    let changed = copy_if_changed(&src_fp, &dst_fp)?;
+                    let e = stats.get_mut("antigravity").unwrap();
+                    e.0 += 1;
+                    if changed {
+                        e.1 += 1;
+                    }
+                    e.2 += src_fp.metadata()?.len();
+                }
+            }
+
+            // 2. Claude Code
+            if config.claude_projects_dir.exists() {
+                for pdir in fs::read_dir(&config.claude_projects_dir)?.flatten() {
+                    if !pdir.path().is_dir() {
+                        continue;
+                    }
+                    for entry in fs::read_dir(pdir.path())?.flatten() {
+                        let fp = entry.path();
+                        if fp.is_file() && fp.extension().and_then(|s| s.to_str()) == Some("jsonl")
+                        {
+                            let rel = fp.strip_prefix(&config.claude_projects_dir)?;
+                            let dst_fp = tr_root.join("claude").join("projects").join(rel);
+                            let changed = copy_if_changed(&fp, &dst_fp)?;
+                            let e = stats.get_mut("claude_code").unwrap();
+                            e.0 += 1;
+                            if changed {
+                                e.1 += 1;
+                            }
+                            e.2 += fp.metadata()?.len();
+                        }
+                    }
+                }
+            }
+
+            // 3. OpenCode
+            if config.opencode_db_path.exists() {
+                let info = online_backup_atomic(
+                    &config.opencode_db_path,
+                    &tr_root.join("opencode").join("opencode.db"),
+                )?;
+                let e = stats.get_mut("opencode").unwrap();
+                e.0 += 1;
+                e.1 += 1;
+                e.2 += info["size_bytes"].as_u64().unwrap_or(0);
+            }
+
+            // 4. Grok
+            if config.grok_sessions_dir.exists() {
+                for ws in fs::read_dir(&config.grok_sessions_dir)?.flatten() {
+                    if !ws.path().is_dir() {
+                        continue;
+                    }
+                    for sdir in fs::read_dir(ws.path())?.flatten() {
+                        let sp = sdir.path();
+                        if !sp.join("chat_history.jsonl").is_file() {
+                            continue;
+                        }
+                        let rel = sp.strip_prefix(&config.grok_sessions_dir)?;
+                        for fname in ["chat_history.jsonl", "summary.json", "rewind_points.jsonl"] {
+                            let src_fp = sp.join(fname);
+                            if !src_fp.exists() {
+                                continue;
+                            }
+                            let dst_fp =
+                                tr_root.join("grok").join("sessions").join(rel).join(fname);
+                            let changed = copy_if_changed(&src_fp, &dst_fp)?;
+                            let e = stats.get_mut("grok").unwrap();
+                            e.0 += 1;
+                            if changed {
+                                e.1 += 1;
+                            }
+                            e.2 += src_fp.metadata()?.len();
+                        }
+                    }
+                }
+            }
+
+            let total_files: usize = stats.values().map(|v| v.0).sum();
+            let total_copied: usize = stats.values().map(|v| v.1).sum();
+            let total_bytes: u64 = stats.values().map(|v| v.2).sum();
+            let mut h_map = Map::new();
+            for (k, (f, c, b)) in &stats {
+                h_map.insert(
+                    (*k).to_string(),
+                    json!({"files": f, "copied": c, "bytes": b}),
+                );
+            }
+            let manifest = json!({
+                "created_at": created_at,
+                "harnesses": h_map,
+                "total_files": total_files,
+                "total_copied": total_copied,
+                "total_bytes": total_bytes,
+            });
+            let mf_tmp = tr_root.join(format!(".MANIFEST.json.tmp.{}", std::process::id()));
+            fs::write(&mf_tmp, serde_json::to_string_pretty(&manifest)?)?;
+            fs::rename(&mf_tmp, tr_root.join("MANIFEST.json"))?;
+            Ok((total_files, total_copied, total_bytes))
+        })();
+
+        match run_res {
+            Ok((total_files, total_copied, total_bytes)) => {
+                let was_catchup = prev
+                    .get("pending_catchup")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                state["transcript_replays"].as_object_mut().unwrap().insert(
+                    dest_key.clone(),
+                    json!({
+                        "last_attempt_at": created_at,
+                        "last_success_at": created_at,
+                        "last_status": "ok",
+                        "pending_catchup": false,
+                        "total_files": total_files,
+                        "total_bytes": total_bytes,
+                    }),
+                );
+                results.push(json!({
+                    "destination": tr_root.to_string_lossy(),
+                    "status": "ok",
+                    "resumed_from_catchup": was_catchup,
+                    "total_files": total_files,
+                    "copied": total_copied,
+                    "total_mb": ((total_bytes as f64) / 1_000_000.0 * 100.0).round() / 100.0,
+                }));
+            }
+            Err(e) => {
+                prev.insert("last_attempt_at".into(), json!(created_at));
+                prev.insert("last_status".into(), json!("error"));
+                prev.insert("last_error".into(), json!(e.to_string()));
+                prev.insert("pending_catchup".into(), json!(true));
+                let last_ok = prev.get("last_success_at").cloned().unwrap_or(Value::Null);
+                state["transcript_replays"]
+                    .as_object_mut()
+                    .unwrap()
+                    .insert(dest_key.clone(), Value::Object(prev));
+                results.push(json!({
+                    "destination": dest_key,
+                    "status": "error",
+                    "error": e.to_string(),
+                    "last_success_at": last_ok,
+                }));
+            }
+        }
+    }
+
+    let _ = save_sync_state(config, &state);
+    Ok(json!({ "created_at": created_at, "destinations": results }))
+}
+
+fn sync_dir_clean(src: &Path, dst: &Path) -> Result<usize> {
+    fs::create_dir_all(dst)?;
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut count = 0usize;
+    fn walk_copy(
+        base: &Path,
+        cur: &Path,
+        dst: &Path,
+        seen: &mut HashSet<PathBuf>,
+        count: &mut usize,
+    ) -> Result<()> {
+        if !cur.exists() {
+            return Ok(());
+        }
+        for entry in fs::read_dir(cur)?.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                walk_copy(base, &p, dst, seen, count)?;
+            } else if p.is_file() {
+                let rel = p.strip_prefix(base)?.to_path_buf();
+                seen.insert(rel.clone());
+                copy_if_changed(&p, &dst.join(&rel))?;
+                *count += 1;
+            }
+        }
+        Ok(())
+    }
+    walk_copy(src, src, dst, &mut seen, &mut count)?;
+
+    fn walk_prune(base: &Path, cur: &Path, seen: &HashSet<PathBuf>) -> Result<()> {
+        for entry in fs::read_dir(cur)?.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                walk_prune(base, &p, seen)?;
+                if fs::read_dir(&p)?.next().is_none() {
+                    let _ = fs::remove_dir(&p);
+                }
+            } else if p.is_file() {
+                let rel = p.strip_prefix(base)?;
+                if !seen.contains(rel) {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+        Ok(())
+    }
+    walk_prune(dst, dst, &seen)?;
+    Ok(count)
+}
+
+pub fn sync_offsite_vault(
+    config: &ChronicleConfig,
+    vault_dir: &Path,
+    push: bool,
+    include_replays: bool,
+) -> Result<Value> {
+    let vault = fs::canonicalize(vault_dir).unwrap_or_else(|_| vault_dir.to_path_buf());
+    if !vault.join(".git").exists() {
+        return Err(anyhow!(
+            "Vault directory is not a git repository: {}",
+            vault.display()
+        ));
+    }
+    let created_at = now_utc_iso();
+    let stamp = utc_stamp();
+
+    let md_files = sync_dir_clean(&config.markdown_dir(), &vault.join("markdown"))?;
+    let snap_dir = vault.join("snapshots");
+    fs::create_dir_all(&snap_dir)?;
+
+    let td = tempfile::Builder::new().prefix("kiroku-vault-").tempdir()?;
+    let full_db = td.path().join("chronicle.db");
+    let snap_info = sqlite_online_backup(&config.db_path(), &full_db)?;
+    let slim_db = td.path().join("chronicle-slim.db");
+    let slim_uncomp = make_slim_db(&full_db, &slim_db)?;
+    let slim_gz = snap_dir.join("chronicle-slim.db.gz");
+    let slim_sz = gzip_file(&slim_db, &slim_gz)?;
+
+    let mut artifacts = Map::new();
+    artifacts.insert(
+        "snapshots/chronicle-slim.db.gz".into(),
+        json!({
+            "size_bytes": slim_sz,
+            "sha256": sha256_file(&slim_gz)?,
+            "uncompressed_bytes": slim_uncomp,
+        }),
+    );
+
+    if include_replays {
+        let multi = extract_all_harnesses(config, false, None, None);
+        let replays_dir = vault.join("transcript-replays");
+        fs::create_dir_all(&replays_dir)?;
+        let replay_gz = replays_dir.join("extracted-all-harnesses.jsonl.gz");
+        {
+            let f = File::create(&replay_gz)?;
+            let mut enc = GzEncoder::new(f, Compression::default());
+            for turn in &multi.turns {
+                let line = serde_json::to_string(turn)?;
+                enc.write_all(line.as_bytes())?;
+                enc.write_all(b"\n")?;
+            }
+            enc.finish()?;
+        }
+        artifacts.insert(
+            "transcript-replays/extracted-all-harnesses.jsonl.gz".into(),
+            json!({
+                "size_bytes": replay_gz.metadata()?.len(),
+                "sha256": sha256_file(&replay_gz)?,
+                "turn_counts": multi.counts,
+            }),
+        );
+    }
+
+    let manifest = json!({
+        "format_version": 1,
+        "stamp": stamp,
+        "created_at": created_at,
+        "markdown_files": md_files,
+        "db_counts": snap_info["counts"],
+        "artifacts": artifacts,
+    });
+    fs::write(
+        vault.join("MANIFEST.json"),
+        serde_json::to_string_pretty(&manifest)?,
+    )?;
+
+    let git = |args: &[&str]| -> Result<std::process::Output> {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&vault)
+            .output()?;
+        Ok(out)
+    };
+
+    let mut stage_paths = vec!["MANIFEST.json", "markdown"];
+    if vault.join("chronicle.db.gz").exists() {
+        stage_paths.push("chronicle.db.gz");
+    }
+    if vault.join("chronicle-slim.db.gz").exists() {
+        stage_paths.push("chronicle-slim.db.gz");
+    }
+    if vault.join("transcript-replays").exists() {
+        stage_paths.push("transcript-replays");
+    }
+    let mut add_args = vec!["add", "--"];
+    add_args.extend(stage_paths);
+    let _ = git(&add_args)?;
+    let st_out = git(&["status", "--porcelain"])?;
+    let mut committed = false;
+    if !String::from_utf8_lossy(&st_out.stdout).trim().is_empty() {
+        let msg = format!(
+            "backup({stamp}): {} ep, {} facts, {} raw turns",
+            snap_info["counts"]["episodes"].as_i64().unwrap_or(0),
+            snap_info["counts"]["facts"].as_i64().unwrap_or(0),
+            snap_info["counts"]["raw_index"].as_i64().unwrap_or(0),
+        );
+        let c = git(&["commit", "-m", &msg])?;
+        if !c.status.success() {
+            return Err(anyhow!(
+                "git commit failed: {}",
+                String::from_utf8_lossy(&c.stderr)
+            ));
+        }
+        committed = true;
+    }
+    let commit_sha = git(&["rev-parse", "--short", "HEAD"])
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+
+    let mut pushed = false;
+    let mut push_error: Option<String> = None;
+    if push {
+        let rem_out = git(&["remote"])?;
+        let remotes: Vec<String> = String::from_utf8_lossy(&rem_out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if let Some(first) = remotes.first() {
+            let p_out = git(&["push", "-u", first, "HEAD"])?;
+            if p_out.status.success() {
+                pushed = true;
+            } else {
+                push_error = Some(String::from_utf8_lossy(&p_out.stderr).trim().to_string());
+            }
+        }
+    }
+
+    let mut state = load_sync_state(config);
+    let vault_key = vault.to_string_lossy().to_string();
+    let mut prev = state["offsite_vault"]
+        .get(&vault_key)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    prev.insert("last_attempt_at".into(), json!(created_at));
+    prev.insert("last_commit".into(), json!(commit_sha));
+    if push && push_error.is_some() {
+        prev.insert("last_status".into(), json!("push_pending"));
+        prev.insert("push_pending".into(), json!(true));
+        prev.insert("last_error".into(), json!(push_error));
+    } else {
+        prev.insert("last_success_at".into(), json!(created_at));
+        prev.insert("last_status".into(), json!("ok"));
+        prev.insert("push_pending".into(), json!(false));
+        prev.insert("last_error".into(), Value::Null);
+    }
+    state["offsite_vault"]
+        .as_object_mut()
+        .unwrap()
+        .insert(vault_key, Value::Object(prev));
+    let _ = save_sync_state(config, &state);
+
+    Ok(json!({
+        "vault_dir": vault.to_string_lossy(),
+        "stamp": stamp,
+        "markdown_files": md_files,
+        "artifacts": artifacts,
+        "committed": committed,
+        "commit": commit_sha,
+        "pushed": pushed,
+        "push_pending": push && push_error.is_some(),
+        "push_error": push_error,
+    }))
+}
+
+pub fn restore_chronicle(
+    config: &ChronicleConfig,
+    snapshot_path: &Path,
+    rebuild_index: bool,
+    embed: bool,
+) -> Result<Value> {
+    let src = fs::canonicalize(snapshot_path)
+        .with_context(|| format!("Snapshot path not found: {}", snapshot_path.display()))?;
+    let mut expected_sha: Option<String> = None;
+    let db_artifact = if src.is_dir() {
+        let cand = if src.join("chronicle.db.gz").exists() {
+            src.join("chronicle.db.gz")
+        } else if src.join("chronicle-slim.db.gz").exists() {
+            src.join("chronicle-slim.db.gz")
+        } else if src.join("chronicle.db").exists() {
+            src.join("chronicle.db")
+        } else {
+            return Err(anyhow!("No chronicle.db(.gz) found in {}", src.display()));
+        };
+        if let Ok(txt) = fs::read_to_string(src.join("manifest.json"))
+            && let Ok(m) = serde_json::from_str::<Value>(&txt)
+            && let Some(fname) = cand.file_name().and_then(|s| s.to_str())
+        {
+            expected_sha = m["artifacts"][fname]["sha256"].as_str().map(str::to_string);
+        }
+        cand
+    } else {
+        src
+    };
+
+    let actual_sha = sha256_file(&db_artifact)?;
+    if let Some(ref exp) = expected_sha
+        && exp != &actual_sha
+    {
+        return Err(anyhow!(
+            "SHA-256 mismatch for {}: expected {exp}, got {actual_sha}",
+            db_artifact.display()
+        ));
+    }
+
+    fs::create_dir_all(&config.data_dir)?;
+    // Stage on the SAME filesystem as chronicle.db so final swap is an atomic fs::rename!
+    let td = tempfile::Builder::new()
+        .prefix(".kiroku-restore-")
+        .tempdir_in(&config.data_dir)?;
+    let staged = td.path().join("restored.db");
+    if db_artifact.extension().and_then(|s| s.to_str()) == Some("gz") {
+        gunzip_file(&db_artifact, &staged)?;
+    } else {
+        fs::copy(&db_artifact, &staged)?;
+    }
+
+    let (ep_cnt, emb_cnt, fts_cnt) = {
+        let conn = Connection::open(&staged)?;
+        let integ: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        if integ != "ok" {
+            return Err(anyhow!("Restored DB failed integrity_check: {integ}"));
+        }
+        let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if ver > crate::storage::CURRENT_SCHEMA_VERSION {
+            return Err(anyhow!(
+                "Snapshot schema version {ver} is newer than this Kiroku binary (supports up to v{}); upgrade Kiroku before restoring",
+                crate::storage::CURRENT_SCHEMA_VERSION
+            ));
+        }
+        let ep: i64 = conn.query_row("SELECT COUNT(*) FROM episodes", [], |r| r.get(0))?;
+        let emb: i64 = conn.query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0))?;
+        let fts: i64 = conn.query_row("SELECT COUNT(*) FROM episodes_fts", [], |r| r.get(0))?;
+        (ep, emb, fts)
+    };
+
+    // CRITICAL: Acquire exclusive .restore.lock and stop the running daemon BEFORE taking the
+    // pre-restore safety snapshot so zero acknowledged writes can commit in the gap!
+    let _restore_lock = crate::daemon::FileLock::acquire_exclusive(
+        &crate::daemon::restore_lock_path(&config.data_dir),
+    )?;
+
+    let daemon_stopped =
+        crate::daemon::stop_daemon_if_running(&config.socket_path, &config.data_dir)?;
+
+    let mut safety_backup: Option<String> = None;
+    if config.db_path().exists() {
+        let sdir = config
+            .data_dir
+            .join("backups")
+            .join(format!("pre-restore-{}", utc_stamp()));
+        fs::create_dir_all(&sdir)?;
+        let sdb = sdir.join("chronicle.db");
+        sqlite_online_backup(&config.db_path(), &sdb)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&sdir, fs::Permissions::from_mode(0o700));
+            let _ = fs::set_permissions(&sdb, fs::Permissions::from_mode(0o600));
+        }
+        safety_backup = Some(sdb.to_string_lossy().to_string());
+    }
+
+    for suffix in ["-wal", "-shm"] {
+        let p = PathBuf::from(format!("{}{suffix}", config.db_path().to_string_lossy()));
+        let _ = fs::remove_file(p);
+    }
+    // Atomic same-filesystem swap (no half-copied DB window!)
+    fs::rename(&staged, config.db_path())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(config.db_path(), fs::Permissions::from_mode(0o600));
+    }
+
+    let store = ChronicleStore::open(config.clone())?;
+    let rebuilt_fts = if rebuild_index && fts_cnt == 0 && ep_cnt > 0 {
+        store.rebuild_fts(VALID_SCOPES)?
+    } else {
+        json!({})
+    };
+    let embedded = if embed && emb_cnt == 0 && ep_cnt > 0 {
+        store.embed_missing(VALID_SCOPES, 64)?
+    } else {
+        0
+    };
+    let synced_md = store.sync_markdown_all()?;
+    drop(store);
+    // _restore_lock drops at end of function -> paused MCP clients immediately spawn ONE fresh daemon on restored DB!
+
+    Ok(json!({
+        "restored": true,
+        "daemon_stopped": daemon_stopped,
+        "source": db_artifact.to_string_lossy(),
+        "sha256_verified": expected_sha.is_some(),
+        "sha256": actual_sha,
+        "integrity_check": "ok",
+        "pre_restore_safety_backup": safety_backup,
+        "episodes": ep_cnt,
+        "rebuilt_fts": rebuilt_fts,
+        "embedded_missing": embedded,
+        "markdown_synced": synced_md,
+    }))
+}
+
+pub fn backup_status_report(config: &ChronicleConfig) -> Value {
+    let mut state = load_sync_state(config);
+    for section in ["chronicle", "transcript_replays"] {
+        if let Some(obj) = state.get_mut(section).and_then(Value::as_object_mut) {
+            for (k, v) in obj.iter_mut() {
+                if let Some(entry) = v.as_object_mut() {
+                    entry.insert(
+                        "currently_mounted".into(),
+                        json!(is_mount_available(Path::new(k))),
+                    );
+                }
+            }
+        }
+    }
+    state
+}

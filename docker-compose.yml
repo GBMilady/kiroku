@@ -1,0 +1,22 @@
+services:
+  kiroku:
+    build: .
+    container_name: kiroku
+    restart: unless-stopped
+    environment:
+      KIROKU_DATA_DIR: /data
+      # Set your local IANA timezone (e.g. America/New_York, Europe/London, Asia/Tokyo)
+      TZ: UTC
+    volumes:
+      # Persistent Kiroku database, ONNX model cache, markdown mirrors, and backups
+      - kiroku-data:/data
+      # Optional: mount host harness transcript directories read-only to run `backfill-prepare` inside Docker
+      # - ~/.claude/projects:/home/kiroku/.claude/projects:ro
+      # - ~/.codex/sessions:/home/kiroku/.codex/sessions:ro
+      # - ~/.local/share/opencode:/home/kiroku/.local/share/opencode:ro
+      # - ~/.grok/sessions:/home/kiroku/.grok/sessions:ro
+    # Keep stdin closed on the daemon container; MCP clients attach with:
+    #   docker exec -i -e KIROKU_AGENT_ID=<lineage> kiroku kiroku mcp
+
+volumes:
+  kiroku-data:

@@ -1,0 +1,13 @@
+.git/
+.github/
+.remember/
+.pytest_cache/
+.venv/
+bin/
+data/
+target/
+rust/target/
+*.db
+*.db-wal
+*.db-shm
+.DS_Store

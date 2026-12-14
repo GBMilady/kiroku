@@ -1,0 +1,34 @@
+name: Bug report
+description: Report a bug in Kiroku
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: A clear description of the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `kiroku ...`
+        2. Call MCP tool `kiroku_...`
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: "`kiroku doctor` output (redacted)"
+      description: Paste `kiroku doctor` output (remove any private paths if desired).
+      render: json
+  - type: input
+    id: env
+    attributes:
+      label: OS, Harness & Version
+      placeholder: "macOS 15 arm64, T3 Code + Claude Code, kiroku v1.0.0"
+    validations:
+      required: true

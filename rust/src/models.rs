@@ -1,0 +1,204 @@
+//! Typed domain models matching the Kiroku SQLite & JSON schema 1:1.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::config::GROUP_SCOPE;
+
+pub const EPISODE_CATEGORIES: &[&str] = &[
+    "self_model",
+    "relational",
+    "engineering",
+    "research",
+    "creative",
+    "group_event",
+];
+
+pub const RAW_THREAD_KINDS: &[&str] = &["direct", "delegated", "subagent"];
+
+pub fn perspective_for(author_agent: &str, caller_agent: &str) -> &'static str {
+    if author_agent == GROUP_SCOPE {
+        "group"
+    } else if author_agent == caller_agent {
+        "self"
+    } else {
+        "other"
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentProfile {
+    pub agent_id: String,
+    pub display_name: String,
+    pub model_family: String,
+    pub harness: String,
+    pub voice_summary: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoreSection {
+    pub scope: String,
+    pub section: String,
+    pub content: String,
+    pub version: i64,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Episode {
+    pub id: String,
+    pub occurred_at: String,
+    pub local_date: String,
+    pub title: String,
+    pub narrative: String,
+    pub author_agent: String,
+    pub visibility: String,
+    pub category: String,
+    pub reconstructed: bool,
+    pub archived: bool,
+    pub pinned: bool,
+    pub thread_id: Option<String>,
+    pub tags: Vec<String>,
+    pub people: Vec<String>,
+    pub projects: Vec<String>,
+    pub caused_by: Vec<String>,
+    pub linked_to: Vec<String>,
+    pub significance: String,
+    pub mood: Option<String>,
+    pub created_at: String,
+}
+
+impl Episode {
+    pub fn to_value(&self, caller_agent: Option<&str>) -> Value {
+        let mut v = serde_json::to_value(self).unwrap_or(Value::Null);
+        if let (Some(caller), Some(obj)) = (caller_agent, v.as_object_mut()) {
+            obj.insert(
+                "perspective".to_string(),
+                Value::String(perspective_for(&self.author_agent, caller).to_string()),
+            );
+        }
+        v
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Chapter {
+    pub id: String,
+    pub level: String,
+    pub start_date: String,
+    pub end_date: String,
+    pub title: String,
+    pub summary: String,
+    pub author_agent: String,
+    pub written_by: String,
+    pub archived: bool,
+    pub episode_ids: Vec<String>,
+    pub tags: Vec<String>,
+    pub caused_by: Vec<String>,
+    pub linked_to: Vec<String>,
+    pub created_at: String,
+}
+
+impl Chapter {
+    pub fn to_value(&self, caller_agent: Option<&str>) -> Value {
+        let mut v = serde_json::to_value(self).unwrap_or(Value::Null);
+        if let (Some(caller), Some(obj)) = (caller_agent, v.as_object_mut()) {
+            obj.insert(
+                "perspective".to_string(),
+                Value::String(perspective_for(&self.author_agent, caller).to_string()),
+            );
+        }
+        v
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Fact {
+    pub id: String,
+    pub subject: String,
+    pub predicate: String,
+    pub object: String,
+    pub scope: String,
+    pub author_agent: String,
+    pub confidence: f64,
+    pub valid_from: String,
+    pub valid_to: Option<String>,
+    pub recorded_at: String,
+    pub superseded_by: Option<String>,
+    pub source_episode_id: Option<String>,
+    pub notes: String,
+}
+
+impl Fact {
+    pub fn is_active(&self) -> bool {
+        self.valid_to.is_none() && self.superseded_by.is_none()
+    }
+
+    pub fn to_value(&self, caller_agent: Option<&str>) -> Value {
+        let mut v = serde_json::to_value(self).unwrap_or(Value::Null);
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("is_active".to_string(), Value::Bool(self.is_active()));
+            if let Some(caller) = caller_agent {
+                let eff_author = if self.scope == GROUP_SCOPE {
+                    GROUP_SCOPE
+                } else {
+                    self.author_agent.as_str()
+                };
+                obj.insert(
+                    "perspective".to_string(),
+                    Value::String(perspective_for(eff_author, caller).to_string()),
+                );
+            }
+        }
+        v
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RawTurn {
+    pub id: String,
+    pub conversation_id: String,
+    pub step_index: i64,
+    pub role: String,
+    pub occurred_at: String,
+    pub local_date: String,
+    pub thread_title: String,
+    pub workspace: String,
+    pub content: String,
+    pub author_agent: String,
+    pub model_name: String,
+    pub thread_kind: String,
+    pub is_subagent: bool,
+    pub char_count: usize,
+}
+
+impl RawTurn {
+    pub fn to_value(&self, caller_agent: Option<&str>) -> Value {
+        let mut v = serde_json::to_value(self).unwrap_or(Value::Null);
+        if let (Some(caller), Some(obj)) = (caller_agent, v.as_object_mut()) {
+            obj.insert(
+                "perspective".to_string(),
+                Value::String(perspective_for(&self.author_agent, caller).to_string()),
+            );
+        }
+        v
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub item_type: String,
+    pub item_id: String,
+    pub score: f64,
+    pub fts_rank: Option<usize>,
+    pub vec_rank: Option<usize>,
+    pub vec_similarity: Option<f64>,
+    pub date: String,
+    pub title: String,
+    pub snippet: String,
+    pub author_agent: String,
+    pub perspective: String,
+    pub metadata: Map<String, Value>,
+}

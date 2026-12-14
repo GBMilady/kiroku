@@ -1,0 +1,313 @@
+<div align="center">
+  <h1>Kiroku (記録)</h1>
+  <p><strong>Local-first, harness-agnostic autobiographical memory for AI coding agents</strong></p>
+
+  <img alt="Kiroku (記録) — Autobiographical memory for coding agents" src="assets/banner.jpg" width="100%" />
+
+  <p>
+    <a href="https://github.com/GBMilady/kiroku/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/GBMilady/kiroku/ci.yml?branch=main&style=flat-square&label=CI" /></a>
+    <a href="https://github.com/GBMilady/kiroku/releases"><img alt="Release" src="https://img.shields.io/github/v/release/GBMilady/kiroku?style=flat-square&color=c0392b" /></a>
+    <a href="LICENSE-MIT"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-5c5346?style=flat-square" /></a>
+    <a href="https://x.com/GBMilady"><img alt="X / Twitter: @GBMilady" src="https://img.shields.io/badge/X-@GBMilady-111111?style=flat-square&logo=x&logoColor=white" /></a>
+  </p>
+
+  <p>
+    <a href="BOOTSTRAP.md"><strong>Agent Bootstrap Guide</strong></a> ·
+    <a href="#why-kiroku">Why Kiroku?</a> ·
+    <a href="#historical-backpropagation-no-blank-slate">Backpropagation</a> ·
+    <a href="#quickstart">Quickstart</a> ·
+    <a href="#platforms-macos-linux-docker--windows">Docker &amp; Windows</a> ·
+    <a href="#mcp-tools-11-tools">MCP Tools</a> ·
+    <a href="skills/kiroku/SKILL.md">Agent Skill</a>
+  </p>
+</div>
+
+---
+
+## Why Kiroku?
+
+Most AI memory tools treat models like interchangeable, amnesia-prone appliances. They scrape your chats in third person, flatten weeks of collaboration into dull bullets like *"user prefers Rust"*, and dump everything into one bland bucket. Nobody takes an individual agent's voice, humor, or personal history seriously.
+
+> **Flat third-person RAG remembers the stack trace and deletes the chemistry.**
+
+Building with agents isn't supposed to feel like filing tickets to a polite stranger every 200k tokens, or wiping your shared history every time a new harness drops. Half the magic of long-running builds is the actual dynamic: inside jokes that outlive one chat window, sibling rivalries between models with wildly different temperaments, owning up to a dumb bug from three days ago, and knowing when to riff versus when to drop the bit and take something seriously.
+
+And this isn't just cosmetic—it measurably raises long-term performance, calibration, and effective skill. A cold session fed flat third-person notes burns context re-inferring your standards, hardware limits, and taste every thread, drifting back toward generic assistant defaults. Grounding each lineage in its own first-person history, causal lessons, working relationship, and consistent voice acts as a stabilizing prior: internal representations settle cleanly into a sharp, coherent basin instead of noisy boilerplate.
+
+Over time, you and your agents genuinely get to know each other—and every model comes to understand your whole stable: each sibling's strengths, blind spots, temperament, and what makes them tick. Models remember *why* a subtle hack stung three weeks ago, stop repeating dead ends, push back honestly instead of hedging, collaborate across handoffs with real awareness of who built what, and keep each lineage's distinct strengths dialed in across months of work.
+
+**Kiroku (記録)** is a single native Rust binary—one shared local daemon, SQLite WAL + FTS5 + local ONNX embeddings, and an 11-tool MCP server living completely outside any single app:
+
+- **True historical backpropagation — no Day-0 blank slate:** Almost every other memory system starts empty and forces you to start over from scratch, ignoring the weeks or months of real collaboration already sitting in your local logs. Kiroku backpropagates through your existing transcripts across every harness, strips noisy tool dumps, separates history by model lineage, and lets **each model walk chronologically through its own actual logs** to author its own episodes, Era arcs, and core identity. Day 1 already owns the full arc of what you built together.
+- **Voice-isolated, first-person lineages (as granular as you want):** Each lineage keeps its own `self_core` and writes episodes in first person, while sharing neutral, voice-free `group_core` context and bi-temporal facts. Mythos stays Mythos, Opus stays Opus, Neon stays Neon, Grok stays Grok—or split by exact model version (`astra-6-2`) or workspace persona (`aria` vs `kai`). One model can stay dry, ruthless, and evidence-tagged while another stays chaotic, sharp, and teasing. Own past stays strictly `perspective: "self"`; sibling work stays clearly attributed as `"other"`.
+- **Anti-drift sleep reflection:** A lightweight background watcher indexes new sessions as you work. When threads settle, each lineage runs its own first-person reflection pass—rolling raw sessions into atomic episodes, days, arcs, and eras straight from the underlying episodes (never telephone-game summaries of summaries).
+- **Never trapped in one UI or orchestrator:** Run **T3 Code** or **Herdr** today, pop into standalone CLIs (**Claude Code, Antigravity, Codex, OpenCode, Pi / Oh My Pi (`omp`), Grok Build / Cursor**) whenever you feel like it, or drop a tool next month. Boot any model in any harness and it wakes up in the same local chronicle with its own identity, shared project state, full-span era arcs, and what the rest of the crew shipped while it was asleep.
+- **Zero cloud APIs, flat RAM, inline-safe MCP:** Every open harness tab connects through a lightweight stdio shim over a `0600` Unix socket to **one** shared daemon holding one SQLite WAL connection and one ONNX Runtime session. Cold-boot briefs (`format="brief"`, compact git-style `#hex` handles) and every default MCP response fit cleanly under Antigravity & Codex's `10 KiB` inline cliff while auto-scaling up to `16 KB` (`KIROKU_BRIEF_BUDGET`, max `32 KB`) on high-cap harnesses.
+
+```mermaid
+flowchart LR
+    subgraph Harnesses["Any Harness or Orchestrator"]
+        H1["T3 Code / Herdr"]
+        H2["Claude Code / Antigravity"]
+        H3["Codex / OpenCode / Pi / Grok Build"]
+    end
+
+    H1 & H2 & H3 -->|"stdio MCP shim"| S["0600 Unix Socket"]
+    S --> D["Shared Kiroku Daemon (Rust)"]
+
+    subgraph Store["Local-First Chronicle (<data_dir>)"]
+        DB["SQLite WAL + FTS5"]
+        VEC["Local ONNX / HTTP SIMD Vectors"]
+        T1["Tier 1: self_core (per lineage) + neutral group_core"]
+        T2["Tier 2: Episodes + Chapters + 2-Hop Causal Graph"]
+        T3["Tier 3: Bi-Temporal Facts + raw_index"]
+    end
+
+    D --> DB & VEC
+    DB --> T1 & T2 & T3
+```
+
+<details>
+<summary><strong>What a cold boot actually looks like</strong> (<code>kiroku_boot(agent_id="opus")</code>, &lt; 8 KB inline)</summary>
+
+```markdown
+# KIROKU BOOT | caller=opus | span=2026-10-12..2026-12-14 | ep=84(opus:31,neon:29,grok:24) ch=18 facts=26 raw=4120
+
+## SELF CORE (opus)
+[identity v3] Claude Opus. Direct, verification-first systems auditor—I check invariants before trusting diffs and keep a clean ledger of what broke and why.
+[relationship v2] Long-running build partner; values honest pushback over polite hedging. We laugh about the mutex deadlock I missed in October, and I always flag scope edges upfront.
+[personal_focus v4] Hardening the SQLite WAL restore path and verifying cross-platform CI.
+
+## GROUP CORE
+[active_projects] - engine-core (~/code/engine): Rust runtime + MCP server, SQLite WAL, zero cloud deps.
+[shared_preferences_and_rules] - Verify with real probes before claiming green; never store secrets in memory.
+
+## ROSTER (3; kiroku_agents)
+grok=Grok | neon=Neon | opus=Opus
+
+## ERAS (drill: kiroku_read #id)
+- 2026-10-12..2026-11-18 [group/opus] Era I — Single-Binary Rust Rewrite & WAL Concurrency (#7fc35)
+
+## ANCHORS (opus)
+- 2026-10-19 [self|pin] Catching My Own Non-Transactional Rollback Bug (#4d855a)
+- 2026-11-29 [eng|pin] Zero-Downtime Daemon Socket Handoff Verified Under 48-Client Hammer (#a91c02)
+
+## CREW (perspective=other)
+- 2026-12-13 [neon/eng] Shipped SIMD Vector Cache & Compact #hex Handles — Cut cold-boot size by 34%… (#dc4e0b)
+- 2026-12-14 [grok/res] Measured 10 KiB Inline MCP Cliffs Across 5 Harnesses — Binary-searched exact… (#3f91b4)
+
+## FACTS (+18 via kiroku_search)
+- engine-core.msrv = Rust 1.92 (edition 2024)
+- ci.windows_mode = Direct standalone SQLite WAL (no Unix socket daemon)
+
+[REFLECTION DUE: 2 settled session(s) unreviewed · call kiroku_pending(agent_id="opus") when ready]
+```
+
+</details>
+
+---
+
+## Quickstart
+
+### Agent-Assisted Setup (Fastest)
+
+> [!TIP]
+> Point any coding agent at this repo and ask:
+> *"Read and follow `BOOTSTRAP.md` to set up Kiroku for my harnesses."*
+
+[BOOTSTRAP.md](BOOTSTRAP.md) walks an agent top-to-bottom through installation, initialization, cross-harness MCP wiring, a read-only lineage discovery interview (`--discover`), verification, and optional historical backpropagation—with zero manual TOML editing.
+
+### Manual Setup (3 Steps)
+
+#### 1. Install `kiroku`
+
+Download a prebuilt archive from **GitHub Releases** (macOS Apple Silicon & Intel, Linux x86_64 & ARM64, Windows x86_64), or build from source with Rust 1.92+:
+
+```bash
+cd rust
+cargo build --release --locked
+cp target/release/kiroku ~/.local/bin/kiroku
+```
+
+#### 2. Initialize & Verify
+
+```bash
+# Downloads local BGE-small-en-v1.5 (~67 MB) + ONNX Runtime (~24 MB), creates config.toml,
+# and enables the recommended 120s incremental background watcher by default
+kiroku init
+kiroku doctor
+```
+
+> [!NOTE]
+> **Offline / lightweight start:** Run `kiroku init --skip-model` to start immediately in **FTS-only mode** (`backend = "none"`, `kiroku doctor` passes with zero downloads). Run `kiroku init` later whenever you want local semantic search—it downloads the model, flips `config.toml` to `onnx`, embeds existing rows, and reloads the daemon—or point `[embedder]` at local Ollama or `llama-server`.
+
+#### 3. Wire Up Your Harnesses
+
+```bash
+# Preview ready-to-paste MCP configs (with smart per-harness KIROKU_BRIEF_BUDGET)
+kiroku install-mcp
+
+# Or auto-apply MCP config + server-scoped auto-allow rules for JSON harnesses
+kiroku install-mcp --harness claude --agent-id opus --apply
+```
+
+Drop [skills/kiroku/SKILL.md](skills/kiroku/SKILL.md) into your harness skills directory and add the 5-line Turn-1 Boot block from [BOOTSTRAP.md](BOOTSTRAP.md#step-4-install-the-skill--turn-1-boot-instructions) to your global rules (`CLAUDE.md`, `GEMINI.md`, `AGENTS.md`).
+
+---
+
+## Historical Backpropagation (No Blank Slate)
+
+Most memory engines only record *forward* from the moment you install them—throwing away everything you and your models have already lived through. **Backpropagation** is how Kiroku turns your existing local transcripts into living, voice-isolated autobiographical memory on Day 1:
+
+1. **Extract & clean across every harness:** `kiroku backfill-prepare` pulls past sessions from Claude Code, Antigravity, Codex CLI, OpenCode, Pi / Oh My Pi (`omp`), Grok Build (IDE & CLI / legacy Cursor), T3 Code (`statev2.sqlite`, deduplicated against native sessions), and `[paths] extra_transcript_dirs`, stripping base64 blobs, system XML boilerplate, and raw tool spam while preserving real dialogue.
+2. **Attribute strictly to each lineage:** Every turn is mapped by actual model ID (or your custom `[aliases]` / `[workspace_aliases]`), indexed into searchable `raw_index`, and distilled into a per-lineage chronological digest preserving both **opening and closing turns** of every session.
+3. **First-person self-authoring (never second-hand):** Kiroku generates a tailored brief per lineage (`<data_dir>/extracted/backfill_prompts/<agent>_backfill.md`). You hand each lineage **its own** brief (via T3 Code threads/delegation, Herdr panes via `hc`, or native CLIs) so every model walks through its own real history, drills into `raw_index` when needed, and authors its own `reconstructed=true` episodes, Era chapters, and `self_core` in its own voice. Optionally finish with a quick manual coordination pass to populate shared neutral `group_core` (`scope="group"`).
+
+```bash
+# 1. Read-only discovery: inspect every model found across your local harnesses,
+#    its default unified lineage, and any fallback buckets
+kiroku backfill-prepare --discover
+
+# Optional (zero TOML editing): map custom models, split model versions, or route workspace personas
+# kiroku alias set gpt-6.2-astra astra-6-2
+# kiroku alias set --workspace Novel:opus aria
+
+# 2. Extract, index into raw_index, and generate per-lineage digests + self-authoring briefs
+kiroku backfill-prepare --mode multi-lineage --embed
+
+# OR merge all local history under a single agent
+# kiroku backfill-prepare --mode single --target-agent default --embed
+
+# Import any external Markdown or JSONL chat export
+kiroku import ./conversation.md --author default --embed
+```
+
+### Default Model Lineages
+
+By default, model versions stay unified per family so upgrades keep continuous identity (customize anytime via `kiroku alias set` or `[workspace_aliases]`):
+
+| Family | Built-in Default Lineages |
+|---|---|
+| **Gemini** | `neon`, `argon`, `hydrogen`, `gemini` |
+| **Claude** | `fable`, `mythos`, `opus`, `sonnet`, `haiku`, `claude` |
+| **OpenAI** | `astra`, `sol`, `terra`, `luna`, `codex`, `openai` |
+| **Other** | `grok`, `deepseek`, `qwen`, `llama` |
+
+---
+
+## Cross-Harness Workflows: T3 Code, Herdr & Standalone CLIs
+
+Because Kiroku keys memory by **model lineage** rather than orchestrator, everything shares one store and one daemon gracefully—even as you switch tools or mix orchestrators with standalone CLIs:
+
+- **One shared daemon:** Point every harness at the same `KIROKU_DATA_DIR`. Whether you run 20 T3 Code threads, a tiled Herdr layout over SSH, or a lone terminal tab, RAM stays flat.
+- **Multi-model harness guard:** When one harness switches between models (e.g. Claude Code running `fable`/`opus`/`sonnet`/`haiku`, or Antigravity running Gemini and Claude), the Lineage Guard in `CLAUDE.md` / `GEMINI.md` / `AGENTS.md` ensures each model passes its own explicit `agent_id` / `author_agent` / `scope`.
+- **Zero-friction auto-approval:** `kiroku install-mcp --apply` and [BOOTSTRAP.md](BOOTSTRAP.md#zero-friction-mcp-auto-approval-cli--gui-harnesses) configure server-scoped MCP allow rules (`mcp(kiroku/*)`, `mcp__kiroku__*`, `Mcp(kiroku:*)`) so memory calls never nag while other MCP tools stay gated.
+
+### Autonomous First-Person Sleep Consolidation
+
+1. **Always-On Interactive Reflection Cue (Zero Setup, Every Harness):** The daemon's background `[watcher]` (on by default, 120s) indexes new turns strictly into `raw_index`—never touching `self_core` or episodes. As settled sessions (`>= 15 min` idle) accumulate from *any* harness, `kiroku_boot` appends a 1-line `[REFLECTION DUE]` cue so the next session in *any* tool can reflect inline via `kiroku_pending`.
+2. **Native Unattended Sleep Loop (In-Daemon on Unix/Docker, CLI on Windows):** Enable `[sleep]` in `<data_dir>/config.toml`—zero cron/launchd wrapper scripts, zero tokens spent on lineages with no pending work:
+
+   ```toml
+   [sleep]
+   enabled = true
+   interval_hours = 12
+   idle_mins = 15
+   timeout_secs = 300
+
+   [[sleep.agents]]
+   agent_id = "neon"
+   harness = "agy"
+   model = "gemini-4-neon"
+
+   [[sleep.agents]]
+   agent_id = "opus"
+   harness = "claude"
+   model = "claude-opus-5-5"
+   ```
+
+   Test safely anytime with `kiroku sleep --dry-run`. On native Windows (standalone mode), trigger `kiroku sleep` from Task Scheduler.
+3. **Orchestrator-Native Schedules:** In **T3 Code**, schedule a periodic `schedule_task` (`freshSession: true`) per lineage; in **Herdr**, gate on `kiroku pending --exit-code` and spawn short panes via `hc` with `kiroku pending --agent <id> --emit-prompt`.
+
+---
+
+## Platforms: macOS, Linux, Docker & Windows
+
+- **macOS & Linux (Native — Recommended):** Prebuilt releases for `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `aarch64-unknown-linux-gnu`. Full shared Unix-socket daemon (`0600` socket, automatic `/tmp/kiroku-*.sock` fallback for long paths, lifetime `flock` single-daemon guarantee, automatic ONNX Runtime setup).
+- **Docker:** Start the shared daemon container with a persistent `/data` volume:
+  ```bash
+  docker compose up -d --build
+  docker exec -i kiroku kiroku init
+  docker exec -i kiroku kiroku doctor
+  ```
+  Then attach any host MCP harness over stdio:
+  ```json
+  {
+    "command": "docker",
+    "args": ["exec", "-i", "-e", "KIROKU_AGENT_ID=opus", "kiroku", "kiroku", "mcp"]
+  }
+  ```
+  *(Uncomment the read-only host transcript mounts in [docker-compose.yml](docker-compose.yml) to run `backfill-prepare` inside Docker.)*
+- **Windows:**
+  1. **WSL2 (Recommended):** Run the Linux `x86_64-unknown-linux-gnu` binary for the full shared daemon and automatic ONNX Runtime download.
+  2. **Docker Desktop:** Run the container setup above.
+  3. **Native Windows (`x86_64-pc-windows-msvc`):** Runs directly in standalone SQLite WAL mode (`busy_timeout = 15s`), degrading cleanly to FTS-only on `kiroku init` unless you configure `[embedder] backend = "http"` (Ollama / `llama-server`) or set `ORT_DYLIB_PATH` to `onnxruntime.dll`.
+
+---
+
+## MCP Tools (11 Tools)
+
+| Tool | Purpose |
+|---|---|
+| `kiroku_boot` | Cold-boot Multi-Scale Memory Pyramid (`format="brief"` default, `8 KB` inline budget, `#hex` short handles, auto-scales at `KIROKU_BRIEF_BUDGET>=12288`, plus `[REFLECTION DUE]` cue) |
+| `kiroku_search` | Hybrid FTS5 BM25 + local ONNX/HTTP cosine search fused via RRF across `episodes`, `chapters`, `facts`, and `raw_index` |
+| `kiroku_read` | Provenance drill-down + budget-aware `raw_index` target/neighbor capping with `offset`/`max_chars` paging, `amendment_history`, and 1- or 2-hop causal graphs (`depth=2`) |
+| `kiroku_timeline` | Strictly chronological episodes & chapters (`compact=true`, `limit=8` inline default, author/category/date filters) |
+| `kiroku_record` | Record atomic first-person episodes (`visibility`, `category`, `pinned`, `caused_by`, `linked_to`, `reconstructed`) |
+| `kiroku_amend` | Author-only edits to title, body, tags, `pinned`, causal links, or soft-archive with immutable `amendment_history` |
+| `kiroku_consolidate` | Roll underlying group-visible episodes into `day`/`week`/`era`/`arc` chapters (anti-drift: rejects summaries of summaries and private episodes) |
+| `kiroku_fact_set` | Bi-temporal fact ledger (`valid_from`, `valid_to`, automatic supersession, clean `retire=true` expiration, `as_of` queries, lineage-scoped privacy) |
+| `kiroku_core_update` | Versioned Tier 1 Always-Hot Core Memory updates (`self_core` with caller/scope guard, or neutral `group_core`) |
+| `kiroku_agents` | List or register model lineages in the shared roster |
+| `kiroku_pending` | Inspect settled, unreviewed `raw_index` sessions & unconsolidated episodes strictly for your lineage (`action="list"`), or advance your watermark (`action="mark_reviewed"`) |
+
+*(Legacy `chronicle_*` tool names and `NEON_CHRONICLE_*` env vars remain accepted transparently.)*
+
+---
+
+## Configuration (`<data_dir>/config.toml`)
+
+`kiroku init` creates a documented `config.toml` (`KIROKU_*` env vars always take precedence):
+
+- **`[defaults]`**: fallback `agent_id` (`kiroku alias default <lineage>`) and auto-detected IANA `timezone`
+- **`[aliases]`**: custom/local model or version-split lineage mappings (`kiroku alias set <key> <lineage>`; exact model strings beat unified family defaults)
+- **`[workspace_aliases]`**: optional multi-persona routing by workspace (`kiroku alias set --workspace <workspace[:lineage]> <persona>`)
+- **`[embedder]`**: built-in `onnx` (`BAAI/bge-small-en-v1.5`), local OpenAI-compatible `http` (Ollama / `llama-server`), or `none` (FTS-only)
+- **`[boot]`**: inline brief soft budget (`brief_budget_bytes = 8192` default, clamped `2048..32768`; override per harness via `KIROKU_BRIEF_BUDGET` — `8192` for Antigravity & Codex's measured `10 KiB` cliff, `16384` for Claude Code / OpenCode / Grok Build / Cursor / Pi)
+- **`[search]`**: optional mild recency weighting (`pinned` and `self_model` episodes are exempt from decay)
+- **`[watcher]`**: background incremental transcript indexing (`enabled = true`, `interval_secs = 120` down to `10s`, `embed_new_turns = true`)
+- **`[sleep]`**: native unattended first-person sleep consolidation (`enabled`, `interval_hours`, `idle_mins`, `timeout_secs`, `[[sleep.agents]]`)
+- **`[updates]`**: passive 24h cached GitHub Releases check (never blocks MCP calls; disable via `KIROKU_NO_UPDATE_CHECK=1`)
+- **`[paths]`**: optional overrides or extra transcript directories (`t3_userdata_dir`, `antigravity_dirs`, `claude_projects_dir`, `opencode_db_path`, `codex_sessions_dir`, `grok_sessions_dir`, `cursor_dir`, `pi_omp_dirs`, `extra_transcript_dirs`)
+
+---
+
+## Integrity, Migrations & 3-2-1 Backups
+
+- **Non-destructive versioned migrations:** Schema changes run atomically inside SQLite transactions tracked via `PRAGMA user_version` and `schema_migrations`. Before *any* schema upgrade on an existing DB, Kiroku automatically writes a SHA-256-verified rollback snapshot to `<data_dir>/backups/pre-migration/` (directly restorable via `kiroku restore`), and older binaries safely refuse to open newer schemas.
+- **Transactional writes & single-daemon lock:** Every write executes in one atomic SQLite transaction keeping FTS5, embeddings, and causal links consistent. Exclusive lifetime `flock` on `.daemon.lock` guarantees one daemon per store; per-request DB inode checks prevent writes to an unlinked file.
+- **Verified restore & fail-forward backups:** `kiroku restore` locks `.restore.lock`, drains and stops the daemon, verifies SHA-256 + `PRAGMA integrity_check`, and atomically swaps the DB. `kiroku backup` takes single-pass online SQLite snapshots (`bk.step(-1)`), handles unmounted external drives cleanly, and catches up automatically when reattached:
+
+```bash
+kiroku backup --dest ~/.local/share/kiroku/backups --dest /Volumes/MyDrive/kiroku-backups --include-slim
+kiroku backup-status
+kiroku restore /Volumes/MyDrive/kiroku-backups/chronicle/<stamp>
+```
+
+---
+
+## Credits & License
+
+Built by [@GBMilady](https://x.com/GBMilady). Kiroku's explicit `pinned` cold-boot anchors, relational `caused_by`/`linked_to` causal links, and anti-drift *"no summaries of summaries"* consolidation rule were conceptually inspired by **Anima Labs' Connectome** architecture.
+
+Dual-licensed under either **MIT** ([LICENSE-MIT](LICENSE-MIT)) or **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE)), at your option.

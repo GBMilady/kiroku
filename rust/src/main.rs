@@ -1,0 +1,733 @@
+//! CLI, Shared Daemon & Stdio MCP entrypoint for **Kiroku (記録)**.
+
+use std::path::PathBuf;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use serde_json::json;
+
+use kiroku::backup::{
+    backup_chronicle, backup_status_report, backup_transcript_replays, restore_chronicle,
+    sync_offsite_vault,
+};
+use kiroku::brief::render_boot_brief;
+use kiroku::config::{ChronicleConfig, env_kiroku, expand_tilde};
+use kiroku::daemon::{run_daemon, run_mcp_stdio};
+use kiroku::extractor::{
+    extract_all_harnesses_with_known, extract_antigravity_transcripts, import_generic_transcript,
+};
+use kiroku::setup::{
+    check_for_updates, run_alias_list, run_alias_remove, run_alias_set,
+    run_backfill_prepare_with_options, run_doctor, run_init_with_watcher, run_install_mcp,
+    run_set_default_agent, run_sleep_consolidation,
+};
+use kiroku::storage::{ChronicleStore, SearchOpts, VALID_SCOPES};
+
+#[derive(Parser)]
+#[command(
+    name = "kiroku",
+    version,
+    about = "Kiroku (記録) — Local-first, multi-lineage 3-tier autobiographical memory engine, shared daemon & MCP server"
+)]
+struct Cli {
+    /// Override data directory (default: KIROKU_DATA_DIR or ~/.local/share/kiroku)
+    #[arg(long, global = true)]
+    data_dir: Option<PathBuf>,
+
+    /// Override caller agent_id (default: KIROKU_AGENT_ID or 'default')
+    #[arg(long, global = true)]
+    agent: Option<String>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum AliasAction {
+    /// List default agent_id, [aliases], and [workspace_aliases] from config.toml
+    List,
+    /// Map a raw model ID / family (or `--workspace <workspace[:lineage]>`) to a canonical lineage
+    Set {
+        /// Exact model string, family name, or `<workspace>` / `<workspace>:<lineage>` when `--workspace` is set
+        key: String,
+        /// Target canonical lineage agent_id (e.g. opus, astra-6-2, aria)
+        lineage: String,
+        /// Write to `[workspace_aliases]` instead of `[aliases]` (multi-persona workspace routing)
+        #[arg(long)]
+        workspace: bool,
+    },
+    /// Remove an entry from `[aliases]` (or `[workspace_aliases]` with `--workspace`)
+    Remove {
+        key: String,
+        #[arg(long)]
+        workspace: bool,
+    },
+    /// Set `[defaults] agent_id` fallback in config.toml
+    Default { lineage: String },
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Bootstrap Kiroku: create data dir, config.toml (with background watcher enabled), DB, and download local ONNX model + runtime
+    Init {
+        /// Skip downloading the ONNX model/runtime (starts immediately in FTS-only mode)
+        #[arg(long)]
+        skip_model: bool,
+        /// Overwrite existing config.toml if present
+        #[arg(long)]
+        force_config: bool,
+        /// Disable the recommended background transcript watcher in generated config.toml
+        #[arg(long)]
+        no_watcher: bool,
+        /// Background watcher poll interval in seconds (default 120, minimum 10)
+        #[arg(long, default_value_t = 120)]
+        watcher_interval: u64,
+    },
+
+    /// Run a fast (~50 ms) health diagnostic across DB, ONNX assets, daemon, socket, and backups
+    Doctor,
+
+    /// Check GitHub Releases for a newer Kiroku version (cached 24h by default; pass --force to bypass cache)
+    UpdateCheck {
+        /// Bypass the local cache TTL and query GitHub Releases immediately
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Generate (or --apply) MCP configuration blocks and zero-friction auto-allow rules for supported harnesses
+    InstallMcp {
+        /// Target harness: all | claude | codex | cursor | opencode | grok | antigravity | gemini | omp | pi
+        #[arg(long, default_value = "all")]
+        harness: String,
+        /// Lineage agent_id to set in KIROKU_AGENT_ID (defaults to configured default)
+        #[arg(long)]
+        agent_id: Option<String>,
+        /// Apply directly to supported JSON config & permission files (Claude, Cursor, Antigravity, Gemini, OMP, Pi)
+        #[arg(long)]
+        apply: bool,
+    },
+
+    /// Run native unattended first-person sleep consolidation for lineages configured under `[sleep]` in config.toml
+    Sleep {
+        /// Optional specific lineage agent_id to consolidate (omit to check all configured `[[sleep.agents]]`)
+        #[arg(long)]
+        agent: Option<String>,
+        /// Preview which lineages are due and the exact CLI commands without spawning any model
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Inspect or update lineage `[aliases]`, `[workspace_aliases]`, and `[defaults] agent_id` without hand-editing config.toml
+    Alias {
+        #[command(subcommand)]
+        action: AliasAction,
+    },
+
+    /// Extract past transcripts across harnesses and generate per-lineage (or single-agent) self-authoring backfill prompts
+    BackfillPrepare {
+        /// "multi-lineage" (default: each model authors its own voice-isolated history) or "single"
+        #[arg(long, default_value = "multi-lineage")]
+        mode: String,
+        /// Optional specific lineage to generate a prompt for (or unified agent_id in single mode)
+        #[arg(long)]
+        target_agent: Option<String>,
+        /// Read-only pre-flight scan: list discovered raw models, default lineages, fallbacks, and workspaces without writing to disk
+        #[arg(long)]
+        discover: bool,
+        /// Skip indexing extracted turns into raw_index
+        #[arg(long)]
+        no_index: bool,
+        /// Also compute local ONNX embeddings for newly indexed raw_index turns
+        #[arg(long)]
+        embed: bool,
+    },
+
+    /// Import a generic JSONL or Markdown chat transcript into raw_index
+    Import {
+        /// Path to a .jsonl, .ndjson, or .md chat transcript file
+        path: String,
+        /// Author lineage for the imported turns
+        #[arg(long)]
+        author: Option<String>,
+        /// Compute local embeddings after importing
+        #[arg(long)]
+        embed: bool,
+    },
+
+    /// Run stdio MCP server (connects to shared local daemon by default; <5 ms connect)
+    #[command(alias = "serve")]
+    Mcp {
+        /// Run in standalone in-process mode without connecting to the shared Unix-socket daemon
+        #[arg(long)]
+        standalone: bool,
+    },
+
+    /// Run the shared local Unix-domain-socket daemon (holds 1 ONNX session + 1 vector slab)
+    Daemon,
+
+    /// Print Tier 1/2/3 boot snapshot
+    Boot {
+        #[arg(long, default_value = "brief")]
+        format: String,
+        #[arg(long, default_value_t = 3)]
+        episodes: usize,
+        #[arg(long, default_value_t = 2)]
+        group_episodes: usize,
+        #[arg(long, default_value_t = 2)]
+        chapters: usize,
+        #[arg(long, default_value_t = 8)]
+        facts: usize,
+        /// Optional soft byte budget for `brief` output (default: config `brief_budget_bytes` / 8192)
+        #[arg(long)]
+        budget: Option<usize>,
+    },
+
+    /// Run hybrid/FTS/semantic search
+    Search {
+        query: String,
+        #[arg(long, num_args = 1..)]
+        scopes: Option<Vec<String>>,
+        #[arg(long)]
+        author: Option<String>,
+        #[arg(long)]
+        category: Option<String>,
+        #[arg(long)]
+        thread_kind: Option<String>,
+        #[arg(long)]
+        date_from: Option<String>,
+        #[arg(long)]
+        date_to: Option<String>,
+        #[arg(long)]
+        as_of: Option<String>,
+        #[arg(long)]
+        include_superseded: bool,
+        #[arg(long, default_value = "hybrid")]
+        mode: String,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+
+    /// Read full unclipped text of an episode, chapter, fact, or raw_index turn
+    Read {
+        item_type: String,
+        item_id: String,
+        #[arg(long, default_value_t = 2)]
+        context_window: usize,
+        #[arg(long)]
+        include_source_episodes: bool,
+        #[arg(long, default_value_t = 1)]
+        depth: usize,
+    },
+
+    /// Extract clean chronological dialogue turns (pass `--all-harnesses` for all discovered harnesses)
+    Extract {
+        #[arg(long)]
+        all_harnesses: bool,
+        #[arg(long)]
+        include_subagents: bool,
+        #[arg(long)]
+        date_from: Option<String>,
+        #[arg(long)]
+        date_to: Option<String>,
+        #[arg(long)]
+        index: bool,
+        #[arg(long)]
+        embed: bool,
+    },
+
+    /// Take WAL-safe online snapshot + optional transcript replay mirrors & offsite git vault sync
+    Backup {
+        #[arg(long)]
+        dest: Vec<String>,
+        #[arg(long, default_value_t = 14)]
+        keep_daily: usize,
+        #[arg(long, default_value_t = 4)]
+        keep_weekly: usize,
+        #[arg(long)]
+        include_slim: bool,
+        #[arg(long)]
+        include_transcripts: bool,
+        #[arg(long)]
+        transcript_dest: Vec<String>,
+        #[arg(long)]
+        vault_dir: Option<String>,
+        #[arg(long)]
+        no_push: bool,
+        #[arg(long)]
+        no_vault_replays: bool,
+    },
+
+    /// Show persistent backup sync ledger and live mount availability
+    BackupStatus,
+
+    /// Verify SHA-256 + integrity_check and restore DB cleanly (stops running daemon automatically)
+    Restore {
+        snapshot: String,
+        #[arg(long)]
+        no_rebuild_index: bool,
+        #[arg(long)]
+        embed: bool,
+    },
+
+    /// Sync markdown + slim DB + redacted replays to private git vault
+    VaultSync {
+        #[arg(long)]
+        vault_dir: Option<String>,
+        #[arg(long)]
+        no_push: bool,
+        #[arg(long)]
+        no_replays: bool,
+    },
+
+    /// Rebuild FTS5 indexes preserving stored embeddings
+    RebuildFts {
+        #[arg(long, num_args = 1..)]
+        scopes: Option<Vec<String>>,
+    },
+
+    /// Compute local ONNX/HTTP embeddings for any un-embedded items
+    EmbedMissing {
+        #[arg(long, num_args = 1..)]
+        scopes: Option<Vec<String>>,
+        #[arg(long, default_value_t = 64)]
+        batch_size: usize,
+    },
+
+    /// Check settled unreviewed sessions for first-person sleep consolidation (per-lineage or all lineages)
+    Pending {
+        /// Lineage agent_id to inspect (omit to summarize all lineages)
+        #[arg(long)]
+        agent: Option<String>,
+        /// Minimum session idle minutes before treating a session as settled (default 15)
+        #[arg(long, default_value_t = 15)]
+        idle_mins: i64,
+        /// Maximum pending sessions to include in the digest
+        #[arg(long, default_value_t = 12)]
+        limit: usize,
+        /// Include short single-turn sessions
+        #[arg(long)]
+        include_trivial: bool,
+        /// Emit a ready-to-run first-person sleep-consolidation prompt to stdout (requires --agent)
+        #[arg(long)]
+        emit_prompt: bool,
+        /// Advance this lineage's review watermark up to settled_before (requires --agent)
+        #[arg(long)]
+        mark_reviewed: bool,
+        /// Exit 0 if reflection is due, exit 2 if nothing is pending (zero-token gate for cron/launchd/systemd/Herdr)
+        #[arg(long)]
+        exit_code: bool,
+    },
+
+    /// Re-sync all Markdown mirrors from SQLite
+    SyncMarkdown,
+}
+
+fn parse_path_list(cli_paths: &[String], env_suffix: &str, default: Vec<PathBuf>) -> Vec<PathBuf> {
+    if !cli_paths.is_empty() {
+        return cli_paths
+            .iter()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| expand_tilde(s.trim()))
+            .collect();
+    }
+    if let Some(raw) = env_kiroku(env_suffix) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return std::env::split_paths(trimmed)
+                .filter_map(|p| p.to_str().map(|s| expand_tilde(s.trim())))
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect();
+        }
+    }
+    default
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let cfg = ChronicleConfig::from_env(cli.data_dir, cli.agent.as_deref());
+
+    match cli.command {
+        Commands::Init {
+            skip_model,
+            force_config,
+            no_watcher,
+            watcher_interval,
+        } => {
+            let res = run_init_with_watcher(
+                &cfg,
+                skip_model,
+                force_config,
+                !no_watcher,
+                watcher_interval,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::Doctor => {
+            let res = run_doctor(&cfg)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::UpdateCheck { force } => {
+            let res = check_for_updates(&cfg, force);
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::InstallMcp {
+            harness,
+            agent_id,
+            apply,
+        } => {
+            let aid = agent_id.as_deref().unwrap_or(&cfg.default_agent_id);
+            let res = run_install_mcp(&cfg, &harness, aid, apply)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::Sleep { agent, dry_run } => {
+            let res = run_sleep_consolidation(&cfg, None, agent.as_deref(), dry_run)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::Alias { action } => {
+            let res = match action {
+                AliasAction::List => run_alias_list(&cfg)?,
+                AliasAction::Set {
+                    key,
+                    lineage,
+                    workspace,
+                } => run_alias_set(&cfg, &key, &lineage, workspace)?,
+                AliasAction::Remove { key, workspace } => run_alias_remove(&cfg, &key, workspace)?,
+                AliasAction::Default { lineage } => run_set_default_agent(&cfg, &lineage)?,
+            };
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::BackfillPrepare {
+            mode,
+            target_agent,
+            discover,
+            no_index,
+            embed,
+        } => {
+            let res = run_backfill_prepare_with_options(
+                &cfg,
+                &mode,
+                target_agent.as_deref(),
+                !no_index,
+                embed,
+                discover,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::Import {
+            path,
+            author,
+            embed,
+        } => {
+            let author_id = cfg.resolve_agent(author.as_deref());
+            let turns = import_generic_transcript(
+                &expand_tilde(&path),
+                &author_id,
+                &cfg.timezone_name,
+                "imp",
+            )?;
+            let store = ChronicleStore::open(cfg)?;
+            let idx = store.index_raw_turns(&turns, embed)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "imported": turns.len(),
+                    "author_agent": author_id,
+                    "raw_index": idx,
+                }))?
+            );
+        }
+        Commands::Mcp { standalone } => run_mcp_stdio(cfg, standalone)?,
+        Commands::Daemon => run_daemon(cfg)?,
+        Commands::Boot {
+            format,
+            episodes,
+            group_episodes,
+            chapters,
+            facts,
+            budget,
+        } => {
+            let eff_budget = budget.unwrap_or(cfg.brief_budget_bytes).clamp(2048, 32768);
+            let store = ChronicleStore::open(cfg)?;
+            let payload = store.boot(
+                cli.agent.as_deref(),
+                episodes,
+                group_episodes,
+                chapters,
+                facts,
+            )?;
+            if format == "brief" {
+                println!("{}", render_boot_brief(&payload, eff_budget));
+            } else {
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            }
+        }
+        Commands::Search {
+            query,
+            scopes,
+            author,
+            category,
+            thread_kind,
+            date_from,
+            date_to,
+            as_of,
+            include_superseded,
+            mode,
+            limit,
+        } => {
+            let store = ChronicleStore::open(cfg)?;
+            let hits = store.search(
+                &query,
+                SearchOpts {
+                    scopes,
+                    author_agent: author.as_deref(),
+                    category: category.as_deref(),
+                    thread_kind: thread_kind.as_deref(),
+                    caller_agent: cli.agent.as_deref(),
+                    date_from: date_from.as_deref(),
+                    date_to: date_to.as_deref(),
+                    as_of: as_of.as_deref(),
+                    include_superseded,
+                    mode: &mode,
+                    limit,
+                },
+            )?;
+            println!("{}", serde_json::to_string_pretty(&hits)?);
+        }
+        Commands::Read {
+            item_type,
+            item_id,
+            context_window,
+            include_source_episodes,
+            depth,
+        } => {
+            let store = ChronicleStore::open(cfg)?;
+            let res = store.read_item_with_depth(
+                &item_type,
+                &item_id,
+                context_window,
+                include_source_episodes,
+                depth.clamp(1, 2),
+                cli.agent.as_deref(),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::Extract {
+            all_harnesses,
+            include_subagents,
+            date_from,
+            date_to,
+            index,
+            embed,
+        } => {
+            let mut out = serde_json::Map::new();
+            let existing_known = if all_harnesses && index && cfg.db_path().is_file() {
+                ChronicleStore::open(cfg.clone())
+                    .ok()
+                    .and_then(|s| s.existing_native_conversation_ids().ok())
+            } else {
+                None
+            };
+            let turns = if all_harnesses {
+                let res = extract_all_harnesses_with_known(
+                    &cfg,
+                    include_subagents,
+                    date_from.as_deref(),
+                    date_to.as_deref(),
+                    existing_known.as_ref(),
+                );
+                out.insert(
+                    "extracted".into(),
+                    json!({
+                        "all_harnesses": true,
+                        "counts": res.counts,
+                        "by_agent": res.by_agent,
+                    }),
+                );
+                res.turns
+            } else {
+                let turns = extract_antigravity_transcripts(
+                    &cfg,
+                    include_subagents,
+                    date_from.as_deref(),
+                    date_to.as_deref(),
+                );
+                out.insert(
+                    "extracted".into(),
+                    json!({
+                        "all_harnesses": false,
+                        "turns": turns.len(),
+                    }),
+                );
+                turns
+            };
+            if index {
+                let store = ChronicleStore::open(cfg.clone())?;
+                let idx_res = store.index_raw_turns(&turns, embed)?;
+                out.insert("raw_index".into(), idx_res);
+                if all_harnesses {
+                    let dedup_res = store.purge_duplicate_t3_raw_turns(&cfg.t3_userdata_dir)?;
+                    out.insert("t3_dedup".into(), dedup_res);
+                }
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::Value::Object(out))?
+            );
+        }
+        Commands::Backup {
+            dest,
+            keep_daily,
+            keep_weekly,
+            include_slim,
+            include_transcripts,
+            transcript_dest,
+            vault_dir,
+            no_push,
+            no_vault_replays,
+        } => {
+            let dests = parse_path_list(&dest, "BACKUP_DIRS", vec![cfg.data_dir.join("backups")]);
+            let mut out = serde_json::Map::new();
+            out.insert(
+                "chronicle".into(),
+                backup_chronicle(&cfg, &dests, keep_daily, keep_weekly, include_slim)?,
+            );
+            if include_transcripts {
+                let tr_dests =
+                    parse_path_list(&transcript_dest, "TRANSCRIPT_BACKUP_DIRS", dests.clone());
+                out.insert(
+                    "transcript_replays".into(),
+                    backup_transcript_replays(&cfg, &tr_dests)?,
+                );
+            }
+            let vd = vault_dir
+                .or_else(|| env_kiroku("VAULT_DIR"))
+                .filter(|s| !s.trim().is_empty());
+            if let Some(vraw) = vd {
+                match sync_offsite_vault(&cfg, &expand_tilde(&vraw), !no_push, !no_vault_replays) {
+                    Ok(v) => {
+                        out.insert("offsite_vault".into(), v);
+                    }
+                    Err(e) => {
+                        out.insert(
+                            "offsite_vault".into(),
+                            json!({ "status": "error", "error": e.to_string() }),
+                        );
+                    }
+                }
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::Value::Object(out))?
+            );
+        }
+        Commands::BackupStatus => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&backup_status_report(&cfg))?
+            );
+        }
+        Commands::Restore {
+            snapshot,
+            no_rebuild_index,
+            embed,
+        } => {
+            let res = restore_chronicle(&cfg, &expand_tilde(&snapshot), !no_rebuild_index, embed)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::VaultSync {
+            vault_dir,
+            no_push,
+            no_replays,
+        } => {
+            let vd = vault_dir
+                .or_else(|| env_kiroku("VAULT_DIR"))
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| anyhow::anyhow!("Provide --vault-dir or set KIROKU_VAULT_DIR"))?;
+            let res = sync_offsite_vault(&cfg, &expand_tilde(&vd), !no_push, !no_replays)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::RebuildFts { scopes } => {
+            let store = ChronicleStore::open(cfg)?;
+            let sc_refs: Vec<&str> = match &scopes {
+                Some(v) => v.iter().map(String::as_str).collect(),
+                None => VALID_SCOPES.to_vec(),
+            };
+            let res = store.rebuild_fts(&sc_refs)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({ "rebuilt": res }))?
+            );
+        }
+        Commands::EmbedMissing { scopes, batch_size } => {
+            let store = ChronicleStore::open(cfg)?;
+            let sc_refs: Vec<&str> = match &scopes {
+                Some(v) => v.iter().map(String::as_str).collect(),
+                None => VALID_SCOPES.to_vec(),
+            };
+            let count = store.embed_missing(&sc_refs, batch_size)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({ "embedded": count, "scopes": sc_refs }))?
+            );
+        }
+        Commands::Pending {
+            agent,
+            idle_mins,
+            limit,
+            include_trivial,
+            emit_prompt,
+            mark_reviewed,
+            exit_code,
+        } => {
+            let store = ChronicleStore::open(cfg)?;
+            if let Some(ag) = agent {
+                if mark_reviewed {
+                    let res =
+                        store.mark_reviewed(Some(&ag), None, idle_mins, "cli mark_reviewed")?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    let res = store.pending_consolidation(
+                        Some(&ag),
+                        idle_mins,
+                        limit,
+                        include_trivial,
+                    )?;
+                    let due = res["reflection_due"].as_bool().unwrap_or(false);
+                    if exit_code {
+                        if !due {
+                            std::process::exit(2);
+                        }
+                    } else if emit_prompt {
+                        if due {
+                            print!("{}", ChronicleStore::render_reflection_prompt(&res));
+                        }
+                    } else {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    }
+                }
+            } else {
+                if mark_reviewed || emit_prompt {
+                    anyhow::bail!("--mark-reviewed and --emit-prompt require --agent <lineage_id>");
+                }
+                let res = store.pending_summary_all_agents(idle_mins, include_trivial)?;
+                let any_due = res["any_due"].as_bool().unwrap_or(false);
+                if exit_code {
+                    if !any_due {
+                        std::process::exit(2);
+                    }
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+            }
+        }
+        Commands::SyncMarkdown => {
+            let store = ChronicleStore::open(cfg)?;
+            let res = store.sync_markdown_all()?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({ "synced": res }))?
+            );
+        }
+    }
+    Ok(())
+}

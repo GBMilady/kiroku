@@ -1,0 +1,914 @@
+//! Configuration, `<data_dir>/config.toml`, cross-platform paths, and lineage normalization.
+
+use std::collections::HashMap;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+pub const DEFAULT_EMBEDDING_MODEL: &str = "BAAI/bge-small-en-v1.5";
+pub const DEFAULT_AGENT_ID: &str = "default";
+pub const GROUP_SCOPE: &str = "group";
+
+fn slug_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[^a-z0-9_-]+").expect("valid regex"))
+}
+
+/// Read an environment variable preferring `KIROKU_<SUFFIX>`, falling back to legacy `NEON_CHRONICLE_<SUFFIX>`.
+pub fn env_kiroku(suffix: &str) -> Option<String> {
+    env::var(format!("KIROKU_{suffix}"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            env::var(format!("NEON_CHRONICLE_{suffix}"))
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+}
+
+/// Detect the host's local IANA timezone (falling back cleanly to UTC).
+pub fn detect_local_timezone() -> String {
+    iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".to_string())
+}
+
+/// Platform-appropriate ONNX Runtime shared library filename.
+pub fn ort_library_filename() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "libonnxruntime.dylib"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "onnxruntime.dll"
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        "libonnxruntime.so"
+    }
+}
+
+/// Optional user configuration loaded from `<data_dir>/config.toml`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FileConfig {
+    #[serde(default)]
+    pub defaults: DefaultsSection,
+    #[serde(default)]
+    pub aliases: HashMap<String, String>,
+    #[serde(default)]
+    pub workspace_aliases: HashMap<String, String>,
+    #[serde(default)]
+    pub embedder: EmbedderSection,
+    #[serde(default)]
+    pub search: SearchSection,
+    #[serde(default)]
+    pub boot: BootSection,
+    #[serde(default)]
+    pub watcher: WatcherSection,
+    #[serde(default)]
+    pub sleep: SleepSection,
+    #[serde(default)]
+    pub updates: UpdatesSection,
+    #[serde(default)]
+    pub paths: PathsSection,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SleepAgentConfig {
+    pub agent_id: String,
+    /// Harness CLI to invoke: agy | claude | codex | opencode | grok | omp | pi | cursor
+    pub harness: String,
+    /// Optional explicit model ID passed via `--model`
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SleepSection {
+    /// Run native unattended first-person sleep consolidation inside the shared daemon (and via `kiroku sleep`).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Hours between sleep consolidation checks (default 12h, min 1h).
+    #[serde(default = "default_sleep_interval_hours")]
+    pub interval_hours: u64,
+    /// Minimum session idle minutes before a session is considered settled (default 15m).
+    #[serde(default = "default_sleep_idle_mins")]
+    pub idle_mins: i64,
+    /// Per-lineage subprocess timeout in seconds (default 300s).
+    #[serde(default = "default_sleep_timeout_secs")]
+    pub timeout_secs: u64,
+    /// Explicit list of lineages to consolidate automatically (zero quota spent on unlisted lineages).
+    #[serde(default)]
+    pub agents: Vec<SleepAgentConfig>,
+}
+
+fn default_sleep_interval_hours() -> u64 {
+    12
+}
+fn default_sleep_idle_mins() -> i64 {
+    15
+}
+fn default_sleep_timeout_secs() -> u64 {
+    300
+}
+
+impl Default for SleepSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_hours: default_sleep_interval_hours(),
+            idle_mins: default_sleep_idle_mins(),
+            timeout_secs: default_sleep_timeout_secs(),
+            agents: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PathsSection {
+    /// Optional custom or additional Antigravity root directories (each containing `brain/`).
+    #[serde(default)]
+    pub antigravity_dirs: Vec<String>,
+    /// Optional override for T3 Code userdata directory (default `~/.t3/userdata`, containing `statev2.sqlite` & `providers/`).
+    pub t3_userdata_dir: Option<String>,
+    /// Optional override for Claude Code projects directory (default `~/.claude/projects`).
+    pub claude_projects_dir: Option<String>,
+    /// Optional override for OpenCode SQLite DB path.
+    pub opencode_db_path: Option<String>,
+    /// Optional override for Grok CLI sessions directory (default `~/.grok/sessions`).
+    pub grok_sessions_dir: Option<String>,
+    /// Optional override for Codex CLI sessions directory (default `~/.codex/sessions`).
+    pub codex_sessions_dir: Option<String>,
+    /// Optional override for Cursor / Grok Build IDE `User` data directory (containing `workspaceStorage/`).
+    pub cursor_dir: Option<String>,
+    /// Optional custom or additional Pi / Oh My Pi (`omp` / `pi`) sessions directories.
+    #[serde(default)]
+    pub pi_omp_dirs: Vec<String>,
+    /// Optional extra directories of generic `.jsonl` / `.md` chat exports (e.g. exported Herdr pane logs or custom harnesses).
+    #[serde(default)]
+    pub extra_transcript_dirs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DefaultsSection {
+    pub agent_id: Option<String>,
+    pub timezone: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EmbedderSection {
+    /// "onnx" (default) | "http" (OpenAI-compatible local endpoint) | "hash" | "none"
+    pub backend: Option<String>,
+    pub model: Option<String>,
+    /// Optional local HTTP endpoint (e.g., "http://127.0.0.1:11434/v1/embeddings" or llama-server)
+    pub http_url: Option<String>,
+    pub http_api_key: Option<String>,
+    pub dims: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchSection {
+    /// Mild recency boost weight (0.0 disables). Pinned & self_model episodes are exempt from decay.
+    #[serde(default = "default_recency_weight")]
+    pub recency_weight: f64,
+    /// Half-life in days for mild recency boost.
+    #[serde(default = "default_recency_half_life")]
+    pub recency_half_life_days: f64,
+}
+
+fn default_recency_weight() -> f64 {
+    0.0
+}
+fn default_recency_half_life() -> f64 {
+    45.0
+}
+
+impl Default for SearchSection {
+    fn default() -> Self {
+        Self {
+            recency_weight: default_recency_weight(),
+            recency_half_life_days: default_recency_half_life(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BootSection {
+    /// Soft byte budget for `kiroku_boot(format="brief")` inline rendering.
+    /// Default 8192 B stays safely under Antigravity & Codex's measured 10 KiB inline MCP cap;
+    /// override per-harness via `KIROKU_BRIEF_BUDGET` (e.g. 16384 for Claude Code / OpenCode / Grok).
+    #[serde(default = "default_brief_budget_bytes")]
+    pub brief_budget_bytes: usize,
+}
+
+pub const DEFAULT_BRIEF_BUDGET_BYTES: usize = 8192;
+
+fn default_brief_budget_bytes() -> usize {
+    DEFAULT_BRIEF_BUDGET_BYTES
+}
+
+impl Default for BootSection {
+    fn default() -> Self {
+        Self {
+            brief_budget_bytes: default_brief_budget_bytes(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatcherSection {
+    /// Background incremental transcript indexer inside the shared daemon (enabled by default).
+    #[serde(default = "default_watcher_enabled")]
+    pub enabled: bool,
+    /// Poll interval in seconds when watcher is enabled (default 120s, minimum 10s).
+    #[serde(default = "default_watcher_interval")]
+    pub interval_secs: u64,
+    /// Automatically embed newly indexed raw turns during background watch cycles (enabled by default).
+    #[serde(default = "default_watcher_embed")]
+    pub embed_new_turns: bool,
+}
+
+fn default_watcher_enabled() -> bool {
+    true
+}
+
+fn default_watcher_interval() -> u64 {
+    120
+}
+
+fn default_watcher_embed() -> bool {
+    true
+}
+
+impl Default for WatcherSection {
+    fn default() -> Self {
+        Self {
+            enabled: default_watcher_enabled(),
+            interval_secs: default_watcher_interval(),
+            embed_new_turns: default_watcher_embed(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdatesSection {
+    /// Periodically check GitHub Releases for newer Kiroku versions (cached locally, never blocks MCP calls).
+    #[serde(default = "default_update_check_enabled")]
+    pub check_enabled: bool,
+    /// Minimum hours between remote release checks (default 24h).
+    #[serde(default = "default_update_check_interval_hours")]
+    pub check_interval_hours: u64,
+    /// GitHub repository slug (`owner/repo`) checked for releases.
+    #[serde(default = "default_update_repo")]
+    pub repo: String,
+}
+
+fn default_update_check_enabled() -> bool {
+    true
+}
+
+fn default_update_check_interval_hours() -> u64 {
+    24
+}
+
+fn default_update_repo() -> String {
+    "GBMilady/kiroku".to_string()
+}
+
+impl Default for UpdatesSection {
+    fn default() -> Self {
+        Self {
+            check_enabled: default_update_check_enabled(),
+            check_interval_hours: default_update_check_interval_hours(),
+            repo: default_update_repo(),
+        }
+    }
+}
+
+/// Normalize a model lineage identifier, resolving user-configured aliases from `config.toml`.
+pub fn normalize_agent_id_with_aliases(
+    agent_id: Option<&str>,
+    fallback: &str,
+    aliases: &HashMap<String, String>,
+) -> String {
+    let raw = agent_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            let fb = fallback.trim();
+            if fb.is_empty() { DEFAULT_AGENT_ID } else { fb }
+        })
+        .to_lowercase();
+    let slug = slug_re()
+        .replace_all(&raw, "-")
+        .trim_matches(|c| c == '-' || c == '_')
+        .to_string();
+    let slug = if slug.is_empty() {
+        let fb = slug_re()
+            .replace_all(&fallback.trim().to_lowercase(), "-")
+            .trim_matches(|c| c == '-' || c == '_')
+            .to_string();
+        if fb.is_empty() {
+            "default".to_string()
+        } else {
+            fb
+        }
+    } else {
+        slug
+    };
+    if let Some(mapped) = aliases.get(&slug) {
+        let m = slug_re()
+            .replace_all(&mapped.trim().to_lowercase(), "-")
+            .trim_matches(|c| c == '-' || c == '_')
+            .to_string();
+        if !m.is_empty() {
+            return m;
+        }
+    }
+    slug
+}
+
+/// Backwards-compatible helper without custom aliases.
+pub fn normalize_agent_id(agent_id: Option<&str>, fallback: &str) -> String {
+    static EMPTY: OnceLock<HashMap<String, String>> = OnceLock::new();
+    normalize_agent_id_with_aliases(agent_id, fallback, EMPTY.get_or_init(HashMap::new))
+}
+
+pub fn home_dir() -> PathBuf {
+    env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn expand_tilde(p: &str) -> PathBuf {
+    if let Some(rest) = p.strip_prefix("~/").or_else(|| p.strip_prefix("~\\")) {
+        home_dir().join(rest)
+    } else if p == "~" {
+        home_dir()
+    } else {
+        PathBuf::from(p)
+    }
+}
+
+/// Auto-discover the active T3 Antigravity userdata directory without hardcoding usernames/hashes.
+pub fn discover_antigravity_dir() -> PathBuf {
+    let base = home_dir()
+        .join(".t3")
+        .join("userdata")
+        .join("providers")
+        .join("antigravity");
+    if let Ok(entries) = fs::read_dir(&base) {
+        let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let acp = entry.path().join("antigravity-acp");
+            if acp.is_dir() {
+                let mtime = acp
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                candidates.push((mtime, acp));
+            }
+        }
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        if let Some((_, newest)) = candidates.into_iter().next() {
+            return newest;
+        }
+    }
+    base.join("default").join("antigravity-acp")
+}
+
+/// Platform default Cursor user data directory.
+pub fn discover_all_antigravity_dirs(primary: &Path, t3_userdata: &Path) -> Vec<PathBuf> {
+    let mut raw = vec![primary.to_path_buf()];
+    let t3_base = t3_userdata.join("providers").join("antigravity");
+    if let Ok(entries) = fs::read_dir(&t3_base) {
+        for entry in entries.flatten() {
+            let acp = entry.path().join("antigravity-acp");
+            if acp.is_dir() {
+                raw.push(acp);
+            }
+        }
+    }
+    for standalone in [
+        home_dir().join(".gemini").join("antigravity-cli"),
+        home_dir().join(".gemini").join("antigravity"),
+    ] {
+        if standalone.is_dir() {
+            raw.push(standalone);
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for p in raw {
+        let key = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if seen.insert(key) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+pub fn discover_pi_omp_session_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(p) = env::var("PI_CODING_AGENT_DIR")
+        && !p.trim().is_empty()
+    {
+        dirs.push(expand_tilde(&p).join("sessions"));
+    }
+    if let Ok(p) = env::var("PI_CONFIG_DIR")
+        && !p.trim().is_empty()
+    {
+        dirs.push(expand_tilde(&p).join("agent").join("sessions"));
+    }
+    dirs.push(home_dir().join(".omp").join("agent").join("sessions"));
+    dirs.push(home_dir().join(".pi").join("agent").join("sessions"));
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for d in dirs {
+        if seen.insert(d.clone()) {
+            out.push(d);
+        }
+    }
+    out
+}
+
+pub fn default_cursor_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        home_dir()
+            .join("Library")
+            .join("Application Support")
+            .join("Cursor")
+            .join("User")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join("AppData").join("Roaming"))
+            .join("Cursor")
+            .join("User")
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join(".config"))
+            .join("Cursor")
+            .join("User")
+    }
+}
+
+pub fn default_opencode_db_path() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join("AppData").join("Local"))
+            .join("opencode")
+            .join("opencode.db")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join(".local").join("share"))
+            .join("opencode")
+            .join("opencode.db")
+    }
+}
+
+/// Default data directory:
+/// 1. `<exe_parent_parent>/data` if binary lives in `<root>/bin/kiroku` and `<root>/data` exists
+/// 2. `$XDG_DATA_HOME/kiroku` (Unix) / `%LOCALAPPDATA%\kiroku` (Windows) / `~/.local/share/kiroku`
+pub fn default_data_dir() -> PathBuf {
+    if let Ok(exe) = env::current_exe()
+        && let Some(parent) = exe.parent()
+        && parent.file_name().and_then(|s| s.to_str()) == Some("bin")
+        && let Some(root) = parent.parent()
+        && root.join("data").exists()
+    {
+        return root.join("data");
+    }
+    if let Ok(xdg) = env::var("XDG_DATA_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return expand_tilde(&xdg).join("kiroku");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join("AppData").join("Local"))
+            .join("kiroku");
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        home_dir().join(".local").join("share").join("kiroku")
+    }
+}
+
+/// Compute a safe Unix socket path guaranteed to fit within the 104-byte `sun_path` limit on macOS/BSD/Linux.
+pub fn safe_socket_path(preferred: PathBuf, data_dir: &Path) -> PathBuf {
+    let s = preferred.to_string_lossy();
+    if s.len() <= 96 {
+        return preferred;
+    }
+    let mut h = Sha256::new();
+    h.update(data_dir.to_string_lossy().as_bytes());
+    let hex_hash = hex::encode(h.finalize());
+    #[cfg(unix)]
+    let uid = unsafe { libc::geteuid() };
+    #[cfg(not(unix))]
+    let uid = 0u32;
+    PathBuf::from(format!("/tmp/kiroku-{uid}-{}.sock", &hex_hash[..10]))
+}
+
+#[derive(Debug, Clone)]
+pub struct ChronicleConfig {
+    pub data_dir: PathBuf,
+    pub t3_userdata_dir: PathBuf,
+    pub antigravity_dir: PathBuf,
+    pub antigravity_dirs: Vec<PathBuf>,
+    pub claude_projects_dir: PathBuf,
+    pub opencode_db_path: PathBuf,
+    pub grok_sessions_dir: PathBuf,
+    pub codex_sessions_dir: PathBuf,
+    pub cursor_dir: PathBuf,
+    pub pi_omp_dirs: Vec<PathBuf>,
+    pub extra_transcript_dirs: Vec<PathBuf>,
+    pub timezone_name: String,
+    pub embedding_model: String,
+    pub embedding_backend: String,
+    pub embedding_http_url: Option<String>,
+    pub embedding_http_api_key: Option<String>,
+    pub embedding_dims: Option<usize>,
+    pub default_agent_id: String,
+    pub agent_aliases: HashMap<String, String>,
+    pub workspace_aliases: HashMap<String, String>,
+    pub socket_path: PathBuf,
+    pub recency_weight: f64,
+    pub recency_half_life_days: f64,
+    pub brief_budget_bytes: usize,
+    pub watcher: WatcherSection,
+    pub sleep: SleepSection,
+    pub updates: UpdatesSection,
+}
+
+impl ChronicleConfig {
+    pub fn from_env(data_dir: Option<PathBuf>, agent_id: Option<&str>) -> Self {
+        let home = home_dir();
+        let resolved_data = data_dir
+            .or_else(|| env_kiroku("DATA_DIR").map(|s| expand_tilde(&s)))
+            .unwrap_or_else(default_data_dir);
+
+        // Load optional `<data_dir>/config.toml`
+        let file_cfg: FileConfig = fs::read_to_string(resolved_data.join("config.toml"))
+            .ok()
+            .and_then(|s| toml::from_str::<FileConfig>(&s).ok())
+            .unwrap_or_default();
+
+        let mut aliases: HashMap<String, String> = HashMap::new();
+        for (k, v) in &file_cfg.aliases {
+            aliases.insert(k.trim().to_lowercase(), v.trim().to_lowercase());
+        }
+        let mut workspace_aliases: HashMap<String, String> = HashMap::new();
+        for (k, v) in &file_cfg.workspace_aliases {
+            let kk = k.trim().to_lowercase();
+            let vv = v.trim().to_lowercase();
+            if !kk.is_empty() && !vv.is_empty() {
+                workspace_aliases.insert(kk, vv);
+            }
+        }
+
+        let resolved_ag = env_kiroku("ANTIGRAVITY_DIR")
+            .map(|s| expand_tilde(&s))
+            .unwrap_or_else(discover_antigravity_dir);
+        let tz = env_kiroku("TZ")
+            .or_else(|| env::var("TZ").ok().filter(|s| !s.trim().is_empty()))
+            .or(file_cfg.defaults.timezone.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(detect_local_timezone);
+        let model = env_kiroku("EMBED_MODEL")
+            .or(file_cfg.embedder.model.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_EMBEDDING_MODEL.to_string());
+        let backend = env_kiroku("EMBEDDER")
+            .or(file_cfg.embedder.backend.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "onnx".to_string());
+        let http_url = env_kiroku("EMBED_HTTP_URL").or(file_cfg.embedder.http_url.clone());
+        let http_api_key = env_kiroku("EMBED_HTTP_KEY").or(file_cfg.embedder.http_api_key.clone());
+
+        let env_agent = env_kiroku("AGENT_ID");
+        let fallback_agent = file_cfg
+            .defaults
+            .agent_id
+            .as_deref()
+            .unwrap_or(DEFAULT_AGENT_ID);
+        let resolved_agent = normalize_agent_id_with_aliases(
+            agent_id.or(env_agent.as_deref()),
+            fallback_agent,
+            &aliases,
+        );
+
+        let default_sock = if resolved_data.join("chronicle.sock").exists()
+            || resolved_data.join("chronicle.db").exists()
+        {
+            resolved_data.join("chronicle.sock")
+        } else {
+            resolved_data.join("kiroku.sock")
+        };
+        let preferred_sock = env_kiroku("SOCKET")
+            .map(|s| expand_tilde(&s))
+            .unwrap_or(default_sock);
+        let socket_path = safe_socket_path(preferred_sock, &resolved_data);
+
+        let brief_budget_bytes = env_kiroku("BRIEF_BUDGET")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(file_cfg.boot.brief_budget_bytes)
+            .clamp(2048, 32768);
+
+        let mut watcher = file_cfg.watcher;
+        if let Some(v) = env_kiroku("WATCHER_ENABLED") {
+            watcher.enabled =
+                v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes");
+        }
+        if let Some(v) = env_kiroku("WATCHER_INTERVAL_SECS")
+            && let Ok(secs) = v.trim().parse::<u64>()
+        {
+            watcher.interval_secs = secs.max(10);
+        } else {
+            watcher.interval_secs = watcher.interval_secs.max(10);
+        }
+        if let Some(v) = env_kiroku("WATCHER_EMBED") {
+            watcher.embed_new_turns =
+                v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes");
+        }
+
+        let mut updates = file_cfg.updates;
+        if let Some(v) = env_kiroku("NO_UPDATE_CHECK")
+            && (v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes"))
+        {
+            updates.check_enabled = false;
+        }
+        if let Some(v) = env_kiroku("UPDATE_CHECK") {
+            updates.check_enabled =
+                v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes");
+        }
+        if let Some(v) = env_kiroku("UPDATE_REPO") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                updates.repo = trimmed.to_string();
+            }
+        }
+        updates.check_interval_hours = updates.check_interval_hours.max(1);
+
+        let t3_userdata_dir = env_kiroku("T3_USERDATA_DIR")
+            .or(file_cfg.paths.t3_userdata_dir.clone())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| expand_tilde(&s))
+            .unwrap_or_else(|| home.join(".t3").join("userdata"));
+
+        let mut ag_dirs = discover_all_antigravity_dirs(&resolved_ag, &t3_userdata_dir);
+        for extra in &file_cfg.paths.antigravity_dirs {
+            let trimmed = extra.trim();
+            if !trimmed.is_empty() {
+                let p = expand_tilde(trimmed);
+                if !ag_dirs.contains(&p) {
+                    ag_dirs.push(p);
+                }
+            }
+        }
+        let mut pi_dirs = discover_pi_omp_session_dirs();
+        for extra in &file_cfg.paths.pi_omp_dirs {
+            let trimmed = extra.trim();
+            if !trimmed.is_empty() {
+                let p = expand_tilde(trimmed);
+                if !pi_dirs.contains(&p) {
+                    pi_dirs.push(p);
+                }
+            }
+        }
+        let extra_transcript_dirs: Vec<PathBuf> = file_cfg
+            .paths
+            .extra_transcript_dirs
+            .iter()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| expand_tilde(s.trim()))
+            .collect();
+        let mut sleep = file_cfg.sleep;
+        sleep.interval_hours = sleep.interval_hours.max(1);
+        sleep.idle_mins = sleep.idle_mins.max(0);
+        sleep.timeout_secs = sleep.timeout_secs.max(30);
+        if let Some(v) = env_kiroku("SLEEP_ENABLED") {
+            sleep.enabled =
+                v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes");
+        }
+        if let Some(v) = env_kiroku("SLEEP_INTERVAL_HOURS")
+            && let Ok(h) = v.trim().parse::<u64>()
+        {
+            sleep.interval_hours = h.max(1);
+        }
+        let claude_projects_dir = env_kiroku("CLAUDE_PROJECTS_DIR")
+            .or(file_cfg.paths.claude_projects_dir.clone())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| expand_tilde(&s))
+            .unwrap_or_else(|| home.join(".claude").join("projects"));
+        let opencode_db_path = env_kiroku("OPENCODE_DB_PATH")
+            .or(file_cfg.paths.opencode_db_path.clone())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| expand_tilde(&s))
+            .unwrap_or_else(default_opencode_db_path);
+        let grok_sessions_dir = env_kiroku("GROK_SESSIONS_DIR")
+            .or(file_cfg.paths.grok_sessions_dir.clone())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| expand_tilde(&s))
+            .unwrap_or_else(|| home.join(".grok").join("sessions"));
+        let codex_sessions_dir = env_kiroku("CODEX_SESSIONS_DIR")
+            .or(file_cfg.paths.codex_sessions_dir.clone())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| expand_tilde(&s))
+            .unwrap_or_else(|| home.join(".codex").join("sessions"));
+        let cursor_dir = env_kiroku("CURSOR_DIR")
+            .or(file_cfg.paths.cursor_dir.clone())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| expand_tilde(&s))
+            .unwrap_or_else(default_cursor_dir);
+
+        Self {
+            data_dir: resolved_data,
+            t3_userdata_dir,
+            antigravity_dir: resolved_ag,
+            antigravity_dirs: ag_dirs,
+            claude_projects_dir,
+            opencode_db_path,
+            grok_sessions_dir,
+            codex_sessions_dir,
+            cursor_dir,
+            pi_omp_dirs: pi_dirs,
+            extra_transcript_dirs,
+            timezone_name: tz,
+            embedding_model: model,
+            embedding_backend: backend,
+            embedding_http_url: http_url,
+            embedding_http_api_key: http_api_key,
+            embedding_dims: file_cfg.embedder.dims,
+            default_agent_id: resolved_agent,
+            agent_aliases: aliases,
+            workspace_aliases,
+            socket_path,
+            recency_weight: file_cfg.search.recency_weight,
+            recency_half_life_days: file_cfg.search.recency_half_life_days,
+            brief_budget_bytes,
+            watcher,
+            sleep,
+            updates,
+        }
+    }
+
+    pub fn for_test(data_dir: PathBuf) -> Self {
+        let sock = safe_socket_path(data_dir.join("kiroku.sock"), &data_dir);
+        Self {
+            data_dir: data_dir.clone(),
+            t3_userdata_dir: data_dir.join("__no_t3__"),
+            antigravity_dir: data_dir.join("__no_ag__"),
+            antigravity_dirs: vec![data_dir.join("__no_ag__")],
+            claude_projects_dir: data_dir.join("__no_cc__"),
+            opencode_db_path: data_dir.join("__no_oc.db"),
+            grok_sessions_dir: data_dir.join("__no_gk__"),
+            codex_sessions_dir: data_dir.join("__no_cx__"),
+            cursor_dir: data_dir.join("__no_cur__"),
+            pi_omp_dirs: vec![data_dir.join("__no_pi__")],
+            extra_transcript_dirs: Vec::new(),
+            timezone_name: "UTC".to_string(),
+            embedding_model: DEFAULT_EMBEDDING_MODEL.to_string(),
+            embedding_backend: "hash".to_string(),
+            embedding_http_url: None,
+            embedding_http_api_key: None,
+            embedding_dims: None,
+            default_agent_id: DEFAULT_AGENT_ID.to_string(),
+            agent_aliases: HashMap::new(),
+            workspace_aliases: HashMap::new(),
+            socket_path: sock,
+            recency_weight: 0.0,
+            recency_half_life_days: 45.0,
+            brief_budget_bytes: DEFAULT_BRIEF_BUDGET_BYTES,
+            watcher: WatcherSection {
+                enabled: false,
+                interval_secs: 120,
+                embed_new_turns: false,
+            },
+            sleep: SleepSection::default(),
+            updates: UpdatesSection {
+                check_enabled: false,
+                check_interval_hours: 24,
+                repo: default_update_repo(),
+            },
+        }
+    }
+
+    pub fn resolve_agent(&self, agent_id: Option<&str>) -> String {
+        normalize_agent_id_with_aliases(agent_id, &self.default_agent_id, &self.agent_aliases)
+    }
+
+    /// Optional advanced persona routing via `[workspace_aliases]` in `config.toml`.
+    /// Checks exact `"<workspace>:<lineage>"` first (e.g. `"novel:opus" = "aria"`), then
+    /// workspace-wide `"<workspace>"` (e.g. `"novel" = "aria"`), matching both full label and basename.
+    pub fn apply_workspace_alias(&self, workspace: &str, current_agent: &str) -> String {
+        if self.workspace_aliases.is_empty() {
+            return current_agent.to_string();
+        }
+        let ws_lc = workspace.trim().to_lowercase();
+        if ws_lc.is_empty() {
+            return current_agent.to_string();
+        }
+        let ag_lc = current_agent.trim().to_lowercase();
+        let base_lc = ws_lc.rsplit('/').next().unwrap_or(&ws_lc);
+
+        let candidates = [
+            format!("{ws_lc}:{ag_lc}"),
+            format!("{base_lc}:{ag_lc}"),
+            ws_lc.clone(),
+            base_lc.to_string(),
+        ];
+        for key in &candidates {
+            if let Some(target) = self.workspace_aliases.get(key) {
+                return self.resolve_agent(Some(target));
+            }
+        }
+        current_agent.to_string()
+    }
+
+    /// Backwards-compatible DB path: uses existing `chronicle.db` if present, otherwise `kiroku.db`.
+    pub fn db_path(&self) -> PathBuf {
+        let legacy = self.data_dir.join("chronicle.db");
+        if legacy.exists() {
+            return legacy;
+        }
+        self.data_dir.join("kiroku.db")
+    }
+
+    pub fn config_toml_path(&self) -> PathBuf {
+        self.data_dir.join("config.toml")
+    }
+
+    pub fn markdown_dir(&self) -> PathBuf {
+        self.data_dir.join("markdown")
+    }
+
+    pub fn extracted_dir(&self) -> PathBuf {
+        self.data_dir.join("extracted")
+    }
+
+    pub fn models_dir(&self) -> PathBuf {
+        self.data_dir
+            .join("models")
+            .join("bge-small-en-v1.5-onnx-Q")
+    }
+
+    pub fn ort_dylib_path(&self) -> PathBuf {
+        if let Ok(p) = env::var("ORT_DYLIB_PATH")
+            && !p.trim().is_empty()
+        {
+            return expand_tilde(&p);
+        }
+        let lib_name = ort_library_filename();
+        let local = self.data_dir.join("lib").join(lib_name);
+        if local.exists() {
+            return local;
+        }
+        let root_lib = default_data_dir().join("lib").join(lib_name);
+        if root_lib.exists() {
+            return root_lib;
+        }
+        for sys_dir in [
+            "/opt/homebrew/lib",
+            "/usr/local/lib",
+            "/usr/lib/x86_64-linux-gnu",
+            "/usr/lib/aarch64-linux-gnu",
+            "/usr/lib",
+        ] {
+            let cand = Path::new(sys_dir).join(lib_name);
+            if cand.exists() {
+                return cand;
+            }
+        }
+        local
+    }
+
+    pub fn summaries_db_path(&self) -> PathBuf {
+        self.antigravity_dir.join("conversation_summaries.db")
+    }
+
+    pub fn brain_dir(&self) -> PathBuf {
+        self.antigravity_dir.join("brain")
+    }
+}
