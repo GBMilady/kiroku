@@ -1363,21 +1363,42 @@ pub fn restore_chronicle(
         let _ = fs::set_permissions(config.db_path(), fs::Permissions::from_mode(0o600));
     }
 
-    // Remove the pre-restore `.integrity_heads.json` before opening the restored DB so:
-    //  - Restoring a pre-v2 (schema v1) backup cleanly runs the v1 -> v2 migration without tripping
-    //    the genesis replay guard against the OLD live store's anchor!
-    //  - Restoring a v2 backup verifies the backup's own internal ledger/snapshot/raw_index chain
-    //    and ONLY resets `.integrity_heads.json` if that internal verification passed!
-    let _ = fs::remove_file(crate::integrity::anchor_path(&config.data_dir));
+    // Stage-rename existing `.integrity_heads.json` aside (instead of deleting it immediately) so if
+    // opening the restored DB fails, BOTH the prior DB and prior anchor are rolled back cleanly!
+    let anchor_file = crate::integrity::anchor_path(&config.data_dir);
+    let anchor_backup = config.data_dir.join(".integrity_heads.pre-restore.tmp");
+    let had_anchor = anchor_file.exists();
+    if had_anchor {
+        let _ = fs::rename(&anchor_file, &anchor_backup);
+    }
 
-    let store = ChronicleStore::open(config.clone())?;
-    let epistemic_integrity = store.verify_integrity(None, true).ok();
-    let internal_chain_ok = epistemic_integrity
+    let store = match ChronicleStore::open_for_verified_restore(config.clone()) {
+        Ok(s) => s,
+        Err(e) => {
+            // Roll back DB & anchor so a failed restore NEVER leaves the data dir unopenable!
+            if let Some(ref sb) = safety_backup {
+                let _ = fs::copy(sb, config.db_path());
+            }
+            if had_anchor && anchor_backup.exists() {
+                let _ = fs::rename(&anchor_backup, &anchor_file);
+            }
+            return Err(e);
+        }
+    };
+    let _ = fs::remove_file(&anchor_backup);
+
+    let pre_verify = store.verify_integrity(None, true).ok();
+    let internal_chain_ok = pre_verify
         .as_ref()
         .and_then(|v| v["anomalies"].as_array())
         .map(|arr| arr.iter().all(|a| a["kind"] == "anchor_missing"))
         .unwrap_or(false);
     if internal_chain_ok {
+        let src_label = snapshot_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("backup");
+        let _ = store.record_restore_checkpoint(src_label);
         let _ = store.sync_integrity_anchor_reset();
     }
     let epistemic_integrity = store.verify_integrity(None, true).ok();

@@ -608,6 +608,16 @@ impl ChronicleStore {
     }
 
     pub fn open(config: ChronicleConfig) -> Result<Self> {
+        Self::open_internal(config, false)
+    }
+
+    /// Open a store right after a verified `kiroku restore` swap, allowing a pre-v2 (schema v1)
+    /// backup to be genesis-sealed under the active HMAC key cleanly.
+    pub fn open_for_verified_restore(config: ChronicleConfig) -> Result<Self> {
+        Self::open_internal(config, true)
+    }
+
+    fn open_internal(config: ChronicleConfig, allow_keyed_genesis: bool) -> Result<Self> {
         if let Some(ref key_err) = config.integrity_key_error {
             return Err(anyhow!(
                 "{key_err} (failing closed rather than downgrading to unkeyed sha256)"
@@ -666,6 +676,7 @@ impl ChronicleStore {
             &pre_backup_str,
             &config.data_dir,
             config.integrity_key.as_deref(),
+            allow_keyed_genesis,
         )?;
 
         let embedder = create_embedder(&config);
@@ -686,6 +697,7 @@ impl ChronicleStore {
         pre_backup_path: &str,
         data_dir: &std::path::Path,
         integrity_key: Option<&[u8]>,
+        allow_keyed_genesis: bool,
     ) -> Result<()> {
         // Always ensure baseline + integrity tables exist idempotently
         conn.execute_batch(BASE_SCHEMA_SQL)?;
@@ -732,7 +744,13 @@ impl ChronicleStore {
             }
             let now = now_utc_iso();
             let tx = conn.transaction()?;
-            crate::integrity::genesis_seal_v1_upgrade(&tx, data_dir, integrity_key, &now)?;
+            crate::integrity::genesis_seal_v1_upgrade(
+                &tx,
+                data_dir,
+                integrity_key,
+                &now,
+                allow_keyed_genesis,
+            )?;
             tx.execute(
                 "INSERT OR IGNORE INTO schema_migrations(version, name, applied_at, kiroku_version, pre_migration_backup) VALUES (2, 'v2_epistemic_integrity_chain', ?1, ?2, ?3)",
                 params![now, env!("CARGO_PKG_VERSION"), pre_backup_path],
@@ -842,6 +860,17 @@ impl ChronicleStore {
             &self.config.data_dir,
             self.integrity_key(),
             crate::integrity::AnchorReset::All,
+        )
+    }
+
+    pub fn record_restore_checkpoint(&self, source_label: &str) -> Result<()> {
+        let now = now_utc_iso();
+        let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+        crate::integrity::record_restore_checkpoint(
+            &mut conn,
+            self.integrity_key(),
+            source_label,
+            &now,
         )
     }
 
@@ -2763,6 +2792,7 @@ impl ChronicleStore {
             } else {
                 let tx = conn.transaction()?;
                 let mut total_rows = 0usize;
+                let mut purged_convs = 0usize;
                 {
                     let mut del_emb = tx.prepare(
                         "DELETE FROM embeddings WHERE item_type = 'raw_index' AND item_id IN (SELECT id FROM raw_index WHERE conversation_id = ?1)",
@@ -2770,21 +2800,38 @@ impl ChronicleStore {
                     let mut del_raw =
                         tx.prepare("DELETE FROM raw_index WHERE conversation_id = ?1")?;
                     for cid in &to_delete {
+                        // Only purge conversations whose stored raw_index digests ALL verify intact;
+                        // never delete tampered/unsealed rows (blocks sleep-marker purge attacks)!
+                        if !crate::integrity::verify_raw_conversation_intact(
+                            &tx,
+                            self.integrity_key(),
+                            cid,
+                        )? {
+                            continue;
+                        }
                         del_emb.execute(params![cid])?;
-                        total_rows += del_raw.execute(params![cid])?;
+                        let n = del_raw.execute(params![cid])?;
+                        if n > 0 {
+                            total_rows += n;
+                            purged_convs += 1;
+                        }
                     }
                 }
-                tx.execute_batch(
-                    "DELETE FROM raw_index_fts; INSERT INTO raw_index_fts(id, thread_title, content, local_date, role) SELECT id, thread_title, content, local_date, role FROM raw_index;",
-                )?;
+                if total_rows > 0 {
+                    tx.execute_batch(
+                        "DELETE FROM raw_index_fts; INSERT INTO raw_index_fts(id, thread_title, content, local_date, role) SELECT id, thread_title, content, local_date, role FROM raw_index;",
+                    )?;
+                }
                 tx.commit()?;
-                let _ = crate::integrity::sync_anchor_file(
-                    &conn,
-                    &self.config.data_dir,
-                    self.integrity_key(),
-                    crate::integrity::AnchorReset::RawCountOnly,
-                );
-                (to_delete.len(), total_rows)
+                if total_rows > 0 {
+                    let _ = crate::integrity::sync_anchor_file(
+                        &conn,
+                        &self.config.data_dir,
+                        self.integrity_key(),
+                        crate::integrity::AnchorReset::RawCountDecrement(total_rows as i64),
+                    );
+                }
+                (purged_convs, total_rows)
             }
         };
         if deleted_turns > 0 {

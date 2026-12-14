@@ -465,7 +465,7 @@ pub fn call_tool(
                                         "kind": a["kind"],
                                         "scope": a["scope"],
                                         "item_type": a["item_type"],
-                                        "item_id": a["item_id"],
+                                        "item_id": clip_text(a["item_id"].as_str().unwrap_or(""), 96),
                                         "detail": clip_text(a["detail"].as_str().unwrap_or(""), 120),
                                     })
                                 })

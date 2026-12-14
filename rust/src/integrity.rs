@@ -103,11 +103,13 @@ pub enum AnchorReset<'a> {
     /// Normal write: never create missing anchor, never overwrite corrupt/MAC-invalid anchor, strictly monotonic.
     None,
     /// Agent-scoped reseal: reset ONLY the listed scopes while keeping every other scope strictly monotonic.
+    /// Refuses if the existing anchor is missing, corrupt, blanked, or fails HMAC authentication!
     Scopes(&'a BTreeSet<String>),
     /// Full reset: initial DB creation, migration, global reseal, or verified restore.
     All,
-    /// Intentional raw_index deduplication purge: update only `raw_index_count` while keeping all heads untouched.
-    RawCountOnly,
+    /// Intentional raw_index deduplication purge: decrement `raw_index_count` by ONLY the exact
+    /// count of verified-intact purged rows (never blinding lowering to `db_raw_count`!).
+    RawCountDecrement(i64),
 }
 
 enum AnchorLoad {
@@ -920,6 +922,82 @@ fn verify_raw_turn_stored_digest(
     }
 }
 
+/// Verify every `raw_index` row belonging to `conversation_id` passes its stored SHA-256 / HMAC digest.
+/// Used before intentional deduplication purges so tampered/unsealed rows are NEVER silently deleted.
+pub fn verify_raw_conversation_intact(
+    conn: &Connection,
+    key: Option<&[u8]>,
+    conversation_id: &str,
+) -> Result<bool> {
+    let mut stmt = conn.prepare(
+        "SELECT id, conversation_id, step_index, role, occurred_at, author_agent, model_name,
+                thread_title, workspace, content, content_sha256
+         FROM raw_index WHERE conversation_id = ?1",
+    )?;
+    let rows = stmt.query_map(params![conversation_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
+            r.get::<_, String>(8)?,
+            r.get::<_, String>(9)?,
+            r.get::<_, String>(10)?,
+        ))
+    })?;
+    let mut seen_any = false;
+    for r in rows {
+        seen_any = true;
+        let (id, cid, step, role, occ, author, model, title, ws, content, stored) = r?;
+        match verify_raw_turn_stored_digest(
+            &stored, key, &id, &cid, step, &role, &occ, &author, &model, &title, &ws, &content,
+        ) {
+            Ok(true) => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(seen_any)
+}
+
+/// Record a permanent `manual_restore` checkpoint in `integrity_ledger` (scope `"group"`) so agents
+/// always receive an `[INTEGRITY REVIEW DUE]` cue after a backup restore!
+pub fn record_restore_checkpoint(
+    conn: &mut Connection,
+    key: Option<&[u8]>,
+    source_label: &str,
+    recorded_at: &str,
+) -> Result<()> {
+    let tx = conn.transaction()?;
+    let reason = format!("restored from backup ({source_label})");
+    let ck_sha = sha256_hex(&canonical_bytes(&[
+        "manual_restore:v2",
+        source_label,
+        recorded_at,
+    ]));
+    let detail = json!({
+        "reason": reason,
+        "source": source_label,
+    });
+    append_ledger_entry_with_snapshot(
+        &tx,
+        key,
+        "group",
+        "ledger_checkpoint",
+        "restore",
+        "manual_restore",
+        &ck_sha,
+        recorded_at,
+        None,
+        &serde_json::to_string(&detail)?,
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Pre-write tamper guard (prevents amend/supersede/retire from laundering tampered rows!)
 // ---------------------------------------------------------------------------
@@ -1014,6 +1092,23 @@ pub fn append_ledger_entry_with_snapshot(
             return Err(anyhow!(
                 "Integrity ledger wiped for scope `{scope}` (integrity_heads expects seq {hseq}). Refusing to append — run `kiroku verify`."
             ));
+        }
+        (None, None) if algo != ALGO_HMAC_SHA256 && action != "manual_chain_rebuild" => {
+            // Even on a brand-new scope, refuse unkeyed writes if the store is already HMAC-protected!
+            let store_has_hmac: bool = conn
+                .query_row(
+                    "SELECT 1 FROM integrity_ledger WHERE algo = 'hmac-sha256' LIMIT 1",
+                    [],
+                    |_| Ok(true),
+                )
+                .optional()
+                .unwrap_or(None)
+                .unwrap_or(false);
+            if store_has_hmac {
+                return Err(anyhow!(
+                    "Refusing to append unkeyed `{algo}` entry to new scope `{scope}` on an HMAC-protected store (missing KIROKU_INTEGRITY_KEY)."
+                ));
+            }
         }
         _ => {}
     }
@@ -1561,7 +1656,7 @@ pub fn sync_anchor_file(
 
     let (merged, merged_raw_count) = match reset {
         AnchorReset::All => (db_heads, db_raw_count),
-        AnchorReset::RawCountOnly => match load_anchor_file(data_dir) {
+        AnchorReset::RawCountDecrement(delta) => match load_anchor_file(data_dir) {
             AnchorLoad::Missing | AnchorLoad::Corrupt(_) => return Ok(()),
             AnchorLoad::Loaded(anc) => {
                 if has_key {
@@ -1571,21 +1666,40 @@ pub fn sync_anchor_file(
                         return Ok(());
                     }
                 }
-                (anc.heads, db_raw_count)
+                let decremented = anc.raw_index_count.saturating_sub(delta.max(0));
+                (anc.heads, decremented.max(db_raw_count))
             }
         },
         AnchorReset::Scopes(target_scopes) => match load_anchor_file(data_dir) {
-            AnchorLoad::Corrupt(_) => return Ok(()),
             AnchorLoad::Missing => {
-                let mut only_targeted = BTreeMap::new();
-                for sc in target_scopes {
-                    if let Some(rec) = db_heads.get(sc) {
-                        only_targeted.insert(sc.clone(), rec.clone());
-                    }
-                }
-                (only_targeted, db_raw_count)
+                return Err(anyhow!(
+                    "Refusing scoped reseal while .integrity_heads.json is missing — run a global `kiroku verify --reseal` instead."
+                ));
+            }
+            AnchorLoad::Corrupt(why) => {
+                return Err(anyhow!(
+                    "Refusing scoped reseal while .integrity_heads.json is corrupt ({why}) — run a global `kiroku verify --reseal` instead."
+                ));
             }
             AnchorLoad::Loaded(anc) => {
+                if has_key {
+                    let expected_mac =
+                        compute_anchor_mac(key.unwrap(), &anc.heads, anc.raw_index_count, &kfp);
+                    if anc.anchor_mac.is_empty() || anc.anchor_mac != expected_mac {
+                        return Err(anyhow!(
+                            "Refusing scoped reseal while .integrity_heads.json fails HMAC authentication — run a global `kiroku verify --reseal` instead."
+                        ));
+                    }
+                } else if anc.heads.is_empty() {
+                    let ledger_rows: i64 = conn
+                        .query_row("SELECT COUNT(*) FROM integrity_ledger", [], |r| r.get(0))
+                        .unwrap_or(0);
+                    if ledger_rows > 0 {
+                        return Err(anyhow!(
+                            "Refusing scoped reseal while .integrity_heads.json is blank on a populated store — run a global `kiroku verify --reseal` instead."
+                        ));
+                    }
+                }
                 let mut out = anc.heads;
                 for sc in target_scopes {
                     match db_heads.get(sc) {
@@ -2088,6 +2202,7 @@ pub fn genesis_seal_v1_upgrade(
     data_dir: &Path,
     key: Option<&[u8]>,
     recorded_at: &str,
+    allow_keyed_genesis: bool,
 ) -> Result<(usize, usize)> {
     let existing_ledger: i64 =
         conn.query_row("SELECT COUNT(*) FROM integrity_ledger", [], |r| r.get(0))?;
@@ -2109,9 +2224,13 @@ pub fn genesis_seal_v1_upgrade(
 
     let live = snapshot_live_semantic_items(conn, None)?;
     let existing_raw: i64 = conn.query_row("SELECT COUNT(*) FROM raw_index", [], |r| r.get(0))?;
-    // Block automatic keyed genesis on any non-empty pre-v2 DB so wiping ledger/heads/anchor + setting
-    // `PRAGMA user_version=1` can NEVER trick Kiroku into HMAC-signing forged content!
-    if key.map(|k| !k.is_empty()).unwrap_or(false) && (!live.is_empty() || existing_raw > 0) {
+    // Block automatic keyed genesis on any non-empty pre-v2 DB (unless explicitly invoked by a
+    // verified `kiroku restore`) so wiping ledger/heads/anchor + setting `PRAGMA user_version=1`
+    // can NEVER trick Kiroku into HMAC-signing forged content!
+    if !allow_keyed_genesis
+        && key.map(|k| !k.is_empty()).unwrap_or(false)
+        && (!live.is_empty() || existing_raw > 0)
+    {
         return Err(anyhow!(
             "Refusing automatic keyed genesis_seal on non-empty pre-v2 store (protects against PRAGMA user_version=1 downgrade replay). Upgrade unkeyed first, or run `kiroku verify --reseal --force-rebuild-chain --reason \"initial keyed seal\"` explicitly."
         ));
@@ -2191,7 +2310,10 @@ pub fn acknowledge_integrity(
     let max_reseal_seq: i64 = tx
         .query_row(
             "SELECT COALESCE(MAX(seq), 0) FROM integrity_ledger
-             WHERE scope IN (?1, 'group') AND action IN ('manual_reseal', 'manual_reseal_deleted', 'manual_chain_rebuild')",
+             WHERE scope IN (?1, 'group') AND action IN (
+                'manual_reseal', 'manual_reseal_deleted', 'manual_reseal_raw_deleted',
+                'manual_reseal_rollback', 'manual_restore', 'manual_chain_rebuild'
+             )",
             params![agent_id],
             |r| r.get(0),
         )
@@ -2436,6 +2558,8 @@ fn verify_integrity_inner(
             if action == "manual_reseal"
                 || action == "manual_reseal_deleted"
                 || action == "manual_reseal_raw_deleted"
+                || action == "manual_reseal_rollback"
+                || action == "manual_restore"
                 || action == "manual_chain_rebuild"
             {
                 reseal_count += 1;
@@ -3114,6 +3238,8 @@ fn forensic_integrity_inner(
         if entry.action != "manual_reseal"
             && entry.action != "manual_reseal_deleted"
             && entry.action != "manual_reseal_raw_deleted"
+            && entry.action != "manual_reseal_rollback"
+            && entry.action != "manual_restore"
             && entry.action != "manual_chain_rebuild"
         {
             continue;
@@ -3228,6 +3354,11 @@ fn forensic_integrity_inner(
             rec["anchored_raw_count"] = detail_v["anchored_raw_count"].clone();
             rec["current_raw_count"] = detail_v["current_raw_count"].clone();
             rec["deleted_raw_turns"] = detail_v["deleted_raw_turns"].clone();
+        } else if entry.action == "manual_reseal_rollback" {
+            rec["anchored_seq"] = detail_v["anchored_seq"].clone();
+            rec["db_seq"] = detail_v["db_seq"].clone();
+        } else if entry.action == "manual_restore" {
+            rec["source"] = detail_v["source"].clone();
         }
         unreviewed_reseals.push(rec);
     }
@@ -3637,6 +3768,48 @@ pub fn reseal_integrity(
     }
 
     let anchor_before = load_anchor_file(data_dir);
+    let has_key = key.map(|k| !k.is_empty()).unwrap_or(false);
+    let kfp_check = key_fingerprint(key);
+    // Pre-mutation guard for scoped reseals: NEVER allow a scoped `--reseal --agent X` to proceed
+    // when the anchor trust root itself is missing, corrupt, blanked, or fails HMAC auth!
+    if scopes_filter.is_some() {
+        match &anchor_before {
+            AnchorLoad::Missing => {
+                return Err(anyhow!(
+                    "Refusing scoped reseal while .integrity_heads.json is missing — run a global `kiroku verify --reseal` instead."
+                ));
+            }
+            AnchorLoad::Corrupt(why) => {
+                return Err(anyhow!(
+                    "Refusing scoped reseal while .integrity_heads.json is corrupt ({why}) — run a global `kiroku verify --reseal` instead."
+                ));
+            }
+            AnchorLoad::Loaded(anc) => {
+                if has_key {
+                    let expected_mac = compute_anchor_mac(
+                        key.unwrap(),
+                        &anc.heads,
+                        anc.raw_index_count,
+                        &kfp_check,
+                    );
+                    if anc.anchor_mac.is_empty() || anc.anchor_mac != expected_mac {
+                        return Err(anyhow!(
+                            "Refusing scoped reseal while .integrity_heads.json fails HMAC authentication — run a global `kiroku verify --reseal` instead."
+                        ));
+                    }
+                } else if anc.heads.is_empty() {
+                    let ledger_rows: i64 = tx
+                        .query_row("SELECT COUNT(*) FROM integrity_ledger", [], |r| r.get(0))
+                        .unwrap_or(0);
+                    if ledger_rows > 0 {
+                        return Err(anyhow!(
+                            "Refusing scoped reseal while .integrity_heads.json is blank on a populated store — run a global `kiroku verify --reseal` instead."
+                        ));
+                    }
+                }
+            }
+        }
+    }
     let anchored_raw_count = match &anchor_before {
         AnchorLoad::Loaded(a) => a.raw_index_count,
         _ => 0,
@@ -4036,6 +4209,84 @@ pub fn reseal_integrity(
             &serde_json::to_string(&detail)?,
         )?;
         acknowledged_deletions += deleted_raw as usize;
+    }
+
+    // Record a permanent `manual_reseal_rollback` checkpoint for any scope where reseal is
+    // accepting an anchor rollback, fork, or missing/corrupt anchor — so agents ALWAYS get a review cue!
+    {
+        let db_heads_now = read_db_heads(&tx)?;
+        match &anchor_before {
+            AnchorLoad::Loaded(anc) => {
+                for (sc, anc_rec) in &anc.heads {
+                    if let Some(f) = scopes_filter
+                        && !f.contains(sc)
+                    {
+                        continue;
+                    }
+                    let db_seq = db_heads_now.get(sc).map(|r| r.head_seq).unwrap_or(0);
+                    let contains_anc: bool = tx
+                        .query_row(
+                            "SELECT 1 FROM integrity_ledger WHERE scope = ?1 AND seq = ?2 AND chain_hash = ?3",
+                            params![sc, anc_rec.head_seq, anc_rec.head_hash],
+                            |_| Ok(true),
+                        )
+                        .optional()
+                        .unwrap_or(None)
+                        .unwrap_or(false);
+                    if db_seq < anc_rec.head_seq || !contains_anc {
+                        let ck_sha = sha256_hex(&canonical_bytes(&[
+                            "rollback_reseal:v2",
+                            sc,
+                            &anc_rec.head_seq.to_string(),
+                            &db_seq.to_string(),
+                            reason,
+                        ]));
+                        let detail = json!({
+                            "reason": reason,
+                            "anchored_seq": anc_rec.head_seq,
+                            "db_seq": db_seq,
+                        });
+                        append_ledger_entry_with_snapshot(
+                            &tx,
+                            key,
+                            sc,
+                            "ledger_checkpoint",
+                            "rollback",
+                            "manual_reseal_rollback",
+                            &ck_sha,
+                            recorded_at,
+                            None,
+                            &serde_json::to_string(&detail)?,
+                        )?;
+                    }
+                }
+            }
+            AnchorLoad::Missing | AnchorLoad::Corrupt(_) if scopes_filter.is_none() => {
+                let ck_sha = sha256_hex(&canonical_bytes(&[
+                    "anchor_recovery_reseal:v2",
+                    reason,
+                    recorded_at,
+                ]));
+                let detail = json!({
+                    "reason": reason,
+                    "anchored_seq": 0,
+                    "db_seq": 0,
+                });
+                append_ledger_entry_with_snapshot(
+                    &tx,
+                    key,
+                    "group",
+                    "ledger_checkpoint",
+                    "anchor_recovery",
+                    "manual_reseal_rollback",
+                    &ck_sha,
+                    recorded_at,
+                    None,
+                    &serde_json::to_string(&detail)?,
+                )?;
+            }
+            _ => {}
+        }
     }
 
     tx.commit()?;

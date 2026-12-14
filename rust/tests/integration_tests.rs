@@ -4380,11 +4380,28 @@ fn test_audit2_p0_p1_anchor_trust_root_downgrade_agent_restore_and_budget() {
             .unwrap();
         raw_conn.pragma_update(None, "user_version", 1i64).unwrap();
     }
+    // Close open SQLite handle before atomic swap (required on Windows!)
+    drop(sc_store);
     let rest_out = restore_chronicle(&sc_cfg, &v1_src_cfg.db_path(), true, false).unwrap();
     assert_eq!(rest_out["restored"], true);
-    drop(sc_store);
     let reopened = ChronicleStore::open(sc_cfg.clone()).unwrap();
     assert_eq!(reopened.verify_integrity(None, true).unwrap()["ok"], true);
+    // Audit #3 P1-D: Restore MUST record a permanent `manual_restore` checkpoint so agents get a review cue!
+    let boot_after_rest = reopened.boot(Some("alice"), 4, 4, 4, 12).unwrap();
+    assert!(
+        boot_after_rest["integrity"]["unreviewed_reseal_count"]
+            .as_u64()
+            .unwrap()
+            > 0,
+        "expected unreviewed manual_restore cue: {}",
+        boot_after_rest["integrity"]
+    );
+    // Default ack (`up_to_seq=None`) MUST acknowledge `manual_restore` cleanly!
+    reopened
+        .acknowledge_integrity(Some("alice"), None, "reviewed restore")
+        .unwrap();
+    let boot_acked_rest = reopened.boot(Some("alice"), 4, 4, 4, 12).unwrap();
+    assert_eq!(boot_acked_rest["integrity"]["unreviewed_reseal_count"], 0);
 
     // 8. Opus P1-3: Legitimate `purge_duplicate_t3_raw_turns` keeps verify_integrity ok: true!
     reopened
@@ -4532,6 +4549,180 @@ fn test_audit2_p0_p1_anchor_trust_root_downgrade_agent_restore_and_budget() {
     let bk_dest = td.path().join("bk_nonascii");
     fs::create_dir_all(bk_dest.join("chronicle").join("20240101T000000é")).unwrap();
     let _ = kiroku::backup::backup_chronicle(&sc_cfg, &[bk_dest], 7, 4, false).unwrap();
+
+    // 12. Audit #3 P1-A: Scoped `--reseal --agent bob` MUST refuse when anchor is missing, corrupt, or MAC-invalid!
+    let a3_dir = td.path().join("audit3_keyed");
+    let mut a3_cfg = ChronicleConfig::for_test(a3_dir.clone());
+    a3_cfg.integrity_key = Some(b"audit3-key-2026".to_vec());
+    let a3_store = ChronicleStore::open(a3_cfg.clone()).unwrap();
+    a3_store
+        .record_episode(
+            "Alice keyed 1",
+            "Body 1",
+            RecordEpisodeOpts {
+                author_agent: Some("alice"),
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    a3_store
+        .record_episode(
+            "Bob keyed 1",
+            "Body 1",
+            RecordEpisodeOpts {
+                author_agent: Some("bob"),
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let a3_anchor = kiroku::integrity::anchor_path(&a3_dir);
+    let saved_anchor = fs::read_to_string(&a3_anchor).unwrap();
+
+    // 12a. Missing anchor -> scoped reseal refused!
+    fs::remove_file(&a3_anchor).unwrap();
+    assert!(
+        a3_store
+            .reseal_integrity(Some("bob"), "scoped while missing", false)
+            .is_err(),
+        "scoped reseal must refuse when anchor is missing"
+    );
+    assert!(!a3_anchor.exists());
+
+    // 12b. Forged anchor MAC -> scoped reseal refused!
+    fs::write(
+        &a3_anchor,
+        saved_anchor.replace(r#""raw_index_count": 0"#, r#""raw_index_count": 99"#),
+    )
+    .unwrap();
+    assert!(
+        a3_store
+            .reseal_integrity(Some("bob"), "scoped while bad mac", false)
+            .is_err(),
+        "scoped reseal must refuse when anchor MAC is invalid"
+    );
+
+    // Restore valid anchor and test P2: unkeyed write to a BRAND-NEW scope `carol` on an HMAC store MUST fail!
+    fs::write(&a3_anchor, &saved_anchor).unwrap();
+    drop(a3_store);
+    {
+        let mut unkeyed_a3 = ChronicleConfig::for_test(a3_dir.clone());
+        unkeyed_a3.integrity_key = None;
+        let us = ChronicleStore::open(unkeyed_a3).unwrap();
+        assert!(
+            us.record_episode(
+                "Fresh scope unkeyed",
+                "Must refuse on HMAC store!",
+                RecordEpisodeOpts {
+                    author_agent: Some("carol"),
+                    embed: false,
+                    ..Default::default()
+                },
+            )
+            .is_err(),
+            "unkeyed write to fresh scope on HMAC store must fail"
+        );
+    }
+
+    // 13. Audit #3 P1-B: Deleting a raw turn + inserting bogus sleep-marker row + purge MUST NOT erase alert!
+    let a3_store = ChronicleStore::open(a3_cfg.clone()).unwrap();
+    a3_store
+        .index_raw_turns(
+            &[
+                RawTurn {
+                    id: "real-raw-1".into(),
+                    conversation_id: "conv-real".into(),
+                    step_index: 0,
+                    role: "user".into(),
+                    occurred_at: "2026-12-14T08:30:00Z".into(),
+                    local_date: "2026-12-14".into(),
+                    thread_title: "Real".into(),
+                    workspace: "Kiroku".into(),
+                    content: "Important real turn 1".into(),
+                    author_agent: "alice".into(),
+                    model_name: "claude-opus-5-5".into(),
+                    thread_kind: "direct".into(),
+                    is_subagent: false,
+                    char_count: 21,
+                },
+                RawTurn {
+                    id: "real-raw-2".into(),
+                    conversation_id: "conv-real".into(),
+                    step_index: 1,
+                    role: "assistant".into(),
+                    occurred_at: "2026-12-14T08:31:00Z".into(),
+                    local_date: "2026-12-14".into(),
+                    thread_title: "Real".into(),
+                    workspace: "Kiroku".into(),
+                    content: "Important real turn 2".into(),
+                    author_agent: "alice".into(),
+                    model_name: "claude-opus-5-5".into(),
+                    thread_kind: "direct".into(),
+                    is_subagent: false,
+                    char_count: 21,
+                },
+            ],
+            false,
+        )
+        .unwrap();
+    {
+        let raw_conn = rusqlite::Connection::open(a3_cfg.db_path()).unwrap();
+        raw_conn
+            .execute("DELETE FROM raw_index WHERE id = 'real-raw-2'", [])
+            .unwrap();
+        raw_conn
+            .execute(
+                "INSERT INTO raw_index(id, conversation_id, step_index, role, occurred_at, local_date, thread_title, workspace, author_agent, model_name, thread_kind, is_subagent, content, char_count, content_sha256)
+                 VALUES ('bogus-marker', 'conv-bogus', 0, 'user', '2026-12-14T08:32:00Z', '2026-12-14', 'Bogus', 'Kiroku', 'alice', 'claude-opus-5-5', 'direct', 0, '# Kiroku First-Person Sleep Consolidation fake', 46, 'deadbeef')",
+                [],
+            )
+            .unwrap();
+    }
+    let fake_purge = a3_store.purge_duplicate_t3_raw_turns(td.path()).unwrap();
+    assert_eq!(
+        fake_purge["duplicate_t3_turns_removed"], 0,
+        "tampered/unsealed sleep-marker row must not be purged"
+    );
+    assert_eq!(
+        a3_store.verify_integrity(None, true).unwrap()["ok"],
+        false,
+        "raw deletion alert must remain after bogus sleep-marker purge attempt"
+    );
+
+    // 14. Audit #3 P1-D + P2: Global reseal after raw deletion records `manual_reseal_raw_deleted`,
+    //     and default ack (`up_to_seq=None`) MUST clear the review cue cleanly!
+    {
+        let raw_conn = rusqlite::Connection::open(a3_cfg.db_path()).unwrap();
+        raw_conn
+            .execute("DELETE FROM raw_index WHERE id = 'bogus-marker'", [])
+            .unwrap();
+    }
+    a3_store
+        .reseal_integrity(None, "accept raw delete", false)
+        .unwrap();
+    let boot_raw_rev = a3_store.boot(Some("alice"), 4, 4, 4, 12).unwrap();
+    assert!(
+        boot_raw_rev["integrity"]["unreviewed_reseal_count"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    a3_store
+        .acknowledge_integrity(Some("alice"), None, "acked raw delete")
+        .unwrap();
+    let boot_raw_acked = a3_store.boot(Some("alice"), 4, 4, 4, 12).unwrap();
+    assert_eq!(boot_raw_acked["integrity"]["unreviewed_reseal_count"], 0);
+
+    // 15. Audit #3 P1-C: Restoring a pre-v2 (schema v1) backup into a KEYED store succeeds cleanly,
+    //     seals under HMAC-SHA256, and verifies ok: true!
+    drop(a3_store);
+    let rest_keyed = restore_chronicle(&a3_cfg, &v1_src_cfg.db_path(), true, false).unwrap();
+    assert_eq!(rest_keyed["restored"], true);
+    let a3_reopened = ChronicleStore::open(a3_cfg).unwrap();
+    let ver_a3 = a3_reopened.verify_integrity(None, true).unwrap();
+    assert_eq!(ver_a3["ok"], true, "keyed v1 restore failed: {ver_a3}");
+    assert_eq!(ver_a3["mode"], "hmac-sha256");
 
     let _ = ep1;
 }
