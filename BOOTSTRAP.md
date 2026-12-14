@@ -288,7 +288,14 @@ To keep every lineage's autobiography fresh automatically across all harnesses (
      harness = "claude"
      model = "claude-opus-5-5"
      ```
-     Supported harnesses: `agy`, `claude`, `codex`, `opencode`, `grok`, `omp`, `pi`, and `cursor`. Test safely anytime with `kiroku sleep --dry-run`. On native Windows, `kiroku daemon` runs the exact same background `[watcher]` + `[sleep]` service (and auto-spawns quietly from `kiroku mcp` unless `--standalone` / `KIROKU_NO_DAEMON=1`), or you can trigger `kiroku sleep` manually from Task Scheduler. In **Docker**, run unattended `kiroku sleep` from the host against a bind-mounted `./data:/data` folder (since the slim container doesn't include your host agent CLIs).
+     Supported harnesses: `agy`, `claude`, `codex`, `opencode`, `grok`, `omp`, `pi`, and `cursor`. Test safely anytime with `kiroku sleep --dry-run`. On native Windows, `kiroku daemon` runs the exact same background `[watcher]` + `[sleep]` service (and auto-spawns quietly from `kiroku mcp` unless `--standalone` / `KIROKU_NO_DAEMON=1`), or you can trigger `kiroku sleep` manually from Task Scheduler.
+   - **Docker limitation & closest host automation:** Container isolation prevents the slim container from spawning host agent CLIs or reading host OAuth keychains. Interactive `[REFLECTION DUE]` cues work over MCP out of the box, and you can automate unattended sleep from the host without installing a host `kiroku` binary using one zero-token-gated cron / launchd / Task Scheduler line (`--exit-code` exits `2` when nothing is pending):
+     ```bash
+     docker exec kiroku kiroku pending --agent opus --exit-code \
+       && docker exec kiroku kiroku pending --agent opus --emit-prompt \
+          | claude -p --model claude-opus-5-5 --allowedTools "mcp__kiroku__*"
+     ```
+     *(For the cleanest zero-friction `[watcher]` + `[sleep]` experience, prefer a native install over Docker whenever possible.)*
    - **T3 Code / Herdr:** Work automatically via the same native `[sleep]` daemon loop, or optionally via T3 Code `schedule_task` / Herdr `hc`.
    - **Tooling migrations:** If the user later stops using T3 Code or Herdr (or adds another harness), no memory migration is needed—interactive `kiroku_boot` cues and native `[sleep]` keep consolidation working across the remaining harnesses and agents can supersede stale workflow facts via `kiroku_fact_set`.
 
