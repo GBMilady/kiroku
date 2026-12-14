@@ -25,7 +25,7 @@ Before changing any files on the user's machine, ask these four short questions:
 Choose the path matching the user's platform:
 
 ### Option A — Prebuilt Release Binary (macOS / Linux / Windows)
-Download the matching archive from GitHub Releases—**Light** (`~5 MB`, recommended for upgrades & normal `kiroku init`) or **Full Offline Bundle** (`-full`, `~70 MB`, pre-bundled with ONNX Runtime + `bge-small-en-v1.5` weights for zero-network installs)—verify `SHA256SUMS.txt`, and place `kiroku` on `PATH` (for example `~/.local/bin/kiroku` on macOS/Linux; if using `-full`, run `kiroku init` from the extracted folder once so it copies the bundled `lib/` and `models/` into `<data_dir>`):
+Download the matching archive from GitHub Releases—**Full Bundle** (`-full`, `~70 MB`, **recommended for first-time installs**; pre-bundled with ONNX Runtime + `bge-small-en-v1.5` weights for instant, zero-network setup) or **Light** (`~5 MB`, recommended for upgrades, Ollama/`llama-server`, or FTS-only)—verify `SHA256SUMS.txt`, and place `kiroku` on `PATH` (for example `~/.local/bin/kiroku` on macOS/Linux; if using `-full`, run `kiroku init` from the extracted folder once so it copies the bundled `lib/` and `models/` into `<data_dir>`):
 
 ```bash
 mkdir -p ~/.local/bin

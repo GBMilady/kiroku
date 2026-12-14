@@ -103,8 +103,8 @@ grok=Grok | neon=Neon | opus=Opus
 #### 1. Install `kiroku`
 
 Download a prebuilt archive from **GitHub Releases** (macOS Apple Silicon & Intel, Linux x86_64 & ARM64, Windows x86_64)—each target ships in two flavors:
-- **Light (`kiroku-<version>-<target>.{tar.gz,zip}`, ~5 MB):** Recommended for upgrades and normal setups (`kiroku init` downloads local ONNX assets once into `<data_dir>`).
-- **Full Offline Bundle (`kiroku-<version>-<target>-full.{tar.gz,zip}`, ~70 MB):** Includes ONNX Runtime + `bge-small-en-v1.5` weights right alongside the binary so `kiroku init` installs offline with zero network calls.
+- **Full Bundle (`kiroku-<version>-<target>-full.{tar.gz,zip}`, ~70 MB) — Recommended for first-time installs:** Includes the binary, ONNX Runtime, and `bge-small-en-v1.5` weights so `kiroku init` finishes in one step with zero extra downloads (works completely offline).
+- **Light (`kiroku-<version>-<target>.{tar.gz,zip}`, ~5 MB) — Recommended for upgrades & custom embedders:** Just the binary—ideal when upgrading an existing install (reuses your existing `<data_dir>` weights), using Ollama / `llama-server`, or running FTS-only (`--skip-model`). *(Running `kiroku init` on a light binary still auto-downloads ONNX assets on demand.)*
 
 Or build from source with Rust 1.92+:
 
