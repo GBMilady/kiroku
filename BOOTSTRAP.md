@@ -10,8 +10,8 @@ Before changing any files on the user's machine, ask these four short questions:
 
 1. **Install method:** Prebuilt GitHub Release binary (fastest on macOS/Linux/Windows), build from source (`cargo build --release`), or Docker (`docker compose`)?
 2. **Memory topology:**
-   - **Multi-Lineage Mode (Recommended)** — each agent keeps their own voice-isolated `self_core` and attributed first-person episodes (grouped by model lineage by default, or split by version/workspace) while sharing neutral `group_core` and cross-agent history.
-   - **Single-Agent Mode** — one unified agent identity (`default` or a custom name) if the user only uses one model or prefers a single shared voice.
+   - **Multi-Lineage Mode (Recommended — Core Design):** Each agent keeps their own voice-isolated `self_core` and attributed first-person episodes (grouped by model lineage by default, or split by version/workspace) while sharing neutral `group_core` and cross-agent history. **Even if the user currently only uses one model, recommend starting in Multi-Lineage Mode** (using that agent's real identity like `opus` or `neon` instead of a generic `default`): Kiroku's core purpose—voice isolation, sibling handoff awareness, distinct temperaments, and per-agent reflection—is built around multiple agents, and starting in Multi-Lineage Mode costs zero extra setup while making it effortless to welcome a second model or persona later without untangling merged history.
+   - **Single-Agent Mode (Optional):** Works cleanly if the user explicitly wants one merged identity (`default`) across every model they run—just make sure they know Kiroku's richest features are designed for multi-agent continuity so they can opt in deliberately (or switch later).
 3. **Harnesses to connect:** Which coding harnesses or orchestrators do they use? (e.g., **T3 Code**, **Herdr**, Claude Code, Antigravity, Codex, OpenCode, Pi / Oh My Pi (`omp`), **Grok Build** IDE/CLI (formerly Cursor)).
 4. **Embeddings, watcher cadence & history backfill:**
    - Local built-in ONNX (`BAAI/bge-small-en-v1.5`, ~67 MB model + ~24 MB ONNX Runtime, 100% offline after init), a local OpenAI-compatible HTTP endpoint (Ollama / `llama-server`), or FTS-only (`--skip-model`)?
@@ -208,7 +208,7 @@ Show the user the `models_discovered` table (raw model ID → default agent iden
    kiroku alias set --workspace Kernel:opus kai
    ```
    *(If two personas share both the exact same model and the same workspace, pass explicit `agent_id` in each persona's system prompt or use `kiroku import <file> --author <persona>` for backfill.)*
-4. **Single-agent mode (Optional):** Merge all history under one agent identity (`--mode single --target-agent default`).
+4. **Single-agent mode (Optional):** Merge all history under one identity (`--mode single --target-agent default`). Works cleanly if the user genuinely prefers one shared voice across all models—just note kindly that Kiroku was built first and foremost for multi-agent continuity (voice-isolated `self_core`, sibling attribution, and cross-agent dynamics), so even single-model users usually get more out of Multi-Lineage Mode as soon as they add another model or persona later.
 
 Inspect current mappings anytime with `kiroku alias list` (or set the fallback default with `kiroku alias default <agent>`).
 

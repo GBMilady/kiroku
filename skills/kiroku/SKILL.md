@@ -13,7 +13,7 @@ description: >-
 
 **Kiroku** is a 100% local, zero-cloud-API, single-binary Rust memory engine and shared local daemon for AI coding agents across any MCP-capable harness (T3 Code, Herdr, Claude Code, Antigravity, Codex, OpenCode, Pi / Oh My Pi, Grok Build / Cursor).
 
-Run Kiroku in **Single-Agent Mode** (e.g. `default`) or **Multi-Lineage Mode** (multiple agents across model lineages sharing one SQLite WAL store with **strict voice isolation** and **full group coherence**). For initial machine setup, follow `BOOTSTRAP.md`.
+Run Kiroku in **Multi-Lineage Mode (Recommended)**—multiple agents across model lineages sharing one SQLite WAL store with **strict voice isolation** and **full group coherence**. **Single-Agent Mode** (`default`) is also supported, though Kiroku's reason to exist (voice-isolated `self_core`, sibling attribution, and multi-agent dynamics) is designed around multiple agents—even single-model setups benefit from starting in Multi-Lineage Mode so adding a second model or persona later is seamless. For initial machine setup, follow `BOOTSTRAP.md`.
 
 ## Multi-Model Identity Guard & Parameter Cheat-Sheet (CRITICAL)
 

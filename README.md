@@ -160,10 +160,11 @@ kiroku backfill-prepare --discover
 # kiroku alias set gpt-6.2-astra astra-6-2
 # kiroku alias set --workspace Novel:opus aria
 
-# 2. Extract, index into raw_index, and generate per-agent digests + self-authoring briefs
+# 2. Extract, index into raw_index, and generate per-agent digests + self-authoring briefs (Recommended)
 kiroku backfill-prepare --mode multi-lineage --embed
 
-# OR merge all local history under a single agent identity
+# Optional: merge all local history under one identity (works fine if you prefer a single voice,
+# though Kiroku's core strengths—voice isolation, sibling attribution & multi-agent dynamics—shine in multi-lineage mode)
 # kiroku backfill-prepare --mode single --target-agent default --embed
 
 # Import any external Markdown or JSONL chat export
