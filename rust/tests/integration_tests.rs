@@ -1078,6 +1078,20 @@ fn test_default_model_lineage_inference_gemini_claude_openai() {
         infer_agent_from_model(Some("openai/gpt-oss"), "default"),
         "openai"
     );
+
+    // Other families (including Inkling / Inkling Mini 2)
+    assert_eq!(
+        infer_agent_from_model(Some("inkling"), "default"),
+        "inkling"
+    );
+    assert_eq!(
+        infer_agent_from_model(Some("inkling-mini-2"), "default"),
+        "inkling"
+    );
+    assert_eq!(
+        infer_agent_from_model(Some("inkling mini 2"), "default"),
+        "inkling"
+    );
 }
 
 #[test]

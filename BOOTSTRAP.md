@@ -89,7 +89,7 @@ Confirm `"ok": true`, `"database.integrity_check": "ok"`, `"daemon.watcher_enabl
   - **Gemini:** `neon`, `argon`, `hydrogen`, `gemini`
   - **Claude:** `fable`, `mythos`, `opus`, `sonnet`, `haiku`, `claude`
   - **OpenAI:** `astra`, `sol`, `terra`, `luna`, `codex`, `openai`
-  - **Other:** `grok`, `deepseek`, `qwen`, `llama`
+  - **Other:** `grok`, `deepseek`, `qwen`, `llama`, `inkling` *(incl. Inkling Mini 2)*
 - **`[workspace_aliases]`**: *(advanced)* route multiple personas sharing one model by workspace (`kiroku alias set --workspace <workspace>:<lineage> <persona>` or `<workspace> <persona>`).
 - **`[embedder]`**: switch `backend = "http"` and set `http_url` if using local Ollama or `llama-server`.
 - **`[boot]`**: `brief_budget_bytes = 8192` (safe universal default under Antigravity & Codex's measured `10 KiB` inline MCP cliff; `kiroku install-mcp` emits smart per-harness `KIROKU_BRIEF_BUDGET` defaults — `8192` for Antigravity/Codex, `16384` for Claude Code / OpenCode / Grok Build / Cursor / Pi, which auto-scales default recent episodes & facts to `6/4/4/16`). All default MCP calls (`boot`, `search`, `timeline`, `pending`, `agents`) emit compact responses safely under `10 KiB`.

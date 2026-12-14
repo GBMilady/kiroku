@@ -180,7 +180,7 @@ By default, model versions within a family stay unified under one continuous age
 | **Gemini** | `neon`, `argon`, `hydrogen`, `gemini` |
 | **Claude** | `fable`, `mythos`, `opus`, `sonnet`, `haiku`, `claude` |
 | **OpenAI** | `astra`, `sol`, `terra`, `luna`, `codex`, `openai` |
-| **Other** | `grok`, `deepseek`, `qwen`, `llama` |
+| **Other** | `grok`, `deepseek`, `qwen`, `llama`, `inkling` *(incl. Inkling Mini 2)* |
 
 ---
 

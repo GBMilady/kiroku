@@ -27,7 +27,7 @@ When multiple models share one harness MCP config (e.g. Claude Opus/Sonnet/Haiku
 | `kiroku_consolidate` | `author_agent` · `written_by` (if `author_agent="group"`) | Always pass `written_by="<your_agent_id>"` on `group` chapters |
 | `kiroku_core_update` | **Both** `agent_id` and `scope` | Use `scope="<your_agent_id>"` for `self_core`, or `scope="group"` for neutral shared core |
 
-Built-in default model-lineage identities: **Gemini** (`neon`, `argon`, `hydrogen`, `gemini`), **Claude** (`fable`, `mythos`, `opus`, `sonnet`, `haiku`, `claude`), **OpenAI** (`astra`, `sol`, `terra`, `luna`, `codex`, `openai`), **Other** (`grok`, `deepseek`, `qwen`, `llama`).
+Built-in default model-lineage identities: **Gemini** (`neon`, `argon`, `hydrogen`, `gemini`), **Claude** (`fable`, `mythos`, `opus`, `sonnet`, `haiku`, `claude`), **OpenAI** (`astra`, `sol`, `terra`, `luna`, `codex`, `openai`), **Other** (`grok`, `deepseek`, `qwen`, `llama`, `inkling`).
 
 ## The 3-Tier Memory Architecture
 

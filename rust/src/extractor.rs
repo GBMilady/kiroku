@@ -211,6 +211,8 @@ pub fn infer_agent_from_model(model_name: Option<&str>, default: &str) -> String
         "qwen".to_string()
     } else if m.contains("llama") {
         "llama".to_string()
+    } else if m.contains("inkling") {
+        "inkling".to_string()
     } else {
         default.to_string()
     }
