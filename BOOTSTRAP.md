@@ -8,7 +8,7 @@
 
 Before changing any files on the user's machine, ask these four short questions:
 
-1. **Install method:** Prebuilt GitHub Release binary (fastest on macOS/Linux/Windows), build from source (`cargo build --release`), or Docker (`docker compose`)?
+1. **Install method:** **Prebuilt native binary (Recommended — macOS / Linux / Windows)** or build from source (`cargo build --release`). Docker (`docker compose`) is also available, though **not recommended for normal desktop setups** because container isolation restricts direct host transcript watching and unattended host-CLI sleep runs without extra mounts and host helper scripts.
 2. **Memory topology:**
    - **Multi-Lineage Mode (Recommended — Core Design):** Each agent keeps their own voice-isolated `self_core` and attributed first-person episodes (grouped by model lineage by default, or split by version/workspace) while sharing neutral `group_core` and cross-agent history. **Even if the user currently only uses one model, recommend starting in Multi-Lineage Mode** (using that agent's real identity like `opus` or `neon` instead of a generic `default`): Kiroku's core purpose—voice isolation, sibling handoff awareness, distinct temperaments, and per-agent reflection—is built around multiple agents, and starting in Multi-Lineage Mode costs zero extra setup while making it effortless to welcome a second model or persona later without untangling merged history.
    - **Single-Agent Mode (Optional):** Works cleanly if the user explicitly wants one merged identity (`default`) across every model they run—just make sure they know Kiroku's richest features are designed for multi-agent continuity so they can opt in deliberately (or switch later).
@@ -45,7 +45,11 @@ cp target/release/kiroku ~/.local/bin/kiroku
 
 *(Note on upgrading in place: copy to `kiroku.new` and atomically `mv -f kiroku.new kiroku` so macOS code-signature caching never kills a running process; on native Windows close open harness sessions first since MCP shims access SQLite in-process; run `kiroku verify` once to stop any older daemon and migrate cleanly — or `kiroku verify --reseal --force-rebuild-chain --reason "initial keyed seal"` if enabling `KIROKU_INTEGRITY_KEY` on a pre-v2 store — and restart long-lived harness sessions so every MCP shim picks up the new binary. See [EPISTEMIC_INTEGRITY.md](EPISTEMIC_INTEGRITY.md) for the full integrity architecture and recovery guide.)*
 
-### Option C — Docker (Linux / macOS / Windows Docker Desktop)
+### Option C — Docker (Not Recommended for Normal Desktop Setups)
+
+> [!NOTE]
+> Prefer **Option A** (native prebuilt binary) or **Option B** (source build) on macOS, Linux, WSL2, and Windows whenever possible. Container isolation prevents `kiroku daemon` from reading host transcripts unless you uncomment the `:ro` mounts in `docker-compose.yml`, and prevents it from spawning host agent CLIs or accessing host OAuth keychains for unattended `[sleep]` (requiring the host sleep helper script in Step 7).
+
 ```bash
 docker compose up -d --build
 docker exec -i kiroku kiroku init
