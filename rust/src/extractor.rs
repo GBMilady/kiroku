@@ -2364,10 +2364,7 @@ pub fn extract_all_harnesses_with_known(
     // so sleep sessions never pollute raw_index or trigger self-referential 12h reflection loops.
     let sleep_meta_cids: std::collections::HashSet<String> = all
         .iter()
-        .filter(|t| {
-            t.content
-                .contains("# Kiroku First-Person Sleep Consolidation")
-        })
+        .filter(|t| is_sleep_consolidation_opening_turn(&t.role, t.step_index, &t.content))
         .map(|t| t.conversation_id.clone())
         .collect();
     let sleep_excluded = if !sleep_meta_cids.is_empty() {
@@ -2416,4 +2413,20 @@ pub fn extract_all_harnesses_with_known(
         counts,
         by_agent,
     }
+}
+
+/// Identify a Kiroku autonomous sleep-consolidation prompt strictly on the conversation's
+/// opening user turn (`role == "user" && step_index <= 1`), so ordinary chats that merely
+/// quote or discuss `# Kiroku First-Person Sleep Consolidation` mid-conversation are NEVER dropped!
+pub fn is_sleep_consolidation_opening_turn(role: &str, step_index: i64, content: &str) -> bool {
+    if role != "user" || step_index > 1 {
+        return false;
+    }
+    let trimmed = content
+        .trim_start()
+        .trim_start_matches("<user_query>")
+        .trim_start_matches("<USER_REQUEST>")
+        .trim_start_matches("<user_request>")
+        .trim_start();
+    trimmed.starts_with("# Kiroku First-Person Sleep Consolidation")
 }

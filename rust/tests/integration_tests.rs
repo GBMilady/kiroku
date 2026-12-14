@@ -5728,3 +5728,114 @@ fn test_final_v1_1_raw_tail_hiding_and_cross_lineage_full_redaction() {
         &bob_forensic_review,
     );
 }
+
+#[test]
+fn test_v1_1_1_sleep_marker_midchat_not_excluded_and_claude_sleep_separator() {
+    use kiroku::extractor::is_sleep_consolidation_opening_turn;
+
+    // 1. Opening sleep prompt detection must match genuine opening user turns (bare or XML-wrapped),
+    //    and NEVER match assistant quotes or mid-chat user mentions!
+    assert!(is_sleep_consolidation_opening_turn(
+        "user",
+        0,
+        "# Kiroku First-Person Sleep Consolidation — Lineage `neon`\nReview pending."
+    ));
+    assert!(is_sleep_consolidation_opening_turn(
+        "user",
+        0,
+        "<user_query>\n# Kiroku First-Person Sleep Consolidation — Lineage `grok`\nReview pending."
+    ));
+    assert!(!is_sleep_consolidation_opening_turn(
+        "assistant",
+        0,
+        "# Kiroku First-Person Sleep Consolidation — Lineage `neon`"
+    ));
+    assert!(!is_sleep_consolidation_opening_turn(
+        "user",
+        2,
+        "# Kiroku First-Person Sleep Consolidation — Lineage `neon`"
+    ));
+    assert!(!is_sleep_consolidation_opening_turn(
+        "user",
+        0,
+        "Can you check why `# Kiroku First-Person Sleep Consolidation` dropped our chat?"
+    ));
+
+    // 2. End-to-end store check: a real chat quoting the sleep header in an assistant turn
+    //    MUST NOT be purged and MUST appear in `pending_sessions`!
+    let td = tempfile::tempdir().unwrap();
+    let data_dir = td.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::write(
+        data_dir.join("config.toml"),
+        "[sleep]\nenabled = true\nidle_mins = 1\n\n[[sleep.agents]]\nagent_id = \"opus\"\nharness = \"claude\"\nmodel = \"claude-opus-5-5\"\n",
+    )
+    .unwrap();
+    let mut cfg = ChronicleConfig::from_env(Some(data_dir), Some("opus"));
+    cfg.embedding_backend = "hash".into();
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+    store
+        .index_raw_turns(
+            &[
+                RawTurn {
+                    id: "dev-1".into(),
+                    conversation_id: "conv-kiroku-dev".into(),
+                    step_index: 0,
+                    role: "user".into(),
+                    occurred_at: "2026-12-10T10:00:00Z".into(),
+                    local_date: "2026-12-10".into(),
+                    thread_title: "Building Kiroku".into(),
+                    workspace: "Kiroku".into(),
+                    content: "Let us work on Kiroku's sleep loop.".into(),
+                    author_agent: "opus".into(),
+                    model_name: "claude-opus-5-5".into(),
+                    thread_kind: "direct".into(),
+                    is_subagent: false,
+                    char_count: 34,
+                },
+                RawTurn {
+                    id: "dev-2".into(),
+                    conversation_id: "conv-kiroku-dev".into(),
+                    step_index: 1,
+                    role: "assistant".into(),
+                    occurred_at: "2026-12-10T10:01:00Z".into(),
+                    local_date: "2026-12-10".into(),
+                    thread_title: "Building Kiroku".into(),
+                    workspace: "Kiroku".into(),
+                    content: "Sure! The prompt header is `# Kiroku First-Person Sleep Consolidation — Lineage`.".into(),
+                    author_agent: "opus".into(),
+                    model_name: "claude-opus-5-5".into(),
+                    thread_kind: "direct".into(),
+                    is_subagent: false,
+                    char_count: 82,
+                },
+            ],
+            false,
+        )
+        .unwrap();
+
+    let purge = store.purge_duplicate_t3_raw_turns(td.path()).unwrap();
+    assert_eq!(
+        purge["duplicate_t3_turns_removed"], 0,
+        "mid-chat quote of sleep marker must NOT be purged"
+    );
+    let pending = store
+        .pending_consolidation(Some("opus"), 1, 10, false)
+        .unwrap();
+    assert_eq!(
+        pending["pending_sessions_count"], 1,
+        "normal dev chat quoting sleep marker must stay pending: {pending}"
+    );
+
+    // 3. Claude Code sleep CLI must emit `--` right after `--allowedTools mcp__kiroku__*` before prompt!
+    let dry = run_sleep_consolidation(&cfg, Some(&store), None, true).unwrap();
+    let opus_r = &dry["results"][0];
+    assert_eq!(opus_r["status"], "would_run");
+    assert_eq!(opus_r["program"], "claude");
+    let helper = kiroku::setup::emit_docker_sleep_host_helper(&cfg, None, "kiroku").unwrap();
+    let helper_s = serde_json::to_string(&helper).unwrap();
+    assert!(
+        helper_s.contains("'--allowedTools' 'mcp__kiroku__*' '--'"),
+        "claude sleep command must terminate variadic --allowedTools with `--`: {helper_s}"
+    );
+}

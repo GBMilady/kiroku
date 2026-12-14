@@ -2899,12 +2899,26 @@ impl ChronicleStore {
                 }
             }
             // Also prune any self-referential Kiroku sleep-consolidation housekeeping transcripts
+            // (strictly opening user turns, so normal chats that merely quote the header are never pruned!)
             {
                 let mut stmt = conn.prepare(
-                    "SELECT DISTINCT conversation_id FROM raw_index WHERE content LIKE '%# Kiroku First-Person Sleep Consolidation%'",
+                    "SELECT conversation_id, role, step_index, content FROM raw_index
+                     WHERE role = 'user' AND step_index <= 1
+                       AND content LIKE '%# Kiroku First-Person Sleep Consolidation%'",
                 )?;
-                for cid in stmt.query_map([], |r| r.get::<_, String>(0))?.flatten() {
-                    if !to_delete.iter().any(|(c, _)| c == &cid) {
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?;
+                for r in rows.flatten() {
+                    let (cid, role, step, content) = r;
+                    if crate::extractor::is_sleep_consolidation_opening_turn(&role, step, &content)
+                        && !to_delete.iter().any(|(c, _)| c == &cid)
+                    {
                         to_delete.push((cid, Vec::new()));
                     }
                 }
@@ -5785,7 +5799,13 @@ impl ChronicleStore {
             WHERE author_agent = ?1 AND is_subagent = 0 AND thread_kind != 'subagent'
               AND conversation_id NOT IN (
                   SELECT DISTINCT conversation_id FROM raw_index
-                  WHERE content LIKE '%# Kiroku First-Person Sleep Consolidation%'
+                  WHERE role = 'user' AND step_index <= 1
+                    AND (
+                        ltrim(content) LIKE '# Kiroku First-Person Sleep Consolidation%'
+                        OR ltrim(content) LIKE '<user_query>%# Kiroku First-Person Sleep Consolidation%'
+                        OR ltrim(content) LIKE '<USER_REQUEST>%# Kiroku First-Person Sleep Consolidation%'
+                        OR ltrim(content) LIKE '<user_request>%# Kiroku First-Person Sleep Consolidation%'
+                    )
               )
             GROUP BY conversation_id
             HAVING MAX(occurred_at) > ?2
@@ -5856,7 +5876,13 @@ impl ChronicleStore {
             WHERE author_agent = ?1 AND is_subagent = 0 AND thread_kind != 'subagent'
               AND conversation_id NOT IN (
                   SELECT DISTINCT conversation_id FROM raw_index
-                  WHERE content LIKE '%# Kiroku First-Person Sleep Consolidation%'
+                  WHERE role = 'user' AND step_index <= 1
+                    AND (
+                        ltrim(content) LIKE '# Kiroku First-Person Sleep Consolidation%'
+                        OR ltrim(content) LIKE '<user_query>%# Kiroku First-Person Sleep Consolidation%'
+                        OR ltrim(content) LIKE '<USER_REQUEST>%# Kiroku First-Person Sleep Consolidation%'
+                        OR ltrim(content) LIKE '<user_request>%# Kiroku First-Person Sleep Consolidation%'
+                    )
               )
             GROUP BY conversation_id
             HAVING MAX(occurred_at) > ?2 AND MAX(occurred_at) <= ?3
@@ -5869,7 +5895,13 @@ impl ChronicleStore {
             WHERE author_agent = ?1 AND is_subagent = 0 AND thread_kind != 'subagent'
               AND conversation_id NOT IN (
                   SELECT DISTINCT conversation_id FROM raw_index
-                  WHERE content LIKE '%# Kiroku First-Person Sleep Consolidation%'
+                  WHERE role = 'user' AND step_index <= 1
+                    AND (
+                        ltrim(content) LIKE '# Kiroku First-Person Sleep Consolidation%'
+                        OR ltrim(content) LIKE '<user_query>%# Kiroku First-Person Sleep Consolidation%'
+                        OR ltrim(content) LIKE '<USER_REQUEST>%# Kiroku First-Person Sleep Consolidation%'
+                        OR ltrim(content) LIKE '<user_request>%# Kiroku First-Person Sleep Consolidation%'
+                    )
               )
             GROUP BY conversation_id
             HAVING MAX(occurred_at) > ?2

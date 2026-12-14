@@ -1198,6 +1198,8 @@ fn build_harness_sleep_command(
             args.push("-p".into());
             args.push("--allowedTools".into());
             args.push("mcp__kiroku__*".into());
+            // Terminate variadic `--allowedTools <tools...>` so Claude Code never parses the prompt as a tool name!
+            args.push("--".into());
             args.push(prompt.into());
             "claude".to_string()
         }
