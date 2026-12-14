@@ -16,7 +16,7 @@ Before changing any files on the user's machine, ask these four short questions:
 4. **Embeddings, watcher cadence & history backfill:**
    - **Built-in local ONNX (`BAAI/bge-small-en-v1.5` — Default & Strongly Recommended):** Pre-bundled right inside the `-full` release archive for instant, zero-download offline setup (or auto-downloaded once by `kiroku init` on Light/source installs). Alternatively, point `[embedder]` at an existing local OpenAI-compatible HTTP endpoint (Ollama / `llama-server`). Avoid FTS-only (`--skip-model`) unless the machine is strictly constrained—hybrid semantic + FTS5 recall is core to finding paraphrased/conceptual memories, not just exact keywords.
    - Keep the **recommended background transcript watcher enabled** (default `120s` poll interval, configurable down to `10s`; powers live `raw_index` recall and autonomous sleep consolidation across all harnesses), or customize its interval?
-   - Do they want to ingest and backpropagate their existing chat transcripts now?
+   - **Historical backpropagation (Recommended — Core Feature):** Encourage ingesting and backpropagating their existing local transcripts right away so every agent wakes up on Day 1 owning the real history you've already built together instead of starting from a blank slate! *(Only skip if they have no prior local transcripts or explicitly want to start fresh.)*
 
 ---
 
@@ -178,11 +178,11 @@ When the `kiroku` MCP tools are available:
 
 ---
 
-## Step 6: Optional Historical Backpropagation (Ingest Past Sessions)
+## Step 6: Historical Backpropagation (Recommended — Ingest Past Sessions)
 
-Skip this step if the user wants to start with a blank memory slate.
+Historical backpropagation is one of Kiroku's core features: instead of forcing agents to start from a Day-0 blank slate, it extracts existing local transcripts across every harness so each agent can walk through their own past logs and author their own memories from Day 1. *(Skip only if the user has no prior local transcripts or explicitly wants a blank slate.)*
 
-If the user wants the agents they build with to wake up knowing their shared history:
+To bring everyone up to speed on your shared history:
 
 ### 1. Discover Models & Align Identity Granularity (Zero Manual Config Editing!)
 
