@@ -44,28 +44,9 @@ Over time, you and your agents genuinely get to know each other—and every mode
 - **Never trapped in one UI or orchestrator:** Run **T3 Code** or **Herdr** today, pop into standalone CLIs (**Claude Code, Antigravity, Codex, OpenCode, Pi / Oh My Pi (`omp`), Grok Build / Cursor**) whenever you feel like it, or drop a tool next month. Boot any model in any harness and it wakes up in the same local chronicle with its own identity, shared project state, full-span era arcs, and what the rest of the crew shipped while it was asleep.
 - **Zero cloud APIs, flat RAM, inline-safe MCP:** Every open harness tab connects through a lightweight stdio shim over a `0600` Unix socket to **one** shared daemon holding one SQLite WAL connection and one ONNX Runtime session. Cold-boot briefs (`format="brief"`, compact git-style `#hex` handles) and every default MCP response fit cleanly under Antigravity & Codex's `10 KiB` inline cliff while auto-scaling up to `16 KB` (`KIROKU_BRIEF_BUDGET`, max `32 KB`) on high-cap harnesses.
 
-```mermaid
-flowchart LR
-    subgraph Harnesses["Any Harness or Orchestrator"]
-        H1["T3 Code / Herdr"]
-        H2["Claude Code / Antigravity"]
-        H3["Codex / OpenCode / Pi / Grok Build"]
-    end
-
-    H1 & H2 & H3 -->|"stdio MCP shim"| S["0600 Unix Socket"]
-    S --> D["Shared Kiroku Daemon (Rust)"]
-
-    subgraph Store["Local-First Chronicle (<data_dir>)"]
-        DB["SQLite WAL + FTS5"]
-        VEC["Local ONNX / HTTP SIMD Vectors"]
-        T1["Tier 1: self_core (per lineage) + neutral group_core"]
-        T2["Tier 2: Episodes + Chapters + 2-Hop Causal Graph"]
-        T3["Tier 3: Bi-Temporal Facts + raw_index"]
-    end
-
-    D --> DB & VEC
-    DB --> T1 & T2 & T3
-```
+<p align="center">
+  <img alt="Kiroku Architecture — Harnesses to Shared Rust Daemon to 3-Tier SQLite WAL + ONNX Store" src="assets/architecture.svg" width="100%" />
+</p>
 
 <details>
 <summary><strong>What a cold boot actually looks like</strong> (<code>kiroku_boot(agent_id="opus")</code>, &lt; 8 KB inline)</summary>
