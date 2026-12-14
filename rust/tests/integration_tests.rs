@@ -854,10 +854,32 @@ fn test_kiroku_v1_degraded_fts_2hop_causal_previous_pinned_and_setup() {
     let td = tempfile::tempdir().unwrap();
     let data_dir = td.path().join("data");
 
-    // 1. Safe socket fallback when path exceeds 96 bytes
+    // 1. Safe socket fallback on Unix when path exceeds 96 bytes (Windows keeps preferred path — no sun_path limit)
     let deep = td.path().join("a".repeat(60)).join("b".repeat(50));
     let safe_sock = safe_socket_path(deep.join("kiroku.sock"), &deep);
+    #[cfg(unix)]
     assert!(safe_sock.to_string_lossy().len() <= 96);
+    #[cfg(not(unix))]
+    assert_eq!(safe_sock, deep.join("kiroku.sock"));
+
+    // 1b. Cross-platform single-instance FileLock mutual exclusion (flock on Unix, Win32 share_mode(0) on Windows)
+    let lock_path = data_dir.join(".daemon.lock");
+    let guard = kiroku::daemon::FileLock::try_acquire_exclusive(&lock_path)
+        .unwrap()
+        .expect("initial exclusive lock should succeed");
+    assert!(
+        kiroku::daemon::FileLock::try_acquire_exclusive(&lock_path)
+            .unwrap()
+            .is_none(),
+        "second exclusive lock must be rejected while first is held"
+    );
+    drop(guard);
+    assert!(
+        kiroku::daemon::FileLock::try_acquire_exclusive(&lock_path)
+            .unwrap()
+            .is_some(),
+        "exclusive lock must succeed once previous holder drops"
+    );
 
     // 2. `kiroku init --skip-model` + graceful FTS-only degraded mode (writes & search NEVER fail!)
     let mut cfg = ChronicleConfig::for_test(data_dir.clone());

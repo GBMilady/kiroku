@@ -737,6 +737,7 @@ impl ChronicleStore {
     }
 
     fn open_connection(path: &std::path::Path) -> Result<Connection> {
+        #[cfg(unix)]
         let existed = path.exists();
         let conn = Connection::open(path)?;
         #[cfg(unix)]
