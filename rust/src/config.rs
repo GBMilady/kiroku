@@ -87,26 +87,53 @@ pub struct IntegritySection {
     pub key_file: Option<String>,
 }
 
-fn load_integrity_key(sec: &IntegritySection) -> Option<Vec<u8>> {
+fn load_integrity_key(
+    sec: &IntegritySection,
+    data_dir: &Path,
+) -> (Option<Vec<u8>>, Option<String>) {
     if let Some(raw) = env_kiroku("INTEGRITY_KEY") {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
-            return Some(trimmed.as_bytes().to_vec());
+            return (Some(trimmed.as_bytes().to_vec()), None);
         }
     }
-    let key_path = env_kiroku("INTEGRITY_KEY_FILE")
-        .or_else(|| sec.key_file.clone())
-        .map(|s| expand_tilde(s.trim()))
-        .filter(|p| !p.as_os_str().is_empty());
-    if let Some(p) = key_path
-        && let Ok(raw) = fs::read_to_string(&p)
-    {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.as_bytes().to_vec());
+    let raw_path = env_kiroku("INTEGRITY_KEY_FILE").or_else(|| sec.key_file.clone());
+    if let Some(rp) = raw_path {
+        let s = rp.trim();
+        if !s.is_empty() {
+            let expanded = expand_tilde(s);
+            let resolved = if expanded.is_absolute() {
+                expanded
+            } else {
+                data_dir.join(expanded)
+            };
+            match fs::read_to_string(&resolved) {
+                Ok(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return (
+                            None,
+                            Some(format!(
+                                "Configured integrity key file {} is empty",
+                                resolved.display()
+                            )),
+                        );
+                    }
+                    return (Some(trimmed.as_bytes().to_vec()), None);
+                }
+                Err(e) => {
+                    return (
+                        None,
+                        Some(format!(
+                            "Configured integrity key file {} could not be read: {e}",
+                            resolved.display()
+                        )),
+                    );
+                }
+            }
         }
     }
-    None
+    (None, None)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -600,6 +627,8 @@ pub struct ChronicleConfig {
     pub updates: UpdatesSection,
     /// Optional HMAC-SHA256 secret key (from `KIROKU_INTEGRITY_KEY`, `KIROKU_INTEGRITY_KEY_FILE`, or `[integrity] key_file`).
     pub integrity_key: Option<Vec<u8>>,
+    /// Fail-closed error if an integrity key file was configured but could not be loaded.
+    pub integrity_key_error: Option<String>,
 }
 
 impl ChronicleConfig {
@@ -783,6 +812,9 @@ impl ChronicleConfig {
             .map(|s| expand_tilde(&s))
             .unwrap_or_else(default_cursor_dir);
 
+        let (integrity_key, integrity_key_error) =
+            load_integrity_key(&file_cfg.integrity, &resolved_data);
+
         Self {
             data_dir: resolved_data,
             t3_userdata_dir,
@@ -811,7 +843,8 @@ impl ChronicleConfig {
             watcher,
             sleep,
             updates,
-            integrity_key: load_integrity_key(&file_cfg.integrity),
+            integrity_key,
+            integrity_key_error,
         }
     }
 
@@ -854,6 +887,7 @@ impl ChronicleConfig {
                 repo: default_update_repo(),
             },
             integrity_key: None,
+            integrity_key_error: None,
         }
     }
 

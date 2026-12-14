@@ -237,10 +237,15 @@ mod platform {
         fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
     }
 
-    /// Unique signature for the current binary (`version:size:mtime_secs`), so replacing
-    /// `bin/kiroku` automatically rotates any stale running daemon on next connect.
+    /// Unique signature for the current binary (`version:size:mtime_secs:key_fp`), so replacing
+    /// `bin/kiroku` or toggling `KIROKU_INTEGRITY_KEY` automatically rotates any stale running daemon on next connect.
     pub fn binary_build_signature() -> String {
         let ver = env!("CARGO_PKG_VERSION");
+        let env_kfp = crate::config::env_kiroku("INTEGRITY_KEY")
+            .map(|s| s.trim().as_bytes().to_vec())
+            .filter(|b| !b.is_empty())
+            .map(|b| crate::integrity::key_fingerprint(Some(&b)))
+            .unwrap_or_default();
         if let Ok(exe) = env::current_exe()
             && let Ok(meta) = fs::metadata(&exe)
         {
@@ -251,9 +256,9 @@ mod platform {
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            return format!("{ver}:{sz}:{mt}");
+            return format!("{ver}:{sz}:{mt}:{env_kfp}");
         }
-        ver.to_string()
+        format!("{ver}:{env_kfp}")
     }
 
     #[derive(Debug, Serialize, Deserialize)]
@@ -1259,19 +1264,6 @@ mod platform {
     }
 
     pub fn check_daemon_alive(socket_path: &Path) -> bool {
-        #[cfg(windows)]
-        if let Some(parent) = socket_path.parent() {
-            let dlock = daemon_lock_path(parent);
-            if dlock.exists()
-                && FileLock::try_acquire_exclusive(&dlock)
-                    .ok()
-                    .flatten()
-                    .is_some()
-            {
-                // Lock is currently free, so no daemon process holds it even if a stale heartbeat remains
-                return false;
-            }
-        }
         let hb = daemon_heartbeat_path(socket_path);
         fs::metadata(&hb)
             .and_then(|m| m.modified())

@@ -446,6 +446,7 @@ pub fn call_tool(
                 let st = &p["stats"];
                 let compact = json!({
                     "caller_agent": p["caller_agent"],
+                    "integrity": p["integrity"],
                     "self_core": self_core,
                     "group_core": group_core,
                     "roster": roster,
@@ -839,9 +840,11 @@ pub fn call_tool(
                     .mark_reviewed(Some(ag), up_to, idle_mins, notes)
                     .map(|r| serde_json::to_string(&r).unwrap_or_default())
             } else if action == "integrity" {
-                store
-                    .forensic_integrity_report(Some(ag))
-                    .map(|r| serde_json::to_string(&r).unwrap_or_default())
+                usize_checked(args, "limit", 5).and_then(|lim| {
+                    store
+                        .forensic_integrity_report(Some(ag), lim)
+                        .map(|r| serde_json::to_string(&r).unwrap_or_default())
+                })
             } else if action == "acknowledge_integrity" {
                 let up_to_seq = args.get("up_to_seq").and_then(Value::as_i64);
                 let notes = str_opt(args, "notes").unwrap_or("");

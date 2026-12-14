@@ -101,6 +101,9 @@ enum Commands {
         /// Explicitly reseal modified/unsealed/deleted items after a manual DB repair (records permanent `manual_reseal` entries)
         #[arg(long)]
         reseal: bool,
+        /// Rebuild a damaged or wrong-key ledger chain from scratch during `--reseal` (records permanent `manual_chain_rebuild` entries)
+        #[arg(long)]
+        force_rebuild_chain: bool,
         /// Audit reason recorded when running `--reseal`
         #[arg(long, default_value = "manual DB maintenance reseal")]
         reason: String,
@@ -396,14 +399,18 @@ fn main() -> Result<()> {
             forensic,
             skip_raw,
             reseal,
+            force_rebuild_chain,
             reason,
         } => {
             let store = ChronicleStore::open(cfg)?;
             if reseal {
-                let res = store.reseal_integrity(agent.as_deref(), &reason)?;
+                let res = store.reseal_integrity(agent.as_deref(), &reason, force_rebuild_chain)?;
                 println!("{}", serde_json::to_string_pretty(&res)?);
+                if !res["post_verify"]["ok"].as_bool().unwrap_or(false) {
+                    std::process::exit(2);
+                }
             } else if forensic {
-                let res = store.forensic_integrity_report(agent.as_deref())?;
+                let res = store.forensic_integrity_report(agent.as_deref(), 25)?;
                 println!("{}", serde_json::to_string_pretty(&res)?);
                 if !res["ok"].as_bool().unwrap_or(false) {
                     std::process::exit(2);

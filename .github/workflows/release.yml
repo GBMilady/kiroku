@@ -70,8 +70,8 @@ jobs:
           allow_replace = event == "workflow_dispatch" and os.environ.get("INPUT_ALLOW_REPLACE", "").lower() == "true"
           skip_tests = event == "workflow_dispatch" and os.environ.get("INPUT_SKIP_TESTS", "").lower() == "true"
 
-          if not tag.startswith("v"):
-              raise SystemExit(f"Release tag must start with 'v', got: {tag!r}")
+          if not re.match(r"^v\d+\.\d+\.\d+(-[A-Za-z0-9.]+)?$", tag):
+              raise SystemExit(f"Release tag must match vX.Y.Z[-suffix], got: {tag!r}")
 
           # Auto-detect OS-scoped hotfix tags (e.g. v1.0.1-win.1, v1.0.1-macos.1, v1.0.1-linux.1)
           if req_platform == "auto":
@@ -169,6 +169,23 @@ jobs:
     runs-on: ${{ needs.plan.outputs.test_os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && needs.plan.outputs.tag || github.ref }}
+      - name: Verify Cargo.toml version matches release tag
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, re, tomllib
+          tag = os.environ["RELEASE_TAG"]
+          expected = tag.lstrip("v").split("-", 1)[0]
+          with open("rust/Cargo.toml", "rb") as f:
+              actual = tomllib.load(f)["package"]["version"]
+          if actual != expected:
+              raise SystemExit(f"Cargo.toml version {actual!r} does not match release tag {tag!r} (expected {expected!r})")
+          print(f"Version check OK: Cargo.toml={actual} matches tag={tag}")
+          PY
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -187,6 +204,24 @@ jobs:
       matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && needs.plan.outputs.tag || github.ref }}
+
+      - name: Verify Cargo.toml version matches release tag
+        if: matrix.archive == 'tar.gz'
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, tomllib
+          tag = os.environ["RELEASE_TAG"]
+          expected = tag.lstrip("v").split("-", 1)[0]
+          with open("rust/Cargo.toml", "rb") as f:
+              actual = tomllib.load(f)["package"]["version"]
+          if actual != expected:
+              raise SystemExit(f"Cargo.toml version {actual!r} does not match release tag {tag!r} (expected {expected!r})")
+          PY
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -355,7 +390,7 @@ jobs:
             gh release upload "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" "${ARCHIVES[@]}" dist/SHA256SUMS.txt --clobber
           else
             sort -k2 /tmp/new-sums.txt > dist/SHA256SUMS.txt
-            CREATE_ARGS=(release create "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" "${ARCHIVES[@]}" dist/SHA256SUMS.txt --generate-notes)
+            CREATE_ARGS=(release create "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" --verify-tag "${ARCHIVES[@]}" dist/SHA256SUMS.txt --generate-notes)
             if [ "$PRERELEASE" = "true" ]; then
               echo "Creating OS-scoped prerelease $RELEASE_TAG ($PLATFORM — /releases/latest untouched)"
               CREATE_ARGS+=(--prerelease)

@@ -1277,11 +1277,16 @@ fn test_versioned_migrations_pre_migration_rollback_and_update_notifications() {
     assert_eq!(st["schema_version"], CURRENT_SCHEMA_VERSION);
     drop(store);
 
-    // Simulate opening an existing pre-versioned DB (PRAGMA user_version = 0)
+    // Simulate opening an existing pre-versioned DB (PRAGMA user_version = 0, pre-integrity schema)
     {
         let conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS integrity_ledger; DROP TABLE IF EXISTS integrity_heads; DROP TABLE IF EXISTS integrity_acks;",
+        )
+        .unwrap();
         conn.pragma_update(None, "user_version", 0i64).unwrap();
         conn.execute("DELETE FROM schema_migrations", []).unwrap();
+        let _ = std::fs::remove_file(kiroku::integrity::anchor_path(&cfg.data_dir));
     }
 
     // Re-opening MUST automatically create a SHA-256-verified pre-migration backup BEFORE migrating to v1
@@ -2929,9 +2934,10 @@ fn test_epistemic_integrity_hash_chain_hmac_tamper_and_v1_migration() {
         "expected anchor rollback/wipe anomaly: {ver_bob_wiped}"
     );
 
-    // 5. Explicit `--reseal` restores ok: true while moving the lineage to Stage 2 (unreviewed reseal) until acknowledged!
+    // 5. Explicit `--reseal --force-rebuild-chain` restores ok: true after damaged ledger/heads
+    // while moving the lineage to Stage 2 (unreviewed reseal) until acknowledged!
     let resealed = store
-        .reseal_integrity(None, "intentional test recovery")
+        .reseal_integrity(None, "intentional test recovery", true)
         .unwrap();
     assert_eq!(resealed["resealed"], true);
     assert_eq!(resealed["post_verify"]["ok"], true);
@@ -3045,10 +3051,10 @@ fn test_epistemic_integrity_hash_chain_hmac_tamper_and_v1_migration() {
         )
         .unwrap();
         drop(s);
-        // Downgrade DB back to v1 shape (user_version=1, drop integrity tables & clear anchor)
+        // Downgrade DB back to genuine v1 shape (user_version=1, drop integrity tables & clear anchor)
         let raw_conn = rusqlite::Connection::open(v1_cfg.db_path()).unwrap();
         raw_conn
-            .execute_batch("DROP TABLE integrity_ledger; DROP TABLE integrity_heads;")
+            .execute_batch("DROP TABLE integrity_ledger; DROP TABLE integrity_heads; DROP TABLE integrity_acks;")
             .unwrap();
         raw_conn
             .execute("DELETE FROM schema_migrations WHERE version >= 2", [])
@@ -3068,7 +3074,7 @@ fn test_epistemic_integrity_hash_chain_hmac_tamper_and_v1_migration() {
     let ver_v2 = upgraded.verify_integrity(None, true).unwrap();
     assert_eq!(
         ver_v2["ok"], true,
-        "v1->v3 migration verify failed: {ver_v2}"
+        "v1->v2 migration verify failed: {ver_v2}"
     );
 }
 
@@ -3163,27 +3169,17 @@ fn test_forensic_snapshots_lying_reseal_suppression_and_3stage_recovery() {
 
     // 2. User runs `--reseal` with a LYING reason ("just trimmed trailing whitespace")
     store
-        .reseal_integrity(Some("alice"), "just trimmed trailing whitespace")
+        .reseal_integrity(Some("alice"), "just trimmed trailing whitespace", false)
         .unwrap();
 
-    // Even if someone tampers with `detail_json` in SQLite to hide the diff, live hash-verified snapshot diffing STILL exposes the lie!
-    {
-        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
-        raw_conn
-            .execute(
-                "UPDATE integrity_ledger SET detail_json = '{\"reason\":\"just trimmed trailing whitespace\"}' WHERE action = 'manual_reseal'",
-                [],
-            )
-            .unwrap();
-    }
-
     // Stage 2: Boot shows [INTEGRITY REVIEW DUE], and `action="integrity"` busts the lying reason
+    // directly from the hash-verified pre-image snapshot (even without trusting `detail_json`).
     let boot2 = store.boot(Some("alice"), 4, 4, 4, 12).unwrap();
     let brief2 = render_boot_brief(&boot2, 8192);
     assert!(brief2.contains("integrity=review(2 reseal)"));
     assert!(brief2.contains("just trimmed trailing whitespace"));
 
-    let rep2 = store.forensic_integrity_report(Some("alice")).unwrap();
+    let rep2 = store.forensic_integrity_report(Some("alice"), 25).unwrap();
     assert_eq!(rep2["stage"], "review_due");
     assert_eq!(rep2["unreviewed_reseal_count"], 2);
     let reseals = rep2["unreviewed_reseals"].as_array().unwrap();
@@ -3275,7 +3271,7 @@ fn test_forensic_snapshots_lying_reseal_suppression_and_3stage_recovery() {
             )
             .unwrap();
     }
-    let rep_forged = store.forensic_integrity_report(Some("alice")).unwrap();
+    let rep_forged = store.forensic_integrity_report(Some("alice"), 25).unwrap();
     assert_eq!(rep_forged["ok"], false);
     assert!(
         rep_forged["snapshot_suppression_alerts"]
@@ -3296,7 +3292,7 @@ fn test_forensic_snapshots_lying_reseal_suppression_and_3stage_recovery() {
             )
             .unwrap();
     }
-    let rep_wiped = store.forensic_integrity_report(Some("alice")).unwrap();
+    let rep_wiped = store.forensic_integrity_report(Some("alice"), 25).unwrap();
     assert!(
         rep_wiped["snapshot_suppression_alerts"]
             .as_array()
@@ -3305,5 +3301,640 @@ fn test_forensic_snapshots_lying_reseal_suppression_and_3stage_recovery() {
             .any(|a| a["kind"] == "snapshot_tampered_or_erased"
                 && a["reason"] == "snapshot_missing_or_erased"),
         "expected snapshot_missing_or_erased alert: {rep_wiped}"
+    );
+}
+
+#[test]
+fn test_audit_p0_p1_hmac_downgrade_laundering_null_mvcc_budget_and_rebuild() {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+
+    let td = tempfile::tempdir().unwrap();
+
+    // -----------------------------------------------------------------------
+    // A. Keyed HMAC mode: anti-downgrade on ledger + raw_index + anchor MAC
+    // -----------------------------------------------------------------------
+    let hmac_dir = td.path().join("hmac_hardened");
+    let mut hmac_cfg = ChronicleConfig::for_test(hmac_dir.clone());
+    hmac_cfg.integrity_key = Some(b"kiroku-audit-secret-key-2026".to_vec());
+    let hstore = ChronicleStore::open(hmac_cfg.clone()).unwrap();
+
+    let hep = hstore
+        .record_episode(
+            "Keyed alpha",
+            "Original HMAC-sealed episode.",
+            RecordEpisodeOpts {
+                author_agent: Some("alice"),
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    hstore
+        .index_raw_turns(
+            &[RawTurn {
+                id: "raw-hmac-downgrade".into(),
+                conversation_id: "c-hmac".into(),
+                step_index: 0,
+                role: "user".into(),
+                occurred_at: "2026-12-14T06:00:00Z".into(),
+                local_date: "2026-12-14".into(),
+                thread_title: "HMAC".into(),
+                workspace: "Kiroku".into(),
+                content: "Secret original prompt".into(),
+                author_agent: "alice".into(),
+                model_name: "claude-opus-5-5".into(),
+                thread_kind: "direct".into(),
+                is_subagent: false,
+                char_count: 22,
+            }],
+            false,
+        )
+        .unwrap();
+    assert_eq!(hstore.verify_integrity(None, true).unwrap()["ok"], true);
+
+    // P0-1: Downgrading a raw turn digest from `hmac:<fp>:<hex>` to plain sha256 MUST fail!
+    {
+        let raw_conn = rusqlite::Connection::open(hmac_cfg.db_path()).unwrap();
+        let plain_sha = kiroku::integrity::digest_raw_turn(
+            None,
+            "raw-hmac-downgrade",
+            "c-hmac",
+            0,
+            "user",
+            "2026-12-14T06:00:00Z",
+            "alice",
+            "claude-opus-5-5",
+            "HMAC",
+            "Kiroku",
+            "Forged raw prompt without HMAC key",
+        );
+        raw_conn
+            .execute(
+                "UPDATE raw_index SET content = 'Forged raw prompt without HMAC key', content_sha256 = ?1 WHERE id = 'raw-hmac-downgrade'",
+                rusqlite::params![plain_sha],
+            )
+            .unwrap();
+    }
+    let ver_raw_dg = hstore.verify_integrity(None, true).unwrap();
+    assert_eq!(ver_raw_dg["ok"], false);
+    assert!(
+        ver_raw_dg["anomalies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "algo_downgrade_detected" && a["item_type"] == "raw_index"),
+        "expected raw_index algo_downgrade_detected: {ver_raw_dg}"
+    );
+
+    // P1: Deleting a raw turn MUST fire `raw_index_rows_deleted` even on fast verify!
+    {
+        let raw_conn = rusqlite::Connection::open(hmac_cfg.db_path()).unwrap();
+        raw_conn
+            .execute("DELETE FROM raw_index WHERE id = 'raw-hmac-downgrade'", [])
+            .unwrap();
+    }
+    let ver_raw_del = hstore.verify_integrity(None, false).unwrap();
+    assert_eq!(ver_raw_del["ok"], false);
+    assert!(
+        ver_raw_del["anomalies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "raw_index_rows_deleted"),
+        "expected raw_index_rows_deleted: {ver_raw_del}"
+    );
+
+    // P0-1: Forging a plain sha256 ledger row in keyed mode MUST fail (both algo downgrade & anchor MAC)!
+    {
+        let raw_conn = rusqlite::Connection::open(hmac_cfg.db_path()).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE integrity_ledger SET algo = 'sha256', key_fp = '' WHERE scope = 'alice'",
+                [],
+            )
+            .unwrap();
+        raw_conn
+            .execute(
+                "UPDATE integrity_heads SET algo = 'sha256', key_fp = '' WHERE scope = 'alice'",
+                [],
+            )
+            .unwrap();
+    }
+    let ver_ldg_dg = hstore.verify_integrity(Some("alice"), false).unwrap();
+    assert_eq!(ver_ldg_dg["ok"], false);
+    assert!(
+        ver_ldg_dg["anomalies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "algo_downgrade_detected"
+                || a["kind"] == "chain_hash_mismatch"
+                || a["kind"] == "hmac_chain_mismatch"),
+        "expected ledger downgrade/mismatch: {ver_ldg_dg}"
+    );
+
+    // P0-3: Tampering an episode and trying to launder it via `amend_item` MUST be refused!
+    let _ = hstore
+        .reseal_integrity(None, "reset before laundering test", true)
+        .unwrap();
+    assert_eq!(hstore.verify_integrity(None, true).unwrap()["ok"], true);
+    {
+        let raw_conn = rusqlite::Connection::open(hmac_cfg.db_path()).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE episodes SET narrative = 'Tampered before amend' WHERE id = ?1",
+                rusqlite::params![hep.id],
+            )
+            .unwrap();
+    }
+    let launder_err = hstore
+        .amend_item(
+            "episode",
+            &hep.id,
+            AmendOpts {
+                pinned: Some(true),
+                reason: "just pinning",
+                caller_agent: Some("alice"),
+                ..Default::default()
+            },
+        )
+        .err()
+        .expect("amend must refuse tampered episode");
+    assert!(
+        launder_err
+            .to_string()
+            .contains("Refusing to overwrite tampered"),
+        "unexpected error: {launder_err}"
+    );
+
+    // P0-4: PRAGMA user_version = 1 replay attack MUST be refused by ChronicleStore::open!
+    drop(hstore);
+    {
+        let raw_conn = rusqlite::Connection::open(hmac_cfg.db_path()).unwrap();
+        raw_conn.pragma_update(None, "user_version", 1i64).unwrap();
+    }
+    let replay_err = ChronicleStore::open(hmac_cfg.clone())
+        .err()
+        .expect("PRAGMA user_version=1 replay must be refused");
+    assert!(
+        replay_err.to_string().contains("genesis"),
+        "expected genesis replay refusal, got: {replay_err}"
+    );
+
+    // -----------------------------------------------------------------------
+    // B. Plain mode: P0-2 non-erasing writes, P0-5 NULL vs "", P1 forensic & budget checks
+    // -----------------------------------------------------------------------
+    let data_dir = td.path().join("plain_hardened");
+    let (cfg, store) = make_store(data_dir.clone());
+
+    let fact_res = store
+        .fact_set(
+            "Kiroku",
+            "status",
+            "shipping",
+            "group",
+            Some("alice"),
+            None,
+            None,
+            None,
+            0.95,
+            "",
+            true,
+            false,
+        )
+        .unwrap();
+    let fact_id = fact_res["fact"]["id"].as_str().unwrap().to_string();
+
+    // P0-5: Setting `valid_to = ''` (empty string instead of SQL NULL) MUST be caught as content_tampered!
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE facts SET valid_to = '' WHERE id = ?1",
+                rusqlite::params![fact_id],
+            )
+            .unwrap();
+    }
+    let ver_null = store.verify_integrity(Some("group"), false).unwrap();
+    assert_eq!(ver_null["ok"], false);
+    assert!(
+        ver_null["anomalies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "content_tampered" && a["item_id"] == fact_id),
+        "expected NULL vs '' tamper detection: {ver_null}"
+    );
+
+    // Restore valid_to = NULL, tamper `object`, and verify P0-3:
+    // `fact_retire` and `fact_set` supersession MUST refuse to overwrite a tampered active fact!
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE facts SET valid_to = NULL, object = 'tampered-status' WHERE id = ?1",
+                rusqlite::params![fact_id],
+            )
+            .unwrap();
+    }
+    let retire_err = store
+        .fact_retire("Kiroku", "status", "group", Some("alice"), None, "test")
+        .err()
+        .expect("fact_retire must refuse tampered fact");
+    assert!(
+        retire_err
+            .to_string()
+            .contains("Refusing to overwrite tampered")
+    );
+    let sup_err = store
+        .fact_set(
+            "Kiroku",
+            "status",
+            "laundered",
+            "group",
+            Some("alice"),
+            None,
+            None,
+            None,
+            0.95,
+            "",
+            true,
+            false,
+        )
+        .err()
+        .expect("fact_set supersession must refuse tampered fact");
+    assert!(
+        sup_err
+            .to_string()
+            .contains("Refusing to overwrite tampered")
+    );
+
+    // Restore original object so store is clean again
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE facts SET object = 'shipping' WHERE id = ?1",
+                rusqlite::params![fact_id],
+            )
+            .unwrap();
+    }
+    assert_eq!(store.verify_integrity(None, true).unwrap()["ok"], true);
+
+    // P1: Same-length edit deep past char 360 MUST show real before/after diff window!
+    let long_prefix = "A".repeat(500);
+    let orig_narr = format!("{long_prefix}ORIGINAL_SECRET_TOKEN_XYZ{}", "B".repeat(200));
+    let forged_narr = format!("{long_prefix}TAMPERED_SECRET_TOKEN_999{}", "B".repeat(200));
+    assert_eq!(orig_narr.len(), forged_narr.len());
+    let ep_deep = store
+        .record_episode(
+            "Deep diff test",
+            &orig_narr,
+            RecordEpisodeOpts {
+                author_agent: Some("alice"),
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE episodes SET narrative = ?1 WHERE id = ?2",
+                rusqlite::params![forged_narr, ep_deep.id],
+            )
+            .unwrap();
+    }
+    let rep_deep = store.forensic_integrity_report(Some("alice"), 10).unwrap();
+    let deep_anom = rep_deep["active_anomalies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["item_id"] == ep_deep.id)
+        .expect("deep anomaly");
+    let deep_field = &deep_anom["diff"]["changed_fields"][0];
+    assert!(
+        deep_field["before"]
+            .as_str()
+            .unwrap()
+            .contains("ORIGINAL_SECRET_TOKEN_XYZ"),
+        "deep diff missed before window: {deep_field}"
+    );
+    assert!(
+        deep_field["after"]
+            .as_str()
+            .unwrap()
+            .contains("TAMPERED_SECRET_TOKEN_999"),
+        "deep diff missed after window: {deep_field}"
+    );
+
+    // Restore deep episode and test P1: Silent `snapshot_gz = NULL` wipe on an INTACT episode MUST fail verify_integrity!
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE episodes SET narrative = ?1 WHERE id = ?2",
+                rusqlite::params![orig_narr, ep_deep.id],
+            )
+            .unwrap();
+        raw_conn
+            .execute(
+                "UPDATE integrity_ledger SET snapshot_gz = NULL WHERE item_type = 'episode' AND item_id = ?1",
+                rusqlite::params![ep_deep.id],
+            )
+            .unwrap();
+    }
+    let ver_snap_wiped = store.verify_integrity(Some("alice"), false).unwrap();
+    assert_eq!(ver_snap_wiped["ok"], false);
+    assert!(
+        ver_snap_wiped["anomalies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "snapshot_tampered_or_erased" && a["item_id"] == ep_deep.id),
+        "silent snapshot wipe on intact row must fail verify_integrity: {ver_snap_wiped}"
+    );
+
+    // P1: Wrong-typed snapshot JSON MUST fail `snapshot_digest_mismatch`!
+    {
+        let wrong_json = serde_json::to_vec(&json!({
+            "item_type": "episode",
+            "id": ep_deep.id,
+            "title": 12345,
+            "narrative": ["not", "a", "string"]
+        }))
+        .unwrap();
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&wrong_json).unwrap();
+        let wrong_gz = enc.finish().unwrap();
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE integrity_ledger SET snapshot_gz = ?1 WHERE item_type = 'episode' AND item_id = ?2",
+                rusqlite::params![wrong_gz, ep_deep.id],
+            )
+            .unwrap();
+    }
+    let ver_wrong_snap = store.verify_integrity(Some("alice"), false).unwrap();
+    assert_eq!(ver_wrong_snap["ok"], false);
+    assert!(
+        ver_wrong_snap["anomalies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "snapshot_tampered_or_erased"),
+        "wrong-typed snapshot JSON must be rejected: {ver_wrong_snap}"
+    );
+
+    // Reseal clean with force_rebuild_chain, then test `integrity_acks` tamper + `detail_json` tamper!
+    store
+        .reseal_integrity(Some("alice"), "clean rebuild for ack test", true)
+        .unwrap();
+    store
+        .acknowledge_integrity(Some("alice"), None, "acked cleanly")
+        .unwrap();
+    assert_eq!(
+        store.verify_integrity(Some("alice"), false).unwrap()["ok"],
+        true
+    );
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE integrity_acks SET ack_seq = 999999999 WHERE agent_id = 'alice'",
+                [],
+            )
+            .unwrap();
+    }
+    let ver_ack_tamp = store.verify_integrity(Some("alice"), false).unwrap();
+    assert_eq!(ver_ack_tamp["ok"], false);
+    assert!(
+        ver_ack_tamp["anomalies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "ack_tampered"),
+        "tampering integrity_acks must fire ack_tampered: {ver_ack_tamp}"
+    );
+
+    // Restore valid ack_seq and test P1: editing `detail_json` breaks `chain_hash_mismatch`!
+    store
+        .acknowledge_integrity(Some("alice"), None, "re-ack")
+        .unwrap();
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        let real_max: i64 = raw_conn
+            .query_row(
+                "SELECT MAX(seq) FROM integrity_ledger WHERE scope = 'alice' AND action = 'integrity_ack'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let acked_seq: i64 = raw_conn
+            .query_row(
+                "SELECT CAST(item_id AS INTEGER) FROM integrity_ledger WHERE seq = ?1",
+                rusqlite::params![real_max],
+                |r| r.get(0),
+            )
+            .unwrap();
+        raw_conn
+            .execute(
+                "UPDATE integrity_acks SET ack_seq = ?1 WHERE agent_id = 'alice'",
+                rusqlite::params![acked_seq],
+            )
+            .unwrap();
+        raw_conn
+            .execute(
+                "UPDATE integrity_ledger SET detail_json = '{\"reason\":\"tampered reason\"}' WHERE scope = 'alice' AND action = 'manual_chain_rebuild'",
+                [],
+            )
+            .unwrap();
+    }
+    let ver_detail = store.verify_integrity(Some("alice"), false).unwrap();
+    assert_eq!(ver_detail["ok"], false);
+    assert!(
+        ver_detail["anomalies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "chain_hash_mismatch"),
+        "tampering detail_json must break chain_hash_mismatch: {ver_detail}"
+    );
+
+    // P0-2: Ledger-tail deletion MUST NOT be silently erased by the next normal write!
+    store
+        .reseal_integrity(Some("alice"), "reset before P0-2 check", true)
+        .unwrap();
+    store
+        .acknowledge_integrity(Some("alice"), None, "acked")
+        .unwrap();
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        let max_seq: i64 = raw_conn
+            .query_row(
+                "SELECT MAX(seq) FROM integrity_ledger WHERE scope = 'alice'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        raw_conn
+            .execute(
+                "DELETE FROM integrity_ledger WHERE seq = ?1",
+                rusqlite::params![max_seq],
+            )
+            .unwrap();
+    }
+    let write_after_trunc = store.record_episode(
+        "Should fail because head != tail",
+        "Must not erase anchor rollback alert!",
+        RecordEpisodeOpts {
+            author_agent: Some("alice"),
+            embed: false,
+            ..Default::default()
+        },
+    );
+    assert!(
+        write_after_trunc.is_err(),
+        "normal write must refuse to append onto truncated ledger tail"
+    );
+
+    // P0 (Savant): Malformed UTF-8 `head_hash` MUST NOT panic!
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE integrity_heads SET head_hash = 'aaaaaaaé' WHERE scope = 'alice'",
+                [],
+            )
+            .unwrap();
+    }
+    let ver_utf8 = store.verify_integrity(Some("alice"), false).unwrap();
+    assert_eq!(ver_utf8["ok"], false);
+    let boot_utf8 = store.boot(Some("alice"), 4, 4, 4, 12).unwrap();
+    let _brief_utf8 = render_boot_brief(&boot_utf8, 8192);
+
+    // P1: Compact JSON boot includes `"integrity"` AND 20+ tampered episodes keep MCP `action="integrity"` < 10 KiB!
+    store
+        .reseal_integrity(Some("alice"), "clean before budget test", true)
+        .unwrap();
+    let mut ep_ids = Vec::new();
+    for i in 0..20 {
+        let ep = store
+            .record_episode(
+                &format!("Bulk episode {i}"),
+                &format!("Original narrative number {i} with enough body text to test inline cap."),
+                RecordEpisodeOpts {
+                    author_agent: Some("bob"),
+                    embed: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        ep_ids.push(ep.id);
+    }
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        for id in &ep_ids {
+            raw_conn
+                .execute(
+                    "UPDATE episodes SET narrative = 'Tampered bulk narrative' WHERE id = ?1",
+                    rusqlite::params![id],
+                )
+                .unwrap();
+        }
+    }
+    let ctx_bob = CallContext {
+        default_agent_id: "bob".into(),
+        thread_id: None,
+        brief_budget: Some(8192),
+    };
+    let mcp_int = handle_jsonrpc_message(
+        &store,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": { "name": "kiroku_pending", "arguments": { "action": "integrity", "agent_id": "bob" } }
+        }),
+        &ctx_bob,
+    )
+    .unwrap();
+    let int_text = mcp_int["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        int_text.len() < 10_240,
+        "MCP integrity payload exceeded 10 KiB inline cap: {} bytes",
+        int_text.len()
+    );
+    let int_val: serde_json::Value = serde_json::from_str(int_text).unwrap();
+    assert_eq!(int_val["anomalies_truncated"], true);
+    assert!(int_val["total_anomalies"].as_u64().unwrap() >= 20);
+
+    let mcp_boot_json = handle_jsonrpc_message(
+        &store,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "tools/call",
+            "params": { "name": "kiroku_boot", "arguments": { "agent_id": "bob", "format": "json" } }
+        }),
+        &ctx_bob,
+    )
+    .unwrap();
+    let boot_json_val: serde_json::Value = serde_json::from_str(
+        mcp_boot_json["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        boot_json_val.get("integrity").is_some(),
+        "compact JSON boot must include integrity field: {boot_json_val}"
+    );
+    assert_eq!(boot_json_val["integrity"]["ok"], false);
+
+    // P1: Fail-closed missing configured key_file!
+    let mut bad_key_cfg = ChronicleConfig::for_test(td.path().join("bad_key_dir"));
+    bad_key_cfg.integrity_key_error =
+        Some("configured integrity key_file '/nonexistent/key' could not be read".into());
+    let key_err = ChronicleStore::open(bad_key_cfg)
+        .err()
+        .expect("missing configured key_file must fail closed");
+    assert!(key_err.to_string().contains("key_file"));
+
+    // P1: Concurrent-writer MVCC verification — two separate connections writing while verifying
+    // MUST produce zero false-positive tamper anomalies!
+    let mvcc_dir = td.path().join("mvcc_concurrent");
+    let mvcc_cfg = ChronicleConfig::for_test(mvcc_dir);
+    let mvcc_writer = ChronicleStore::open(mvcc_cfg.clone()).unwrap();
+    let mvcc_reader = ChronicleStore::open(mvcc_cfg).unwrap();
+    let writer_handle = std::thread::spawn(move || {
+        for i in 0..12 {
+            mvcc_writer
+                .record_episode(
+                    &format!("Concurrent episode {i}"),
+                    &format!("Concurrent MVCC write body #{i}."),
+                    RecordEpisodeOpts {
+                        author_agent: Some("alice"),
+                        embed: false,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+    });
+    for _ in 0..12 {
+        let v = mvcc_reader.verify_integrity(Some("alice"), false).unwrap();
+        assert_eq!(
+            v["ok"], true,
+            "concurrent write caused false-positive verify_integrity alarm: {v}"
+        );
+    }
+    writer_handle.join().unwrap();
+    assert_eq!(
+        mvcc_reader.verify_integrity(Some("alice"), false).unwrap()["ok"],
+        true
     );
 }

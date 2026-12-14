@@ -1365,8 +1365,8 @@ pub fn restore_chronicle(
     }
 
     let store = ChronicleStore::open(config.clone())?;
-    let _ = store.sync_integrity_anchor();
     let epistemic_integrity = store.verify_integrity(None, true).ok();
+    let _ = store.sync_integrity_anchor_reset();
     let rebuilt_fts = if rebuild_index && fts_cnt == 0 && ep_cnt > 0 {
         store.rebuild_fts(VALID_SCOPES)?
     } else {

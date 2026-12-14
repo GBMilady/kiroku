@@ -470,6 +470,7 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
     let mut counts = json!({});
     let mut missing_embeddings = json!({});
     let mut epistemic_integrity: Option<Value> = None;
+    let mut epistemic_integrity_err: Option<String> = None;
 
     if db_exists {
         let conn = Connection::open(&db_path)?;
@@ -480,14 +481,16 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap_or(0);
         if schema_version >= 2 {
-            epistemic_integrity = crate::integrity::verify_integrity(
+            match crate::integrity::verify_integrity(
                 &conn,
                 &config.data_dir,
                 config.integrity_key.as_deref(),
                 None,
                 true,
-            )
-            .ok();
+            ) {
+                Ok(v) => epistemic_integrity = Some(v),
+                Err(e) => epistemic_integrity_err = Some(e.to_string()),
+            }
         }
         let q = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
         let ep_active = q("SELECT COUNT(*) FROM episodes WHERE archived = 0");
@@ -591,6 +594,12 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
             "DB schema version v{schema_version} is newer than this binary (supports v{}).",
             crate::storage::CURRENT_SCHEMA_VERSION
         ));
+    }
+    if let Some(ref key_err) = config.integrity_key_error {
+        warnings.push(format!("Epistemic integrity key error: {key_err}"));
+    }
+    if let Some(ref e) = epistemic_integrity_err {
+        warnings.push(format!("Epistemic integrity verification errored: {e}"));
     }
     if let Some(ref ei) = epistemic_integrity
         && !ei["ok"].as_bool().unwrap_or(true)
@@ -1559,10 +1568,14 @@ pub fn emit_docker_sleep_host_helper(
     agent_filter: Option<&str>,
     container: &str,
 ) -> Result<Value> {
-    let container_name = if container.trim().is_empty() {
+    let clean_container: String = container
+        .chars()
+        .filter(|c| !c.is_control() && *c != '\n' && *c != '\r')
+        .collect();
+    let container_name = if clean_container.trim().is_empty() {
         "kiroku"
     } else {
-        container.trim()
+        clean_container.trim()
     };
     let c_sh = sh_single_quote(container_name);
     let c_ps = ps_single_quote(container_name);
@@ -1628,6 +1641,7 @@ pub fn emit_docker_sleep_host_helper(
              if ($LASTEXITCODE -eq 0) {{\n\
              \x20 $prompt = (& docker exec {c_ps} kiroku pending --agent {ag_ps} --idle-mins {idle_mins} --emit-prompt) -join \"`n\"\n\
              \x20 if ($prompt.Trim().Length -gt 0) {{\n\
+             \x20   $prompt = $prompt -replace '(\\\\*)\\\"', '$1$1\\\"'\n\
              \x20   $env:KIROKU_AGENT_ID = {ag_ps}\n\
              \x20   {ps_invoke}\n\
              \x20 }}\n\
@@ -1664,7 +1678,7 @@ pub fn emit_docker_sleep_host_helper(
          export PATH=\"$HOME/.local/bin:$HOME/.opencode/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"\n\
          LOCKDIR=\"/tmp/kiroku-docker-sleep-{lock_slug}.lock\"\n\
          mkdir \"$LOCKDIR\" 2>/dev/null || exit 0\n\
-         trap 'rmdir \"$LOCKDIR\" 2>/dev/null || true' EXIT\n\n\
+         trap 'rmdir \"$LOCKDIR\" 2>/dev/null || true' INT TERM EXIT\n\n\
          {body}\n",
         body = if sh_blocks.is_empty() {
             "# (No [[sleep.agents]] configured yet)".to_string()
@@ -1750,9 +1764,13 @@ pub fn emit_docker_sleep_host_helper(
     let crontab_line = format!(
         "{cron_schedule} $HOME/.local/bin/kiroku-docker-sleep.sh >> /tmp/kiroku-docker-sleep.log 2>&1"
     );
-    let windows_install_cmd = format!(
-        "schtasks /Create /SC HOURLY /MO {interval_hours} /TN \"KirokuDockerSleep\" /TR \"powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \\\"%LOCALAPPDATA%\\kiroku\\kiroku-docker-sleep.ps1\\\"\" /F"
-    );
+    let windows_install_cmd = if interval_hours >= 24 {
+        "schtasks /Create /SC DAILY /TN \"KirokuDockerSleep\" /TR \"powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \\\"%LOCALAPPDATA%\\kiroku\\kiroku-docker-sleep.ps1\\\"\" /F".to_string()
+    } else {
+        format!(
+            "schtasks /Create /SC HOURLY /MO {interval_hours} /TN \"KirokuDockerSleep\" /TR \"powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \\\"%LOCALAPPDATA%\\kiroku\\kiroku-docker-sleep.ps1\\\"\" /F"
+        )
+    };
 
     Ok(json!({
         "container": container_name,

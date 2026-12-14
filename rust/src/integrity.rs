@@ -1,26 +1,22 @@
-//! Tamper-evident per-lineage SHA-256 / optional HMAC-SHA256 hash chain, hash-bound forensic
-//! pre-image snapshots (`snapshot_gz`), and 3-stage agent-owned epistemic recovery.
+//! Tamper-evident per-lineage SHA-256 / optional HMAC-SHA256 hash chain (`kiroku-chain-v2`),
+//! hash-bound forensic pre-image snapshots (`snapshot_gz`), and 3-stage agent-owned recovery.
 //!
-//! Design:
-//! - Every semantic memory write through Kiroku (`core_memory`, `episodes`, `chapters`, `facts`,
-//!   `agents`, `amendment_history`) computes a length-prefixed canonical SHA-256 content digest,
-//!   gzip-compresses the row's canonical JSON pre-image (`snapshot_gz`), and appends a chained
-//!   record to `integrity_ledger` under that item's lineage scope (or `"group"`), updating
-//!   `integrity_heads` in SQLite and mirroring the head map to `<data_dir>/.integrity_heads.json`.
-//! - `snapshot_gz` is self-protecting: whenever a forensic diff or deletion tombstone is built,
-//!   Kiroku decompresses `snapshot_gz`, recomputes its canonical digest, and verifies it against
-//!   `ledger.content_sha256` (which is locked into `chain_hash`). Altering or erasing `snapshot_gz`
-//!   to hide what a row used to say immediately fires `snapshot_tampered_or_erased`.
-//! - `raw_index` rows carry an inline `content_sha256` digest (prefixed `"hmac:"` when keyed) so
-//!   out-of-band edits to verbatim transcript history are caught without bloating the semantic ledger.
-//! - Default mode (`sha256`) requires zero setup and immediately detects direct `sqlite3` `UPDATE`,
-//!   `DELETE`, `INSERT`, silent DB rollback, and bitrot.
-//! - Optional keyed mode (`KIROKU_INTEGRITY_KEY`, `KIROKU_INTEGRITY_KEY_FILE`, or `[integrity] key_file`)
-//!   upgrades chain & raw-turn digests to RFC 2104 `HMAC-SHA256` so an attacker with write access to
-//!   `chronicle.db` cannot forge a valid chain without the external key.
-//! - 3-stage recovery (`ALERT` -> `INTEGRITY REVIEW DUE` -> agent calls `acknowledge_integrity`):
-//!   `kiroku verify --reseal` never silently hides an intervention; only the affected lineage itself
-//!   clears its review cue after inspecting the cryptographically verified diff vs. `--reason`.
+//! Security & integrity invariants:
+//! - Length-prefixed canonical encoding with explicit `Option` presence tags (`0x00` vs `0x01`)
+//!   and bit-exact IEEE-754 `f64::to_bits()` encoding (SQL `NULL` and `""` never collide).
+//! - `chain_hash` binds `algo`, `key_fp`, `prev_chain_hash`, `scope`, `item_type`, `item_id`,
+//!   `action`, `content_sha256`, `detail_json`, and `recorded_at`.
+//! - Keyed `HMAC-SHA256` mode strictly forbids downgrades to unkeyed `sha256` on both
+//!   `integrity_ledger` and `raw_index`, and authenticates `.integrity_heads.json` with `anchor_mac`.
+//! - External anchor `.integrity_heads.json` merges monotonically (normal writes never regress
+//!   a scope's `head_seq` backwards to erase rollback alerts).
+//! - Every `integrity_ledger` semantic row carries a gzip-compressed canonical JSON pre-image
+//!   (`snapshot_gz`, decompression capped at 2 MiB) strictly type-checked and hash-verified against
+//!   `ledger.content_sha256` on EVERY verification pass (so silent snapshot erasure fires immediately).
+//! - Agent acknowledgments (`integrity_ack`) are sealed directly inside `integrity_ledger` so
+//!   direct `UPDATE integrity_acks SET ack_seq = 999999` tampering is caught immediately.
+//! - Verification executes inside a single SQLite WAL read snapshot (`SAVEPOINT`) to eliminate
+//!   false positives under concurrent writers.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -40,6 +36,7 @@ pub const GENESIS_PREV_HASH: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
 pub const ALGO_SHA256: &str = "sha256";
 pub const ALGO_HMAC_SHA256: &str = "hmac-sha256";
+const MAX_SNAPSHOT_DECOMPRESSED_BYTES: u64 = 2 * 1024 * 1024;
 
 pub const INTEGRITY_SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS integrity_ledger (
@@ -50,6 +47,7 @@ CREATE TABLE IF NOT EXISTS integrity_ledger (
     action TEXT NOT NULL,
     content_sha256 TEXT NOT NULL,
     algo TEXT NOT NULL DEFAULT 'sha256',
+    key_fp TEXT NOT NULL DEFAULT '',
     prev_chain_hash TEXT NOT NULL,
     chain_hash TEXT NOT NULL,
     recorded_at TEXT NOT NULL,
@@ -90,6 +88,12 @@ pub struct IntegrityHeadRecord {
 struct AnchorFile {
     version: u32,
     heads: BTreeMap<String, IntegrityHeadRecord>,
+    #[serde(default)]
+    raw_index_count: i64,
+    #[serde(default)]
+    anchor_mac: String,
+    #[serde(default)]
+    key_fp: String,
 }
 
 struct LiveSemanticRow {
@@ -107,6 +111,10 @@ enum SnapshotCheck {
 
 pub fn anchor_path(data_dir: &Path) -> PathBuf {
     data_dir.join(".integrity_heads.json")
+}
+
+fn short_hash(s: &str) -> String {
+    s.chars().take(8).collect()
 }
 
 /// SHA-256 lowercase hex digest.
@@ -170,6 +178,16 @@ fn push_field(buf: &mut Vec<u8>, val: &str) {
     buf.extend_from_slice(val.as_bytes());
 }
 
+fn push_opt_field(buf: &mut Vec<u8>, val: Option<&str>) {
+    match val {
+        None => buf.push(0u8),
+        Some(s) => {
+            buf.push(1u8);
+            push_field(buf, s);
+        }
+    }
+}
+
 fn canonical_bytes(fields: &[&str]) -> Vec<u8> {
     let cap: usize = fields.iter().map(|s| s.len() + 8).sum();
     let mut buf = Vec::with_capacity(cap);
@@ -187,14 +205,20 @@ fn compress_snapshot(val: &Value) -> Result<Vec<u8>> {
 }
 
 fn decompress_snapshot(blob: &[u8]) -> Result<Value> {
-    let mut dec = GzDecoder::new(blob);
+    let dec = GzDecoder::new(blob);
+    let mut limited = dec.take(MAX_SNAPSHOT_DECOMPRESSED_BYTES + 1);
     let mut out = Vec::new();
-    dec.read_to_end(&mut out)?;
+    limited.read_to_end(&mut out)?;
+    if out.len() as u64 > MAX_SNAPSHOT_DECOMPRESSED_BYTES {
+        return Err(anyhow!("snapshot_gz exceeds 2 MiB decompression limit"));
+    }
     Ok(serde_json::from_slice(&out)?)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_chain_hash(
     algo: &str,
+    key_fp: &str,
     key: Option<&[u8]>,
     prev_chain_hash: &str,
     scope: &str,
@@ -202,16 +226,20 @@ fn compute_chain_hash(
     item_id: &str,
     action: &str,
     content_sha256: &str,
+    detail_json: &str,
     recorded_at: &str,
 ) -> Result<String> {
     let payload = canonical_bytes(&[
-        "kiroku-chain-v1",
+        "kiroku-chain-v2",
+        algo,
+        key_fp,
         prev_chain_hash,
         scope,
         item_type,
         item_id,
         action,
         content_sha256,
+        detail_json,
         recorded_at,
     ]);
     match algo {
@@ -226,8 +254,29 @@ fn compute_chain_hash(
     }
 }
 
+fn compute_anchor_mac(
+    key: &[u8],
+    heads: &BTreeMap<String, IntegrityHeadRecord>,
+    raw_index_count: i64,
+    kfp: &str,
+) -> String {
+    let mut buf = Vec::new();
+    push_field(&mut buf, "kiroku-anchor-v2");
+    push_field(&mut buf, kfp);
+    push_field(&mut buf, &raw_index_count.to_string());
+    for (scope, rec) in heads {
+        push_field(&mut buf, scope);
+        push_field(&mut buf, &rec.head_seq.to_string());
+        push_field(&mut buf, &rec.head_hash);
+        push_field(&mut buf, &rec.algo);
+        push_field(&mut buf, &rec.key_fp);
+        push_field(&mut buf, &rec.updated_at);
+    }
+    hmac_sha256_hex(key, &buf)
+}
+
 // ---------------------------------------------------------------------------
-// Canonical row digest + snapshot calculators
+// Canonical row digest calculators (explicit NULL vs "" encoding, bit-exact f64)
 // ---------------------------------------------------------------------------
 
 pub fn digest_core_memory(
@@ -239,7 +288,7 @@ pub fn digest_core_memory(
 ) -> String {
     let ver = version.to_string();
     sha256_hex(&canonical_bytes(&[
-        "core_memory",
+        "core_memory:v2",
         scope,
         section,
         content,
@@ -269,30 +318,27 @@ pub fn digest_episode(
     mood: Option<&str>,
     created_at: &str,
 ) -> String {
-    let rec = reconstructed.to_string();
-    let arch = archived.to_string();
-    let pin = pinned.to_string();
-    sha256_hex(&canonical_bytes(&[
-        "episode",
-        id,
-        occurred_at,
-        local_date,
-        title,
-        narrative,
-        author_agent,
-        visibility,
-        category,
-        &rec,
-        &arch,
-        &pin,
-        thread_id.unwrap_or(""),
-        tags_json,
-        people_json,
-        projects_json,
-        significance,
-        mood.unwrap_or(""),
-        created_at,
-    ]))
+    let mut buf = Vec::with_capacity(title.len() + narrative.len() + 256);
+    push_field(&mut buf, "episode:v2");
+    push_field(&mut buf, id);
+    push_field(&mut buf, occurred_at);
+    push_field(&mut buf, local_date);
+    push_field(&mut buf, title);
+    push_field(&mut buf, narrative);
+    push_field(&mut buf, author_agent);
+    push_field(&mut buf, visibility);
+    push_field(&mut buf, category);
+    push_field(&mut buf, &reconstructed.to_string());
+    push_field(&mut buf, &archived.to_string());
+    push_field(&mut buf, &pinned.to_string());
+    push_opt_field(&mut buf, thread_id);
+    push_field(&mut buf, tags_json);
+    push_field(&mut buf, people_json);
+    push_field(&mut buf, projects_json);
+    push_field(&mut buf, significance);
+    push_opt_field(&mut buf, mood);
+    push_field(&mut buf, created_at);
+    sha256_hex(&buf)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -312,7 +358,7 @@ pub fn digest_chapter(
 ) -> String {
     let arch = archived.to_string();
     sha256_hex(&canonical_bytes(&[
-        "chapter",
+        "chapter:v2",
         id,
         level,
         start_date,
@@ -344,23 +390,23 @@ pub fn digest_fact(
     source_episode_id: Option<&str>,
     notes: &str,
 ) -> String {
-    let conf = format!("{confidence:.6}");
-    sha256_hex(&canonical_bytes(&[
-        "fact",
-        id,
-        subject,
-        predicate,
-        object,
-        scope,
-        author_agent,
-        &conf,
-        valid_from,
-        valid_to.unwrap_or(""),
-        recorded_at,
-        superseded_by.unwrap_or(""),
-        source_episode_id.unwrap_or(""),
-        notes,
-    ]))
+    let conf_bits = format!("{:016x}", confidence.to_bits());
+    let mut buf = Vec::with_capacity(subject.len() + predicate.len() + object.len() + 256);
+    push_field(&mut buf, "fact:v2");
+    push_field(&mut buf, id);
+    push_field(&mut buf, subject);
+    push_field(&mut buf, predicate);
+    push_field(&mut buf, object);
+    push_field(&mut buf, scope);
+    push_field(&mut buf, author_agent);
+    push_field(&mut buf, &conf_bits);
+    push_field(&mut buf, valid_from);
+    push_opt_field(&mut buf, valid_to);
+    push_field(&mut buf, recorded_at);
+    push_opt_field(&mut buf, superseded_by);
+    push_opt_field(&mut buf, source_episode_id);
+    push_field(&mut buf, notes);
+    sha256_hex(&buf)
 }
 
 pub fn digest_agent(
@@ -373,7 +419,7 @@ pub fn digest_agent(
     updated_at: &str,
 ) -> String {
     sha256_hex(&canonical_bytes(&[
-        "agent",
+        "agent:v2",
         agent_id,
         display_name,
         model_family,
@@ -400,7 +446,7 @@ pub fn digest_amendment(
     let ids = id.to_string();
     let pin = previous_pinned.to_string();
     sha256_hex(&canonical_bytes(&[
-        "amendment",
+        "amendment:v2",
         &ids,
         item_type,
         item_id,
@@ -414,90 +460,104 @@ pub fn digest_amendment(
     ]))
 }
 
-/// Recompute the exact canonical digest from a decompressed `snapshot_gz` JSON object so any edit
-/// to `snapshot_gz` in SQLite is detected immediately against `ledger.content_sha256`.
+/// Strictly type-checked canonical digest from a decompressed `snapshot_gz` JSON object.
+/// Rejects wrong-typed or missing fields (never falls back via `unwrap_or`), preventing forged
+/// display fields from passing snapshot verification.
 fn digest_snapshot_json(v: &Value) -> Option<String> {
-    let it = v.get("item_type")?.as_str()?;
-    let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("");
-    let opt_s = |k: &str| v.get(k).and_then(Value::as_str);
-    let i = |k: &str| v.get(k).and_then(Value::as_i64).unwrap_or(0);
+    let obj = v.as_object()?;
+    let req_s = |k: &str| obj.get(k)?.as_str();
+    let req_i = |k: &str| obj.get(k)?.as_i64();
+    let req_opt_s = |k: &str| -> Option<Option<&str>> {
+        match obj.get(k)? {
+            Value::Null => Some(None),
+            Value::String(s) => Some(Some(s.as_str())),
+            _ => None,
+        }
+    };
+    let it = req_s("item_type")?;
     match it {
         "core_memory" => Some(digest_core_memory(
-            s("scope"),
-            s("section"),
-            s("content"),
-            i("version"),
-            s("updated_at"),
+            req_s("scope")?,
+            req_s("section")?,
+            req_s("content")?,
+            req_i("version")?,
+            req_s("updated_at")?,
         )),
         "episode" => Some(digest_episode(
-            s("id"),
-            s("occurred_at"),
-            s("local_date"),
-            s("title"),
-            s("narrative"),
-            s("author_agent"),
-            s("visibility"),
-            s("category"),
-            i("reconstructed"),
-            i("archived"),
-            i("pinned"),
-            opt_s("thread_id"),
-            s("tags_json"),
-            s("people_json"),
-            s("projects_json"),
-            s("significance"),
-            opt_s("mood"),
-            s("created_at"),
+            req_s("id")?,
+            req_s("occurred_at")?,
+            req_s("local_date")?,
+            req_s("title")?,
+            req_s("narrative")?,
+            req_s("author_agent")?,
+            req_s("visibility")?,
+            req_s("category")?,
+            req_i("reconstructed")?,
+            req_i("archived")?,
+            req_i("pinned")?,
+            req_opt_s("thread_id")?,
+            req_s("tags_json")?,
+            req_s("people_json")?,
+            req_s("projects_json")?,
+            req_s("significance")?,
+            req_opt_s("mood")?,
+            req_s("created_at")?,
         )),
         "chapter" => Some(digest_chapter(
-            s("id"),
-            s("level"),
-            s("start_date"),
-            s("end_date"),
-            s("title"),
-            s("summary"),
-            s("author_agent"),
-            s("written_by"),
-            i("archived"),
-            s("episode_ids_json"),
-            s("tags_json"),
-            s("created_at"),
+            req_s("id")?,
+            req_s("level")?,
+            req_s("start_date")?,
+            req_s("end_date")?,
+            req_s("title")?,
+            req_s("summary")?,
+            req_s("author_agent")?,
+            req_s("written_by")?,
+            req_i("archived")?,
+            req_s("episode_ids_json")?,
+            req_s("tags_json")?,
+            req_s("created_at")?,
         )),
-        "fact" => Some(digest_fact(
-            s("id"),
-            s("subject"),
-            s("predicate"),
-            s("object"),
-            s("scope"),
-            s("author_agent"),
-            v.get("confidence").and_then(Value::as_f64).unwrap_or(1.0),
-            s("valid_from"),
-            opt_s("valid_to"),
-            s("recorded_at"),
-            opt_s("superseded_by"),
-            opt_s("source_episode_id"),
-            s("notes"),
-        )),
+        "fact" => {
+            let conf = match obj.get("confidence_bits").and_then(Value::as_u64) {
+                Some(bits) => f64::from_bits(bits),
+                None => obj.get("confidence")?.as_f64()?,
+            };
+            Some(digest_fact(
+                req_s("id")?,
+                req_s("subject")?,
+                req_s("predicate")?,
+                req_s("object")?,
+                req_s("scope")?,
+                req_s("author_agent")?,
+                conf,
+                req_s("valid_from")?,
+                req_opt_s("valid_to")?,
+                req_s("recorded_at")?,
+                req_opt_s("superseded_by")?,
+                req_opt_s("source_episode_id")?,
+                req_s("notes")?,
+            ))
+        }
         "agent" => Some(digest_agent(
-            s("agent_id"),
-            s("display_name"),
-            s("model_family"),
-            s("harness"),
-            s("voice_summary"),
-            s("created_at"),
-            s("updated_at"),
+            req_s("agent_id")?,
+            req_s("display_name")?,
+            req_s("model_family")?,
+            req_s("harness")?,
+            req_s("voice_summary")?,
+            req_s("created_at")?,
+            req_s("updated_at")?,
         )),
         "amendment" => Some(digest_amendment(
-            i("id"),
-            s("target_item_type"),
-            s("item_id"),
-            s("author_agent"),
-            s("previous_title"),
-            s("previous_body"),
-            s("previous_tags_json"),
-            i("previous_pinned"),
-            s("reason"),
-            s("amended_at"),
+            req_i("id")?,
+            req_s("target_item_type")?,
+            req_s("item_id")?,
+            req_s("author_agent")?,
+            req_s("previous_title")?,
+            req_s("previous_body")?,
+            req_s("previous_tags_json")?,
+            req_i("previous_pinned")?,
+            req_s("reason")?,
+            req_s("amended_at")?,
         )),
         _ => None,
     }
@@ -522,36 +582,72 @@ fn clip_str(s: &str, max_chars: usize) -> String {
         s.to_string()
     } else {
         let cut: String = s.chars().take(max_chars).collect();
-        format!("{cut}…[+{more} chars]", more = cnt - max_chars)
+        format!("{cut}…[+{}c]", cnt - max_chars)
     }
+}
+
+/// Center a bounded excerpt around the first differing character between `before` and `after`,
+/// so edits deep inside long narratives (even same-length edits past char 360) are always shown!
+fn diff_window_pair(before: &str, after: &str, window: usize) -> (String, String) {
+    let bc: Vec<char> = before.chars().collect();
+    let ac: Vec<char> = after.chars().collect();
+    if bc.len() <= window && ac.len() <= window {
+        return (before.to_string(), after.to_string());
+    }
+    let mut first_diff = 0usize;
+    let min_len = bc.len().min(ac.len());
+    while first_diff < min_len && bc[first_diff] == ac[first_diff] {
+        first_diff += 1;
+    }
+    let lead = (window / 4).min(40);
+    let start = first_diff.saturating_sub(lead);
+    let slice_fmt = |chars: &[char]| -> String {
+        let end = (start + window).min(chars.len());
+        let mid: String = chars[start..end].iter().collect();
+        let pre = if start > 0 {
+            format!("…[@{start}]")
+        } else {
+            String::new()
+        };
+        let post = if end < chars.len() {
+            format!("…[+{}c]", chars.len() - end)
+        } else {
+            String::new()
+        };
+        format!("{pre}{mid}{post}")
+    };
+    (slice_fmt(&bc), slice_fmt(&ac))
 }
 
 fn val_as_display(v: Option<&Value>) -> String {
     match v {
-        None | Some(Value::Null) => String::new(),
+        None | Some(Value::Null) => "<NULL>".to_string(),
         Some(Value::String(s)) => s.clone(),
         Some(other) => other.to_string(),
     }
 }
 
 /// Compute a crisp, bounded forensic diff between two canonical row snapshots.
-fn compute_snapshot_diff(before: &Value, after: &Value) -> Value {
+fn compute_snapshot_diff(before: &Value, after: &Value, field_window: usize) -> Value {
     let it = before
         .get("item_type")
         .or_else(|| after.get("item_type"))
         .and_then(Value::as_str)
         .unwrap_or("");
     let fields: &[&str] = match it {
-        "core_memory" => &["content", "version", "updated_at"],
+        "core_memory" => &["scope", "section", "content", "version", "updated_at"],
         "episode" => &[
             "title",
             "narrative",
+            "author_agent",
             "visibility",
             "category",
             "reconstructed",
             "archived",
             "pinned",
+            "thread_id",
             "occurred_at",
+            "local_date",
             "tags_json",
             "people_json",
             "projects_json",
@@ -562,6 +658,7 @@ fn compute_snapshot_diff(before: &Value, after: &Value) -> Value {
         "chapter" => &[
             "title",
             "summary",
+            "author_agent",
             "level",
             "start_date",
             "end_date",
@@ -575,10 +672,13 @@ fn compute_snapshot_diff(before: &Value, after: &Value) -> Value {
             "subject",
             "predicate",
             "object",
+            "scope",
+            "author_agent",
             "confidence",
             "valid_from",
             "valid_to",
             "superseded_by",
+            "source_episode_id",
             "notes",
             "recorded_at",
         ],
@@ -587,9 +687,13 @@ fn compute_snapshot_diff(before: &Value, after: &Value) -> Value {
             "model_family",
             "harness",
             "voice_summary",
+            "created_at",
             "updated_at",
         ],
         "amendment" => &[
+            "target_item_type",
+            "item_id",
+            "author_agent",
             "previous_title",
             "previous_body",
             "previous_tags_json",
@@ -607,24 +711,25 @@ fn compute_snapshot_diff(before: &Value, after: &Value) -> Value {
     let mut ts_changed = false;
 
     for &f in fields {
-        let b_str = val_as_display(before.get(f));
-        let a_str = val_as_display(after.get(f));
-        if b_str != a_str {
+        let bv = before.get(f);
+        let av = after.get(f);
+        if bv != av {
             if ts_fields.contains(&f) {
                 ts_changed = true;
             } else {
                 content_changed = true;
             }
+            let b_str = val_as_display(bv);
+            let a_str = val_as_display(av);
             let b_len = b_str.chars().count();
             let a_len = a_str.chars().count();
             let delta = a_len as i64 - b_len as i64;
-            summary_parts.push(format!("{f} ({delta:+} chars)"));
+            let (b_win, a_win) = diff_window_pair(&b_str, &a_str, field_window);
+            summary_parts.push(format!("{f} ({delta:+}c)"));
             changed.push(json!({
                 "field": f,
-                "before": clip_str(&b_str, 360),
-                "after": clip_str(&a_str, 360),
-                "before_chars": b_len,
-                "after_chars": a_len,
+                "before": b_win,
+                "after": a_win,
                 "delta_chars": delta,
             }));
         }
@@ -632,12 +737,12 @@ fn compute_snapshot_diff(before: &Value, after: &Value) -> Value {
 
     let timestamp_unchanged = content_changed && !ts_changed;
     let mut summary = if summary_parts.is_empty() {
-        "metadata changed".to_string()
+        "canonical metadata changed".to_string()
     } else {
         summary_parts.join(", ")
     };
     if timestamp_unchanged {
-        summary.push_str(" [timestamp unchanged — covert DB edit fingerprint]");
+        summary.push_str(" [timestamp unchanged]");
     }
 
     json!({
@@ -647,7 +752,7 @@ fn compute_snapshot_diff(before: &Value, after: &Value) -> Value {
     })
 }
 
-fn extract_tombstone(snap: &Value) -> Value {
+fn extract_tombstone(snap: &Value, max_excerpt: usize) -> Value {
     let it = snap.get("item_type").and_then(Value::as_str).unwrap_or("");
     let s = |k: &str| snap.get(k).and_then(Value::as_str).unwrap_or("");
     match it {
@@ -655,45 +760,45 @@ fn extract_tombstone(snap: &Value) -> Value {
             "section": s("section"),
             "version": snap.get("version").and_then(Value::as_i64).unwrap_or(0),
             "updated_at": s("updated_at"),
-            "excerpt": clip_str(s("content"), 420),
+            "excerpt": clip_str(s("content"), max_excerpt),
         }),
         "episode" => json!({
             "title": s("title"),
             "occurred_at": s("occurred_at"),
             "category": s("category"),
             "visibility": s("visibility"),
-            "excerpt": clip_str(s("narrative"), 420),
+            "excerpt": clip_str(s("narrative"), max_excerpt),
         }),
         "chapter" => json!({
             "level": s("level"),
             "title": s("title"),
             "span": format!("{}..{}", s("start_date"), s("end_date")),
-            "excerpt": clip_str(s("summary"), 420),
+            "excerpt": clip_str(s("summary"), max_excerpt),
         }),
         "fact" => json!({
             "subject": s("subject"),
             "predicate": s("predicate"),
-            "object": clip_str(s("object"), 320),
+            "object": clip_str(s("object"), max_excerpt),
             "valid_from": s("valid_from"),
             "valid_to": snap.get("valid_to"),
         }),
         "agent" => json!({
             "agent_id": s("agent_id"),
             "display_name": s("display_name"),
-            "voice_summary": clip_str(s("voice_summary"), 320),
+            "voice_summary": clip_str(s("voice_summary"), max_excerpt),
         }),
         "amendment" => json!({
             "target_item_type": s("target_item_type"),
             "item_id": s("item_id"),
             "reason": s("reason"),
             "previous_title": s("previous_title"),
-            "excerpt": clip_str(s("previous_body"), 320),
+            "excerpt": clip_str(s("previous_body"), max_excerpt),
         }),
         _ => json!({}),
     }
 }
 
-/// Digest stored inline on `raw_index.content_sha256` (`hmac:<hex>` when keyed, `<hex>` otherwise).
+/// Digest stored inline on `raw_index.content_sha256` (`hmac:<key_fp>:<hex>` when keyed, `<hex>` otherwise).
 #[allow(clippy::too_many_arguments)]
 pub fn digest_raw_turn(
     key: Option<&[u8]>,
@@ -710,7 +815,7 @@ pub fn digest_raw_turn(
 ) -> String {
     let step = step_index.to_string();
     let payload = canonical_bytes(&[
-        "raw_index",
+        "raw_index:v2",
         id,
         conversation_id,
         &step,
@@ -723,7 +828,10 @@ pub fn digest_raw_turn(
         content,
     ]);
     match key {
-        Some(k) if !k.is_empty() => format!("hmac:{}", hmac_sha256_hex(k, &payload)),
+        Some(k) if !k.is_empty() => {
+            let fp = key_fingerprint(Some(k));
+            format!("hmac:{fp}:{}", hmac_sha256_hex(k, &payload))
+        }
         _ => sha256_hex(&payload),
     }
 }
@@ -748,7 +856,7 @@ fn verify_raw_turn_stored_digest(
     }
     let step = step_index.to_string();
     let payload = canonical_bytes(&[
-        "raw_index",
+        "raw_index:v2",
         id,
         conversation_id,
         &step,
@@ -760,14 +868,49 @@ fn verify_raw_turn_stored_digest(
         workspace,
         content,
     ]);
-    if let Some(expected_hex) = stored.strip_prefix("hmac:") {
+    let has_key = key.map(|k| !k.is_empty()).unwrap_or(false);
+    if let Some(rest) = stored.strip_prefix("hmac:") {
         let Some(k) = key.filter(|b| !b.is_empty()) else {
             return Err("hmac_key_missing");
         };
+        let (stored_fp, expected_hex) = match rest.split_once(':') {
+            Some((fp, hex)) => (Some(fp), hex),
+            None => (None, rest),
+        };
+        if let Some(fp) = stored_fp
+            && fp != key_fingerprint(Some(k))
+        {
+            return Err("hmac_key_mismatch");
+        }
         Ok(hmac_sha256_hex(k, &payload) == expected_hex)
     } else {
+        // Strict anti-downgrade: when an HMAC key is configured, unprefixed sha256 raw_index digests are rejected!
+        if has_key {
+            return Err("algo_downgrade_detected");
+        }
         Ok(sha256_hex(&payload) == stored)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Pre-write tamper guard (prevents amend/supersede/retire from laundering tampered rows!)
+// ---------------------------------------------------------------------------
+
+pub fn assert_item_unmodified_before_write(
+    conn: &Connection,
+    key: Option<&[u8]>,
+    item_type: &str,
+    item_id: &str,
+) -> Result<()> {
+    let (status, warn) = verify_single_item(conn, key, item_type, item_id)?;
+    if status == "verified" || status == "missing" {
+        return Ok(());
+    }
+    let msg = warn
+        .unwrap_or_else(|| format!("{item_type} `{item_id}` failed integrity check ({status})"));
+    Err(anyhow!(
+        "Refusing to overwrite tampered/unsealed {item_type} `{item_id}` ({status}): {msg}. Inspect via `kiroku_pending(action=\"integrity\")` or `kiroku verify`, then restore or reseal explicitly."
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -787,19 +930,48 @@ pub fn append_ledger_entry_with_snapshot(
     snapshot: Option<&Value>,
     detail_json: &str,
 ) -> Result<IntegrityHeadRecord> {
-    let prev_hash: String = conn
+    let tail: Option<(i64, String)> = conn
         .query_row(
-            "SELECT chain_hash FROM integrity_ledger WHERE scope = ?1 ORDER BY seq DESC LIMIT 1",
+            "SELECT seq, chain_hash FROM integrity_ledger WHERE scope = ?1 ORDER BY seq DESC LIMIT 1",
             params![scope],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .optional()?
+        .optional()?;
+    let recorded_head: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT head_seq, head_hash FROM integrity_heads WHERE scope = ?1",
+            params![scope],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+
+    // Verify ledger tail agrees with integrity_heads BEFORE appending so a normal write
+    // never silently launders a truncated or tampered ledger!
+    match (&tail, &recorded_head) {
+        (Some((tseq, thash)), Some((hseq, hhash))) if tseq != hseq || thash != hhash => {
+            return Err(anyhow!(
+                "Integrity head mismatch for scope `{scope}` (ledger tail {tseq}/{} vs integrity_heads {hseq}/{}). Refusing to append over damaged ledger — run `kiroku verify`.",
+                short_hash(thash),
+                short_hash(hhash),
+            ));
+        }
+        (None, Some((hseq, _))) => {
+            return Err(anyhow!(
+                "Integrity ledger wiped for scope `{scope}` (integrity_heads expects seq {hseq}). Refusing to append — run `kiroku verify`."
+            ));
+        }
+        _ => {}
+    }
+
+    let prev_hash = tail
+        .map(|(_, h)| h)
         .unwrap_or_else(|| GENESIS_PREV_HASH.to_string());
 
     let algo = active_algo(key);
     let kfp = key_fingerprint(key);
     let chain_hash = compute_chain_hash(
         algo,
+        &kfp,
         key,
         &prev_hash,
         scope,
@@ -807,6 +979,7 @@ pub fn append_ledger_entry_with_snapshot(
         item_id,
         action,
         content_sha256,
+        detail_json,
         recorded_at,
     )?;
 
@@ -816,8 +989,8 @@ pub fn append_ledger_entry_with_snapshot(
     };
 
     conn.execute(
-        "INSERT INTO integrity_ledger(scope, item_type, item_id, action, content_sha256, algo, prev_chain_hash, chain_hash, recorded_at, snapshot_gz, detail_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        "INSERT INTO integrity_ledger(scope, item_type, item_id, action, content_sha256, algo, key_fp, prev_chain_hash, chain_hash, recorded_at, snapshot_gz, detail_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             scope,
             item_type,
@@ -825,6 +998,7 @@ pub fn append_ledger_entry_with_snapshot(
             action,
             content_sha256,
             algo,
+            kfp,
             prev_hash,
             chain_hash,
             recorded_at,
@@ -1119,6 +1293,7 @@ pub fn seal_fact_by_id(
                     "scope": scope,
                     "author_agent": author,
                     "confidence": confidence,
+                    "confidence_bits": confidence.to_bits(),
                     "valid_from": valid_from,
                     "valid_to": valid_to,
                     "recorded_at": rec_at,
@@ -1279,7 +1454,7 @@ pub fn seal_amendment_by_id(
 }
 
 // ---------------------------------------------------------------------------
-// External anchor file (<data_dir>/.integrity_heads.json)
+// Monotonic, MAC-authenticated external anchor (<data_dir>/.integrity_heads.json)
 // ---------------------------------------------------------------------------
 
 pub fn read_db_heads(conn: &Connection) -> Result<BTreeMap<String, IntegrityHeadRecord>> {
@@ -1306,11 +1481,90 @@ pub fn read_db_heads(conn: &Connection) -> Result<BTreeMap<String, IntegrityHead
     Ok(out)
 }
 
-pub fn sync_anchor_file(conn: &Connection, data_dir: &Path) -> Result<()> {
-    let heads = read_db_heads(conn)?;
-    let doc = AnchorFile { version: 1, heads };
+/// Write `.integrity_heads.json`. When `allow_reset == false` (normal writes), merges monotonically
+/// so a rolled-back or tampered DB can NEVER regress an existing anchor seq or overwrite a divergent
+/// history! Only explicit `reseal` or `restore` passes `allow_reset = true`.
+pub fn sync_anchor_file(
+    conn: &Connection,
+    data_dir: &Path,
+    key: Option<&[u8]>,
+    allow_reset: bool,
+) -> Result<()> {
+    let db_heads = read_db_heads(conn)?;
+    let db_raw_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM raw_index", [], |r| r.get(0))
+        .unwrap_or(0);
+    let kfp = key_fingerprint(key);
+    let (merged, merged_raw_count) = if allow_reset {
+        (db_heads, db_raw_count)
+    } else {
+        let existing_anchor = load_anchor_file(data_dir);
+        if let (Some(anc), Some(k)) = (existing_anchor.as_ref(), key.filter(|k| !k.is_empty())) {
+            let expected_mac = compute_anchor_mac(k, &anc.heads, anc.raw_index_count, &kfp);
+            if (!anc.heads.is_empty() || anc.raw_index_count > 0)
+                && (anc.anchor_mac.is_empty() || anc.anchor_mac != expected_mac)
+            {
+                // Existing anchor failed HMAC auth — refuse to overwrite/re-sign on normal write!
+                return Ok(());
+            }
+        }
+        let prev_raw_count = existing_anchor
+            .as_ref()
+            .map(|a| a.raw_index_count)
+            .unwrap_or(0);
+        let mut out = existing_anchor.map(|a| a.heads).unwrap_or_default();
+        for (scope, db_rec) in db_heads {
+            match out.get(&scope) {
+                Some(existing) if db_rec.head_seq < existing.head_seq => {
+                    // Never regress anchor backwards — preserves rollback alert!
+                }
+                Some(existing)
+                    if db_rec.head_seq == existing.head_seq
+                        && db_rec.head_hash != existing.head_hash =>
+                {
+                    // Never overwrite a hash conflict at the same seq!
+                }
+                Some(existing) => {
+                    // Only advance forward if the DB ledger actually contains the anchor's seq/hash!
+                    let chain_contains_anchor: bool = conn
+                        .query_row(
+                            "SELECT 1 FROM integrity_ledger WHERE scope = ?1 AND seq = ?2 AND chain_hash = ?3",
+                            params![scope, existing.head_seq, existing.head_hash],
+                            |_| Ok(true),
+                        )
+                        .optional()
+                        .unwrap_or(None)
+                        .unwrap_or(false);
+                    if chain_contains_anchor {
+                        out.insert(scope, db_rec);
+                    }
+                    // Otherwise keep the existing anchor untouched so the fork/tamper stays loudly visible!
+                }
+                None => {
+                    out.insert(scope, db_rec);
+                }
+            }
+        }
+        (out, prev_raw_count.max(db_raw_count))
+    };
+
+    let mac = match key {
+        Some(k) if !k.is_empty() => compute_anchor_mac(k, &merged, merged_raw_count, &kfp),
+        _ => String::new(),
+    };
+    let doc = AnchorFile {
+        version: 2,
+        heads: merged,
+        raw_index_count: merged_raw_count,
+        anchor_mac: mac,
+        key_fp: kfp,
+    };
     let path = anchor_path(data_dir);
-    let tmp = data_dir.join(format!(".integrity_heads.tmp.{}", std::process::id()));
+    let tmp = data_dir.join(format!(
+        ".integrity_heads.tmp.{}.{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
     let body = serde_json::to_string_pretty(&doc)?;
     fs::write(&tmp, body).with_context(|| format!("write {}", tmp.display()))?;
     #[cfg(unix)]
@@ -1328,7 +1582,7 @@ fn load_anchor_file(data_dir: &Path) -> Option<AnchorFile> {
 }
 
 // ---------------------------------------------------------------------------
-// Live semantic snapshot loader, genesis seal, v2->v3 backfill & reseal
+// Live semantic snapshot loader, genesis seal & explicit reseal
 // ---------------------------------------------------------------------------
 
 fn snapshot_live_semantic_items(
@@ -1569,6 +1823,7 @@ fn snapshot_live_semantic_items(
                 "scope": scope,
                 "author_agent": author,
                 "confidence": confidence,
+                "confidence_bits": confidence.to_bits(),
                 "valid_from": valid_from,
                 "valid_to": valid_to,
                 "recorded_at": rec_at,
@@ -1703,36 +1958,38 @@ fn snapshot_live_semantic_items(
     Ok(items)
 }
 
-/// Idempotently seal all currently unsealed semantic rows (with `snapshot_gz`) and `raw_index` rows.
-pub fn genesis_seal_unsealed(
+/// First-time v1 -> v2 genesis seal. Refuses to launder forged rows if `integrity_ledger`,
+/// `integrity_heads`, `.integrity_heads.json`, or a v2+ `schema_migrations` record already exists
+/// (blocking the `PRAGMA user_version = 1` replay attack!).
+pub fn genesis_seal_v1_upgrade(
     conn: &Connection,
+    data_dir: &Path,
     key: Option<&[u8]>,
     recorded_at: &str,
 ) -> Result<(usize, usize)> {
-    let mut existing: HashMap<(String, String), String> = HashMap::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT item_type, item_id, content_sha256 FROM integrity_ledger ORDER BY seq ASC",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?;
-        for r in rows {
-            let (it, iid, digest) = r?;
-            existing.insert((it, iid), digest);
-        }
+    let existing_ledger: i64 =
+        conn.query_row("SELECT COUNT(*) FROM integrity_ledger", [], |r| r.get(0))?;
+    let existing_heads: i64 =
+        conn.query_row("SELECT COUNT(*) FROM integrity_heads", [], |r| r.get(0))?;
+    let existing_v2_mig: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM schema_migrations WHERE version >= 2",
+        [],
+        |r| r.get(0),
+    )?;
+    let anchor_exists = anchor_path(data_dir).is_file()
+        && load_anchor_file(data_dir)
+            .map(|a| !a.heads.is_empty())
+            .unwrap_or(true);
+
+    if existing_ledger > 0 || existing_heads > 0 || existing_v2_mig > 0 || anchor_exists {
+        return Err(anyhow!(
+            "Refusing to run genesis_seal migration: integrity metadata already exists (ledger={existing_ledger}, heads={existing_heads}, v2_mig={existing_v2_mig}, anchor={anchor_exists}). Possible PRAGMA user_version downgrade attack! Inspect with `kiroku verify` or restore from backups/pre-migration/."
+        ));
     }
 
     let mut semantic_sealed = 0usize;
     let live = snapshot_live_semantic_items(conn, None)?;
     for row in live {
-        if existing.contains_key(&(row.item_type.clone(), row.item_id.clone())) {
-            continue;
-        }
         append_ledger_entry_with_snapshot(
             conn,
             key,
@@ -1788,81 +2045,29 @@ pub fn genesis_seal_unsealed(
     Ok((semantic_sealed, raw_sealed))
 }
 
-/// Non-destructive v2 -> v3 backfill: attach `snapshot_gz` to existing latest ledger rows whose
-/// `snapshot_gz IS NULL` and whose live row still matches `content_sha256`.
-pub fn backfill_missing_snapshots(conn: &Connection) -> Result<usize> {
-    let mut latest_null: HashMap<(String, String), (i64, String)> = HashMap::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT l.seq, l.item_type, l.item_id, l.content_sha256
-             FROM integrity_ledger l
-             JOIN (SELECT item_type, item_id, MAX(seq) AS max_seq FROM integrity_ledger GROUP BY item_type, item_id) m
-               ON l.item_type = m.item_type AND l.item_id = m.item_id AND l.seq = m.max_seq
-             WHERE l.snapshot_gz IS NULL AND l.action != 'manual_reseal_deleted'",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        })?;
-        for r in rows {
-            let (seq, it, iid, sha) = r?;
-            latest_null.insert((it, iid), (seq, sha));
-        }
-    }
-    if latest_null.is_empty() {
-        return Ok(0);
-    }
-    let live = snapshot_live_semantic_items(conn, None)?;
-    let mut upd = conn.prepare("UPDATE integrity_ledger SET snapshot_gz = ?1 WHERE seq = ?2")?;
-    let mut count = 0usize;
-    for row in live {
-        if let Some((seq, expected_sha)) = latest_null.get(&(row.item_type, row.item_id))
-            && expected_sha == &row.digest
-        {
-            let gz = compress_snapshot(&row.snapshot)?;
-            upd.execute(params![gz, seq])?;
-            count += 1;
-        }
-    }
-    Ok(count)
-}
-
 // ---------------------------------------------------------------------------
-// Agent-owned acknowledgment watermarks (`integrity_acks`)
+// Chain-sealed agent acknowledgment (`integrity_ack`)
 // ---------------------------------------------------------------------------
-
-pub fn get_agent_ack_seq(conn: &Connection, agent_id: &str) -> i64 {
-    conn.query_row(
-        "SELECT ack_seq FROM integrity_acks WHERE agent_id = ?1",
-        params![agent_id],
-        |r| r.get(0),
-    )
-    .optional()
-    .ok()
-    .flatten()
-    .unwrap_or(0)
-}
 
 pub fn acknowledge_integrity(
-    conn: &Connection,
+    conn: &mut Connection,
+    data_dir: &Path,
+    key: Option<&[u8]>,
     agent_id: &str,
     up_to_seq: Option<i64>,
     note: &str,
     ack_at: &str,
 ) -> Result<Value> {
-    let max_reseal_seq: i64 = conn
+    let tx = conn.transaction()?;
+    let max_reseal_seq: i64 = tx
         .query_row(
             "SELECT COALESCE(MAX(seq), 0) FROM integrity_ledger
-             WHERE scope IN (?1, 'group') AND action IN ('manual_reseal', 'manual_reseal_deleted')",
+             WHERE scope IN (?1, 'group') AND action IN ('manual_reseal', 'manual_reseal_deleted', 'manual_chain_rebuild')",
             params![agent_id],
             |r| r.get(0),
         )
         .unwrap_or(0);
-    let max_ledger_seq: i64 = conn
+    let max_ledger_seq: i64 = tx
         .query_row(
             "SELECT COALESCE(MAX(seq), 0) FROM integrity_ledger",
             [],
@@ -1881,7 +2086,32 @@ pub fn acknowledge_integrity(
         None => max_reseal_seq,
     };
 
-    conn.execute(
+    let detail = json!({
+        "ack_seq": target_seq,
+        "note": note.trim(),
+    });
+    let detail_str = serde_json::to_string(&detail)?;
+    let ack_sha = sha256_hex(&canonical_bytes(&[
+        "integrity_ack:v2",
+        agent_id,
+        &target_seq.to_string(),
+        note.trim(),
+        ack_at,
+    ]));
+    append_ledger_entry_with_snapshot(
+        &tx,
+        key,
+        agent_id,
+        "ledger_checkpoint",
+        "integrity_ack",
+        "integrity_ack",
+        &ack_sha,
+        ack_at,
+        None,
+        &detail_str,
+    )?;
+
+    tx.execute(
         "INSERT INTO integrity_acks(agent_id, ack_seq, ack_at, note)
          VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(agent_id) DO UPDATE SET
@@ -1890,7 +2120,16 @@ pub fn acknowledge_integrity(
            note = CASE WHEN excluded.note != '' THEN excluded.note ELSE integrity_acks.note END",
         params![agent_id, target_seq, ack_at, note.trim()],
     )?;
-    let stored = get_agent_ack_seq(conn, agent_id);
+    let stored: i64 = tx
+        .query_row(
+            "SELECT ack_seq FROM integrity_acks WHERE agent_id = ?1",
+            params![agent_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(target_seq);
+    tx.commit()?;
+    let _ = sync_anchor_file(conn, data_dir, key, false);
+
     Ok(json!({
         "acknowledged": true,
         "agent_id": agent_id,
@@ -1902,7 +2141,7 @@ pub fn acknowledge_integrity(
 }
 
 // ---------------------------------------------------------------------------
-// Verification (fast scope check for boot, full check for doctor/CLI, single-item for read)
+// Verification inside atomic WAL MVCC read snapshot (`SAVEPOINT`)
 // ---------------------------------------------------------------------------
 
 pub fn verify_integrity(
@@ -1923,6 +2162,22 @@ pub fn verify_integrity_for_agent(
     include_raw: bool,
     ack_agent: Option<&str>,
 ) -> Result<Value> {
+    // Hold a single SQLite WAL read snapshot across ALL SELECTs so concurrent writers
+    // never produce mid-commit false positives!
+    conn.execute_batch("SAVEPOINT kiroku_verify_snap")?;
+    let result = verify_integrity_inner(conn, data_dir, key, scopes_filter, include_raw, ack_agent);
+    let _ = conn.execute_batch("RELEASE SAVEPOINT kiroku_verify_snap");
+    result
+}
+
+fn verify_integrity_inner(
+    conn: &Connection,
+    data_dir: &Path,
+    key: Option<&[u8]>,
+    scopes_filter: Option<&BTreeSet<String>>,
+    include_raw: bool,
+    ack_agent: Option<&str>,
+) -> Result<Value> {
     let mut anomalies: Vec<Value> = Vec::new();
     let mut reseal_count = 0usize;
     let mut unreviewed_reseal_count = 0usize;
@@ -1931,17 +2186,24 @@ pub fn verify_integrity_for_agent(
     let mut ledger_entries_checked = 0usize;
     let mut live_items_checked = 0usize;
     let mut raw_turns_checked = 0usize;
+    let mut snapshots_checked = 0usize;
 
-    let ack_seq = ack_agent.map(|a| get_agent_ack_seq(conn, a)).unwrap_or(0);
+    let has_key = key.map(|k| !k.is_empty()).unwrap_or(false);
+    let active_kfp = key_fingerprint(key);
 
     // 1. Walk ledger chains grouped by scope
-    let mut expected_live: HashMap<(String, String, String), String> = HashMap::new();
-    let mut computed_heads: BTreeMap<String, (i64, String, String)> = BTreeMap::new();
+    //    Also track chain-verified `ack_seq` per agent and latest `snapshot_gz` per live item!
+    let mut expected_live: HashMap<(String, String, String), (String, Option<Vec<u8>>)> =
+        HashMap::new();
+    let mut computed_heads: BTreeMap<String, (i64, String, String, String)> = BTreeMap::new();
     let mut scope_prev: HashMap<String, String> = HashMap::new();
+    let mut scope_seen_hmac: HashMap<String, bool> = HashMap::new();
+    let mut chain_ack_seq: HashMap<String, i64> = HashMap::new();
+    let mut reseal_events_for_ack: Vec<(i64, String)> = Vec::new();
 
     {
         let mut stmt = conn.prepare(
-            "SELECT seq, scope, item_type, item_id, action, content_sha256, algo, prev_chain_hash, chain_hash, recorded_at, detail_json
+            "SELECT seq, scope, item_type, item_id, action, content_sha256, algo, key_fp, prev_chain_hash, chain_hash, recorded_at, snapshot_gz, detail_json
              FROM integrity_ledger ORDER BY seq ASC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -1953,10 +2215,12 @@ pub fn verify_integrity_for_agent(
                 r.get::<_, String>(4)?,
                 r.get::<_, String>(5)?,
                 r.get::<_, String>(6)?,
-                r.get::<_, String>(7)?,
+                r.get::<_, String>(7).unwrap_or_default(),
                 r.get::<_, String>(8)?,
                 r.get::<_, String>(9)?,
-                r.get::<_, String>(10).unwrap_or_default(),
+                r.get::<_, String>(10)?,
+                r.get::<_, Option<Vec<u8>>>(11)?,
+                r.get::<_, String>(12).unwrap_or_default(),
             ))
         })?;
         for r in rows {
@@ -1968,9 +2232,11 @@ pub fn verify_integrity_for_agent(
                 action,
                 content_sha,
                 algo,
+                row_kfp,
                 prev_hash,
                 stored_chain,
                 rec_at,
+                snap_gz,
                 detail_json,
             ) = r?;
             if let Some(filter) = scopes_filter
@@ -1979,7 +2245,36 @@ pub fn verify_integrity_for_agent(
                 continue;
             }
             ledger_entries_checked += 1;
-            if action == "manual_reseal" || action == "manual_reseal_deleted" {
+
+            // Strict anti-downgrade: once HMAC appears in a scope, plain sha256 is forbidden;
+            // and whenever a key is configured, key_fp on HMAC rows must match!
+            if algo == ALGO_HMAC_SHA256 {
+                scope_seen_hmac.insert(scope.clone(), true);
+                if has_key && !row_kfp.is_empty() && row_kfp != active_kfp {
+                    anomalies.push(json!({
+                        "kind": "hmac_key_mismatch",
+                        "scope": scope,
+                        "seq": seq,
+                        "item_type": item_type,
+                        "item_id": item_id,
+                        "detail": "integrity_ledger entry was signed with a different KIROKU_INTEGRITY_KEY",
+                    }));
+                }
+            } else if *scope_seen_hmac.get(&scope).unwrap_or(&false) {
+                anomalies.push(json!({
+                    "kind": "algo_downgrade_detected",
+                    "scope": scope,
+                    "seq": seq,
+                    "item_type": item_type,
+                    "item_id": item_id,
+                    "detail": "integrity_ledger downgraded from hmac-sha256 to unkeyed sha256",
+                }));
+            }
+
+            if action == "manual_reseal"
+                || action == "manual_reseal_deleted"
+                || action == "manual_chain_rebuild"
+            {
                 reseal_count += 1;
                 if seq > latest_reseal_seq {
                     latest_reseal_seq = seq;
@@ -1989,10 +2284,17 @@ pub fn verify_integrity_for_agent(
                         latest_reseal_reason = rsn.to_string();
                     }
                 }
-                if ack_agent.is_some() && seq > ack_seq {
-                    unreviewed_reseal_count += 1;
+                reseal_events_for_ack.push((seq, scope.clone()));
+            } else if action == "integrity_ack"
+                && let Ok(dv) = serde_json::from_str::<Value>(&detail_json)
+                && let Some(aseq) = dv.get("ack_seq").and_then(Value::as_i64)
+            {
+                let cur = chain_ack_seq.entry(scope.clone()).or_insert(0);
+                if aseq > *cur {
+                    *cur = aseq;
                 }
             }
+
             let expected_prev = scope_prev
                 .get(&scope)
                 .map(String::as_str)
@@ -2009,6 +2311,7 @@ pub fn verify_integrity_for_agent(
             }
             match compute_chain_hash(
                 &algo,
+                &row_kfp,
                 key,
                 &prev_hash,
                 &scope,
@@ -2016,6 +2319,7 @@ pub fn verify_integrity_for_agent(
                 &item_id,
                 &action,
                 &content_sha,
+                &detail_json,
                 &rec_at,
             ) {
                 Ok(expected_chain) => {
@@ -2047,12 +2351,66 @@ pub fn verify_integrity_for_agent(
                 }
             }
             scope_prev.insert(scope.clone(), stored_chain.clone());
-            computed_heads.insert(scope.clone(), (seq, stored_chain, algo));
+            computed_heads.insert(scope.clone(), (seq, stored_chain, algo, row_kfp));
 
             if action == "manual_reseal_deleted" {
                 expected_live.remove(&(scope, item_type, item_id));
             } else if item_type != "ledger_checkpoint" {
-                expected_live.insert((scope, item_type, item_id), content_sha);
+                expected_live.insert((scope, item_type, item_id), (content_sha, snap_gz));
+            }
+        }
+    }
+
+    // Strict anti-downgrade: when a key IS configured, every non-empty scope head must be hmac-sha256!
+    if has_key {
+        for (scope, (seq, _, algo, row_kfp)) in &computed_heads {
+            if algo != ALGO_HMAC_SHA256 {
+                anomalies.push(json!({
+                    "kind": "algo_downgrade_detected",
+                    "scope": scope,
+                    "seq": seq,
+                    "detail": format!("KIROKU_INTEGRITY_KEY is configured, but scope `{scope}` ledger head uses unkeyed `{algo}` (possible HMAC downgrade attack — or run `kiroku verify --reseal --force-rebuild-chain` if upgrading an existing unkeyed DB)"),
+                }));
+            } else if row_kfp != &active_kfp {
+                anomalies.push(json!({
+                    "kind": "hmac_key_mismatch",
+                    "scope": scope,
+                    "seq": seq,
+                    "detail": format!("scope `{scope}` ledger head fingerprint `{row_kfp}` does not match configured key `{active_kfp}`"),
+                }));
+            }
+        }
+    }
+
+    // Verify `integrity_acks` table against chain-sealed `integrity_ack` entries (blocks `UPDATE integrity_acks SET ack_seq=999999`!)
+    {
+        let mut stmt = conn.prepare("SELECT agent_id, ack_seq FROM integrity_acks")?;
+        let ack_rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        for r in ack_rows {
+            let (ag, table_ack) = r?;
+            if let Some(filter) = scopes_filter
+                && !filter.contains(&ag)
+            {
+                continue;
+            }
+            let verified_ack = *chain_ack_seq.get(&ag).unwrap_or(&0);
+            if table_ack != verified_ack {
+                anomalies.push(json!({
+                    "kind": "ack_tampered",
+                    "scope": ag,
+                    "detail": format!("integrity_acks table ({table_ack}) disagrees with chain-sealed integrity_ack ({verified_ack}) — possible direct SQLite edit to silence review cues"),
+                }));
+            }
+        }
+    }
+
+    let ack_seq = ack_agent
+        .map(|a| *chain_ack_seq.get(a).unwrap_or(&0))
+        .unwrap_or(0);
+    if ack_agent.is_some() {
+        for (rseq, _) in &reseal_events_for_ack {
+            if *rseq > ack_seq {
+                unreviewed_reseal_count += 1;
             }
         }
     }
@@ -2060,6 +2418,42 @@ pub fn verify_integrity_for_agent(
     // 2. Compare computed ledger heads against `integrity_heads` table and external `.integrity_heads.json`
     let db_heads = read_db_heads(conn)?;
     let anchor = load_anchor_file(data_dir);
+
+    if let Some(ref anc) = anchor
+        && has_key
+        && (!anc.heads.is_empty() || anc.raw_index_count > 0)
+    {
+        let k = key.unwrap();
+        let expected_mac = compute_anchor_mac(k, &anc.heads, anc.raw_index_count, &active_kfp);
+        if anc.anchor_mac.is_empty() || anc.anchor_mac != expected_mac {
+            anomalies.push(json!({
+                "kind": "anchor_mac_mismatch",
+                "scope": "anchor",
+                "detail": ".integrity_heads.json HMAC authentication failed (anchor edited out-of-band or wrong KIROKU_INTEGRITY_KEY)",
+            }));
+        }
+    }
+
+    if let Some(ref anc) = anchor
+        && anc.raw_index_count > 0
+    {
+        let cur_raw_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM raw_index", [], |r| r.get(0))
+            .unwrap_or(0);
+        if cur_raw_count < anc.raw_index_count {
+            anomalies.push(json!({
+                "kind": "raw_index_rows_deleted",
+                "scope": "group",
+                "item_type": "raw_index",
+                "detail": format!(
+                    "raw_index row count dropped from {} (anchored high-water mark) to {} — {} raw turn(s) deleted out-of-band",
+                    anc.raw_index_count,
+                    cur_raw_count,
+                    anc.raw_index_count - cur_raw_count
+                ),
+            }));
+        }
+    }
 
     let mut all_head_scopes: BTreeSet<String> = BTreeSet::new();
     for s in computed_heads.keys() {
@@ -2082,16 +2476,16 @@ pub fn verify_integrity_for_agent(
         let comp = computed_heads.get(scope);
         let dbh = db_heads.get(scope);
         match (comp, dbh) {
-            (Some((cseq, chash, _)), Some(d)) => {
+            (Some((cseq, chash, _, _)), Some(d)) => {
                 if d.head_seq != *cseq || d.head_hash != *chash {
                     anomalies.push(json!({
                         "kind": "head_table_mismatch",
                         "scope": scope,
-                        "detail": format!("integrity_heads ({}/{}) disagrees with ledger tail ({}/{})", d.head_seq, &d.head_hash[..d.head_hash.len().min(8)], cseq, &chash[..chash.len().min(8)]),
+                        "detail": format!("integrity_heads ({}/{}) disagrees with ledger tail ({}/{})", d.head_seq, short_hash(&d.head_hash), cseq, short_hash(chash)),
                     }));
                 }
             }
-            (Some((cseq, _, _)), None) => {
+            (Some((cseq, _, _, _)), None) => {
                 anomalies.push(json!({
                     "kind": "head_table_missing",
                     "scope": scope,
@@ -2112,7 +2506,7 @@ pub fn verify_integrity_for_agent(
             && let Some(ah) = anc.heads.get(scope)
         {
             match comp {
-                Some((cseq, chash, _)) => {
+                Some((cseq, chash, _, _)) => {
                     if *cseq < ah.head_seq {
                         anomalies.push(json!({
                             "kind": "anchor_head_rollback",
@@ -2123,8 +2517,26 @@ pub fn verify_integrity_for_agent(
                         anomalies.push(json!({
                             "kind": "anchor_head_mismatch",
                             "scope": scope,
-                            "detail": format!("DB ledger head hash #{} disagrees with external anchor #{} at seq {cseq}", &chash[..chash.len().min(8)], &ah.head_hash[..ah.head_hash.len().min(8)]),
+                            "detail": format!("DB ledger head hash #{} disagrees with external anchor #{} at seq {cseq}", short_hash(chash), short_hash(&ah.head_hash)),
                         }));
+                    } else if *cseq > ah.head_seq {
+                        // Verify the anchor's seq/hash is actually an ancestor in our ledger (catches forked/rebuilt chains!)
+                        let ancestor_ok: bool = conn
+                            .query_row(
+                                "SELECT 1 FROM integrity_ledger WHERE scope = ?1 AND seq = ?2 AND chain_hash = ?3",
+                                params![scope, ah.head_seq, ah.head_hash],
+                                |_| Ok(true),
+                            )
+                            .optional()
+                            .unwrap_or(None)
+                            .unwrap_or(false);
+                        if !ancestor_ok {
+                            anomalies.push(json!({
+                                "kind": "anchor_chain_forked",
+                                "scope": scope,
+                                "detail": format!("DB ledger advanced to seq {cseq} but does not contain external anchor seq {}/#{} (possible ledger rewrite)", ah.head_seq, short_hash(&ah.head_hash)),
+                            }));
+                        }
                     }
                 }
                 None => {
@@ -2138,7 +2550,7 @@ pub fn verify_integrity_for_agent(
         }
     }
 
-    // 3. Cross-check live semantic rows against expected ledger digests (catches direct UPDATE, INSERT, DELETE)
+    // 3. Cross-check live semantic rows AND verify every live row's hash-bound `snapshot_gz`!
     let live_items = snapshot_live_semantic_items(conn, scopes_filter)?;
     let mut seen_live: HashMap<(String, String, String), String> = HashMap::new();
     for row in live_items {
@@ -2149,7 +2561,7 @@ pub fn verify_integrity_for_agent(
             row.item_id.clone(),
         );
         match expected_live.get(&k) {
-            Some(exp_sha) => {
+            Some((exp_sha, snap_gz)) => {
                 if exp_sha != &row.digest {
                     anomalies.push(json!({
                         "kind": "content_tampered",
@@ -2157,6 +2569,19 @@ pub fn verify_integrity_for_agent(
                         "item_type": row.item_type,
                         "item_id": row.item_id,
                         "detail": format!("{} `{}` was modified directly in SQLite (digest mismatch)", row.item_type, row.item_id),
+                    }));
+                }
+                snapshots_checked += 1;
+                if let SnapshotCheck::TamperedOrErased(why) =
+                    verify_snapshot_blob(snap_gz.as_deref(), exp_sha)
+                {
+                    anomalies.push(json!({
+                        "kind": "snapshot_tampered_or_erased",
+                        "scope": row.scope,
+                        "item_type": row.item_type,
+                        "item_id": row.item_id,
+                        "reason": why,
+                        "detail": format!("Forensic pre-image snapshot for {} `{}` was altered or erased ({why})", row.item_type, row.item_id),
                     }));
                 }
             }
@@ -2242,12 +2667,12 @@ pub fn verify_integrity_for_agent(
     }
 
     let mut heads_json = serde_json::Map::new();
-    for (scope, (seq, hash, algo)) in &computed_heads {
+    for (scope, (seq, hash, algo, _)) in &computed_heads {
         heads_json.insert(
             scope.clone(),
             json!({
                 "seq": seq,
-                "head_short": &hash[..hash.len().min(8)],
+                "head_short": short_hash(hash),
                 "head_hash": hash,
                 "algo": algo,
             }),
@@ -2264,9 +2689,10 @@ pub fn verify_integrity_for_agent(
     Ok(json!({
         "ok": ok,
         "mode": active_algo(key),
-        "key_fingerprint": key_fingerprint(key),
+        "key_fingerprint": active_kfp,
         "ledger_entries_checked": ledger_entries_checked,
         "live_items_checked": live_items_checked,
+        "snapshots_checked": snapshots_checked,
         "raw_turns_checked": raw_turns_checked,
         "reseal_count": reseal_count,
         "ack_seq": ack_seq,
@@ -2280,32 +2706,49 @@ pub fn verify_integrity_for_agent(
     }))
 }
 
-/// Rich forensic report for `kiroku_pending(action="integrity")` — includes hash-bound before/after
-/// diffs for active tampering, verified tombstones for deletions, `snapshot_tampered_or_erased`
-/// alerts if pre-images were suppressed, and unreviewed `manual_reseal` events comparing the user's
-/// `--reason` directly against the cryptographically verified actual diff.
+/// Budget-bounded forensic report for `kiroku_pending(action="integrity")` & `kiroku verify --forensic`.
+/// Pass `agent_id = None` to inspect ALL scopes (CLI default); pass `Some(agent)` for `{agent, group}`.
+/// Caps detailed items to `limit` (default 5 in MCP) so inline responses stay strictly under 10 KiB.
 pub fn forensic_integrity_report(
     conn: &Connection,
     data_dir: &Path,
     key: Option<&[u8]>,
-    agent_id: &str,
+    agent_id: Option<&str>,
+    limit: usize,
 ) -> Result<Value> {
-    let mut scopes = BTreeSet::new();
-    scopes.insert(agent_id.to_string());
-    scopes.insert("group".to_string());
+    conn.execute_batch("SAVEPOINT kiroku_forensic_snap")?;
+    let res = forensic_integrity_inner(conn, data_dir, key, agent_id, limit);
+    let _ = conn.execute_batch("RELEASE SAVEPOINT kiroku_forensic_snap");
+    res
+}
+
+fn forensic_integrity_inner(
+    conn: &Connection,
+    data_dir: &Path,
+    key: Option<&[u8]>,
+    agent_id: Option<&str>,
+    limit: usize,
+) -> Result<Value> {
+    let cap = limit.clamp(1, 50);
+    let field_win = if cap <= 6 { 160 } else { 280 };
+
+    let scopes_filter: Option<BTreeSet<String>> = agent_id.map(|ag| {
+        let mut s = BTreeSet::new();
+        s.insert(ag.to_string());
+        s.insert("group".to_string());
+        s
+    });
 
     let base =
-        verify_integrity_for_agent(conn, data_dir, key, Some(&scopes), false, Some(agent_id))?;
-    let ack_seq = get_agent_ack_seq(conn, agent_id);
+        verify_integrity_inner(conn, data_dir, key, scopes_filter.as_ref(), false, agent_id)?;
+    let ack_seq = base["ack_seq"].as_i64().unwrap_or(0);
 
-    // Load live semantic rows for [agent_id, group] keyed by (item_type, item_id)
     let live_map: HashMap<(String, String), LiveSemanticRow> =
-        snapshot_live_semantic_items(conn, Some(&scopes))?
+        snapshot_live_semantic_items(conn, scopes_filter.as_ref())?
             .into_iter()
             .map(|r| ((r.item_type.clone(), r.item_id.clone()), r))
             .collect();
 
-    // Load full ledger history (including snapshot_gz & detail_json) for [agent_id, group]
     struct LedgerSnap {
         seq: i64,
         scope: String,
@@ -2323,10 +2766,9 @@ pub fn forensic_integrity_report(
         let mut stmt = conn.prepare(
             "SELECT seq, scope, item_type, item_id, action, content_sha256, recorded_at, snapshot_gz, detail_json
              FROM integrity_ledger
-             WHERE scope IN (?1, 'group')
              ORDER BY seq ASC",
         )?;
-        let rows = stmt.query_map(params![agent_id], |r| {
+        let rows = stmt.query_map([], |r| {
             Ok(LedgerSnap {
                 seq: r.get(0)?,
                 scope: r.get(1)?,
@@ -2341,6 +2783,11 @@ pub fn forensic_integrity_report(
         })?;
         for r in rows {
             let entry = r?;
+            if let Some(ref filter) = scopes_filter
+                && !filter.contains(&entry.scope)
+            {
+                continue;
+            }
             item_history
                 .entry((entry.item_type.clone(), entry.item_id.clone()))
                 .or_default()
@@ -2359,16 +2806,35 @@ pub fn forensic_integrity_report(
         }
     }
 
-    // 1. Enrich active anomalies with verified before/after diffs & tombstones
     let mut forensic_anomalies: Vec<Value> = Vec::new();
     let mut snapshot_suppression_alerts: Vec<Value> = Vec::new();
+    let total_anomalies = base["anomaly_count"].as_u64().unwrap_or(0) as usize;
+    let mut anomalies_truncated = base["anomalies_truncated"].as_bool().unwrap_or(false);
 
     if let Some(arr) = base["anomalies"].as_array() {
         for anom in arr {
-            let mut enriched = anom.clone();
             let kind = anom["kind"].as_str().unwrap_or("");
             let it = anom["item_type"].as_str().unwrap_or("");
             let iid = anom["item_id"].as_str().unwrap_or("");
+
+            if kind == "snapshot_tampered_or_erased" {
+                if snapshot_suppression_alerts.len() < cap {
+                    snapshot_suppression_alerts.push(json!({
+                        "kind": "snapshot_tampered_or_erased",
+                        "item_type": it,
+                        "item_id": iid,
+                        "reason": anom["reason"],
+                    }));
+                }
+                continue;
+            }
+
+            if forensic_anomalies.len() >= cap {
+                anomalies_truncated = true;
+                continue;
+            }
+
+            let mut enriched = anom.clone();
             let key_pair = (it.to_string(), iid.to_string());
 
             if kind == "content_tampered" {
@@ -2378,7 +2844,8 @@ pub fn forensic_integrity_report(
                 {
                     match verify_snapshot_blob(last.snapshot_gz.as_deref(), &last.content_sha256) {
                         SnapshotCheck::Verified(before_val) => {
-                            let diff = compute_snapshot_diff(&before_val, &live.snapshot);
+                            let diff =
+                                compute_snapshot_diff(&before_val, &live.snapshot, field_win);
                             if let Some(obj) = enriched.as_object_mut() {
                                 obj.insert("snapshot_verified".into(), json!(true));
                                 obj.insert("diff".into(), diff);
@@ -2391,19 +2858,8 @@ pub fn forensic_integrity_report(
                                     "snapshot_alert".into(),
                                     json!("snapshot_tampered_or_erased"),
                                 );
-                                obj.insert(
-                                    "snapshot_detail".into(),
-                                    json!(format!(
-                                        "Forensic pre-image snapshot for {it} `{iid}` was altered or erased ({why}) — active evidence suppression suspected!"
-                                    )),
-                                );
+                                obj.insert("snapshot_reason".into(), json!(why));
                             }
-                            snapshot_suppression_alerts.push(json!({
-                                "kind": "snapshot_tampered_or_erased",
-                                "item_type": it,
-                                "item_id": iid,
-                                "reason": why,
-                            }));
                         }
                     }
                 }
@@ -2415,7 +2871,10 @@ pub fn forensic_integrity_report(
                         SnapshotCheck::Verified(before_val) => {
                             if let Some(obj) = enriched.as_object_mut() {
                                 obj.insert("snapshot_verified".into(), json!(true));
-                                obj.insert("tombstone".into(), extract_tombstone(&before_val));
+                                obj.insert(
+                                    "tombstone".into(),
+                                    extract_tombstone(&before_val, field_win),
+                                );
                             }
                         }
                         SnapshotCheck::TamperedOrErased(why) => {
@@ -2425,19 +2884,8 @@ pub fn forensic_integrity_report(
                                     "snapshot_alert".into(),
                                     json!("snapshot_tampered_or_erased"),
                                 );
-                                obj.insert(
-                                    "snapshot_detail".into(),
-                                    json!(format!(
-                                        "Forensic pre-image snapshot for deleted {it} `{iid}` was altered or erased ({why}) — active evidence suppression suspected!"
-                                    )),
-                                );
+                                obj.insert("snapshot_reason".into(), json!(why));
                             }
-                            snapshot_suppression_alerts.push(json!({
-                                "kind": "snapshot_tampered_or_erased",
-                                "item_type": it,
-                                "item_id": iid,
-                                "reason": why,
-                            }));
                         }
                     }
                 }
@@ -2445,22 +2893,35 @@ pub fn forensic_integrity_report(
                 && let Some(live) = live_map.get(&key_pair)
                 && let Some(obj) = enriched.as_object_mut()
             {
-                obj.insert("inserted_preview".into(), extract_tombstone(&live.snapshot));
+                obj.insert(
+                    "inserted_preview".into(),
+                    extract_tombstone(&live.snapshot, field_win),
+                );
             }
             forensic_anomalies.push(enriched);
         }
     }
 
-    // 2. Collect unreviewed `manual_reseal` / `manual_reseal_deleted` events (`seq > ack_seq`)
-    //    Live-recompute diffs from hash-verified prior & reseal snapshots so even editing detail_json cannot lie!
     let mut unreviewed_reseals: Vec<Value> = Vec::new();
+    let mut total_unreviewed_reseals = 0usize;
+    let mut reseals_truncated = false;
+
     for entry in &all_entries {
-        if entry.seq <= ack_seq {
+        if agent_id.is_some() && entry.seq <= ack_seq {
             continue;
         }
-        if entry.action != "manual_reseal" && entry.action != "manual_reseal_deleted" {
+        if entry.action != "manual_reseal"
+            && entry.action != "manual_reseal_deleted"
+            && entry.action != "manual_chain_rebuild"
+        {
             continue;
         }
+        total_unreviewed_reseals += 1;
+        if unreviewed_reseals.len() >= cap {
+            reseals_truncated = true;
+            continue;
+        }
+
         let detail_v: Value =
             serde_json::from_str(&entry.detail_json).unwrap_or_else(|_| json!({}));
         let stated_reason = detail_v
@@ -2491,19 +2952,21 @@ pub fn forensic_integrity_report(
                 match verify_snapshot_blob(prev.snapshot_gz.as_deref(), &prev.content_sha256) {
                     SnapshotCheck::Verified(before_val) => {
                         rec["snapshot_verified"] = json!(true);
-                        rec["deleted_tombstone"] = extract_tombstone(&before_val);
+                        rec["deleted_tombstone"] = extract_tombstone(&before_val, field_win);
                     }
                     SnapshotCheck::TamperedOrErased(why) => {
                         rec["snapshot_verified"] = json!(false);
                         rec["snapshot_alert"] = json!("snapshot_tampered_or_erased");
-                        rec["snapshot_detail"] = json!(why);
-                        snapshot_suppression_alerts.push(json!({
-                            "kind": "snapshot_tampered_or_erased",
-                            "seq": prev.seq,
-                            "item_type": entry.item_type,
-                            "item_id": entry.item_id,
-                            "reason": why,
-                        }));
+                        rec["snapshot_reason"] = json!(why);
+                        if snapshot_suppression_alerts.len() < cap {
+                            snapshot_suppression_alerts.push(json!({
+                                "kind": "snapshot_tampered_or_erased",
+                                "seq": prev.seq,
+                                "item_type": entry.item_type,
+                                "item_id": entry.item_id,
+                                "reason": why,
+                            }));
+                        }
                     }
                 }
             }
@@ -2515,44 +2978,49 @@ pub fn forensic_integrity_report(
                     match verify_snapshot_blob(prev.snapshot_gz.as_deref(), &prev.content_sha256) {
                         SnapshotCheck::Verified(before_val) => {
                             rec["snapshot_verified"] = json!(true);
-                            rec["verified_diff"] = compute_snapshot_diff(&before_val, &after_val);
+                            rec["verified_diff"] =
+                                compute_snapshot_diff(&before_val, &after_val, field_win);
                         }
                         SnapshotCheck::TamperedOrErased(why) => {
                             rec["snapshot_verified"] = json!(false);
                             rec["snapshot_alert"] = json!("snapshot_tampered_or_erased");
-                            rec["snapshot_detail"] =
-                                json!(format!("prior pre-image altered/erased ({why})"));
-                            snapshot_suppression_alerts.push(json!({
-                                "kind": "snapshot_tampered_or_erased",
-                                "seq": prev.seq,
-                                "item_type": entry.item_type,
-                                "item_id": entry.item_id,
-                                "reason": why,
-                            }));
+                            rec["snapshot_reason"] = json!(why);
+                            if snapshot_suppression_alerts.len() < cap {
+                                snapshot_suppression_alerts.push(json!({
+                                    "kind": "snapshot_tampered_or_erased",
+                                    "seq": prev.seq,
+                                    "item_type": entry.item_type,
+                                    "item_id": entry.item_id,
+                                    "reason": why,
+                                }));
+                            }
                         }
                     }
                 }
                 (None, SnapshotCheck::Verified(after_val)) => {
                     rec["snapshot_verified"] = json!(true);
                     rec["verified_diff"] = json!({
-                        "summary": "newly resealed unsealed row (no prior ledger entry — inserted directly in SQLite before reseal)",
-                        "inserted_preview": extract_tombstone(&after_val),
+                        "summary": "unsealed row resealed (inserted directly in SQLite before reseal)",
+                        "inserted_preview": extract_tombstone(&after_val, field_win),
                     });
                 }
                 (_, SnapshotCheck::TamperedOrErased(why)) => {
                     rec["snapshot_verified"] = json!(false);
                     rec["snapshot_alert"] = json!("snapshot_tampered_or_erased");
-                    rec["snapshot_detail"] =
-                        json!(format!("reseal snapshot altered/erased ({why})"));
-                    snapshot_suppression_alerts.push(json!({
-                        "kind": "snapshot_tampered_or_erased",
-                        "seq": entry.seq,
-                        "item_type": entry.item_type,
-                        "item_id": entry.item_id,
-                        "reason": why,
-                    }));
+                    rec["snapshot_reason"] = json!(why);
+                    if snapshot_suppression_alerts.len() < cap {
+                        snapshot_suppression_alerts.push(json!({
+                            "kind": "snapshot_tampered_or_erased",
+                            "seq": entry.seq,
+                            "item_type": entry.item_type,
+                            "item_id": entry.item_id,
+                            "reason": why,
+                        }));
+                    }
                 }
             }
+        } else if let Some(raw_cnt) = detail_v.get("raw_turns_resealed") {
+            rec["raw_turns_resealed"] = raw_cnt.clone();
         }
         unreviewed_reseals.push(rec);
     }
@@ -2561,14 +3029,15 @@ pub fn forensic_integrity_report(
         base["ok"].as_bool().unwrap_or(false) && snapshot_suppression_alerts.is_empty();
     let stage = if !ok_overall {
         "alert"
-    } else if !unreviewed_reseals.is_empty() {
+    } else if total_unreviewed_reseals > 0 {
         "review_due"
     } else {
         "ok"
     };
+    let ag_label = agent_id.unwrap_or("all");
 
     Ok(json!({
-        "agent_id": agent_id,
+        "agent_id": ag_label,
         "stage": stage,
         "ok": ok_overall,
         "mode": base["mode"],
@@ -2576,20 +3045,24 @@ pub fn forensic_integrity_report(
         "ack_seq": ack_seq,
         "latest_reseal_seq": base["latest_reseal_seq"],
         "reseal_count": base["reseal_count"],
-        "unreviewed_reseal_count": unreviewed_reseals.len(),
+        "total_anomalies": total_anomalies,
+        "anomalies_truncated": anomalies_truncated,
         "active_anomalies": forensic_anomalies,
         "snapshot_suppression_alerts": snapshot_suppression_alerts,
+        "total_unreviewed_reseals": total_unreviewed_reseals,
+        "reseals_truncated": reseals_truncated,
+        "unreviewed_reseal_count": total_unreviewed_reseals,
         "unreviewed_reseals": unreviewed_reseals,
         "heads": base["heads"],
         "next_step": match stage {
-            "alert" => format!("Active tampering detected. Discuss the verified diffs/tombstones with the user; restore from backup via `kiroku restore` or reseal via `kiroku verify --reseal --reason \"...\"`."),
-            "review_due" => format!("Compare each `stated_reason` against `verified_diff`/`deleted_tombstone`. Once resolved, call kiroku_pending(action=\"acknowledge_integrity\", agent_id=\"{agent_id}\", up_to_seq={}).", base["latest_reseal_seq"].as_i64().unwrap_or(0)),
+            "alert" => "Active tampering detected. Inspect diffs/tombstones with user; restore via `kiroku restore` or reseal via `kiroku verify --reseal --reason \"...\"`.".to_string(),
+            "review_due" => format!("Compare `stated_reason` against `verified_diff`/`deleted_tombstone`. Once resolved, call kiroku_pending(action=\"acknowledge_integrity\", agent_id=\"{ag_label}\", up_to_seq={}).", base["latest_reseal_seq"].as_i64().unwrap_or(0)),
             _ => "All memories and hash-bound snapshots verified intact.".to_string(),
         },
     }))
 }
 
-/// Fast (<0.1ms) single-item tamper check attached to `kiroku_read`.
+/// Fast (<0.1ms) single-item tamper check attached to `kiroku_read` and pre-write tamper guards.
 pub fn verify_single_item(
     conn: &Connection,
     key: Option<&[u8]>,
@@ -2643,15 +3116,35 @@ pub fn verify_single_item(
         };
     }
 
-    let expected: Option<String> = conn
+    let expected: Option<(String, String, String)> = conn
         .query_row(
-            "SELECT content_sha256 FROM integrity_ledger WHERE item_type = ?1 AND item_id = ?2 ORDER BY seq DESC LIMIT 1",
+            "SELECT content_sha256, algo, key_fp FROM integrity_ledger WHERE item_type = ?1 AND item_id = ?2 ORDER BY seq DESC LIMIT 1",
             params![item_type, item_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2).unwrap_or_default())),
         )
         .optional()?;
 
     let actual: Option<String> = match item_type {
+        "core_memory" => {
+            if let Some((sc, sec)) = item_id.split_once(':') {
+                conn.query_row(
+                    "SELECT content, version, updated_at FROM core_memory WHERE scope = ?1 AND section = ?2",
+                    params![sc, sec],
+                    |r| {
+                        Ok(digest_core_memory(
+                            sc,
+                            sec,
+                            &r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            &r.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .optional()?
+            } else {
+                None
+            }
+        }
         "episode" => conn
             .query_row(
                 "SELECT id, occurred_at, local_date, title, narrative, author_agent, visibility, category,
@@ -2735,14 +3228,38 @@ pub fn verify_single_item(
         _ => None,
     };
 
+    let has_key = key.map(|k| !k.is_empty()).unwrap_or(false);
+    let active_kfp = key_fingerprint(key);
+
     match (expected, actual) {
-        (Some(exp), Some(act)) if exp == act => Ok(("verified".into(), None)),
-        (Some(_), Some(_)) => Ok((
-            "tampered".into(),
-            Some(format!(
-                "{item_type} `{item_id}` content digest disagrees with integrity_ledger — possible direct database edit"
-            )),
-        )),
+        (Some((exp, algo, kfp)), Some(act)) => {
+            if has_key && algo != ALGO_HMAC_SHA256 {
+                return Ok((
+                    "algo_downgrade_detected".into(),
+                    Some(format!(
+                        "{item_type} `{item_id}` ledger entry uses unkeyed `{algo}` while KIROKU_INTEGRITY_KEY is active"
+                    )),
+                ));
+            }
+            if has_key && !kfp.is_empty() && kfp != active_kfp {
+                return Ok((
+                    "hmac_key_mismatch".into(),
+                    Some(format!(
+                        "{item_type} `{item_id}` was sealed under a different KIROKU_INTEGRITY_KEY"
+                    )),
+                ));
+            }
+            if exp == act {
+                Ok(("verified".into(), None))
+            } else {
+                Ok((
+                    "tampered".into(),
+                    Some(format!(
+                        "{item_type} `{item_id}` content digest disagrees with integrity_ledger — possible direct database edit"
+                    )),
+                ))
+            }
+        }
         (None, Some(_)) => Ok((
             "unsealed".into(),
             Some(format!(
@@ -2754,9 +3271,8 @@ pub fn verify_single_item(
 }
 
 /// Explicitly reseal any tampered, unsealed, or deleted items after an intentional manual DB intervention.
-/// Appends permanent `"manual_reseal"` / `"manual_reseal_deleted"` records (with verified diffs,
-/// tombstones, and the stated `--reason`) to `integrity_ledger`. The affected lineage will see
-/// `[INTEGRITY REVIEW DUE]` until the lineage itself inspects & acknowledges via `kiroku_pending`.
+/// When `force_rebuild_chain` is `true`, rebuilds a damaged/wrong-key chain cleanly while recording
+/// permanent `"manual_chain_rebuild"` entries so agents still see the intervention in `[INTEGRITY REVIEW DUE]`.
 pub fn reseal_integrity(
     conn: &mut Connection,
     data_dir: &Path,
@@ -2764,8 +3280,134 @@ pub fn reseal_integrity(
     scopes_filter: Option<&BTreeSet<String>>,
     reason: &str,
     recorded_at: &str,
+    force_rebuild_chain: bool,
 ) -> Result<Value> {
     let tx = conn.transaction()?;
+
+    if force_rebuild_chain {
+        if let Some(filter) = scopes_filter {
+            for sc in filter {
+                tx.execute("DELETE FROM integrity_ledger WHERE scope = ?1", params![sc])?;
+                tx.execute("DELETE FROM integrity_heads WHERE scope = ?1", params![sc])?;
+                tx.execute(
+                    "DELETE FROM integrity_acks WHERE agent_id = ?1",
+                    params![sc],
+                )?;
+            }
+        } else {
+            tx.execute("DELETE FROM integrity_ledger", [])?;
+            tx.execute("DELETE FROM integrity_heads", [])?;
+            tx.execute("DELETE FROM integrity_acks", [])?;
+        }
+        let live = snapshot_live_semantic_items(&tx, scopes_filter)?;
+        let mut rebuilt_items = 0usize;
+        let detail = serde_json::to_string(&json!({ "reason": reason, "rebuilt_chain": true }))?;
+        for row in live {
+            append_ledger_entry_with_snapshot(
+                &tx,
+                key,
+                &row.scope,
+                &row.item_type,
+                &row.item_id,
+                "manual_chain_rebuild",
+                &row.digest,
+                recorded_at,
+                Some(&row.snapshot),
+                &detail,
+            )?;
+            rebuilt_items += 1;
+        }
+        // Also re-seal all raw_index rows under the active key
+        let mut raw_updates: Vec<(String, String)> = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT id, conversation_id, step_index, role, occurred_at, author_agent, model_name,
+                        thread_title, workspace, content
+                 FROM raw_index",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                let id: String = r.get(0)?;
+                let author: String = r.get(5)?;
+                let d = digest_raw_turn(
+                    key,
+                    &id,
+                    &r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    &r.get::<_, String>(3)?,
+                    &r.get::<_, String>(4)?,
+                    &author,
+                    &r.get::<_, String>(6)?,
+                    &r.get::<_, String>(7)?,
+                    &r.get::<_, String>(8)?,
+                    &r.get::<_, String>(9)?,
+                );
+                Ok((id, author, d))
+            })?;
+            for r in rows {
+                let (id, author, d) = r?;
+                if scopes_filter.map(|f| f.contains(&author)).unwrap_or(true) {
+                    raw_updates.push((id, d));
+                }
+            }
+        }
+        let raw_resealed = raw_updates.len();
+        if !raw_updates.is_empty() {
+            let mut upd = tx.prepare("UPDATE raw_index SET content_sha256 = ?1 WHERE id = ?2")?;
+            for (id, d) in raw_updates {
+                upd.execute(params![d, id])?;
+            }
+        }
+        tx.commit()?;
+        sync_anchor_file(conn, data_dir, key, true)?;
+        let post = verify_integrity(conn, data_dir, key, scopes_filter, true)?;
+        return Ok(json!({
+            "resealed": true,
+            "rebuilt_chain": true,
+            "reason": reason,
+            "resealed_semantic_items": rebuilt_items,
+            "acknowledged_deletions": 0,
+            "resealed_raw_turns": raw_resealed,
+            "post_verify": post,
+        }));
+    }
+
+    // Re-sync integrity_heads from ledger tail before appending so missing integrity_heads rows don't block reseal
+    let kfp = key_fingerprint(key);
+    {
+        let mut stmt = tx.prepare(
+            "SELECT l.scope, l.seq, l.chain_hash, l.algo, l.key_fp, l.recorded_at
+             FROM integrity_ledger l
+             JOIN (SELECT scope, MAX(seq) AS max_seq FROM integrity_ledger GROUP BY scope) m
+               ON l.scope = m.scope AND l.seq = m.max_seq",
+        )?;
+        let tails: Vec<(String, i64, String, String, String, String)> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get::<_, String>(4).unwrap_or_default(),
+                    r.get(5)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for (sc, seq, hash, algo, rkfp, upd) in tails {
+            if scopes_filter.map(|f| f.contains(&sc)).unwrap_or(true) {
+                tx.execute(
+                    "INSERT INTO integrity_heads(scope, head_seq, head_hash, algo, key_fp, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(scope) DO UPDATE SET
+                       head_seq = excluded.head_seq,
+                       head_hash = excluded.head_hash,
+                       algo = excluded.algo,
+                       key_fp = excluded.key_fp,
+                       updated_at = excluded.updated_at",
+                    params![sc, seq, hash, algo, if rkfp.is_empty() { &kfp } else { &rkfp }, upd],
+                )?;
+            }
+        }
+    }
 
     // Collect latest expected semantic digests + prior snapshot_gz blobs for forensic diffing
     let mut expected_live: HashMap<(String, String, String), (String, Option<Vec<u8>>)> =
@@ -2809,7 +3451,13 @@ pub fn reseal_integrity(
             row.item_id.clone(),
         );
         let needs_seal = match expected_live.get(&k) {
-            Some((exp_sha, _)) => exp_sha != &row.digest,
+            Some((exp_sha, snap_gz)) => {
+                exp_sha != &row.digest
+                    || !matches!(
+                        verify_snapshot_blob(snap_gz.as_deref(), exp_sha),
+                        SnapshotCheck::Verified(_)
+                    )
+            }
             None => true,
         };
         if needs_seal {
@@ -2817,7 +3465,7 @@ pub fn reseal_integrity(
                 Some((exp_sha, prev_gz)) => match verify_snapshot_blob(prev_gz.as_deref(), exp_sha)
                 {
                     SnapshotCheck::Verified(before_val) => {
-                        let d = compute_snapshot_diff(&before_val, &row.snapshot);
+                        let d = compute_snapshot_diff(&before_val, &row.snapshot, 240);
                         json!({ "reason": reason, "snapshot_verified": true, "diff": d })
                     }
                     SnapshotCheck::TamperedOrErased(why) => {
@@ -2827,7 +3475,7 @@ pub fn reseal_integrity(
                 None => json!({
                     "reason": reason,
                     "snapshot_verified": true,
-                    "diff": { "summary": "unsealed row resealed", "inserted_preview": extract_tombstone(&row.snapshot) }
+                    "diff": { "summary": "unsealed row resealed", "inserted_preview": extract_tombstone(&row.snapshot, 240) }
                 }),
             };
             diff_summaries.push(json!({
@@ -2857,7 +3505,7 @@ pub fn reseal_integrity(
         if !live_keys.contains_key(&(scope.clone(), item_type.clone(), item_id.clone())) {
             let detail = match verify_snapshot_blob(prev_gz.as_deref(), exp_sha) {
                 SnapshotCheck::Verified(before_val) => {
-                    json!({ "reason": reason, "snapshot_verified": true, "tombstone": extract_tombstone(&before_val) })
+                    json!({ "reason": reason, "snapshot_verified": true, "tombstone": extract_tombstone(&before_val, 240) })
                 }
                 SnapshotCheck::TamperedOrErased(why) => {
                     json!({ "reason": reason, "snapshot_verified": false, "snapshot_alert": why })
@@ -2887,7 +3535,51 @@ pub fn reseal_integrity(
         }
     }
 
-    // Also reseal any tampered/unsealed raw_index rows
+    // Re-sync integrity_acks table to chain-verified ack values so tampered integrity_acks rows are healed cleanly
+    {
+        let mut chain_acks: HashMap<String, i64> = HashMap::new();
+        let mut stmt = tx.prepare(
+            "SELECT scope, detail_json FROM integrity_ledger WHERE action = 'integrity_ack' ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for r in rows {
+            let (sc, dj) = r?;
+            if let Ok(v) = serde_json::from_str::<Value>(&dj)
+                && let Some(aseq) = v.get("ack_seq").and_then(Value::as_i64)
+            {
+                let cur = chain_acks.entry(sc).or_insert(0);
+                if aseq > *cur {
+                    *cur = aseq;
+                }
+            }
+        }
+        let mut del = tx.prepare("DELETE FROM integrity_acks WHERE agent_id = ?1")?;
+        let mut existing_ags: Vec<String> = Vec::new();
+        {
+            let mut s2 = tx.prepare("SELECT agent_id FROM integrity_acks")?;
+            let r2 = s2.query_map([], |r| r.get::<_, String>(0))?;
+            for ag in r2 {
+                existing_ags.push(ag?);
+            }
+        }
+        for ag in existing_ags {
+            if scopes_filter.map(|f| f.contains(&ag)).unwrap_or(true) {
+                match chain_acks.get(&ag) {
+                    Some(&aseq) => {
+                        tx.execute(
+                            "UPDATE integrity_acks SET ack_seq = ?1 WHERE agent_id = ?2",
+                            params![aseq, ag],
+                        )?;
+                    }
+                    None => {
+                        del.execute(params![ag])?;
+                    }
+                }
+            }
+        }
+    }
+
+    // Also reseal any tampered/unsealed raw_index rows and ALWAYS record a checkpoint when raw_resealed > 0!
     let mut raw_updates: Vec<(String, String)> = Vec::new();
     {
         let mut stmt = tx.prepare(
@@ -2928,9 +3620,6 @@ pub fn reseal_integrity(
         for (id, d) in raw_updates {
             upd.execute(params![d, id])?;
         }
-    }
-
-    if resealed_items == 0 && acknowledged_deletions == 0 && raw_resealed > 0 {
         let ck_sha = sha256_hex(&canonical_bytes(&[
             "raw_reseal",
             &raw_resealed.to_string(),
@@ -2954,49 +3643,13 @@ pub fn reseal_integrity(
         )?;
     }
 
-    // Rebuild integrity_heads accurately from integrity_ledger tails
-    let kfp = key_fingerprint(key);
-    {
-        let mut stmt = tx.prepare(
-            "SELECT l.scope, l.seq, l.chain_hash, l.algo, l.recorded_at
-             FROM integrity_ledger l
-             JOIN (SELECT scope, MAX(seq) AS max_seq FROM integrity_ledger GROUP BY scope) m
-               ON l.scope = m.scope AND l.seq = m.max_seq",
-        )?;
-        let tails: Vec<(String, i64, String, String, String)> = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        for (sc, seq, hash, algo, upd) in tails {
-            if scopes_filter.map(|f| f.contains(&sc)).unwrap_or(true) {
-                tx.execute(
-                    "INSERT INTO integrity_heads(scope, head_seq, head_hash, algo, key_fp, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                     ON CONFLICT(scope) DO UPDATE SET
-                       head_seq = excluded.head_seq,
-                       head_hash = excluded.head_hash,
-                       algo = excluded.algo,
-                       key_fp = excluded.key_fp,
-                       updated_at = excluded.updated_at",
-                    params![sc, seq, hash, algo, kfp, upd],
-                )?;
-            }
-        }
-    }
-
     tx.commit()?;
-    sync_anchor_file(conn, data_dir)?;
+    sync_anchor_file(conn, data_dir, key, true)?;
 
     let post = verify_integrity(conn, data_dir, key, scopes_filter, true)?;
     Ok(json!({
         "resealed": true,
+        "rebuilt_chain": false,
         "reason": reason,
         "resealed_semantic_items": resealed_items,
         "acknowledged_deletions": acknowledged_deletions,
