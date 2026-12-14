@@ -469,6 +469,7 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
     let mut schema_version: i64 = 0;
     let mut counts = json!({});
     let mut missing_embeddings = json!({});
+    let mut epistemic_integrity: Option<Value> = None;
 
     if db_exists {
         let conn = Connection::open(&db_path)?;
@@ -478,6 +479,16 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
         schema_version = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap_or(0);
+        if schema_version >= 2 {
+            epistemic_integrity = crate::integrity::verify_integrity(
+                &conn,
+                &config.data_dir,
+                config.integrity_key.as_deref(),
+                None,
+                true,
+            )
+            .ok();
+        }
         let q = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
         let ep_active = q("SELECT COUNT(*) FROM episodes WHERE archived = 0");
         let ep_all = q("SELECT COUNT(*) FROM episodes");
@@ -581,6 +592,14 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
             crate::storage::CURRENT_SCHEMA_VERSION
         ));
     }
+    if let Some(ref ei) = epistemic_integrity
+        && !ei["ok"].as_bool().unwrap_or(true)
+    {
+        let cnt = ei["anomaly_count"].as_u64().unwrap_or(0);
+        warnings.push(format!(
+            "Epistemic integrity check failed ({cnt} anomaly/ies detected — possible direct out-of-band DB edit or deletion). Run `kiroku verify` for details."
+        ));
+    }
 
     Ok(json!({
         "ok": warnings.is_empty(),
@@ -600,6 +619,7 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
             "counts": counts,
             "missing_embeddings": missing_embeddings,
         },
+        "epistemic_integrity": epistemic_integrity,
         "embedder": {
             "backend": config.embedding_backend,
             "model": config.embedding_model,

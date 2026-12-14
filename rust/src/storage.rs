@@ -22,7 +22,7 @@ use crate::models::{
 
 /// Monotonic SQLite schema version (`PRAGMA user_version`).
 /// Increment ONLY when adding a new ordered, non-destructive entry to `apply_versioned_migrations`.
-pub const CURRENT_SCHEMA_VERSION: i64 = 1;
+pub const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 pub const VALID_SCOPES: &[&str] = &["episodes", "chapters", "facts", "raw_index"];
 const NEIGHBOR_MAX_CHARS: usize = 4000;
@@ -140,6 +140,7 @@ CREATE TABLE IF NOT EXISTS raw_index (
     is_subagent INTEGER NOT NULL DEFAULT 0,
     content TEXT NOT NULL,
     char_count INTEGER NOT NULL,
+    content_sha256 TEXT NOT NULL DEFAULT '',
     UNIQUE(conversation_id, step_index)
 );
 CREATE INDEX IF NOT EXISTS idx_raw_occurred ON raw_index(occurred_at);
@@ -654,7 +655,13 @@ impl ChronicleStore {
             pre_backup_str = bk_dir.to_string_lossy().to_string();
         }
 
-        Self::apply_versioned_migrations(&mut conn, db_ver, &pre_backup_str)?;
+        Self::apply_versioned_migrations(
+            &mut conn,
+            db_ver,
+            &pre_backup_str,
+            &config.data_dir,
+            config.integrity_key.as_deref(),
+        )?;
 
         let embedder = create_embedder(&config);
         Ok(Self {
@@ -672,9 +679,12 @@ impl ChronicleStore {
         conn: &mut Connection,
         from_ver: i64,
         pre_backup_path: &str,
+        data_dir: &std::path::Path,
+        integrity_key: Option<&[u8]>,
     ) -> Result<()> {
-        // Always ensure baseline tables exist idempotently (safe on fresh DBs and v0->v1 upgrades)
+        // Always ensure baseline + integrity tables exist idempotently
         conn.execute_batch(BASE_SCHEMA_SQL)?;
+        conn.execute_batch(crate::integrity::INTEGRITY_SCHEMA_SQL)?;
 
         if from_ver < 1 {
             Self::migrate_v2(conn)?;
@@ -688,16 +698,71 @@ impl ChronicleStore {
             tx.commit()?;
         }
 
-        // Future migrations (v2, v3, ...) go here inside atomic transactions:
-        // if from_ver < 2 {
-        //     let tx = conn.transaction()?;
-        //     ... non-destructive DDL / data backfill ...
-        //     tx.execute("INSERT INTO schema_migrations ...", ...)?;
-        //     tx.pragma_update(None, "user_version", 2i64)?;
-        //     tx.commit()?;
-        // }
+        if from_ver < 2 {
+            let raw_cols = Self::table_columns(conn, "raw_index")?;
+            if !raw_cols.contains("content_sha256") {
+                conn.execute(
+                    "ALTER TABLE raw_index ADD COLUMN content_sha256 TEXT NOT NULL DEFAULT ''",
+                    [],
+                )?;
+            }
+            let now = now_utc_iso();
+            let tx = conn.transaction()?;
+            crate::integrity::genesis_seal_unsealed(&tx, integrity_key, &now)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations(version, name, applied_at, kiroku_version, pre_migration_backup) VALUES (2, 'v2_epistemic_integrity_chain', ?1, ?2, ?3)",
+                params![now, env!("CARGO_PKG_VERSION"), pre_backup_path],
+            )?;
+            tx.pragma_update(None, "user_version", 2i64)?;
+            tx.commit()?;
+            let _ = crate::integrity::sync_anchor_file(conn, data_dir);
+        }
 
         Ok(())
+    }
+
+    fn integrity_key(&self) -> Option<&[u8]> {
+        self.config.integrity_key.as_deref()
+    }
+
+    pub fn verify_integrity(&self, agent_id: Option<&str>, include_raw: bool) -> Result<Value> {
+        let scopes_filter = agent_id.map(|a| {
+            let mut set = BTreeSet::new();
+            set.insert(self.resolve_agent(Some(a)));
+            set.insert(GROUP_SCOPE.to_string());
+            set
+        });
+        let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+        crate::integrity::verify_integrity(
+            &conn,
+            &self.config.data_dir,
+            self.integrity_key(),
+            scopes_filter.as_ref(),
+            include_raw,
+        )
+    }
+
+    pub fn reseal_integrity(&self, agent_id: Option<&str>, reason: &str) -> Result<Value> {
+        let scopes_filter = agent_id.map(|a| {
+            let mut set = BTreeSet::new();
+            set.insert(self.resolve_agent(Some(a)));
+            set
+        });
+        let now = now_utc_iso();
+        let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+        crate::integrity::reseal_integrity(
+            &mut conn,
+            &self.config.data_dir,
+            self.integrity_key(),
+            scopes_filter.as_ref(),
+            reason,
+            &now,
+        )
+    }
+
+    pub fn sync_integrity_anchor(&self) -> Result<()> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+        crate::integrity::sync_anchor_file(&conn, &self.config.data_dir)
     }
 
     pub fn schema_status(&self) -> Result<Value> {
@@ -835,9 +900,13 @@ impl ChronicleStore {
         self.config.resolve_agent(agent_id)
     }
 
-    fn ensure_agent_exists(conn: &Connection, agent_id: &str) -> Result<()> {
+    fn ensure_agent_exists(
+        conn: &Connection,
+        agent_id: &str,
+        integrity_key: Option<&[u8]>,
+    ) -> Result<bool> {
         if agent_id == GROUP_SCOPE {
-            return Ok(());
+            return Ok(false);
         }
         let exists: Option<i64> = conn
             .query_row(
@@ -857,8 +926,16 @@ impl ChronicleStore {
                 "INSERT INTO agents(agent_id, display_name, model_family, harness, voice_summary, created_at, updated_at) VALUES (?1, ?2, '', '', '', ?3, ?4)",
                 params![agent_id, display, now, now],
             )?;
+            crate::integrity::seal_agent_by_id(
+                conn,
+                integrity_key,
+                agent_id,
+                "auto_register",
+                &now,
+            )?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     // ------------------------------------------------------------------
@@ -874,8 +951,9 @@ impl ChronicleStore {
     ) -> Result<AgentProfile> {
         let aid = normalize_agent_id(Some(agent_id), &self.config.default_agent_id);
         let now = now_utc_iso();
-        let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
-        conn.execute(
+        let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+        let tx = conn.transaction()?;
+        tx.execute(
             r#"
             INSERT INTO agents(agent_id, display_name, model_family, harness, voice_summary, created_at, updated_at)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -896,11 +974,14 @@ impl ChronicleStore {
                 now
             ],
         )?;
-        let prof = conn.query_row(
+        crate::integrity::seal_agent_by_id(&tx, self.integrity_key(), &aid, "register", &now)?;
+        let prof = tx.query_row(
             "SELECT agent_id, display_name, model_family, harness, voice_summary, created_at, updated_at FROM agents WHERE agent_id = ?1",
             params![aid],
             Self::row_to_agent,
         )?;
+        tx.commit()?;
+        let _ = crate::integrity::sync_anchor_file(&conn, &self.config.data_dir);
         Ok(prof)
     }
 
@@ -1035,7 +1116,7 @@ impl ChronicleStore {
         let (new_ver, sections_for_md) = {
             let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
             let tx = conn.transaction()?;
-            Self::ensure_agent_exists(&tx, &resolved_scope)?;
+            Self::ensure_agent_exists(&tx, &resolved_scope, self.integrity_key())?;
             let prev_ver: Option<i64> = tx
                 .query_row(
                     "SELECT version FROM core_memory WHERE scope = ?1 AND section = ?2",
@@ -1059,8 +1140,17 @@ impl ChronicleStore {
                 "INSERT INTO core_memory_history(scope, section, version, content, reason, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![resolved_scope, sec_key, new_ver, trimmed_content, reason.trim(), now],
             )?;
+            crate::integrity::seal_core_section(
+                &tx,
+                self.integrity_key(),
+                &resolved_scope,
+                &sec_key,
+                "core_update",
+                &now,
+            )?;
             let secs = Self::core_get_all_conn(&tx, &resolved_scope)?;
             tx.commit()?;
+            let _ = crate::integrity::sync_anchor_file(&conn, &self.config.data_dir);
             (new_ver, secs)
         };
 
@@ -1597,7 +1687,7 @@ impl ChronicleStore {
         {
             let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
             let tx = conn.transaction()?;
-            Self::ensure_agent_exists(&tx, &ep.author_agent)?;
+            Self::ensure_agent_exists(&tx, &ep.author_agent, self.integrity_key())?;
             tx.execute(
                 r#"
                 INSERT INTO episodes(
@@ -1670,7 +1760,15 @@ impl ChronicleStore {
             if let Some((model, vec)) = embed_vec {
                 Self::upsert_embedding_conn(&tx, "episodes", &ep.id, &model, &vec)?;
             }
+            crate::integrity::seal_episode_by_id(
+                &tx,
+                self.integrity_key(),
+                &ep.id,
+                "record",
+                &ep.created_at,
+            )?;
             tx.commit()?;
+            let _ = crate::integrity::sync_anchor_file(&conn, &self.config.data_dir);
         }
         self.invalidate_vec_cache("episodes");
         self.write_episode_markdown(&ep)?;
@@ -1859,8 +1957,8 @@ impl ChronicleStore {
         {
             let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
             let tx = conn.transaction()?;
-            Self::ensure_agent_exists(&tx, &ch.author_agent)?;
-            Self::ensure_agent_exists(&tx, &ch.written_by)?;
+            Self::ensure_agent_exists(&tx, &ch.author_agent, self.integrity_key())?;
+            Self::ensure_agent_exists(&tx, &ch.written_by, self.integrity_key())?;
             // Resolve any short `#hex` episode handles to their canonical full IDs before validation
             let mut resolved_ep_ids = Vec::with_capacity(ch.episode_ids.len());
             for raw_eid in &ch.episode_ids {
@@ -1980,7 +2078,15 @@ impl ChronicleStore {
                     params![ch.author_agent, ch.created_at],
                 )?;
             }
+            crate::integrity::seal_chapter_by_id(
+                &tx,
+                self.integrity_key(),
+                &ch.id,
+                "consolidate",
+                &ch.created_at,
+            )?;
             tx.commit()?;
+            let _ = crate::integrity::sync_anchor_file(&conn, &self.config.data_dir);
         }
         self.invalidate_vec_cache("chapters");
         self.write_chapter_markdown(&ch)?;
@@ -2106,7 +2212,7 @@ impl ChronicleStore {
         let (superseded_ids, all_active_for_md) = {
             let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
             let tx = conn.transaction()?;
-            Self::ensure_agent_exists(&tx, &author)?;
+            Self::ensure_agent_exists(&tx, &author, self.integrity_key())?;
             let mut sup_ids: Vec<String> = Vec::new();
             if replace_existing && fact.valid_to.is_none() {
                 let existing = {
@@ -2149,6 +2255,13 @@ impl ChronicleStore {
                         "UPDATE facts SET valid_to = ?1, superseded_by = ?2 WHERE id = ?3",
                         params![vt, fact.id, old_id],
                     )?;
+                    crate::integrity::seal_fact_by_id(
+                        &tx,
+                        self.integrity_key(),
+                        old_id,
+                        "supersede",
+                        &fact.recorded_at,
+                    )?;
                 }
             }
 
@@ -2175,6 +2288,13 @@ impl ChronicleStore {
                     fact.notes,
                 ],
             )?;
+            crate::integrity::seal_fact_by_id(
+                &tx,
+                self.integrity_key(),
+                &fact.id,
+                "fact_set",
+                &fact.recorded_at,
+            )?;
             tx.execute("DELETE FROM facts_fts WHERE id = ?1", params![fact.id])?;
             tx.execute(
                 "INSERT INTO facts_fts(id, subject, predicate, object, notes) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -2185,6 +2305,7 @@ impl ChronicleStore {
             }
             let active = Self::list_facts_conn(&tx, None, None, None, None, false, 500)?;
             tx.commit()?;
+            let _ = crate::integrity::sync_anchor_file(&conn, &self.config.data_dir);
             (sup_ids, active)
         };
 
@@ -2268,11 +2389,21 @@ impl ChronicleStore {
                     "UPDATE facts SET valid_to = ?1, notes = ?2 WHERE id = ?3",
                     params![clamped_vt, new_notes, ex.id],
                 )?;
+                crate::integrity::seal_fact_by_id(
+                    &tx,
+                    self.integrity_key(),
+                    &ex.id,
+                    "retire",
+                    &retire_ts,
+                )?;
                 stored_vt = Some(clamped_vt.to_string());
                 ids.push(ex.id.clone());
             }
             let active = Self::list_facts_conn(&tx, None, None, None, None, false, 500)?;
             tx.commit()?;
+            if !ids.is_empty() {
+                let _ = crate::integrity::sync_anchor_file(&conn, &self.config.data_dir);
+            }
             (ids, stored_vt.unwrap_or_else(|| retire_ts.clone()), active)
         };
 
@@ -2549,8 +2680,8 @@ impl ChronicleStore {
                         INSERT INTO raw_index(
                             id, conversation_id, step_index, role, occurred_at, local_date,
                             thread_title, workspace, author_agent, model_name, thread_kind,
-                            is_subagent, content, char_count
-                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                            is_subagent, content, char_count, content_sha256
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                         ON CONFLICT(id) DO UPDATE SET
                             occurred_at = excluded.occurred_at,
                             local_date = excluded.local_date,
@@ -2560,7 +2691,8 @@ impl ChronicleStore {
                             model_name = excluded.model_name,
                             thread_kind = excluded.thread_kind,
                             content = excluded.content,
-                            char_count = excluded.char_count
+                            char_count = excluded.char_count,
+                            content_sha256 = excluded.content_sha256
                         "#,
                     )?;
                     let mut del_emb = tx.prepare(
@@ -2571,6 +2703,19 @@ impl ChronicleStore {
                         "INSERT INTO raw_index_fts(id, thread_title, content, local_date, role) VALUES (?1, ?2, ?3, ?4, ?5)",
                     )?;
                     for (t, author, tk) in &changed_turns {
+                        let raw_sha = crate::integrity::digest_raw_turn(
+                            self.integrity_key(),
+                            &t.id,
+                            &t.conversation_id,
+                            t.step_index,
+                            &t.role,
+                            &t.occurred_at,
+                            author,
+                            &t.model_name,
+                            &t.thread_title,
+                            &t.workspace,
+                            &t.content,
+                        );
                         ins.execute(params![
                             t.id,
                             t.conversation_id,
@@ -2586,6 +2731,7 @@ impl ChronicleStore {
                             if t.is_subagent { 1i64 } else { 0i64 },
                             t.content,
                             t.char_count as i64,
+                            raw_sha,
                         ])?;
                         // Invalidate any stale partial-stream embedding so embed_missing refreshes it cleanly
                         del_emb.execute(params![t.id])?;
@@ -2914,6 +3060,25 @@ impl ChronicleStore {
         let update_notice = crate::setup::read_cached_update(&self.config)
             .filter(|u| u["update_available"].as_bool().unwrap_or(false));
 
+        let mut int_scopes = BTreeSet::new();
+        int_scopes.insert(caller.clone());
+        int_scopes.insert(GROUP_SCOPE.to_string());
+        let integrity_report = crate::integrity::verify_integrity(
+            &conn,
+            &self.config.data_dir,
+            self.integrity_key(),
+            Some(&int_scopes),
+            false,
+        )
+        .unwrap_or_else(|e| {
+            json!({
+                "ok": false,
+                "mode": crate::integrity::active_algo(self.integrity_key()),
+                "anomaly_count": 1,
+                "anomalies": [{ "kind": "verify_error", "detail": e.to_string() }],
+            })
+        });
+
         Ok(json!({
             "caller_agent": caller,
             "self_core": self_core,
@@ -2929,6 +3094,7 @@ impl ChronicleStore {
             "active_facts": fact_vals,
             "reflection": reflection,
             "update": update_notice,
+            "integrity": integrity_report,
             "stats": {
                 "core_sections": self_core.len() + group_core.len(),
                 "self_core_sections": self_core.len(),
@@ -4222,12 +4388,20 @@ impl ChronicleStore {
                 let amend_hist = Self::load_amendment_history(&conn, "episode", iid)?;
                 let (cb, eff, lt, lf) =
                     Self::hydrate_causal_graph(&conn, "episode", &ep.id, &caller)?;
+                let (int_status, int_warn) = crate::integrity::verify_single_item(
+                    &conn,
+                    self.integrity_key(),
+                    "episode",
+                    &ep.id,
+                )
+                .unwrap_or_else(|_| ("error".into(), None));
                 let mut res = json!({
                     "found": true,
                     "caller_agent": caller,
                     "item_type": "episode",
                     "author_agent": ep.author_agent,
                     "perspective": perspective_for(&ep.author_agent, &caller),
+                    "integrity": int_status,
                     "item": ep.to_value(Some(&caller)),
                     "caused_by": cb,
                     "effects": eff,
@@ -4237,6 +4411,11 @@ impl ChronicleStore {
                     "linked_facts": linked_facts,
                     "amendment_history": amend_hist,
                 });
+                if let Some(w) = int_warn
+                    && let Some(obj) = res.as_object_mut()
+                {
+                    obj.insert("integrity_warning".into(), Value::String(w));
+                }
                 if depth >= 2 {
                     let hop2 = Self::hydrate_second_hop(&conn, &ep.id, &res, &caller)?;
                     if let Some(obj) = res.as_object_mut() {
@@ -4291,12 +4470,20 @@ impl ChronicleStore {
                 let amend_hist = Self::load_amendment_history(&conn, "chapter", iid)?;
                 let (cb, eff, lt, lf) =
                     Self::hydrate_causal_graph(&conn, "chapter", &ch.id, &caller)?;
+                let (int_status, int_warn) = crate::integrity::verify_single_item(
+                    &conn,
+                    self.integrity_key(),
+                    "chapter",
+                    &ch.id,
+                )
+                .unwrap_or_else(|_| ("error".into(), None));
                 let mut res = json!({
                     "found": true,
                     "caller_agent": caller,
                     "item_type": "chapter",
                     "author_agent": ch.author_agent,
                     "perspective": perspective_for(&ch.author_agent, &caller),
+                    "integrity": int_status,
                     "item": ch.to_value(Some(&caller)),
                     "caused_by": cb,
                     "effects": eff,
@@ -4306,6 +4493,11 @@ impl ChronicleStore {
                     "source_episodes_included": include_source_episodes,
                     "amendment_history": amend_hist,
                 });
+                if let Some(w) = int_warn
+                    && let Some(obj) = res.as_object_mut()
+                {
+                    obj.insert("integrity_warning".into(), Value::String(w));
+                }
                 if depth >= 2 {
                     let hop2 = Self::hydrate_second_hop(&conn, &ch.id, &res, &caller)?;
                     if let Some(obj) = res.as_object_mut() {
@@ -4357,16 +4549,30 @@ impl ChronicleStore {
                 } else {
                     f.author_agent.as_str()
                 };
-                Ok(json!({
+                let (int_status, int_warn) = crate::integrity::verify_single_item(
+                    &conn,
+                    self.integrity_key(),
+                    "fact",
+                    &f.id,
+                )
+                .unwrap_or_else(|_| ("error".into(), None));
+                let mut res = json!({
                     "found": true,
                     "caller_agent": caller,
                     "item_type": "fact",
                     "author_agent": f.author_agent,
                     "perspective": perspective_for(eff_author, &caller),
+                    "integrity": int_status,
                     "item": f.to_value(Some(&caller)),
                     "superseded_facts": older,
                     "superseded_by_fact": newer,
-                }))
+                });
+                if let Some(w) = int_warn
+                    && let Some(obj) = res.as_object_mut()
+                {
+                    obj.insert("integrity_warning".into(), Value::String(w));
+                }
+                Ok(res)
             }
             _ => {
                 let center: RawTurn = conn
@@ -4468,12 +4674,20 @@ impl ChronicleStore {
                         }
                     }
                 }
-                Ok(json!({
+                let (int_status, int_warn) = crate::integrity::verify_single_item(
+                    &conn,
+                    self.integrity_key(),
+                    "raw_index",
+                    &center.id,
+                )
+                .unwrap_or_else(|_| ("error".into(), None));
+                let mut res = json!({
                     "found": true,
                     "caller_agent": caller,
                     "item_type": "raw_index",
                     "author_agent": center.author_agent,
                     "perspective": perspective_for(&center.author_agent, &caller),
+                    "integrity": int_status,
                     "item": item_val,
                     "truncated": item_truncated,
                     "total_chars": total_chars,
@@ -4482,7 +4696,13 @@ impl ChronicleStore {
                     "context_window": win,
                     "context_before": before,
                     "context_after": after,
-                }))
+                });
+                if let Some(w) = int_warn
+                    && let Some(obj) = res.as_object_mut()
+                {
+                    obj.insert("integrity_warning".into(), Value::String(w));
+                }
+                Ok(res)
             }
         }
     }
@@ -4652,6 +4872,14 @@ impl ChronicleStore {
                     "INSERT INTO amendment_history(item_type, item_id, author_agent, previous_title, previous_body, previous_tags_json, previous_pinned, reason, amended_at) VALUES ('episode', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                     params![ep.id, caller, prev_title, prev_body, prev_tags_json, prev_pinned, opts.reason.trim(), now],
                 )?;
+                let amend_id = tx.last_insert_rowid();
+                crate::integrity::seal_amendment_by_id(
+                    &tx,
+                    self.integrity_key(),
+                    amend_id,
+                    "amend",
+                    &now,
+                )?;
                 tx.execute(
                     "UPDATE episodes SET title = ?1, narrative = ?2, tags_json = ?3, archived = ?4, pinned = ?5 WHERE id = ?6",
                     params![
@@ -4662,6 +4890,13 @@ impl ChronicleStore {
                         if ep.pinned { 1i64 } else { 0i64 },
                         ep.id,
                     ],
+                )?;
+                crate::integrity::seal_episode_by_id(
+                    &tx,
+                    self.integrity_key(),
+                    &ep.id,
+                    "amend",
+                    &now,
                 )?;
                 let (cb, lt) = Self::replace_causal_links(
                     &tx,
@@ -4687,6 +4922,7 @@ impl ChronicleStore {
                     |r| r.get(0),
                 )?;
                 tx.commit()?;
+                let _ = crate::integrity::sync_anchor_file(&conn, &self.config.data_dir);
                 (ep, cnt)
             };
 
@@ -4768,6 +5004,14 @@ impl ChronicleStore {
                 "INSERT INTO amendment_history(item_type, item_id, author_agent, previous_title, previous_body, previous_tags_json, reason, amended_at) VALUES ('chapter', ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![ch.id, caller, prev_title, prev_body, prev_tags_json, opts.reason.trim(), now],
             )?;
+            let amend_id = tx.last_insert_rowid();
+            crate::integrity::seal_amendment_by_id(
+                &tx,
+                self.integrity_key(),
+                amend_id,
+                "amend",
+                &now,
+            )?;
             tx.execute(
                 "UPDATE chapters SET title = ?1, summary = ?2, tags_json = ?3, archived = ?4, written_by = ?5 WHERE id = ?6",
                 params![
@@ -4779,6 +5023,7 @@ impl ChronicleStore {
                     ch.id,
                 ],
             )?;
+            crate::integrity::seal_chapter_by_id(&tx, self.integrity_key(), &ch.id, "amend", &now)?;
             let (cb, lt) = Self::replace_causal_links(
                 &tx,
                 "chapter",
@@ -4801,6 +5046,7 @@ impl ChronicleStore {
                 |r| r.get(0),
             )?;
             tx.commit()?;
+            let _ = crate::integrity::sync_anchor_file(&conn, &self.config.data_dir);
             (ch, cnt)
         };
 
@@ -5318,7 +5564,10 @@ impl ChronicleStore {
         };
         let now = now_utc_iso();
         let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
-        Self::ensure_agent_exists(&conn, &agent_id)?;
+        let created_agent = Self::ensure_agent_exists(&conn, &agent_id, self.integrity_key())?;
+        if created_agent {
+            let _ = crate::integrity::sync_anchor_file(&conn, &self.config.data_dir);
+        }
         conn.execute(
             r#"
             INSERT INTO consolidation_state(agent_id, last_reviewed_at, updated_at, notes)

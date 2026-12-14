@@ -99,18 +99,67 @@ pub fn render_boot_brief(payload: &Value, soft_budget: usize) -> String {
     let span_start = st["episode_date_start"].as_str().unwrap_or("none");
     let span_end = st["episode_date_end"].as_str().unwrap_or("none");
 
+    let int_obj = &payload["integrity"];
+    let int_ok = int_obj["ok"].as_bool().unwrap_or(true);
+    let int_mode = int_obj["mode"].as_str().unwrap_or("sha256");
+    let int_anomalies = int_obj["anomaly_count"].as_u64().unwrap_or(0);
+    let int_reseals = int_obj["reseal_count"].as_u64().unwrap_or(0);
+    let self_head_short = int_obj["heads"][caller]["head_short"]
+        .as_str()
+        .or_else(|| int_obj["heads"]["group"]["head_short"].as_str());
+    let int_badge = if !int_ok {
+        format!("ALERT({int_anomalies})")
+    } else {
+        let mut parts = vec![int_mode.to_string()];
+        if let Some(h) = self_head_short {
+            parts.push(format!("#{h}"));
+        }
+        if int_reseals > 0 {
+            parts.push(format!("reseals={int_reseals}"));
+        }
+        format!("ok({})", parts.join(","))
+    };
+
     let build = |ep_snip: usize, crew_snip: usize, fact_lim: usize, fact_clip: usize| -> String {
-        let mut lines: Vec<String> = vec![
-            format!(
-                "# KIROKU BOOT | caller={caller} | span={span_start}..{span_end} | ep={}({by_ag}) ch={} facts={} raw={}",
-                st["episodes"].as_i64().unwrap_or(0),
-                st["chapters"].as_i64().unwrap_or(0),
-                st["active_facts"].as_i64().unwrap_or(0),
-                st["raw_index_turns"].as_i64().unwrap_or(0),
-            ),
-            String::new(),
-            format!("## SELF CORE ({caller})"),
-        ];
+        let mut lines: Vec<String> = vec![format!(
+            "# KIROKU BOOT | caller={caller} | span={span_start}..{span_end} | ep={}({by_ag}) ch={} facts={} raw={} | integrity={int_badge}",
+            st["episodes"].as_i64().unwrap_or(0),
+            st["chapters"].as_i64().unwrap_or(0),
+            st["active_facts"].as_i64().unwrap_or(0),
+            st["raw_index_turns"].as_i64().unwrap_or(0),
+        )];
+        if !int_ok {
+            let preview: Vec<String> = int_obj["anomalies"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .take(3)
+                        .map(|a| {
+                            let kind = a["kind"].as_str().unwrap_or("anomaly");
+                            let it = a["item_type"].as_str().unwrap_or("");
+                            let iid = a["item_id"].as_str().unwrap_or("");
+                            if !it.is_empty() && !iid.is_empty() {
+                                format!("{it} `{iid}` ({kind})")
+                            } else {
+                                let sc = a["scope"].as_str().unwrap_or("");
+                                format!("{sc}:{kind}")
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let extra = if int_anomalies > 3 {
+                format!(" +{} more", int_anomalies - 3)
+            } else {
+                String::new()
+            };
+            lines.push(format!(
+                "!! EPISTEMIC INTEGRITY ALERT [caller={caller}]: {int_anomalies} anomaly(ies) detected ({}{extra}). Possible direct out-of-band DB edit or deletion — inspect with `kiroku verify --agent {caller}` or `kiroku doctor`!",
+                preview.join("; ")
+            ));
+        }
+        lines.push(String::new());
+        lines.push(format!("## SELF CORE ({caller})"));
 
         let self_core = payload["self_core"].as_array();
         if let Some(arr) = self_core

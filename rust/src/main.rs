@@ -87,6 +87,22 @@ enum Commands {
     /// Run a fast (~50 ms) health diagnostic across DB, ONNX assets, daemon, socket, and backups
     Doctor,
 
+    /// Verify per-lineage SHA-256 / HMAC-SHA256 epistemic integrity hash chains (exits 2 if tampering is detected)
+    Verify {
+        /// Optional specific lineage to verify (also checks shared `group` scope); omit for entire store
+        #[arg(long)]
+        agent: Option<String>,
+        /// Skip verifying verbatim `raw_index` turn digests (faster on huge stores)
+        #[arg(long)]
+        skip_raw: bool,
+        /// Explicitly reseal modified/unsealed/deleted items after a manual DB repair (records permanent `manual_reseal` entries)
+        #[arg(long)]
+        reseal: bool,
+        /// Audit reason recorded when running `--reseal`
+        #[arg(long, default_value = "manual DB maintenance reseal")]
+        reason: String,
+    },
+
     /// Check GitHub Releases for a newer Kiroku version (cached 24h by default; pass --force to bypass cache)
     UpdateCheck {
         /// Bypass the local cache TTL and query GitHub Releases immediately
@@ -371,6 +387,24 @@ fn main() -> Result<()> {
         Commands::Doctor => {
             let res = run_doctor(&cfg)?;
             println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::Verify {
+            agent,
+            skip_raw,
+            reseal,
+            reason,
+        } => {
+            let store = ChronicleStore::open(cfg)?;
+            if reseal {
+                let res = store.reseal_integrity(agent.as_deref(), &reason)?;
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                let res = store.verify_integrity(agent.as_deref(), !skip_raw)?;
+                println!("{}", serde_json::to_string_pretty(&res)?);
+                if !res["ok"].as_bool().unwrap_or(false) {
+                    std::process::exit(2);
+                }
+            }
         }
         Commands::UpdateCheck { force } => {
             let res = check_for_updates(&cfg, force);

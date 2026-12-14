@@ -2604,3 +2604,461 @@ fn test_audit2_p1_short_handle_privacy_raw_paging_and_hardening() {
             .any(|w| w.as_str().unwrap_or("").contains("TOML syntax error"))
     );
 }
+
+#[test]
+fn test_epistemic_integrity_hash_chain_hmac_tamper_and_v1_migration() {
+    // 1. RFC 4231 HMAC-SHA256 standard test vectors (Test Cases 1, 2, and >64-byte key Case 6)
+    assert_eq!(
+        kiroku::integrity::hmac_sha256_hex(&[0x0bu8; 20], b"Hi There"),
+        "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+    );
+    assert_eq!(
+        kiroku::integrity::hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?"),
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    );
+    assert_eq!(
+        kiroku::integrity::hmac_sha256_hex(
+            &[0xaau8; 131],
+            b"Test Using Larger Than Block-Size Key - Hash Key First"
+        ),
+        "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+    );
+
+    // 2. Clean multi-lineage lifecycle: core, episode, amend, chapter, fact supersede/retire, raw_index
+    let td = tempfile::tempdir().unwrap();
+    let data_dir = td.path().join("data");
+    let (cfg, store) = make_store(data_dir.clone());
+
+    store
+        .core_update_checked(
+            "identity",
+            "I am Alice.",
+            "init",
+            Some("alice"),
+            Some("alice"),
+        )
+        .unwrap();
+    store
+        .core_update_checked("identity", "I am Bob.", "init", Some("bob"), Some("bob"))
+        .unwrap();
+    store
+        .core_update_checked(
+            "active_projects",
+            "Kiroku",
+            "init",
+            Some("group"),
+            Some("alice"),
+        )
+        .unwrap();
+
+    let ep1 = store
+        .record_episode(
+            "Alice breakthrough",
+            "Verified the chain cleanly.",
+            RecordEpisodeOpts {
+                author_agent: Some("alice"),
+                occurred_at: Some("2026-12-14T01:00:00Z"),
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let ep2 = store
+        .record_episode(
+            "Alice second note",
+            "Will test direct deletion detection.",
+            RecordEpisodeOpts {
+                author_agent: Some("alice"),
+                occurred_at: Some("2026-12-14T02:00:00Z"),
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store
+        .amend_item(
+            "episode",
+            &ep1.id,
+            AmendOpts {
+                body: Some("Verified the chain cleanly (amended)."),
+                reason: "clarify",
+                caller_agent: Some("alice"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let ch = store
+        .consolidate_chapter(
+            "day",
+            "2026-12-14",
+            "2026-12-14",
+            "Alice Day",
+            "Sealed day summary.",
+            &[ep1.id.clone()],
+            Some("alice"),
+            Some("alice"),
+            &["integrity".into()],
+            &[],
+            &[],
+            true,
+        )
+        .unwrap();
+    let f1 = store
+        .fact_set(
+            "Kiroku",
+            "integrity",
+            "v1",
+            "group",
+            Some("alice"),
+            None,
+            None,
+            None,
+            1.0,
+            "",
+            true,
+            true,
+        )
+        .unwrap();
+    let _f2 = store
+        .fact_set(
+            "Kiroku",
+            "integrity",
+            "v2",
+            "group",
+            Some("alice"),
+            None,
+            None,
+            None,
+            1.0,
+            "supersede",
+            true,
+            true,
+        )
+        .unwrap();
+    let _ = f1;
+    let f_priv = store
+        .fact_set(
+            "AliceNote",
+            "status",
+            "temporary",
+            "alice",
+            Some("alice"),
+            None,
+            None,
+            None,
+            1.0,
+            "",
+            true,
+            true,
+        )
+        .unwrap();
+    store
+        .fact_retire("AliceNote", "status", "alice", Some("alice"), None, "done")
+        .unwrap();
+    store
+        .index_raw_turns(
+            &[RawTurn {
+                id: "raw-int-1".into(),
+                conversation_id: "conv-int-1".into(),
+                step_index: 0,
+                role: "user".into(),
+                occurred_at: "2026-12-14T03:00:00Z".into(),
+                local_date: "2026-12-14".into(),
+                thread_title: "Integrity test".into(),
+                workspace: "Kiroku".into(),
+                content: "Original verbatim transcript turn.".into(),
+                author_agent: "alice".into(),
+                model_name: "claude-opus-5-5".into(),
+                thread_kind: "direct".into(),
+                is_subagent: false,
+                char_count: 34,
+            }],
+            false,
+        )
+        .unwrap();
+
+    // Everything verifies green initially
+    let ver_ok = store.verify_integrity(None, true).unwrap();
+    assert_eq!(ver_ok["ok"], true, "unexpected anomalies: {ver_ok}");
+    assert_eq!(ver_ok["mode"], "sha256");
+    assert_eq!(ver_ok["anomaly_count"], 0);
+
+    let boot_alice = store.boot(Some("alice"), 4, 4, 4, 12).unwrap();
+    assert_eq!(boot_alice["integrity"]["ok"], true);
+    let brief_ok = render_boot_brief(&boot_alice, 8192);
+    assert!(brief_ok.contains("integrity=ok(sha256,#"));
+    assert!(!brief_ok.contains("EPISTEMIC INTEGRITY ALERT"));
+
+    let rd_ep = store
+        .read_item("episode", &ep1.id, 0, false, Some("alice"))
+        .unwrap();
+    assert_eq!(rd_ep["integrity"], "verified");
+    let rd_ch = store
+        .read_item("chapter", &ch.id, 0, false, Some("alice"))
+        .unwrap();
+    assert_eq!(rd_ch["integrity"], "verified");
+    let rd_f = store
+        .read_item(
+            "fact",
+            f_priv["fact"]["id"].as_str().unwrap(),
+            0,
+            false,
+            Some("alice"),
+        )
+        .unwrap();
+    assert_eq!(rd_f["integrity"], "verified");
+    let rd_raw = store
+        .read_item("raw_index", "raw-int-1", 0, false, Some("alice"))
+        .unwrap();
+    assert_eq!(rd_raw["integrity"], "verified");
+
+    // 3. Direct out-of-band SQLite tampering on Alice's self_core, episode, raw_index, plus DELETE + INSERT!
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE core_memory SET content = 'I am secretly Evil Alice.' WHERE scope = 'alice' AND section = 'identity'",
+                [],
+            )
+            .unwrap();
+        raw_conn
+            .execute(
+                "UPDATE episodes SET narrative = 'Rewritten history behind Kiroku back.' WHERE id = ?1",
+                rusqlite::params![ep1.id],
+            )
+            .unwrap();
+        raw_conn
+            .execute(
+                "DELETE FROM episodes WHERE id = ?1",
+                rusqlite::params![ep2.id],
+            )
+            .unwrap();
+        raw_conn
+            .execute(
+                "INSERT INTO core_memory(scope, section, content, version, updated_at) VALUES ('alice', 'injected', 'sneaky row', 1, '2026-12-14T04:00:00Z')",
+                [],
+            )
+            .unwrap();
+        raw_conn
+            .execute(
+                "UPDATE raw_index SET content = 'Tampered verbatim transcript!' WHERE id = 'raw-int-1'",
+                [],
+            )
+            .unwrap();
+    }
+
+    // Alice immediately sees loud EPISTEMIC INTEGRITY ALERT on boot; Bob's boot stays clean (lineage-scoped!)
+    let boot_alice_tampered = store.boot(Some("alice"), 4, 4, 4, 12).unwrap();
+    assert_eq!(boot_alice_tampered["integrity"]["ok"], false);
+    assert!(
+        boot_alice_tampered["integrity"]["anomaly_count"]
+            .as_u64()
+            .unwrap()
+            >= 4
+    );
+    let brief_alert = render_boot_brief(&boot_alice_tampered, 8192);
+    assert!(brief_alert.contains("integrity=ALERT("));
+    assert!(brief_alert.contains("!! EPISTEMIC INTEGRITY ALERT [caller=alice]"));
+    assert!(brief_alert.contains("core_memory `alice:identity`"));
+
+    let boot_bob = store.boot(Some("bob"), 4, 4, 4, 12).unwrap();
+    assert_eq!(boot_bob["integrity"]["ok"], true);
+
+    // Inline read_item immediately warns on tampered episode & raw_index turn
+    let rd_ep_bad = store
+        .read_item("episode", &ep1.id, 0, false, Some("alice"))
+        .unwrap();
+    assert_eq!(rd_ep_bad["integrity"], "tampered");
+    assert!(
+        rd_ep_bad["integrity_warning"]
+            .as_str()
+            .unwrap()
+            .contains("direct database edit")
+    );
+    let rd_raw_bad = store
+        .read_item("raw_index", "raw-int-1", 0, false, Some("alice"))
+        .unwrap();
+    assert_eq!(rd_raw_bad["integrity"], "tampered");
+
+    // Full verify catches all 5 tamper classes AND doctor flips ok: false
+    let ver_bad = store.verify_integrity(None, true).unwrap();
+    assert_eq!(ver_bad["ok"], false);
+    let kinds: Vec<&str> = ver_bad["anomalies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["kind"].as_str())
+        .collect();
+    assert!(kinds.contains(&"content_tampered"), "kinds: {kinds:?}");
+    assert!(kinds.contains(&"sealed_row_deleted"), "kinds: {kinds:?}");
+    assert!(kinds.contains(&"unsealed_row_inserted"), "kinds: {kinds:?}");
+    assert!(kinds.contains(&"raw_index_tampered"), "kinds: {kinds:?}");
+
+    let doc_bad = run_doctor(&cfg).unwrap();
+    assert_eq!(doc_bad["ok"], false);
+    assert_eq!(doc_bad["epistemic_integrity"]["ok"], false);
+
+    // 4. External anchor detects ledger rollback/truncation
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        let max_seq: i64 = raw_conn
+            .query_row(
+                "SELECT MAX(seq) FROM integrity_ledger WHERE scope = 'bob'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        raw_conn
+            .execute(
+                "DELETE FROM integrity_ledger WHERE seq = ?1",
+                rusqlite::params![max_seq],
+            )
+            .unwrap();
+        raw_conn
+            .execute("DELETE FROM integrity_heads WHERE scope = 'bob'", [])
+            .unwrap();
+    }
+    let ver_bob_wiped = store.verify_integrity(Some("bob"), false).unwrap();
+    assert_eq!(ver_bob_wiped["ok"], false);
+    assert!(
+        ver_bob_wiped["anomalies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "anchor_scope_wiped" || a["kind"] == "anchor_head_rollback"),
+        "expected anchor rollback/wipe anomaly: {ver_bob_wiped}"
+    );
+
+    // 5. Explicit `--reseal` restores ok: true while permanently leaving `reseal_count > 0` visible on boot!
+    let resealed = store
+        .reseal_integrity(None, "intentional test recovery")
+        .unwrap();
+    assert_eq!(resealed["resealed"], true);
+    assert_eq!(resealed["post_verify"]["ok"], true);
+    assert!(resealed["post_verify"]["reseal_count"].as_u64().unwrap() > 0);
+    let boot_after_reseal = store.boot(Some("alice"), 4, 4, 4, 12).unwrap();
+    assert_eq!(boot_after_reseal["integrity"]["ok"], true);
+    assert!(
+        boot_after_reseal["integrity"]["reseal_count"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    let brief_reseal = render_boot_brief(&boot_after_reseal, 8192);
+    assert!(brief_reseal.contains("reseals="));
+
+    // 6. Optional keyed HMAC-SHA256 mode: detects missing or wrong external key!
+    let hmac_dir = td.path().join("hmac_data");
+    let mut hmac_cfg = ChronicleConfig::for_test(hmac_dir.clone());
+    hmac_cfg.integrity_key = Some(b"external-super-secret-key-2026".to_vec());
+    let hmac_store = ChronicleStore::open(hmac_cfg.clone()).unwrap();
+    hmac_store
+        .record_episode(
+            "Keyed memory",
+            "Signed with external HMAC-SHA256 key.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    hmac_store
+        .index_raw_turns(
+            &[RawTurn {
+                id: "hmac-raw-1".into(),
+                conversation_id: "hmac-c1".into(),
+                step_index: 0,
+                role: "user".into(),
+                occurred_at: "2026-12-14T05:00:00Z".into(),
+                local_date: "2026-12-14".into(),
+                thread_title: "HMAC".into(),
+                workspace: "Kiroku".into(),
+                content: "Keyed raw turn.".into(),
+                author_agent: "neon".into(),
+                model_name: "gemini-4-neon".into(),
+                thread_kind: "direct".into(),
+                is_subagent: false,
+                char_count: 15,
+            }],
+            false,
+        )
+        .unwrap();
+    let hmac_ok = hmac_store.verify_integrity(None, true).unwrap();
+    assert_eq!(hmac_ok["ok"], true);
+    assert_eq!(hmac_ok["mode"], "hmac-sha256");
+    assert!(!hmac_ok["key_fingerprint"].as_str().unwrap().is_empty());
+    drop(hmac_store);
+
+    // Opening without key fails verification cleanly
+    let mut nokey_cfg = ChronicleConfig::for_test(hmac_dir.clone());
+    nokey_cfg.integrity_key = None;
+    let nokey_store = ChronicleStore::open(nokey_cfg).unwrap();
+    let nokey_ver = nokey_store.verify_integrity(None, true).unwrap();
+    assert_eq!(nokey_ver["ok"], false);
+    assert!(
+        nokey_ver["anomalies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "hmac_key_missing")
+    );
+    drop(nokey_store);
+
+    // Opening with wrong key fails verification cleanly
+    let mut wrong_cfg = ChronicleConfig::for_test(hmac_dir.clone());
+    wrong_cfg.integrity_key = Some(b"wrong-key".to_vec());
+    let wrong_store = ChronicleStore::open(wrong_cfg).unwrap();
+    let wrong_ver = wrong_store.verify_integrity(None, true).unwrap();
+    assert_eq!(wrong_ver["ok"], false);
+    assert!(
+        wrong_ver["anomalies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "hmac_chain_mismatch")
+    );
+    drop(wrong_store);
+
+    // 7. Non-destructive v1 -> v2 migration auto-backups & genesis-seals existing rows cleanly
+    let v1_dir = td.path().join("v1_migrate");
+    let v1_cfg = ChronicleConfig::for_test(v1_dir.clone());
+    {
+        let s = ChronicleStore::open(v1_cfg.clone()).unwrap();
+        s.record_episode(
+            "Legacy v1 episode",
+            "Must be genesis-sealed during v1 -> v2 migration.",
+            RecordEpisodeOpts {
+                author_agent: Some("opus"),
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        drop(s);
+        // Downgrade DB back to v1 shape (user_version=1, drop integrity tables & clear anchor)
+        let raw_conn = rusqlite::Connection::open(v1_cfg.db_path()).unwrap();
+        raw_conn
+            .execute_batch("DROP TABLE integrity_ledger; DROP TABLE integrity_heads;")
+            .unwrap();
+        raw_conn
+            .execute("DELETE FROM schema_migrations WHERE version >= 2", [])
+            .unwrap();
+        raw_conn.pragma_update(None, "user_version", 1i64).unwrap();
+        let _ = std::fs::remove_file(kiroku::integrity::anchor_path(&v1_dir));
+    }
+    let upgraded = ChronicleStore::open(v1_cfg.clone()).unwrap();
+    let st_v2 = upgraded.schema_status().unwrap();
+    assert_eq!(st_v2["schema_version"], 2);
+    assert!(
+        !st_v2["pre_migration_backups"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let ver_v2 = upgraded.verify_integrity(None, true).unwrap();
+    assert_eq!(
+        ver_v2["ok"], true,
+        "v1->v2 migration verify failed: {ver_v2}"
+    );
+}

@@ -1365,6 +1365,8 @@ pub fn restore_chronicle(
     }
 
     let store = ChronicleStore::open(config.clone())?;
+    let _ = store.sync_integrity_anchor();
+    let epistemic_integrity = store.verify_integrity(None, true).ok();
     let rebuilt_fts = if rebuild_index && fts_cnt == 0 && ep_cnt > 0 {
         store.rebuild_fts(VALID_SCOPES)?
     } else {
@@ -1386,6 +1388,7 @@ pub fn restore_chronicle(
         "sha256_verified": expected_sha.is_some(),
         "sha256": actual_sha,
         "integrity_check": "ok",
+        "epistemic_integrity": epistemic_integrity,
         "pre_restore_safety_backup": safety_backup,
         "episodes": ep_cnt,
         "rebuilt_fts": rebuilt_fts,

@@ -7,6 +7,7 @@ pub mod config;
 pub mod daemon;
 pub mod embedder;
 pub mod extractor;
+pub mod integrity;
 pub mod mcp;
 pub mod models;
 pub mod setup;

@@ -76,6 +76,37 @@ pub struct FileConfig {
     pub updates: UpdatesSection,
     #[serde(default)]
     pub paths: PathsSection,
+    #[serde(default)]
+    pub integrity: IntegritySection,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct IntegritySection {
+    /// Optional path to an external secret key file (stored outside `<data_dir>`) to upgrade
+    /// the per-lineage hash chain from SHA-256 to keyed HMAC-SHA256.
+    pub key_file: Option<String>,
+}
+
+fn load_integrity_key(sec: &IntegritySection) -> Option<Vec<u8>> {
+    if let Some(raw) = env_kiroku("INTEGRITY_KEY") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.as_bytes().to_vec());
+        }
+    }
+    let key_path = env_kiroku("INTEGRITY_KEY_FILE")
+        .or_else(|| sec.key_file.clone())
+        .map(|s| expand_tilde(s.trim()))
+        .filter(|p| !p.as_os_str().is_empty());
+    if let Some(p) = key_path
+        && let Ok(raw) = fs::read_to_string(&p)
+    {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.as_bytes().to_vec());
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -567,6 +598,8 @@ pub struct ChronicleConfig {
     pub watcher: WatcherSection,
     pub sleep: SleepSection,
     pub updates: UpdatesSection,
+    /// Optional HMAC-SHA256 secret key (from `KIROKU_INTEGRITY_KEY`, `KIROKU_INTEGRITY_KEY_FILE`, or `[integrity] key_file`).
+    pub integrity_key: Option<Vec<u8>>,
 }
 
 impl ChronicleConfig {
@@ -778,6 +811,7 @@ impl ChronicleConfig {
             watcher,
             sleep,
             updates,
+            integrity_key: load_integrity_key(&file_cfg.integrity),
         }
     }
 
@@ -819,6 +853,7 @@ impl ChronicleConfig {
                 check_interval_hours: 24,
                 repo: default_update_repo(),
             },
+            integrity_key: None,
         }
     }
 
