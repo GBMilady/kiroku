@@ -4,6 +4,27 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create or patch in-place (e.g. v1.0.1)"
+        required: true
+        type: string
+      platform:
+        description: "Target platform(s) to build (use a single OS for OS-only patches)"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - windows
+          - macos
+          - linux
+      skip_tests:
+        description: "Skip pre-release cargo test (use only when CI already passed on this commit)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -13,9 +34,110 @@ env:
   HF_BGE_BASE: "https://huggingface.co/Qdrant/bge-small-en-v1.5-onnx-Q/resolve/main"
 
 jobs:
+  plan:
+    name: Plan release targets
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      platform: ${{ steps.plan.outputs.platform }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      test_os: ${{ steps.plan.outputs.test_os }}
+      run_tests: ${{ steps.plan.outputs.run_tests }}
+    steps:
+      - id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PLATFORM: ${{ inputs.platform }}
+          INPUT_SKIP_TESTS: ${{ inputs.skip_tests }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+
+          event = os.environ["EVENT_NAME"]
+          tag = os.environ["INPUT_TAG"].strip() if event == "workflow_dispatch" else os.environ["REF_NAME"].strip()
+          platform = (os.environ.get("INPUT_PLATFORM") or "all").strip().lower() if event == "workflow_dispatch" else "all"
+          skip_tests = event == "workflow_dispatch" and os.environ.get("INPUT_SKIP_TESTS", "").lower() == "true"
+
+          if not tag.startswith("v"):
+              raise SystemExit(f"Release tag must start with 'v', got: {tag!r}")
+
+          all_targets = [
+              {
+                  "group": "macos",
+                  "os": "macos-15",
+                  "target": "aarch64-apple-darwin",
+                  "archive": "tar.gz",
+                  "bin": "kiroku",
+                  "ort_slug": "osx-arm64",
+                  "ort_ext": "tgz",
+                  "ort_lib": "libonnxruntime.dylib",
+              },
+              {
+                  "group": "macos",
+                  "os": "macos-15",
+                  "target": "x86_64-apple-darwin",
+                  "archive": "tar.gz",
+                  "bin": "kiroku",
+                  "ort_slug": "osx-x86_64",
+                  "ort_ext": "tgz",
+                  "ort_lib": "libonnxruntime.dylib",
+              },
+              {
+                  "group": "linux",
+                  "os": "ubuntu-22.04",
+                  "target": "x86_64-unknown-linux-gnu",
+                  "archive": "tar.gz",
+                  "bin": "kiroku",
+                  "ort_slug": "linux-x64",
+                  "ort_ext": "tgz",
+                  "ort_lib": "libonnxruntime.so",
+              },
+              {
+                  "group": "linux",
+                  "os": "ubuntu-24.04-arm",
+                  "target": "aarch64-unknown-linux-gnu",
+                  "archive": "tar.gz",
+                  "bin": "kiroku",
+                  "ort_slug": "linux-aarch64",
+                  "ort_ext": "tgz",
+                  "ort_lib": "libonnxruntime.so",
+              },
+              {
+                  "group": "windows",
+                  "os": "windows-latest",
+                  "target": "x86_64-pc-windows-msvc",
+                  "archive": "zip",
+                  "bin": "kiroku.exe",
+                  "ort_slug": "win-x64",
+                  "ort_ext": "zip",
+                  "ort_lib": "onnxruntime.dll",
+              },
+          ]
+
+          selected = [t for t in all_targets if platform == "all" or t["group"] == platform]
+          if not selected:
+              raise SystemExit(f"Unknown platform selector: {platform!r}")
+
+          test_os = {
+              "windows": "windows-latest",
+              "macos": "macos-15",
+          }.get(platform, "ubuntu-22.04")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"tag={tag}\n")
+              out.write(f"platform={platform}\n")
+              out.write(f"test_os={test_os}\n")
+              out.write(f"run_tests={'false' if skip_tests else 'true'}\n")
+              out.write(f"matrix={json.dumps({'include': selected}, separators=(',', ':'))}\n")
+          PY
+
   test:
-    name: Verify tests before release
-    runs-on: ubuntu-22.04
+    name: Verify tests (${{ needs.plan.outputs.test_os }})
+    needs: plan
+    if: ${{ needs.plan.outputs.run_tests == 'true' }}
+    runs-on: ${{ needs.plan.outputs.test_os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -28,47 +150,12 @@ jobs:
 
   build:
     name: Build (${{ matrix.target }})
-    needs: test
+    needs: [plan, test]
+    if: ${{ always() && needs.plan.result == 'success' && (needs.test.result == 'success' || needs.test.result == 'skipped') }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: macos-15
-            target: aarch64-apple-darwin
-            archive: tar.gz
-            bin: kiroku
-            ort_slug: osx-arm64
-            ort_ext: tgz
-            ort_lib: libonnxruntime.dylib
-          - os: macos-15
-            target: x86_64-apple-darwin
-            archive: tar.gz
-            bin: kiroku
-            ort_slug: osx-x86_64
-            ort_ext: tgz
-            ort_lib: libonnxruntime.dylib
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            archive: tar.gz
-            bin: kiroku
-            ort_slug: linux-x64
-            ort_ext: tgz
-            ort_lib: libonnxruntime.so
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            archive: tar.gz
-            bin: kiroku
-            ort_slug: linux-aarch64
-            ort_ext: tgz
-            ort_lib: libonnxruntime.so
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            archive: zip
-            bin: kiroku.exe
-            ort_slug: win-x64
-            ort_ext: zip
-            ort_lib: onnxruntime.dll
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
 
@@ -90,12 +177,14 @@ jobs:
       - name: Package light + full offline archives (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
         run: |
           set -euo pipefail
-          STAGE="kiroku-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          STAGE="kiroku-${RELEASE_TAG}-${{ matrix.target }}"
           FULL_STAGE="${STAGE}-full"
 
-          # 1. Light archive (~5 MB — fast upgrades & standard `kiroku init`)
+          # 1. Light archive (~5 MB — fast upgrades & custom embedder setups)
           mkdir -p "dist/${STAGE}/skills/kiroku"
           cp "rust/target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${STAGE}/${{ matrix.bin }}"
           chmod +x "dist/${STAGE}/${{ matrix.bin }}"
@@ -126,12 +215,14 @@ jobs:
       - name: Package light + full offline archives (Windows)
         if: matrix.archive == 'zip'
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
         run: |
           $ErrorActionPreference = "Stop"
-          $stage = "kiroku-$env:GITHUB_REF_NAME-${{ matrix.target }}"
+          $stage = "kiroku-$env:RELEASE_TAG-${{ matrix.target }}"
           $fullStage = "$stage-full"
 
-          # 1. Light archive (~5 MB — fast upgrades & standard `kiroku init`)
+          # 1. Light archive (~5 MB — fast upgrades & custom embedder setups)
           New-Item -ItemType Directory -Force -Path "dist/$stage/skills/kiroku" | Out-Null
           Copy-Item "rust/target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/$stage/${{ matrix.bin }}"
           Copy-Item README.md, BOOTSTRAP.md, LICENSE-MIT, LICENSE-APACHE "dist/$stage/"
@@ -169,25 +260,66 @@ jobs:
             dist/*.zip
 
   publish:
-    name: Publish GitHub Release
-    needs: build
+    name: Publish GitHub Release (${{ needs.plan.outputs.tag }} · ${{ needs.plan.outputs.platform }})
+    needs: [plan, build]
     runs-on: ubuntu-24.04
     steps:
-      - name: Download all artifacts
+      - name: Download built artifacts
         uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
-        working-directory: dist
-        run: sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+      - name: Publish or patch GitHub Release & merge SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          PLATFORM: ${{ needs.plan.outputs.platform }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          ARCHIVES=(dist/*.tar.gz dist/*.zip)
+          if [ "${#ARCHIVES[@]}" -eq 0 ]; then
+            echo "No release archives found in dist/" >&2
+            exit 1
+          fi
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          files: |
-            dist/*.tar.gz
-            dist/*.zip
-            dist/SHA256SUMS.txt
+          # Compute fresh hashes for newly built archives
+          (
+            cd dist
+            shopt -s nullglob
+            files=(*.tar.gz *.zip)
+            sha256sum "${files[@]}"
+          ) > /tmp/new-sums.txt
+
+          if gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG exists — patching only rebuilt ($PLATFORM) assets and merging SHA256SUMS.txt"
+            rm -f /tmp/old-sums.txt
+            gh release download "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" -p "SHA256SUMS.txt" -O /tmp/old-sums.txt 2>/dev/null || true
+            python3 - <<'PY'
+          import os
+          sums = {}
+          for path in ("/tmp/old-sums.txt", "/tmp/new-sums.txt"):
+              if not os.path.exists(path):
+                  continue
+              with open(path, encoding="utf-8") as fh:
+                  for line in fh:
+                      line = line.strip()
+                      if not line:
+                          continue
+                      parts = line.split(None, 1)
+                      if len(parts) == 2:
+                          digest, name = parts[0], parts[1].lstrip("*")
+                          sums[name] = digest
+          with open("dist/SHA256SUMS.txt", "w", encoding="utf-8") as out:
+              for name in sorted(sums):
+                  out.write(f"{sums[name]}  {name}\n")
+          PY
+            gh release upload "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" "${ARCHIVES[@]}" dist/SHA256SUMS.txt --clobber
+          else
+            echo "Creating new GitHub Release $RELEASE_TAG ($PLATFORM)"
+            sort -k2 /tmp/new-sums.txt > dist/SHA256SUMS.txt
+            gh release create "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" "${ARCHIVES[@]}" dist/SHA256SUMS.txt --generate-notes
+          fi

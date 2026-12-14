@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use sha2::{Digest, Sha256};
 
 pub const DEFAULT_EMBEDDING_MODEL: &str = "BAAI/bge-small-en-v1.5";
@@ -516,19 +517,25 @@ pub fn default_data_dir() -> PathBuf {
 }
 
 /// Compute a safe Unix socket path guaranteed to fit within the 104-byte `sun_path` limit on macOS/BSD/Linux.
+/// On non-Unix (Windows), no `sun_path` socket is bound so the preferred path is returned unchanged.
 pub fn safe_socket_path(preferred: PathBuf, data_dir: &Path) -> PathBuf {
-    let s = preferred.to_string_lossy();
-    if s.len() <= 96 {
-        return preferred;
-    }
-    let mut h = Sha256::new();
-    h.update(data_dir.to_string_lossy().as_bytes());
-    let hex_hash = hex::encode(h.finalize());
-    #[cfg(unix)]
-    let uid = unsafe { libc::geteuid() };
     #[cfg(not(unix))]
-    let uid = 0u32;
-    PathBuf::from(format!("/tmp/kiroku-{uid}-{}.sock", &hex_hash[..10]))
+    {
+        let _ = data_dir;
+        preferred
+    }
+    #[cfg(unix)]
+    {
+        let s = preferred.to_string_lossy();
+        if s.len() <= 96 {
+            return preferred;
+        }
+        let mut h = Sha256::new();
+        h.update(data_dir.to_string_lossy().as_bytes());
+        let hex_hash = hex::encode(h.finalize());
+        let uid = unsafe { libc::geteuid() };
+        PathBuf::from(format!("/tmp/kiroku-{uid}-{}.sock", &hex_hash[..10]))
+    }
 }
 
 #[derive(Debug, Clone)]

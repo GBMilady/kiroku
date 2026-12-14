@@ -542,6 +542,7 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
     } else if matches!(config.embedding_backend.as_str(), "none" | "disabled") && onnx_ready {
         warnings.push("ONNX model/library are present on disk, but `[embedder] backend` is set to `none`. Run `kiroku init` (or set `backend = \"onnx\"` in config.toml) to enable hybrid semantic search.".to_string());
     }
+    #[cfg(unix)]
     if sock.to_string_lossy().len() > 103 {
         warnings.push(format!("Socket path exceeds 103 bytes: {}", sock.display()));
     }

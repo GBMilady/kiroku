@@ -191,7 +191,7 @@ Because Kiroku keys memory by **model lineage** rather than orchestrator, everyt
 ### Autonomous First-Person Sleep Consolidation
 
 1. **Always-On Interactive Reflection Cue (Zero Setup, Every Harness):** The daemon's background `[watcher]` (on by default, 120s) indexes new turns strictly into `raw_index`—never touching `self_core` or episodes. As settled sessions (`>= 15 min` idle) accumulate from *any* harness, `kiroku_boot` appends a 1-line `[REFLECTION DUE]` cue so the next session in *any* tool can reflect inline via `kiroku_pending`.
-2. **Native Unattended Sleep Loop (In-Daemon on Unix/Docker, CLI on Windows):** Enable `[sleep]` in `<data_dir>/config.toml`—zero cron/launchd wrapper scripts, zero tokens spent on lineages with no pending work:
+2. **Native Unattended Sleep Loop (Built Into `kiroku daemon` on macOS, Linux, WSL2 & Windows):** Enable `[sleep]` in `<data_dir>/config.toml`—zero cron/launchd wrapper scripts, zero tokens spent on lineages with no pending work:
 
    ```toml
    [sleep]
@@ -211,14 +211,14 @@ Because Kiroku keys memory by **model lineage** rather than orchestrator, everyt
    model = "claude-opus-5-5"
    ```
 
-   Test safely anytime with `kiroku sleep --dry-run`. On native Windows (standalone mode), trigger `kiroku sleep` from Task Scheduler.
+   Test safely anytime with `kiroku sleep --dry-run` (or run `kiroku sleep` on demand from cron / launchd / Windows Task Scheduler). In **Docker**, the slim container does not bundle your host agent CLIs, so interactive `[REFLECTION DUE]` cues fire inside any host harness session while unattended headless `[sleep]` should run from the host against a bind-mounted `./data` directory.
 3. **Orchestrator-Native Schedules:** In **T3 Code**, schedule a periodic `schedule_task` (`freshSession: true`) per lineage; in **Herdr**, gate on `kiroku pending --exit-code` and spawn short panes via `hc` with `kiroku pending --agent <id> --emit-prompt`.
 
 ---
 
 ## Platforms: macOS, Linux, Docker & Windows
 
-- **macOS & Linux (Native — Recommended):** Prebuilt releases for `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `aarch64-unknown-linux-gnu`. Full shared Unix-socket daemon (`0600` socket, automatic `/tmp/kiroku-*.sock` fallback for long paths, lifetime `flock` single-daemon guarantee, automatic ONNX Runtime setup).
+- **macOS & Linux (Native — Recommended):** Prebuilt releases for macOS (Apple Silicon & Intel) and Linux (x86_64 & ARM64). Full shared Unix-socket daemon (`0600` socket, automatic `/tmp/kiroku-*.sock` fallback for long paths, lifetime `flock` single-daemon guarantee, automatic ONNX Runtime setup).
 - **Docker:** Start the shared daemon container with a persistent `/data` volume:
   ```bash
   docker compose up -d --build
@@ -232,11 +232,11 @@ Because Kiroku keys memory by **model lineage** rather than orchestrator, everyt
     "args": ["exec", "-i", "-e", "KIROKU_AGENT_ID=opus", "kiroku", "kiroku", "mcp"]
   }
   ```
-  *(Uncomment the read-only host transcript mounts in [docker-compose.yml](docker-compose.yml) to run `backfill-prepare` inside Docker.)*
+  *(Uncomment the read-only host transcript mounts in [docker-compose.yml](docker-compose.yml) to run `backfill-prepare` and the background `[watcher]` inside Docker. Because the slim container doesn't include your host agent CLIs, interactive `[REFLECTION DUE]` wake-up cues work out of the box, while unattended `[sleep]` should be invoked from the host against a bind-mounted `./data:/data` volume.)*
 - **Windows:**
-  1. **WSL2 (Recommended):** Run the Linux `x86_64-unknown-linux-gnu` binary for the full shared daemon and automatic ONNX Runtime download.
-  2. **Docker Desktop:** Run the container setup above.
-  3. **Native Windows (`x86_64-pc-windows-msvc`):** Runs directly in standalone SQLite WAL mode (`busy_timeout = 15s`). `kiroku init` automatically downloads `onnxruntime.dll` + `bge-small-en-v1.5` for local hybrid semantic search (or use the `-full.zip` offline bundle, `[embedder] backend = "http"` for Ollama/`llama-server`, or `--skip-model` for FTS-only).
+  1. **Native Windows (x86_64):** Full native support—`kiroku mcp` runs directly in SQLite WAL mode (`busy_timeout = 15s`) and quietly auto-spawns the single-instance background `kiroku daemon` service for `[watcher]` + `[sleep]` + `[updates]` (zero console window; disable with `--standalone` / `KIROKU_NO_DAEMON=1`). `kiroku init` automatically downloads `onnxruntime.dll` + `bge-small-en-v1.5` for local hybrid semantic search (or use the `-full.zip` offline bundle, `[embedder] backend = "http"` for Ollama/`llama-server`, or `--skip-model` for FTS-only).
+  2. **WSL2:** Run the Linux x86_64 binary for the shared Unix-socket daemon inside WSL2.
+  3. **Docker Desktop:** Run the container setup above.
 
 ---
 

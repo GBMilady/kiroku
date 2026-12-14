@@ -1,4 +1,4 @@
-//! Shared local Unix-domain-socket daemon (`daemon`) & auto-spawning stdio MCP shim (`mcp`).
+//! Shared local daemon (`daemon`) & auto-spawning stdio MCP shim (`mcp`).
 //!
 //! On Unix (macOS / Linux / WSL2):
 //! - Exclusive lifetime `flock` on `<data_dir>/.daemon.lock` -> 2 daemons on cold start is mathematically impossible.
@@ -9,9 +9,113 @@
 //! - Binary signature handshake (`version:size:mtime`), `SIGTERM`/`SIGINT` cleanup, `catch_unwind`, `MSG_PEEK | MSG_DONTWAIT`.
 //!
 //! On non-Unix (native Windows):
-//! - `run_mcp_stdio` runs cleanly in direct in-process SQLite WAL mode (for the shared multi-tab daemon on Windows, use WSL2 or Docker).
+//! - `run_daemon` runs the exact same background `[watcher]` + `[sleep]` + `[updates]` service with OS-enforced
+//!   single-instance locking (`share_mode(0)` on `<data_dir>/.daemon.lock`), heartbeat liveness, and graceful
+//!   `.daemon.stop` shutdown for `restore`/`init`.
+//! - `run_mcp_stdio` serves MCP directly in-process over SQLite WAL (`busy_timeout = 15s`) and quietly auto-spawns
+//!   the detached background `kiroku daemon` when `[watcher]` or `[sleep]` is enabled (unless `--standalone` / `KIROKU_NO_DAEMON=1`).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use crate::config::ChronicleConfig;
+use crate::storage::ChronicleStore;
 
 pub use platform::*;
+
+/// Sleep for `total_secs` in short 250ms ticks so background maintenance threads exit promptly on shutdown.
+fn sleep_interruptible(total_secs: u64, shutdown: &AtomicBool) {
+    let ticks = total_secs.saturating_mul(4);
+    for _ in 0..ticks {
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Run one incremental `[watcher]` extraction + indexing pass over recent active sessions.
+pub fn run_watcher_tick(store: &ChronicleStore, config: &ChronicleConfig) -> usize {
+    let lookback = (chrono::Utc::now() - chrono::Duration::days(1))
+        .format("%Y-%m-%d")
+        .to_string();
+    let known_cids = store.existing_native_conversation_ids().unwrap_or_default();
+    let res = crate::extractor::extract_all_harnesses_with_known(
+        config,
+        false,
+        Some(&lookback),
+        None,
+        Some(&known_cids),
+    );
+    if res.turns.is_empty() {
+        return 0;
+    }
+    let count = res.turns.len();
+    let _ = store.index_raw_turns(&res.turns, config.watcher.embed_new_turns);
+    count
+}
+
+/// Spawn the platform-independent background maintenance loops (`[watcher]`, `[updates]`, `[sleep]`).
+/// Shared identically by both Unix and native Windows daemons.
+fn spawn_background_workers(
+    store: Arc<ChronicleStore>,
+    config: ChronicleConfig,
+    shutdown: &'static AtomicBool,
+) {
+    // 1. Optional incremental transcript watcher
+    if config.watcher.enabled {
+        let st_watch = Arc::clone(&store);
+        let cfg_watch = config.clone();
+        let interval = cfg_watch.watcher.interval_secs.max(10);
+        thread::spawn(move || {
+            while !shutdown.load(Ordering::SeqCst) {
+                sleep_interruptible(interval, shutdown);
+                if shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                let _ = run_watcher_tick(&st_watch, &cfg_watch);
+            }
+        });
+    }
+
+    // 2. Passive cached GitHub release check (off hot path; runs once shortly after startup, then per TTL)
+    if config.updates.check_enabled {
+        let cfg_updates = config.clone();
+        let interval_secs = cfg_updates.updates.check_interval_hours.max(1) * 3600;
+        thread::spawn(move || {
+            sleep_interruptible(10, shutdown);
+            while !shutdown.load(Ordering::SeqCst) {
+                let _ = crate::setup::check_for_updates(&cfg_updates, false);
+                sleep_interruptible(interval_secs, shutdown);
+            }
+        });
+    }
+
+    // 3. Native in-daemon autonomous first-person sleep consolidation (zero shell scripts / zero OS cron glue!)
+    if config.sleep.enabled && !config.sleep.agents.is_empty() {
+        let st_sleep = Arc::clone(&store);
+        let cfg_sleep = config;
+        thread::spawn(move || {
+            let interval_secs = cfg_sleep.sleep.interval_hours.max(1) * 3600;
+            // Short startup grace period so interactive boot/watcher settle first
+            sleep_interruptible(30, shutdown);
+            while !shutdown.load(Ordering::SeqCst) {
+                if crate::setup::sleep_interval_elapsed(&cfg_sleep) {
+                    let _ = crate::setup::run_sleep_consolidation(
+                        &cfg_sleep,
+                        Some(&st_sleep),
+                        None,
+                        false,
+                    );
+                }
+                let check_step = interval_secs.min(300);
+                sleep_interruptible(check_step, shutdown);
+            }
+        });
+    }
+}
 
 #[cfg(unix)]
 mod platform {
@@ -197,8 +301,7 @@ mod platform {
         }
 
         let db_path = config.db_path();
-        let watcher_cfg = config.watcher.clone();
-        let cfg_for_watch = config.clone();
+        let cfg_for_bg = config.clone();
         let store = Arc::new(ChronicleStore::open(config)?);
         let initial_inode = db_file_inode(&db_path);
 
@@ -214,95 +317,8 @@ mod platform {
         // Release restore_sh now that DB is open & socket is bound; keep _daemon_lock held until exit!
         drop(restore_sh);
 
-        // Optional opt-in background incremental transcript watcher
-        let cfg_for_updates = cfg_for_watch.clone();
-        if watcher_cfg.enabled {
-            let st_watch = Arc::clone(&store);
-            let interval = watcher_cfg.interval_secs.max(10);
-            let embed_new = watcher_cfg.embed_new_turns;
-            thread::spawn(move || {
-                let mut elapsed = 0u64;
-                while !DAEMON_SHUTDOWN.load(Ordering::SeqCst) {
-                    thread::sleep(Duration::from_secs(1));
-                    elapsed += 1;
-                    if elapsed < interval {
-                        continue;
-                    }
-                    elapsed = 0;
-                    if DAEMON_SHUTDOWN.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    // Only scan recent active turns (since yesterday UTC) so watch ticks stay fast & low-I/O
-                    let lookback = (chrono::Utc::now() - chrono::Duration::days(1))
-                        .format("%Y-%m-%d")
-                        .to_string();
-                    let known_cids = st_watch
-                        .existing_native_conversation_ids()
-                        .unwrap_or_default();
-                    let res = crate::extractor::extract_all_harnesses_with_known(
-                        &cfg_for_watch,
-                        false,
-                        Some(&lookback),
-                        None,
-                        Some(&known_cids),
-                    );
-                    if !res.turns.is_empty() && !DAEMON_SHUTDOWN.load(Ordering::SeqCst) {
-                        let _ = st_watch.index_raw_turns(&res.turns, embed_new);
-                    }
-                }
-            });
-        }
-
-        // Passive cached GitHub release check (off hot path; runs once shortly after startup, then per TTL)
-        let cfg_for_sleep = cfg_for_updates.clone();
-        if cfg_for_updates.updates.check_enabled {
-            let interval_secs = cfg_for_updates.updates.check_interval_hours.max(1) * 3600;
-            thread::spawn(move || {
-                let mut waited = 0u64;
-                while waited < 10 && !DAEMON_SHUTDOWN.load(Ordering::SeqCst) {
-                    thread::sleep(Duration::from_secs(1));
-                    waited += 1;
-                }
-                while !DAEMON_SHUTDOWN.load(Ordering::SeqCst) {
-                    let _ = crate::setup::check_for_updates(&cfg_for_updates, false);
-                    let mut elapsed = 0u64;
-                    while elapsed < interval_secs && !DAEMON_SHUTDOWN.load(Ordering::SeqCst) {
-                        thread::sleep(Duration::from_secs(5));
-                        elapsed += 5;
-                    }
-                }
-            });
-        }
-
-        // Native in-daemon autonomous first-person sleep consolidation (zero shell scripts / zero OS cron glue!)
-        if cfg_for_sleep.sleep.enabled && !cfg_for_sleep.sleep.agents.is_empty() {
-            let st_sleep = Arc::clone(&store);
-            thread::spawn(move || {
-                let interval_secs = cfg_for_sleep.sleep.interval_hours.max(1) * 3600;
-                // Short startup grace period so interactive boot/watcher settle first
-                let mut waited = 0u64;
-                while waited < 30 && !DAEMON_SHUTDOWN.load(Ordering::SeqCst) {
-                    thread::sleep(Duration::from_secs(1));
-                    waited += 1;
-                }
-                while !DAEMON_SHUTDOWN.load(Ordering::SeqCst) {
-                    if crate::setup::sleep_interval_elapsed(&cfg_for_sleep) {
-                        let _ = crate::setup::run_sleep_consolidation(
-                            &cfg_for_sleep,
-                            Some(&st_sleep),
-                            None,
-                            false,
-                        );
-                    }
-                    let mut elapsed = 0u64;
-                    let check_step = interval_secs.min(300);
-                    while elapsed < check_step && !DAEMON_SHUTDOWN.load(Ordering::SeqCst) {
-                        thread::sleep(Duration::from_secs(5));
-                        elapsed += 5;
-                    }
-                }
-            });
-        }
+        // Background maintenance loops ([watcher], [updates], [sleep]) shared across Unix & Windows
+        super::spawn_background_workers(Arc::clone(&store), cfg_for_bg, &DAEMON_SHUTDOWN);
 
         let my_sig = Arc::new(binary_build_signature());
         let active_clients = Arc::new(AtomicUsize::new(0));
@@ -903,34 +919,124 @@ mod platform {
 #[cfg(not(unix))]
 mod platform {
     use std::env;
+    use std::fs;
+    #[cfg(windows)]
+    use std::fs::{File, OpenOptions};
     use std::io::{BufRead, Write};
     use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-    use anyhow::{Result, anyhow};
+    use anyhow::{Context, Result};
     use serde_json::Value;
 
     use crate::config::ChronicleConfig;
     use crate::mcp::{CallContext, handle_jsonrpc_message};
     use crate::storage::ChronicleStore;
 
-    /// Non-Unix lock stub (native Windows runs in direct SQLite WAL mode with busy_timeout).
-    pub struct FileLock;
+    static DAEMON_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+    /// Cross-process OS handle lock on Windows (using `CreateFileW` sharing modes: `share_mode(0)` for
+    /// exclusive, `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` for shared).
+    /// Automatically released by the Windows kernel on drop or process termination.
+    pub struct FileLock {
+        #[cfg(windows)]
+        _file: File,
+    }
+
+    #[cfg(windows)]
+    fn is_lock_contention(err: &std::io::Error) -> bool {
+        // ERROR_SHARING_VIOLATION (32) / ERROR_LOCK_VIOLATION (33)
+        matches!(err.raw_os_error(), Some(32) | Some(33))
+            || err.kind() == std::io::ErrorKind::PermissionDenied
+    }
 
     impl FileLock {
-        pub fn acquire_shared(_path: &Path) -> Result<Self> {
-            Ok(Self)
+        #[cfg(windows)]
+        fn open_with_share_mode(path: &Path, share_mode: u32) -> std::io::Result<File> {
+            use std::os::windows::fs::OpenOptionsExt;
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .share_mode(share_mode)
+                .open(path)
         }
-        pub fn acquire_exclusive(_path: &Path) -> Result<Self> {
-            Ok(Self)
+
+        pub fn acquire_shared(path: &Path) -> Result<Self> {
+            #[cfg(windows)]
+            {
+                const SHARE_ALL: u32 = 1 | 2 | 4;
+                let deadline = Instant::now() + Duration::from_secs(15);
+                loop {
+                    match Self::open_with_share_mode(path, SHARE_ALL) {
+                        Ok(file) => return Ok(Self { _file: file }),
+                        Err(e) if is_lock_contention(&e) && Instant::now() < deadline => {
+                            thread::sleep(Duration::from_millis(25));
+                        }
+                        Err(e) => {
+                            return Err(anyhow::Error::from(e)).with_context(|| {
+                                format!("failed to acquire shared lock {}", path.display())
+                            });
+                        }
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = path;
+                Ok(Self {})
+            }
         }
-        pub fn lock_shared(_path: &Path) -> Result<Self> {
-            Ok(Self)
+
+        pub fn acquire_exclusive(path: &Path) -> Result<Self> {
+            #[cfg(windows)]
+            {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                loop {
+                    match Self::open_with_share_mode(path, 0) {
+                        Ok(file) => return Ok(Self { _file: file }),
+                        Err(e) if is_lock_contention(&e) && Instant::now() < deadline => {
+                            thread::sleep(Duration::from_millis(25));
+                        }
+                        Err(e) => {
+                            return Err(anyhow::Error::from(e)).with_context(|| {
+                                format!("failed to acquire exclusive lock {}", path.display())
+                            });
+                        }
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = path;
+                Ok(Self {})
+            }
         }
-        pub fn lock_exclusive(_path: &Path) -> Result<Self> {
-            Ok(Self)
-        }
-        pub fn try_lock_exclusive(_path: &Path) -> Result<Option<Self>> {
-            Ok(Some(Self))
+
+        pub fn try_acquire_exclusive(path: &Path) -> Result<Option<Self>> {
+            #[cfg(windows)]
+            {
+                match Self::open_with_share_mode(path, 0) {
+                    Ok(file) => Ok(Some(Self { _file: file })),
+                    Err(e) if is_lock_contention(&e) => Ok(None),
+                    Err(e) => Err(anyhow::Error::from(e)).with_context(|| {
+                        format!("failed to try exclusive lock {}", path.display())
+                    }),
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = path;
+                Ok(Some(Self {}))
+            }
         }
     }
 
@@ -942,19 +1048,164 @@ mod platform {
         data_dir.join(".daemon.lock")
     }
 
+    fn daemon_stop_path(data_dir: &Path) -> PathBuf {
+        data_dir.join(".daemon.stop")
+    }
+
+    fn daemon_heartbeat_path(socket_path: &Path) -> PathBuf {
+        socket_path.with_extension("heartbeat")
+    }
+
     pub fn binary_build_signature() -> String {
-        env!("CARGO_PKG_VERSION").to_string()
+        let ver = env!("CARGO_PKG_VERSION");
+        if let Ok(exe) = env::current_exe()
+            && let Ok(meta) = fs::metadata(&exe)
+        {
+            let sz = meta.len();
+            let mt = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            return format!("{ver}:{sz}:{mt}");
+        }
+        ver.to_string()
     }
 
-    pub fn run_daemon(_config: ChronicleConfig) -> Result<()> {
-        Err(anyhow!(
-            "Shared Unix-socket daemon mode is only available on Unix (macOS / Linux / WSL2). \
-             On native Windows, `kiroku mcp` runs directly in standalone SQLite WAL mode."
-        ))
+    /// Run the native Windows background daemon service: single-instance `[watcher]`, `[sleep]`, and
+    /// `[updates]` maintenance loops over SQLite WAL (`busy_timeout = 15s`), with graceful `.daemon.stop`
+    /// shutdown for `kiroku restore` / `kiroku init`.
+    pub fn run_daemon(config: ChronicleConfig) -> Result<()> {
+        DAEMON_SHUTDOWN.store(false, Ordering::SeqCst);
+
+        let sock = config.socket_path.clone();
+        if let Some(parent) = sock.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::create_dir_all(&config.data_dir)?;
+
+        // Lock ordering invariant: .restore.lock (SH) BEFORE .daemon.lock (EX|NB).
+        let restore_sh = FileLock::acquire_shared(&restore_lock_path(&config.data_dir))?;
+        let Some(_daemon_lock) =
+            FileLock::try_acquire_exclusive(&daemon_lock_path(&config.data_dir))?
+        else {
+            return Ok(());
+        };
+
+        let stop_path = daemon_stop_path(&config.data_dir);
+        let _ = fs::remove_file(&stop_path);
+
+        let pid_path = sock.with_extension("pid");
+        let hb_path = daemon_heartbeat_path(&sock);
+        let cfg_for_bg = config.clone();
+        let store = Arc::new(ChronicleStore::open(config)?);
+
+        let pid_str = std::process::id().to_string();
+        let _ = fs::write(&pid_path, &pid_str);
+        let _ = fs::write(&hb_path, &pid_str);
+
+        // Release restore_sh now that DB is open; keep _daemon_lock held until exit!
+        drop(restore_sh);
+
+        // Background maintenance loops ([watcher], [updates], [sleep]) shared identically with Unix
+        super::spawn_background_workers(Arc::clone(&store), cfg_for_bg, &DAEMON_SHUTDOWN);
+
+        let mut last_hb = Instant::now();
+        while !DAEMON_SHUTDOWN.load(Ordering::SeqCst) {
+            if !store.is_healthy() || stop_path.exists() {
+                DAEMON_SHUTDOWN.store(true, Ordering::SeqCst);
+                break;
+            }
+            if last_hb.elapsed() >= Duration::from_secs(2) {
+                let _ = fs::write(&hb_path, &pid_str);
+                last_hb = Instant::now();
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+
+        let _ = fs::remove_file(&pid_path);
+        let _ = fs::remove_file(&hb_path);
+        let _ = fs::remove_file(&stop_path);
+        drop(store);
+        Ok(())
     }
 
-    pub fn stop_daemon_if_running(_socket_path: &Path, _data_dir: &Path) -> Result<bool> {
-        Ok(false)
+    /// Gracefully stop a running Windows background daemon by writing `.daemon.stop` and waiting until
+    /// it releases `.daemon.lock` (guaranteeing its SQLite handle is closed before `restore` swaps files).
+    pub fn stop_daemon_if_running(socket_path: &Path, data_dir: &Path) -> Result<bool> {
+        let dlock = daemon_lock_path(data_dir);
+        let stop_path = daemon_stop_path(data_dir);
+        let pid_path = socket_path.with_extension("pid");
+        let hb_path = daemon_heartbeat_path(socket_path);
+
+        let lock_held = dlock.exists()
+            && FileLock::try_acquire_exclusive(&dlock)
+                .ok()
+                .flatten()
+                .is_none();
+        if !lock_held && !check_daemon_alive(socket_path) {
+            let _ = fs::remove_file(&stop_path);
+            return Ok(false);
+        }
+
+        let _ = fs::write(&stop_path, "stop");
+        for _ in 0..160 {
+            let lock_free = FileLock::try_acquire_exclusive(&dlock)
+                .ok()
+                .flatten()
+                .is_some();
+            if lock_free && !hb_path.exists() {
+                let _ = fs::remove_file(&stop_path);
+                let _ = fs::remove_file(&pid_path);
+                return Ok(true);
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        let _ = fs::remove_file(&stop_path);
+        if FileLock::try_acquire_exclusive(&dlock)
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            anyhow::bail!(
+                "Failed to stop running kiroku daemon holding {}; stop it manually before proceeding",
+                dlock.display()
+            );
+        }
+        let _ = fs::remove_file(&pid_path);
+        let _ = fs::remove_file(&hb_path);
+        Ok(true)
+    }
+
+    fn maybe_spawn_background_daemon(config: &ChronicleConfig) -> Result<()> {
+        if check_daemon_alive(&config.socket_path) {
+            return Ok(());
+        }
+        let exe = env::current_exe().context("current_exe")?;
+        let mut cmd = Command::new(exe);
+        cmd.arg("--data-dir")
+            .arg(&config.data_dir)
+            .arg("daemon")
+            .env("KIROKU_EMBEDDER", &config.embedding_backend)
+            .env("KIROKU_EMBED_MODEL", &config.embedding_model)
+            .env("KIROKU_TZ", &config.timezone_name)
+            .env("KIROKU_SOCKET", &config.socket_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+        }
+
+        let _child = cmd.spawn().context("failed to spawn kiroku daemon")?;
+        Ok(())
     }
 
     fn current_thread_id() -> Option<String> {
@@ -968,7 +1219,18 @@ mod platform {
         None
     }
 
-    pub fn run_mcp_stdio(config: ChronicleConfig, _standalone: bool) -> Result<()> {
+    pub fn run_mcp_stdio(config: ChronicleConfig, standalone: bool) -> Result<()> {
+        let force_standalone = standalone
+            || crate::config::env_kiroku("NO_DAEMON")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+
+        // Quietly auto-spawn the detached single-instance Windows watcher/sleep daemon when enabled,
+        // while keeping MCP calls directly in-process over SQLite WAL (zero socket overhead).
+        if !force_standalone && (config.watcher.enabled || config.sleep.enabled) {
+            let _ = maybe_spawn_background_daemon(&config);
+        }
+
         let ctx = CallContext {
             default_agent_id: config.default_agent_id.clone(),
             thread_id: current_thread_id(),
@@ -996,7 +1258,26 @@ mod platform {
         Ok(())
     }
 
-    pub fn check_daemon_alive(_socket_path: &Path) -> bool {
-        false
+    pub fn check_daemon_alive(socket_path: &Path) -> bool {
+        #[cfg(windows)]
+        if let Some(parent) = socket_path.parent() {
+            let dlock = daemon_lock_path(parent);
+            if dlock.exists()
+                && FileLock::try_acquire_exclusive(&dlock)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            {
+                // Lock is currently free, so no daemon process holds it even if a stale heartbeat remains
+                return false;
+            }
+        }
+        let hb = daemon_heartbeat_path(socket_path);
+        fs::metadata(&hb)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|mt| SystemTime::now().duration_since(mt).ok())
+            .map(|age| age < Duration::from_secs(12))
+            .unwrap_or(false)
     }
 }

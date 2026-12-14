@@ -162,7 +162,7 @@ enum Commands {
         standalone: bool,
     },
 
-    /// Run the shared local Unix-domain-socket daemon (holds 1 ONNX session + 1 vector slab)
+    /// Run the local background daemon (Unix-socket MCP server + watcher/sleep on Unix; background watcher/sleep service on Windows)
     Daemon,
 
     /// Print Tier 1/2/3 boot snapshot

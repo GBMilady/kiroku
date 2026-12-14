@@ -269,7 +269,7 @@ To keep every lineage's autobiography fresh automatically across all harnesses (
    When settled sessions (`>= 15 min` idle) accumulate across any harness, `kiroku_boot` appends a 1-line `[REFLECTION DUE]` cue. The agent calls `kiroku_pending(agent_id="<me>")`, records any meaningful milestones, and calls `kiroku_pending(action="mark_reviewed", agent_id="<me>", up_to="<settled_before>")`.
 
 3. **Optional unattended sleep consolidation (native inside `kiroku daemon` + `kiroku sleep`):**
-   - **Native config-driven daemon loop (zero shell scripts, works on macOS, Linux, WSL2 & Docker):**
+   - **Native config-driven daemon loop (zero shell scripts, works on macOS, Linux, WSL2 & native Windows):**
      Add `[sleep]` and explicit `[[sleep.agents]]` entries in `<data_dir>/config.toml`:
      ```toml
      [sleep]
@@ -288,7 +288,7 @@ To keep every lineage's autobiography fresh automatically across all harnesses (
      harness = "claude"
      model = "claude-opus-5-5"
      ```
-     Supported harnesses: `agy`, `claude`, `codex`, `opencode`, `grok`, `omp`, `pi`, and `cursor`. Test safely anytime with `kiroku sleep --dry-run`. On native Windows (standalone mode), register a single Task Scheduler trigger running `kiroku sleep`.
+     Supported harnesses: `agy`, `claude`, `codex`, `opencode`, `grok`, `omp`, `pi`, and `cursor`. Test safely anytime with `kiroku sleep --dry-run`. On native Windows, `kiroku daemon` runs the exact same background `[watcher]` + `[sleep]` service (and auto-spawns quietly from `kiroku mcp` unless `--standalone` / `KIROKU_NO_DAEMON=1`), or you can trigger `kiroku sleep` manually from Task Scheduler. In **Docker**, run unattended `kiroku sleep` from the host against a bind-mounted `./data:/data` folder (since the slim container doesn't include your host agent CLIs).
    - **T3 Code / Herdr:** Work automatically via the same native `[sleep]` daemon loop, or optionally via T3 Code `schedule_task` / Herdr `hc`.
    - **Tooling migrations:** If the user later stops using T3 Code or Herdr (or adds another harness), no memory migration is needed—interactive `kiroku_boot` cues and native `[sleep]` keep consolidation working across the remaining harnesses and agents can supersede stale workflow facts via `kiroku_fact_set`.
 
