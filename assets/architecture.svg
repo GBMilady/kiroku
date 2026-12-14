@@ -1,114 +1,120 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 390" width="1120" height="390" role="img" aria-label="Kiroku Architecture: Harnesses to Shared Rust Daemon to 3-Tier SQLite WAL and ONNX Store">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 420" width="1120" height="420" role="img" aria-label="Kiroku Architecture: Harnesses to Shared Local Rust Daemon to 3-Tier SQLite WAL and ONNX Store">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#13161d"/>
-      <stop offset="100%" stop-color="#191d27"/>
-    </linearGradient>
-    <linearGradient id="daemonFill" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#2a1d22"/>
-      <stop offset="100%" stop-color="#1e171c"/>
-    </linearGradient>
-    <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
       <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#8b949e"/>
     </marker>
-    <marker id="arrowAccent" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#d96b59"/>
+    <marker id="arrRed" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#d46452"/>
     </marker>
     <style>
-      .font { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
       .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
-      .secTitle { font-size: 12px; font-weight: 700; letter-spacing: 0.08em; fill: #8b949e; text-transform: uppercase; }
-      .nodeTitle { font-size: 14px; font-weight: 600; fill: #f0f6fc; }
-      .nodeSub { font-size: 11.5px; fill: #9ba5b4; }
-      .badge { font-size: 11px; font-weight: 600; fill: #d2dae4; }
-      .edgeLbl { font-size: 11px; fill: #9ba5b4; }
+      .eyebrow { font-size: 11px; font-weight: 600; letter-spacing: 0.09em; fill: #7d8590; }
+      .title { font-size: 14px; font-weight: 600; fill: #e6edf3; }
+      .sub { font-size: 12px; fill: #8b949e; }
+      .kvK { font-size: 12px; font-weight: 600; fill: #e6edf3; }
+      .kvV { font-size: 11.5px; fill: #9ba5b4; }
+      .tierNum { font-size: 11px; font-weight: 700; letter-spacing: 0.06em; }
     </style>
   </defs>
 
-  <!-- Outer card -->
-  <rect x="1" y="1" width="1118" height="388" rx="14" fill="url(#bg)" stroke="#30363d" stroke-width="1.5"/>
+  <!-- Canvas -->
+  <rect x="0.75" y="0.75" width="1118.5" height="418.5" rx="14" fill="#0f1218" stroke="#262c36" stroke-width="1.5"/>
 
-  <!-- COLUMN 1: Harnesses -->
-  <rect x="24" y="26" width="256" height="338" rx="12" fill="#181c24" stroke="#2d333b" stroke-width="1.2"/>
-  <text x="42" y="52" class="font secTitle">Harnesses &amp; Orchestrators</text>
+  <!-- ==================== STAGE 1: HARNESSES ==================== -->
+  <text x="36" y="42" class="sans eyebrow">HARNESSES</text>
 
-  <rect x="40" y="70" width="224" height="74" rx="9" fill="#1f2530" stroke="#3b4352" stroke-width="1.2"/>
-  <text x="56" y="99" class="font nodeTitle">T3 Code · Herdr</text>
-  <text x="56" y="120" class="font nodeSub">Multi-agent threads &amp; SSH panes</text>
+  <!-- Card 1 -->
+  <rect x="36" y="58" width="232" height="86" rx="10" fill="#161b24" stroke="#2b3240" stroke-width="1.2"/>
+  <text x="54" y="90" class="sans title">Orchestrators</text>
+  <text x="54" y="112" class="sans sub">T3 Code · Herdr (local / SSH)</text>
 
-  <rect x="40" y="160" width="224" height="74" rx="9" fill="#1f2530" stroke="#3b4352" stroke-width="1.2"/>
-  <text x="56" y="189" class="font nodeTitle">Claude Code · Antigravity</text>
-  <text x="56" y="210" class="font nodeSub">CLI, Desktop &amp; multi-model guard</text>
+  <!-- Card 2 -->
+  <rect x="36" y="164" width="232" height="86" rx="10" fill="#161b24" stroke="#2b3240" stroke-width="1.2"/>
+  <text x="54" y="196" class="sans title">CLI &amp; Desktop</text>
+  <text x="54" y="218" class="sans sub">Claude Code · Antigravity · Codex</text>
 
-  <rect x="40" y="250" width="224" height="74" rx="9" fill="#1f2530" stroke="#3b4352" stroke-width="1.2"/>
-  <text x="56" y="279" class="font nodeTitle">Codex · OpenCode · Grok</text>
-  <text x="56" y="300" class="font nodeSub">Plus Pi / omp &amp; Grok Build IDE</text>
+  <!-- Card 3 -->
+  <rect x="36" y="270" width="232" height="86" rx="10" fill="#161b24" stroke="#2b3240" stroke-width="1.2"/>
+  <text x="54" y="302" class="sans title">IDEs &amp; Sidecars</text>
+  <text x="54" y="324" class="sans sub">OpenCode · Grok Build · Pi / omp</text>
 
-  <!-- Connector lines: Harnesses -> Socket (drawn over container border) -->
-  <path d="M 264 107 C 294 107, 294 197, 326 197" fill="none" stroke="#6e7681" stroke-width="1.6"/>
-  <path d="M 264 197 L 336 197" fill="none" stroke="#8b949e" stroke-width="1.8" marker-end="url(#arrow)"/>
-  <path d="M 264 287 C 294 287, 294 197, 326 197" fill="none" stroke="#6e7681" stroke-width="1.6"/>
-  <rect x="275" y="185" width="46" height="24" rx="5" fill="#151922" stroke="#30363d" stroke-width="1"/>
-  <text x="298" y="201" text-anchor="middle" class="mono edgeLbl" style="fill:#c9d1d9;">MCP</text>
+  <!-- Clean orthogonal bus: Harnesses -> Daemon -->
+  <path d="M 268 101 H 294 Q 302 101 302 109 V 305 Q 302 313 294 313 H 268" fill="none" stroke="#484f58" stroke-width="1.5"/>
+  <line x1="268" y1="207" x2="348" y2="207" stroke="#8b949e" stroke-width="1.6" marker-end="url(#arr)"/>
+  <rect x="280" y="191" width="46" height="32" rx="6" fill="#0f1218" stroke="#30363d" stroke-width="1.1"/>
+  <text x="303" y="205" text-anchor="middle" class="mono" style="font-size:10.5px; font-weight:600; fill:#d2dae4;">MCP</text>
+  <text x="303" y="217" text-anchor="middle" class="mono" style="font-size:9px; fill:#7d8590;">stdio</text>
 
-  <!-- COLUMN 2: Shared Local Daemon -->
-  <rect x="342" y="114" width="210" height="166" rx="12" fill="url(#daemonFill)" stroke="#c0392b" stroke-width="1.5"/>
-  <text x="447" y="142" text-anchor="middle" class="font secTitle" style="fill:#e07a68;">Shared Local Daemon</text>
-  <text x="447" y="168" text-anchor="middle" class="font nodeTitle">Kiroku (Rust)</text>
+  <!-- ==================== STAGE 2: SHARED DAEMON ==================== -->
+  <text x="356" y="42" class="sans eyebrow" style="fill:#d46452;">SHARED LOCAL DAEMON</text>
 
-  <rect x="360" y="182" width="174" height="24" rx="6" fill="#1a1d24" stroke="#453237" stroke-width="1"/>
-  <text x="447" y="198" text-anchor="middle" class="mono badge">0600 Unix Socket</text>
+  <rect x="356" y="58" width="226" height="298" rx="12" fill="#191418" stroke="#b84a3b" stroke-width="1.4"/>
 
-  <rect x="360" y="213" width="174" height="24" rx="6" fill="#1a1d24" stroke="#453237" stroke-width="1"/>
-  <text x="447" y="229" text-anchor="middle" class="mono badge">11 MCP Tools (&lt;10 KiB)</text>
+  <!-- Daemon Header -->
+  <text x="376" y="92" class="sans" style="font-size:18px; font-weight:700; fill:#f0f6fc;">kiroku</text>
+  <rect x="440" y="75" width="44" height="22" rx="5" fill="#2c1c1e" stroke="#7d362d" stroke-width="1"/>
+  <text x="462" y="90" text-anchor="middle" class="mono" style="font-size:11px; fill:#e58576;">Rust</text>
+  <text x="376" y="114" class="mono" style="font-size:11.5px; fill:#9ba5b4;">0600 Unix socket · flock</text>
 
-  <rect x="360" y="244" width="174" height="24" rx="6" fill="#1a1d24" stroke="#453237" stroke-width="1"/>
-  <text x="447" y="260" text-anchor="middle" class="mono badge">Watcher + Sleep Loop</text>
+  <!-- Spec rows inside Daemon (hairline dividers, zero boxy clutter) -->
+  <line x1="376" y1="136" x2="562" y2="136" stroke="#332327" stroke-width="1"/>
+  <text x="376" y="162" class="sans kvK">11 MCP Tools</text>
+  <text x="376" y="180" class="mono kvV">compact JSON · &lt; 10 KiB</text>
 
-  <!-- COLUMN 3: Local-First Chronicle Store -->
-  <rect x="596" y="26" width="500" height="338" rx="12" fill="#181c24" stroke="#2d333b" stroke-width="1.2"/>
-  <text x="616" y="52" class="font secTitle">LOCAL-FIRST CHRONICLE</text>
-  <text x="1078" y="52" text-anchor="end" class="mono" style="font-size:11.5px; fill:#6e7681;">&lt;data_dir&gt; · 0700 / 0600</text>
+  <line x1="376" y1="200" x2="562" y2="200" stroke="#332327" stroke-width="1"/>
+  <text x="376" y="226" class="sans kvK">Background Watcher</text>
+  <text x="376" y="244" class="mono kvV">9-harness live sync</text>
 
-  <!-- Left sub-column inside Store: Engines -->
-  <rect x="612" y="78" width="172" height="108" rx="9" fill="#1e2736" stroke="#3c5273" stroke-width="1.2"/>
-  <text x="626" y="106" class="font nodeTitle">SQLite WAL</text>
-  <text x="626" y="126" class="font nodeSub">FTS5 BM25 index</text>
-  <text x="626" y="144" class="font nodeSub">Atomic transactions</text>
-  <text x="626" y="162" class="font nodeSub">Versioned migrations</text>
+  <line x1="376" y1="264" x2="562" y2="264" stroke="#332327" stroke-width="1"/>
+  <text x="376" y="290" class="sans kvK">Sleep Consolidation</text>
+  <text x="376" y="308" class="mono kvV">first-person · anti-drift</text>
 
-  <rect x="612" y="206" width="172" height="108" rx="9" fill="#1e2926" stroke="#376156" stroke-width="1.2"/>
-  <text x="626" y="234" class="font nodeTitle">SIMD Vector Cache</text>
-  <text x="626" y="254" class="font nodeSub">Local ONNX BGE-small</text>
-  <text x="626" y="272" class="font nodeSub">or local HTTP embedder</text>
-  <text x="626" y="290" class="font nodeSub">RRF hybrid fusion</text>
+  <text x="376" y="340" class="mono" style="font-size:10.5px; fill:#7d686b;">1 ONNX session · flat RAM</text>
 
-  <!-- Connector lines: Daemon -> Storage (drawn on top of Store card border!) -->
-  <path d="M 552 178 C 580 178, 580 132, 608 132" fill="none" stroke="#d96b59" stroke-width="1.8" marker-end="url(#arrowAccent)"/>
-  <path d="M 552 216 C 580 216, 580 260, 608 260" fill="none" stroke="#d96b59" stroke-width="1.8" marker-end="url(#arrowAccent)"/>
+  <!-- Clean single arrow: Daemon -> Store -->
+  <line x1="582" y1="207" x2="626" y2="207" stroke="#d46452" stroke-width="1.8" marker-end="url(#arrRed)"/>
 
-  <!-- Arrows from Engines -> 3 Tiers -->
-  <path d="M 784 114 C 804 114, 804 108, 822 108" fill="none" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arrow)"/>
-  <path d="M 784 134 C 804 134, 804 196, 822 196" fill="none" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arrow)"/>
-  <path d="M 784 154 C 804 154, 804 286, 822 286" fill="none" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arrow)"/>
-  <path d="M 784 260 C 806 260, 806 294, 822 294" fill="none" stroke="#579c88" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arrow)"/>
+  <!-- ==================== STAGE 3: LOCAL-FIRST STORE ==================== -->
+  <text x="634" y="42" class="sans eyebrow">LOCAL-FIRST STORE</text>
+  <text x="1084" y="42" text-anchor="end" class="mono" style="font-size:11px; fill:#6e7681;">&lt;data_dir&gt; · 0700 / 0600</text>
 
-  <!-- Right sub-column inside Store: 3 Tiers (in exact 1 -> 2 -> 3 order!) -->
-  <rect x="828" y="70" width="252" height="76" rx="9" fill="#23202d" stroke="#5a4b82" stroke-width="1.2"/>
-  <text x="844" y="97" class="font nodeTitle" style="fill:#cbb8ff;">Tier 1 · Always-Hot Core</text>
-  <text x="844" y="117" class="font nodeSub">Voice-isolated self_core (per lineage)</text>
-  <text x="844" y="134" class="font nodeSub">+ neutral group_core &amp; roster</text>
+  <rect x="634" y="58" width="450" height="298" rx="12" fill="#141821" stroke="#2b3240" stroke-width="1.2"/>
 
-  <rect x="828" y="159" width="252" height="76" rx="9" fill="#25211b" stroke="#7d6133" stroke-width="1.2"/>
-  <text x="844" y="186" class="font nodeTitle" style="fill:#f0c97a;">Tier 2 · Attributed Chronicle</text>
-  <text x="844" y="206" class="font nodeSub">First-person episodes &amp; Era chapters</text>
-  <text x="844" y="223" class="font nodeSub">2-hop causal graph · #hex anchors</text>
+  <!-- Top bar inside Store: Storage + Vector Engines (2 clean equal halves) -->
+  <rect x="650" y="74" width="204" height="62" rx="8" fill="#1a2130" stroke="#324059" stroke-width="1.1"/>
+  <text x="666" y="99" class="sans title" style="font-size:13.5px;">SQLite WAL + FTS5</text>
+  <text x="666" y="119" class="sans sub" style="font-size:11.5px;">Atomic TX · versioned migrations</text>
 
-  <rect x="828" y="248" width="252" height="76" rx="9" fill="#1c2529" stroke="#3c6678" stroke-width="1.2"/>
-  <text x="844" y="275" class="font nodeTitle" style="fill:#8ad2ee;">Tier 3 · Facts &amp; Raw Index</text>
-  <text x="844" y="295" class="font nodeSub">Bi-temporal facts (as_of / retire)</text>
-  <text x="844" y="312" class="font nodeSub">Cleaned 9-harness raw_index turns</text>
+  <rect x="864" y="74" width="204" height="62" rx="8" fill="#1a2130" stroke="#324059" stroke-width="1.1"/>
+  <text x="880" y="99" class="sans title" style="font-size:13.5px;">Local ONNX / HTTP SIMD</text>
+  <text x="880" y="119" class="sans sub" style="font-size:11.5px;">BGE-small · RRF hybrid search</text>
 
-  <!-- Footer bar inside Store -->
-  <text x="846" y="348" text-anchor="middle" class="mono" style="font-size:11px; fill:#7d8590;">Markdown mirrors · SHA-256 3-2-1 backups · Zero cloud APIs</text>
+  <!-- Subtle divider between engines and 3-tier pyramid -->
+  <line x1="650" y1="152" x2="1068" y2="152" stroke="#242b38" stroke-width="1"/>
+
+  <!-- Tier 1 -->
+  <rect x="650" y="166" width="418" height="52" rx="8" fill="#181d27" stroke="#2e3646" stroke-width="1"/>
+  <rect x="650" y="166" width="4" height="52" rx="2" fill="#d46452"/>
+  <text x="668" y="188" class="mono tierNum" style="fill:#e58576;">TIER 1</text>
+  <text x="722" y="188" class="sans title" style="font-size:13px;">Always-Hot Core</text>
+  <text x="668" y="206" class="sans sub" style="font-size:11.5px;">Voice-isolated self_core (per lineage) + neutral group_core &amp; roster</text>
+
+  <!-- Tier 2 -->
+  <rect x="650" y="228" width="418" height="52" rx="8" fill="#181d27" stroke="#2e3646" stroke-width="1"/>
+  <rect x="650" y="228" width="4" height="52" rx="2" fill="#d9a45b"/>
+  <text x="668" y="250" class="mono tierNum" style="fill:#e8bc79;">TIER 2</text>
+  <text x="722" y="250" class="sans title" style="font-size:13px;">Attributed Chronicle</text>
+  <text x="668" y="268" class="sans sub" style="font-size:11.5px;">First-person episodes, Era chapters, 2-hop causal links &amp; #hex handles</text>
+
+  <!-- Tier 3 -->
+  <rect x="650" y="290" width="418" height="52" rx="8" fill="#181d27" stroke="#2e3646" stroke-width="1"/>
+  <rect x="650" y="290" width="4" height="52" rx="2" fill="#5da6c2"/>
+  <text x="668" y="312" class="mono tierNum" style="fill:#83c4de;">TIER 3</text>
+  <text x="722" y="312" class="sans title" style="font-size:13px;">Bi-Temporal Ledger &amp; Raw Index</text>
+  <text x="668" y="330" class="sans sub" style="font-size:11.5px;">Versioned facts (as_of / retire) + cleaned 9-harness transcript turns</text>
+
+  <!-- Clean full-width bottom status bar -->
+  <line x1="36" y1="380" x2="1084" y2="380" stroke="#1e242e" stroke-width="1"/>
+  <text x="560" y="402" text-anchor="middle" class="mono" style="font-size:11.5px; fill:#6e7681;">Markdown mirrors  ·  SHA-256 3-2-1 backups  ·  Pre-migration rollback snapshots  ·  Zero cloud APIs</text>
 </svg>
