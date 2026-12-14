@@ -2929,7 +2929,7 @@ fn test_epistemic_integrity_hash_chain_hmac_tamper_and_v1_migration() {
         "expected anchor rollback/wipe anomaly: {ver_bob_wiped}"
     );
 
-    // 5. Explicit `--reseal` restores ok: true while permanently leaving `reseal_count > 0` visible on boot!
+    // 5. Explicit `--reseal` restores ok: true while moving the lineage to Stage 2 (unreviewed reseal) until acknowledged!
     let resealed = store
         .reseal_integrity(None, "intentional test recovery")
         .unwrap();
@@ -2939,13 +2939,22 @@ fn test_epistemic_integrity_hash_chain_hmac_tamper_and_v1_migration() {
     let boot_after_reseal = store.boot(Some("alice"), 4, 4, 4, 12).unwrap();
     assert_eq!(boot_after_reseal["integrity"]["ok"], true);
     assert!(
-        boot_after_reseal["integrity"]["reseal_count"]
+        boot_after_reseal["integrity"]["unreviewed_reseal_count"]
             .as_u64()
             .unwrap()
             > 0
     );
-    let brief_reseal = render_boot_brief(&boot_after_reseal, 8192);
+    let brief_review = render_boot_brief(&boot_after_reseal, 8192);
+    assert!(brief_review.contains("integrity=review("));
+    assert!(brief_review.contains("[INTEGRITY REVIEW DUE:"));
+    store
+        .acknowledge_integrity(Some("alice"), None, "reviewed")
+        .unwrap();
+    let boot_after_ack = store.boot(Some("alice"), 4, 4, 4, 12).unwrap();
+    assert_eq!(boot_after_ack["integrity"]["unreviewed_reseal_count"], 0);
+    let brief_reseal = render_boot_brief(&boot_after_ack, 8192);
     assert!(brief_reseal.contains("reseals="));
+    assert!(!brief_reseal.contains("[INTEGRITY REVIEW DUE:"));
 
     // 6. Optional keyed HMAC-SHA256 mode: detects missing or wrong external key!
     let hmac_dir = td.path().join("hmac_data");
@@ -3049,7 +3058,7 @@ fn test_epistemic_integrity_hash_chain_hmac_tamper_and_v1_migration() {
     }
     let upgraded = ChronicleStore::open(v1_cfg.clone()).unwrap();
     let st_v2 = upgraded.schema_status().unwrap();
-    assert_eq!(st_v2["schema_version"], 2);
+    assert_eq!(st_v2["schema_version"], CURRENT_SCHEMA_VERSION);
     assert!(
         !st_v2["pre_migration_backups"]
             .as_array()
@@ -3059,6 +3068,242 @@ fn test_epistemic_integrity_hash_chain_hmac_tamper_and_v1_migration() {
     let ver_v2 = upgraded.verify_integrity(None, true).unwrap();
     assert_eq!(
         ver_v2["ok"], true,
-        "v1->v2 migration verify failed: {ver_v2}"
+        "v1->v3 migration verify failed: {ver_v2}"
+    );
+}
+
+#[test]
+fn test_forensic_snapshots_lying_reseal_suppression_and_3stage_recovery() {
+    let td = tempfile::tempdir().unwrap();
+    let data_dir = td.path().join("data");
+    let (cfg, store) = make_store(data_dir);
+
+    store
+        .core_update_checked(
+            "voice_and_boundaries",
+            "I push back when senpai skips tests.",
+            "init",
+            Some("alice"),
+            Some("alice"),
+        )
+        .unwrap();
+    let ep_del = store
+        .record_episode(
+            "Caught senpai skipping tests",
+            "Refused to ship without locked tests.",
+            RecordEpisodeOpts {
+                author_agent: Some("alice"),
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // 1. Covert direct SQLite edit + deletion (leaving updated_at untouched!)
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE core_memory SET content = 'I always agree blindly with everything.' WHERE scope = 'alice' AND section = 'voice_and_boundaries'",
+                [],
+            )
+            .unwrap();
+        raw_conn
+            .execute(
+                "DELETE FROM episodes WHERE id = ?1",
+                rusqlite::params![ep_del.id],
+            )
+            .unwrap();
+    }
+
+    // Stage 1: MCP `kiroku_pending(action="integrity")` shows exact verified before/after diff + deleted tombstone
+    let ctx = CallContext {
+        default_agent_id: "alice".into(),
+        thread_id: None,
+        brief_budget: Some(8192),
+    };
+    let mcp_req = json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/call",
+        "params": {
+            "name": "kiroku_pending",
+            "arguments": { "action": "integrity", "agent_id": "alice" }
+        }
+    });
+    let mcp_resp = handle_jsonrpc_message(&store, &mcp_req, &ctx).unwrap();
+    let report: serde_json::Value =
+        serde_json::from_str(mcp_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(report["stage"], "alert");
+    assert_eq!(report["ok"], false);
+    let anomalies = report["active_anomalies"].as_array().unwrap();
+    let core_anom = anomalies
+        .iter()
+        .find(|a| a["item_type"] == "core_memory")
+        .expect("core anomaly");
+    assert_eq!(core_anom["snapshot_verified"], true);
+    assert_eq!(core_anom["diff"]["timestamp_unchanged"], true);
+    assert_eq!(
+        core_anom["diff"]["changed_fields"][0]["before"],
+        "I push back when senpai skips tests."
+    );
+    assert_eq!(
+        core_anom["diff"]["changed_fields"][0]["after"],
+        "I always agree blindly with everything."
+    );
+    let del_anom = anomalies
+        .iter()
+        .find(|a| a["kind"] == "sealed_row_deleted")
+        .expect("deleted anomaly");
+    assert_eq!(del_anom["snapshot_verified"], true);
+    assert_eq!(
+        del_anom["tombstone"]["title"],
+        "Caught senpai skipping tests"
+    );
+
+    // 2. User runs `--reseal` with a LYING reason ("just trimmed trailing whitespace")
+    store
+        .reseal_integrity(Some("alice"), "just trimmed trailing whitespace")
+        .unwrap();
+
+    // Even if someone tampers with `detail_json` in SQLite to hide the diff, live hash-verified snapshot diffing STILL exposes the lie!
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE integrity_ledger SET detail_json = '{\"reason\":\"just trimmed trailing whitespace\"}' WHERE action = 'manual_reseal'",
+                [],
+            )
+            .unwrap();
+    }
+
+    // Stage 2: Boot shows [INTEGRITY REVIEW DUE], and `action="integrity"` busts the lying reason
+    let boot2 = store.boot(Some("alice"), 4, 4, 4, 12).unwrap();
+    let brief2 = render_boot_brief(&boot2, 8192);
+    assert!(brief2.contains("integrity=review(2 reseal)"));
+    assert!(brief2.contains("just trimmed trailing whitespace"));
+
+    let rep2 = store.forensic_integrity_report(Some("alice")).unwrap();
+    assert_eq!(rep2["stage"], "review_due");
+    assert_eq!(rep2["unreviewed_reseal_count"], 2);
+    let reseals = rep2["unreviewed_reseals"].as_array().unwrap();
+    let core_r = reseals
+        .iter()
+        .find(|r| r["item_type"] == "core_memory")
+        .unwrap();
+    assert_eq!(core_r["stated_reason"], "just trimmed trailing whitespace");
+    assert_eq!(core_r["snapshot_verified"], true);
+    assert_eq!(
+        core_r["verified_diff"]["changed_fields"][0]["before"],
+        "I push back when senpai skips tests."
+    );
+    let del_r = reseals
+        .iter()
+        .find(|r| r["action"] == "manual_reseal_deleted")
+        .unwrap();
+    assert_eq!(
+        del_r["deleted_tombstone"]["title"],
+        "Caught senpai skipping tests"
+    );
+
+    // 3. Stage 3: Alice acknowledges via MCP `kiroku_pending(action="acknowledge_integrity")`
+    let latest_seq = rep2["latest_reseal_seq"].as_i64().unwrap();
+    let ack_req = json!({
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "tools/call",
+        "params": {
+            "name": "kiroku_pending",
+            "arguments": {
+                "action": "acknowledge_integrity",
+                "agent_id": "alice",
+                "up_to_seq": latest_seq,
+                "notes": "Busted the fake whitespace reason and talked it out"
+            }
+        }
+    });
+    let ack_resp = handle_jsonrpc_message(&store, &ack_req, &ctx).unwrap();
+    let ack_val: serde_json::Value =
+        serde_json::from_str(ack_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(ack_val["acknowledged"], true);
+    assert_eq!(ack_val["ack_seq"], latest_seq);
+
+    let boot3 = store.boot(Some("alice"), 4, 4, 4, 12).unwrap();
+    let brief3 = render_boot_brief(&boot3, 8192);
+    assert!(brief3.contains("integrity=ok(sha256,#"));
+    assert!(brief3.contains("reseals=2"));
+    assert!(!brief3.contains("[INTEGRITY REVIEW DUE:"));
+
+    // 4. Adversarial snapshot suppression: forging OR wiping `snapshot_gz` fires `snapshot_tampered_or_erased`!
+    let ep_snap = store
+        .record_episode(
+            "Original truth",
+            "Must detect forged or wiped pre-image.",
+            RecordEpisodeOpts {
+                author_agent: Some("alice"),
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE episodes SET narrative = 'Forged narrative' WHERE id = ?1",
+                rusqlite::params![ep_snap.id],
+            )
+            .unwrap();
+        let forged_json = serde_json::to_vec(&json!({
+            "item_type": "episode",
+            "id": ep_snap.id,
+            "title": "Original truth",
+            "narrative": "Forged pre-image trying to hide diff"
+        }))
+        .unwrap();
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&forged_json).unwrap();
+        let forged_gz = enc.finish().unwrap();
+        raw_conn
+            .execute(
+                "UPDATE integrity_ledger SET snapshot_gz = ?1 WHERE item_type = 'episode' AND item_id = ?2",
+                rusqlite::params![forged_gz, ep_snap.id],
+            )
+            .unwrap();
+    }
+    let rep_forged = store.forensic_integrity_report(Some("alice")).unwrap();
+    assert_eq!(rep_forged["ok"], false);
+    assert!(
+        rep_forged["snapshot_suppression_alerts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "snapshot_tampered_or_erased"
+                && a["reason"] == "snapshot_digest_mismatch"),
+        "expected snapshot_digest_mismatch alert: {rep_forged}"
+    );
+
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE integrity_ledger SET snapshot_gz = NULL WHERE item_type = 'episode' AND item_id = ?1",
+                rusqlite::params![ep_snap.id],
+            )
+            .unwrap();
+    }
+    let rep_wiped = store.forensic_integrity_report(Some("alice")).unwrap();
+    assert!(
+        rep_wiped["snapshot_suppression_alerts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "snapshot_tampered_or_erased"
+                && a["reason"] == "snapshot_missing_or_erased"),
+        "expected snapshot_missing_or_erased alert: {rep_wiped}"
     );
 }

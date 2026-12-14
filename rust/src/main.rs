@@ -92,6 +92,9 @@ enum Commands {
         /// Optional specific lineage to verify (also checks shared `group` scope); omit for entire store
         #[arg(long)]
         agent: Option<String>,
+        /// Show hash-verified forensic before/after diffs, deleted tombstones, and unreviewed reseals for `--agent`
+        #[arg(long)]
+        forensic: bool,
         /// Skip verifying verbatim `raw_index` turn digests (faster on huge stores)
         #[arg(long)]
         skip_raw: bool,
@@ -390,6 +393,7 @@ fn main() -> Result<()> {
         }
         Commands::Verify {
             agent,
+            forensic,
             skip_raw,
             reseal,
             reason,
@@ -398,6 +402,12 @@ fn main() -> Result<()> {
             if reseal {
                 let res = store.reseal_integrity(agent.as_deref(), &reason)?;
                 println!("{}", serde_json::to_string_pretty(&res)?);
+            } else if forensic {
+                let res = store.forensic_integrity_report(agent.as_deref())?;
+                println!("{}", serde_json::to_string_pretty(&res)?);
+                if !res["ok"].as_bool().unwrap_or(false) {
+                    std::process::exit(2);
+                }
             } else {
                 let res = store.verify_integrity(agent.as_deref(), !skip_raw)?;
                 println!("{}", serde_json::to_string_pretty(&res)?);

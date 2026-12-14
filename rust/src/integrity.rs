@@ -1,10 +1,16 @@
-//! Tamper-evident per-lineage SHA-256 / optional HMAC-SHA256 hash chain and epistemic integrity verification.
+//! Tamper-evident per-lineage SHA-256 / optional HMAC-SHA256 hash chain, hash-bound forensic
+//! pre-image snapshots (`snapshot_gz`), and 3-stage agent-owned epistemic recovery.
 //!
 //! Design:
 //! - Every semantic memory write through Kiroku (`core_memory`, `episodes`, `chapters`, `facts`,
-//!   `agents`, `amendment_history`) computes a length-prefixed canonical SHA-256 content digest and
-//!   appends a chained record to `integrity_ledger` under that item's lineage scope (or `"group"`),
-//!   updating `integrity_heads` in SQLite and mirroring the head map to `<data_dir>/.integrity_heads.json`.
+//!   `agents`, `amendment_history`) computes a length-prefixed canonical SHA-256 content digest,
+//!   gzip-compresses the row's canonical JSON pre-image (`snapshot_gz`), and appends a chained
+//!   record to `integrity_ledger` under that item's lineage scope (or `"group"`), updating
+//!   `integrity_heads` in SQLite and mirroring the head map to `<data_dir>/.integrity_heads.json`.
+//! - `snapshot_gz` is self-protecting: whenever a forensic diff or deletion tombstone is built,
+//!   Kiroku decompresses `snapshot_gz`, recomputes its canonical digest, and verifies it against
+//!   `ledger.content_sha256` (which is locked into `chain_hash`). Altering or erasing `snapshot_gz`
+//!   to hide what a row used to say immediately fires `snapshot_tampered_or_erased`.
 //! - `raw_index` rows carry an inline `content_sha256` digest (prefixed `"hmac:"` when keyed) so
 //!   out-of-band edits to verbatim transcript history are caught without bloating the semantic ledger.
 //! - Default mode (`sha256`) requires zero setup and immediately detects direct `sqlite3` `UPDATE`,
@@ -12,12 +18,19 @@
 //! - Optional keyed mode (`KIROKU_INTEGRITY_KEY`, `KIROKU_INTEGRITY_KEY_FILE`, or `[integrity] key_file`)
 //!   upgrades chain & raw-turn digests to RFC 2104 `HMAC-SHA256` so an attacker with write access to
 //!   `chronicle.db` cannot forge a valid chain without the external key.
+//! - 3-stage recovery (`ALERT` -> `INTEGRITY REVIEW DUE` -> agent calls `acknowledge_integrity`):
+//!   `kiroku verify --reseal` never silently hides an intervention; only the affected lineage itself
+//!   clears its review cue after inspecting the cryptographically verified diff vs. `--reason`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -39,7 +52,9 @@ CREATE TABLE IF NOT EXISTS integrity_ledger (
     algo TEXT NOT NULL DEFAULT 'sha256',
     prev_chain_hash TEXT NOT NULL,
     chain_hash TEXT NOT NULL,
-    recorded_at TEXT NOT NULL
+    recorded_at TEXT NOT NULL,
+    snapshot_gz BLOB,
+    detail_json TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_integrity_scope_seq ON integrity_ledger(scope, seq);
 CREATE INDEX IF NOT EXISTS idx_integrity_item ON integrity_ledger(item_type, item_id, seq);
@@ -51,6 +66,13 @@ CREATE TABLE IF NOT EXISTS integrity_heads (
     algo TEXT NOT NULL DEFAULT 'sha256',
     key_fp TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS integrity_acks (
+    agent_id TEXT PRIMARY KEY,
+    ack_seq INTEGER NOT NULL DEFAULT 0,
+    ack_at TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT ''
 );
 "#;
 
@@ -68,6 +90,19 @@ pub struct IntegrityHeadRecord {
 struct AnchorFile {
     version: u32,
     heads: BTreeMap<String, IntegrityHeadRecord>,
+}
+
+struct LiveSemanticRow {
+    scope: String,
+    item_type: String,
+    item_id: String,
+    digest: String,
+    snapshot: Value,
+}
+
+enum SnapshotCheck {
+    Verified(Value),
+    TamperedOrErased(&'static str),
 }
 
 pub fn anchor_path(data_dir: &Path) -> PathBuf {
@@ -144,6 +179,20 @@ fn canonical_bytes(fields: &[&str]) -> Vec<u8> {
     buf
 }
 
+fn compress_snapshot(val: &Value) -> Result<Vec<u8>> {
+    let raw = serde_json::to_vec(val)?;
+    let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(&raw)?;
+    Ok(enc.finish()?)
+}
+
+fn decompress_snapshot(blob: &[u8]) -> Result<Value> {
+    let mut dec = GzDecoder::new(blob);
+    let mut out = Vec::new();
+    dec.read_to_end(&mut out)?;
+    Ok(serde_json::from_slice(&out)?)
+}
+
 fn compute_chain_hash(
     algo: &str,
     key: Option<&[u8]>,
@@ -178,7 +227,7 @@ fn compute_chain_hash(
 }
 
 // ---------------------------------------------------------------------------
-// Canonical row digest calculators
+// Canonical row digest + snapshot calculators
 // ---------------------------------------------------------------------------
 
 pub fn digest_core_memory(
@@ -365,6 +414,285 @@ pub fn digest_amendment(
     ]))
 }
 
+/// Recompute the exact canonical digest from a decompressed `snapshot_gz` JSON object so any edit
+/// to `snapshot_gz` in SQLite is detected immediately against `ledger.content_sha256`.
+fn digest_snapshot_json(v: &Value) -> Option<String> {
+    let it = v.get("item_type")?.as_str()?;
+    let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("");
+    let opt_s = |k: &str| v.get(k).and_then(Value::as_str);
+    let i = |k: &str| v.get(k).and_then(Value::as_i64).unwrap_or(0);
+    match it {
+        "core_memory" => Some(digest_core_memory(
+            s("scope"),
+            s("section"),
+            s("content"),
+            i("version"),
+            s("updated_at"),
+        )),
+        "episode" => Some(digest_episode(
+            s("id"),
+            s("occurred_at"),
+            s("local_date"),
+            s("title"),
+            s("narrative"),
+            s("author_agent"),
+            s("visibility"),
+            s("category"),
+            i("reconstructed"),
+            i("archived"),
+            i("pinned"),
+            opt_s("thread_id"),
+            s("tags_json"),
+            s("people_json"),
+            s("projects_json"),
+            s("significance"),
+            opt_s("mood"),
+            s("created_at"),
+        )),
+        "chapter" => Some(digest_chapter(
+            s("id"),
+            s("level"),
+            s("start_date"),
+            s("end_date"),
+            s("title"),
+            s("summary"),
+            s("author_agent"),
+            s("written_by"),
+            i("archived"),
+            s("episode_ids_json"),
+            s("tags_json"),
+            s("created_at"),
+        )),
+        "fact" => Some(digest_fact(
+            s("id"),
+            s("subject"),
+            s("predicate"),
+            s("object"),
+            s("scope"),
+            s("author_agent"),
+            v.get("confidence").and_then(Value::as_f64).unwrap_or(1.0),
+            s("valid_from"),
+            opt_s("valid_to"),
+            s("recorded_at"),
+            opt_s("superseded_by"),
+            opt_s("source_episode_id"),
+            s("notes"),
+        )),
+        "agent" => Some(digest_agent(
+            s("agent_id"),
+            s("display_name"),
+            s("model_family"),
+            s("harness"),
+            s("voice_summary"),
+            s("created_at"),
+            s("updated_at"),
+        )),
+        "amendment" => Some(digest_amendment(
+            i("id"),
+            s("target_item_type"),
+            s("item_id"),
+            s("author_agent"),
+            s("previous_title"),
+            s("previous_body"),
+            s("previous_tags_json"),
+            i("previous_pinned"),
+            s("reason"),
+            s("amended_at"),
+        )),
+        _ => None,
+    }
+}
+
+fn verify_snapshot_blob(blob: Option<&[u8]>, expected_sha256: &str) -> SnapshotCheck {
+    let Some(bytes) = blob.filter(|b| !b.is_empty()) else {
+        return SnapshotCheck::TamperedOrErased("snapshot_missing_or_erased");
+    };
+    let Ok(val) = decompress_snapshot(bytes) else {
+        return SnapshotCheck::TamperedOrErased("snapshot_corrupt_gzip_or_json");
+    };
+    match digest_snapshot_json(&val) {
+        Some(actual) if actual == expected_sha256 => SnapshotCheck::Verified(val),
+        _ => SnapshotCheck::TamperedOrErased("snapshot_digest_mismatch"),
+    }
+}
+
+fn clip_str(s: &str, max_chars: usize) -> String {
+    let cnt = s.chars().count();
+    if cnt <= max_chars {
+        s.to_string()
+    } else {
+        let cut: String = s.chars().take(max_chars).collect();
+        format!("{cut}…[+{more} chars]", more = cnt - max_chars)
+    }
+}
+
+fn val_as_display(v: Option<&Value>) -> String {
+    match v {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+    }
+}
+
+/// Compute a crisp, bounded forensic diff between two canonical row snapshots.
+fn compute_snapshot_diff(before: &Value, after: &Value) -> Value {
+    let it = before
+        .get("item_type")
+        .or_else(|| after.get("item_type"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let fields: &[&str] = match it {
+        "core_memory" => &["content", "version", "updated_at"],
+        "episode" => &[
+            "title",
+            "narrative",
+            "visibility",
+            "category",
+            "reconstructed",
+            "archived",
+            "pinned",
+            "occurred_at",
+            "tags_json",
+            "people_json",
+            "projects_json",
+            "significance",
+            "mood",
+            "created_at",
+        ],
+        "chapter" => &[
+            "title",
+            "summary",
+            "level",
+            "start_date",
+            "end_date",
+            "written_by",
+            "archived",
+            "episode_ids_json",
+            "tags_json",
+            "created_at",
+        ],
+        "fact" => &[
+            "subject",
+            "predicate",
+            "object",
+            "confidence",
+            "valid_from",
+            "valid_to",
+            "superseded_by",
+            "notes",
+            "recorded_at",
+        ],
+        "agent" => &[
+            "display_name",
+            "model_family",
+            "harness",
+            "voice_summary",
+            "updated_at",
+        ],
+        "amendment" => &[
+            "previous_title",
+            "previous_body",
+            "previous_tags_json",
+            "previous_pinned",
+            "reason",
+            "amended_at",
+        ],
+        _ => &[],
+    };
+    let ts_fields = ["updated_at", "recorded_at", "created_at", "amended_at"];
+
+    let mut changed: Vec<Value> = Vec::new();
+    let mut summary_parts: Vec<String> = Vec::new();
+    let mut content_changed = false;
+    let mut ts_changed = false;
+
+    for &f in fields {
+        let b_str = val_as_display(before.get(f));
+        let a_str = val_as_display(after.get(f));
+        if b_str != a_str {
+            if ts_fields.contains(&f) {
+                ts_changed = true;
+            } else {
+                content_changed = true;
+            }
+            let b_len = b_str.chars().count();
+            let a_len = a_str.chars().count();
+            let delta = a_len as i64 - b_len as i64;
+            summary_parts.push(format!("{f} ({delta:+} chars)"));
+            changed.push(json!({
+                "field": f,
+                "before": clip_str(&b_str, 360),
+                "after": clip_str(&a_str, 360),
+                "before_chars": b_len,
+                "after_chars": a_len,
+                "delta_chars": delta,
+            }));
+        }
+    }
+
+    let timestamp_unchanged = content_changed && !ts_changed;
+    let mut summary = if summary_parts.is_empty() {
+        "metadata changed".to_string()
+    } else {
+        summary_parts.join(", ")
+    };
+    if timestamp_unchanged {
+        summary.push_str(" [timestamp unchanged — covert DB edit fingerprint]");
+    }
+
+    json!({
+        "changed_fields": changed,
+        "timestamp_unchanged": timestamp_unchanged,
+        "summary": summary,
+    })
+}
+
+fn extract_tombstone(snap: &Value) -> Value {
+    let it = snap.get("item_type").and_then(Value::as_str).unwrap_or("");
+    let s = |k: &str| snap.get(k).and_then(Value::as_str).unwrap_or("");
+    match it {
+        "core_memory" => json!({
+            "section": s("section"),
+            "version": snap.get("version").and_then(Value::as_i64).unwrap_or(0),
+            "updated_at": s("updated_at"),
+            "excerpt": clip_str(s("content"), 420),
+        }),
+        "episode" => json!({
+            "title": s("title"),
+            "occurred_at": s("occurred_at"),
+            "category": s("category"),
+            "visibility": s("visibility"),
+            "excerpt": clip_str(s("narrative"), 420),
+        }),
+        "chapter" => json!({
+            "level": s("level"),
+            "title": s("title"),
+            "span": format!("{}..{}", s("start_date"), s("end_date")),
+            "excerpt": clip_str(s("summary"), 420),
+        }),
+        "fact" => json!({
+            "subject": s("subject"),
+            "predicate": s("predicate"),
+            "object": clip_str(s("object"), 320),
+            "valid_from": s("valid_from"),
+            "valid_to": snap.get("valid_to"),
+        }),
+        "agent" => json!({
+            "agent_id": s("agent_id"),
+            "display_name": s("display_name"),
+            "voice_summary": clip_str(s("voice_summary"), 320),
+        }),
+        "amendment" => json!({
+            "target_item_type": s("target_item_type"),
+            "item_id": s("item_id"),
+            "reason": s("reason"),
+            "previous_title": s("previous_title"),
+            "excerpt": clip_str(s("previous_body"), 320),
+        }),
+        _ => json!({}),
+    }
+}
+
 /// Digest stored inline on `raw_index.content_sha256` (`hmac:<hex>` when keyed, `<hex>` otherwise).
 #[allow(clippy::too_many_arguments)]
 pub fn digest_raw_turn(
@@ -400,6 +728,7 @@ pub fn digest_raw_turn(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_raw_turn_stored_digest(
     stored: &str,
     key: Option<&[u8]>,
@@ -445,7 +774,8 @@ fn verify_raw_turn_stored_digest(
 // Ledger append + row loaders (operate on an active Connection / Transaction)
 // ---------------------------------------------------------------------------
 
-pub fn append_ledger_entry(
+#[allow(clippy::too_many_arguments)]
+pub fn append_ledger_entry_with_snapshot(
     conn: &Connection,
     key: Option<&[u8]>,
     scope: &str,
@@ -454,6 +784,8 @@ pub fn append_ledger_entry(
     action: &str,
     content_sha256: &str,
     recorded_at: &str,
+    snapshot: Option<&Value>,
+    detail_json: &str,
 ) -> Result<IntegrityHeadRecord> {
     let prev_hash: String = conn
         .query_row(
@@ -478,9 +810,14 @@ pub fn append_ledger_entry(
         recorded_at,
     )?;
 
+    let snap_gz: Option<Vec<u8>> = match snapshot {
+        Some(v) => Some(compress_snapshot(v)?),
+        None => None,
+    };
+
     conn.execute(
-        "INSERT INTO integrity_ledger(scope, item_type, item_id, action, content_sha256, algo, prev_chain_hash, chain_hash, recorded_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO integrity_ledger(scope, item_type, item_id, action, content_sha256, algo, prev_chain_hash, chain_hash, recorded_at, snapshot_gz, detail_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             scope,
             item_type,
@@ -491,6 +828,8 @@ pub fn append_ledger_entry(
             prev_hash,
             chain_hash,
             recorded_at,
+            snap_gz,
+            detail_json,
         ],
     )?;
     let seq = conn.last_insert_rowid();
@@ -533,8 +872,16 @@ pub fn seal_core_section(
         .optional()?;
     if let Some((content, version, updated_at)) = row {
         let digest = digest_core_memory(scope, section, &content, version, &updated_at);
+        let snap = json!({
+            "item_type": "core_memory",
+            "scope": scope,
+            "section": section,
+            "content": content,
+            "version": version,
+            "updated_at": updated_at,
+        });
         let item_id = format!("{scope}:{section}");
-        append_ledger_entry(
+        append_ledger_entry_with_snapshot(
             conn,
             key,
             scope,
@@ -543,6 +890,8 @@ pub fn seal_core_section(
             action,
             &digest,
             recorded_at,
+            Some(&snap),
+            "",
         )?;
     }
     Ok(())
@@ -563,33 +912,71 @@ pub fn seal_episode_by_id(
              FROM episodes WHERE id = ?1",
             params![episode_id],
             |r| {
+                let id: String = r.get(0)?;
+                let occurred_at: String = r.get(1)?;
+                let local_date: String = r.get(2)?;
+                let title: String = r.get(3)?;
+                let narrative: String = r.get(4)?;
                 let author: String = r.get(5)?;
+                let visibility: String = r.get(6)?;
+                let category: String = r.get(7)?;
+                let reconstructed: i64 = r.get(8)?;
+                let archived: i64 = r.get(9)?;
+                let pinned: i64 = r.get(10)?;
+                let thread_id: Option<String> = r.get(11)?;
+                let tags_json: String = r.get(12)?;
+                let people_json: String = r.get(13)?;
+                let projects_json: String = r.get(14)?;
+                let significance: String = r.get(15)?;
+                let mood: Option<String> = r.get(16)?;
+                let created_at: String = r.get(17)?;
                 let digest = digest_episode(
-                    &r.get::<_, String>(0)?,
-                    &r.get::<_, String>(1)?,
-                    &r.get::<_, String>(2)?,
-                    &r.get::<_, String>(3)?,
-                    &r.get::<_, String>(4)?,
+                    &id,
+                    &occurred_at,
+                    &local_date,
+                    &title,
+                    &narrative,
                     &author,
-                    &r.get::<_, String>(6)?,
-                    &r.get::<_, String>(7)?,
-                    r.get::<_, i64>(8)?,
-                    r.get::<_, i64>(9)?,
-                    r.get::<_, i64>(10)?,
-                    r.get::<_, Option<String>>(11)?.as_deref(),
-                    &r.get::<_, String>(12)?,
-                    &r.get::<_, String>(13)?,
-                    &r.get::<_, String>(14)?,
-                    &r.get::<_, String>(15)?,
-                    r.get::<_, Option<String>>(16)?.as_deref(),
-                    &r.get::<_, String>(17)?,
+                    &visibility,
+                    &category,
+                    reconstructed,
+                    archived,
+                    pinned,
+                    thread_id.as_deref(),
+                    &tags_json,
+                    &people_json,
+                    &projects_json,
+                    &significance,
+                    mood.as_deref(),
+                    &created_at,
                 );
-                Ok((author, digest))
+                let snap = json!({
+                    "item_type": "episode",
+                    "id": id,
+                    "occurred_at": occurred_at,
+                    "local_date": local_date,
+                    "title": title,
+                    "narrative": narrative,
+                    "author_agent": author,
+                    "visibility": visibility,
+                    "category": category,
+                    "reconstructed": reconstructed,
+                    "archived": archived,
+                    "pinned": pinned,
+                    "thread_id": thread_id,
+                    "tags_json": tags_json,
+                    "people_json": people_json,
+                    "projects_json": projects_json,
+                    "significance": significance,
+                    "mood": mood,
+                    "created_at": created_at,
+                });
+                Ok((author, digest, snap))
             },
         )
         .optional()?;
-    if let Some((author, digest)) = row {
-        append_ledger_entry(
+    if let Some((author, digest, snap)) = row {
+        append_ledger_entry_with_snapshot(
             conn,
             key,
             &author,
@@ -598,6 +985,8 @@ pub fn seal_episode_by_id(
             action,
             &digest,
             recorded_at,
+            Some(&snap),
+            "",
         )?;
     }
     Ok(())
@@ -617,27 +1006,53 @@ pub fn seal_chapter_by_id(
              FROM chapters WHERE id = ?1",
             params![chapter_id],
             |r| {
+                let id: String = r.get(0)?;
+                let level: String = r.get(1)?;
+                let start_date: String = r.get(2)?;
+                let end_date: String = r.get(3)?;
+                let title: String = r.get(4)?;
+                let summary: String = r.get(5)?;
                 let author: String = r.get(6)?;
+                let written_by: String = r.get(7)?;
+                let archived: i64 = r.get(8)?;
+                let episode_ids_json: String = r.get(9)?;
+                let tags_json: String = r.get(10)?;
+                let created_at: String = r.get(11)?;
                 let digest = digest_chapter(
-                    &r.get::<_, String>(0)?,
-                    &r.get::<_, String>(1)?,
-                    &r.get::<_, String>(2)?,
-                    &r.get::<_, String>(3)?,
-                    &r.get::<_, String>(4)?,
-                    &r.get::<_, String>(5)?,
+                    &id,
+                    &level,
+                    &start_date,
+                    &end_date,
+                    &title,
+                    &summary,
                     &author,
-                    &r.get::<_, String>(7)?,
-                    r.get::<_, i64>(8)?,
-                    &r.get::<_, String>(9)?,
-                    &r.get::<_, String>(10)?,
-                    &r.get::<_, String>(11)?,
+                    &written_by,
+                    archived,
+                    &episode_ids_json,
+                    &tags_json,
+                    &created_at,
                 );
-                Ok((author, digest))
+                let snap = json!({
+                    "item_type": "chapter",
+                    "id": id,
+                    "level": level,
+                    "start_date": start_date,
+                    "end_date": end_date,
+                    "title": title,
+                    "summary": summary,
+                    "author_agent": author,
+                    "written_by": written_by,
+                    "archived": archived,
+                    "episode_ids_json": episode_ids_json,
+                    "tags_json": tags_json,
+                    "created_at": created_at,
+                });
+                Ok((author, digest, snap))
             },
         )
         .optional()?;
-    if let Some((author, digest)) = row {
-        append_ledger_entry(
+    if let Some((author, digest, snap)) = row {
+        append_ledger_entry_with_snapshot(
             conn,
             key,
             &author,
@@ -646,6 +1061,8 @@ pub fn seal_chapter_by_id(
             action,
             &digest,
             recorded_at,
+            Some(&snap),
+            "",
         )?;
     }
     Ok(())
@@ -665,28 +1082,56 @@ pub fn seal_fact_by_id(
              FROM facts WHERE id = ?1",
             params![fact_id],
             |r| {
+                let id: String = r.get(0)?;
+                let subject: String = r.get(1)?;
+                let predicate: String = r.get(2)?;
+                let object: String = r.get(3)?;
                 let scope: String = r.get(4)?;
+                let author: String = r.get(5)?;
+                let confidence: f64 = r.get(6)?;
+                let valid_from: String = r.get(7)?;
+                let valid_to: Option<String> = r.get(8)?;
+                let rec_at: String = r.get(9)?;
+                let superseded_by: Option<String> = r.get(10)?;
+                let source_episode_id: Option<String> = r.get(11)?;
+                let notes: String = r.get(12)?;
                 let digest = digest_fact(
-                    &r.get::<_, String>(0)?,
-                    &r.get::<_, String>(1)?,
-                    &r.get::<_, String>(2)?,
-                    &r.get::<_, String>(3)?,
+                    &id,
+                    &subject,
+                    &predicate,
+                    &object,
                     &scope,
-                    &r.get::<_, String>(5)?,
-                    r.get::<_, f64>(6)?,
-                    &r.get::<_, String>(7)?,
-                    r.get::<_, Option<String>>(8)?.as_deref(),
-                    &r.get::<_, String>(9)?,
-                    r.get::<_, Option<String>>(10)?.as_deref(),
-                    r.get::<_, Option<String>>(11)?.as_deref(),
-                    &r.get::<_, String>(12)?,
+                    &author,
+                    confidence,
+                    &valid_from,
+                    valid_to.as_deref(),
+                    &rec_at,
+                    superseded_by.as_deref(),
+                    source_episode_id.as_deref(),
+                    &notes,
                 );
-                Ok((scope, digest))
+                let snap = json!({
+                    "item_type": "fact",
+                    "id": id,
+                    "subject": subject,
+                    "predicate": predicate,
+                    "object": object,
+                    "scope": scope,
+                    "author_agent": author,
+                    "confidence": confidence,
+                    "valid_from": valid_from,
+                    "valid_to": valid_to,
+                    "recorded_at": rec_at,
+                    "superseded_by": superseded_by,
+                    "source_episode_id": source_episode_id,
+                    "notes": notes,
+                });
+                Ok((scope, digest, snap))
             },
         )
         .optional()?;
-    if let Some((scope, digest)) = row {
-        append_ledger_entry(
+    if let Some((scope, digest, snap)) = row {
+        append_ledger_entry_with_snapshot(
             conn,
             key,
             &scope,
@@ -695,6 +1140,8 @@ pub fn seal_fact_by_id(
             action,
             &digest,
             recorded_at,
+            Some(&snap),
+            "",
         )?;
     }
     Ok(())
@@ -713,20 +1160,38 @@ pub fn seal_agent_by_id(
              FROM agents WHERE agent_id = ?1",
             params![agent_id],
             |r| {
-                Ok(digest_agent(
-                    &r.get::<_, String>(0)?,
-                    &r.get::<_, String>(1)?,
-                    &r.get::<_, String>(2)?,
-                    &r.get::<_, String>(3)?,
-                    &r.get::<_, String>(4)?,
-                    &r.get::<_, String>(5)?,
-                    &r.get::<_, String>(6)?,
-                ))
+                let aid: String = r.get(0)?;
+                let display_name: String = r.get(1)?;
+                let model_family: String = r.get(2)?;
+                let harness: String = r.get(3)?;
+                let voice_summary: String = r.get(4)?;
+                let created_at: String = r.get(5)?;
+                let updated_at: String = r.get(6)?;
+                let digest = digest_agent(
+                    &aid,
+                    &display_name,
+                    &model_family,
+                    &harness,
+                    &voice_summary,
+                    &created_at,
+                    &updated_at,
+                );
+                let snap = json!({
+                    "item_type": "agent",
+                    "agent_id": aid,
+                    "display_name": display_name,
+                    "model_family": model_family,
+                    "harness": harness,
+                    "voice_summary": voice_summary,
+                    "created_at": created_at,
+                    "updated_at": updated_at,
+                });
+                Ok((digest, snap))
             },
         )
         .optional()?;
-    if let Some(digest) = row {
-        append_ledger_entry(
+    if let Some((digest, snap)) = row {
+        append_ledger_entry_with_snapshot(
             conn,
             key,
             agent_id,
@@ -735,6 +1200,8 @@ pub fn seal_agent_by_id(
             action,
             &digest,
             recorded_at,
+            Some(&snap),
+            "",
         )?;
     }
     Ok(())
@@ -754,26 +1221,48 @@ pub fn seal_amendment_by_id(
              FROM amendment_history WHERE id = ?1",
             params![amendment_id],
             |r| {
+                let id: i64 = r.get(0)?;
+                let target_type: String = r.get(1)?;
+                let item_id: String = r.get(2)?;
                 let author: String = r.get(3)?;
+                let previous_title: String = r.get(4)?;
+                let previous_body: String = r.get(5)?;
+                let previous_tags_json: String = r.get(6)?;
+                let previous_pinned: i64 = r.get(7)?;
+                let reason: String = r.get(8)?;
+                let amended_at: String = r.get(9)?;
                 let digest = digest_amendment(
-                    r.get::<_, i64>(0)?,
-                    &r.get::<_, String>(1)?,
-                    &r.get::<_, String>(2)?,
+                    id,
+                    &target_type,
+                    &item_id,
                     &author,
-                    &r.get::<_, String>(4)?,
-                    &r.get::<_, String>(5)?,
-                    &r.get::<_, String>(6)?,
-                    r.get::<_, i64>(7)?,
-                    &r.get::<_, String>(8)?,
-                    &r.get::<_, String>(9)?,
+                    &previous_title,
+                    &previous_body,
+                    &previous_tags_json,
+                    previous_pinned,
+                    &reason,
+                    &amended_at,
                 );
-                Ok((author, digest))
+                let snap = json!({
+                    "item_type": "amendment",
+                    "id": id,
+                    "target_item_type": target_type,
+                    "item_id": item_id,
+                    "author_agent": author,
+                    "previous_title": previous_title,
+                    "previous_body": previous_body,
+                    "previous_tags_json": previous_tags_json,
+                    "previous_pinned": previous_pinned,
+                    "reason": reason,
+                    "amended_at": amended_at,
+                });
+                Ok((author, digest, snap))
             },
         )
         .optional()?;
-    if let Some((author, digest)) = row {
+    if let Some((author, digest, snap)) = row {
         let aid = amendment_id.to_string();
-        append_ledger_entry(
+        append_ledger_entry_with_snapshot(
             conn,
             key,
             &author,
@@ -782,6 +1271,8 @@ pub fn seal_amendment_by_id(
             action,
             &digest,
             recorded_at,
+            Some(&snap),
+            "",
         )?;
     }
     Ok(())
@@ -837,15 +1328,14 @@ fn load_anchor_file(data_dir: &Path) -> Option<AnchorFile> {
 }
 
 // ---------------------------------------------------------------------------
-// Idempotent genesis seal (used during v1 -> v2 migration) & explicit reseal
+// Live semantic snapshot loader, genesis seal, v2->v3 backfill & reseal
 // ---------------------------------------------------------------------------
 
-/// Collect all `(scope, item_type, item_id, content_sha256)` rows currently in the semantic tables.
 fn snapshot_live_semantic_items(
     conn: &Connection,
     scopes_filter: Option<&BTreeSet<String>>,
-) -> Result<Vec<(String, String, String, String)>> {
-    let mut items: Vec<(String, String, String, String)> = Vec::new();
+) -> Result<Vec<LiveSemanticRow>> {
+    let mut items: Vec<LiveSemanticRow> = Vec::new();
     let allow = |s: &str| scopes_filter.map(|set| set.contains(s)).unwrap_or(true);
 
     // 1. core_memory
@@ -866,12 +1356,21 @@ fn snapshot_live_semantic_items(
             let (scope, section, content, ver, upd) = r?;
             if allow(&scope) {
                 let d = digest_core_memory(&scope, &section, &content, ver, &upd);
-                items.push((
-                    scope.clone(),
-                    "core_memory".into(),
-                    format!("{scope}:{section}"),
-                    d,
-                ));
+                let snap = json!({
+                    "item_type": "core_memory",
+                    "scope": scope,
+                    "section": section,
+                    "content": content,
+                    "version": ver,
+                    "updated_at": upd,
+                });
+                items.push(LiveSemanticRow {
+                    item_id: format!("{scope}:{section}"),
+                    scope,
+                    item_type: "core_memory".into(),
+                    digest: d,
+                    snapshot: snap,
+                });
             }
         }
     }
@@ -886,33 +1385,76 @@ fn snapshot_live_semantic_items(
         )?;
         let rows = stmt.query_map([], |r| {
             let id: String = r.get(0)?;
+            let occurred_at: String = r.get(1)?;
+            let local_date: String = r.get(2)?;
+            let title: String = r.get(3)?;
+            let narrative: String = r.get(4)?;
             let author: String = r.get(5)?;
+            let visibility: String = r.get(6)?;
+            let category: String = r.get(7)?;
+            let reconstructed: i64 = r.get(8)?;
+            let archived: i64 = r.get(9)?;
+            let pinned: i64 = r.get(10)?;
+            let thread_id: Option<String> = r.get(11)?;
+            let tags_json: String = r.get(12)?;
+            let people_json: String = r.get(13)?;
+            let projects_json: String = r.get(14)?;
+            let significance: String = r.get(15)?;
+            let mood: Option<String> = r.get(16)?;
+            let created_at: String = r.get(17)?;
             let d = digest_episode(
                 &id,
-                &r.get::<_, String>(1)?,
-                &r.get::<_, String>(2)?,
-                &r.get::<_, String>(3)?,
-                &r.get::<_, String>(4)?,
+                &occurred_at,
+                &local_date,
+                &title,
+                &narrative,
                 &author,
-                &r.get::<_, String>(6)?,
-                &r.get::<_, String>(7)?,
-                r.get::<_, i64>(8)?,
-                r.get::<_, i64>(9)?,
-                r.get::<_, i64>(10)?,
-                r.get::<_, Option<String>>(11)?.as_deref(),
-                &r.get::<_, String>(12)?,
-                &r.get::<_, String>(13)?,
-                &r.get::<_, String>(14)?,
-                &r.get::<_, String>(15)?,
-                r.get::<_, Option<String>>(16)?.as_deref(),
-                &r.get::<_, String>(17)?,
+                &visibility,
+                &category,
+                reconstructed,
+                archived,
+                pinned,
+                thread_id.as_deref(),
+                &tags_json,
+                &people_json,
+                &projects_json,
+                &significance,
+                mood.as_deref(),
+                &created_at,
             );
-            Ok((author, id, d))
+            let snap = json!({
+                "item_type": "episode",
+                "id": id,
+                "occurred_at": occurred_at,
+                "local_date": local_date,
+                "title": title,
+                "narrative": narrative,
+                "author_agent": author,
+                "visibility": visibility,
+                "category": category,
+                "reconstructed": reconstructed,
+                "archived": archived,
+                "pinned": pinned,
+                "thread_id": thread_id,
+                "tags_json": tags_json,
+                "people_json": people_json,
+                "projects_json": projects_json,
+                "significance": significance,
+                "mood": mood,
+                "created_at": created_at,
+            });
+            Ok((author, id, d, snap))
         })?;
         for r in rows {
-            let (author, id, d) = r?;
+            let (author, id, d, snap) = r?;
             if allow(&author) {
-                items.push((author, "episode".into(), id, d));
+                items.push(LiveSemanticRow {
+                    scope: author,
+                    item_type: "episode".into(),
+                    item_id: id,
+                    digest: d,
+                    snapshot: snap,
+                });
             }
         }
     }
@@ -926,27 +1468,58 @@ fn snapshot_live_semantic_items(
         )?;
         let rows = stmt.query_map([], |r| {
             let id: String = r.get(0)?;
+            let level: String = r.get(1)?;
+            let start_date: String = r.get(2)?;
+            let end_date: String = r.get(3)?;
+            let title: String = r.get(4)?;
+            let summary: String = r.get(5)?;
             let author: String = r.get(6)?;
+            let written_by: String = r.get(7)?;
+            let archived: i64 = r.get(8)?;
+            let episode_ids_json: String = r.get(9)?;
+            let tags_json: String = r.get(10)?;
+            let created_at: String = r.get(11)?;
             let d = digest_chapter(
                 &id,
-                &r.get::<_, String>(1)?,
-                &r.get::<_, String>(2)?,
-                &r.get::<_, String>(3)?,
-                &r.get::<_, String>(4)?,
-                &r.get::<_, String>(5)?,
+                &level,
+                &start_date,
+                &end_date,
+                &title,
+                &summary,
                 &author,
-                &r.get::<_, String>(7)?,
-                r.get::<_, i64>(8)?,
-                &r.get::<_, String>(9)?,
-                &r.get::<_, String>(10)?,
-                &r.get::<_, String>(11)?,
+                &written_by,
+                archived,
+                &episode_ids_json,
+                &tags_json,
+                &created_at,
             );
-            Ok((author, id, d))
+            let snap = json!({
+                "item_type": "chapter",
+                "id": id,
+                "level": level,
+                "start_date": start_date,
+                "end_date": end_date,
+                "title": title,
+                "summary": summary,
+                "author_agent": author,
+                "written_by": written_by,
+                "archived": archived,
+                "episode_ids_json": episode_ids_json,
+                "tags_json": tags_json,
+                "created_at": created_at,
+            });
+            Ok((author, id, d, snap))
         })?;
         for r in rows {
-            let (author, id, d) = r?;
+            let (author, id, d, snap) = r?;
             if allow(&author) {
-                items.push((author, "chapter".into(), id, d));
+                items.push(LiveSemanticRow {
+                    scope: author,
+                    item_type: "chapter".into(),
+                    item_id: id,
+                    digest: d,
+                    snapshot: snap,
+                });
             }
         }
     }
@@ -960,28 +1533,61 @@ fn snapshot_live_semantic_items(
         )?;
         let rows = stmt.query_map([], |r| {
             let id: String = r.get(0)?;
+            let subject: String = r.get(1)?;
+            let predicate: String = r.get(2)?;
+            let object: String = r.get(3)?;
             let scope: String = r.get(4)?;
+            let author: String = r.get(5)?;
+            let confidence: f64 = r.get(6)?;
+            let valid_from: String = r.get(7)?;
+            let valid_to: Option<String> = r.get(8)?;
+            let rec_at: String = r.get(9)?;
+            let superseded_by: Option<String> = r.get(10)?;
+            let source_episode_id: Option<String> = r.get(11)?;
+            let notes: String = r.get(12)?;
             let d = digest_fact(
                 &id,
-                &r.get::<_, String>(1)?,
-                &r.get::<_, String>(2)?,
-                &r.get::<_, String>(3)?,
+                &subject,
+                &predicate,
+                &object,
                 &scope,
-                &r.get::<_, String>(5)?,
-                r.get::<_, f64>(6)?,
-                &r.get::<_, String>(7)?,
-                r.get::<_, Option<String>>(8)?.as_deref(),
-                &r.get::<_, String>(9)?,
-                r.get::<_, Option<String>>(10)?.as_deref(),
-                r.get::<_, Option<String>>(11)?.as_deref(),
-                &r.get::<_, String>(12)?,
+                &author,
+                confidence,
+                &valid_from,
+                valid_to.as_deref(),
+                &rec_at,
+                superseded_by.as_deref(),
+                source_episode_id.as_deref(),
+                &notes,
             );
-            Ok((scope, id, d))
+            let snap = json!({
+                "item_type": "fact",
+                "id": id,
+                "subject": subject,
+                "predicate": predicate,
+                "object": object,
+                "scope": scope,
+                "author_agent": author,
+                "confidence": confidence,
+                "valid_from": valid_from,
+                "valid_to": valid_to,
+                "recorded_at": rec_at,
+                "superseded_by": superseded_by,
+                "source_episode_id": source_episode_id,
+                "notes": notes,
+            });
+            Ok((scope, id, d, snap))
         })?;
         for r in rows {
-            let (scope, id, d) = r?;
+            let (scope, id, d, snap) = r?;
             if allow(&scope) {
-                items.push((scope, "fact".into(), id, d));
+                items.push(LiveSemanticRow {
+                    scope,
+                    item_type: "fact".into(),
+                    item_id: id,
+                    digest: d,
+                    snapshot: snap,
+                });
             }
         }
     }
@@ -994,21 +1600,43 @@ fn snapshot_live_semantic_items(
         )?;
         let rows = stmt.query_map([], |r| {
             let id: String = r.get(0)?;
+            let display_name: String = r.get(1)?;
+            let model_family: String = r.get(2)?;
+            let harness: String = r.get(3)?;
+            let voice_summary: String = r.get(4)?;
+            let created_at: String = r.get(5)?;
+            let updated_at: String = r.get(6)?;
             let d = digest_agent(
                 &id,
-                &r.get::<_, String>(1)?,
-                &r.get::<_, String>(2)?,
-                &r.get::<_, String>(3)?,
-                &r.get::<_, String>(4)?,
-                &r.get::<_, String>(5)?,
-                &r.get::<_, String>(6)?,
+                &display_name,
+                &model_family,
+                &harness,
+                &voice_summary,
+                &created_at,
+                &updated_at,
             );
-            Ok((id, d))
+            let snap = json!({
+                "item_type": "agent",
+                "agent_id": id,
+                "display_name": display_name,
+                "model_family": model_family,
+                "harness": harness,
+                "voice_summary": voice_summary,
+                "created_at": created_at,
+                "updated_at": updated_at,
+            });
+            Ok((id, d, snap))
         })?;
         for r in rows {
-            let (id, d) = r?;
+            let (id, d, snap) = r?;
             if allow(&id) {
-                items.push((id.clone(), "agent".into(), id, d));
+                items.push(LiveSemanticRow {
+                    scope: id.clone(),
+                    item_type: "agent".into(),
+                    item_id: id,
+                    digest: d,
+                    snapshot: snap,
+                });
             }
         }
     }
@@ -1022,25 +1650,52 @@ fn snapshot_live_semantic_items(
         )?;
         let rows = stmt.query_map([], |r| {
             let id: i64 = r.get(0)?;
+            let target_type: String = r.get(1)?;
+            let item_id: String = r.get(2)?;
             let author: String = r.get(3)?;
+            let previous_title: String = r.get(4)?;
+            let previous_body: String = r.get(5)?;
+            let previous_tags_json: String = r.get(6)?;
+            let previous_pinned: i64 = r.get(7)?;
+            let reason: String = r.get(8)?;
+            let amended_at: String = r.get(9)?;
             let d = digest_amendment(
                 id,
-                &r.get::<_, String>(1)?,
-                &r.get::<_, String>(2)?,
+                &target_type,
+                &item_id,
                 &author,
-                &r.get::<_, String>(4)?,
-                &r.get::<_, String>(5)?,
-                &r.get::<_, String>(6)?,
-                r.get::<_, i64>(7)?,
-                &r.get::<_, String>(8)?,
-                &r.get::<_, String>(9)?,
+                &previous_title,
+                &previous_body,
+                &previous_tags_json,
+                previous_pinned,
+                &reason,
+                &amended_at,
             );
-            Ok((author, id.to_string(), d))
+            let snap = json!({
+                "item_type": "amendment",
+                "id": id,
+                "target_item_type": target_type,
+                "item_id": item_id,
+                "author_agent": author,
+                "previous_title": previous_title,
+                "previous_body": previous_body,
+                "previous_tags_json": previous_tags_json,
+                "previous_pinned": previous_pinned,
+                "reason": reason,
+                "amended_at": amended_at,
+            });
+            Ok((author, id.to_string(), d, snap))
         })?;
         for r in rows {
-            let (author, id, d) = r?;
+            let (author, id, d, snap) = r?;
             if allow(&author) {
-                items.push((author, "amendment".into(), id, d));
+                items.push(LiveSemanticRow {
+                    scope: author,
+                    item_type: "amendment".into(),
+                    item_id: id,
+                    digest: d,
+                    snapshot: snap,
+                });
             }
         }
     }
@@ -1048,13 +1703,12 @@ fn snapshot_live_semantic_items(
     Ok(items)
 }
 
-/// Idempotently seal all currently unsealed semantic rows and `raw_index` rows during v1 -> v2 migration.
+/// Idempotently seal all currently unsealed semantic rows (with `snapshot_gz`) and `raw_index` rows.
 pub fn genesis_seal_unsealed(
     conn: &Connection,
     key: Option<&[u8]>,
     recorded_at: &str,
 ) -> Result<(usize, usize)> {
-    // Load existing latest ledger entries so re-running migration is 100% idempotent
     let mut existing: HashMap<(String, String), String> = HashMap::new();
     {
         let mut stmt = conn.prepare(
@@ -1075,19 +1729,21 @@ pub fn genesis_seal_unsealed(
 
     let mut semantic_sealed = 0usize;
     let live = snapshot_live_semantic_items(conn, None)?;
-    for (scope, item_type, item_id, digest) in live {
-        if existing.contains_key(&(item_type.clone(), item_id.clone())) {
+    for row in live {
+        if existing.contains_key(&(row.item_type.clone(), row.item_id.clone())) {
             continue;
         }
-        append_ledger_entry(
+        append_ledger_entry_with_snapshot(
             conn,
             key,
-            &scope,
-            &item_type,
-            &item_id,
+            &row.scope,
+            &row.item_type,
+            &row.item_id,
             "genesis_seal",
-            &digest,
+            &row.digest,
             recorded_at,
+            Some(&row.snapshot),
+            "",
         )?;
         semantic_sealed += 1;
     }
@@ -1132,6 +1788,119 @@ pub fn genesis_seal_unsealed(
     Ok((semantic_sealed, raw_sealed))
 }
 
+/// Non-destructive v2 -> v3 backfill: attach `snapshot_gz` to existing latest ledger rows whose
+/// `snapshot_gz IS NULL` and whose live row still matches `content_sha256`.
+pub fn backfill_missing_snapshots(conn: &Connection) -> Result<usize> {
+    let mut latest_null: HashMap<(String, String), (i64, String)> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT l.seq, l.item_type, l.item_id, l.content_sha256
+             FROM integrity_ledger l
+             JOIN (SELECT item_type, item_id, MAX(seq) AS max_seq FROM integrity_ledger GROUP BY item_type, item_id) m
+               ON l.item_type = m.item_type AND l.item_id = m.item_id AND l.seq = m.max_seq
+             WHERE l.snapshot_gz IS NULL AND l.action != 'manual_reseal_deleted'",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        for r in rows {
+            let (seq, it, iid, sha) = r?;
+            latest_null.insert((it, iid), (seq, sha));
+        }
+    }
+    if latest_null.is_empty() {
+        return Ok(0);
+    }
+    let live = snapshot_live_semantic_items(conn, None)?;
+    let mut upd = conn.prepare("UPDATE integrity_ledger SET snapshot_gz = ?1 WHERE seq = ?2")?;
+    let mut count = 0usize;
+    for row in live {
+        if let Some((seq, expected_sha)) = latest_null.get(&(row.item_type, row.item_id))
+            && expected_sha == &row.digest
+        {
+            let gz = compress_snapshot(&row.snapshot)?;
+            upd.execute(params![gz, seq])?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+// ---------------------------------------------------------------------------
+// Agent-owned acknowledgment watermarks (`integrity_acks`)
+// ---------------------------------------------------------------------------
+
+pub fn get_agent_ack_seq(conn: &Connection, agent_id: &str) -> i64 {
+    conn.query_row(
+        "SELECT ack_seq FROM integrity_acks WHERE agent_id = ?1",
+        params![agent_id],
+        |r| r.get(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .unwrap_or(0)
+}
+
+pub fn acknowledge_integrity(
+    conn: &Connection,
+    agent_id: &str,
+    up_to_seq: Option<i64>,
+    note: &str,
+    ack_at: &str,
+) -> Result<Value> {
+    let max_reseal_seq: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM integrity_ledger
+             WHERE scope IN (?1, 'group') AND action IN ('manual_reseal', 'manual_reseal_deleted')",
+            params![agent_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let max_ledger_seq: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM integrity_ledger",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    let target_seq = match up_to_seq {
+        Some(s) if s > max_ledger_seq => {
+            return Err(anyhow!(
+                "up_to_seq ({s}) cannot exceed current ledger head ({max_ledger_seq})"
+            ));
+        }
+        Some(s) if s < 0 => return Err(anyhow!("up_to_seq must be >= 0")),
+        Some(s) => s,
+        None => max_reseal_seq,
+    };
+
+    conn.execute(
+        "INSERT INTO integrity_acks(agent_id, ack_seq, ack_at, note)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(agent_id) DO UPDATE SET
+           ack_seq = CASE WHEN excluded.ack_seq > integrity_acks.ack_seq THEN excluded.ack_seq ELSE integrity_acks.ack_seq END,
+           ack_at = excluded.ack_at,
+           note = CASE WHEN excluded.note != '' THEN excluded.note ELSE integrity_acks.note END",
+        params![agent_id, target_seq, ack_at, note.trim()],
+    )?;
+    let stored = get_agent_ack_seq(conn, agent_id);
+    Ok(json!({
+        "acknowledged": true,
+        "agent_id": agent_id,
+        "ack_seq": stored,
+        "latest_reseal_seq": max_reseal_seq,
+        "ack_at": ack_at,
+        "note": note.trim(),
+    }))
+}
+
 // ---------------------------------------------------------------------------
 // Verification (fast scope check for boot, full check for doctor/CLI, single-item for read)
 // ---------------------------------------------------------------------------
@@ -1143,21 +1912,36 @@ pub fn verify_integrity(
     scopes_filter: Option<&BTreeSet<String>>,
     include_raw: bool,
 ) -> Result<Value> {
+    verify_integrity_for_agent(conn, data_dir, key, scopes_filter, include_raw, None)
+}
+
+pub fn verify_integrity_for_agent(
+    conn: &Connection,
+    data_dir: &Path,
+    key: Option<&[u8]>,
+    scopes_filter: Option<&BTreeSet<String>>,
+    include_raw: bool,
+    ack_agent: Option<&str>,
+) -> Result<Value> {
     let mut anomalies: Vec<Value> = Vec::new();
     let mut reseal_count = 0usize;
+    let mut unreviewed_reseal_count = 0usize;
+    let mut latest_reseal_seq = 0i64;
+    let mut latest_reseal_reason = String::new();
     let mut ledger_entries_checked = 0usize;
     let mut live_items_checked = 0usize;
     let mut raw_turns_checked = 0usize;
 
+    let ack_seq = ack_agent.map(|a| get_agent_ack_seq(conn, a)).unwrap_or(0);
+
     // 1. Walk ledger chains grouped by scope
-    let mut expected_live: HashMap<(String, String, String), String> = HashMap::new(); // (scope, item_type, item_id) -> sha256
-    let mut deleted_markers: HashMap<(String, String, String), bool> = HashMap::new();
+    let mut expected_live: HashMap<(String, String, String), String> = HashMap::new();
     let mut computed_heads: BTreeMap<String, (i64, String, String)> = BTreeMap::new();
     let mut scope_prev: HashMap<String, String> = HashMap::new();
 
     {
         let mut stmt = conn.prepare(
-            "SELECT seq, scope, item_type, item_id, action, content_sha256, algo, prev_chain_hash, chain_hash, recorded_at
+            "SELECT seq, scope, item_type, item_id, action, content_sha256, algo, prev_chain_hash, chain_hash, recorded_at, detail_json
              FROM integrity_ledger ORDER BY seq ASC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -1172,6 +1956,7 @@ pub fn verify_integrity(
                 r.get::<_, String>(7)?,
                 r.get::<_, String>(8)?,
                 r.get::<_, String>(9)?,
+                r.get::<_, String>(10).unwrap_or_default(),
             ))
         })?;
         for r in rows {
@@ -1186,6 +1971,7 @@ pub fn verify_integrity(
                 prev_hash,
                 stored_chain,
                 rec_at,
+                detail_json,
             ) = r?;
             if let Some(filter) = scopes_filter
                 && !filter.contains(&scope)
@@ -1195,6 +1981,17 @@ pub fn verify_integrity(
             ledger_entries_checked += 1;
             if action == "manual_reseal" || action == "manual_reseal_deleted" {
                 reseal_count += 1;
+                if seq > latest_reseal_seq {
+                    latest_reseal_seq = seq;
+                    if let Ok(dv) = serde_json::from_str::<Value>(&detail_json)
+                        && let Some(rsn) = dv.get("reason").and_then(Value::as_str)
+                    {
+                        latest_reseal_reason = rsn.to_string();
+                    }
+                }
+                if ack_agent.is_some() && seq > ack_seq {
+                    unreviewed_reseal_count += 1;
+                }
             }
             let expected_prev = scope_prev
                 .get(&scope)
@@ -1253,10 +2050,8 @@ pub fn verify_integrity(
             computed_heads.insert(scope.clone(), (seq, stored_chain, algo));
 
             if action == "manual_reseal_deleted" {
-                expected_live.remove(&(scope.clone(), item_type.clone(), item_id.clone()));
-                deleted_markers.insert((scope, item_type, item_id), true);
+                expected_live.remove(&(scope, item_type, item_id));
             } else if item_type != "ledger_checkpoint" {
-                deleted_markers.remove(&(scope.clone(), item_type.clone(), item_id.clone()));
                 expected_live.insert((scope, item_type, item_id), content_sha);
             }
         }
@@ -1346,32 +2141,36 @@ pub fn verify_integrity(
     // 3. Cross-check live semantic rows against expected ledger digests (catches direct UPDATE, INSERT, DELETE)
     let live_items = snapshot_live_semantic_items(conn, scopes_filter)?;
     let mut seen_live: HashMap<(String, String, String), String> = HashMap::new();
-    for (scope, item_type, item_id, actual_sha) in live_items {
+    for row in live_items {
         live_items_checked += 1;
-        let k = (scope.clone(), item_type.clone(), item_id.clone());
+        let k = (
+            row.scope.clone(),
+            row.item_type.clone(),
+            row.item_id.clone(),
+        );
         match expected_live.get(&k) {
             Some(exp_sha) => {
-                if exp_sha != &actual_sha {
+                if exp_sha != &row.digest {
                     anomalies.push(json!({
                         "kind": "content_tampered",
-                        "scope": scope,
-                        "item_type": item_type,
-                        "item_id": item_id,
-                        "detail": format!("{item_type} `{item_id}` was modified directly in SQLite (digest mismatch)"),
+                        "scope": row.scope,
+                        "item_type": row.item_type,
+                        "item_id": row.item_id,
+                        "detail": format!("{} `{}` was modified directly in SQLite (digest mismatch)", row.item_type, row.item_id),
                     }));
                 }
             }
             None => {
                 anomalies.push(json!({
                     "kind": "unsealed_row_inserted",
-                    "scope": scope,
-                    "item_type": item_type,
-                    "item_id": item_id,
-                    "detail": format!("{item_type} `{item_id}` exists in SQLite with no sealed entry in integrity_ledger (possible direct INSERT)"),
+                    "scope": row.scope,
+                    "item_type": row.item_type,
+                    "item_id": row.item_id,
+                    "detail": format!("{} `{}` exists in SQLite with no sealed entry in integrity_ledger (possible direct INSERT)", row.item_type, row.item_id),
                 }));
             }
         }
-        seen_live.insert(k, actual_sha);
+        seen_live.insert(k, row.digest);
     }
 
     for (scope, item_type, item_id) in expected_live.keys() {
@@ -1457,7 +2256,6 @@ pub fn verify_integrity(
 
     let ok = anomalies.is_empty();
     let total_anomalies = anomalies.len();
-    // Cap returned detail list to keep JSON outputs bounded on catastrophic corruption
     let truncated = total_anomalies > 50;
     if truncated {
         anomalies.truncate(50);
@@ -1471,10 +2269,323 @@ pub fn verify_integrity(
         "live_items_checked": live_items_checked,
         "raw_turns_checked": raw_turns_checked,
         "reseal_count": reseal_count,
+        "ack_seq": ack_seq,
+        "unreviewed_reseal_count": unreviewed_reseal_count,
+        "latest_reseal_seq": latest_reseal_seq,
+        "latest_reseal_reason": latest_reseal_reason,
         "anomaly_count": total_anomalies,
         "anomalies_truncated": truncated,
         "anomalies": anomalies,
         "heads": heads_json,
+    }))
+}
+
+/// Rich forensic report for `kiroku_pending(action="integrity")` — includes hash-bound before/after
+/// diffs for active tampering, verified tombstones for deletions, `snapshot_tampered_or_erased`
+/// alerts if pre-images were suppressed, and unreviewed `manual_reseal` events comparing the user's
+/// `--reason` directly against the cryptographically verified actual diff.
+pub fn forensic_integrity_report(
+    conn: &Connection,
+    data_dir: &Path,
+    key: Option<&[u8]>,
+    agent_id: &str,
+) -> Result<Value> {
+    let mut scopes = BTreeSet::new();
+    scopes.insert(agent_id.to_string());
+    scopes.insert("group".to_string());
+
+    let base =
+        verify_integrity_for_agent(conn, data_dir, key, Some(&scopes), false, Some(agent_id))?;
+    let ack_seq = get_agent_ack_seq(conn, agent_id);
+
+    // Load live semantic rows for [agent_id, group] keyed by (item_type, item_id)
+    let live_map: HashMap<(String, String), LiveSemanticRow> =
+        snapshot_live_semantic_items(conn, Some(&scopes))?
+            .into_iter()
+            .map(|r| ((r.item_type.clone(), r.item_id.clone()), r))
+            .collect();
+
+    // Load full ledger history (including snapshot_gz & detail_json) for [agent_id, group]
+    struct LedgerSnap {
+        seq: i64,
+        scope: String,
+        item_type: String,
+        item_id: String,
+        action: String,
+        content_sha256: String,
+        recorded_at: String,
+        snapshot_gz: Option<Vec<u8>>,
+        detail_json: String,
+    }
+    let mut item_history: HashMap<(String, String), Vec<LedgerSnap>> = HashMap::new();
+    let mut all_entries: Vec<LedgerSnap> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT seq, scope, item_type, item_id, action, content_sha256, recorded_at, snapshot_gz, detail_json
+             FROM integrity_ledger
+             WHERE scope IN (?1, 'group')
+             ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map(params![agent_id], |r| {
+            Ok(LedgerSnap {
+                seq: r.get(0)?,
+                scope: r.get(1)?,
+                item_type: r.get(2)?,
+                item_id: r.get(3)?,
+                action: r.get(4)?,
+                content_sha256: r.get(5)?,
+                recorded_at: r.get(6)?,
+                snapshot_gz: r.get(7)?,
+                detail_json: r.get::<_, String>(8).unwrap_or_default(),
+            })
+        })?;
+        for r in rows {
+            let entry = r?;
+            item_history
+                .entry((entry.item_type.clone(), entry.item_id.clone()))
+                .or_default()
+                .push(LedgerSnap {
+                    seq: entry.seq,
+                    scope: entry.scope.clone(),
+                    item_type: entry.item_type.clone(),
+                    item_id: entry.item_id.clone(),
+                    action: entry.action.clone(),
+                    content_sha256: entry.content_sha256.clone(),
+                    recorded_at: entry.recorded_at.clone(),
+                    snapshot_gz: entry.snapshot_gz.clone(),
+                    detail_json: entry.detail_json.clone(),
+                });
+            all_entries.push(entry);
+        }
+    }
+
+    // 1. Enrich active anomalies with verified before/after diffs & tombstones
+    let mut forensic_anomalies: Vec<Value> = Vec::new();
+    let mut snapshot_suppression_alerts: Vec<Value> = Vec::new();
+
+    if let Some(arr) = base["anomalies"].as_array() {
+        for anom in arr {
+            let mut enriched = anom.clone();
+            let kind = anom["kind"].as_str().unwrap_or("");
+            let it = anom["item_type"].as_str().unwrap_or("");
+            let iid = anom["item_id"].as_str().unwrap_or("");
+            let key_pair = (it.to_string(), iid.to_string());
+
+            if kind == "content_tampered" {
+                if let (Some(hist), Some(live)) =
+                    (item_history.get(&key_pair), live_map.get(&key_pair))
+                    && let Some(last) = hist.last()
+                {
+                    match verify_snapshot_blob(last.snapshot_gz.as_deref(), &last.content_sha256) {
+                        SnapshotCheck::Verified(before_val) => {
+                            let diff = compute_snapshot_diff(&before_val, &live.snapshot);
+                            if let Some(obj) = enriched.as_object_mut() {
+                                obj.insert("snapshot_verified".into(), json!(true));
+                                obj.insert("diff".into(), diff);
+                            }
+                        }
+                        SnapshotCheck::TamperedOrErased(why) => {
+                            if let Some(obj) = enriched.as_object_mut() {
+                                obj.insert("snapshot_verified".into(), json!(false));
+                                obj.insert(
+                                    "snapshot_alert".into(),
+                                    json!("snapshot_tampered_or_erased"),
+                                );
+                                obj.insert(
+                                    "snapshot_detail".into(),
+                                    json!(format!(
+                                        "Forensic pre-image snapshot for {it} `{iid}` was altered or erased ({why}) — active evidence suppression suspected!"
+                                    )),
+                                );
+                            }
+                            snapshot_suppression_alerts.push(json!({
+                                "kind": "snapshot_tampered_or_erased",
+                                "item_type": it,
+                                "item_id": iid,
+                                "reason": why,
+                            }));
+                        }
+                    }
+                }
+            } else if kind == "sealed_row_deleted" {
+                if let Some(hist) = item_history.get(&key_pair)
+                    && let Some(last) = hist.last()
+                {
+                    match verify_snapshot_blob(last.snapshot_gz.as_deref(), &last.content_sha256) {
+                        SnapshotCheck::Verified(before_val) => {
+                            if let Some(obj) = enriched.as_object_mut() {
+                                obj.insert("snapshot_verified".into(), json!(true));
+                                obj.insert("tombstone".into(), extract_tombstone(&before_val));
+                            }
+                        }
+                        SnapshotCheck::TamperedOrErased(why) => {
+                            if let Some(obj) = enriched.as_object_mut() {
+                                obj.insert("snapshot_verified".into(), json!(false));
+                                obj.insert(
+                                    "snapshot_alert".into(),
+                                    json!("snapshot_tampered_or_erased"),
+                                );
+                                obj.insert(
+                                    "snapshot_detail".into(),
+                                    json!(format!(
+                                        "Forensic pre-image snapshot for deleted {it} `{iid}` was altered or erased ({why}) — active evidence suppression suspected!"
+                                    )),
+                                );
+                            }
+                            snapshot_suppression_alerts.push(json!({
+                                "kind": "snapshot_tampered_or_erased",
+                                "item_type": it,
+                                "item_id": iid,
+                                "reason": why,
+                            }));
+                        }
+                    }
+                }
+            } else if kind == "unsealed_row_inserted"
+                && let Some(live) = live_map.get(&key_pair)
+                && let Some(obj) = enriched.as_object_mut()
+            {
+                obj.insert("inserted_preview".into(), extract_tombstone(&live.snapshot));
+            }
+            forensic_anomalies.push(enriched);
+        }
+    }
+
+    // 2. Collect unreviewed `manual_reseal` / `manual_reseal_deleted` events (`seq > ack_seq`)
+    //    Live-recompute diffs from hash-verified prior & reseal snapshots so even editing detail_json cannot lie!
+    let mut unreviewed_reseals: Vec<Value> = Vec::new();
+    for entry in &all_entries {
+        if entry.seq <= ack_seq {
+            continue;
+        }
+        if entry.action != "manual_reseal" && entry.action != "manual_reseal_deleted" {
+            continue;
+        }
+        let detail_v: Value =
+            serde_json::from_str(&entry.detail_json).unwrap_or_else(|_| json!({}));
+        let stated_reason = detail_v
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+
+        let key_pair = (entry.item_type.clone(), entry.item_id.clone());
+        let prior = item_history.get(&key_pair).and_then(|hist| {
+            hist.iter()
+                .rev()
+                .find(|h| h.seq < entry.seq && h.action != "manual_reseal_deleted")
+        });
+
+        let mut rec = json!({
+            "seq": entry.seq,
+            "scope": entry.scope,
+            "action": entry.action,
+            "item_type": entry.item_type,
+            "item_id": entry.item_id,
+            "recorded_at": entry.recorded_at,
+            "stated_reason": stated_reason,
+        });
+
+        if entry.action == "manual_reseal_deleted" {
+            if let Some(prev) = prior {
+                match verify_snapshot_blob(prev.snapshot_gz.as_deref(), &prev.content_sha256) {
+                    SnapshotCheck::Verified(before_val) => {
+                        rec["snapshot_verified"] = json!(true);
+                        rec["deleted_tombstone"] = extract_tombstone(&before_val);
+                    }
+                    SnapshotCheck::TamperedOrErased(why) => {
+                        rec["snapshot_verified"] = json!(false);
+                        rec["snapshot_alert"] = json!("snapshot_tampered_or_erased");
+                        rec["snapshot_detail"] = json!(why);
+                        snapshot_suppression_alerts.push(json!({
+                            "kind": "snapshot_tampered_or_erased",
+                            "seq": prev.seq,
+                            "item_type": entry.item_type,
+                            "item_id": entry.item_id,
+                            "reason": why,
+                        }));
+                    }
+                }
+            }
+        } else if entry.item_type != "ledger_checkpoint" {
+            let after_chk =
+                verify_snapshot_blob(entry.snapshot_gz.as_deref(), &entry.content_sha256);
+            match (prior, after_chk) {
+                (Some(prev), SnapshotCheck::Verified(after_val)) => {
+                    match verify_snapshot_blob(prev.snapshot_gz.as_deref(), &prev.content_sha256) {
+                        SnapshotCheck::Verified(before_val) => {
+                            rec["snapshot_verified"] = json!(true);
+                            rec["verified_diff"] = compute_snapshot_diff(&before_val, &after_val);
+                        }
+                        SnapshotCheck::TamperedOrErased(why) => {
+                            rec["snapshot_verified"] = json!(false);
+                            rec["snapshot_alert"] = json!("snapshot_tampered_or_erased");
+                            rec["snapshot_detail"] =
+                                json!(format!("prior pre-image altered/erased ({why})"));
+                            snapshot_suppression_alerts.push(json!({
+                                "kind": "snapshot_tampered_or_erased",
+                                "seq": prev.seq,
+                                "item_type": entry.item_type,
+                                "item_id": entry.item_id,
+                                "reason": why,
+                            }));
+                        }
+                    }
+                }
+                (None, SnapshotCheck::Verified(after_val)) => {
+                    rec["snapshot_verified"] = json!(true);
+                    rec["verified_diff"] = json!({
+                        "summary": "newly resealed unsealed row (no prior ledger entry — inserted directly in SQLite before reseal)",
+                        "inserted_preview": extract_tombstone(&after_val),
+                    });
+                }
+                (_, SnapshotCheck::TamperedOrErased(why)) => {
+                    rec["snapshot_verified"] = json!(false);
+                    rec["snapshot_alert"] = json!("snapshot_tampered_or_erased");
+                    rec["snapshot_detail"] =
+                        json!(format!("reseal snapshot altered/erased ({why})"));
+                    snapshot_suppression_alerts.push(json!({
+                        "kind": "snapshot_tampered_or_erased",
+                        "seq": entry.seq,
+                        "item_type": entry.item_type,
+                        "item_id": entry.item_id,
+                        "reason": why,
+                    }));
+                }
+            }
+        }
+        unreviewed_reseals.push(rec);
+    }
+
+    let ok_overall =
+        base["ok"].as_bool().unwrap_or(false) && snapshot_suppression_alerts.is_empty();
+    let stage = if !ok_overall {
+        "alert"
+    } else if !unreviewed_reseals.is_empty() {
+        "review_due"
+    } else {
+        "ok"
+    };
+
+    Ok(json!({
+        "agent_id": agent_id,
+        "stage": stage,
+        "ok": ok_overall,
+        "mode": base["mode"],
+        "key_fingerprint": base["key_fingerprint"],
+        "ack_seq": ack_seq,
+        "latest_reseal_seq": base["latest_reseal_seq"],
+        "reseal_count": base["reseal_count"],
+        "unreviewed_reseal_count": unreviewed_reseals.len(),
+        "active_anomalies": forensic_anomalies,
+        "snapshot_suppression_alerts": snapshot_suppression_alerts,
+        "unreviewed_reseals": unreviewed_reseals,
+        "heads": base["heads"],
+        "next_step": match stage {
+            "alert" => format!("Active tampering detected. Discuss the verified diffs/tombstones with the user; restore from backup via `kiroku restore` or reseal via `kiroku verify --reseal --reason \"...\"`."),
+            "review_due" => format!("Compare each `stated_reason` against `verified_diff`/`deleted_tombstone`. Once resolved, call kiroku_pending(action=\"acknowledge_integrity\", agent_id=\"{agent_id}\", up_to_seq={}).", base["latest_reseal_seq"].as_i64().unwrap_or(0)),
+            _ => "All memories and hash-bound snapshots verified intact.".to_string(),
+        },
     }))
 }
 
@@ -1643,8 +2754,9 @@ pub fn verify_single_item(
 }
 
 /// Explicitly reseal any tampered, unsealed, or deleted items after an intentional manual DB intervention.
-/// Appends permanent `"manual_reseal"` / `"manual_reseal_deleted"` records to `integrity_ledger` so
-/// agents remain permanently aware that a manual DB intervention occurred.
+/// Appends permanent `"manual_reseal"` / `"manual_reseal_deleted"` records (with verified diffs,
+/// tombstones, and the stated `--reason`) to `integrity_ledger`. The affected lineage will see
+/// `[INTEGRITY REVIEW DUE]` until the lineage itself inspects & acknowledges via `kiroku_pending`.
 pub fn reseal_integrity(
     conn: &mut Connection,
     data_dir: &Path,
@@ -1655,11 +2767,12 @@ pub fn reseal_integrity(
 ) -> Result<Value> {
     let tx = conn.transaction()?;
 
-    // Collect latest expected semantic digests
-    let mut expected_live: HashMap<(String, String, String), String> = HashMap::new();
+    // Collect latest expected semantic digests + prior snapshot_gz blobs for forensic diffing
+    let mut expected_live: HashMap<(String, String, String), (String, Option<Vec<u8>>)> =
+        HashMap::new();
     {
         let mut stmt = tx.prepare(
-            "SELECT scope, item_type, item_id, action, content_sha256 FROM integrity_ledger ORDER BY seq ASC",
+            "SELECT scope, item_type, item_id, action, content_sha256, snapshot_gz FROM integrity_ledger ORDER BY seq ASC",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -1668,15 +2781,16 @@ pub fn reseal_integrity(
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
+                r.get::<_, Option<Vec<u8>>>(5)?,
             ))
         })?;
         for r in rows {
-            let (scope, it, iid, act, sha) = r?;
+            let (scope, it, iid, act, sha, snap) = r?;
             if scopes_filter.map(|f| f.contains(&scope)).unwrap_or(true) {
                 if act == "manual_reseal_deleted" {
                     expected_live.remove(&(scope, it, iid));
                 } else if it != "ledger_checkpoint" {
-                    expected_live.insert((scope, it, iid), sha);
+                    expected_live.insert((scope, it, iid), (sha, snap));
                 }
             }
         }
@@ -1686,33 +2800,78 @@ pub fn reseal_integrity(
     let mut live_keys: HashMap<(String, String, String), String> = HashMap::new();
     let mut resealed_items = 0usize;
     let mut acknowledged_deletions = 0usize;
+    let mut diff_summaries: Vec<Value> = Vec::new();
 
-    for (scope, item_type, item_id, actual_sha) in live {
-        let k = (scope.clone(), item_type.clone(), item_id.clone());
+    for row in live {
+        let k = (
+            row.scope.clone(),
+            row.item_type.clone(),
+            row.item_id.clone(),
+        );
         let needs_seal = match expected_live.get(&k) {
-            Some(exp) => exp != &actual_sha,
+            Some((exp_sha, _)) => exp_sha != &row.digest,
             None => true,
         };
         if needs_seal {
-            append_ledger_entry(
+            let detail = match expected_live.get(&k) {
+                Some((exp_sha, prev_gz)) => match verify_snapshot_blob(prev_gz.as_deref(), exp_sha)
+                {
+                    SnapshotCheck::Verified(before_val) => {
+                        let d = compute_snapshot_diff(&before_val, &row.snapshot);
+                        json!({ "reason": reason, "snapshot_verified": true, "diff": d })
+                    }
+                    SnapshotCheck::TamperedOrErased(why) => {
+                        json!({ "reason": reason, "snapshot_verified": false, "snapshot_alert": why })
+                    }
+                },
+                None => json!({
+                    "reason": reason,
+                    "snapshot_verified": true,
+                    "diff": { "summary": "unsealed row resealed", "inserted_preview": extract_tombstone(&row.snapshot) }
+                }),
+            };
+            diff_summaries.push(json!({
+                "scope": row.scope,
+                "item_type": row.item_type,
+                "item_id": row.item_id,
+                "detail": detail,
+            }));
+            append_ledger_entry_with_snapshot(
                 &tx,
                 key,
-                &scope,
-                &item_type,
-                &item_id,
+                &row.scope,
+                &row.item_type,
+                &row.item_id,
                 "manual_reseal",
-                &actual_sha,
+                &row.digest,
                 recorded_at,
+                Some(&row.snapshot),
+                &serde_json::to_string(&detail)?,
             )?;
             resealed_items += 1;
         }
-        live_keys.insert(k, actual_sha);
+        live_keys.insert(k, row.digest);
     }
 
-    for (scope, item_type, item_id) in expected_live.keys() {
+    for ((scope, item_type, item_id), (exp_sha, prev_gz)) in &expected_live {
         if !live_keys.contains_key(&(scope.clone(), item_type.clone(), item_id.clone())) {
+            let detail = match verify_snapshot_blob(prev_gz.as_deref(), exp_sha) {
+                SnapshotCheck::Verified(before_val) => {
+                    json!({ "reason": reason, "snapshot_verified": true, "tombstone": extract_tombstone(&before_val) })
+                }
+                SnapshotCheck::TamperedOrErased(why) => {
+                    json!({ "reason": reason, "snapshot_verified": false, "snapshot_alert": why })
+                }
+            };
             let tomb_sha = sha256_hex(&canonical_bytes(&["deleted", item_type, item_id, reason]));
-            append_ledger_entry(
+            diff_summaries.push(json!({
+                "scope": scope,
+                "item_type": item_type,
+                "item_id": item_id,
+                "deleted": true,
+                "detail": detail,
+            }));
+            append_ledger_entry_with_snapshot(
                 &tx,
                 key,
                 scope,
@@ -1721,6 +2880,8 @@ pub fn reseal_integrity(
                 "manual_reseal_deleted",
                 &tomb_sha,
                 recorded_at,
+                None,
+                &serde_json::to_string(&detail)?,
             )?;
             acknowledged_deletions += 1;
         }
@@ -1769,7 +2930,6 @@ pub fn reseal_integrity(
         }
     }
 
-    // If raw_index or key changed with no semantic edits, still stamp a visible manual_reseal checkpoint
     if resealed_items == 0 && acknowledged_deletions == 0 && raw_resealed > 0 {
         let ck_sha = sha256_hex(&canonical_bytes(&[
             "raw_reseal",
@@ -1779,7 +2939,8 @@ pub fn reseal_integrity(
         let scope_label = scopes_filter
             .and_then(|s| s.iter().next().cloned())
             .unwrap_or_else(|| "group".to_string());
-        append_ledger_entry(
+        let detail = json!({ "reason": reason, "raw_turns_resealed": raw_resealed });
+        append_ledger_entry_with_snapshot(
             &tx,
             key,
             &scope_label,
@@ -1788,10 +2949,12 @@ pub fn reseal_integrity(
             "manual_reseal",
             &ck_sha,
             recorded_at,
+            None,
+            &serde_json::to_string(&detail)?,
         )?;
     }
 
-    // Ensure integrity_heads accurately reflects the tail of integrity_ledger for all scopes
+    // Rebuild integrity_heads accurately from integrity_ledger tails
     let kfp = key_fingerprint(key);
     {
         let mut stmt = tx.prepare(
@@ -1838,6 +3001,7 @@ pub fn reseal_integrity(
         "resealed_semantic_items": resealed_items,
         "acknowledged_deletions": acknowledged_deletions,
         "resealed_raw_turns": raw_resealed,
+        "diffs": diff_summaries,
         "post_verify": post,
     }))
 }

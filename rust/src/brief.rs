@@ -104,11 +104,15 @@ pub fn render_boot_brief(payload: &Value, soft_budget: usize) -> String {
     let int_mode = int_obj["mode"].as_str().unwrap_or("sha256");
     let int_anomalies = int_obj["anomaly_count"].as_u64().unwrap_or(0);
     let int_reseals = int_obj["reseal_count"].as_u64().unwrap_or(0);
+    let int_unreviewed = int_obj["unreviewed_reseal_count"].as_u64().unwrap_or(0);
+    let int_latest_reason = int_obj["latest_reseal_reason"].as_str().unwrap_or("");
     let self_head_short = int_obj["heads"][caller]["head_short"]
         .as_str()
         .or_else(|| int_obj["heads"]["group"]["head_short"].as_str());
     let int_badge = if !int_ok {
         format!("ALERT({int_anomalies})")
+    } else if int_unreviewed > 0 {
+        format!("review({int_unreviewed} reseal)")
     } else {
         let mut parts = vec![int_mode.to_string()];
         if let Some(h) = self_head_short {
@@ -154,7 +158,7 @@ pub fn render_boot_brief(payload: &Value, soft_budget: usize) -> String {
                 String::new()
             };
             lines.push(format!(
-                "!! EPISTEMIC INTEGRITY ALERT [caller={caller}]: {int_anomalies} anomaly(ies) detected ({}{extra}). Possible direct out-of-band DB edit or deletion — inspect with `kiroku verify --agent {caller}` or `kiroku doctor`!",
+                "!! EPISTEMIC INTEGRITY ALERT [caller={caller}]: {int_anomalies} anomaly(ies) detected ({}{extra}). Call kiroku_pending(action=\"integrity\", agent_id=\"{caller}\") to inspect verified diffs/tombstones before trusting affected memories!",
                 preview.join("; ")
             ));
         }
@@ -358,6 +362,18 @@ pub fn render_boot_brief(payload: &Value, soft_budget: usize) -> String {
                     caller
                 ));
             }
+        }
+
+        if int_ok && int_unreviewed > 0 {
+            let rsn_part = if int_latest_reason.is_empty() {
+                String::new()
+            } else {
+                format!(" · latest reason=\"{}\"", clip_text(int_latest_reason, 60))
+            };
+            lines.push(String::new());
+            lines.push(format!(
+                "[INTEGRITY REVIEW DUE: {int_unreviewed} manual_reseal(s) unreviewed{rsn_part} · call kiroku_pending(action=\"integrity\", agent_id=\"{caller}\") to inspect verified diffs & acknowledge]"
+            ));
         }
 
         if payload["update"]["update_available"]

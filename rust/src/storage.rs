@@ -22,7 +22,7 @@ use crate::models::{
 
 /// Monotonic SQLite schema version (`PRAGMA user_version`).
 /// Increment ONLY when adding a new ordered, non-destructive entry to `apply_versioned_migrations`.
-pub const CURRENT_SCHEMA_VERSION: i64 = 2;
+pub const CURRENT_SCHEMA_VERSION: i64 = 3;
 
 pub const VALID_SCOPES: &[&str] = &["episodes", "chapters", "facts", "raw_index"];
 const NEIGHBOR_MAX_CHARS: usize = 4000;
@@ -706,6 +706,19 @@ impl ChronicleStore {
                     [],
                 )?;
             }
+            let ledger_cols = Self::table_columns(conn, "integrity_ledger")?;
+            if !ledger_cols.contains("snapshot_gz") {
+                conn.execute(
+                    "ALTER TABLE integrity_ledger ADD COLUMN snapshot_gz BLOB",
+                    [],
+                )?;
+            }
+            if !ledger_cols.contains("detail_json") {
+                conn.execute(
+                    "ALTER TABLE integrity_ledger ADD COLUMN detail_json TEXT NOT NULL DEFAULT ''",
+                    [],
+                )?;
+            }
             let now = now_utc_iso();
             let tx = conn.transaction()?;
             crate::integrity::genesis_seal_unsealed(&tx, integrity_key, &now)?;
@@ -718,6 +731,31 @@ impl ChronicleStore {
             let _ = crate::integrity::sync_anchor_file(conn, data_dir);
         }
 
+        if from_ver < 3 {
+            let ledger_cols = Self::table_columns(conn, "integrity_ledger")?;
+            if !ledger_cols.contains("snapshot_gz") {
+                conn.execute(
+                    "ALTER TABLE integrity_ledger ADD COLUMN snapshot_gz BLOB",
+                    [],
+                )?;
+            }
+            if !ledger_cols.contains("detail_json") {
+                conn.execute(
+                    "ALTER TABLE integrity_ledger ADD COLUMN detail_json TEXT NOT NULL DEFAULT ''",
+                    [],
+                )?;
+            }
+            let now = now_utc_iso();
+            let tx = conn.transaction()?;
+            crate::integrity::backfill_missing_snapshots(&tx)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations(version, name, applied_at, kiroku_version, pre_migration_backup) VALUES (3, 'v3_forensic_snapshots_and_acks', ?1, ?2, ?3)",
+                params![now, env!("CARGO_PKG_VERSION"), pre_backup_path],
+            )?;
+            tx.pragma_update(None, "user_version", 3i64)?;
+            tx.commit()?;
+        }
+
         Ok(())
     }
 
@@ -726,20 +764,45 @@ impl ChronicleStore {
     }
 
     pub fn verify_integrity(&self, agent_id: Option<&str>, include_raw: bool) -> Result<Value> {
-        let scopes_filter = agent_id.map(|a| {
+        let resolved_ack = agent_id.map(|a| self.resolve_agent(Some(a)));
+        let scopes_filter = resolved_ack.as_ref().map(|a| {
             let mut set = BTreeSet::new();
-            set.insert(self.resolve_agent(Some(a)));
+            set.insert(a.clone());
             set.insert(GROUP_SCOPE.to_string());
             set
         });
         let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
-        crate::integrity::verify_integrity(
+        crate::integrity::verify_integrity_for_agent(
             &conn,
             &self.config.data_dir,
             self.integrity_key(),
             scopes_filter.as_ref(),
             include_raw,
+            resolved_ack.as_deref(),
         )
+    }
+
+    pub fn forensic_integrity_report(&self, agent_id: Option<&str>) -> Result<Value> {
+        let caller = self.resolve_agent(agent_id);
+        let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+        crate::integrity::forensic_integrity_report(
+            &conn,
+            &self.config.data_dir,
+            self.integrity_key(),
+            &caller,
+        )
+    }
+
+    pub fn acknowledge_integrity(
+        &self,
+        agent_id: Option<&str>,
+        up_to_seq: Option<i64>,
+        note: &str,
+    ) -> Result<Value> {
+        let caller = self.resolve_agent(agent_id);
+        let now = now_utc_iso();
+        let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+        crate::integrity::acknowledge_integrity(&conn, &caller, up_to_seq, note, &now)
     }
 
     pub fn reseal_integrity(&self, agent_id: Option<&str>, reason: &str) -> Result<Value> {
@@ -3063,12 +3126,13 @@ impl ChronicleStore {
         let mut int_scopes = BTreeSet::new();
         int_scopes.insert(caller.clone());
         int_scopes.insert(GROUP_SCOPE.to_string());
-        let integrity_report = crate::integrity::verify_integrity(
+        let integrity_report = crate::integrity::verify_integrity_for_agent(
             &conn,
             &self.config.data_dir,
             self.integrity_key(),
             Some(&int_scopes),
             false,
+            Some(&caller),
         )
         .unwrap_or_else(|e| {
             json!({
