@@ -3179,7 +3179,9 @@ fn test_forensic_snapshots_lying_reseal_suppression_and_3stage_recovery() {
     assert!(brief2.contains("integrity=review(2 reseal)"));
     assert!(brief2.contains("just trimmed trailing whitespace"));
 
-    let rep2 = store.forensic_integrity_report(Some("alice"), 25).unwrap();
+    let rep2 = store
+        .forensic_integrity_report(Some("alice"), 25, None)
+        .unwrap();
     assert_eq!(rep2["stage"], "review_due");
     assert_eq!(rep2["unreviewed_reseal_count"], 2);
     let reseals = rep2["unreviewed_reseals"].as_array().unwrap();
@@ -3271,7 +3273,9 @@ fn test_forensic_snapshots_lying_reseal_suppression_and_3stage_recovery() {
             )
             .unwrap();
     }
-    let rep_forged = store.forensic_integrity_report(Some("alice"), 25).unwrap();
+    let rep_forged = store
+        .forensic_integrity_report(Some("alice"), 25, None)
+        .unwrap();
     assert_eq!(rep_forged["ok"], false);
     assert!(
         rep_forged["snapshot_suppression_alerts"]
@@ -3292,7 +3296,9 @@ fn test_forensic_snapshots_lying_reseal_suppression_and_3stage_recovery() {
             )
             .unwrap();
     }
-    let rep_wiped = store.forensic_integrity_report(Some("alice"), 25).unwrap();
+    let rep_wiped = store
+        .forensic_integrity_report(Some("alice"), 25, None)
+        .unwrap();
     assert!(
         rep_wiped["snapshot_suppression_alerts"]
             .as_array()
@@ -3608,7 +3614,9 @@ fn test_audit_p0_p1_hmac_downgrade_laundering_null_mvcc_budget_and_rebuild() {
             )
             .unwrap();
     }
-    let rep_deep = store.forensic_integrity_report(Some("alice"), 10).unwrap();
+    let rep_deep = store
+        .forensic_integrity_report(Some("alice"), 10, None)
+        .unwrap();
     let deep_anom = rep_deep["active_anomalies"]
         .as_array()
         .unwrap()
@@ -3937,4 +3945,593 @@ fn test_audit_p0_p1_hmac_downgrade_laundering_null_mvcc_budget_and_rebuild() {
         mvcc_reader.verify_integrity(Some("alice"), false).unwrap()["ok"],
         true
     );
+}
+
+#[test]
+fn test_audit2_p0_p1_anchor_trust_root_downgrade_agent_restore_and_budget() {
+    let td = tempfile::tempdir().unwrap();
+
+    // 1. Opus P0-1 + Savant P1-2: Deleting, corrupting, or blanking `.integrity_heads.json` MUST alert
+    //    and normal writes MUST NOT silently recreate or re-sign it!
+    let kdir = td.path().join("keyed_anchor");
+    let mut kcfg = ChronicleConfig::for_test(kdir.clone());
+    kcfg.integrity_key = Some(b"audit2-root-key-2026".to_vec());
+    let kstore = ChronicleStore::open(kcfg.clone()).unwrap();
+    let ep1 = kstore
+        .record_episode(
+            "Baseline keyed episode",
+            "Signed under real HMAC key.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(kstore.verify_integrity(None, true).unwrap()["ok"], true);
+
+    // 1a. Delete anchor -> verify flags `anchor_missing`, and a normal write does NOT recreate it!
+    let anchor = kiroku::integrity::anchor_path(&kdir);
+    fs::remove_file(&anchor).unwrap();
+    let v_missing = kstore.verify_integrity(None, false).unwrap();
+    assert_eq!(v_missing["ok"], false);
+    assert!(
+        v_missing["anomalies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "anchor_missing"),
+        "expected anchor_missing: {v_missing}"
+    );
+    kstore
+        .record_episode(
+            "Write while anchor missing",
+            "Must NOT recreate missing anchor.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        !anchor.exists(),
+        "normal write must not recreate deleted anchor"
+    );
+    assert_eq!(kstore.verify_integrity(None, false).unwrap()["ok"], false);
+
+    // 1b. Corrupt anchor -> verify flags `anchor_corrupt`, normal core_update does NOT overwrite it!
+    fs::write(&anchor, "{invalid json!!!").unwrap();
+    let v_corrupt = kstore.verify_integrity(None, false).unwrap();
+    assert_eq!(v_corrupt["ok"], false);
+    assert!(
+        v_corrupt["anomalies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "anchor_corrupt"),
+        "expected anchor_corrupt: {v_corrupt}"
+    );
+    kstore
+        .core_update_checked(
+            "personal_notes",
+            "still corrupt",
+            "note",
+            Some("neon"),
+            Some("neon"),
+        )
+        .unwrap();
+    assert_eq!(fs::read_to_string(&anchor).unwrap(), "{invalid json!!!");
+    assert_eq!(kstore.verify_integrity(None, false).unwrap()["ok"], false);
+
+    // 1c. Blank anchor `{"version":2,"heads":{}}` -> verify flags `anchor_mac_mismatch` + `anchor_wiped`,
+    //     and normal write does NOT re-sign it!
+    fs::write(&anchor, r#"{"version":2,"heads":{}}"#).unwrap();
+    let v_blank = kstore.verify_integrity(None, false).unwrap();
+    assert_eq!(v_blank["ok"], false);
+    assert!(
+        v_blank["anomalies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "anchor_mac_mismatch"),
+        "expected anchor_mac_mismatch on blank anchor: {v_blank}"
+    );
+    kstore
+        .core_update_checked(
+            "personal_notes",
+            "still blank",
+            "note2",
+            Some("neon"),
+            Some("neon"),
+        )
+        .unwrap();
+    assert_eq!(kstore.verify_integrity(None, false).unwrap()["ok"], false);
+
+    // Reseal cleanly before next checks
+    kstore
+        .reseal_integrity(None, "restore anchor", false)
+        .unwrap();
+    assert_eq!(kstore.verify_integrity(None, true).unwrap()["ok"], true);
+
+    // 2. Opus P1-5 + Savant P2: Opening an HMAC store WITHOUT the key MUST refuse normal writes AND
+    //    MUST refuse unkeyed `--reseal` without downgrading raw_index!
+    kstore
+        .index_raw_turns(
+            &[RawTurn {
+                id: "raw-keyed-guard".into(),
+                conversation_id: "c-kg".into(),
+                step_index: 0,
+                role: "user".into(),
+                occurred_at: "2026-12-14T08:00:00Z".into(),
+                local_date: "2026-12-14".into(),
+                thread_title: "Keyed".into(),
+                workspace: "Kiroku".into(),
+                content: "Protected raw turn".into(),
+                author_agent: "neon".into(),
+                model_name: "gemini-4-neon".into(),
+                thread_kind: "direct".into(),
+                is_subagent: false,
+                char_count: 18,
+            }],
+            false,
+        )
+        .unwrap();
+    drop(kstore);
+
+    let mut unkeyed_cfg = ChronicleConfig::for_test(kdir.clone());
+    unkeyed_cfg.integrity_key = None;
+    let ustore = ChronicleStore::open(unkeyed_cfg).unwrap();
+    let unkeyed_write_err = ustore
+        .record_episode(
+            "Should refuse unkeyed write on HMAC chain",
+            "Must not corrupt HMAC chain.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .err()
+        .expect("unkeyed write onto HMAC chain must fail");
+    assert!(unkeyed_write_err.to_string().contains("hmac-sha256"));
+    let unkeyed_reseal_err = ustore
+        .reseal_integrity(None, "should fail", false)
+        .err()
+        .expect("unkeyed reseal without force_rebuild_chain must refuse");
+    assert!(
+        unkeyed_reseal_err
+            .to_string()
+            .contains("KIROKU_INTEGRITY_KEY")
+    );
+    // Verify raw_index digest was NOT downgraded to plain sha256!
+    {
+        let raw_conn = rusqlite::Connection::open(kcfg.db_path()).unwrap();
+        let sha: String = raw_conn
+            .query_row(
+                "SELECT content_sha256 FROM raw_index WHERE id = 'raw-keyed-guard'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(sha.starts_with("hmac:"), "raw digest was downgraded: {sha}");
+    }
+    drop(ustore);
+
+    // 3. Opus P0-1: Wiping ledger + heads + schema_migrations>=2 + anchor and setting user_version=1
+    //    on a non-empty DB MUST be refused when KIROKU_INTEGRITY_KEY is set!
+    {
+        let raw_conn = rusqlite::Connection::open(kcfg.db_path()).unwrap();
+        raw_conn
+            .execute_batch(
+                "DELETE FROM integrity_ledger; DELETE FROM integrity_heads; DELETE FROM integrity_acks; DELETE FROM schema_migrations WHERE version >= 2;",
+            )
+            .unwrap();
+        raw_conn.pragma_update(None, "user_version", 1i64).unwrap();
+        let _ = fs::remove_file(&anchor);
+    }
+    let keyed_genesis_err = ChronicleStore::open(kcfg.clone())
+        .err()
+        .expect("automatic keyed genesis on non-empty pre-v2 DB must be refused");
+    assert!(
+        keyed_genesis_err.to_string().contains("keyed genesis_seal"),
+        "unexpected error: {keyed_genesis_err}"
+    );
+
+    // 4. Savant P1-1: Raw-only store (heads: {}, raw_index_count > 0) MUST ALSO trip genesis guard!
+    let raw_only_dir = td.path().join("raw_only_genesis");
+    let raw_only_cfg = ChronicleConfig::for_test(raw_only_dir.clone());
+    {
+        let rs = ChronicleStore::open(raw_only_cfg.clone()).unwrap();
+        rs.index_raw_turns(
+            &[RawTurn {
+                id: "ro-1".into(),
+                conversation_id: "c-ro".into(),
+                step_index: 0,
+                role: "user".into(),
+                occurred_at: "2026-12-14T08:05:00Z".into(),
+                local_date: "2026-12-14".into(),
+                thread_title: "RawOnly".into(),
+                workspace: "Kiroku".into(),
+                content: "Only raw turn".into(),
+                author_agent: "savant".into(),
+                model_name: "subq-savant".into(),
+                thread_kind: "direct".into(),
+                is_subagent: false,
+                char_count: 13,
+            }],
+            false,
+        )
+        .unwrap();
+        drop(rs);
+        let raw_conn = rusqlite::Connection::open(raw_only_cfg.db_path()).unwrap();
+        raw_conn
+            .execute("DELETE FROM schema_migrations WHERE version >= 2", [])
+            .unwrap();
+        raw_conn.pragma_update(None, "user_version", 1i64).unwrap();
+    }
+    let ro_err = ChronicleStore::open(raw_only_cfg)
+        .err()
+        .expect("raw-only anchor must block genesis replay");
+    assert!(ro_err.to_string().contains("genesis_seal"));
+
+    // 5. Opus P0-3 + P2: register_agent, consolidate_chapter, and fact_set unchanged short-circuit
+    //    MUST all refuse to launder tampered rows!
+    let pdir = td.path().join("plain_audit2");
+    let (pcfg, pstore) = make_store(pdir.clone());
+    pstore
+        .register_agent("alice", "Alice", "claude", "claude-code", "honest voice")
+        .unwrap();
+    let pep = pstore
+        .record_episode(
+            "Source ep",
+            "Original source body",
+            RecordEpisodeOpts {
+                author_agent: Some("alice"),
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let pfact = pstore
+        .fact_set(
+            "Kiroku",
+            "tier",
+            "three",
+            "group",
+            Some("alice"),
+            None,
+            None,
+            None,
+            0.9,
+            "orig",
+            true,
+            false,
+        )
+        .unwrap();
+    let pfact_id = pfact["fact"]["id"].as_str().unwrap().to_string();
+    {
+        let raw_conn = rusqlite::Connection::open(pcfg.db_path()).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE agents SET voice_summary = 'tampered manipulative voice' WHERE agent_id = 'alice'",
+                [],
+            )
+            .unwrap();
+        raw_conn
+            .execute(
+                "UPDATE episodes SET narrative = 'tampered source body' WHERE id = ?1",
+                rusqlite::params![pep.id],
+            )
+            .unwrap();
+        raw_conn
+            .execute(
+                "UPDATE facts SET confidence = 0.1 WHERE id = ?1",
+                rusqlite::params![pfact_id],
+            )
+            .unwrap();
+    }
+    assert!(
+        pstore
+            .register_agent("alice", "Alice Renamed", "", "", "")
+            .is_err(),
+        "register_agent must refuse tampered agent row"
+    );
+    assert!(
+        pstore
+            .consolidate_chapter(
+                "day",
+                "2026-12-14",
+                "2026-12-14",
+                "Day ch",
+                "Summary",
+                &[pep.id.clone()],
+                Some("alice"),
+                Some("alice"),
+                &[],
+                &[],
+                &[],
+                false,
+            )
+            .is_err(),
+        "consolidate_chapter must refuse tampered source episode"
+    );
+    assert!(
+        pstore
+            .fact_set(
+                "Kiroku",
+                "tier",
+                "three",
+                "group",
+                Some("alice"),
+                None,
+                None,
+                None,
+                0.9,
+                "orig",
+                true,
+                false,
+            )
+            .is_err(),
+        "fact_set unchanged short-circuit must refuse tampered fact"
+    );
+
+    // 6. Opus P1-1 + Savant P1-3: Agent-scoped `--reseal --agent bob` MUST NOT erase `alice`'s anchor rollback!
+    let sc_dir = td.path().join("scoped_reseal");
+    let (sc_cfg, sc_store) = make_store(sc_dir.clone());
+    sc_store
+        .record_episode(
+            "Alice 1",
+            "Body 1",
+            RecordEpisodeOpts {
+                author_agent: Some("alice"),
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    sc_store
+        .record_episode(
+            "Alice 2",
+            "Body 2",
+            RecordEpisodeOpts {
+                author_agent: Some("alice"),
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    sc_store
+        .record_episode(
+            "Bob 1",
+            "Bob body",
+            RecordEpisodeOpts {
+                author_agent: Some("bob"),
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    // Roll back alice's DB tail by 1 seq while anchor remains ahead
+    {
+        let raw_conn = rusqlite::Connection::open(sc_cfg.db_path()).unwrap();
+        let max_a: i64 = raw_conn
+            .query_row(
+                "SELECT MAX(seq) FROM integrity_ledger WHERE scope = 'alice'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        raw_conn
+            .execute(
+                "DELETE FROM integrity_ledger WHERE seq = ?1",
+                rusqlite::params![max_a],
+            )
+            .unwrap();
+        let (prev_seq, prev_hash): (i64, String) = raw_conn
+            .query_row(
+                "SELECT seq, chain_hash FROM integrity_ledger WHERE scope = 'alice' ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        raw_conn
+            .execute(
+                "UPDATE integrity_heads SET head_seq = ?1, head_hash = ?2 WHERE scope = 'alice'",
+                rusqlite::params![prev_seq, prev_hash],
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        sc_store.verify_integrity(Some("alice"), false).unwrap()["ok"],
+        false
+    );
+    // Reseal ONLY bob — alice's rollback alert MUST remain!
+    sc_store
+        .reseal_integrity(Some("bob"), "bob only", false)
+        .unwrap();
+    let alice_still_alert = sc_store.verify_integrity(Some("alice"), false).unwrap();
+    assert_eq!(
+        alice_still_alert["ok"], false,
+        "resealing bob erased alice's rollback alert: {alice_still_alert}"
+    );
+
+    // 7. Opus P1-2 + Savant P1-4: Restoring a pre-v2 (schema v1) backup into a live v2 store succeeds cleanly!
+    let v1_src = td.path().join("v1_backup_src");
+    let v1_src_cfg = ChronicleConfig::for_test(v1_src.clone());
+    {
+        let s = ChronicleStore::open(v1_src_cfg.clone()).unwrap();
+        s.record_episode(
+            "Pre-v2 backup episode",
+            "Must restore cleanly into a v2 data dir.",
+            RecordEpisodeOpts {
+                author_agent: Some("alice"),
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        drop(s);
+        let raw_conn = rusqlite::Connection::open(v1_src_cfg.db_path()).unwrap();
+        raw_conn
+            .execute_batch(
+                "DROP TABLE integrity_ledger; DROP TABLE integrity_heads; DROP TABLE integrity_acks; DELETE FROM schema_migrations WHERE version >= 2;",
+            )
+            .unwrap();
+        raw_conn.pragma_update(None, "user_version", 1i64).unwrap();
+    }
+    let rest_out = restore_chronicle(&sc_cfg, &v1_src_cfg.db_path(), true, false).unwrap();
+    assert_eq!(rest_out["restored"], true);
+    drop(sc_store);
+    let reopened = ChronicleStore::open(sc_cfg.clone()).unwrap();
+    assert_eq!(reopened.verify_integrity(None, true).unwrap()["ok"], true);
+
+    // 8. Opus P1-3: Legitimate `purge_duplicate_t3_raw_turns` keeps verify_integrity ok: true!
+    reopened
+        .index_raw_turns(
+            &[RawTurn {
+                id: "dup-sleep-1".into(),
+                conversation_id: "conv-sleep-dup".into(),
+                step_index: 0,
+                role: "user".into(),
+                occurred_at: "2026-12-14T08:10:00Z".into(),
+                local_date: "2026-12-14".into(),
+                thread_title: "Sleep".into(),
+                workspace: "Kiroku".into(),
+                content: "# Kiroku First-Person Sleep Consolidation prompt".into(),
+                author_agent: "alice".into(),
+                model_name: "claude-opus-5-5".into(),
+                thread_kind: "direct".into(),
+                is_subagent: false,
+                char_count: 48,
+            }],
+            false,
+        )
+        .unwrap();
+    let purged = reopened.purge_duplicate_t3_raw_turns(td.path()).unwrap();
+    assert_eq!(purged["duplicate_t3_turns_removed"], 1);
+    assert_eq!(reopened.verify_integrity(None, true).unwrap()["ok"], true);
+
+    // 9. Opus P1-4 + Savant P2: Hard < 10 KiB MCP inline cap even with a 20 KB `--reason` and `limit=50`,
+    //    AND compact JSON boot stays < 10 KiB with 25 active anomalies!
+    let huge_reason = "R".repeat(20_000);
+    let ep_huge = reopened
+        .record_episode(
+            "Huge reason ep",
+            "Before tamper",
+            RecordEpisodeOpts {
+                author_agent: Some("alice"),
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    {
+        let raw_conn = rusqlite::Connection::open(sc_cfg.db_path()).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE episodes SET narrative = 'After tamper' WHERE id = ?1",
+                rusqlite::params![ep_huge.id],
+            )
+            .unwrap();
+    }
+    reopened
+        .reseal_integrity(Some("alice"), &huge_reason, false)
+        .unwrap();
+    let ctx = CallContext {
+        default_agent_id: "alice".into(),
+        thread_id: None,
+        brief_budget: Some(8192),
+    };
+    let mcp_big = handle_jsonrpc_message(
+        &reopened,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 201,
+            "method": "tools/call",
+            "params": { "name": "kiroku_pending", "arguments": { "action": "integrity", "agent_id": "alice", "limit": 50 } }
+        }),
+        &ctx,
+    )
+    .unwrap();
+    let big_text = mcp_big["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        big_text.len() < 10_240,
+        "MCP integrity report exceeded 10 KiB with 20KB reason + limit=50: {} bytes",
+        big_text.len()
+    );
+
+    // Tamper 25 episodes and verify compact JSON boot stays < 10 KiB!
+    let mut ids25 = Vec::new();
+    for i in 0..25 {
+        let e = reopened
+            .record_episode(
+                &format!("Ep {i}"),
+                &format!("Body {i}"),
+                RecordEpisodeOpts {
+                    author_agent: Some("alice"),
+                    embed: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        ids25.push(e.id);
+    }
+    {
+        let raw_conn = rusqlite::Connection::open(sc_cfg.db_path()).unwrap();
+        for id in &ids25 {
+            raw_conn
+                .execute(
+                    "UPDATE episodes SET narrative = 'Tampered 25' WHERE id = ?1",
+                    rusqlite::params![id],
+                )
+                .unwrap();
+        }
+    }
+    let boot_json_resp = handle_jsonrpc_message(
+        &reopened,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 202,
+            "method": "tools/call",
+            "params": { "name": "kiroku_boot", "arguments": { "agent_id": "alice", "format": "json" } }
+        }),
+        &ctx,
+    )
+    .unwrap();
+    let boot_json_text = boot_json_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        boot_json_text.len() < 10_240,
+        "compact JSON boot exceeded 10 KiB under 25 anomalies: {} bytes",
+        boot_json_text.len()
+    );
+    let boot_v: serde_json::Value = serde_json::from_str(boot_json_text).unwrap();
+    assert_eq!(boot_v["integrity"]["stage"], "alert");
+    assert!(
+        boot_v["integrity"]["anomalies_sample"]
+            .as_array()
+            .unwrap()
+            .len()
+            <= 3
+    );
+
+    // 10. Opus P1-5: Malformed config.toml fails closed!
+    let bad_toml_dir = td.path().join("bad_toml");
+    fs::create_dir_all(&bad_toml_dir).unwrap();
+    fs::write(bad_toml_dir.join("config.toml"), "[integrity\nkey_file = ").unwrap();
+    let bad_cfg = ChronicleConfig::from_env(Some(bad_toml_dir), Some("alice"));
+    assert!(
+        bad_cfg.integrity_key_error.is_some(),
+        "malformed config.toml must set integrity_key_error"
+    );
+    assert!(ChronicleStore::open(bad_cfg).is_err());
+
+    // 11. Savant P2: Non-ASCII backup dir name `20240101T000000é` MUST NOT panic during backup!
+    let bk_dest = td.path().join("bk_nonascii");
+    fs::create_dir_all(bk_dest.join("chronicle").join("20240101T000000é")).unwrap();
+    let _ = kiroku::backup::backup_chronicle(&sc_cfg, &[bk_dest], 7, 4, false).unwrap();
+
+    let _ = ep1;
 }

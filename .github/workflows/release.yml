@@ -207,7 +207,7 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && needs.plan.outputs.tag || github.ref }}
 
-      - name: Verify Cargo.toml version matches release tag
+      - name: Verify Cargo.toml version matches release tag (Unix)
         if: matrix.archive == 'tar.gz'
         env:
           RELEASE_TAG: ${{ needs.plan.outputs.tag }}
@@ -222,6 +222,20 @@ jobs:
           if actual != expected:
               raise SystemExit(f"Cargo.toml version {actual!r} does not match release tag {tag!r} (expected {expected!r})")
           PY
+
+      - name: Verify Cargo.toml version matches release tag (Windows)
+        if: matrix.archive == 'zip'
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        shell: pwsh
+        run: |
+          $expected = ($env:RELEASE_TAG -replace '^v', '').Split('-')[0]
+          $m = Select-String -Path "rust/Cargo.toml" -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $m) { throw "Could not read version from rust/Cargo.toml" }
+          $actual = $m.Matches.Groups[1].Value
+          if ($actual -ne $expected) {
+            throw "Cargo.toml version '$actual' does not match release tag '$($env:RELEASE_TAG)' (expected '$expected')"
+          }
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

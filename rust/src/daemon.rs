@@ -238,14 +238,23 @@ mod platform {
     }
 
     /// Unique signature for the current binary (`version:size:mtime_secs:key_fp`), so replacing
-    /// `bin/kiroku` or toggling `KIROKU_INTEGRITY_KEY` automatically rotates any stale running daemon on next connect.
+    /// `bin/kiroku` or rotating `KIROKU_INTEGRITY_KEY` / `key_file` automatically rotates any stale running daemon.
     pub fn binary_build_signature() -> String {
-        let ver = env!("CARGO_PKG_VERSION");
         let env_kfp = crate::config::env_kiroku("INTEGRITY_KEY")
             .map(|s| s.trim().as_bytes().to_vec())
             .filter(|b| !b.is_empty())
             .map(|b| crate::integrity::key_fingerprint(Some(&b)))
             .unwrap_or_default();
+        binary_build_signature_with_kfp(&env_kfp)
+    }
+
+    pub fn binary_build_signature_for_key(key: Option<&[u8]>) -> String {
+        let kfp = crate::integrity::key_fingerprint(key);
+        binary_build_signature_with_kfp(&kfp)
+    }
+
+    fn binary_build_signature_with_kfp(kfp: &str) -> String {
+        let ver = env!("CARGO_PKG_VERSION");
         if let Ok(exe) = env::current_exe()
             && let Ok(meta) = fs::metadata(&exe)
         {
@@ -256,9 +265,9 @@ mod platform {
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            return format!("{ver}:{sz}:{mt}:{env_kfp}");
+            return format!("{ver}:{sz}:{mt}:{kfp}");
         }
-        format!("{ver}:{env_kfp}")
+        format!("{ver}:{kfp}")
     }
 
     #[derive(Debug, Serialize, Deserialize)]
@@ -325,7 +334,9 @@ mod platform {
         // Background maintenance loops ([watcher], [updates], [sleep]) shared across Unix & Windows
         super::spawn_background_workers(Arc::clone(&store), cfg_for_bg, &DAEMON_SHUTDOWN);
 
-        let my_sig = Arc::new(binary_build_signature());
+        let my_sig = Arc::new(binary_build_signature_for_key(
+            store.config.integrity_key.as_deref(),
+        ));
         let active_clients = Arc::new(AtomicUsize::new(0));
         let db_path_arc = Arc::new(db_path);
 
@@ -661,7 +672,7 @@ mod platform {
         let _restore_sh = FileLock::acquire_shared(&restore_lock_path(&config.data_dir))?;
 
         let sock = &config.socket_path;
-        let my_sig = binary_build_signature();
+        let my_sig = binary_build_signature_for_key(config.integrity_key.as_deref());
 
         if let Ok(mut s) = UnixStream::connect(sock) {
             // Verify daemon binary signature + health; auto-rotate if daemon is from an older build or unhealthy!
@@ -826,7 +837,7 @@ mod platform {
         }
 
         // Shared daemon path with pre-flight liveness check & safe idempotent-only retry
-        let my_sig = binary_build_signature();
+        let my_sig = binary_build_signature_for_key(config.integrity_key.as_deref());
         let mut stream = connect_or_spawn_daemon(&config)?;
         let mut reader = BufReader::new(stream.try_clone()?);
 

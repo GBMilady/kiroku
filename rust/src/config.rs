@@ -638,11 +638,33 @@ impl ChronicleConfig {
             .or_else(|| env_kiroku("DATA_DIR").map(|s| expand_tilde(&s)))
             .unwrap_or_else(default_data_dir);
 
-        // Load optional `<data_dir>/config.toml`
-        let file_cfg: FileConfig = fs::read_to_string(resolved_data.join("config.toml"))
-            .ok()
-            .and_then(|s| toml::from_str::<FileConfig>(&s).ok())
-            .unwrap_or_default();
+        // Load optional `<data_dir>/config.toml` — fail closed if it exists and is malformed so
+        // `[integrity] key_file` can never be silently dropped on a parse error!
+        let cfg_path = resolved_data.join("config.toml");
+        let mut config_parse_error: Option<String> = None;
+        let file_cfg: FileConfig = if cfg_path.exists() {
+            match fs::read_to_string(&cfg_path) {
+                Ok(raw) => match toml::from_str::<FileConfig>(&raw) {
+                    Ok(parsed) => parsed,
+                    Err(e) => {
+                        config_parse_error = Some(format!(
+                            "config.toml at '{}' failed to parse ({e}); refusing to open silently without verifying [integrity] settings",
+                            cfg_path.display()
+                        ));
+                        FileConfig::default()
+                    }
+                },
+                Err(e) => {
+                    config_parse_error = Some(format!(
+                        "config.toml at '{}' could not be read ({e}); refusing to open silently without verifying [integrity] settings",
+                        cfg_path.display()
+                    ));
+                    FileConfig::default()
+                }
+            }
+        } else {
+            FileConfig::default()
+        };
 
         let mut aliases: HashMap<String, String> = HashMap::new();
         for (k, v) in &file_cfg.aliases {
@@ -812,8 +834,8 @@ impl ChronicleConfig {
             .map(|s| expand_tilde(&s))
             .unwrap_or_else(default_cursor_dir);
 
-        let (integrity_key, integrity_key_error) =
-            load_integrity_key(&file_cfg.integrity, &resolved_data);
+        let (integrity_key, key_err) = load_integrity_key(&file_cfg.integrity, &resolved_data);
+        let integrity_key_error = config_parse_error.or(key_err);
 
         Self {
             data_dir: resolved_data,

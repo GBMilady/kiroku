@@ -410,7 +410,7 @@ fn main() -> Result<()> {
                     std::process::exit(2);
                 }
             } else if forensic {
-                let res = store.forensic_integrity_report(agent.as_deref(), 25)?;
+                let res = store.forensic_integrity_report(agent.as_deref(), 25, None)?;
                 println!("{}", serde_json::to_string_pretty(&res)?);
                 if !res["ok"].as_bool().unwrap_or(false) {
                     std::process::exit(2);

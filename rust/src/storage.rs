@@ -739,7 +739,12 @@ impl ChronicleStore {
             )?;
             tx.pragma_update(None, "user_version", 2i64)?;
             tx.commit()?;
-            let _ = crate::integrity::sync_anchor_file(conn, data_dir, integrity_key, true);
+            let _ = crate::integrity::sync_anchor_file(
+                conn,
+                data_dir,
+                integrity_key,
+                crate::integrity::AnchorReset::All,
+            );
         }
 
         Ok(())
@@ -768,7 +773,12 @@ impl ChronicleStore {
         )
     }
 
-    pub fn forensic_integrity_report(&self, agent_id: Option<&str>, limit: usize) -> Result<Value> {
+    pub fn forensic_integrity_report(
+        &self,
+        agent_id: Option<&str>,
+        limit: usize,
+        max_bytes: Option<usize>,
+    ) -> Result<Value> {
         let resolved = agent_id.map(|a| self.resolve_agent(Some(a)));
         let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
         crate::integrity::forensic_integrity_report(
@@ -777,6 +787,7 @@ impl ChronicleStore {
             self.integrity_key(),
             resolved.as_deref(),
             limit,
+            max_bytes,
         )
     }
 
@@ -826,7 +837,12 @@ impl ChronicleStore {
 
     pub fn sync_integrity_anchor_reset(&self) -> Result<()> {
         let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
-        crate::integrity::sync_anchor_file(&conn, &self.config.data_dir, self.integrity_key(), true)
+        crate::integrity::sync_anchor_file(
+            &conn,
+            &self.config.data_dir,
+            self.integrity_key(),
+            crate::integrity::AnchorReset::All,
+        )
     }
 
     pub fn schema_status(&self) -> Result<Value> {
@@ -1017,6 +1033,12 @@ impl ChronicleStore {
         let now = now_utc_iso();
         let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
         let tx = conn.transaction()?;
+        crate::integrity::assert_item_unmodified_before_write(
+            &tx,
+            self.integrity_key(),
+            "agent",
+            &aid,
+        )?;
         tx.execute(
             r#"
             INSERT INTO agents(agent_id, display_name, model_family, harness, voice_summary, created_at, updated_at)
@@ -1049,7 +1071,7 @@ impl ChronicleStore {
             &conn,
             &self.config.data_dir,
             self.integrity_key(),
-            false,
+            crate::integrity::AnchorReset::None,
         );
         Ok(prof)
     }
@@ -1229,7 +1251,7 @@ impl ChronicleStore {
                 &conn,
                 &self.config.data_dir,
                 self.integrity_key(),
-                false,
+                crate::integrity::AnchorReset::None,
             );
             (new_ver, secs)
         };
@@ -1858,7 +1880,7 @@ impl ChronicleStore {
                 &conn,
                 &self.config.data_dir,
                 self.integrity_key(),
-                false,
+                crate::integrity::AnchorReset::None,
             );
         }
         self.invalidate_vec_cache("episodes");
@@ -2102,6 +2124,14 @@ impl ChronicleStore {
                     "Cannot consolidate private episode(s) {private_ids:?} into a group-visible chapter; exclude private episodes before consolidating"
                 ));
             }
+            for eid in &ch.episode_ids {
+                crate::integrity::assert_item_unmodified_before_write(
+                    &tx,
+                    self.integrity_key(),
+                    "episode",
+                    eid,
+                )?;
+            }
 
             tx.execute(
                 r#"
@@ -2187,7 +2217,7 @@ impl ChronicleStore {
                 &conn,
                 &self.config.data_dir,
                 self.integrity_key(),
-                false,
+                crate::integrity::AnchorReset::None,
             );
         }
         self.invalidate_vec_cache("chapters");
@@ -2337,6 +2367,12 @@ impl ChronicleStore {
                 let mut sup_pairs: Vec<(String, String)> = Vec::new();
                 for ex in &existing {
                     if ex.object == fact.object && ex.notes == fact.notes {
+                        crate::integrity::assert_item_unmodified_before_write(
+                            &tx,
+                            self.integrity_key(),
+                            "fact",
+                            &ex.id,
+                        )?;
                         return Ok(json!({
                             "fact": ex.to_value(Some(&author)),
                             "superseded_ids": [],
@@ -2417,7 +2453,7 @@ impl ChronicleStore {
                 &conn,
                 &self.config.data_dir,
                 self.integrity_key(),
-                false,
+                crate::integrity::AnchorReset::None,
             );
             (sup_ids, active)
         };
@@ -2525,7 +2561,7 @@ impl ChronicleStore {
                     &conn,
                     &self.config.data_dir,
                     self.integrity_key(),
-                    false,
+                    crate::integrity::AnchorReset::None,
                 );
             }
             (ids, stored_vt.unwrap_or_else(|| retire_ts.clone()), active)
@@ -2742,6 +2778,12 @@ impl ChronicleStore {
                     "DELETE FROM raw_index_fts; INSERT INTO raw_index_fts(id, thread_title, content, local_date, role) SELECT id, thread_title, content, local_date, role FROM raw_index;",
                 )?;
                 tx.commit()?;
+                let _ = crate::integrity::sync_anchor_file(
+                    &conn,
+                    &self.config.data_dir,
+                    self.integrity_key(),
+                    crate::integrity::AnchorReset::RawCountOnly,
+                );
                 (to_delete.len(), total_rows)
             }
         };
@@ -2902,7 +2944,7 @@ impl ChronicleStore {
                     &conn,
                     &self.config.data_dir,
                     self.integrity_key(),
-                    false,
+                    crate::integrity::AnchorReset::None,
                 );
             }
         }
@@ -5083,7 +5125,7 @@ impl ChronicleStore {
                     &conn,
                     &self.config.data_dir,
                     self.integrity_key(),
-                    false,
+                    crate::integrity::AnchorReset::None,
                 );
                 (ep, cnt)
             };
@@ -5218,7 +5260,7 @@ impl ChronicleStore {
                 &conn,
                 &self.config.data_dir,
                 self.integrity_key(),
-                false,
+                crate::integrity::AnchorReset::None,
             );
             (ch, cnt)
         };
@@ -5743,7 +5785,7 @@ impl ChronicleStore {
                 &conn,
                 &self.config.data_dir,
                 self.integrity_key(),
-                false,
+                crate::integrity::AnchorReset::None,
             );
         }
         conn.execute(

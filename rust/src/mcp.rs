@@ -444,9 +444,52 @@ pub fn call_tool(
                     })
                     .unwrap_or_default();
                 let st = &p["stats"];
+                let raw_int = &p["integrity"];
+                let compact_int = if raw_int.is_object() {
+                    let ok = raw_int["ok"].as_bool().unwrap_or(true);
+                    let unrev = raw_int["unreviewed_reseal_count"].as_u64().unwrap_or(0);
+                    let stage = if !ok {
+                        "alert"
+                    } else if unrev > 0 {
+                        "review_due"
+                    } else {
+                        "ok"
+                    };
+                    let sample: Vec<Value> = raw_int["anomalies"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .take(3)
+                                .map(|a| {
+                                    json!({
+                                        "kind": a["kind"],
+                                        "scope": a["scope"],
+                                        "item_type": a["item_type"],
+                                        "item_id": a["item_id"],
+                                        "detail": clip_text(a["detail"].as_str().unwrap_or(""), 120),
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    json!({
+                        "ok": ok,
+                        "stage": stage,
+                        "mode": raw_int["mode"],
+                        "key_fingerprint": raw_int["key_fingerprint"],
+                        "anomaly_count": raw_int["anomaly_count"],
+                        "reseal_count": raw_int["reseal_count"],
+                        "unreviewed_reseal_count": unrev,
+                        "latest_reseal_seq": raw_int["latest_reseal_seq"],
+                        "latest_reseal_reason": clip_text(raw_int["latest_reseal_reason"].as_str().unwrap_or(""), 120),
+                        "anomalies_sample": sample,
+                    })
+                } else {
+                    Value::Null
+                };
                 let compact = json!({
                     "caller_agent": p["caller_agent"],
-                    "integrity": p["integrity"],
+                    "integrity": compact_int,
                     "self_core": self_core,
                     "group_core": group_core,
                     "roster": roster,
@@ -780,16 +823,9 @@ pub fn call_tool(
                 caller_agent: Some(ag),
                 embed: true,
             };
-            match store.amend_item(item_type, item_id, opts) {
-                Ok(v) => Ok(serde_json::to_string(&v).unwrap_or_default()),
-                Err(e) => Ok(serde_json::to_string(&json!({
-                    "amended": false,
-                    "item_type": item_type,
-                    "item_id": item_id,
-                    "error": e.to_string(),
-                }))
-                .unwrap_or_default()),
-            }
+            store
+                .amend_item(item_type, item_id, opts)
+                .map(|v| serde_json::to_string(&v).unwrap_or_default())
         }
         "kiroku_agents" | "chronicle_agents" => {
             let action = str_opt(args, "action").unwrap_or("list");
@@ -842,7 +878,7 @@ pub fn call_tool(
             } else if action == "integrity" {
                 usize_checked(args, "limit", 5).and_then(|lim| {
                     store
-                        .forensic_integrity_report(Some(ag), lim)
+                        .forensic_integrity_report(Some(ag), lim, Some(8_500))
                         .map(|r| serde_json::to_string(&r).unwrap_or_default())
                 })
             } else if action == "acknowledge_integrity" {

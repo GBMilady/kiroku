@@ -384,10 +384,9 @@ fn prune_snapshots(chron_root: &Path, keep_daily: usize, keep_weekly: usize) -> 
             keep_set.insert(p.clone());
             continue;
         };
-        if name.len() >= 16
-            && let Ok(dt) = NaiveDateTime::parse_from_str(&name[..16], "%Y%m%dT%H%M%SZ")
+        if let (Some(ts_part), Some(day_key)) = (name.get(..16), name.get(..8))
+            && let Ok(dt) = NaiveDateTime::parse_from_str(ts_part, "%Y%m%dT%H%M%SZ")
         {
-            let day_key = &name[..8];
             if newest_day.as_deref() == Some(day_key) {
                 keep_set.insert(p.clone());
                 days_kept.insert(day_key.to_string());
@@ -1364,9 +1363,24 @@ pub fn restore_chronicle(
         let _ = fs::set_permissions(config.db_path(), fs::Permissions::from_mode(0o600));
     }
 
+    // Remove the pre-restore `.integrity_heads.json` before opening the restored DB so:
+    //  - Restoring a pre-v2 (schema v1) backup cleanly runs the v1 -> v2 migration without tripping
+    //    the genesis replay guard against the OLD live store's anchor!
+    //  - Restoring a v2 backup verifies the backup's own internal ledger/snapshot/raw_index chain
+    //    and ONLY resets `.integrity_heads.json` if that internal verification passed!
+    let _ = fs::remove_file(crate::integrity::anchor_path(&config.data_dir));
+
     let store = ChronicleStore::open(config.clone())?;
     let epistemic_integrity = store.verify_integrity(None, true).ok();
-    let _ = store.sync_integrity_anchor_reset();
+    let internal_chain_ok = epistemic_integrity
+        .as_ref()
+        .and_then(|v| v["anomalies"].as_array())
+        .map(|arr| arr.iter().all(|a| a["kind"] == "anchor_missing"))
+        .unwrap_or(false);
+    if internal_chain_ok {
+        let _ = store.sync_integrity_anchor_reset();
+    }
+    let epistemic_integrity = store.verify_integrity(None, true).ok();
     let rebuilt_fts = if rebuild_index && fts_cnt == 0 && ep_cnt > 0 {
         store.rebuild_fts(VALID_SCOPES)?
     } else {
