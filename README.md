@@ -2,7 +2,7 @@
   <h1>Kiroku (記録)</h1>
   <p><strong>Local-first, harness-agnostic autobiographical memory for AI coding agents</strong></p>
 
-  <img alt="Kiroku (記録) — Autobiographical memory for coding agents" src="assets/banner.jpg" width="100%" />
+  <img alt="Kiroku (記録) — Autobiographical memory for coding agents" src="assets/banner.png" width="100%" />
 
   <p>
     <a href="https://github.com/GBMilady/kiroku/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/GBMilady/kiroku/ci.yml?branch=main&style=flat-square&label=CI" /></a>
