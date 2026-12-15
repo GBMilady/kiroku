@@ -14,6 +14,95 @@ use sha2::{Digest, Sha256};
 pub const DEFAULT_EMBEDDING_MODEL: &str = "BAAI/bge-small-en-v1.5";
 pub const DEFAULT_AGENT_ID: &str = "default";
 pub const GROUP_SCOPE: &str = "group";
+pub const USER_SCOPE: &str = "user";
+
+const GENERIC_OS_USERNAMES: &[&str] = &[
+    "root",
+    "admin",
+    "administrator",
+    "runner",
+    "ubuntu",
+    "nobody",
+    "system",
+    "kiroku",
+    "app",
+    "appuser",
+    "node",
+    "daemon",
+    "vscode",
+    "codespace",
+];
+
+/// Deduplicate and normalize `[user] aliases` case-insensitively while always ensuring `"user"`
+/// is present first.
+pub fn normalize_user_aliases(raw: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = vec![USER_SCOPE.to_string()];
+    let mut seen: std::collections::HashSet<String> =
+        std::collections::HashSet::from([USER_SCOPE.to_string()]);
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lc = trimmed.to_ascii_lowercase();
+        if seen.insert(lc) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+/// Pure, cross-platform helper that picks a non-generic OS account name from primary/fallback
+/// env vars or home-directory basename, skipping generic/CI usernames (`root`, `admin`,
+/// `administrator`, `runner`, `ubuntu`, `nobody`, `system`) and `"user"`.
+pub fn detect_os_username_from(
+    env_primary: Option<&str>,
+    env_fallback: Option<&str>,
+    home_path: Option<&Path>,
+) -> Option<String> {
+    let candidates = [
+        env_primary.map(str::to_string),
+        env_fallback.map(str::to_string),
+        home_path
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .map(str::to_string),
+    ];
+    for cand in candidates.into_iter().flatten() {
+        let trimmed = cand.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lc = trimmed.to_ascii_lowercase();
+        if lc == USER_SCOPE || GENERIC_OS_USERNAMES.contains(&lc.as_str()) {
+            continue;
+        }
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
+/// Derive default `[user] aliases` for the current host (always `["user"]`, plus the local
+/// OS username when it is non-generic).
+pub fn default_user_aliases_for_host() -> Vec<String> {
+    #[cfg(windows)]
+    let detected = detect_os_username_from(
+        env::var("USERNAME").ok().as_deref(),
+        None,
+        env::var("USERPROFILE").ok().map(PathBuf::from).as_deref(),
+    );
+    #[cfg(not(windows))]
+    let detected = detect_os_username_from(
+        env::var("USER").ok().as_deref(),
+        env::var("LOGNAME").ok().as_deref(),
+        Some(home_dir().as_path()),
+    );
+    let mut out = vec![USER_SCOPE.to_string()];
+    if let Some(name) = detected {
+        out.push(name);
+    }
+    normalize_user_aliases(&out)
+}
 
 fn slug_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -59,6 +148,8 @@ pub struct FileConfig {
     #[serde(default)]
     pub defaults: DefaultsSection,
     #[serde(default)]
+    pub user: UserSection,
+    #[serde(default)]
     pub aliases: HashMap<String, String>,
     #[serde(default)]
     pub workspace_aliases: HashMap<String, String>,
@@ -78,6 +169,14 @@ pub struct FileConfig {
     pub paths: PathsSection,
     #[serde(default)]
     pub integrity: IntegritySection,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UserSection {
+    /// Case-insensitive subject aliases treated as referring to the user for `kiroku_read("user", "profile")`
+    /// and `kiroku_boot` user-fact counts (`"user"` is always included automatically).
+    #[serde(default)]
+    pub aliases: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -616,6 +715,7 @@ pub struct ChronicleConfig {
     pub embedding_http_api_key: Option<String>,
     pub embedding_dims: Option<usize>,
     pub default_agent_id: String,
+    pub user_aliases: Vec<String>,
     pub agent_aliases: HashMap<String, String>,
     pub workspace_aliases: HashMap<String, String>,
     pub socket_path: PathBuf,
@@ -664,6 +764,17 @@ impl ChronicleConfig {
             }
         } else {
             FileConfig::default()
+        };
+
+        let user_aliases = if let Some(env_aliases) = env_kiroku("USER_ALIASES") {
+            let parsed: Vec<String> = env_aliases
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            normalize_user_aliases(&parsed)
+        } else {
+            normalize_user_aliases(&file_cfg.user.aliases)
         };
 
         let mut aliases: HashMap<String, String> = HashMap::new();
@@ -856,6 +967,7 @@ impl ChronicleConfig {
             embedding_http_api_key: http_api_key,
             embedding_dims: file_cfg.embedder.dims,
             default_agent_id: resolved_agent,
+            user_aliases,
             agent_aliases: aliases,
             workspace_aliases,
             socket_path,
@@ -891,6 +1003,7 @@ impl ChronicleConfig {
             embedding_http_api_key: None,
             embedding_dims: None,
             default_agent_id: DEFAULT_AGENT_ID.to_string(),
+            user_aliases: vec![USER_SCOPE.to_string()],
             agent_aliases: HashMap::new(),
             workspace_aliases: HashMap::new(),
             socket_path: sock,

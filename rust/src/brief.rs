@@ -54,6 +54,39 @@ fn render_handle(id: &str, suffix_counts: &HashMap<String, usize>) -> String {
     id.to_string()
 }
 
+fn anchor_priority_rank(a: &Value) -> u8 {
+    if a["category"].as_str() == Some("self_model") {
+        0
+    } else if a["pinned"].as_bool().unwrap_or(false) {
+        1
+    } else {
+        2
+    }
+}
+
+fn anchor_chrono_key(a: &Value) -> (&str, &str, &str) {
+    let occ = a["occurred_at"].as_str().unwrap_or("");
+    let date = a["local_date"].as_str().unwrap_or("");
+    let primary = if !occ.is_empty() { occ } else { date };
+    let id = a["id"].as_str().unwrap_or("");
+    (primary, date, id)
+}
+
+fn select_anchors<'a>(anchors: &'a [Value], anchor_lim: usize) -> Vec<&'a Value> {
+    if anchors.len() <= anchor_lim {
+        return anchors.iter().collect();
+    }
+    let mut ranked: Vec<&'a Value> = anchors.iter().collect();
+    ranked.sort_by(|a, b| {
+        anchor_priority_rank(a)
+            .cmp(&anchor_priority_rank(b))
+            .then_with(|| anchor_chrono_key(b).cmp(&anchor_chrono_key(a)))
+    });
+    ranked.truncate(anchor_lim);
+    ranked.sort_by(|a, b| anchor_chrono_key(a).cmp(&anchor_chrono_key(b)));
+    ranked
+}
+
 pub fn render_boot_brief(payload: &Value, soft_budget: usize) -> String {
     let caller = payload["caller_agent"].as_str().unwrap_or("default");
     let st = &payload["stats"];
@@ -124,7 +157,12 @@ pub fn render_boot_brief(payload: &Value, soft_budget: usize) -> String {
         format!("ok({})", parts.join(","))
     };
 
-    let build = |ep_snip: usize, crew_snip: usize, fact_lim: usize, fact_clip: usize| -> String {
+    let build = |ep_snip: usize,
+                 crew_snip: usize,
+                 fact_lim: usize,
+                 fact_clip: usize,
+                 anchor_lim: usize|
+     -> String {
         let mut lines: Vec<String> = vec![format!(
             "# KIROKU BOOT | caller={caller} | span={span_start}..{span_end} | ep={}({by_ag}) ch={} facts={} raw={} | integrity={int_badge}",
             st["episodes"].as_i64().unwrap_or(0),
@@ -183,6 +221,47 @@ pub fn render_boot_brief(payload: &Value, soft_budget: usize) -> String {
             ));
         }
 
+        if let Some(u_arr) = payload["user_core"].as_array()
+            && !u_arr.is_empty()
+        {
+            lines.push(String::new());
+            lines.push("## USER".to_string());
+            if let Some(sum) = u_arr
+                .iter()
+                .find(|s| s["section"].as_str() == Some("summary"))
+            {
+                // Cap & flatten newlines so one lineage can neither blow up every sibling's
+                // cold-boot budget nor inject spoofed markdown headings / integrity banners.
+                let safe_summary = clip_text(sum["content"].as_str().unwrap_or(""), 600);
+                lines.push(format!(
+                    "[summary v{}] {}",
+                    sum["version"].as_i64().unwrap_or(1),
+                    safe_summary,
+                ));
+            }
+            let other_secs: Vec<&str> = u_arr
+                .iter()
+                .filter_map(|s| s["section"].as_str())
+                .filter(|&name| name != "summary")
+                .collect();
+            let u_facts = st["user_facts"].as_i64().unwrap_or(0);
+            let mut ptr_parts = Vec::new();
+            if !other_secs.is_empty() {
+                ptr_parts.push(format!("sections: {}", other_secs.join(", ")));
+            }
+            if u_facts > 0 {
+                ptr_parts.push(format!("{u_facts} user facts"));
+            }
+            let suffix = if ptr_parts.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", ptr_parts.join(" · "))
+            };
+            lines.push(format!(
+                "_(more: kiroku_read(\"user\", \"profile\"){suffix})_"
+            ));
+        }
+
         lines.push(String::new());
         lines.push("## GROUP CORE".to_string());
         if let Some(arr) = payload["group_core"].as_array() {
@@ -236,12 +315,34 @@ pub fn render_boot_brief(payload: &Value, soft_budget: usize) -> String {
         }
 
         let mut anchor_ids: HashSet<String> = HashSet::new();
-        if let Some(anchors) = payload["self_anchors"].as_array()
-            && !anchors.is_empty()
-        {
+        let grad_count = st["graduated_critical_anchors"].as_i64().unwrap_or(0) as usize;
+        let anchors_slice = payload["self_anchors"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if !anchors_slice.is_empty() || grad_count > 0 {
+            let total_anchors = anchors_slice.len();
+            let kept = select_anchors(anchors_slice, anchor_lim);
+            let shown = kept.len();
             lines.push(String::new());
-            lines.push(format!("## ANCHORS ({caller})"));
-            for a in anchors {
+            let mut meta_parts: Vec<String> = Vec::new();
+            if shown < total_anchors {
+                let omitted = total_anchors.saturating_sub(shown);
+                meta_parts.push(format!(
+                    "{shown}/{total_anchors} · +{omitted} via kiroku_timeline"
+                ));
+            } else if shown == 0 && grad_count > 0 {
+                meta_parts.push("0 shown".to_string());
+            }
+            if grad_count > 0 {
+                meta_parts.push(format!("+{grad_count} graduated"));
+            }
+            if meta_parts.is_empty() {
+                lines.push(format!("## ANCHORS ({caller})"));
+            } else {
+                lines.push(format!("## ANCHORS ({caller}, {})", meta_parts.join(" · ")));
+            }
+            for a in kept {
                 let id = a["id"].as_str().unwrap_or("");
                 anchor_ids.insert(id.to_string());
                 let rec = if a["reconstructed"].as_bool().unwrap_or(false) {
@@ -397,26 +498,241 @@ pub fn render_boot_brief(payload: &Value, soft_budget: usize) -> String {
     };
 
     // High-budget harnesses (>= 10 KB / >= 12 KB) get rich Tier 0 before stepping down through compact tiers.
-    let mut tiers: Vec<(usize, usize, usize, usize)> = Vec::new();
+    // Tuple: (ep_snip, crew_snip, fact_lim, fact_clip, anchor_lim)
+    // Start with `usize::MAX` at each budget's top tier so anchors are never trimmed needlessly when
+    // everything already fits within `soft_budget`, then step down `20 -> 16 -> 14 -> 12 -> 10 -> 8 -> 6`.
+    let mut tiers: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
     if soft_budget >= 12_288 {
-        tiers.push((140, 110, 16, 110));
+        tiers.push((140, 110, 16, 110, usize::MAX));
+        tiers.push((140, 110, 16, 110, 24));
     }
     if soft_budget >= 10_000 {
-        tiers.push((120, 95, 12, 95));
+        tiers.push((120, 95, 12, 95, usize::MAX));
+        tiers.push((120, 95, 12, 95, 20));
     }
     tiers.extend_from_slice(&[
-        (85, 75, 8, 80),
-        (55, 50, 6, 66),
-        (0, 0, 5, 58),
-        (0, 0, 3, 52),
+        (85, 75, 8, 80, usize::MAX),
+        (85, 75, 8, 80, 20),
+        (70, 60, 8, 75, 16),
+        (55, 50, 7, 70, 14),
+        (55, 50, 6, 66, 12),
+        (40, 35, 5, 60, 10),
+        (0, 0, 5, 58, 8),
+        (0, 0, 3, 52, 6),
     ]);
 
     let mut rendered = String::new();
-    for (ep_s, cr_s, f_lim, f_clip) in tiers {
-        rendered = build(ep_s, cr_s, f_lim, f_clip);
+    for (ep_s, cr_s, f_lim, f_clip, a_lim) in tiers {
+        rendered = build(ep_s, cr_s, f_lim, f_clip, a_lim);
         if rendered.len() <= soft_budget {
             return rendered;
         }
     }
     rendered
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn mk_anchor(
+        id: &str,
+        date: &str,
+        occ: &str,
+        cat: &str,
+        pinned: bool,
+        sig: &str,
+        title: &str,
+    ) -> Value {
+        json!({
+            "id": id,
+            "local_date": date,
+            "occurred_at": occ,
+            "category": cat,
+            "pinned": pinned,
+            "reconstructed": false,
+            "significance": sig,
+            "title": title,
+            "narrative": format!("Detailed narrative for {title}"),
+        })
+    }
+
+    #[test]
+    fn test_select_anchors_priority_and_chronological_order() {
+        let anchors = vec![
+            mk_anchor(
+                "ep-2026-12-01-neon-a-000001",
+                "2026-12-01",
+                "2026-12-01T10:00:00Z",
+                "engineering",
+                false,
+                "critical",
+                "Old Crit",
+            ),
+            mk_anchor(
+                "ep-2026-12-02-neon-b-000002",
+                "2026-12-02",
+                "2026-12-02T10:00:00Z",
+                "self_model",
+                false,
+                "high",
+                "Old Self",
+            ),
+            mk_anchor(
+                "ep-2026-12-03-neon-c-000003",
+                "2026-12-03",
+                "2026-12-03T10:00:00Z",
+                "engineering",
+                true,
+                "high",
+                "Old Pin",
+            ),
+            mk_anchor(
+                "ep-2026-12-04-neon-d-000004",
+                "2026-12-04",
+                "2026-12-04T10:00:00Z",
+                "engineering",
+                true,
+                "high",
+                "Mid Pin",
+            ),
+            mk_anchor(
+                "ep-2026-12-05-neon-e-000005",
+                "2026-12-05",
+                "2026-12-05T10:00:00Z",
+                "self_model",
+                true,
+                "critical",
+                "New Self",
+            ),
+            mk_anchor(
+                "ep-2026-12-06-neon-f-000006",
+                "2026-12-06",
+                "2026-12-06T10:00:00Z",
+                "engineering",
+                true,
+                "high",
+                "New Pin",
+            ),
+            mk_anchor(
+                "ep-2026-12-07-neon-g-000007",
+                "2026-12-07",
+                "2026-12-07T10:00:00Z",
+                "engineering",
+                false,
+                "critical",
+                "New Crit",
+            ),
+        ];
+
+        // Cap to 4: should keep BOTH self_model (Rank 0) + 2 newest pinned (New Pin, Mid Pin),
+        // dropping Old Pin and both unpinned criticals, then sort kept slice chronologically!
+        let kept = select_anchors(&anchors, 4);
+        let titles: Vec<&str> = kept.iter().map(|v| v["title"].as_str().unwrap()).collect();
+        assert_eq!(titles, vec!["Old Self", "Mid Pin", "New Self", "New Pin"]);
+
+        // Cap to 6: keeps 2 self_model + 3 pinned + newest unpinned critical (New Crit), dropping Old Crit.
+        let kept6 = select_anchors(&anchors, 6);
+        let titles6: Vec<&str> = kept6.iter().map(|v| v["title"].as_str().unwrap()).collect();
+        assert_eq!(
+            titles6,
+            vec![
+                "Old Self", "Old Pin", "Mid Pin", "New Self", "New Pin", "New Crit"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_soft_anchor_cap_header_and_recent_not_suppressed() {
+        let mut anchors = Vec::new();
+        // 4 self_model + 6 pinned + 2 unpinned critical (12 total; with floor anchor_lim=6,
+        // the 2 unpinned critical anchors are omitted from ## ANCHORS)
+        for i in 1..=4 {
+            anchors.push(mk_anchor(
+                &format!("ep-2026-12-0{i}-neon-self-10000{i}"),
+                &format!("2026-12-0{i}"),
+                &format!("2026-12-0{i}T10:00:00Z"),
+                "self_model",
+                false,
+                "high",
+                &format!("Self Model Anchor {i} with enough length to exercise budget pressure"),
+            ));
+        }
+        for i in 1..=6 {
+            anchors.push(mk_anchor(
+                &format!("ep-2026-12-1{i}-neon-pin-20000{i}"),
+                &format!("2026-12-1{i}"),
+                &format!("2026-12-1{i}T10:00:00Z"),
+                "engineering",
+                true,
+                "high",
+                &format!("Pinned Milestone {i} with enough length to exercise budget pressure"),
+            ));
+        }
+        let omitted_recent_crit = mk_anchor(
+            "ep-2026-12-20-neon-crit-300001",
+            "2026-12-20",
+            "2026-12-20T10:00:00Z",
+            "engineering",
+            false,
+            "critical",
+            "Recent Unpinned Critical Omitted From Anchors",
+        );
+        let kept_recent_pin = anchors.last().unwrap().clone();
+        anchors.push(omitted_recent_crit.clone());
+
+        let payload = json!({
+            "caller_agent": "neon",
+            "self_core": [{ "section": "identity", "version": 1, "content": "X".repeat(1600) }],
+            "group_core": [{ "section": "active_projects", "content": "Y".repeat(1200) }],
+            "roster": [{ "agent_id": "neon", "display_name": "Neon-chan" }],
+            "era_chapters": [],
+            "self_anchors": anchors,
+            "recent_self_episodes": [kept_recent_pin, omitted_recent_crit],
+            "recent_group_episodes": [],
+            "active_facts": [
+                { "subject": "Kiroku", "predicate": "version", "object": "v1.1.1" }
+            ],
+            "reflection": { "cue_due": false },
+            "integrity": { "ok": true, "mode": "sha256" },
+            "stats": {
+                "episodes": 11,
+                "episodes_by_agent": { "neon": 11 },
+                "chapters": 0,
+                "active_facts": 1,
+                "raw_index_turns": 0,
+                "episode_date_start": "2026-12-01",
+                "episode_date_end": "2026-12-20"
+            }
+        });
+
+        // Tight budget forces floor tier (ep_snip=0, anchor_lim=6)
+        let brief = render_boot_brief(&payload, 3600);
+        assert!(
+            brief.contains("## ANCHORS (neon, 6/11 · +5 via kiroku_timeline)"),
+            "expected explicit trimmed count header, got:\n{brief}"
+        );
+        // The omitted recent critical episode MUST NOT be suppressed from ## RECENT!
+        assert!(
+            brief.contains("## RECENT (neon)"),
+            "expected ## RECENT section, got:\n{brief}"
+        );
+        let recent_part = brief.split("## RECENT (neon)").nth(1).unwrap();
+        assert!(
+            recent_part.contains("Recent Unpinned Critical Omitted From Anchors"),
+            "trimmed recent anchor must appear in ## RECENT when ep_snip=0, got:\n{recent_part}"
+        );
+        assert!(
+            !recent_part.contains("Pinned Milestone 6"),
+            "rendered anchor should still be deduped from ## RECENT when ep_snip=0, got:\n{recent_part}"
+        );
+
+        // Generous budget keeps all 11 anchors with plain untrimmed header
+        let wide = render_boot_brief(&payload, 12_288);
+        assert!(
+            wide.contains("## ANCHORS (neon)\n"),
+            "expected untrimmed header at wide budget, got:\n{wide}"
+        );
+    }
 }

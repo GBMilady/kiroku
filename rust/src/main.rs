@@ -18,7 +18,7 @@ use kiroku::extractor::{
 };
 use kiroku::setup::{
     check_for_updates, emit_docker_sleep_host_helper, run_alias_list, run_alias_remove,
-    run_alias_set, run_backfill_prepare_with_options, run_doctor, run_init_with_watcher,
+    run_alias_set, run_backfill_prepare_with_options, run_doctor, run_init_with_options,
     run_install_mcp, run_set_default_agent, run_sleep_consolidation,
 };
 use kiroku::storage::{ChronicleStore, SearchOpts, VALID_SCOPES};
@@ -68,7 +68,8 @@ enum AliasAction {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Bootstrap Kiroku: create data dir, config.toml (with background watcher enabled), DB, and download local ONNX model + runtime
+    /// Bootstrap Kiroku: create data dir, config.toml (with background watcher enabled & `[user] aliases`), DB, and download local ONNX model + runtime
+    #[command(visible_alias = "setup")]
     Init {
         /// Skip downloading the ONNX model/runtime (starts immediately in FTS-only mode)
         #[arg(long)]
@@ -82,6 +83,9 @@ enum Commands {
         /// Background watcher poll interval in seconds (default 120, minimum 10)
         #[arg(long, default_value_t = 120)]
         watcher_interval: u64,
+        /// Optional comma-separated `[user] aliases` for Crew-Maintained User Memory (e.g. "user,senpai,kirtaner"; defaults to ["user", <os_username>])
+        #[arg(long)]
+        user_aliases: Option<String>,
     },
 
     /// Run a fast (~50 ms) health diagnostic across DB, ONNX assets, daemon, socket, and backups
@@ -235,7 +239,7 @@ enum Commands {
         limit: usize,
     },
 
-    /// Read full unclipped text of an episode, chapter, fact, or raw_index turn
+    /// Read full unclipped text of an episode, chapter, fact, raw_index turn, or user memory (`user profile` | `user <section>`)
     Read {
         item_type: String,
         item_id: String,
@@ -380,13 +384,21 @@ fn main() -> Result<()> {
             force_config,
             no_watcher,
             watcher_interval,
+            user_aliases,
         } => {
-            let res = run_init_with_watcher(
+            let parsed_aliases: Option<Vec<String>> = user_aliases.map(|csv| {
+                csv.split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            });
+            let res = run_init_with_options(
                 &cfg,
                 skip_model,
                 force_config,
                 !no_watcher,
                 watcher_interval,
+                parsed_aliases.as_deref(),
             )?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }

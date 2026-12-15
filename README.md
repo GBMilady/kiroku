@@ -253,17 +253,17 @@ Because Kiroku keys memory by **agent identity** rather than orchestrator, every
 
 | Tool | Purpose |
 |---|---|
-| `kiroku_boot` | Cold-boot Multi-Scale Memory Pyramid (`format="brief"` default, `8 KB` inline budget, `#hex` short handles, auto-scales at `KIROKU_BRIEF_BUDGET>=12288`, plus `integrity=ok\|review\|ALERT` & `[REFLECTION DUE]` cues) |
+| `kiroku_boot` | Cold-boot Multi-Scale Memory Pyramid (`format="brief"` default, `8 KB` inline budget, guaranteed `## USER` summary slot flattened & clipped at 600 chars when `scope="user"` is populated, prioritized soft anchor cap with explicit `shown/total` & `+N graduated` counts, caller-authored era auto-graduation, `#hex` short handles, auto-scales at `KIROKU_BRIEF_BUDGET>=12288`, plus `integrity=ok\|review\|ALERT` & `[REFLECTION DUE]` cues) |
 | `kiroku_search` | Hybrid FTS5 BM25 + local ONNX/HTTP cosine search fused via RRF across `episodes`, `chapters`, `facts`, and `raw_index` |
-| `kiroku_read` | Provenance drill-down + budget-aware `raw_index` target/neighbor capping with `offset`/`max_chars` paging, `amendment_history`, and 1- or 2-hop causal graphs (`depth=2`) |
+| `kiroku_read` | Provenance drill-down for `episode`, `chapter`, `fact`, `raw_index` (budget-aware target/neighbor capping + `offset`/`max_chars` paging), and `user` (`profile` digest + alias-matched group facts + `USER.md` path + integrity, or `<section>` + full revision history), plus `amendment_history` and 1- or 2-hop causal graphs (`depth=2`) |
 | `kiroku_timeline` | Strictly chronological episodes & chapters (`compact=true`, `limit=8` inline default, author/category/date filters) |
-| `kiroku_record` | Record atomic first-person episodes (`visibility`, `category`, `pinned`, `caused_by`, `linked_to`, `reconstructed`) |
-| `kiroku_amend` | Author-only edits to title, body, tags, `pinned`, causal links, or soft-archive with immutable `amendment_history` |
+| `kiroku_record` | Record atomic first-person episodes (`visibility`, `category`, `pinned` with advisory `pin_budget` above 10 active pins, `caused_by`, `linked_to`, `reconstructed`) |
+| `kiroku_amend` | Author-only edits to title, body, tags, `pinned` (with advisory `pin_budget` above 10 active pins), causal links, or soft-archive with immutable `amendment_history` |
 | `kiroku_consolidate` | Roll underlying group-visible episodes into `day`/`week`/`era`/`arc` chapters (anti-drift: rejects summaries of summaries and private episodes) |
-| `kiroku_fact_set` | Bi-temporal fact ledger (`valid_from`, `valid_to`, automatic supersession, clean `retire=true` expiration, `as_of` queries, per-agent privacy) |
-| `kiroku_core_update` | Versioned Tier 1 Always-Hot Core Memory updates (`self_core` with caller/scope guard, or neutral `group_core`) |
+| `kiroku_fact_set` | Bi-temporal fact ledger (`valid_from`, `valid_to`, automatic supersession, still-true volatile refresh, clean `retire=true` expiration, `as_of` queries, per-agent privacy, shared user facts via `scope="group", subject="user"`, advisory `existing_predicates_for_subject` & vector `possible_duplicates` hints; canonical predicates: `latest_release`, `workspace_path`, `architecture`, `status`, `github_repo`, `policy`, `preference`) |
+| `kiroku_core_update` | Versioned Tier 1 Always-Hot Core Memory updates (`self_core` with caller/scope guard, neutral `group_core`, or crew-maintained `scope="user"` User Memory with `author_agent` & `source_episode_id` provenance mirrored to `markdown/USER.md`) |
 | `kiroku_agents` | List or register agents in the shared roster |
-| `kiroku_pending` | Reflection & integrity hub: inspect settled sessions (`action="list"`), advance reflection watermark (`action="mark_reviewed"`), inspect verified forensic tamper diffs/tombstones (`action="integrity"`), or clear review cues (`action="acknowledge_integrity"`) |
+| `kiroku_pending` | Reflection & integrity hub: inspect settled sessions & advisory `stale_facts` (>14d untouched volatile predicates) (`action="list"`), advance reflection watermark (`action="mark_reviewed"`), inspect verified forensic tamper diffs/tombstones (`action="integrity"`), or clear review cues (`action="acknowledge_integrity"`) |
 
 *(Legacy `chronicle_*` tool names and `NEON_CHRONICLE_*` env vars remain accepted transparently.)*
 
@@ -274,6 +274,7 @@ Because Kiroku keys memory by **agent identity** rather than orchestrator, every
 `kiroku init` creates a documented `config.toml` (`KIROKU_*` env vars always take precedence):
 
 - **`[defaults]`**: fallback `agent_id` (`kiroku alias default <lineage>`) and auto-detected IANA `timezone`
+- **`[user]`**: case-insensitive `aliases = ["user", "<your_name>"]` matched by `kiroku_read("user", "profile")` and `kiroku_boot` user-fact counts (auto-populated from your non-generic OS username on `kiroku init` / `kiroku setup`, or pass `--user-aliases "user,name,handle"`)
 - **`[aliases]`**: custom/local model or version-split lineage mappings (`kiroku alias set <key> <lineage>`; exact model strings beat unified family defaults)
 - **`[workspace_aliases]`**: optional multi-persona routing by workspace (`kiroku alias set --workspace <workspace[:lineage]> <persona>`)
 - **`[embedder]`**: built-in `onnx` (`BAAI/bge-small-en-v1.5`), local OpenAI-compatible `http` (Ollama / `llama-server`), or `none` (FTS-only)

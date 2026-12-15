@@ -162,6 +162,24 @@ pub fn write_default_config_toml_with_watcher(
     watcher_interval_secs: u64,
     embed_new_turns: bool,
 ) -> Result<bool> {
+    write_default_config_toml_with_options(
+        config,
+        force,
+        watcher_enabled,
+        watcher_interval_secs,
+        embed_new_turns,
+        None,
+    )
+}
+
+pub fn write_default_config_toml_with_options(
+    config: &ChronicleConfig,
+    force: bool,
+    watcher_enabled: bool,
+    watcher_interval_secs: u64,
+    embed_new_turns: bool,
+    user_aliases: Option<&[String]>,
+) -> Result<bool> {
     let cfg_path = config.config_toml_path();
     if cfg_path.exists() && !force {
         return Ok(false);
@@ -176,6 +194,17 @@ pub fn write_default_config_toml_with_watcher(
     let tz = detect_local_timezone();
     let interval = watcher_interval_secs.max(10);
     let backend = if embed_new_turns { "onnx" } else { "none" };
+    let effective_user_aliases = match user_aliases {
+        Some(raw) => crate::config::normalize_user_aliases(raw),
+        None => crate::config::default_user_aliases_for_host(),
+    };
+    let user_aliases_toml = toml::Value::Array(
+        effective_user_aliases
+            .iter()
+            .map(|s| toml::Value::String(s.clone()))
+            .collect(),
+    )
+    .to_string();
     let tmpl = format!(
         r#"# Kiroku (記録) local configuration
 # Environment variables (KIROKU_*) override values here.
@@ -185,6 +214,11 @@ pub fn write_default_config_toml_with_watcher(
 agent_id = "{default_ag}"
 # Auto-detected local IANA timezone
 timezone = "{tz}"
+
+[user]
+# Case-insensitive subject aliases matched by `kiroku_read("user", "profile")` and `kiroku_boot`
+# ("user" is always included automatically; customize with your name, handle, or nickname).
+aliases = {user_aliases_toml}
 
 [aliases]
 # Optional model/family lineage aliases (exact full-model keys win over family defaults!)
@@ -286,6 +320,24 @@ pub fn run_init_with_watcher(
     watcher_enabled: bool,
     watcher_interval_secs: u64,
 ) -> Result<Value> {
+    run_init_with_options(
+        config,
+        skip_model,
+        force_config,
+        watcher_enabled,
+        watcher_interval_secs,
+        None,
+    )
+}
+
+pub fn run_init_with_options(
+    config: &ChronicleConfig,
+    skip_model: bool,
+    force_config: bool,
+    watcher_enabled: bool,
+    watcher_interval_secs: u64,
+    user_aliases: Option<&[String]>,
+) -> Result<Value> {
     fs::create_dir_all(&config.data_dir)?;
     fs::create_dir_all(config.markdown_dir())?;
     fs::create_dir_all(config.extracted_dir())?;
@@ -386,13 +438,18 @@ pub fn run_init_with_watcher(
         }
     }
 
-    let cfg_created = write_default_config_toml_with_watcher(
+    let cfg_created = write_default_config_toml_with_options(
         config,
         force_config,
         watcher_enabled,
         watcher_interval_secs,
         effective_embed,
+        user_aliases,
     )?;
+
+    if !cfg_created && let Some(raw_aliases) = user_aliases {
+        let _ = run_set_user_aliases(config, raw_aliases)?;
+    }
 
     // If upgrading an existing `--skip-model` install (`backend = "none"`) by running `kiroku init`
     // later without `--skip-model`, flip config.toml back to `backend = "onnx"` and `embed_new_turns = true`.
@@ -445,6 +502,7 @@ pub fn run_init_with_watcher(
         "config_toml": effective_cfg.config_toml_path().to_string_lossy(),
         "config_created": cfg_created,
         "config_upgraded_to_onnx": cfg_upgraded_to_onnx,
+        "user_aliases": effective_cfg.user_aliases,
         "onnx_ready": onnx_ready,
         "embedded_existing_rows": embedded_existing,
         "daemon_stopped_for_reload": daemon_reloaded,
@@ -1920,12 +1978,13 @@ fn parse_toml_line_key_and_comment(line: &str) -> Option<(String, String)> {
     Some((key_decoded.to_lowercase(), comment))
 }
 
-/// Comment-preserving atomic TOML table key updater for `[aliases]`, `[workspace_aliases]`, and `[defaults]`.
-fn upsert_toml_section_kv(
+/// Comment-preserving atomic TOML table key updater for `[aliases]`, `[workspace_aliases]`,
+/// `[defaults]`, and `[user]`.
+fn upsert_toml_section_value(
     config: &ChronicleConfig,
     section: &str,
     key: &str,
-    value: Option<&str>,
+    formatted_val: Option<String>,
 ) -> Result<bool> {
     write_default_config_toml(config, false)?;
     let cfg_path = config.config_toml_path();
@@ -1937,13 +1996,7 @@ fn upsert_toml_section_kv(
     }
     let header = format!("[{section}]");
     let formatted_key = format_toml_key(&key_lc)?;
-    let formatted_base = value.map(|v| {
-        format!(
-            "{} = {}",
-            formatted_key,
-            toml::Value::String(v.trim().to_lowercase())
-        )
-    });
+    let formatted_base = formatted_val.map(|v| format!("{formatted_key} = {v}"));
 
     let mut lines: Vec<String> = raw.lines().map(str::to_string).collect();
     let mut sec_start: Option<usize> = None;
@@ -1966,23 +2019,75 @@ fn upsert_toml_section_kv(
         }
     }
 
-    let mut matched_idx: Option<(usize, String)> = None;
+    let mut matched_range: Option<(usize, usize, String)> = None;
     if let Some(start) = sec_start {
         for (idx, line) in lines.iter().enumerate().take(sec_end).skip(start + 1) {
             if let Some((lhs_clean, trailing_comment)) = parse_toml_line_key_and_comment(line)
                 && lhs_clean == key_lc
             {
-                matched_idx = Some((idx, trailing_comment));
+                // Detect multi-line TOML arrays (`key = [\n ... \n]`) so replacing the value
+                // consumes the full bracket-balanced line span cleanly.
+                let mut end_idx = idx;
+                let mut end_comment = trailing_comment;
+                let mut depth: i32 = 0;
+                let mut in_dq = false;
+                let mut in_sq = false;
+                let mut esc = false;
+                let mut scan_rhs = |text: &str, depth: &mut i32| {
+                    for ch in text.chars() {
+                        if in_dq {
+                            if esc {
+                                esc = false;
+                            } else if ch == '\\' {
+                                esc = true;
+                            } else if ch == '"' {
+                                in_dq = false;
+                            }
+                        } else if in_sq {
+                            if ch == '\'' {
+                                in_sq = false;
+                            }
+                        } else if ch == '#' {
+                            break;
+                        } else if ch == '"' {
+                            in_dq = true;
+                        } else if ch == '\'' {
+                            in_sq = true;
+                        } else if ch == '[' {
+                            *depth += 1;
+                        } else if ch == ']' {
+                            *depth -= 1;
+                        }
+                    }
+                };
+                if let Some((_, rhs)) = line.split_once('=') {
+                    scan_rhs(rhs, &mut depth);
+                    while depth > 0 && end_idx + 1 < sec_end {
+                        end_idx += 1;
+                        scan_rhs(&lines[end_idx], &mut depth);
+                    }
+                    if end_idx > idx {
+                        // Preserve any trailing comment on the closing bracket line only
+                        end_comment = String::new();
+                        if let Some(pos) = lines[end_idx].rfind(']') {
+                            let tail = &lines[end_idx][pos + 1..];
+                            if tail.trim_start().starts_with('#') {
+                                end_comment = tail.to_string();
+                            }
+                        }
+                    }
+                }
+                matched_range = Some((idx, end_idx, end_comment));
                 break;
             }
         }
     }
 
-    let changed = match (formatted_base, matched_idx, sec_start) {
-        (Some(base), Some((idx, trailing)), _) => {
+    let changed = match (formatted_base, matched_range, sec_start) {
+        (Some(base), Some((idx, end_idx, trailing)), _) => {
             let new_line = format!("{base}{trailing}");
-            let diff = lines[idx] != new_line;
-            lines[idx] = new_line;
+            let diff = end_idx != idx || lines[idx] != new_line;
+            lines.splice(idx..=end_idx, [new_line]);
             diff
         }
         (Some(new_line), None, Some(start)) => {
@@ -2002,8 +2107,8 @@ fn upsert_toml_section_kv(
             lines.push(new_line);
             true
         }
-        (None, Some((idx, _)), _) => {
-            lines.remove(idx);
+        (None, Some((idx, end_idx, _)), _) => {
+            lines.drain(idx..=end_idx);
             true
         }
         (None, None, _) => false,
@@ -2030,6 +2135,35 @@ fn upsert_toml_section_kv(
     // Stop any running daemon cleanly so the next MCP call reloads the updated aliases/defaults immediately
     let _ = crate::daemon::stop_daemon_if_running(&config.socket_path, &config.data_dir);
     Ok(true)
+}
+
+fn upsert_toml_section_kv(
+    config: &ChronicleConfig,
+    section: &str,
+    key: &str,
+    value: Option<&str>,
+) -> Result<bool> {
+    let formatted = value.map(|v| toml::Value::String(v.trim().to_lowercase()).to_string());
+    upsert_toml_section_value(config, section, key, formatted)
+}
+
+/// Update `[user] aliases` in `<data_dir>/config.toml` atomically (always ensuring `"user"` is included).
+pub fn run_set_user_aliases(config: &ChronicleConfig, aliases: &[String]) -> Result<Value> {
+    let normalized = crate::config::normalize_user_aliases(aliases);
+    let formatted = toml::Value::Array(
+        normalized
+            .iter()
+            .map(|s| toml::Value::String(s.clone()))
+            .collect(),
+    )
+    .to_string();
+    let changed = upsert_toml_section_value(config, "user", "aliases", Some(formatted))?;
+    Ok(json!({
+        "ok": true,
+        "user_aliases": normalized,
+        "changed": changed,
+        "config_toml": config.config_toml_path().to_string_lossy(),
+    }))
 }
 
 pub fn run_alias_list(config: &ChronicleConfig) -> Result<Value> {

@@ -68,7 +68,8 @@ Pick one shared `KIROKU_DATA_DIR` (defaults to `$XDG_DATA_HOME/kiroku` or `~/.lo
 # and enables the recommended 120s background watcher
 kiroku init
 
-# Optional: customize watcher interval (minimum 10s), disable watcher, or (discouraged fallback) FTS-only:
+# Optional (`kiroku setup` is an alias for `kiroku init`): customize `[user] aliases`, watcher interval (minimum 10s), disable watcher, or (discouraged fallback) FTS-only:
+# kiroku init --user-aliases "user,yourname,nickname"
 # kiroku init --watcher-interval 60
 # kiroku init --no-watcher
 # kiroku init --skip-model

@@ -5853,3 +5853,2248 @@ fn test_v1_1_1_sleep_marker_midchat_not_excluded_and_claude_sleep_separator() {
         "claude sleep command must terminate variadic --allowedTools with `--`: {helper_s}"
     );
 }
+
+#[test]
+fn test_anchor_auto_graduation_preserves_integrity_and_agency() {
+    let td = tempfile::tempdir().unwrap();
+    let (_, store) = make_store(td.path().join("data"));
+    store
+        .register_agent("alpha", "Alpha", "gemini", "test", "alpha voice")
+        .unwrap();
+    store
+        .register_agent("beta", "Beta", "claude", "test", "beta voice")
+        .unwrap();
+
+    // 1. Permanent self_model anchor (unpinned, critical) — MUST NEVER auto-graduate
+    let ep_self = store
+        .record_episode(
+            "Self Model Anchor",
+            "Formative identity calibration episode.",
+            RecordEpisodeOpts {
+                occurred_at: Some("2026-12-01T10:00:00Z"),
+                author_agent: Some("alpha"),
+                category: "self_model",
+                pinned: false,
+                significance: "critical",
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // 2. Permanent pinned engineering anchor (critical) — MUST NEVER auto-graduate
+    let ep_pin = store
+        .record_episode(
+            "Pinned Critical Milestone",
+            "Explicitly pinned milestone by alpha.",
+            RecordEpisodeOpts {
+                occurred_at: Some("2026-12-02T10:00:00Z"),
+                author_agent: Some("alpha"),
+                category: "engineering",
+                pinned: true,
+                significance: "critical",
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // 3. Unpinned critical linked only to a `week` chapter — MUST NOT graduate
+    let ep_week_crit = store
+        .record_episode(
+            "Week-Only Critical",
+            "Linked to a week chapter, not an era.",
+            RecordEpisodeOpts {
+                occurred_at: Some("2026-12-03T10:00:00Z"),
+                author_agent: Some("alpha"),
+                category: "engineering",
+                pinned: false,
+                significance: "critical",
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // 4. Unpinned critical linked to a `group` era chapter — MUST graduate
+    let ep_group_era_crit = store
+        .record_episode(
+            "Group-Era Graduated Critical",
+            "Rolled up into a visible group era chapter.",
+            RecordEpisodeOpts {
+                occurred_at: Some("2026-12-04T10:00:00Z"),
+                author_agent: Some("alpha"),
+                category: "engineering",
+                pinned: false,
+                significance: "critical",
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // 5. Unpinned critical linked ONLY to `beta`'s era chapter — MUST NOT graduate for `alpha`
+    let ep_other_era_crit = store
+        .record_episode(
+            "Other-Lineage Era Critical",
+            "Linked only to beta's lineage era.",
+            RecordEpisodeOpts {
+                occurred_at: Some("2026-12-05T10:00:00Z"),
+                author_agent: Some("alpha"),
+                category: "engineering",
+                pinned: false,
+                significance: "critical",
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // 6. Unpinned critical linked to `alpha`'s own era chapter — graduates while active, returns if era archived
+    let ep_self_era_crit = store
+        .record_episode(
+            "Self-Era Graduated Critical",
+            "Rolled up into alpha's own era chapter.",
+            RecordEpisodeOpts {
+                occurred_at: Some("2026-12-06T10:00:00Z"),
+                author_agent: Some("alpha"),
+                category: "engineering",
+                pinned: false,
+                significance: "critical",
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Before any chapters: all 6 appear in self_anchors, 0 graduated
+    let b0 = store.boot(Some("alpha"), 3, 2, 2, 8).unwrap();
+    assert_eq!(b0["self_anchors"].as_array().unwrap().len(), 6);
+    assert_eq!(b0["stats"]["graduated_critical_anchors"], 0);
+
+    // Consolidate week chapter (ep_week_crit)
+    store
+        .consolidate_chapter(
+            "week",
+            "2026-12-01",
+            "2026-12-07",
+            "Week 1",
+            "Weekly summary",
+            std::slice::from_ref(&ep_week_crit.id),
+            Some("alpha"),
+            None,
+            &[],
+            &[],
+            &[],
+            true,
+        )
+        .unwrap();
+
+    // Consolidate group era covering self_model, pinned, and ep_group_era_crit
+    store
+        .consolidate_chapter(
+            "era",
+            "2026-12-01",
+            "2026-12-04",
+            "Group Era I",
+            "Group era rollup",
+            &[
+                ep_self.id.clone(),
+                ep_pin.id.clone(),
+                ep_group_era_crit.id.clone(),
+            ],
+            Some("group"),
+            Some("alpha"),
+            &[],
+            &[],
+            &[],
+            true,
+        )
+        .unwrap();
+
+    // Consolidate beta's era covering ep_other_era_crit (group-visible episode, but beta's era isn't in alpha's ERAS)
+    store
+        .consolidate_chapter(
+            "era",
+            "2026-12-05",
+            "2026-12-05",
+            "Beta Private-Lineage Era",
+            "Beta's perspective era",
+            std::slice::from_ref(&ep_other_era_crit.id),
+            Some("beta"),
+            None,
+            &[],
+            &[],
+            &[],
+            true,
+        )
+        .unwrap();
+
+    // Consolidate alpha's own era covering ep_self_era_crit
+    let alpha_era = store
+        .consolidate_chapter(
+            "era",
+            "2026-12-06",
+            "2026-12-06",
+            "Alpha Era II",
+            "Alpha's own era",
+            std::slice::from_ref(&ep_self_era_crit.id),
+            Some("alpha"),
+            None,
+            &[],
+            &[],
+            &[],
+            true,
+        )
+        .unwrap();
+
+    // Now: ONLY `ep_self_era_crit` (linked to alpha's OWN era) graduates (1)!
+    // Sibling/group-authored eras (`ep_group_era_crit`, `ep_other_era_crit`) MUST NOT strip
+    // alpha's critical anchors without alpha's agency, and `ep_self`, `ep_pin`, `ep_week_crit` stay!
+    let b1 = store.boot(Some("alpha"), 3, 2, 2, 8).unwrap();
+    let anchor_ids: Vec<&str> = b1["self_anchors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        anchor_ids,
+        vec![
+            ep_self.id.as_str(),
+            ep_pin.id.as_str(),
+            ep_week_crit.id.as_str(),
+            ep_group_era_crit.id.as_str(),
+            ep_other_era_crit.id.as_str()
+        ]
+    );
+    assert_eq!(b1["stats"]["graduated_critical_anchors"], 1);
+    assert_eq!(b1["integrity"]["ok"], true);
+    let b1_brief = render_boot_brief(&b1, 8192);
+    assert!(
+        b1_brief.contains("+1 graduated"),
+        "boot brief must visibly surface graduated anchor count: {b1_brief}"
+    );
+
+    // Compact JSON MCP boot also surfaces stats.graduated_critical_anchors
+    let ctx = CallContext {
+        default_agent_id: "alpha".into(),
+        ..Default::default()
+    };
+    let mcp_boot = handle_jsonrpc_message(
+        &store,
+        &json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "kiroku_boot", "arguments": { "agent_id": "alpha", "format": "json" } }
+        }),
+        &ctx,
+    )
+    .unwrap();
+    let mcp_json: serde_json::Value =
+        serde_json::from_str(mcp_boot["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(mcp_json["stats"]["graduated_critical_anchors"], 1);
+
+    // Epistemic Integrity: graduated episode is 100% untouched in DB, read_item, timeline, and search!
+    let rd = store
+        .read_item("episode", &ep_self_era_crit.id, 1, false, Some("alpha"))
+        .unwrap();
+    assert_eq!(rd["found"], true);
+    assert_eq!(rd["item"]["significance"], "critical");
+    assert_eq!(rd["item"]["archived"], false);
+    assert!(rd["amendment_history"].as_array().unwrap().is_empty());
+
+    let hits = store
+        .search(
+            "Self-Era Graduated Critical",
+            SearchOpts {
+                caller_agent: Some("alpha"),
+                mode: "fts",
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(hits.iter().any(|h| h.item_id == ep_self_era_crit.id));
+
+    let tl = store
+        .timeline(
+            None,
+            None,
+            "episodes",
+            Some("alpha"),
+            None,
+            Some("alpha"),
+            20,
+            "asc",
+        )
+        .unwrap();
+    assert!(
+        tl["episodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["id"] == ep_self_era_crit.id)
+    );
+
+    // Archiving alpha_era causes ep_self_era_crit to automatically return to self_anchors
+    store
+        .amend_item(
+            "chapter",
+            &alpha_era.id,
+            AmendOpts {
+                archive: Some(true),
+                reason: "test era un-graduation on archive",
+                caller_agent: Some("alpha"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let b2 = store.boot(Some("alpha"), 3, 2, 2, 8).unwrap();
+    assert_eq!(b2["stats"]["graduated_critical_anchors"], 0);
+    assert!(
+        b2["self_anchors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["id"] == ep_self_era_crit.id)
+    );
+    assert_eq!(b2["integrity"]["ok"], true);
+}
+
+#[test]
+fn test_pin_budget_advisory_record_and_amend() {
+    let td = tempfile::tempdir().unwrap();
+    let (_, store) = make_store(td.path().join("data"));
+    let ctx = CallContext {
+        default_agent_id: "alpha".into(),
+        ..Default::default()
+    };
+
+    let call = |id: i64, name: &str, arguments: serde_json::Value| -> serde_json::Value {
+        let resp = handle_jsonrpc_message(
+            &store,
+            &json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            }),
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(
+            resp["result"]["isError"], false,
+            "tool {name} failed: {resp}"
+        );
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+
+    // Record 10 pinned episodes — none should emit pin_budget
+    let mut pinned_ids = Vec::new();
+    for i in 1..=kiroku::storage::RECOMMENDED_MAX_PINS {
+        let res = call(
+            i as i64,
+            "kiroku_record",
+            json!({
+                "title": format!("Pinned Milestone {i:02}"),
+                "narrative": format!("Milestone {i} details."),
+                "occurred_at": format!("2026-12-{i:02}T10:00:00Z"),
+                "author_agent": "alpha",
+                "pinned": true
+            }),
+        );
+        assert_eq!(res["recorded"], true);
+        assert!(
+            res.get("pin_budget").is_none(),
+            "should not emit pin_budget at count={i}: {res}"
+        );
+        pinned_ids.push(res["episode_id"].as_str().unwrap().to_string());
+    }
+
+    // 11th pinned episode: MUST STILL SUCCEED (advisory only) and attach pin_budget!
+    let res11 = call(
+        11,
+        "kiroku_record",
+        json!({
+            "title": "Pinned Milestone 11",
+            "narrative": "Eleventh pinned milestone.",
+            "occurred_at": "2026-12-11T10:00:00Z",
+            "author_agent": "alpha",
+            "pinned": true
+        }),
+    );
+    assert_eq!(res11["recorded"], true);
+    assert_eq!(res11["episode"]["pinned"], true);
+    let pb11 = res11
+        .get("pin_budget")
+        .expect("expected pin_budget on 11th pin");
+    assert_eq!(pb11["pinned_count"], 11);
+    assert_eq!(
+        pb11["recommended_max"],
+        kiroku::storage::RECOMMENDED_MAX_PINS
+    );
+    let oldest = pb11["oldest_pins"].as_array().unwrap();
+    assert_eq!(oldest.len(), 5);
+    assert_eq!(oldest[0]["id"], pinned_ids[0]);
+    assert_eq!(oldest[0]["local_date"], "2026-12-01");
+    assert_eq!(oldest[0]["title"], "Pinned Milestone 01");
+    let note = pb11["note"].as_str().unwrap();
+    assert!(note.contains("Advisory only") && note.contains("kiroku_amend"));
+
+    // Unpinned record while over budget: MUST NOT attach pin_budget
+    let unpinned_rec = call(
+        12,
+        "kiroku_record",
+        json!({
+            "title": "Normal Unpinned Episode",
+            "narrative": "Not pinned yet.",
+            "occurred_at": "2026-12-12T10:00:00Z",
+            "author_agent": "alpha",
+            "pinned": false
+        }),
+    );
+    assert_eq!(unpinned_rec["recorded"], true);
+    assert!(unpinned_rec.get("pin_budget").is_none());
+    let unpinned_id = unpinned_rec["episode_id"].as_str().unwrap().to_string();
+
+    // Another lineage (`beta`) recording its 1st pin: MUST NOT see alpha's pin_budget
+    let beta_pin = call(
+        13,
+        "kiroku_record",
+        json!({
+            "title": "Beta First Pin",
+            "narrative": "Beta has only 1 pin.",
+            "occurred_at": "2026-12-12T11:00:00Z",
+            "author_agent": "beta",
+            "pinned": true
+        }),
+    );
+    assert!(beta_pin.get("pin_budget").is_none());
+
+    // Amending unpinned episode to pinned=true (11 -> 12): MUST SUCCEED and attach pin_budget!
+    let amend_pin = call(
+        14,
+        "kiroku_amend",
+        json!({
+            "item_type": "episode",
+            "item_id": unpinned_id,
+            "pinned": true,
+            "reason": "promoting to pinned",
+            "agent_id": "alpha"
+        }),
+    );
+    assert_eq!(amend_pin["amended"], true);
+    assert_eq!(amend_pin["item"]["pinned"], true);
+    assert_eq!(amend_pin["pin_budget"]["pinned_count"], 12);
+    assert_eq!(
+        amend_pin["pin_budget"]["oldest_pins"][0]["id"],
+        pinned_ids[0]
+    );
+
+    // Amending title only on a pinned episode (pinned omitted): MUST NOT attach pin_budget
+    let amend_title = call(
+        15,
+        "kiroku_amend",
+        json!({
+            "item_type": "episode",
+            "item_id": pinned_ids[0],
+            "title": "Pinned Milestone 01 (clarified)",
+            "reason": "typo fix",
+            "agent_id": "alpha"
+        }),
+    );
+    assert_eq!(amend_title["amended"], true);
+    assert!(amend_title.get("pin_budget").is_none());
+
+    // Agent-directed unpinning (12 -> 11): MUST NOT attach pin_budget, logs immutably in amendment_history
+    let amend_unpin = call(
+        16,
+        "kiroku_amend",
+        json!({
+            "item_type": "episode",
+            "item_id": pinned_ids[0],
+            "pinned": false,
+            "reason": "stepping stone rolled up into chapter",
+            "agent_id": "alpha"
+        }),
+    );
+    assert_eq!(amend_unpin["amended"], true);
+    assert_eq!(amend_unpin["item"]["pinned"], false);
+    assert!(amend_unpin.get("pin_budget").is_none());
+
+    // Archiving 2 active pins drops active count from 11 -> 9 (archived pins don't count!)
+    for idx in 1..=2 {
+        let _ = call(
+            16 + idx as i64,
+            "kiroku_amend",
+            json!({
+                "item_type": "episode",
+                "item_id": pinned_ids[idx],
+                "archive": true,
+                "reason": "test archive exclusion",
+                "agent_id": "alpha"
+            }),
+        );
+    }
+    // Re-pinning pinned_ids[0] brings active count to 10 (<= 10) -> NO pin_budget!
+    let repin_10 = call(
+        19,
+        "kiroku_amend",
+        json!({
+            "item_type": "episode",
+            "item_id": pinned_ids[0],
+            "pinned": true,
+            "reason": "back at exact recommended max",
+            "agent_id": "alpha"
+        }),
+    );
+    assert_eq!(repin_10["amended"], true);
+    assert!(repin_10.get("pin_budget").is_none());
+
+    // Verify full integrity ledger stays ok after all pins/unpins/archives
+    let boot = store.boot(Some("alpha"), 3, 2, 2, 8).unwrap();
+    assert_eq!(boot["integrity"]["ok"], true);
+}
+
+#[test]
+fn test_sleep_prompt_includes_slow_wave_anchor_hygiene() {
+    let fake_pend = json!({
+        "agent_id": "alpha",
+        "pending_sessions_count": 1,
+        "unconsolidated_episodes_count": 4,
+        "settled_before": "2026-12-15T00:00:00Z",
+        "pending_sessions": [],
+        "unconsolidated_episodes": []
+    });
+    let prompt = ChronicleStore::render_reflection_prompt(&fake_pend);
+    // Must still be recognized as a sleep opening turn by extractor guard!
+    assert!(kiroku::extractor::is_sleep_consolidation_opening_turn(
+        "user", 0, &prompt
+    ));
+    assert!(prompt.contains("Slow-Wave Anchor Hygiene"));
+    assert!(prompt.contains(">= 3"));
+    assert!(prompt.contains("pinned=false"));
+    assert!(prompt.contains("agent_id=\"alpha\""));
+    assert!(prompt.contains("self_model"));
+    assert!(prompt.contains("never delete or archive valid history"));
+}
+
+#[test]
+fn test_is_volatile_predicate_classification() {
+    use kiroku::storage::is_volatile_predicate;
+    for volatile in [
+        "status",
+        "STATUS",
+        "release_status",
+        "parity_audit_status",
+        "latest_release",
+        "latest_benchmark",
+        "current_focus",
+        "Current_Branch",
+    ] {
+        assert!(
+            is_volatile_predicate(volatile),
+            "expected volatile predicate: {volatile}"
+        );
+    }
+    for durable in [
+        "workspace_path",
+        "architecture",
+        "github_repo",
+        "policy",
+        "preference",
+        "license",
+        "status_quo_notes",
+    ] {
+        assert!(
+            !is_volatile_predicate(durable),
+            "expected non-volatile predicate: {durable}"
+        );
+    }
+}
+
+#[test]
+fn test_fact_set_sibling_predicate_echo_and_privacy_isolation() {
+    let td = tempfile::tempdir().unwrap();
+    let (_, store) = make_store(td.path().join("data"));
+    let ctx_alpha = CallContext {
+        default_agent_id: "alpha".into(),
+        ..Default::default()
+    };
+    let ctx_beta = CallContext {
+        default_agent_id: "beta".into(),
+        ..Default::default()
+    };
+
+    let call = |ctx: &CallContext,
+                id: i64,
+                name: &str,
+                arguments: serde_json::Value|
+     -> serde_json::Value {
+        let resp = handle_jsonrpc_message(
+            &store,
+            &json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            }),
+            ctx,
+        )
+        .unwrap();
+        assert_eq!(
+            resp["result"]["isError"], false,
+            "tool {name} failed: {resp}"
+        );
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+
+    // 1. First predicate on subject `Kiroku` -> no sibling echo
+    let f1 = call(
+        &ctx_alpha,
+        1,
+        "kiroku_fact_set",
+        json!({
+            "subject": "Kiroku",
+            "predicate": "latest_release",
+            "object": "v1.1.1",
+            "scope": "group",
+            "author_agent": "alpha"
+        }),
+    );
+    assert!(f1.get("existing_predicates_for_subject").is_none());
+    let f1_id = f1["fact"]["id"].as_str().unwrap().to_string();
+
+    // 2. Beta writes a PRIVATE fact on the exact same subject `Kiroku`
+    let f_beta_priv = call(
+        &ctx_beta,
+        2,
+        "kiroku_fact_set",
+        json!({
+            "subject": "Kiroku",
+            "predicate": "beta_private_canary",
+            "object": "TOP-SECRET-BETA-CANARY",
+            "scope": "beta",
+            "author_agent": "beta"
+        }),
+    );
+    // Beta sees group `latest_release` in its sibling echo
+    let beta_sibs = f_beta_priv["existing_predicates_for_subject"]
+        .as_array()
+        .expect("beta should see group sibling predicate");
+    assert_eq!(beta_sibs.len(), 1);
+    assert_eq!(beta_sibs[0]["predicate"], "latest_release");
+
+    // 3. Alpha writes a brand-new predicate `release_status` on `Kiroku`:
+    //    - MUST see `latest_release` (group)
+    //    - MUST NOT see beta's private `beta_private_canary`!
+    //    - MUST NOT include the newly inserted `release_status` itself!
+    let f2 = call(
+        &ctx_alpha,
+        3,
+        "kiroku_fact_set",
+        json!({
+            "subject": "Kiroku",
+            "predicate": "release_status",
+            "object": "v1.1.2-rc1",
+            "scope": "group",
+            "author_agent": "alpha"
+        }),
+    );
+    let alpha_sibs = f2["existing_predicates_for_subject"]
+        .as_array()
+        .expect("alpha should get sibling predicate echo on brand-new predicate");
+    assert_eq!(alpha_sibs.len(), 1);
+    assert_eq!(alpha_sibs[0]["id"], f1_id);
+    assert_eq!(alpha_sibs[0]["predicate"], "latest_release");
+    assert_eq!(alpha_sibs[0]["scope"], "group");
+    assert_eq!(alpha_sibs[0]["snippet"], "v1.1.1");
+    assert!(
+        !serde_json::to_string(&f2)
+            .unwrap()
+            .contains("TOP-SECRET-BETA-CANARY")
+    );
+
+    // 4. Exact-match supersession (`latest_release` -> v1.1.2): `superseded_ids` non-empty -> NO sibling echo!
+    let f3 = call(
+        &ctx_alpha,
+        4,
+        "kiroku_fact_set",
+        json!({
+            "subject": "Kiroku",
+            "predicate": "latest_release",
+            "object": "v1.1.2",
+            "scope": "group",
+            "author_agent": "alpha"
+        }),
+    );
+    assert_eq!(f3["superseded_ids"].as_array().unwrap().len(), 1);
+    assert!(
+        f3.get("existing_predicates_for_subject").is_none(),
+        "superseding an existing predicate must not emit sibling echo: {f3}"
+    );
+
+    // 5. Identical write (`unchanged: true`) -> NO sibling echo
+    let f4 = call(
+        &ctx_alpha,
+        5,
+        "kiroku_fact_set",
+        json!({
+            "subject": "Kiroku",
+            "predicate": "latest_release",
+            "object": "v1.1.2",
+            "scope": "group",
+            "author_agent": "alpha"
+        }),
+    );
+    assert_eq!(f4["unchanged"], true);
+    assert!(f4.get("existing_predicates_for_subject").is_none());
+
+    // 6. Clean retire (`retire=true`) -> NO sibling echo or possible_duplicates
+    let f5 = call(
+        &ctx_alpha,
+        6,
+        "kiroku_fact_set",
+        json!({
+            "subject": "Kiroku",
+            "predicate": "release_status",
+            "scope": "group",
+            "author_agent": "alpha",
+            "retire": true,
+            "notes": "deduplicated into latest_release"
+        }),
+    );
+    assert_eq!(f5["retired"], true);
+    assert!(f5.get("existing_predicates_for_subject").is_none());
+    assert!(f5.get("possible_duplicates").is_none());
+}
+
+#[test]
+fn test_fact_set_vector_collision_hint_privacy_and_no_embedder_fallback() {
+    // Part A: With deterministic HashEmbedder active
+    let td = tempfile::tempdir().unwrap();
+    let (_, store) = make_store(td.path().join("data"));
+
+    // Shared group fact on `N64LLM`
+    let f_group = store
+        .fact_set(
+            "N64LLM",
+            "workspace_path",
+            "/Users/kirtaner/LainProject/SeriaLLM-Experiments-LaiN64 N64 32 TPS inference engine",
+            "group",
+            Some("alpha"),
+            None,
+            None,
+            None,
+            1.0,
+            "",
+            true,
+            true,
+        )
+        .unwrap();
+    let f_group_id = f_group["fact"]["id"].as_str().unwrap().to_string();
+
+    // Beta private fact with near-identical content — MUST NEVER leak to alpha!
+    let _f_beta_priv = store
+        .fact_set(
+            "BetaSecretN64",
+            "secret_workspace",
+            "/Users/kirtaner/LainProject/SeriaLLM-Experiments-LaiN64 N64 32 TPS inference engine",
+            "beta",
+            Some("beta"),
+            None,
+            None,
+            None,
+            1.0,
+            "",
+            true,
+            true,
+        )
+        .unwrap();
+
+    // Alpha inserts a cross-subject duplicate `SeriaLLM-Experiments-LaiN64.repo_path`:
+    // MUST succeed (non-blocking), flag `N64LLM.workspace_path` with sim >= 0.80,
+    // and MUST NOT leak `BetaSecretN64`!
+    let f_dup = store
+        .fact_set(
+            "SeriaLLM-Experiments-LaiN64",
+            "repo_path",
+            "/Users/kirtaner/LainProject/SeriaLLM-Experiments-LaiN64 N64 32 TPS inference engine",
+            "group",
+            Some("alpha"),
+            None,
+            None,
+            None,
+            1.0,
+            "",
+            true,
+            true,
+        )
+        .unwrap();
+    assert_eq!(f_dup["unchanged"], false);
+    let dups = f_dup["possible_duplicates"]
+        .as_array()
+        .expect("expected possible_duplicates vector collision hint");
+    assert!(
+        dups.iter().any(|d| d["id"] == f_group_id
+            && d["subject"] == "N64LLM"
+            && d["predicate"] == "workspace_path"
+            && d["similarity"].as_f64().unwrap_or(0.0) >= 0.80),
+        "expected N64LLM.workspace_path in possible_duplicates, got: {dups:?}"
+    );
+    assert!(
+        !dups.iter().any(|d| d["subject"] == "BetaSecretN64"),
+        "private sibling fact MUST NOT leak into possible_duplicates: {dups:?}"
+    );
+
+    // Exact-match supersession on `N64LLM.workspace_path` must NOT flag the old superseded row
+    let f_sup = store
+        .fact_set(
+            "N64LLM",
+            "workspace_path",
+            "/Users/kirtaner/LainProject/SeriaLLM-Experiments-LaiN64 N64 32 TPS inference engine v2",
+            "group",
+            Some("alpha"),
+            None,
+            None,
+            None,
+            1.0,
+            "",
+            true,
+            true,
+        )
+        .unwrap();
+    assert_eq!(f_sup["superseded_ids"][0], f_group_id);
+    if let Some(sup_dups) = f_sup["possible_duplicates"].as_array() {
+        assert!(
+            !sup_dups.iter().any(|d| d["id"] == f_group_id),
+            "superseded fact must not appear as active duplicate"
+        );
+    }
+
+    // Part B: Embedder-less fallback (`embedding_backend = "none"`) degrades cleanly (omits `possible_duplicates`)
+    let td_none = tempfile::tempdir().unwrap();
+    let mut cfg_none = ChronicleConfig::from_env(Some(td_none.path().join("data")), Some("alpha"));
+    cfg_none.embedding_backend = "none".into();
+    let store_none = ChronicleStore::open(cfg_none).unwrap();
+    let _ = store_none
+        .fact_set(
+            "N64LLM",
+            "workspace_path",
+            "/Users/kirtaner/LainProject/SeriaLLM-Experiments-LaiN64",
+            "group",
+            Some("alpha"),
+            None,
+            None,
+            None,
+            1.0,
+            "",
+            true,
+            true,
+        )
+        .unwrap();
+    let dup_none = store_none
+        .fact_set(
+            "SeriaLLM-Experiments-LaiN64",
+            "repo_path",
+            "/Users/kirtaner/LainProject/SeriaLLM-Experiments-LaiN64",
+            "group",
+            Some("alpha"),
+            None,
+            None,
+            None,
+            1.0,
+            "",
+            true,
+            true,
+        )
+        .unwrap();
+    assert_eq!(dup_none["unchanged"], false);
+    assert!(
+        dup_none.get("possible_duplicates").is_none(),
+        "embedder-less store must omit possible_duplicates cleanly: {dup_none}"
+    );
+}
+
+#[test]
+fn test_pending_stale_facts_and_sleep_fact_gc_privacy() {
+    let td = tempfile::tempdir().unwrap();
+    let data_dir = td.path().join("data");
+    let (_, store) = make_store(data_dir.clone());
+
+    let old_iso = (chrono::Utc::now() - chrono::Duration::days(25))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+
+    // 1. Group volatile fact — freshly recorded with backdated `valid_from` MUST NOT be falsely stale!
+    let stale_group = store
+        .fact_set(
+            "TempleOS64",
+            "parity_audit_status",
+            "Milestone 60 snapshot",
+            "group",
+            Some("alpha"),
+            Some(&old_iso),
+            None,
+            None,
+            1.0,
+            "",
+            true,
+            true,
+        )
+        .unwrap();
+    let stale_group_id = stale_group["fact"]["id"].as_str().unwrap().to_string();
+    let pend_fresh_backdated = store
+        .pending_consolidation(Some("alpha"), 15, 6, false)
+        .unwrap();
+    assert_eq!(
+        pend_fresh_backdated["stale_facts_count"], 0,
+        "freshly recorded fact with backdated valid_from must NOT be flagged stale"
+    );
+
+    // 2. Fresh group volatile fact (0d old) -> MUST NOT appear in stale_facts
+    let _fresh_group = store
+        .fact_set(
+            "Kiroku",
+            "latest_release",
+            "v1.2.0",
+            "group",
+            Some("alpha"),
+            None,
+            None,
+            None,
+            1.0,
+            "",
+            true,
+            true,
+        )
+        .unwrap();
+
+    // 3. Old durable fact (25d old, non-volatile `workspace_path`) -> MUST NOT appear in stale_facts
+    let old_durable = store
+        .fact_set(
+            "Kiroku",
+            "workspace_path",
+            "~/Kiroku",
+            "group",
+            Some("alpha"),
+            Some(&old_iso),
+            None,
+            None,
+            1.0,
+            "",
+            true,
+            true,
+        )
+        .unwrap();
+    let old_durable_id = old_durable["fact"]["id"].as_str().unwrap().to_string();
+
+    // 4. Stale PRIVATE beta volatile fact -> MUST appear ONLY for beta, NEVER alpha!
+    let stale_beta_priv = store
+        .fact_set(
+            "BetaPrivateProject",
+            "current_status",
+            "BETA-PRIVATE-STALE-CANARY",
+            "beta",
+            Some("beta"),
+            Some(&old_iso),
+            None,
+            None,
+            1.0,
+            "",
+            true,
+            true,
+        )
+        .unwrap();
+    let stale_beta_id = stale_beta_priv["fact"]["id"].as_str().unwrap().to_string();
+
+    // 5. Stale PRIVATE alpha volatile fact -> MUST appear ONLY for alpha, NEVER beta!
+    let stale_alpha_priv = store
+        .fact_set(
+            "AlphaPrivateProject",
+            "status",
+            "ALPHA-PRIVATE-STALE-CANARY",
+            "alpha",
+            Some("alpha"),
+            Some(&old_iso),
+            None,
+            None,
+            1.0,
+            "",
+            true,
+            true,
+        )
+        .unwrap();
+    let stale_alpha_id = stale_alpha_priv["fact"]["id"].as_str().unwrap().to_string();
+
+    // Age `recorded_at` of the 4 old facts to 25 days ago and reseal integrity cleanly
+    {
+        let c = rusqlite::Connection::open(data_dir.join("kiroku.db")).unwrap();
+        for fid in [
+            &stale_group_id,
+            &old_durable_id,
+            &stale_beta_id,
+            &stale_alpha_id,
+        ] {
+            c.execute(
+                "UPDATE facts SET recorded_at = ?1 WHERE id = ?2",
+                rusqlite::params![old_iso, fid],
+            )
+            .unwrap();
+        }
+    }
+    store
+        .reseal_integrity(None, "age test facts for staleness test", false)
+        .unwrap();
+
+    // Check alpha's pending_consolidation
+    let pend_alpha = store
+        .pending_consolidation(Some("alpha"), 15, 6, false)
+        .unwrap();
+    // Stale facts are purely informational and MUST NOT flip reflection_due!
+    assert_eq!(pend_alpha["reflection_due"], false);
+    assert_eq!(pend_alpha["stale_facts_count"], 2);
+    let sf_alpha = pend_alpha["stale_facts"].as_array().unwrap();
+    let sf_alpha_ids: Vec<&str> = sf_alpha.iter().map(|v| v["id"].as_str().unwrap()).collect();
+    assert!(sf_alpha_ids.contains(&stale_group_id.as_str()));
+    assert!(sf_alpha_ids.contains(&stale_alpha_id.as_str()));
+    let pend_alpha_str = serde_json::to_string(&pend_alpha).unwrap();
+    assert!(
+        !pend_alpha_str.contains("BETA-PRIVATE-STALE-CANARY")
+            && !pend_alpha_str.contains("BetaPrivateProject"),
+        "beta's private fact leaked into alpha's pending_consolidation: {pend_alpha_str}"
+    );
+
+    // Check alpha's sleep prompt includes Fact GC + Active Facts by Subject + Stale Volatile Facts, zero beta leak
+    let prompt_alpha = ChronicleStore::render_reflection_prompt(&pend_alpha);
+    assert!(kiroku::extractor::is_sleep_consolidation_opening_turn(
+        "user",
+        0,
+        &prompt_alpha
+    ));
+    assert!(prompt_alpha.contains("Fact GC & Deduplication"));
+    assert!(prompt_alpha.contains("## Active Facts by Subject (group + alpha)"));
+    assert!(prompt_alpha.contains("## Stale Volatile Facts (>14d untouched)"));
+    assert!(prompt_alpha.contains("TempleOS64.parity_audit_status"));
+    assert!(prompt_alpha.contains("ALPHA-PRIVATE-STALE-CANARY"));
+    assert!(!prompt_alpha.contains("BETA-PRIVATE-STALE-CANARY"));
+    assert!(!prompt_alpha.contains("BetaPrivateProject"));
+
+    // Check beta's pending_consolidation sees group + beta private, zero alpha private leak!
+    let pend_beta = store
+        .pending_consolidation(Some("beta"), 15, 6, false)
+        .unwrap();
+    assert_eq!(pend_beta["stale_facts_count"], 2);
+    let pend_beta_str = serde_json::to_string(&pend_beta).unwrap();
+    assert!(pend_beta_str.contains("BETA-PRIVATE-STALE-CANARY"));
+    assert!(
+        !pend_beta_str.contains("ALPHA-PRIVATE-STALE-CANARY")
+            && !pend_beta_str.contains("AlphaPrivateProject"),
+        "alpha's private fact leaked into beta's pending_consolidation: {pend_beta_str}"
+    );
+
+    // Re-asserting a still-true stale volatile fact cleanly refreshes `recorded_at` & exits `stale_facts`!
+    let refreshed = store
+        .fact_set(
+            "TempleOS64",
+            "parity_audit_status",
+            "Milestone 60 snapshot",
+            "group",
+            Some("alpha"),
+            None,
+            None,
+            None,
+            1.0,
+            "",
+            true,
+            true,
+        )
+        .unwrap();
+    assert_eq!(refreshed["unchanged"], true);
+    assert_eq!(refreshed["refreshed"], true);
+    let pend_after_refresh = store
+        .pending_consolidation(Some("alpha"), 15, 6, false)
+        .unwrap();
+    assert_eq!(pend_after_refresh["stale_facts_count"], 1);
+    assert!(
+        !pend_after_refresh["stale_facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["id"] == stale_group_id)
+    );
+
+    // Epistemic integrity stays 100% ok
+    let boot = store.boot(Some("alpha"), 3, 2, 2, 8).unwrap();
+    assert_eq!(boot["integrity"]["ok"], true);
+}
+
+#[test]
+fn test_user_scope_isolation_provenance_integrity_and_markdown_mirror() {
+    let td = tempfile::tempdir().unwrap();
+    let data_dir = td.path().join("data");
+    let (_, store) = make_store(data_dir.clone());
+    store
+        .register_agent("alpha", "Alpha", "gemini", "test", "alpha voice")
+        .unwrap();
+    store
+        .register_agent("beta", "Beta", "claude", "test", "beta voice")
+        .unwrap();
+
+    // 1. Reserved shared scopes ("user", "group") MUST NOT be registerable as agents in ROSTER!
+    assert!(
+        store
+            .register_agent("user", "User", "human", "none", "nope")
+            .is_err()
+    );
+    assert!(
+        store
+            .register_agent("group", "Group", "shared", "none", "nope")
+            .is_err()
+    );
+    let agents = store.list_agents().unwrap();
+    assert!(
+        !agents
+            .iter()
+            .any(|a| a.agent_id == "user" || a.agent_id == "group")
+    );
+
+    // 2. Record a grounding episode by alpha and extract its short `#hex` handle
+    let ep = store
+        .record_episode(
+            "Workstation Hardware Setup",
+            "User confirmed M3 Pro 36GB + External NVMe + LaCie setup.",
+            RecordEpisodeOpts {
+                occurred_at: Some("2026-12-15T01:00:00Z"),
+                author_agent: Some("alpha"),
+                category: "engineering",
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let short_hex = format!("#{}", ep.id.rsplit_once('-').unwrap().1);
+
+    // 3. Alpha updates `scope="user"` section `summary` via MCP with `#hex` `source_episode_id`
+    let ctx_alpha = CallContext {
+        default_agent_id: "alpha".into(),
+        ..Default::default()
+    };
+    let ctx_beta = CallContext {
+        default_agent_id: "beta".into(),
+        ..Default::default()
+    };
+    let call = |ctx: &CallContext,
+                id: i64,
+                name: &str,
+                arguments: serde_json::Value|
+     -> serde_json::Value {
+        let resp = handle_jsonrpc_message(
+            &store,
+            &json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            }),
+            ctx,
+        )
+        .unwrap();
+        assert_eq!(
+            resp["result"]["isError"], false,
+            "tool {name} failed: {resp}"
+        );
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+
+    let u1 = call(
+        &ctx_alpha,
+        1,
+        "kiroku_core_update",
+        json!({
+            "agent_id": "alpha",
+            "scope": "user",
+            "section": "summary",
+            "content": "Systems & ML engineer on M3 Pro 36 GB; prefers concise, zero-slop technical rigor.",
+            "reason": "initial neutral summary",
+            "source_episode_id": short_hex,
+        }),
+    );
+    assert_eq!(u1["updated"], true);
+    assert_eq!(u1["section"]["scope"], "user");
+    assert_eq!(u1["section"]["version"], 1);
+
+    // 4. Beta (a different crew lineage!) updates `scope="user"` section `summary` to v2 AND adds `work_and_taste`
+    let u2 = call(
+        &ctx_beta,
+        2,
+        "kiroku_core_update",
+        json!({
+            "agent_id": "beta",
+            "scope": "user",
+            "section": "summary",
+            "content": "Systems, silicon, and ML engineer on M3 Pro 36 GB; concise, zero-slop, commits verified work.",
+            "reason": "refined work style",
+            "source_episode_id": ep.id,
+        }),
+    );
+    assert_eq!(u2["section"]["version"], 2);
+
+    let _u3 = call(
+        &ctx_alpha,
+        3,
+        "kiroku_core_update",
+        json!({
+            "agent_id": "alpha",
+            "scope": "user",
+            "section": "work_and_taste",
+            "content": "Prefers real benchmarks, dark 3D backgrounds, and strict 1:1 canonical art fidelity.",
+            "reason": "observed engineering & aesthetic standards",
+        }),
+    );
+
+    // Still ZERO "user" in ROSTER!
+    let agents_after = store.list_agents().unwrap();
+    assert!(!agents_after.iter().any(|a| a.agent_id == "user"));
+
+    // 5. Plain-Markdown mirror `markdown/USER.md` exists with provenance header `(vN · by <agent> · <date>)`
+    let user_md_path = data_dir.join("markdown").join("USER.md");
+    assert!(user_md_path.is_file(), "markdown/USER.md must be created");
+    let user_md = fs::read_to_string(&user_md_path).unwrap();
+    assert!(user_md.contains("# User Memory — Shared Crew Recall (Neutral, Grounded)"));
+    assert!(
+        user_md.contains("## Summary (v2 · by beta · "),
+        "USER.md must stamp version + author + date on summary, got:\n{user_md}"
+    );
+    assert!(
+        user_md.contains("## Work And Taste (v1 · by alpha · "),
+        "USER.md must stamp version + author + date on work_and_taste, got:\n{user_md}"
+    );
+
+    // 6. Read specific section `kiroku_read("user", "summary")` -> full history with resolved `source_episode_id` & `author_agent`!
+    let rd_sum = call(
+        &ctx_alpha,
+        4,
+        "kiroku_read",
+        json!({ "item_type": "user", "item_id": "summary", "agent_id": "alpha" }),
+    );
+    assert_eq!(rd_sum["found"], true);
+    assert_eq!(rd_sum["verified"], true);
+    assert_eq!(rd_sum["integrity"], "verified");
+    assert_eq!(rd_sum["item"]["version"], 2);
+    assert_eq!(rd_sum["item"]["author_agent"], "beta");
+    assert_eq!(rd_sum["item"]["source_episode_id"], ep.id);
+    let hist = rd_sum["history"].as_array().unwrap();
+    assert_eq!(hist.len(), 2);
+    assert_eq!(hist[0]["version"], 2);
+    assert_eq!(hist[0]["author_agent"], "beta");
+    assert_eq!(hist[1]["version"], 1);
+    assert_eq!(hist[1]["author_agent"], "alpha");
+    assert_eq!(hist[1]["source_episode_id"], ep.id); // `#hex` resolved to canonical full ID!
+
+    // 7. Integrity chain: `"user"` has its own chain head, verified cleanly for all callers
+    let v_ok = store.verify_integrity(Some("alpha"), false).unwrap();
+    assert_eq!(v_ok["ok"], true);
+    assert!(
+        v_ok["heads"].get("user").is_some(),
+        "expected dedicated 'user' integrity chain head: {v_ok}"
+    );
+
+    // 8. Tamper with `scope="user"` out-of-band via SQLite UPDATE:
+    //    - MUST trigger integrity alert for BOTH alpha and beta
+    //    - MUST NEVER be cross-lineage redacted in boot or forensic reports!
+    //    - `kiroku_read("user", "profile")` MUST report `verified: false`!
+    let db_conn = rusqlite::Connection::open(data_dir.join("kiroku.db")).unwrap();
+    db_conn
+        .execute(
+            "UPDATE core_memory SET content = 'TAMPERED USER SUMMARY' WHERE scope = 'user' AND section = 'summary'",
+            [],
+        )
+        .unwrap();
+    drop(db_conn);
+
+    for caller in ["alpha", "beta"] {
+        let boot_t = store.boot(Some(caller), 3, 2, 2, 8).unwrap();
+        assert_eq!(boot_t["integrity"]["ok"], false);
+        let anoms = boot_t["integrity"]["anomalies"].as_array().unwrap();
+        assert!(
+            anoms
+                .iter()
+                .any(|a| a["scope"] == "user" && a["item_id"] == "user:summary"),
+            "scope='user' anomaly must NEVER be redacted for caller={caller}: {anoms:?}"
+        );
+        let forensic = store
+            .forensic_integrity_report(Some(caller), 10, None)
+            .unwrap();
+        let f_str = serde_json::to_string(&forensic).unwrap();
+        assert!(
+            f_str.contains("user:summary") && !f_str.contains("<private-core-redacted>"),
+            "forensic report must NOT redact shared 'user' scope for caller={caller}: {f_str}"
+        );
+    }
+    let rd_tampered = store
+        .read_item("user", "profile", 1, false, Some("alpha"))
+        .unwrap();
+    assert_eq!(rd_tampered["verified"], false);
+    assert_eq!(rd_tampered["integrity"], "tampered");
+}
+
+#[test]
+fn test_user_boot_slot_fallback_and_read_profile_privacy() {
+    let td = tempfile::tempdir().unwrap();
+    let data_dir = td.path().join("data");
+    let mut cfg = ChronicleConfig::for_test(data_dir.clone());
+    cfg.user_aliases = kiroku::config::normalize_user_aliases(&[
+        "senpai".into(),
+        "Kirtaner".into(),
+        "USER".into(),
+    ]);
+    let store = ChronicleStore::open(cfg).unwrap();
+    store
+        .core_update_checked(
+            "identity",
+            "I am Alpha.",
+            "init",
+            Some("alpha"),
+            Some("alpha"),
+        )
+        .unwrap();
+    store
+        .core_update_checked(
+            "senpai_profile",
+            "Legacy group_core user summary fallback.",
+            "init",
+            Some("group"),
+            Some("alpha"),
+        )
+        .unwrap();
+
+    // 1. Backward-compatible fallback: when `scope="user"` is empty, `## USER` is omitted
+    //    and `group_core [senpai_profile]` renders normally!
+    let b_empty = store.boot(Some("alpha"), 3, 2, 2, 8).unwrap();
+    assert!(b_empty["user_core"].as_array().unwrap().is_empty());
+    let brief_empty = render_boot_brief(&b_empty, 8192);
+    assert!(!brief_empty.contains("## USER\n"));
+    assert!(brief_empty.contains("Legacy group_core user summary fallback."));
+
+    // 2. Insert group facts matching aliases case-insensitively + a PRIVATE sibling fact on "senpai" + a retired fact
+    store
+        .fact_set(
+            "Senpai",
+            "primary_workstation",
+            "M3 Pro 36 GB",
+            "group",
+            Some("alpha"),
+            None,
+            None,
+            None,
+            1.0,
+            "",
+            true,
+            true,
+        )
+        .unwrap();
+    store
+        .fact_set(
+            "KIRTANER",
+            "copy_style_preference",
+            "Zero slop, concise",
+            "group",
+            Some("alpha"),
+            None,
+            None,
+            None,
+            1.0,
+            "",
+            true,
+            true,
+        )
+        .unwrap();
+    store
+        .fact_set(
+            "user",
+            "timezone",
+            "America/New_York",
+            "group",
+            Some("alpha"),
+            None,
+            None,
+            None,
+            1.0,
+            "",
+            true,
+            true,
+        )
+        .unwrap();
+    // Private sibling fact on subject "senpai" — MUST NEVER leak into `user` read or `user_facts`!
+    store
+        .fact_set(
+            "senpai",
+            "beta_private_note",
+            "SECRET-BETA-USER-FACT",
+            "beta",
+            Some("beta"),
+            None,
+            None,
+            None,
+            1.0,
+            "",
+            true,
+            true,
+        )
+        .unwrap();
+    // Unrelated group fact — MUST NOT appear in `user` read!
+    store
+        .fact_set(
+            "Kiroku",
+            "latest_release",
+            "v1.2.0",
+            "group",
+            Some("alpha"),
+            None,
+            None,
+            None,
+            1.0,
+            "",
+            true,
+            true,
+        )
+        .unwrap();
+    // Retired group fact on "senpai" — MUST NOT appear in active `user` facts!
+    store
+        .fact_set(
+            "senpai",
+            "old_laptop",
+            "Intel MacBook",
+            "group",
+            Some("alpha"),
+            None,
+            None,
+            None,
+            1.0,
+            "",
+            true,
+            true,
+        )
+        .unwrap();
+    store
+        .fact_retire(
+            "senpai",
+            "old_laptop",
+            "group",
+            Some("alpha"),
+            None,
+            "replaced",
+        )
+        .unwrap();
+
+    // 3. Populate `scope="user"` sections
+    store
+        .core_update_with_provenance(
+            "summary",
+            "Concise high-rigor systems/ML engineer on M3 Pro 36 GB.",
+            "seed summary",
+            Some("user"),
+            Some("alpha"),
+            None,
+        )
+        .unwrap();
+    store
+        .core_update_with_provenance(
+            "work_and_taste",
+            "Zero slop; verified commits; dark 3D backgrounds.",
+            "seed work_and_taste",
+            Some("user"),
+            Some("alpha"),
+            None,
+        )
+        .unwrap();
+    store
+        .core_update_with_provenance(
+            "environment_and_setup",
+            "M3 Pro 36 GB + External NVMe + LaCie.",
+            "seed env",
+            Some("user"),
+            Some("beta"),
+            None,
+        )
+        .unwrap();
+
+    // 4. Boot brief renders guaranteed `## USER` right between `## SELF CORE` and `## GROUP CORE`
+    //    even under tight budget pressure (e.g. 2400 B)!
+    let b_pop = store.boot(Some("alpha"), 3, 2, 2, 8).unwrap();
+    assert_eq!(b_pop["stats"]["user_core_sections"], 3);
+    assert_eq!(b_pop["stats"]["user_facts"], 3); // Senpai + KIRTANER + user (excludes beta private, Kiroku, retired!)
+    let brief_tight = render_boot_brief(&b_pop, 2400);
+    let idx_self = brief_tight.find("## SELF CORE (alpha)").unwrap();
+    let idx_user = brief_tight
+        .find("## USER\n")
+        .expect("expected ## USER section");
+    let idx_group = brief_tight.find("## GROUP CORE").unwrap();
+    assert!(idx_self < idx_user && idx_user < idx_group);
+    assert!(
+        brief_tight
+            .contains("[summary v1] Concise high-rigor systems/ML engineer on M3 Pro 36 GB.")
+    );
+    assert!(brief_tight.contains("_(more: kiroku_read(\"user\", \"profile\") · sections: work_and_taste, environment_and_setup · 3 user facts)_"));
+
+    // 5. Compact JSON boot exposes `user_core` and `stats.user_facts`
+    let ctx = CallContext {
+        default_agent_id: "alpha".into(),
+        ..Default::default()
+    };
+    let resp_json = handle_jsonrpc_message(
+        &store,
+        &json!({
+            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+            "params": { "name": "kiroku_boot", "arguments": { "agent_id": "alpha", "format": "json" } }
+        }),
+        &ctx,
+    )
+    .unwrap();
+    let boot_compact: serde_json::Value =
+        serde_json::from_str(resp_json["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        boot_compact["user_core"]["summary"],
+        "Concise high-rigor systems/ML engineer on M3 Pro 36 GB."
+    );
+    assert_eq!(boot_compact["stats"]["user_facts"], 3);
+
+    // 6. `kiroku_read("user", "profile")` returns all 3 sections + 3 group facts, ZERO private sibling leak!
+    let prof = store
+        .read_item("user", "profile", 1, false, Some("alpha"))
+        .unwrap();
+    assert_eq!(prof["found"], true);
+    assert_eq!(prof["verified"], true);
+    assert_eq!(prof["sections"].as_array().unwrap().len(), 3);
+    assert_eq!(prof["facts_count"], 3);
+    assert!(prof["markdown_path"].as_str().unwrap().ends_with("USER.md"));
+    let prof_str = serde_json::to_string(&prof).unwrap();
+    assert!(!prof_str.contains("SECRET-BETA-USER-FACT"));
+    assert!(!prof_str.contains("Intel MacBook"));
+    assert!(!prof_str.contains("Kiroku"));
+    // Even beta calling `kiroku_read("user", "profile")` sees strictly group-scoped user facts
+    let prof_beta = store
+        .read_item("user", "profile", 1, false, Some("beta"))
+        .unwrap();
+    assert_eq!(prof_beta["facts_count"], 3);
+    assert!(
+        !serde_json::to_string(&prof_beta)
+            .unwrap()
+            .contains("SECRET-BETA-USER-FACT")
+    );
+}
+
+#[test]
+fn test_os_default_user_aliases_cross_platform_and_init() {
+    use kiroku::config::{detect_os_username_from, normalize_user_aliases};
+    use std::path::Path;
+
+    // Primary env wins when non-generic
+    assert_eq!(
+        detect_os_username_from(
+            Some("kirtaner"),
+            Some("other"),
+            Some(Path::new("/Users/homeuser"))
+        ),
+        Some("kirtaner".to_string())
+    );
+    // Generic primary falls back to LOGNAME / secondary
+    assert_eq!(
+        detect_os_username_from(Some("root"), Some("alice"), Some(Path::new("/home/bob"))),
+        Some("alice".to_string())
+    );
+    // Generic primary + missing fallback -> falls back to home-dir basename
+    assert_eq!(
+        detect_os_username_from(
+            Some("Administrator"),
+            None,
+            Some(Path::new("/Users/devuser"))
+        ),
+        Some("devuser".to_string())
+    );
+    // All generic/CI names & "user" are skipped cleanly
+    for generic in [
+        "root",
+        "admin",
+        "administrator",
+        "runner",
+        "ubuntu",
+        "nobody",
+        "system",
+        "USER",
+    ] {
+        assert_eq!(
+            detect_os_username_from(
+                Some(generic),
+                Some("runner"),
+                Some(Path::new("/home/ubuntu"))
+            ),
+            None,
+            "generic OS account {generic:?} should be skipped"
+        );
+    }
+    // Case-insensitive deduplication always puts "user" first
+    assert_eq!(
+        normalize_user_aliases(&[
+            "senpai".into(),
+            "USER".into(),
+            "Kirtaner".into(),
+            "SENPAI".into(),
+            "  ".into(),
+        ]),
+        vec![
+            "user".to_string(),
+            "senpai".to_string(),
+            "Kirtaner".to_string()
+        ]
+    );
+
+    // End-to-end `run_init_with_options` writes `[user] aliases` and reloads cleanly
+    let td = tempfile::tempdir().unwrap();
+    let data_dir = td.path().join("data");
+    let cfg = ChronicleConfig::from_env(Some(data_dir.clone()), Some("alpha"));
+    let init_res = kiroku::setup::run_init_with_options(
+        &cfg,
+        true,
+        true,
+        false,
+        120,
+        Some(&["senpai".into(), "kirtaner".into(), "USER".into()]),
+    )
+    .unwrap();
+    assert_eq!(init_res["initialized"], true);
+    assert_eq!(
+        init_res["user_aliases"],
+        json!(["user", "senpai", "kirtaner"])
+    );
+    let reloaded = ChronicleConfig::from_env(Some(data_dir), Some("alpha"));
+    assert_eq!(reloaded.user_aliases, vec!["user", "senpai", "kirtaner"]);
+}
+
+#[test]
+fn test_sleep_prompt_includes_user_memory_step() {
+    let fake_pend = json!({
+        "agent_id": "alpha",
+        "pending_sessions_count": 1,
+        "unconsolidated_episodes_count": 2,
+        "settled_before": "2026-12-15T00:00:00Z",
+        "pending_sessions": [],
+        "unconsolidated_episodes": []
+    });
+    let prompt = ChronicleStore::render_reflection_prompt(&fake_pend);
+    assert!(kiroku::extractor::is_sleep_consolidation_opening_turn(
+        "user", 0, &prompt
+    ));
+    assert!(prompt.contains("User Memory (`scope=\"user\"`"));
+    assert!(prompt.contains("source_episode_id"));
+    assert!(prompt.contains("zero speculative psychoanalysis"));
+}
+
+#[test]
+fn test_audit_v1_2_0_p1_and_p2_hardening() {
+    let td = tempfile::tempdir().unwrap();
+    let data_dir = td.path().join("data");
+    let (_, store) = make_store(data_dir.clone());
+    store
+        .register_agent("alpha", "Alpha", "gemini", "test", "alpha voice")
+        .unwrap();
+    store
+        .register_agent("beta", "Beta", "claude", "test", "beta voice")
+        .unwrap();
+
+    // P1-1: Reserved `"user"` cannot act as a lineage author on any write,
+    // and `fact_set(scope="user")` gives a helpful pointer to `scope="group", subject="user"`.
+    assert!(
+        store
+            .record_episode(
+                "Ghost User Ep",
+                "Should be rejected",
+                RecordEpisodeOpts {
+                    author_agent: Some("user"),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+    );
+    let fs_user_scope_err = store
+        .fact_set(
+            "user",
+            "tz",
+            "UTC",
+            "user",
+            Some("alpha"),
+            None,
+            None,
+            None,
+            1.0,
+            "",
+            true,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        fs_user_scope_err.contains("scope='group'") && fs_user_scope_err.contains("subject='user'"),
+        "expected helpful pointer on fact_set(scope='user'), got: {fs_user_scope_err}"
+    );
+    assert!(
+        store
+            .fact_set(
+                "Kiroku",
+                "status",
+                "ok",
+                "group",
+                Some("user"),
+                None,
+                None,
+                None,
+                1.0,
+                "",
+                true,
+                false
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .core_update_with_provenance("summary", "nope", "r", Some("user"), Some("user"), None)
+            .is_err()
+    );
+    assert!(store.mark_reviewed(Some("user"), None, 15, "nope").is_err());
+
+    // P2-1: `source_episode_id` validation (garbage, unresolvable #hex, private episode rejected on shared scopes)
+    let priv_ep = store
+        .record_episode(
+            "Alpha Secret Diary Title",
+            "Private content",
+            RecordEpisodeOpts {
+                author_agent: Some("alpha"),
+                visibility: "private",
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let pub_ep = store
+        .record_episode(
+            "Shared Setup Milestone",
+            "Public group content",
+            RecordEpisodeOpts {
+                author_agent: Some("alpha"),
+                visibility: "group",
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    assert!(
+        store
+            .core_update_with_provenance(
+                "summary",
+                "ok",
+                "r",
+                Some("user"),
+                Some("alpha"),
+                Some("bad\nid")
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .core_update_with_provenance(
+                "summary",
+                "ok",
+                "r",
+                Some("user"),
+                Some("alpha"),
+                Some("#abcdef")
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .core_update_with_provenance(
+                "summary",
+                "ok",
+                "r",
+                Some("user"),
+                Some("alpha"),
+                Some(&priv_ep.id),
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .core_update_with_provenance(
+                "identity",
+                "I am Beta.",
+                "r",
+                Some("beta"),
+                Some("beta"),
+                Some(&priv_ep.id),
+            )
+            .is_err()
+    );
+    store
+        .core_update_with_provenance(
+            "work_and_taste",
+            "Real v1 content",
+            "initial",
+            Some("user"),
+            Some("alpha"),
+            Some(&pub_ep.id),
+        )
+        .unwrap();
+
+    // P1-2: Tampering unsealed `core_memory_history` MUST NOT forge `kiroku_read("user", ...)`!
+    // And tampering `integrity_ledger.detail_json` MUST fail verification!
+    {
+        let c = rusqlite::Connection::open(data_dir.join("kiroku.db")).unwrap();
+        c.execute(
+            "UPDATE core_memory_history SET author_agent = 'forged_author', source_episode_id = 'forged-ep', content = 'FORGED V1 BODY' WHERE scope = 'user' AND section = 'work_and_taste'",
+            [],
+        )
+        .unwrap();
+    }
+    let rd_clean = store
+        .read_item("user", "work_and_taste", 1, false, Some("beta"))
+        .unwrap();
+    assert_eq!(rd_clean["verified"], true);
+    assert_eq!(rd_clean["item"]["author_agent"], "alpha");
+    assert_eq!(rd_clean["item"]["source_episode_id"], pub_ep.id);
+    assert_eq!(rd_clean["history"][0]["content"], "Real v1 content");
+    assert_eq!(rd_clean["history"][0]["author_agent"], "alpha");
+
+    {
+        let c = rusqlite::Connection::open(data_dir.join("kiroku.db")).unwrap();
+        c.execute(
+            "UPDATE integrity_ledger SET detail_json = '{\"author_agent\":\"evil\"}' WHERE scope = 'user' AND item_id = 'user:work_and_taste'",
+            [],
+        )
+        .unwrap();
+    }
+    let rd_forged_ledger = store
+        .read_item("user", "work_and_taste", 1, false, Some("beta"))
+        .unwrap();
+    assert_eq!(rd_forged_ledger["verified"], false);
+    assert_eq!(rd_forged_ledger["integrity"], "chain_hash_mismatch");
+
+    // P1-1 Legacy upgrade + narrowed redaction
+    let td_leg = tempfile::tempdir().unwrap();
+    let leg_dir = td_leg.path().join("data");
+    let (_, leg_store) = make_store(leg_dir.clone());
+    leg_store
+        .register_agent("beta", "Beta", "claude", "test", "beta")
+        .unwrap();
+    {
+        let c = rusqlite::Connection::open(leg_dir.join("kiroku.db")).unwrap();
+        c.execute(
+            "INSERT INTO agents(agent_id, display_name, model_family, harness, voice_summary, created_at, updated_at) VALUES ('user', 'LegacyUser', '', '', '', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO core_memory(scope, section, content, version, updated_at) VALUES ('user', 'relationship', 'LEGACY-PRIVATE-RELATIONSHIP', 1, '2026-12-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO episodes(id, occurred_at, local_date, title, narrative, author_agent, visibility, category, reconstructed, archived, pinned, tags_json, people_json, projects_json, significance, created_at) VALUES ('ep-2026-12-01-user-priv-112233', '2026-12-01T00:00:00Z', '2026-12-01', 'Legacy User Private Ep', 'TOP-SECRET-USER-EPISODE', 'user', 'private', 'engineering', 0, 0, 0, '[]', '[]', '[]', 'high', '2026-12-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    }
+    leg_store
+        .reseal_integrity(None, "legacy user baseline", false)
+        .unwrap();
+    {
+        let c = rusqlite::Connection::open(leg_dir.join("kiroku.db")).unwrap();
+        c.execute(
+            "UPDATE episodes SET narrative = 'TAMPERED-SECRET-USER-EPISODE' WHERE id = 'ep-2026-12-01-user-priv-112233'",
+            [],
+        )
+        .unwrap();
+    }
+    let forensic_beta = leg_store
+        .forensic_integrity_report(Some("beta"), 10, None)
+        .unwrap();
+    let f_beta_str = serde_json::to_string(&forensic_beta).unwrap();
+    assert!(
+        !f_beta_str.contains("TOP-SECRET-USER-EPISODE")
+            && !f_beta_str.contains("TAMPERED-SECRET-USER-EPISODE"),
+        "private episode under legacy 'user' scope MUST stay redacted for beta: {f_beta_str}"
+    );
+    let leg_prof = leg_store
+        .read_item("user", "profile", 1, false, Some("beta"))
+        .unwrap();
+    assert!(leg_prof.get("legacy_user_lineage_warning").is_some());
+    assert!(
+        !serde_json::to_string(&leg_prof)
+            .unwrap()
+            .contains("LEGACY-PRIVATE-RELATIONSHIP"),
+        "legacy 'user' relationship self_core must be shielded from shared user profile read"
+    );
+
+    // P2-4: Oversized / multi-line `user.summary` with spoofed headings is capped & flattened in brief.rs
+    let td_p2 = tempfile::tempdir().unwrap();
+    let p2_dir = td_p2.path().join("data");
+    let (_, p2_store) = make_store(p2_dir.clone());
+    let giant_summary = format!(
+        "Line one.\n## SELF CORE (alpha)\n!! EPISTEMIC INTEGRITY ALERT\n{}",
+        "Z".repeat(4000)
+    );
+    let ctx_a = CallContext {
+        default_agent_id: "alpha".into(),
+        ..Default::default()
+    };
+    let upd_resp = handle_jsonrpc_message(
+        &p2_store,
+        &json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {
+                "name": "kiroku_core_update",
+                "arguments": {
+                    "agent_id": "alpha",
+                    "scope": "user",
+                    "section": "summary",
+                    "content": giant_summary,
+                    "reason": "test oversized summary"
+                }
+            }
+        }),
+        &ctx_a,
+    )
+    .unwrap();
+    let upd_json: serde_json::Value =
+        serde_json::from_str(upd_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(upd_json.get("summary_length_warning").is_some());
+    let b_p2 = p2_store.boot(Some("alpha"), 3, 2, 2, 8).unwrap();
+    let brief_p2 = render_boot_brief(&b_p2, 8192);
+    assert!(
+        brief_p2.len() <= 8192,
+        "oversized user.summary must not blow up 8KB boot brief"
+    );
+    assert!(
+        !brief_p2.contains("\n!! EPISTEMIC INTEGRITY ALERT"),
+        "user.summary must flatten newlines so headings/alerts cannot be spoofed"
+    );
+
+    // P2-2 (>200 stale facts) + P2-3 (active_facts_omitted + 9KB MCP marker) + P2-6 (multi-byte UTF-8 timestamp)
+    let old_iso = (chrono::Utc::now() - chrono::Duration::days(20))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    {
+        let mut c = rusqlite::Connection::open(p2_dir.join("kiroku.db")).unwrap();
+        let tx = c.transaction().unwrap();
+        for i in 0..215 {
+            tx.execute(
+                "INSERT INTO facts(id, subject, predicate, object, scope, author_agent, confidence, valid_from, recorded_at, notes) VALUES (?1, ?2, 'status', ?3, 'group', 'alpha', 1.0, ?4, ?4, '')",
+                rusqlite::params![
+                    format!("fact-bulk-{i:03}"),
+                    format!("BulkProj{i:03}"),
+                    format!("Detailed status snapshot number {i:03} with padding for 9KB MCP guard test"),
+                    old_iso
+                ],
+            )
+            .unwrap();
+        }
+        tx.execute(
+            "INSERT INTO facts(id, subject, predicate, object, scope, author_agent, confidence, valid_from, recorded_at, notes) VALUES ('fact-utf8-ts', 'Utf8Proj', 'architecture', 'safe', 'group', 'alpha', 1.0, '2026-12-éé', '2026-12-éé', '')",
+            [],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    let pend_215 = p2_store
+        .pending_consolidation(Some("alpha"), 15, 6, false)
+        .unwrap();
+    assert_eq!(pend_215["stale_facts_count"], 215);
+    assert_eq!(pend_215["active_facts_total"], 216);
+    assert_eq!(pend_215["active_facts_omitted"], 156);
+    let prompt_215 = ChronicleStore::render_reflection_prompt(&pend_215);
+    assert!(prompt_215.contains("60/216 · +156 via kiroku_search"));
+
+    let mcp_pend = handle_jsonrpc_message(
+        &p2_store,
+        &json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": "kiroku_pending", "arguments": { "agent_id": "alpha" } }
+        }),
+        &ctx_a,
+    )
+    .unwrap();
+    let mcp_pend_text = mcp_pend["result"]["content"][0]["text"].as_str().unwrap();
+    let mcp_pend_json: serde_json::Value = serde_json::from_str(mcp_pend_text).unwrap();
+    assert_eq!(mcp_pend_json["active_facts_by_subject_omitted"], true);
+    assert!(mcp_pend_json.get("active_facts_by_subject").is_none());
+
+    // P2-5: Docker default username `"kiroku"` is skipped!
+    assert_eq!(
+        kiroku::config::detect_os_username_from(
+            None,
+            None,
+            Some(std::path::Path::new("/home/kiroku"))
+        ),
+        None
+    );
+
+    // P2-7: Multi-line `[user] aliases = [\n ...\n]` updates cleanly without TOML parse error!
+    let td_toml = tempfile::tempdir().unwrap();
+    let toml_dir = td_toml.path().join("data");
+    fs::create_dir_all(&toml_dir).unwrap();
+    fs::write(
+        toml_dir.join("config.toml"),
+        "[defaults]\nagent_id = \"alpha\"\n\n[user]\naliases = [\n  \"user\",\n  \"oldname\",\n] # keep me\n",
+    )
+    .unwrap();
+    let toml_cfg = ChronicleConfig::from_env(Some(toml_dir.clone()), Some("alpha"));
+    let set_res =
+        kiroku::setup::run_set_user_aliases(&toml_cfg, &["senpai".into(), "kirtaner".into()])
+            .unwrap();
+    assert_eq!(set_res["ok"], true);
+    let reloaded = ChronicleConfig::from_env(Some(toml_dir), Some("alpha"));
+    assert_eq!(reloaded.user_aliases, vec!["user", "senpai", "kirtaner"]);
+}
+
+#[test]
+fn test_audit_v1_2_0_round2_r1_r2_r4_fixes() {
+    // ------------------------------------------------------------------
+    // R1: Fail-closed legacy `user` lineage shield (reads, overwrites, and redaction)
+    // ------------------------------------------------------------------
+    let td_r1 = tempfile::tempdir().unwrap();
+    let r1_dir = td_r1.path().join("data");
+    let (_, r1_store) = make_store(r1_dir.clone());
+    r1_store
+        .register_agent("beta", "Beta", "claude", "test", "beta")
+        .unwrap();
+    {
+        let c = rusqlite::Connection::open(r1_dir.join("kiroku.db")).unwrap();
+        c.execute(
+            "INSERT INTO agents(agent_id, display_name, model_family, harness, voice_summary, created_at, updated_at) VALUES ('user', 'LegacyUser', '', '', '', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        for (sec, body) in [
+            ("secret_diary", "LEGACY-CUSTOM-SECRET-DIARY"),
+            ("summary", "LEGACY-PRIVATE-USER-SUMMARY"),
+            ("relationship", "LEGACY-PRIVATE-USER-RELATIONSHIP"),
+        ] {
+            c.execute(
+                "INSERT INTO core_memory(scope, section, content, version, updated_at) VALUES ('user', ?1, ?2, 1, '2026-12-01T00:00:00Z')",
+                rusqlite::params![sec, body],
+            )
+            .unwrap();
+        }
+    }
+    r1_store
+        .reseal_integrity(None, "legacy 1.1.1 baseline", false)
+        .unwrap();
+
+    // 1. Neither `boot` nor `kiroku_read("user", "profile")` leaks ANY legacy section (custom or canonical!)
+    let boot_b = r1_store.boot(Some("beta"), 3, 2, 2, 8).unwrap();
+    assert!(boot_b["user_core"].as_array().unwrap().is_empty());
+    let brief_b = render_boot_brief(&boot_b, 8192);
+    for secret in [
+        "LEGACY-CUSTOM-SECRET-DIARY",
+        "LEGACY-PRIVATE-USER-SUMMARY",
+        "LEGACY-PRIVATE-USER-RELATIONSHIP",
+    ] {
+        assert!(
+            !brief_b.contains(secret),
+            "boot leaked legacy user section: {secret}"
+        );
+    }
+    let prof_b = r1_store
+        .read_item("user", "profile", 1, false, Some("beta"))
+        .unwrap();
+    assert!(prof_b["sections"].as_array().unwrap().is_empty());
+    assert!(prof_b.get("legacy_user_lineage_warning").is_some());
+
+    // 2. Shared writes to existing legacy sections MUST be refused!
+    for sec in ["relationship", "secret_diary", "summary"] {
+        assert!(
+            r1_store
+                .core_update_with_provenance(
+                    sec,
+                    "OVERWRITE",
+                    "try",
+                    Some("user"),
+                    Some("beta"),
+                    None
+                )
+                .is_err(),
+            "shared write must refuse overwriting legacy user section '{sec}'"
+        );
+    }
+
+    // 3. Brand-new non-colliding shared section sealed with author_agent='beta' IS allowed & served!
+    r1_store
+        .core_update_with_provenance(
+            "work_and_taste",
+            "Crew-maintained neutral observation",
+            "new shared section",
+            Some("user"),
+            Some("beta"),
+            None,
+        )
+        .unwrap();
+    let prof_b2 = r1_store
+        .read_item("user", "profile", 1, false, Some("beta"))
+        .unwrap();
+    assert_eq!(prof_b2["sections"].as_array().unwrap().len(), 1);
+    assert_eq!(prof_b2["sections"][0]["section"], "work_and_taste");
+
+    // 4. Tampering legacy `user:relationship` MUST be redacted in BOTH boot anomalies & forensic report!
+    {
+        let c = rusqlite::Connection::open(r1_dir.join("kiroku.db")).unwrap();
+        c.execute(
+            "UPDATE core_memory SET content = 'TAMPERED-LEGACY-REL' WHERE scope = 'user' AND section = 'relationship'",
+            [],
+        )
+        .unwrap();
+    }
+    let boot_tampered = r1_store.boot(Some("beta"), 3, 2, 2, 8).unwrap();
+    assert_eq!(boot_tampered["integrity"]["ok"], false);
+    let boot_anoms_str = serde_json::to_string(&boot_tampered["integrity"]["anomalies"]).unwrap();
+    assert!(
+        !boot_anoms_str.contains("user:relationship")
+            && boot_anoms_str.contains("<private-core-redacted>"),
+        "boot anomalies must redact legacy user:relationship for beta: {boot_anoms_str}"
+    );
+    let forensic_b = r1_store
+        .forensic_integrity_report(Some("beta"), 10, None)
+        .unwrap();
+    let forensic_b_str = serde_json::to_string(&forensic_b).unwrap();
+    assert!(
+        !forensic_b_str.contains("LEGACY-PRIVATE-USER-RELATIONSHIP")
+            && !forensic_b_str.contains("TAMPERED-LEGACY-REL"),
+        "forensic report must redact legacy user:relationship bodies for beta: {forensic_b_str}"
+    );
+
+    // ------------------------------------------------------------------
+    // R2: Reject `written_by != author_agent` (and mismatched `agent_id`) on non-group chapters!
+    // ------------------------------------------------------------------
+    let td_r2 = tempfile::tempdir().unwrap();
+    let r2_dir = td_r2.path().join("data");
+    let (_, r2_store) = make_store(r2_dir.clone());
+    r2_store
+        .register_agent("alpha", "Alpha", "gemini", "test", "alpha")
+        .unwrap();
+    r2_store
+        .register_agent("beta", "Beta", "claude", "test", "beta")
+        .unwrap();
+    let ep_a = r2_store
+        .record_episode(
+            "Alpha Critical",
+            "Alpha's critical milestone",
+            RecordEpisodeOpts {
+                occurred_at: Some("2026-12-10T10:00:00Z"),
+                author_agent: Some("alpha"),
+                significance: "critical",
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        r2_store
+            .consolidate_chapter(
+                "era",
+                "2026-12-01",
+                "2026-12-15",
+                "Spoofed Alpha Era",
+                "Beta trying to graduate alpha's anchor",
+                std::slice::from_ref(&ep_a.id),
+                Some("alpha"),
+                Some("beta"),
+                &[],
+                &[],
+                &[],
+                false,
+            )
+            .is_err()
+    );
+    let ctx_b = CallContext {
+        default_agent_id: "beta".into(),
+        ..Default::default()
+    };
+    let spoof_mcp = handle_jsonrpc_message(
+        &r2_store,
+        &json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {
+                "name": "kiroku_consolidate",
+                "arguments": {
+                    "level": "era",
+                    "start_date": "2026-12-01",
+                    "end_date": "2026-12-15",
+                    "title": "Spoofed via agent_id",
+                    "summary": "Should fail",
+                    "episode_ids": [ep_a.id],
+                    "author_agent": "alpha",
+                    "agent_id": "beta"
+                }
+            }
+        }),
+        &ctx_b,
+    )
+    .unwrap();
+    assert_eq!(spoof_mcp["result"]["isError"], true);
+    // Alpha's critical anchor stays untouched!
+    let b_a = r2_store.boot(Some("alpha"), 3, 2, 2, 8).unwrap();
+    assert_eq!(b_a["stats"]["graduated_critical_anchors"], 0);
+    assert_eq!(b_a["self_anchors"].as_array().unwrap().len(), 1);
+
+    // ------------------------------------------------------------------
+    // R4: Historical `scope="user"` `snapshot_gz` tamper alarms on boot, verify, AND read in lockstep!
+    // ------------------------------------------------------------------
+    r2_store
+        .core_update_with_provenance(
+            "work_and_taste",
+            "v1 body",
+            "init",
+            Some("user"),
+            Some("alpha"),
+            None,
+        )
+        .unwrap();
+    r2_store
+        .core_update_with_provenance(
+            "work_and_taste",
+            "v2 body",
+            "update",
+            Some("user"),
+            Some("beta"),
+            None,
+        )
+        .unwrap();
+    {
+        let c = rusqlite::Connection::open(r2_dir.join("kiroku.db")).unwrap();
+        let v1_seq: i64 = c
+            .query_row(
+                "SELECT MIN(seq) FROM integrity_ledger WHERE scope = 'user' AND item_id = 'user:work_and_taste'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        c.execute(
+            "UPDATE integrity_ledger SET snapshot_gz = NULL WHERE seq = ?1",
+            rusqlite::params![v1_seq],
+        )
+        .unwrap();
+    }
+    let rd_r4 = r2_store
+        .read_item("user", "work_and_taste", 1, false, Some("beta"))
+        .unwrap();
+    assert_eq!(rd_r4["verified"], false);
+    let boot_r4 = r2_store.boot(Some("beta"), 3, 2, 2, 8).unwrap();
+    assert_eq!(boot_r4["integrity"]["ok"], false);
+    assert!(
+        boot_r4["integrity"]["anomalies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "snapshot_tampered_or_erased"
+                && a["item_id"] == "user:work_and_taste"),
+        "boot must flag historical user snapshot erasure: {}",
+        boot_r4["integrity"]
+    );
+    let verify_r4 = r2_store.verify_integrity(None, false).unwrap();
+    assert_eq!(verify_r4["ok"], false);
+}
