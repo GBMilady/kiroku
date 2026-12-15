@@ -135,7 +135,7 @@ enum Commands {
         /// Apply directly to supported JSON config & permission files (Claude, Cursor, Antigravity, Gemini, OMP, Pi)
         #[arg(long)]
         apply: bool,
-        /// Emit Streamable HTTP (`2025-03-26`) & `--remote` bridge snippets instead of local stdio (optional URL/bind override)
+        /// Emit Streamable HTTP & `--remote` bridge snippets instead of local stdio (optional URL/bind override)
         #[arg(long, num_args = 0..=1, default_missing_value = "")]
         http: Option<String>,
     },
@@ -216,7 +216,7 @@ enum Commands {
 
     /// Run the shared background daemon (Unix socket on Unix, optional Streamable HTTP on all OSes + watcher/sleep loops)
     Daemon {
-        /// Enable MCP Streamable HTTP (`2025-03-26`) listener (optional bind address, default `[http] bind` / `127.0.0.1:47717`)
+        /// Enable MCP Streamable HTTP listener (optional bind address, default `[http] bind` / `127.0.0.1:47717`)
         #[arg(long, num_args = 0..=1, default_missing_value = "")]
         http: Option<String>,
     },

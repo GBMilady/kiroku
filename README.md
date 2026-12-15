@@ -246,7 +246,7 @@ Because Kiroku keys memory by **agent identity** rather than orchestrator, every
   1. **Native Windows (x86_64):** Full native shared-daemon support—`kiroku init` enables `[http]` on loopback (`127.0.0.1:47717`, auto-generated `0600` Bearer token) so every open Windows harness shares **one** background `kiroku daemon` (one SQLite WAL connection, one ONNX Runtime session, and one SIMD vector cache across all tabs, plus `[watcher]` + `[sleep]` + `[updates]` with zero console window). Falls back transparently to direct in-process SQLite WAL (`busy_timeout = 15s`) when `--standalone` / `KIROKU_NO_DAEMON=1` or `[http] enabled = false`.
   2. **WSL2:** Run the Linux x86_64 binary for the shared Unix-socket daemon inside WSL2.
   3. **Docker Desktop:** Run the container setup above.
-- **MCP Streamable HTTP (`2025-03-26`) — Remote / Tailscale & Zero-Shim Sharing:**
+- **MCP Streamable HTTP — Remote / Tailscale & Zero-Shim Sharing:**
   Start the daemon with an authenticated Streamable HTTP endpoint alongside (or instead of) the local Unix socket to share one Kiroku chronicle across machines over Tailscale / WireGuard / SSH / Docker—or connect native HTTP harnesses directly with zero per-session shim processes:
   ```bash
   # On the host storing your chronicle (auto-generates 0600 Bearer token at <data_dir>/.http_token):
@@ -296,7 +296,7 @@ Because Kiroku keys memory by **agent identity** rather than orchestrator, every
 - **`[updates]`**: passive 24h cached GitHub Releases check (never blocks MCP calls; disable via `KIROKU_NO_UPDATE_CHECK=1`)
 - **`[paths]`**: optional overrides or extra transcript directories (`t3_userdata_dir`, `antigravity_dirs`, `claude_projects_dir`, `opencode_db_path`, `codex_sessions_dir`, `grok_sessions_dir`, `cursor_dir`, `pi_omp_dirs`, `extra_transcript_dirs`)
 - **`[integrity]`**: optional `key_file` (or `KIROKU_INTEGRITY_KEY` / `KIROKU_INTEGRITY_KEY_FILE` stored outside `<data_dir>`) to upgrade the default SHA-256 tamper-evident hash chain to keyed **HMAC-SHA256**
-- **`[http]`**: optional MCP Streamable HTTP (`2025-03-26`) listener (`enabled`, `bind = "127.0.0.1:47717"`, `token_file`, `allowed_origins`) for remote/Tailscale sharing and Windows shared-daemon mode (`kiroku http-token [--rotate]`, `kiroku install-mcp --http`, `kiroku mcp --remote <url>`)
+- **`[http]`**: optional MCP Streamable HTTP listener (`enabled`, `bind = "127.0.0.1:47717"`, `token_file`, `allowed_origins`) for remote/Tailscale sharing and Windows shared-daemon mode (`kiroku http-token [--rotate]`, `kiroku install-mcp --http`, `kiroku mcp --remote <url>`)
 
 ---
 

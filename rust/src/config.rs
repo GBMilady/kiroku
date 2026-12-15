@@ -178,7 +178,7 @@ fn default_http_bind() -> String {
     DEFAULT_HTTP_BIND.to_string()
 }
 
-/// Optional MCP Streamable HTTP (`2025-03-26`) listener configuration for remote/Tailscale sharing
+/// Optional MCP Streamable HTTP listener configuration for remote/Tailscale sharing
 /// and Windows shared-daemon mode. Always requires Bearer token authentication.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HttpSection {
@@ -766,7 +766,7 @@ pub struct ChronicleConfig {
     pub integrity_key: Option<Vec<u8>>,
     /// Fail-closed error if an integrity key file was configured but could not be loaded.
     pub integrity_key_error: Option<String>,
-    /// Optional MCP Streamable HTTP (`2025-03-26`) transport settings.
+    /// Optional MCP Streamable HTTP transport settings.
     pub http: HttpSection,
     /// Optional Bearer token override from `KIROKU_HTTP_TOKEN` (otherwise loaded/generated at `http_token_path()`).
     pub http_token: Option<String>,

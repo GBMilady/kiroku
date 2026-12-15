@@ -282,7 +282,7 @@ check_interval_hours = 24
 repo = "GBMilady/kiroku"
 
 [http]
-# Optional MCP Streamable HTTP (2025-03-26) listener inside `kiroku daemon`:
+# Optional MCP Streamable HTTP listener inside `kiroku daemon`:
 # - Enables remote/multi-machine sharing (e.g. Tailscale/SSH/Docker) with mandatory Bearer auth
 # - Enables shared-daemon mode on Windows (1 shared ONNX session + 1 SQLite WAL connection across tabs)
 # Run `kiroku http-token` to view or rotate your auto-generated 0600 Bearer token.
@@ -941,7 +941,7 @@ fn ensure_json_permission_allow(settings_path: &Path, rule: &str) -> Result<bool
     Ok(false)
 }
 
-/// Generate ready-to-paste MCP Streamable HTTP (`2025-03-26`) AND stdio-to-HTTP bridge snippets
+/// Generate ready-to-paste MCP Streamable HTTP AND stdio-to-HTTP bridge snippets
 /// for remote/Tailscale sharing or Windows shared-daemon setups.
 pub fn run_install_mcp_http(
     config: &ChronicleConfig,
