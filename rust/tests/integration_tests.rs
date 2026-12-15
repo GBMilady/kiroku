@@ -8098,3 +8098,246 @@ fn test_audit_v1_2_0_round2_r1_r2_r4_fixes() {
     let verify_r4 = r2_store.verify_integrity(None, false).unwrap();
     assert_eq!(verify_r4["ok"], false);
 }
+
+#[test]
+fn test_streamable_http_mcp_transport_auth_security_and_bridge() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let td = tempfile::tempdir().unwrap();
+    let data_dir = td.path().join("data");
+    let (mut cfg, store) = make_store(data_dir.clone());
+    cfg.http.enabled = true;
+
+    // 1. Auto-generated Bearer token persisted at `<data_dir>/.http_token`, plus rotation
+    let tok1 = kiroku::http_mcp::load_or_create_http_token(&cfg).unwrap();
+    assert_eq!(tok1.len(), 64);
+    assert_eq!(
+        kiroku::http_mcp::load_or_create_http_token(&cfg).unwrap(),
+        tok1,
+        "load_or_create must reuse existing token"
+    );
+    let token = kiroku::http_mcp::rotate_http_token(&cfg).unwrap();
+    assert_eq!(token.len(), 64);
+    assert_ne!(token, tok1, "rotate_http_token must generate a new token");
+
+    // 2. Spin up live Streamable HTTP server on ephemeral loopback port
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let (addr, handle) = kiroku::http_mcp::start_http_mcp_server(
+        Arc::new(store),
+        "127.0.0.1:0",
+        token.clone(),
+        vec!["https://trusted.local".into()],
+        Arc::clone(&shutdown),
+    )
+    .unwrap();
+    let base = format!("http://{addr}");
+    let mcp_url = format!("{base}/mcp");
+
+    // 3. Public GET /health returns 200 OK without auth
+    assert!(kiroku::http_mcp::check_http_health(&base));
+
+    let http_agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(3))
+        .timeout_read(Duration::from_secs(10))
+        .build();
+
+    // 4. Missing Bearer token -> 401 Unauthorized
+    let no_auth = http_agent
+        .post(&mcp_url)
+        .set("Content-Type", "application/json")
+        .send_json(json!({"jsonrpc":"2.0","id":1,"method":"ping"}));
+    assert!(matches!(no_auth, Err(ureq::Error::Status(401, _))));
+
+    // 5. Wrong Bearer token -> 401 Unauthorized
+    let bad_auth = http_agent
+        .post(&mcp_url)
+        .set("Authorization", "Bearer wrong-token-0000000000000000")
+        .send_json(json!({"jsonrpc":"2.0","id":1,"method":"ping"}));
+    assert!(matches!(bad_auth, Err(ureq::Error::Status(401, _))));
+
+    // 6. Browser CSRF: untrusted Origin header -> 403 Forbidden (even with valid Bearer token!)
+    let bad_origin = http_agent
+        .post(&mcp_url)
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("Origin", "https://evil.example")
+        .send_json(json!({"jsonrpc":"2.0","id":1,"method":"ping"}));
+    assert!(matches!(bad_origin, Err(ureq::Error::Status(403, _))));
+
+    // 7. DNS-rebinding: spoofed Host header on loopback -> 403 Forbidden
+    {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let raw = format!(
+            "POST /mcp HTTP/1.1\r\nHost: evil.example:{}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            addr.port(),
+            body.len()
+        );
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut resp_str = String::new();
+        s.read_to_string(&mut resp_str).unwrap();
+        assert!(
+            resp_str.starts_with("HTTP/1.1 403 Forbidden"),
+            "spoofed Host on loopback must be 403 Forbidden: {resp_str}"
+        );
+    }
+
+    // 8. End-to-end Streamable HTTP client bridge: initialize -> notification (202) -> record -> boot!
+    let ctx = CallContext {
+        default_agent_id: "alice".into(),
+        thread_id: Some("http-thr-1".into()),
+        brief_budget: Some(16384),
+    };
+    let mut session_id: Option<String> = None;
+
+    let init_resp = kiroku::http_mcp::forward_jsonrpc_over_http(
+        &http_agent,
+        &mcp_url,
+        &token,
+        &ctx,
+        &mut session_id,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}
+        }),
+    )
+    .unwrap()
+    .expect("initialize must return JSON-RPC result");
+    assert_eq!(init_resp["id"], 1);
+    assert!(
+        session_id
+            .as_deref()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false),
+        "initialize must mint Mcp-Session-Id header"
+    );
+
+    // Notification -> 202 Accepted (returns Ok(None))
+    let notif_resp = kiroku::http_mcp::forward_jsonrpc_over_http(
+        &http_agent,
+        &mcp_url,
+        &token,
+        &ctx,
+        &mut session_id,
+        &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+    )
+    .unwrap();
+    assert!(notif_resp.is_none(), "notification must return 202 / None");
+
+    // Record episode over HTTP as `alice`, then boot over HTTP and verify identity + integrity=ok!
+    let rec_resp = kiroku::http_mcp::forward_jsonrpc_over_http(
+        &http_agent,
+        &mcp_url,
+        &token,
+        &ctx,
+        &mut session_id,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "kiroku_record",
+                "arguments": {
+                    "title": "Streamable HTTP milestone",
+                    "narrative": "Recorded cleanly over MCP Streamable HTTP.",
+                    "author_agent": "alice"
+                }
+            }
+        }),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(rec_resp["error"].is_null(), "record failed: {rec_resp}");
+
+    let boot_resp = kiroku::http_mcp::forward_jsonrpc_over_http(
+        &http_agent,
+        &mcp_url,
+        &token,
+        &ctx,
+        &mut session_id,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "kiroku_boot",
+                "arguments": {"agent_id": "alice", "format": "brief"}
+            }
+        }),
+    )
+    .unwrap()
+    .unwrap();
+    let brief_txt = boot_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        brief_txt.contains("caller=alice")
+            && brief_txt.contains("integrity=ok")
+            && brief_txt.contains("Streamable HTTP milestone"),
+        "HTTP boot brief mismatch: {brief_txt}"
+    );
+
+    // 9. JSON-RPC batch array over POST /mcp
+    let batch_resp: serde_json::Value = http_agent
+        .post(&mcp_url)
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("Mcp-Session-Id", session_id.as_deref().unwrap())
+        .send_json(json!([
+            {"jsonrpc": "2.0", "id": 10, "method": "ping"},
+            {"jsonrpc": "2.0", "id": 11, "method": "tools/list"}
+        ]))
+        .unwrap()
+        .into_json()
+        .unwrap();
+    let arr = batch_resp.as_array().expect("batch must return JSON array");
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["id"], 10);
+    assert_eq!(arr[1]["id"], 11);
+
+    // 10. GET /mcp with Accept: text/event-stream emits SSE ready comment
+    {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let raw = format!(
+            "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {token}\r\nAccept: text/event-stream\r\n\r\n",
+            addr.port()
+        );
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut buf = [0u8; 256];
+        let n = s.read(&mut buf).unwrap();
+        let head = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            head.contains("200 OK")
+                && head.contains("text/event-stream")
+                && head.contains(": kiroku-mcp-ready"),
+            "GET /mcp SSE mismatch: {head}"
+        );
+    }
+
+    // 11. DELETE /mcp closes session cleanly with 204 No Content
+    let del_resp = http_agent
+        .delete(&mcp_url)
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("Mcp-Session-Id", session_id.as_deref().unwrap())
+        .call()
+        .unwrap();
+    assert_eq!(del_resp.status(), 204);
+
+    // 12. `install-mcp --http` produces native Streamable HTTP + stdio bridge snippets without leaking token
+    cfg.http.bind = addr.to_string();
+    let inst = kiroku::setup::run_install_mcp_http(&cfg, "all", "alice", None).unwrap();
+    let inst_s = serde_json::to_string(&inst).unwrap();
+    assert!(inst_s.contains("streamable-http") && inst_s.contains("stdio-to-http-bridge"));
+    assert!(
+        !inst_s.contains(&token),
+        "install-mcp --http must NEVER echo the real secret token!"
+    );
+
+    // 13. Graceful shutdown
+    shutdown.store(true, Ordering::SeqCst);
+    handle.join().unwrap();
+}

@@ -332,7 +332,26 @@ mod platform {
         drop(restore_sh);
 
         // Background maintenance loops ([watcher], [updates], [sleep]) shared across Unix & Windows
-        super::spawn_background_workers(Arc::clone(&store), cfg_for_bg, &DAEMON_SHUTDOWN);
+        super::spawn_background_workers(Arc::clone(&store), cfg_for_bg.clone(), &DAEMON_SHUTDOWN);
+
+        // Optional MCP Streamable HTTP (`2025-03-26`) listener sharing the exact same ChronicleStore + ONNX session
+        let http_shutdown = Arc::new(AtomicBool::new(false));
+        let http_addr_path = cfg_for_bg.data_dir.join(".http_addr");
+        let http_handle = if cfg_for_bg.http.enabled {
+            let tok = crate::http_mcp::load_or_create_http_token(&cfg_for_bg)?;
+            let (bound, h) = crate::http_mcp::start_http_mcp_server(
+                Arc::clone(&store),
+                &cfg_for_bg.http.bind,
+                tok,
+                cfg_for_bg.http.allowed_origins.clone(),
+                Arc::clone(&http_shutdown),
+            )?;
+            let _ = fs::write(&http_addr_path, bound.to_string());
+            Some(h)
+        } else {
+            let _ = fs::remove_file(&http_addr_path);
+            None
+        };
 
         let my_sig = Arc::new(binary_build_signature_for_key(
             store.config.integrity_key.as_deref(),
@@ -373,7 +392,9 @@ mod platform {
             }
         }
 
-        // Stop accepting new connections immediately
+        // Stop accepting new connections immediately (both Unix socket and optional HTTP listener)
+        http_shutdown.store(true, Ordering::SeqCst);
+        let _ = fs::remove_file(&http_addr_path);
         drop(listener);
         let _ = fs::remove_file(&sock);
 
@@ -381,6 +402,9 @@ mod platform {
         let drain_deadline = Instant::now() + Duration::from_secs(3);
         while active_clients.load(Ordering::SeqCst) > 0 && Instant::now() < drain_deadline {
             thread::sleep(Duration::from_millis(10));
+        }
+        if let Some(h) = http_handle {
+            let _ = h.join();
         }
 
         let _ = fs::remove_file(&pid_path);
@@ -1134,7 +1158,27 @@ mod platform {
         drop(restore_sh);
 
         // Background maintenance loops ([watcher], [updates], [sleep]) shared identically with Unix
-        super::spawn_background_workers(Arc::clone(&store), cfg_for_bg, &DAEMON_SHUTDOWN);
+        super::spawn_background_workers(Arc::clone(&store), cfg_for_bg.clone(), &DAEMON_SHUTDOWN);
+
+        // Optional MCP Streamable HTTP (`2025-03-26`) listener — gives Windows a true shared daemon
+        // (1 SQLite WAL connection + 1 ONNX Runtime session + 1 SIMD vector cache across all tabs!)
+        let http_shutdown = Arc::new(AtomicBool::new(false));
+        let http_addr_path = cfg_for_bg.data_dir.join(".http_addr");
+        let http_handle = if cfg_for_bg.http.enabled {
+            let tok = crate::http_mcp::load_or_create_http_token(&cfg_for_bg)?;
+            let (bound, h) = crate::http_mcp::start_http_mcp_server(
+                Arc::clone(&store),
+                &cfg_for_bg.http.bind,
+                tok,
+                cfg_for_bg.http.allowed_origins.clone(),
+                Arc::clone(&http_shutdown),
+            )?;
+            let _ = fs::write(&http_addr_path, bound.to_string());
+            Some(h)
+        } else {
+            let _ = fs::remove_file(&http_addr_path);
+            None
+        };
 
         let mut last_hb = Instant::now();
         while !DAEMON_SHUTDOWN.load(Ordering::SeqCst) {
@@ -1149,6 +1193,11 @@ mod platform {
             thread::sleep(Duration::from_millis(200));
         }
 
+        http_shutdown.store(true, Ordering::SeqCst);
+        let _ = fs::remove_file(&http_addr_path);
+        if let Some(h) = http_handle {
+            let _ = h.join();
+        }
         let _ = fs::remove_file(&pid_path);
         let _ = fs::remove_file(&hb_path);
         let _ = fs::remove_file(&stop_path);
@@ -1220,6 +1269,10 @@ mod platform {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        if config.http.enabled {
+            cmd.env("KIROKU_HTTP_ENABLED", "1")
+                .env("KIROKU_HTTP_BIND", &config.http.bind);
+        }
 
         #[cfg(windows)]
         {
@@ -1250,10 +1303,29 @@ mod platform {
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
 
-        // Quietly auto-spawn the detached single-instance Windows watcher/sleep daemon when enabled,
-        // while keeping MCP calls directly in-process over SQLite WAL (zero socket overhead).
-        if !force_standalone && (config.watcher.enabled || config.sleep.enabled) {
+        // Quietly auto-spawn the detached single-instance Windows daemon when watcher, sleep, or HTTP is enabled.
+        if !force_standalone
+            && (config.watcher.enabled || config.sleep.enabled || config.http.enabled)
+        {
             let _ = maybe_spawn_background_daemon(&config);
+        }
+
+        // When `[http] enabled = true` on Windows, proxy MCP calls over loopback Streamable HTTP
+        // to the shared background daemon so all open harness tabs share ONE ONNX session + ONE vector slab!
+        if !force_standalone && config.http.enabled {
+            for _ in 0..80 {
+                if crate::http_mcp::check_http_health(&config.http.bind) {
+                    if let Some(tok) = crate::http_mcp::read_existing_http_token(&config) {
+                        return crate::http_mcp::run_mcp_http_bridge(
+                            &config,
+                            &config.http.bind,
+                            &tok,
+                        );
+                    }
+                    break;
+                }
+                thread::sleep(Duration::from_millis(125));
+            }
         }
 
         let ctx = CallContext {

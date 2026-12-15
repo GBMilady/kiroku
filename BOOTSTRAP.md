@@ -96,6 +96,7 @@ Confirm `"ok": true`, `"database.integrity_check": "ok"`, `"daemon.watcher_enabl
 - **`[boot]`**: `brief_budget_bytes = 8192` (safe universal default under Antigravity & Codex's measured `10 KiB` inline MCP cliff; `kiroku install-mcp` emits smart per-harness `KIROKU_BRIEF_BUDGET` defaults — `8192` for Antigravity/Codex, `16384` for Claude Code / OpenCode / Grok Build / Cursor / Pi, which auto-scales default recent episodes & facts to `6/4/4/16`). All default MCP calls (`boot`, `search`, `timeline`, `pending`, `agents`) emit compact responses safely under `10 KiB`.
 - **`[watcher]`**: enabled by default (`enabled = true`, `interval_secs = 120`, `embed_new_turns = true`) — tune `interval_secs` (down to `10s`) or override via `KIROKU_WATCHER_ENABLED`, `KIROKU_WATCHER_INTERVAL_SECS`, `KIROKU_WATCHER_EMBED`.
 - **`[paths]`**: optional overrides or extra transcript roots (`t3_userdata_dir`, `antigravity_dirs`, `claude_projects_dir`, `opencode_db_path`, `codex_sessions_dir`, `grok_sessions_dir`, `cursor_dir`, `pi_omp_dirs`, `extra_transcript_dirs`) if any harness stores logs in a non-default location on macOS, Linux, WSL2, Docker, or Windows.
+- **`[http]`**: optional MCP Streamable HTTP (`2025-03-26`) listener (`enabled`, `bind = "127.0.0.1:47717"`, `token_file`, `allowed_origins`)—enabled by default on native Windows for shared-daemon RAM savings, and opt-in on macOS/Linux/Docker (`kiroku daemon --http`, `kiroku http-token`, `kiroku install-mcp --http`, `kiroku mcp --remote <url>`) for Tailscale/remote sharing or zero-shim HTTP harnesses.
 
 ---
 

@@ -15,6 +15,7 @@ pub const DEFAULT_EMBEDDING_MODEL: &str = "BAAI/bge-small-en-v1.5";
 pub const DEFAULT_AGENT_ID: &str = "default";
 pub const GROUP_SCOPE: &str = "group";
 pub const USER_SCOPE: &str = "user";
+pub const DEFAULT_HTTP_BIND: &str = "127.0.0.1:47717";
 
 const GENERIC_OS_USERNAMES: &[&str] = &[
     "root",
@@ -169,6 +170,42 @@ pub struct FileConfig {
     pub paths: PathsSection,
     #[serde(default)]
     pub integrity: IntegritySection,
+    #[serde(default)]
+    pub http: HttpSection,
+}
+
+fn default_http_bind() -> String {
+    DEFAULT_HTTP_BIND.to_string()
+}
+
+/// Optional MCP Streamable HTTP (`2025-03-26`) listener configuration for remote/Tailscale sharing
+/// and Windows shared-daemon mode. Always requires Bearer token authentication.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HttpSection {
+    /// Enable the Streamable HTTP listener inside `kiroku daemon` (default: false; opt-in).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Bind address (default `"127.0.0.1:47717"`; set e.g. `"100.x.y.z:47717"` for Tailscale).
+    #[serde(default = "default_http_bind")]
+    pub bind: String,
+    /// Optional path to a `0600` Bearer token file; if unset, auto-generates `<data_dir>/.http_token`.
+    #[serde(default)]
+    pub token_file: Option<String>,
+    /// Optional explicit browser `Origin` allowlist (by default, browser `Origin` headers are rejected
+    /// to prevent localhost CSRF/DNS-rebinding; non-browser MCP clients omit `Origin`).
+    #[serde(default)]
+    pub allowed_origins: Vec<String>,
+}
+
+impl Default for HttpSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: default_http_bind(),
+            token_file: None,
+            allowed_origins: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -729,6 +766,10 @@ pub struct ChronicleConfig {
     pub integrity_key: Option<Vec<u8>>,
     /// Fail-closed error if an integrity key file was configured but could not be loaded.
     pub integrity_key_error: Option<String>,
+    /// Optional MCP Streamable HTTP (`2025-03-26`) transport settings.
+    pub http: HttpSection,
+    /// Optional Bearer token override from `KIROKU_HTTP_TOKEN` (otherwise loaded/generated at `http_token_path()`).
+    pub http_token: Option<String>,
 }
 
 impl ChronicleConfig {
@@ -948,6 +989,33 @@ impl ChronicleConfig {
         let (integrity_key, key_err) = load_integrity_key(&file_cfg.integrity, &resolved_data);
         let integrity_key_error = config_parse_error.or(key_err);
 
+        let mut http = file_cfg.http.clone();
+        if http.bind.trim().is_empty() {
+            http.bind = default_http_bind();
+        }
+        if let Some(v) = env_kiroku("HTTP_ENABLED") {
+            http.enabled =
+                v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes");
+        }
+        if let Some(v) = env_kiroku("HTTP_BIND")
+            && !v.trim().is_empty()
+        {
+            http.bind = v.trim().to_string();
+        }
+        if let Some(v) = env_kiroku("HTTP_TOKEN_FILE")
+            && !v.trim().is_empty()
+        {
+            http.token_file = Some(v.trim().to_string());
+        }
+        if let Some(v) = env_kiroku("HTTP_ALLOWED_ORIGINS") {
+            http.allowed_origins = v
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        let http_token = env_kiroku("HTTP_TOKEN").map(|s| s.trim().to_string());
+
         Self {
             data_dir: resolved_data,
             t3_userdata_dir,
@@ -979,6 +1047,8 @@ impl ChronicleConfig {
             updates,
             integrity_key,
             integrity_key_error,
+            http,
+            http_token,
         }
     }
 
@@ -1023,6 +1093,8 @@ impl ChronicleConfig {
             },
             integrity_key: None,
             integrity_key_error: None,
+            http: HttpSection::default(),
+            http_token: None,
         }
     }
 
@@ -1069,6 +1141,19 @@ impl ChronicleConfig {
 
     pub fn config_toml_path(&self) -> PathBuf {
         self.data_dir.join("config.toml")
+    }
+
+    pub fn http_token_path(&self) -> PathBuf {
+        if let Some(ref tf) = self.http.token_file
+            && !tf.trim().is_empty()
+        {
+            let expanded = expand_tilde(tf.trim());
+            if expanded.is_absolute() {
+                return expanded;
+            }
+            return self.data_dir.join(expanded);
+        }
+        self.data_dir.join(".http_token")
     }
 
     pub fn markdown_dir(&self) -> PathBuf {

@@ -194,6 +194,7 @@ pub fn write_default_config_toml_with_options(
     let tz = detect_local_timezone();
     let interval = watcher_interval_secs.max(10);
     let backend = if embed_new_turns { "onnx" } else { "none" };
+    let http_enabled = cfg!(windows);
     let effective_user_aliases = match user_aliases {
         Some(raw) => crate::config::normalize_user_aliases(raw),
         None => crate::config::default_user_aliases_for_host(),
@@ -279,6 +280,16 @@ timeout_secs = 300
 check_enabled = true
 check_interval_hours = 24
 repo = "GBMilady/kiroku"
+
+[http]
+# Optional MCP Streamable HTTP (2025-03-26) listener inside `kiroku daemon`:
+# - Enables remote/multi-machine sharing (e.g. Tailscale/SSH/Docker) with mandatory Bearer auth
+# - Enables shared-daemon mode on Windows (1 shared ONNX session + 1 SQLite WAL connection across tabs)
+# Run `kiroku http-token` to view or rotate your auto-generated 0600 Bearer token.
+enabled = {http_enabled}
+bind = "127.0.0.1:47717"
+# token_file = ""          # defaults to <data_dir>/.http_token (0600)
+# allowed_origins = []     # browser Origin headers are rejected by default (anti-CSRF)
 
 [paths]
 # Optional overrides or extra transcript roots when a harness stores data outside its default location
@@ -707,6 +718,18 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
             "sleep_interval_hours": config.sleep.interval_hours,
             "sleep_agents": config.sleep.agents.iter().map(|a| a.agent_id.clone()).collect::<Vec<_>>(),
             "sleep_last_state": read_sleep_state(config),
+            "http": {
+                "enabled": config.http.enabled,
+                "bind": config.http.bind,
+                "mcp_url": crate::http_mcp::normalize_mcp_url(&config.http.bind),
+                "alive": if config.http.enabled {
+                    crate::http_mcp::check_http_health(&config.http.bind)
+                } else {
+                    false
+                },
+                "token_configured": crate::http_mcp::read_existing_http_token(config).is_some(),
+                "token_file": config.http_token_path().to_string_lossy(),
+            },
         },
         "updates": cached_update.unwrap_or_else(|| json!({
             "check_enabled": config.updates.check_enabled,
@@ -916,6 +939,136 @@ fn ensure_json_permission_allow(settings_path: &Path, rule: &str) -> Result<bool
         return Ok(true);
     }
     Ok(false)
+}
+
+/// Generate ready-to-paste MCP Streamable HTTP (`2025-03-26`) AND stdio-to-HTTP bridge snippets
+/// for remote/Tailscale sharing or Windows shared-daemon setups.
+pub fn run_install_mcp_http(
+    config: &ChronicleConfig,
+    harness: &str,
+    agent_id: &str,
+    url_override: Option<&str>,
+) -> Result<Value> {
+    let bin = current_bin_path();
+    let raw_target = url_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&config.http.bind);
+    let base_mcp_url = crate::http_mcp::normalize_mcp_url(raw_target);
+    let token_path = config.http_token_path().to_string_lossy().to_string();
+    let target = harness.trim().to_lowercase();
+
+    let all_harnesses = [
+        "claude",
+        "codex",
+        "cursor",
+        "opencode",
+        "grok",
+        "antigravity",
+        "gemini",
+        "omp",
+        "pi",
+    ];
+    let selected: Vec<&str> = if target == "all" || target.is_empty() {
+        all_harnesses.to_vec()
+    } else if all_harnesses.contains(&target.as_str()) {
+        vec![
+            all_harnesses
+                .iter()
+                .copied()
+                .find(|&h| h == target)
+                .unwrap(),
+        ]
+    } else {
+        return Err(anyhow!(
+            "Unknown harness {harness:?}; expected one of: all, {}",
+            all_harnesses.join(", ")
+        ));
+    };
+
+    let mut out = serde_json::Map::new();
+    for h in selected {
+        let budget = if matches!(h, "antigravity" | "gemini" | "codex") {
+            8192usize
+        } else {
+            16384usize
+        };
+        let sep = if base_mcp_url.contains('?') { '&' } else { '?' };
+        let url_with_ctx = format!("{base_mcp_url}{sep}agent_id={agent_id}&budget={budget}");
+        let stdio_bridge = json!({
+            "command": bin,
+            "args": ["mcp", "--remote", base_mcp_url],
+            "env": {
+                "KIROKU_AGENT_ID": agent_id,
+                "KIROKU_BRIEF_BUDGET": budget.to_string(),
+                "KIROKU_REMOTE_TOKEN": "<YOUR_KIROKU_HTTP_TOKEN>",
+            }
+        });
+        let entry = match h {
+            "claude" => json!({
+                "transport": "streamable-http",
+                "native_http_cli": format!(
+                    "claude mcp add --transport http kiroku \"{url_with_ctx}\" --header \"Authorization: Bearer <YOUR_KIROKU_HTTP_TOKEN>\""
+                ),
+                "native_http_snippet": {
+                    "mcpServers": {
+                        "kiroku": {
+                            "type": "http",
+                            "url": url_with_ctx,
+                            "headers": {
+                                "Authorization": "Bearer <YOUR_KIROKU_HTTP_TOKEN>"
+                            }
+                        }
+                    }
+                },
+                "stdio_bridge_fallback": stdio_bridge,
+            }),
+            "cursor" | "antigravity" | "gemini" => json!({
+                "transport": "streamable-http",
+                "native_http_snippet": {
+                    "mcpServers": {
+                        "kiroku": {
+                            "url": url_with_ctx,
+                            "headers": {
+                                "Authorization": "Bearer <YOUR_KIROKU_HTTP_TOKEN>"
+                            }
+                        }
+                    }
+                },
+                "stdio_bridge_fallback": stdio_bridge,
+            }),
+            "opencode" => json!({
+                "transport": "streamable-http",
+                "native_http_snippet": {
+                    "mcp": {
+                        "kiroku": {
+                            "type": "remote",
+                            "url": url_with_ctx,
+                            "headers": {
+                                "Authorization": "Bearer <YOUR_KIROKU_HTTP_TOKEN>"
+                            }
+                        }
+                    }
+                },
+                "stdio_bridge_fallback": stdio_bridge,
+            }),
+            _ => json!({
+                "transport": "stdio-to-http-bridge",
+                "stdio_bridge_snippet": stdio_bridge,
+                "note": "Uses `kiroku mcp --remote` to speak standard MCP Streamable HTTP over Bearer-authenticated HTTP(S).",
+            }),
+        };
+        out.insert(h.to_string(), entry);
+    }
+
+    Ok(json!({
+        "mode": "streamable-http",
+        "mcp_url": base_mcp_url,
+        "agent_id": agent_id,
+        "token_file": token_path,
+        "token_hint": "Run `kiroku http-token` on the host running `kiroku daemon --http` to print (or `--rotate`) the Bearer token.",
+        "harnesses": Value::Object(out),
+    }))
 }
 
 /// Generate (and optionally `--apply`) MCP config snippets and zero-friction auto-allow rules for supported harnesses.

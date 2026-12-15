@@ -16,10 +16,14 @@ use kiroku::daemon::{run_daemon, run_mcp_stdio};
 use kiroku::extractor::{
     extract_all_harnesses_with_known, extract_antigravity_transcripts, import_generic_transcript,
 };
+use kiroku::http_mcp::{
+    load_or_create_http_token, normalize_mcp_url, read_existing_http_token, rotate_http_token,
+    run_mcp_http_bridge,
+};
 use kiroku::setup::{
     check_for_updates, emit_docker_sleep_host_helper, run_alias_list, run_alias_remove,
     run_alias_set, run_backfill_prepare_with_options, run_doctor, run_init_with_options,
-    run_install_mcp, run_set_default_agent, run_sleep_consolidation,
+    run_install_mcp, run_install_mcp_http, run_set_default_agent, run_sleep_consolidation,
 };
 use kiroku::storage::{ChronicleStore, SearchOpts, VALID_SCOPES};
 
@@ -125,12 +129,22 @@ enum Commands {
         /// Target harness: all | claude | codex | cursor | opencode | grok | antigravity | gemini | omp | pi
         #[arg(long, default_value = "all")]
         harness: String,
-        /// Lineage agent_id to set in KIROKU_AGENT_ID (defaults to configured default)
+        /// Agent identity to set in KIROKU_AGENT_ID (defaults to configured default)
         #[arg(long)]
         agent_id: Option<String>,
         /// Apply directly to supported JSON config & permission files (Claude, Cursor, Antigravity, Gemini, OMP, Pi)
         #[arg(long)]
         apply: bool,
+        /// Emit Streamable HTTP (`2025-03-26`) & `--remote` bridge snippets instead of local stdio (optional URL/bind override)
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        http: Option<String>,
+    },
+
+    /// Print or rotate the `0600` Bearer authentication token for `kiroku daemon --http`
+    HttpToken {
+        /// Generate and atomically write a brand-new 256-bit Bearer token (restart daemon to apply)
+        #[arg(long)]
+        rotate: bool,
     },
 
     /// Run native unattended first-person sleep consolidation for lineages configured under `[sleep]` in config.toml
@@ -186,16 +200,26 @@ enum Commands {
         embed: bool,
     },
 
-    /// Run stdio MCP server (connects to shared local daemon by default; <5 ms connect)
+    /// Run stdio MCP server (connects to shared local daemon by default; pass `--remote` for Streamable HTTP bridge)
     #[command(alias = "serve")]
     Mcp {
-        /// Run in standalone in-process mode without connecting to the shared Unix-socket daemon
+        /// Run in standalone in-process mode without connecting to the shared daemon
         #[arg(long)]
         standalone: bool,
+        /// Connect to a remote or local Kiroku Streamable HTTP daemon URL (e.g. `http://100.x.y.z:47717/mcp`; also `KIROKU_REMOTE_URL`)
+        #[arg(long)]
+        remote: Option<String>,
+        /// Bearer token for `--remote` (or set `KIROKU_REMOTE_TOKEN` / `KIROKU_HTTP_TOKEN` / local `.http_token`)
+        #[arg(long)]
+        token: Option<String>,
     },
 
-    /// Run the local background daemon (Unix-socket MCP server + watcher/sleep on Unix; background watcher/sleep service on Windows)
-    Daemon,
+    /// Run the shared background daemon (Unix socket on Unix, optional Streamable HTTP on all OSes + watcher/sleep loops)
+    Daemon {
+        /// Enable MCP Streamable HTTP (`2025-03-26`) listener (optional bind address, default `[http] bind` / `127.0.0.1:47717`)
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        http: Option<String>,
+    },
 
     /// Print Tier 1/2/3 boot snapshot
     Boot {
@@ -449,10 +473,37 @@ fn main() -> Result<()> {
             harness,
             agent_id,
             apply,
+            http,
         } => {
             let aid = agent_id.as_deref().unwrap_or(&cfg.default_agent_id);
-            let res = run_install_mcp(&cfg, &harness, aid, apply)?;
+            let res = if let Some(http_target) = http {
+                let ov = if http_target.trim().is_empty() {
+                    None
+                } else {
+                    Some(http_target.as_str())
+                };
+                run_install_mcp_http(&cfg, &harness, aid, ov)?
+            } else {
+                run_install_mcp(&cfg, &harness, aid, apply)?
+            };
             println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::HttpToken { rotate } => {
+            let tok = if rotate {
+                rotate_http_token(&cfg)?
+            } else {
+                load_or_create_http_token(&cfg)?
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "token": tok,
+                    "token_file": cfg.http_token_path().to_string_lossy(),
+                    "bind": cfg.http.bind,
+                    "mcp_url": normalize_mcp_url(&cfg.http.bind),
+                    "rotated": rotate,
+                }))?
+            );
         }
         Commands::Sleep {
             agent,
@@ -520,8 +571,39 @@ fn main() -> Result<()> {
                 }))?
             );
         }
-        Commands::Mcp { standalone } => run_mcp_stdio(cfg, standalone)?,
-        Commands::Daemon => run_daemon(cfg)?,
+        Commands::Mcp {
+            standalone,
+            remote,
+            token,
+        } => {
+            let remote_url = remote
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| env_kiroku("REMOTE_URL"));
+            if let Some(url) = remote_url {
+                let resolved_tok = token
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| env_kiroku("REMOTE_TOKEN"))
+                    .or_else(|| read_existing_http_token(&cfg))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Missing Bearer token for `--remote {url}`. Pass `--token <TOKEN>`, set KIROKU_REMOTE_TOKEN, or run `kiroku http-token` on the host."
+                        )
+                    })?;
+                run_mcp_http_bridge(&cfg, &url, &resolved_tok)?;
+            } else {
+                run_mcp_stdio(cfg, standalone)?;
+            }
+        }
+        Commands::Daemon { http } => {
+            let mut daemon_cfg = cfg;
+            if let Some(addr) = http {
+                daemon_cfg.http.enabled = true;
+                if !addr.trim().is_empty() {
+                    daemon_cfg.http.bind = addr.trim().to_string();
+                }
+            }
+            run_daemon(daemon_cfg)?;
+        }
         Commands::Boot {
             format,
             episodes,
