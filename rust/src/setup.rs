@@ -695,6 +695,18 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
     if let Some(ref key_err) = config.integrity_key_error {
         warnings.push(format!("Epistemic integrity key error: {key_err}"));
     }
+    let rr = &config.reranker;
+    let rerank_probe = if rr.enabled {
+        crate::reranker::probe(rr)
+    } else {
+        json!({"reachable": null, "error": null})
+    };
+    if rr.enabled && rerank_probe["reachable"] != json!(true) {
+        warnings.push(format!(
+            "Reranker is enabled but unreachable ({}); search falls back to RRF order.",
+            rerank_probe["error"].as_str().unwrap_or("unknown error")
+        ));
+    }
     if let Some(ref e) = epistemic_integrity_err {
         warnings.push(format!("Epistemic integrity verification errored: {e}"));
     }
@@ -746,6 +758,18 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
                 },
             ),
             "min_similarity_configured": config.embedding_min_similarity,
+        },
+        "reranker": {
+            "enabled": rr.enabled,
+            "backend": rr.backend,
+            "url": rr.url,
+            "model": rr.model,
+            "api_key_configured": rr.api_key.as_deref().is_some_and(|k| !k.trim().is_empty()),
+            "candidates": rr.candidates,
+            "max_doc_chars": rr.max_doc_chars,
+            "timeout_secs": rr.timeout_secs,
+            "reachable": rerank_probe["reachable"],
+            "error": rerank_probe["error"],
         },
         "daemon": {
             "alive": daemon_alive,

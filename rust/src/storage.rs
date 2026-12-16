@@ -4673,7 +4673,14 @@ impl ChronicleStore {
             })
             .collect();
         fused.sort_by(|a, b| b.0.total_cmp(&a.0));
-        fused.truncate(limit);
+        // Optional reranker: hydrate (and so visibility-filter) the top `candidates` instead of
+        // `limit`, rerank them, then cut to `limit` below.
+        let rerank_on = self.config.reranker.enabled && (mode == "hybrid" || mode == "semantic");
+        if rerank_on {
+            fused.truncate(limit.max(self.config.reranker.candidates));
+        } else {
+            fused.truncate(limit);
+        }
 
         // 4. Hydrate top-K hits & apply optional recency/salience boost (pinned & self_model exempt from decay)
         let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
@@ -4714,7 +4721,113 @@ impl ChronicleStore {
         if rw > 0.0 {
             hits.sort_by(|a, b| b.score.total_cmp(&a.score));
         }
+        if rerank_on && !hits.is_empty() {
+            // Only hits that survived hydrate_hit's visibility checks are ever sent out.
+            let docs = hits
+                .iter()
+                .map(|h| Self::rerank_document(&conn, h))
+                .collect::<Result<Vec<(String, String)>>>()?;
+            drop(conn);
+            Self::apply_rerank(&self.config.reranker, q, &mut hits, &docs);
+        }
+        hits.truncate(limit);
         Ok(hits)
+    }
+
+    /// Full text of a hydrated hit for the reranker (not the 280-char snippet) as
+    /// `(header, body)`; `crate::reranker` picks the query-relevant window of `body`.
+    fn rerank_document(conn: &Connection, hit: &SearchHit) -> Result<(String, String)> {
+        let id = hit.item_id.as_str();
+        let two =
+            |r: &Row<'_>| -> rusqlite::Result<(String, String)> { Ok((r.get(0)?, r.get(1)?)) };
+        let doc: Option<(String, String)> = match hit.item_type.as_str() {
+            "episode" => conn
+                .query_row(
+                    "SELECT title, narrative FROM episodes WHERE id = ?1",
+                    params![id],
+                    two,
+                )
+                .optional()?,
+            "chapter" => conn
+                .query_row(
+                    "SELECT title, summary FROM chapters WHERE id = ?1",
+                    params![id],
+                    two,
+                )
+                .optional()?,
+            "fact" => conn
+                .query_row(
+                    "SELECT subject, predicate, object, notes FROM facts WHERE id = ?1",
+                    params![id],
+                    |r| {
+                        let header =
+                            format!("{} {}", r.get::<_, String>(0)?, r.get::<_, String>(1)?);
+                        let object: String = r.get(2)?;
+                        let notes: String = r.get(3)?;
+                        Ok(if notes.is_empty() {
+                            (header, object)
+                        } else {
+                            (header, format!("{object}\n\n{notes}"))
+                        })
+                    },
+                )
+                .optional()?,
+            "raw_index" => conn
+                .query_row(
+                    "SELECT content FROM raw_index WHERE id = ?1",
+                    params![id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .map(|content| (hit.title.clone(), content)),
+            _ => None,
+        };
+        Ok(doc.unwrap_or_else(|| (hit.title.clone(), hit.snippet.clone())))
+    }
+
+    /// Reorders `hits` by reranker score (descending). Keeps the RRF score in `score` and
+    /// `metadata.rrf_score`, adds `metadata.rerank_score` and `metadata.rerank`
+    /// (`"applied"` | `"fallback"`). Any reranker error keeps the RRF order.
+    fn apply_rerank(
+        cfg: &crate::config::RerankerSection,
+        query: &str,
+        hits: &mut Vec<SearchHit>,
+        docs: &[(String, String)],
+    ) {
+        match crate::reranker::rerank(cfg, query, docs) {
+            Ok(scored) => {
+                let mut by_idx: Vec<Option<f64>> = vec![None; hits.len()];
+                for (idx, s) in scored {
+                    by_idx[idx] = Some(s);
+                }
+                let mut order: Vec<usize> = (0..hits.len()).collect();
+                // Scored hits first (by score desc); hits the server left out keep RRF order after them.
+                order.sort_by(|&a, &b| match (by_idx[a], by_idx[b]) {
+                    (Some(x), Some(y)) => y.total_cmp(&x),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => a.cmp(&b),
+                });
+                let mut taken: Vec<Option<SearchHit>> = hits.drain(..).map(Some).collect();
+                for i in order {
+                    if let Some(mut h) = taken[i].take() {
+                        h.metadata.insert("rrf_score".into(), json!(h.score));
+                        h.metadata.insert("rerank".into(), json!("applied"));
+                        if let Some(s) = by_idx[i] {
+                            h.metadata.insert("rerank_score".into(), json!(s));
+                        }
+                        hits.push(h);
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("[kiroku] WARNING: reranker failed, falling back to RRF order: {e}");
+                for h in hits.iter_mut() {
+                    h.metadata.insert("rrf_score".into(), json!(h.score));
+                    h.metadata.insert("rerank".into(), json!("fallback"));
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

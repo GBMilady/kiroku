@@ -172,6 +172,8 @@ pub struct FileConfig {
     pub integrity: IntegritySection,
     #[serde(default)]
     pub http: HttpSection,
+    #[serde(default)]
+    pub reranker: RerankerSection,
 }
 
 fn default_http_bind() -> String {
@@ -204,6 +206,66 @@ impl Default for HttpSection {
             bind: default_http_bind(),
             token_file: None,
             allowed_origins: Vec::new(),
+        }
+    }
+}
+
+/// Optional cross-encoder reranker applied to the top RRF candidates of hybrid/semantic search.
+/// Any reranker error or timeout falls back to the RRF order; search never fails because of it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RerankerSection {
+    /// Enable the reranker stage (default: false; opt-in).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Only `"http"` (a `/v1/rerank` endpoint: llama-server `--reranking`, TEI, Infinity, Jina) for now.
+    #[serde(default = "default_reranker_backend")]
+    pub backend: String,
+    /// Full endpoint URL, e.g. `"http://127.0.0.1:8080/v1/rerank"`.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Model name sent in the request body (gateways such as LiteLLM/Ollama route on it).
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Optional Bearer token (env override `KIROKU_RERANK_HTTP_KEY`).
+    #[serde(default)]
+    pub api_key: Option<String>,
+    /// How many top RRF candidates to rerank (default 50).
+    #[serde(default = "default_reranker_candidates")]
+    pub candidates: usize,
+    /// Per-document character cap on what is sent to the reranker (default 1500; CJK text is
+    /// ~1 token/char and llama.cpp rerankers reject query+document pairs over their ubatch).
+    /// Long items send their header plus the window of this size that best overlaps the query.
+    #[serde(default = "default_reranker_max_doc_chars")]
+    pub max_doc_chars: usize,
+    /// Whole-request timeout in seconds (default 20).
+    #[serde(default = "default_reranker_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+fn default_reranker_backend() -> String {
+    "http".to_string()
+}
+fn default_reranker_candidates() -> usize {
+    50
+}
+fn default_reranker_max_doc_chars() -> usize {
+    1500
+}
+fn default_reranker_timeout_secs() -> u64 {
+    20
+}
+
+impl Default for RerankerSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            backend: default_reranker_backend(),
+            url: None,
+            model: None,
+            api_key: None,
+            candidates: default_reranker_candidates(),
+            max_doc_chars: default_reranker_max_doc_chars(),
+            timeout_secs: default_reranker_timeout_secs(),
         }
     }
 }
@@ -800,6 +862,8 @@ pub struct ChronicleConfig {
     pub http: HttpSection,
     /// Optional Bearer token override from `KIROKU_HTTP_TOKEN` (otherwise loaded/generated at `http_token_path()`).
     pub http_token: Option<String>,
+    /// Optional reranker stage for hybrid/semantic search (disabled by default).
+    pub reranker: RerankerSection,
 }
 
 impl ChronicleConfig {
@@ -1055,6 +1119,39 @@ impl ChronicleConfig {
         }
         let http_token = env_kiroku("HTTP_TOKEN").map(|s| s.trim().to_string());
 
+        let mut reranker = file_cfg.reranker.clone();
+        if let Some(v) = env_kiroku("RERANK_ENABLED") {
+            reranker.enabled =
+                v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes");
+        }
+        if let Some(v) = env_kiroku("RERANK_BACKEND") {
+            reranker.backend = v.trim().to_lowercase();
+        }
+        if reranker.backend.trim().is_empty() {
+            reranker.backend = default_reranker_backend();
+        }
+        reranker.url = env_kiroku("RERANK_URL").or(reranker.url);
+        reranker.model = env_kiroku("RERANK_MODEL").or(reranker.model);
+        reranker.api_key = env_kiroku("RERANK_HTTP_KEY").or(reranker.api_key);
+        if let Some(v) = env_kiroku("RERANK_CANDIDATES")
+            && let Ok(n) = v.trim().parse::<usize>()
+        {
+            reranker.candidates = n;
+        }
+        if let Some(v) = env_kiroku("RERANK_MAX_DOC_CHARS")
+            && let Ok(n) = v.trim().parse::<usize>()
+        {
+            reranker.max_doc_chars = n;
+        }
+        if let Some(v) = env_kiroku("RERANK_TIMEOUT_SECS")
+            && let Ok(n) = v.trim().parse::<u64>()
+        {
+            reranker.timeout_secs = n;
+        }
+        reranker.candidates = reranker.candidates.clamp(1, 500);
+        reranker.max_doc_chars = reranker.max_doc_chars.max(64);
+        reranker.timeout_secs = reranker.timeout_secs.max(1);
+
         Self {
             data_dir: resolved_data,
             t3_userdata_dir,
@@ -1095,6 +1192,7 @@ impl ChronicleConfig {
             integrity_key_error,
             http,
             http_token,
+            reranker,
         }
     }
 
@@ -1148,6 +1246,7 @@ impl ChronicleConfig {
             integrity_key_error: None,
             http: HttpSection::default(),
             http_token: None,
+            reranker: RerankerSection::default(),
         }
     }
 
