@@ -144,13 +144,30 @@ fn workspace_label_from_path(raw_path: &str) -> String {
     if cleaned.is_empty() {
         return "unknown".to_string();
     }
-    let p = Path::new(cleaned);
-    let name = p
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(cleaned)
-        .to_string();
-    if cleaned.contains(".t3/scratch/") {
+    // Windows paths may appear in transcripts read on POSIX hosts, where
+    // `Path::file_name` does not split on `\`; split on both separators so
+    // `D:\\Proj` and `d:\\proj` label the same workspace (case is kept
+    // for display and folded only when comparing/grouping).
+    let is_windows = cleaned.contains('\\')
+        || (cleaned.len() >= 2
+            && cleaned.as_bytes()[0].is_ascii_alphabetic()
+            && cleaned.as_bytes()[1] == b':');
+    let name = if is_windows {
+        cleaned
+            .trim_end_matches(['\\', '/'])
+            .rsplit(['\\', '/'])
+            .next()
+            .filter(|n| !n.is_empty())
+            .unwrap_or(cleaned)
+            .to_string()
+    } else {
+        Path::new(cleaned)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(cleaned)
+            .to_string()
+    };
+    if cleaned.contains(".t3/scratch/") || cleaned.contains(r".t3\scratch\") {
         format!("scratch/{name}")
     } else {
         name
