@@ -95,7 +95,7 @@ Confirm `"ok": true`, `"database.integrity_check": "ok"`, `"daemon.watcher_enabl
 - **`[embedder]`**: switch `backend = "http"` and set `http_url` if using local Ollama or `llama-server`.
 - **`[boot]`**: `brief_budget_bytes = 8192` (safe universal default under Antigravity & Codex's measured `10 KiB` inline MCP cliff; `kiroku install-mcp` emits smart per-harness `KIROKU_BRIEF_BUDGET` defaults — `8192` for Antigravity/Codex, `16384` for Claude Code / OpenCode / Grok Build / Cursor / Pi, which auto-scales default recent episodes & facts to `6/4/4/16`). All default MCP calls (`boot`, `search`, `timeline`, `pending`, `agents`) emit compact responses safely under `10 KiB`.
 - **`[watcher]`**: enabled by default (`enabled = true`, `interval_secs = 120`, `embed_new_turns = true`) — tune `interval_secs` (down to `10s`) or override via `KIROKU_WATCHER_ENABLED`, `KIROKU_WATCHER_INTERVAL_SECS`, `KIROKU_WATCHER_EMBED`.
-- **`[paths]`**: optional overrides or extra transcript roots (`t3_userdata_dir`, `antigravity_dirs`, `claude_projects_dir`, `opencode_db_path`, `codex_sessions_dir`, `grok_sessions_dir`, `cursor_dir`, `pi_omp_dirs`, `extra_transcript_dirs`) if any harness stores logs in a non-default location on macOS, Linux, WSL2, Docker, or Windows.
+- **`[paths]`**: optional overrides or extra transcript roots (`t3_userdata_dir`, `antigravity_dirs`, `claude_projects_dir`, `opencode_db_path`, `hermes_state_db`, `hermes_sources`, `codex_sessions_dir`, `grok_sessions_dir`, `cursor_dir`, `pi_omp_dirs`, `extra_transcript_dirs`) if any harness stores logs in a non-default location on macOS, Linux, WSL2, Docker, or Windows.
 - **`[http]`**: optional MCP Streamable HTTP listener (`enabled`, `bind = "127.0.0.1:47717"`, `token_file`, `allowed_origins`)—enabled by default on native Windows for shared-daemon RAM savings, and opt-in on macOS/Linux/Docker (`kiroku daemon --http`, `kiroku http-token`, `kiroku install-mcp --http`, `kiroku mcp --remote <url>`) for Tailscale/remote sharing or zero-shim HTTP harnesses.
 
 ---
@@ -236,7 +236,7 @@ kiroku import /path/to/export.md --author <agent> --embed
 ```
 
 `backfill-prepare`:
-- Extracts local transcripts across Claude Code, Codex CLI, Grok Build (IDE & CLI / legacy Cursor), OpenCode, Pi / Oh My Pi (`omp`), Antigravity, T3 Code (`statev2.sqlite`, deduplicated), and `[paths] extra_transcript_dirs`.
+- Extracts local transcripts across Claude Code, Codex CLI, Grok Build (IDE & CLI / legacy Cursor), OpenCode, Hermes Agent (`~/.hermes/state.db`, read-only; local CLI/TUI/desktop sessions by default, `cron` and chat platforms only when `[paths] hermes_sources` opts them in), Pi / Oh My Pi (`omp`), Antigravity, T3 Code (`statev2.sqlite`, deduplicated), and `[paths] extra_transcript_dirs`.
 - Applies `[aliases]` and `[workspace_aliases]` before indexing cleaned turns into `raw_index` (FTS5 + embeddings if `--embed` is passed).
 - Writes per-agent digests (including both **opening and closing** turns of each session so conclusions aren't clipped) and ready-to-use self-authoring briefs to:
   `<data_dir>/extracted/backfill_prompts/<agent>_backfill.md`

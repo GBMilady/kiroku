@@ -334,6 +334,12 @@ pub struct PathsSection {
     pub claude_projects_dir: Option<String>,
     /// Optional override for OpenCode SQLite DB path.
     pub opencode_db_path: Option<String>,
+    /// Optional override for the Hermes Agent SQLite DB (default `~/.hermes/state.db`; opened read-only).
+    pub hermes_state_db: Option<String>,
+    /// Hermes `sessions.source` values to ingest (default: local interactive sources, see
+    /// `default_hermes_sources`; `["*"]` = all sources, `[]` = none). `cron` and messaging/bot sources
+    /// (`telegram`, `bot_room`, `webui`, `api_server`, ...) are skipped unless listed.
+    pub hermes_sources: Option<Vec<String>>,
     /// Optional override for Grok CLI sessions directory (default `~/.grok/sessions`).
     pub grok_sessions_dir: Option<String>,
     /// Optional override for Codex CLI sessions directory (default `~/.codex/sessions`).
@@ -680,6 +686,34 @@ pub fn default_opencode_db_path() -> PathBuf {
     }
 }
 
+/// Hermes `sessions.source` values ingested by default.
+///
+/// `source` records where a Hermes conversation came from. The default keeps only sessions the user
+/// drove locally on this machine (terminal, TUI, desktop/GUI apps, one-shot runs) plus their
+/// delegated `subagent` runs (still gated by `include_subagents`). Unattended `cron` jobs and every
+/// messaging/remote/bot surface (`telegram`, `bot_room`, `webui`, `api_server`, `community`, ...)
+/// may carry other people's messages, so they are opt-in via `[paths] hermes_sources`; any source
+/// not listed here is excluded too.
+pub fn default_hermes_sources() -> Vec<String> {
+    [
+        "local", "cli", "tui", "gui", "desktop", "oneshot", "subagent",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+fn normalize_hermes_sources(raw: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for s in raw {
+        let v = s.trim().to_lowercase();
+        if !v.is_empty() && !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    out
+}
+
 /// Default data directory:
 /// 1. `<exe_parent_parent>/data` if binary lives in `<root>/bin/kiroku` and `<root>/data` exists
 /// 2. `$XDG_DATA_HOME/kiroku` (Unix) / `%LOCALAPPDATA%\kiroku` (Windows) / `~/.local/share/kiroku`
@@ -740,6 +774,8 @@ pub struct ChronicleConfig {
     pub antigravity_dirs: Vec<PathBuf>,
     pub claude_projects_dir: PathBuf,
     pub opencode_db_path: PathBuf,
+    pub hermes_state_db: PathBuf,
+    pub hermes_sources: Vec<String>,
     pub grok_sessions_dir: PathBuf,
     pub codex_sessions_dir: PathBuf,
     pub cursor_dir: PathBuf,
@@ -970,6 +1006,17 @@ impl ChronicleConfig {
             .filter(|s| !s.trim().is_empty())
             .map(|s| expand_tilde(&s))
             .unwrap_or_else(default_opencode_db_path);
+        let hermes_state_db = env_kiroku("HERMES_STATE_DB")
+            .or(file_cfg.paths.hermes_state_db.clone())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| expand_tilde(&s))
+            .unwrap_or_else(|| home.join(".hermes").join("state.db"));
+        let hermes_sources = file_cfg
+            .paths
+            .hermes_sources
+            .as_ref()
+            .map(|v| normalize_hermes_sources(v))
+            .unwrap_or_else(default_hermes_sources);
         let grok_sessions_dir = env_kiroku("GROK_SESSIONS_DIR")
             .or(file_cfg.paths.grok_sessions_dir.clone())
             .filter(|s| !s.trim().is_empty())
@@ -1023,6 +1070,8 @@ impl ChronicleConfig {
             antigravity_dirs: ag_dirs,
             claude_projects_dir,
             opencode_db_path,
+            hermes_state_db,
+            hermes_sources,
             grok_sessions_dir,
             codex_sessions_dir,
             cursor_dir,
@@ -1061,6 +1110,8 @@ impl ChronicleConfig {
             antigravity_dirs: vec![data_dir.join("__no_ag__")],
             claude_projects_dir: data_dir.join("__no_cc__"),
             opencode_db_path: data_dir.join("__no_oc.db"),
+            hermes_state_db: data_dir.join("__no_hermes.db"),
+            hermes_sources: default_hermes_sources(),
             grok_sessions_dir: data_dir.join("__no_gk__"),
             codex_sessions_dir: data_dir.join("__no_cx__"),
             cursor_dir: data_dir.join("__no_cur__"),

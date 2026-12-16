@@ -298,6 +298,8 @@ bind = "127.0.0.1:47717"
 # antigravity_dirs = ["~/.gemini/antigravity-cli", "/custom/antigravity"]
 # claude_projects_dir = "~/.claude/projects"
 # opencode_db_path = "~/.local/share/opencode/opencode.db"
+# hermes_state_db = "~/.hermes/state.db"   # opened read-only; nothing else in ~/.hermes is read
+# hermes_sources = ["local", "cli", "tui", "gui", "desktop", "oneshot", "subagent"]  # add "cron" / chat platforms explicitly, or ["*"]
 # codex_sessions_dir = "~/.codex/sessions"
 # grok_sessions_dir = "~/.grok/sessions"
 # cursor_dir = "~/.config/Cursor/User"
@@ -738,6 +740,13 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
             "checked_at": null,
         })),
         "backups": backup_status_report(config),
+        "transcript_sources": {
+            "hermes": {
+                "state_db": config.hermes_state_db.to_string_lossy(),
+                "exists": config.hermes_state_db.is_file(),
+                "sources": config.hermes_sources,
+            },
+        },
         "warnings": warnings,
     }))
 }
