@@ -14,7 +14,11 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::config::{ChronicleConfig, GROUP_SCOPE, USER_SCOPE, normalize_agent_id};
-use crate::embedder::{Embedder, create_embedder, decode_vector_into, encode_vector};
+use crate::embedder::{
+    EmbedErrorKind, Embedder, MIN_CHUNK_CHARS, chunk_params, chunk_text, create_embedder,
+    decode_vector_into, embed_documents_isolated, embed_error_kind, embed_item_chunks,
+    encode_vector, min_similarity,
+};
 use crate::models::{
     AgentProfile, Chapter, CoreSection, EPISODE_CATEGORIES, Episode, Fact, RAW_THREAD_KINDS,
     RawTurn, SearchHit, perspective_for,
@@ -22,7 +26,7 @@ use crate::models::{
 
 /// Monotonic SQLite schema version (`PRAGMA user_version`).
 /// Increment ONLY when adding a new ordered, non-destructive entry to `apply_versioned_migrations`.
-pub const CURRENT_SCHEMA_VERSION: i64 = 2;
+pub const CURRENT_SCHEMA_VERSION: i64 = 3;
 
 pub const VALID_SCOPES: &[&str] = &["episodes", "chapters", "facts", "raw_index"];
 /// Advisory-only soft working-memory slot recommendation for active unarchived pinned episodes
@@ -42,6 +46,57 @@ const NEIGHBOR_MAX_CHARS: usize = 4000;
 pub fn is_volatile_predicate(predicate: &str) -> bool {
     let p = predicate.trim().to_ascii_lowercase();
     p == "status" || p.ends_with("_status") || p.starts_with("latest_") || p.starts_with("current_")
+}
+
+/// Canonical embedding header of an episode (repeated in every chunk; the narrative is the body).
+#[allow(clippy::too_many_arguments)]
+fn episode_embed_header(
+    local_date: &str,
+    author: &str,
+    category: &str,
+    title: &str,
+    projects: &[String],
+    people: &[String],
+    tags: &[String],
+) -> String {
+    format!(
+        "{local_date} | [{author}:{category}] {title}\nProjects: {} | People: {} | Tags: {}\n",
+        projects.join(", "),
+        people.join(", "),
+        tags.join(", ")
+    )
+}
+
+/// Canonical embedding header of a chapter (the summary is the body).
+fn chapter_embed_header(
+    level: &str,
+    author: &str,
+    start_date: &str,
+    end_date: &str,
+    title: &str,
+    tags: &[String],
+) -> String {
+    format!(
+        "{level} chapter [{author}] {start_date}..{end_date} | {title}\nTags: {}\n",
+        tags.join(", ")
+    )
+}
+
+/// Canonical embedding `(header, body)` of a fact.
+fn fact_embed_parts(
+    scope: &str,
+    subject: &str,
+    predicate: &str,
+    object: &str,
+    notes: &str,
+) -> (String, String) {
+    let notes = notes.trim();
+    let body = if notes.is_empty() {
+        object.to_string()
+    } else {
+        format!("{object} ({notes})")
+    };
+    (format!("[{scope}] {subject} {predicate} "), body)
 }
 
 /// Char-safe `YYYY-MM-DD` prefix extraction (never slices mid-UTF-8 codepoint).
@@ -237,11 +292,12 @@ CREATE TABLE IF NOT EXISTS consolidation_state (
 CREATE TABLE IF NOT EXISTS embeddings (
     item_type TEXT NOT NULL,
     item_id TEXT NOT NULL,
+    chunk_ix INTEGER NOT NULL DEFAULT 0,
     model TEXT NOT NULL,
     dims INTEGER NOT NULL,
     vector BLOB NOT NULL,
     updated_at TEXT NOT NULL,
-    PRIMARY KEY (item_type, item_id)
+    PRIMARY KEY (item_type, item_id, chunk_ix)
 );
 CREATE INDEX IF NOT EXISTS idx_embeddings_type_model ON embeddings(item_type, model);
 
@@ -569,6 +625,17 @@ enum ScopeMeta {
         thread_kind: String,
         weight: f32,
     },
+}
+
+/// Outcome of an `embed_missing_report` pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EmbedMissingReport {
+    /// Items that received vectors.
+    pub embedded: usize,
+    /// Items skipped because embedding them failed (left missing for a later pass).
+    pub failed: usize,
+    /// Chunk vectors stored for the embedded items.
+    pub chunks: usize,
 }
 
 struct CachedScopeSlab {
@@ -900,6 +967,41 @@ impl ChronicleStore {
                 integrity_key,
                 crate::integrity::AnchorReset::All,
             );
+        }
+
+        if from_ver < 3 {
+            // v3: multi-vector chunked embeddings. Rebuild `embeddings` with `chunk_ix` in the
+            // primary key; every existing single-vector row becomes chunk 0 (nothing is re-embedded).
+            let now = now_utc_iso();
+            let tx = conn.transaction()?;
+            let emb_cols = Self::table_columns(&tx, "embeddings")?;
+            if !emb_cols.contains("chunk_ix") {
+                tx.execute_batch(
+                    r#"
+                    ALTER TABLE embeddings RENAME TO embeddings_v2_single;
+                    CREATE TABLE embeddings (
+                        item_type TEXT NOT NULL,
+                        item_id TEXT NOT NULL,
+                        chunk_ix INTEGER NOT NULL DEFAULT 0,
+                        model TEXT NOT NULL,
+                        dims INTEGER NOT NULL,
+                        vector BLOB NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY (item_type, item_id, chunk_ix)
+                    );
+                    INSERT INTO embeddings(item_type, item_id, chunk_ix, model, dims, vector, updated_at)
+                        SELECT item_type, item_id, 0, model, dims, vector, updated_at FROM embeddings_v2_single;
+                    DROP TABLE embeddings_v2_single;
+                    CREATE INDEX IF NOT EXISTS idx_embeddings_type_model ON embeddings(item_type, model);
+                    "#,
+                )?;
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations(version, name, applied_at, kiroku_version, pre_migration_backup) VALUES (3, 'v3_chunked_embeddings', ?1, ?2, ?3)",
+                params![now, env!("CARGO_PKG_VERSION"), pre_backup_path],
+            )?;
+            tx.pragma_update(None, "user_version", 3i64)?;
+            tx.commit()?;
         }
 
         // Backward-compatible additive provenance columns on core_memory_history (v1.2.0):
@@ -2175,22 +2277,16 @@ impl ChronicleStore {
 
         // Pre-compute embedding outside DB lock if enabled
         let embed_vec = if opts.embed {
-            if let Some(emb) = &self.embedder {
-                let text = format!(
-                    "{} | [{}:{}] {}\nProjects: {} | People: {} | Tags: {}\n{}",
-                    ep.local_date,
-                    ep.author_agent,
-                    ep.category,
-                    ep.title,
-                    ep.projects.join(", "),
-                    ep.people.join(", "),
-                    ep.tags.join(", "),
-                    ep.narrative
-                );
-                Some((emb.model_name().to_string(), emb.embed_document(&text)?))
-            } else {
-                None
-            }
+            let header = episode_embed_header(
+                &ep.local_date,
+                &ep.author_agent,
+                &ep.category,
+                &ep.title,
+                &ep.projects,
+                &ep.people,
+                &ep.tags,
+            );
+            self.embed_item_live("episodes", &header, &ep.narrative)
         } else {
             None
         };
@@ -2274,8 +2370,8 @@ impl ChronicleStore {
                     ep.local_date,
                 ],
             )?;
-            if let Some((model, vec)) = embed_vec {
-                Self::upsert_embedding_conn(&tx, "episodes", &ep.id, &model, &vec)?;
+            if let Some((model, vecs)) = embed_vec {
+                Self::replace_embeddings_conn(&tx, "episodes", &ep.id, &model, &vecs)?;
             }
             crate::integrity::seal_episode_by_id(
                 &tx,
@@ -2468,21 +2564,15 @@ impl ChronicleStore {
         };
 
         let embed_vec = if embed {
-            if let Some(emb) = &self.embedder {
-                let text = format!(
-                    "{} chapter [{}] {}..{} | {}\nTags: {}\n{}",
-                    ch.level,
-                    ch.author_agent,
-                    ch.start_date,
-                    ch.end_date,
-                    ch.title,
-                    ch.tags.join(", "),
-                    ch.summary
-                );
-                Some((emb.model_name().to_string(), emb.embed_document(&text)?))
-            } else {
-                None
-            }
+            let header = chapter_embed_header(
+                &ch.level,
+                &ch.author_agent,
+                &ch.start_date,
+                &ch.end_date,
+                &ch.title,
+                &ch.tags,
+            );
+            self.embed_item_live("chapters", &header, &ch.summary)
         } else {
             None
         };
@@ -2610,8 +2700,8 @@ impl ChronicleStore {
                 "INSERT INTO chapters_fts(id, title, summary, tags, start_date, end_date) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![ch.id, ch.title, ch.summary, ch.tags.join(" "), ch.start_date, ch.end_date],
             )?;
-            if let Some((model, vec)) = embed_vec {
-                Self::upsert_embedding_conn(&tx, "chapters", &ch.id, &model, &vec)?;
+            if let Some((model, vecs)) = embed_vec {
+                Self::replace_embeddings_conn(&tx, "chapters", &ch.id, &model, &vecs)?;
             }
             if ch.author_agent != GROUP_SCOPE {
                 tx.execute(
@@ -2749,20 +2839,14 @@ impl ChronicleStore {
         };
 
         let embed_vec = if embed {
-            if let Some(emb) = &self.embedder {
-                let notes_part = if fact.notes.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", fact.notes)
-                };
-                let text = format!(
-                    "[{}] {} {} {}{}",
-                    fact.scope, fact.subject, fact.predicate, fact.object, notes_part
-                );
-                Some((emb.model_name().to_string(), emb.embed_document(&text)?))
-            } else {
-                None
-            }
+            let (header, body) = fact_embed_parts(
+                &fact.scope,
+                &fact.subject,
+                &fact.predicate,
+                &fact.object,
+                &fact.notes,
+            );
+            self.embed_item_live("facts", &header, &body)
         } else {
             None
         };
@@ -2905,8 +2989,8 @@ impl ChronicleStore {
                 "INSERT INTO facts_fts(id, subject, predicate, object, notes) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![fact.id, fact.subject, fact.predicate, fact.object, fact.notes],
             )?;
-            if let Some((ref model, ref vec)) = embed_vec {
-                Self::upsert_embedding_conn(&tx, "facts", &fact.id, model, vec)?;
+            if let Some((ref model, ref vecs)) = embed_vec {
+                Self::replace_embeddings_conn(&tx, "facts", &fact.id, model, vecs)?;
             }
 
             // Advisory 1: Sibling-predicate echo when inserting a brand-new active predicate on an
@@ -2951,14 +3035,15 @@ impl ChronicleStore {
             // `(subject, predicate)` when a local embedder is active (strictly privacy-scoped).
             // Best-effort only: never fails the write.
             let dup_hints: Vec<Value> = if fact.valid_to.is_none()
-                && let Some((ref model, ref new_vec)) = embed_vec
+                && let Some((ref model, ref new_vecs)) = embed_vec
+                && let Some(new_vec) = new_vecs.first()
             {
                 (|| -> Result<Vec<Value>> {
                     let mut dup_stmt = tx.prepare(
                         r#"
                         SELECT f.id, f.subject, f.predicate, f.scope, f.object, e.vector, e.dims
                         FROM facts f
-                        JOIN embeddings e ON e.item_type = 'facts' AND e.item_id = f.id
+                        JOIN embeddings e ON e.item_type = 'facts' AND e.item_id = f.id AND e.chunk_ix = 0
                         WHERE f.valid_to IS NULL
                           AND f.superseded_by IS NULL
                           AND lower(f.scope) IN ('group', lower(?1))
@@ -3265,34 +3350,55 @@ impl ChronicleStore {
     // ------------------------------------------------------------------
     // Raw Index & Embeddings
     // ------------------------------------------------------------------
-    fn upsert_embedding_conn(
+    /// Replace every stored chunk vector of one item with `vecs` (chunks `0..n`) under `model`.
+    fn replace_embeddings_conn(
         conn: &Connection,
         item_type: &str,
         item_id: &str,
         model: &str,
-        vec: &[f32],
+        vecs: &[Vec<f32>],
     ) -> Result<()> {
-        let blob = encode_vector(vec);
         conn.execute(
-            r#"
-            INSERT INTO embeddings(item_type, item_id, model, dims, vector, updated_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-            ON CONFLICT(item_type, item_id) DO UPDATE SET
-                model = excluded.model,
-                dims = excluded.dims,
-                vector = excluded.vector,
-                updated_at = excluded.updated_at
-            "#,
-            params![
+            "DELETE FROM embeddings WHERE item_type = ?1 AND item_id = ?2",
+            params![item_type, item_id],
+        )?;
+        let now = now_utc_iso();
+        let mut stmt = conn.prepare_cached(
+            "INSERT INTO embeddings(item_type, item_id, chunk_ix, model, dims, vector, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?;
+        for (ix, vec) in vecs.iter().enumerate() {
+            stmt.execute(params![
                 item_type,
                 item_id,
+                ix as i64,
                 model,
                 vec.len() as i64,
-                blob,
-                now_utc_iso()
-            ],
-        )?;
+                encode_vector(vec),
+                now
+            ])?;
+        }
         Ok(())
+    }
+
+    /// Embed one item's chunked canonical text on a live write path. Never fails the write: an
+    /// embedder error is reported and the item is left for `embed_missing` to retry later.
+    fn embed_item_live(
+        &self,
+        item_type: &str,
+        header: &str,
+        body: &str,
+    ) -> Option<(String, Vec<Vec<f32>>)> {
+        let emb = self.embedder.as_ref()?;
+        let (chunk_chars, overlap_chars) = chunk_params(&self.config);
+        match embed_item_chunks(emb.as_ref(), header, body, chunk_chars, overlap_chars) {
+            Ok(vecs) => Some((emb.model_name().to_string(), vecs)),
+            Err(e) => {
+                eprintln!(
+                    "[kiroku] WARNING: embedding {item_type} failed; stored without a vector (`kiroku embed-missing` retries): {e:#}"
+                );
+                None
+            }
+        }
     }
 
     /// Return all distinct non-`t3:` `conversation_id`s currently stored in `raw_index`,
@@ -3712,15 +3818,32 @@ impl ChronicleStore {
         Ok(json!({ "indexed": turns.len(), "changed": changed, "embedded": embedded }))
     }
 
+    /// Embed every item that has no vector under the active model; returns the number embedded.
+    /// Failing items are skipped with a warning (see `embed_missing_report`).
     pub fn embed_missing(&self, item_types: &[&str], batch_size: usize) -> Result<usize> {
+        Ok(self.embed_missing_report(item_types, batch_size)?.embedded)
+    }
+
+    /// Like `embed_missing`, reporting skipped items and stored chunk vectors. Items are split into
+    /// overlapping chunks; one bad input never aborts the pass: a failing batch is bisected down to
+    /// the offending item, an item rejected as too large is re-chunked at half the window, and an
+    /// item that still fails is skipped (left missing for the next pass). Only a fatal backend error
+    /// (unreachable server, vector-size mismatch, missing ONNX assets) stops the pass.
+    pub fn embed_missing_report(
+        &self,
+        item_types: &[&str],
+        batch_size: usize,
+    ) -> Result<EmbedMissingReport> {
+        let mut report = EmbedMissingReport::default();
         let Some(emb) = &self.embedder else {
-            return Ok(0);
+            return Ok(report);
         };
         let model_name = emb.model_name().to_string();
-        let mut total = 0usize;
+        let (chunk_chars, overlap_chars) = chunk_params(&self.config);
 
         for &itype in item_types {
-            let missing: Vec<(String, String)> = {
+            // (id, header, body): header is repeated in every chunk of the body.
+            let missing: Vec<(String, String, String)> = {
                 let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
                 match itype {
                     "episodes" => {
@@ -3732,23 +3855,39 @@ impl ChronicleStore {
                             .query_map(params![model_name], |r| {
                                 let id: String = r.get(0)?;
                                 let local_date: String = r.get(1)?;
-                                let author: String = r.get::<_, Option<String>>(2)?.unwrap_or_else(|| "default".to_string());
-                                let cat: String = r.get::<_, Option<String>>(3)?.unwrap_or_else(|| "engineering".to_string());
+                                let author: String = r
+                                    .get::<_, Option<String>>(2)?
+                                    .unwrap_or_else(|| "default".to_string());
+                                let cat: String = r
+                                    .get::<_, Option<String>>(3)?
+                                    .unwrap_or_else(|| "engineering".to_string());
                                 let title: String = r.get(4)?;
-                                let proj_s: String = r.get::<_, Option<String>>(5)?.unwrap_or_else(|| "[]".to_string());
-                                let ppl_s: String = r.get::<_, Option<String>>(6)?.unwrap_or_else(|| "[]".to_string());
-                                let tags_s: String = r.get::<_, Option<String>>(7)?.unwrap_or_else(|| "[]".to_string());
+                                let proj_s: String = r
+                                    .get::<_, Option<String>>(5)?
+                                    .unwrap_or_else(|| "[]".to_string());
+                                let ppl_s: String = r
+                                    .get::<_, Option<String>>(6)?
+                                    .unwrap_or_else(|| "[]".to_string());
+                                let tags_s: String = r
+                                    .get::<_, Option<String>>(7)?
+                                    .unwrap_or_else(|| "[]".to_string());
                                 let narr: String = r.get(8)?;
-                                let projs: Vec<String> = serde_json::from_str(&proj_s).unwrap_or_default();
-                                let ppl: Vec<String> = serde_json::from_str(&ppl_s).unwrap_or_default();
-                                let tags: Vec<String> = serde_json::from_str(&tags_s).unwrap_or_default();
-                                let text = format!(
-                                    "{local_date} | [{author}:{cat}] {title}\nProjects: {} | People: {} | Tags: {}\n{narr}",
-                                    projs.join(", "),
-                                    ppl.join(", "),
-                                    tags.join(", ")
+                                let projs: Vec<String> =
+                                    serde_json::from_str(&proj_s).unwrap_or_default();
+                                let ppl: Vec<String> =
+                                    serde_json::from_str(&ppl_s).unwrap_or_default();
+                                let tags: Vec<String> =
+                                    serde_json::from_str(&tags_s).unwrap_or_default();
+                                let header = episode_embed_header(
+                                    &local_date,
+                                    &author,
+                                    &cat,
+                                    &title,
+                                    &projs,
+                                    &ppl,
+                                    &tags,
                                 );
-                                Ok((id, text))
+                                Ok((id, header, narr))
                             })?
                             .collect::<std::result::Result<Vec<_>, _>>()?;
                         rows
@@ -3761,18 +3900,21 @@ impl ChronicleStore {
                             .query_map(params![model_name], |r| {
                                 let id: String = r.get(0)?;
                                 let lvl: String = r.get(1)?;
-                                let author: String = r.get::<_, Option<String>>(2)?.unwrap_or_else(|| "default".to_string());
+                                let author: String = r
+                                    .get::<_, Option<String>>(2)?
+                                    .unwrap_or_else(|| "default".to_string());
                                 let sd: String = r.get(3)?;
                                 let ed: String = r.get(4)?;
                                 let title: String = r.get(5)?;
-                                let tags_s: String = r.get::<_, Option<String>>(6)?.unwrap_or_else(|| "[]".to_string());
+                                let tags_s: String = r
+                                    .get::<_, Option<String>>(6)?
+                                    .unwrap_or_else(|| "[]".to_string());
                                 let summary: String = r.get(7)?;
-                                let tags: Vec<String> = serde_json::from_str(&tags_s).unwrap_or_default();
-                                let text = format!(
-                                    "{lvl} chapter [{author}] {sd}..{ed} | {title}\nTags: {}\n{summary}",
-                                    tags.join(", ")
-                                );
-                                Ok((id, text))
+                                let tags: Vec<String> =
+                                    serde_json::from_str(&tags_s).unwrap_or_default();
+                                let header =
+                                    chapter_embed_header(&lvl, &author, &sd, &ed, &title, &tags);
+                                Ok((id, header, summary))
                             })?
                             .collect::<std::result::Result<Vec<_>, _>>()?;
                         rows
@@ -3792,22 +3934,21 @@ impl ChronicleStore {
                                 let obj: String = r.get(4)?;
                                 let notes: String =
                                     r.get::<_, Option<String>>(5)?.unwrap_or_default();
-                                let np = if notes.trim().is_empty() {
-                                    String::new()
-                                } else {
-                                    format!(" ({})", notes.trim())
-                                };
-                                Ok((id, format!("[{scope}] {subj} {pred} {obj}{np}")))
+                                let (header, body) =
+                                    fact_embed_parts(&scope, &subj, &pred, &obj, &notes);
+                                Ok((id, header, body))
                             })?
                             .collect::<std::result::Result<Vec<_>, _>>()?;
                         rows
                     }
                     "raw_index" => {
                         let mut stmt = conn.prepare(
-                            "SELECT r.id, r.local_date || ' | ' || r.thread_title || ' (' || r.role || ')\n' || r.content FROM raw_index r LEFT JOIN embeddings em ON em.item_type='raw_index' AND em.item_id=r.id AND em.model=?1 WHERE em.item_id IS NULL",
+                            "SELECT r.id, r.local_date || ' | ' || r.thread_title || ' (' || r.role || ')\n', r.content FROM raw_index r LEFT JOIN embeddings em ON em.item_type='raw_index' AND em.item_id=r.id AND em.model=?1 WHERE em.item_id IS NULL",
                         )?;
                         let rows = stmt
-                            .query_map(params![model_name], |r| Ok((r.get(0)?, r.get(1)?)))?
+                            .query_map(params![model_name], |r| {
+                                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                            })?
                             .collect::<std::result::Result<Vec<_>, _>>()?;
                         rows
                     }
@@ -3817,39 +3958,61 @@ impl ChronicleStore {
             if missing.is_empty() {
                 continue;
             }
-            for chunk in missing.chunks(batch_size.max(1)) {
-                let texts: Vec<String> = chunk.iter().map(|(_, t)| t.clone()).collect();
-                let vecs = emb.embed_documents(&texts)?;
-                let now = now_utc_iso();
-                let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
-                let tx = conn.transaction()?;
-                {
-                    let mut stmt = tx.prepare(
-                        r#"
-                        INSERT INTO embeddings(item_type, item_id, model, dims, vector, updated_at)
-                        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                        ON CONFLICT(item_type, item_id) DO UPDATE SET
-                            model = excluded.model, dims = excluded.dims,
-                            vector = excluded.vector, updated_at = excluded.updated_at
-                        "#,
-                    )?;
-                    for ((id, _), vec) in chunk.iter().zip(vecs.iter()) {
-                        stmt.execute(params![
-                            itype,
-                            id,
-                            model_name,
-                            vec.len() as i64,
-                            encode_vector(vec),
-                            now
-                        ])?;
+            for batch in missing.chunks(batch_size.max(1)) {
+                let mut texts: Vec<String> = Vec::new();
+                let mut spans: Vec<usize> = Vec::with_capacity(batch.len());
+                for (_, header, body) in batch {
+                    let chunks = chunk_text(header, body, chunk_chars, overlap_chars);
+                    spans.push(chunks.len());
+                    texts.extend(chunks);
+                }
+                let mut results = embed_documents_isolated(emb.as_ref(), &texts)?.into_iter();
+                let mut ready: Vec<(&str, Vec<Vec<f32>>)> = Vec::with_capacity(batch.len());
+                for ((id, header, body), span) in batch.iter().zip(spans) {
+                    let item: Vec<Result<Vec<f32>>> = results.by_ref().take(span).collect();
+                    let too_large = item.iter().any(|r| {
+                        r.as_ref().err().and_then(embed_error_kind)
+                            == Some(EmbedErrorKind::TooLarge)
+                    });
+                    let outcome = if too_large && chunk_chars / 2 >= MIN_CHUNK_CHARS {
+                        embed_item_chunks(
+                            emb.as_ref(),
+                            header,
+                            body,
+                            chunk_chars / 2,
+                            overlap_chars / 2,
+                        )
+                    } else {
+                        item.into_iter().collect::<Result<Vec<_>>>()
+                    };
+                    match outcome {
+                        Ok(vecs) => ready.push((id.as_str(), vecs)),
+                        Err(e) if embed_error_kind(&e) == Some(EmbedErrorKind::Fatal) => {
+                            return Err(e);
+                        }
+                        Err(e) => {
+                            report.failed += 1;
+                            eprintln!(
+                                "[kiroku] WARNING: skipping {itype} {id}: embedding failed ({e:#}); continuing with the rest"
+                            );
+                        }
                     }
                 }
+                if ready.is_empty() {
+                    continue;
+                }
+                let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+                let tx = conn.transaction()?;
+                for (id, vecs) in &ready {
+                    Self::replace_embeddings_conn(&tx, itype, id, &model_name, vecs)?;
+                    report.chunks += vecs.len();
+                }
                 tx.commit()?;
-                total += chunk.len();
+                report.embedded += ready.len();
             }
             self.invalidate_vec_cache(itype);
         }
-        Ok(total)
+        Ok(report)
     }
 
     fn invalidate_vec_cache(&self, scope: &str) {
@@ -4801,11 +4964,7 @@ impl ChronicleStore {
             _ => return Ok(Vec::new()),
         };
 
-        let min_sim: f32 = if model_name.starts_with("hash-") {
-            0.05
-        } else {
-            0.62
-        };
+        let min_sim = min_similarity(&self.config, model_name);
 
         // Tight auto-vectorized SIMD dot product loop with inline zero-alloc filter!
         let mut scored: Vec<(usize, f32)> = Vec::new();
@@ -4957,6 +5116,16 @@ impl ChronicleStore {
             }
             let sim = dot * weight;
             if sim >= min_sim {
+                // Chunks of one item are adjacent slab rows (loaded ORDER BY item_id, chunk_ix):
+                // score each item by its best chunk so it appears once.
+                if let Some(last) = scored.last_mut()
+                    && slab.ids[last.0] == slab.ids[i]
+                {
+                    if sim > last.1 {
+                        *last = (i, sim);
+                    }
+                    continue;
+                }
                 scored.push((i, sim));
             }
         }
@@ -4987,7 +5156,7 @@ impl ChronicleStore {
         match scope {
             "episodes" => {
                 let mut stmt = conn.prepare(
-                    "SELECT em.item_id, em.dims, em.vector, e.author_agent, e.visibility, e.category, e.local_date, e.archived FROM embeddings em JOIN episodes e ON e.id = em.item_id WHERE em.item_type = 'episodes' AND em.model = ?1",
+                    "SELECT em.item_id, em.dims, em.vector, e.author_agent, e.visibility, e.category, e.local_date, e.archived FROM embeddings em JOIN episodes e ON e.id = em.item_id WHERE em.item_type = 'episodes' AND em.model = ?1 ORDER BY em.item_id, em.chunk_ix",
                 )?;
                 let mut rows = stmt.query(params![model_name])?;
                 while let Some(r) = rows.next()? {
@@ -5017,7 +5186,7 @@ impl ChronicleStore {
             }
             "chapters" => {
                 let mut stmt = conn.prepare(
-                    "SELECT em.item_id, em.dims, em.vector, c.author_agent, c.start_date, c.end_date, c.archived FROM embeddings em JOIN chapters c ON c.id = em.item_id WHERE em.item_type = 'chapters' AND em.model = ?1",
+                    "SELECT em.item_id, em.dims, em.vector, c.author_agent, c.start_date, c.end_date, c.archived FROM embeddings em JOIN chapters c ON c.id = em.item_id WHERE em.item_type = 'chapters' AND em.model = ?1 ORDER BY em.item_id, em.chunk_ix",
                 )?;
                 let mut rows = stmt.query(params![model_name])?;
                 while let Some(r) = rows.next()? {
@@ -5042,7 +5211,7 @@ impl ChronicleStore {
             }
             "facts" => {
                 let mut stmt = conn.prepare(
-                    "SELECT em.item_id, em.dims, em.vector, f.scope, f.author_agent, f.valid_from, f.valid_to, f.superseded_by FROM embeddings em JOIN facts f ON f.id = em.item_id WHERE em.item_type = 'facts' AND em.model = ?1",
+                    "SELECT em.item_id, em.dims, em.vector, f.scope, f.author_agent, f.valid_from, f.valid_to, f.superseded_by FROM embeddings em JOIN facts f ON f.id = em.item_id WHERE em.item_type = 'facts' AND em.model = ?1 ORDER BY em.item_id, em.chunk_ix",
                 )?;
                 let mut rows = stmt.query(params![model_name])?;
                 while let Some(r) = rows.next()? {
@@ -5070,7 +5239,7 @@ impl ChronicleStore {
             }
             "raw_index" => {
                 let mut stmt = conn.prepare(
-                    "SELECT em.item_id, em.dims, em.vector, r.author_agent, r.local_date, r.char_count, r.thread_kind FROM embeddings em JOIN raw_index r ON r.id = em.item_id WHERE em.item_type = 'raw_index' AND em.model = ?1",
+                    "SELECT em.item_id, em.dims, em.vector, r.author_agent, r.local_date, r.char_count, r.thread_kind FROM embeddings em JOIN raw_index r ON r.id = em.item_id WHERE em.item_type = 'raw_index' AND em.model = ?1 ORDER BY em.item_id, em.chunk_ix",
                 )?;
                 let mut rows = stmt.query(params![model_name])?;
                 while let Some(r) = rows.next()? {
@@ -6209,22 +6378,24 @@ impl ChronicleStore {
 
             // Compute & persist updated document embedding outside the read-modify-write lock
             if opts.embed
-                && let Some(emb) = &self.embedder
+                && let Some((model, vecs)) = self.embed_item_live(
+                    "episodes",
+                    &episode_embed_header(
+                        &ep.local_date,
+                        &ep.author_agent,
+                        &ep.category,
+                        &ep.title,
+                        &ep.projects,
+                        &ep.people,
+                        &ep.tags,
+                    ),
+                    &ep.narrative,
+                )
             {
-                let text = format!(
-                    "{} | [{}:{}] {}\nProjects: {} | People: {} | Tags: {}\n{}",
-                    ep.local_date,
-                    ep.author_agent,
-                    ep.category,
-                    ep.title,
-                    ep.projects.join(", "),
-                    ep.people.join(", "),
-                    ep.tags.join(", "),
-                    ep.narrative
-                );
-                let vec = emb.embed_document(&text)?;
                 let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
-                Self::upsert_embedding_conn(&conn, "episodes", &ep.id, emb.model_name(), &vec)?;
+                let tx = conn.unchecked_transaction()?;
+                Self::replace_embeddings_conn(&tx, "episodes", &ep.id, &model, &vecs)?;
+                tx.commit()?;
             }
             self.invalidate_vec_cache("episodes");
             self.write_episode_markdown(&ep)?;
@@ -6349,21 +6520,23 @@ impl ChronicleStore {
         };
 
         if opts.embed
-            && let Some(emb) = &self.embedder
+            && let Some((model, vecs)) = self.embed_item_live(
+                "chapters",
+                &chapter_embed_header(
+                    &ch.level,
+                    &ch.author_agent,
+                    &ch.start_date,
+                    &ch.end_date,
+                    &ch.title,
+                    &ch.tags,
+                ),
+                &ch.summary,
+            )
         {
-            let text = format!(
-                "{} chapter [{}] {}..{} | {}\nTags: {}\n{}",
-                ch.level,
-                ch.author_agent,
-                ch.start_date,
-                ch.end_date,
-                ch.title,
-                ch.tags.join(", "),
-                ch.summary
-            );
-            let vec = emb.embed_document(&text)?;
             let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
-            Self::upsert_embedding_conn(&conn, "chapters", &ch.id, emb.model_name(), &vec)?;
+            let tx = conn.unchecked_transaction()?;
+            Self::replace_embeddings_conn(&tx, "chapters", &ch.id, &model, &vecs)?;
+            tx.commit()?;
         }
         self.invalidate_vec_cache("chapters");
         self.write_chapter_markdown(&ch)?;

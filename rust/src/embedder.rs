@@ -2,12 +2,18 @@
 //! - `OnnxBgeEmbedder`: native zero-cloud ONNX `bge-small-en-v1.5` (`ort` + `tokenizers`) with graceful FTS-only degradation
 //! - `HttpOpenAiEmbedder`: optional local OpenAI-compatible HTTP endpoint (`llama-server`, Ollama, LM Studio)
 //! - `HashEmbedder`: deterministic zero-dependency SHA-256 n-gram embedder (for unit tests)
+//!
+//! Long items are embedded as several overlapping chunks (`chunk_text`), each repeating the item's
+//! short header; search scores an item by its best chunk.
 
-use std::path::PathBuf;
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::Tensor;
@@ -17,6 +23,274 @@ use sha2::{Digest, Sha256};
 use tokenizers::{PaddingParams, PaddingStrategy, Tokenizer, TruncationParams};
 
 use crate::config::ChronicleConfig;
+
+/// Retrieval instruction the English BGE v1.5 models expect on queries (never on documents).
+pub const BGE_EN_QUERY_PREFIX: &str = "Represent this sentence for searching relevant passages: ";
+/// Default chunk window for every backend. It fits the built-in 512-token ONNX model, and larger
+/// windows dilute matches on long-context HTTP models too (bge-m3 needle cosine: 0.588 at 600
+/// chars, 0.565 at 1500, 0.522 at 4000).
+pub const DEFAULT_CHUNK_CHARS: usize = 1500;
+/// Floor for `chunk_chars` and for the "input too large" re-chunking fallback.
+pub const MIN_CHUNK_CHARS: usize = 200;
+/// Upper bound on vectors stored per item, so one pasted multi-MB log cannot flood the slab.
+/// Text past this many windows stays reachable through FTS5 only.
+pub const MAX_CHUNKS_PER_ITEM: usize = 64;
+const HTTP_MAX_BATCH: usize = 32;
+const HTTP_MAX_ATTEMPTS: u32 = 3;
+const HTTP_RETRY_BASE_MS: u64 = 250;
+
+/// How an embedding failure should be handled by callers that embed many items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbedErrorKind {
+    /// One input exceeded the backend's context/batch limit: re-chunk it smaller.
+    TooLarge,
+    /// The backend is unreachable or misconfigured (e.g. vector size mismatch): isolating
+    /// single items cannot help, so the whole pass stops.
+    Fatal,
+}
+
+#[derive(Debug)]
+pub struct EmbedError {
+    pub kind: EmbedErrorKind,
+    pub message: String,
+}
+
+impl fmt::Display for EmbedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for EmbedError {}
+
+fn embed_err(kind: EmbedErrorKind, message: String) -> anyhow::Error {
+    anyhow::Error::new(EmbedError { kind, message })
+}
+
+/// Classify an embedder error (`None` = an ordinary per-input failure).
+pub fn embed_error_kind(err: &anyhow::Error) -> Option<EmbedErrorKind> {
+    err.downcast_ref::<EmbedError>().map(|e| e.kind)
+}
+
+/// Built-in query prefix for a model name when `[embedder] query_prefix` is unset: only the
+/// English BGE models (`bge-{small,base,large}-en`, v1 and v1.5) get the BGE instruction.
+/// `bge-m3` and every other model get none.
+pub fn default_query_prefix(model_name: &str) -> Option<&'static str> {
+    let m = model_name.to_ascii_lowercase();
+    ["bge-small-en", "bge-base-en", "bge-large-en"]
+        .iter()
+        .any(|p| m.contains(p))
+        .then_some(BGE_EN_QUERY_PREFIX)
+}
+
+/// Built-in semantic-search cosine floor for a model when `[embedder] min_similarity` is unset.
+/// Cosine scales are model-specific: English BGE (`bge-{small,base,large}-en*`) scores relevant
+/// text high, so it keeps 0.62; the `hash-*` test embedder uses 0.05; every other model gets 0.30
+/// (bge-m3 scores correct matches around 0.43-0.59).
+pub fn default_min_similarity(model_name: &str) -> f32 {
+    if model_name.starts_with("hash-") {
+        0.05
+    } else if default_query_prefix(model_name).is_some() {
+        0.62
+    } else {
+        0.30
+    }
+}
+
+/// Effective semantic-search cosine floor: configured `min_similarity` (clamped to 0..1) or the
+/// model default.
+pub fn min_similarity(config: &ChronicleConfig, model_name: &str) -> f32 {
+    config
+        .embedding_min_similarity
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 1.0))
+        .unwrap_or_else(|| default_min_similarity(model_name))
+}
+
+/// Query/document prefixes applied by the ONNX and HTTP embedders.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EmbedPrefixes {
+    pub query: String,
+    pub doc: String,
+}
+
+impl EmbedPrefixes {
+    /// Explicit values win (an explicit `""` disables); otherwise `default_query_prefix` and no doc prefix.
+    pub fn resolve(model_name: &str, query: Option<&str>, doc: Option<&str>) -> Self {
+        Self {
+            query: query
+                .map(str::to_string)
+                .unwrap_or_else(|| default_query_prefix(model_name).unwrap_or("").to_string()),
+            doc: doc.map(str::to_string).unwrap_or_default(),
+        }
+    }
+
+    fn from_config(config: &ChronicleConfig) -> Self {
+        Self::resolve(
+            &config.embedding_model,
+            config.embedding_query_prefix.as_deref(),
+            config.embedding_doc_prefix.as_deref(),
+        )
+    }
+}
+
+fn with_prefix(prefix: &str, texts: &[String]) -> Vec<String> {
+    texts.iter().map(|t| format!("{prefix}{t}")).collect()
+}
+
+/// Effective `(chunk_chars, chunk_overlap_chars)` for the configured backend.
+pub fn chunk_params(config: &ChronicleConfig) -> (usize, usize) {
+    let chars = config
+        .embedding_chunk_chars
+        .unwrap_or(DEFAULT_CHUNK_CHARS)
+        .max(MIN_CHUNK_CHARS);
+    let overlap = config
+        .embedding_chunk_overlap_chars
+        .unwrap_or(chars * 15 / 100)
+        .min(chars / 2);
+    (chars, overlap)
+}
+
+/// Split `header + body` into overlapping windows of at most ~`chunk_chars` characters, repeating
+/// `header` at the start of every chunk. An item that fits yields exactly `[header + body]`, the
+/// same canonical text single-vector embeddings always used. Windows prefer to end on whitespace.
+///
+/// Limits count Unicode scalar values, not tokens: English averages ~4 chars per token, but CJK text
+/// is close to 1 char per token, so CJK-heavy stores on a 512-token model want `chunk_chars` ≈ 400.
+pub fn chunk_text(
+    header: &str,
+    body: &str,
+    chunk_chars: usize,
+    overlap_chars: usize,
+) -> Vec<String> {
+    let header_len = header.chars().count();
+    let offsets: Vec<usize> = body
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain(std::iter::once(body.len()))
+        .collect();
+    let n = offsets.len() - 1;
+    if n == 0 || header_len + n <= chunk_chars {
+        return vec![format!("{header}{body}")];
+    }
+    let window = chunk_chars
+        .saturating_sub(header_len)
+        .max(chunk_chars / 4)
+        .max(1);
+    let overlap = overlap_chars.min(window / 2);
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    loop {
+        let mut end = (start + window).min(n);
+        if end < n {
+            let floor = end - window / 5;
+            if let Some(ws) = (floor + 1..end)
+                .rev()
+                .find(|&i| body[offsets[i]..].starts_with(char::is_whitespace))
+            {
+                end = ws;
+            }
+        }
+        out.push(format!("{header}{}", &body[offsets[start]..offsets[end]]));
+        if end >= n || out.len() >= MAX_CHUNKS_PER_ITEM {
+            break;
+        }
+        start = end.saturating_sub(overlap).max(start + 1);
+    }
+    out
+}
+
+/// Embed `texts`, isolating failures: when a batch errors, split it in halves recursively so one
+/// bad input cannot sink its neighbours. Returns one result per input, in order. A `Fatal` error
+/// (backend down or misconfigured) is returned as the outer `Err` instead of being bisected.
+pub fn embed_documents_isolated(
+    emb: &dyn Embedder,
+    texts: &[String],
+) -> Result<Vec<Result<Vec<f32>>>> {
+    if texts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let err = match emb.embed_documents(texts) {
+        Ok(vecs) if vecs.len() == texts.len() => return Ok(vecs.into_iter().map(Ok).collect()),
+        Ok(vecs) => anyhow!(
+            "embedder returned {} vectors for {} inputs",
+            vecs.len(),
+            texts.len()
+        ),
+        Err(e) if embed_error_kind(&e) == Some(EmbedErrorKind::Fatal) => return Err(e),
+        Err(e) => e,
+    };
+    if texts.len() == 1 {
+        return Ok(vec![Err(err)]);
+    }
+    let mid = texts.len() / 2;
+    let mut out = embed_documents_isolated(emb, &texts[..mid])?;
+    out.extend(embed_documents_isolated(emb, &texts[mid..])?);
+    Ok(out)
+}
+
+/// Embed one item as chunks. If any chunk is rejected as too large, re-chunk the item at half the
+/// window (down to `MIN_CHUNK_CHARS`) before giving up; other errors are returned as-is.
+pub fn embed_item_chunks(
+    emb: &dyn Embedder,
+    header: &str,
+    body: &str,
+    chunk_chars: usize,
+    overlap_chars: usize,
+) -> Result<Vec<Vec<f32>>> {
+    let mut size = chunk_chars.max(1);
+    loop {
+        let overlap = overlap_chars * size / chunk_chars.max(1);
+        let texts = chunk_text(header, body, size, overlap);
+        let results = embed_documents_isolated(emb, &texts)?;
+        let too_large = results
+            .iter()
+            .any(|r| r.as_ref().err().and_then(embed_error_kind) == Some(EmbedErrorKind::TooLarge));
+        if too_large && size / 2 >= MIN_CHUNK_CHARS {
+            size /= 2;
+            continue;
+        }
+        return results.into_iter().collect();
+    }
+}
+
+/// Lower-case hex SHA-256 of a file (streamed).
+pub fn sha256_file(path: &Path) -> Result<String> {
+    let mut f = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    io::copy(&mut f, &mut hasher).with_context(|| format!("read {}", path.display()))?;
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Verify the optional pinned checksums (`[embedder] model_sha256` / `ort_sha256`) of the ONNX
+/// model and ONNX Runtime library. Errors on any mismatch or unreadable pinned file.
+pub fn verify_onnx_checksums(config: &ChronicleConfig) -> Result<()> {
+    let checks = [
+        (
+            "model_sha256",
+            config.embedding_model_sha256.as_deref(),
+            config.models_dir().join("model_optimized.onnx"),
+        ),
+        (
+            "ort_sha256",
+            config.ort_sha256.as_deref(),
+            config.ort_dylib_path(),
+        ),
+    ];
+    for (key, expected, path) in checks {
+        let Some(expected) = expected.map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let actual = sha256_file(&path)?;
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(anyhow!(
+                "[embedder] {key} mismatch for {}: expected {expected}, actual {actual}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
 
 pub trait Embedder: Send + Sync {
     fn model_name(&self) -> &str;
@@ -113,49 +387,59 @@ impl Embedder for HashEmbedder {
 }
 
 /// Optional local OpenAI-compatible HTTP embedder (e.g., `llama-server`, Ollama, LM Studio).
+///
+/// Results are matched to inputs by the response `index` field, the vector count and size are
+/// checked, one `ureq::Agent` (connection pool) is reused, and transient failures (connect errors,
+/// 429, 5xx) are retried with exponential backoff. An "input too large" rejection is never retried:
+/// it surfaces as `EmbedErrorKind::TooLarge` so callers can re-chunk.
 pub struct HttpOpenAiEmbedder {
     model_name: String,
     endpoint_url: String,
     api_key: Option<String>,
-    dims: usize,
+    configured_dims: Option<usize>,
+    detected_dims: OnceLock<usize>,
+    prefixes: EmbedPrefixes,
+    agent: ureq::Agent,
 }
 
 impl HttpOpenAiEmbedder {
+    /// `dims: None` detects the vector size from the first response.
     pub fn new(
         model_name: String,
         endpoint_url: String,
         api_key: Option<String>,
-        dims: usize,
+        dims: Option<usize>,
     ) -> Self {
+        let prefixes = EmbedPrefixes::resolve(&model_name, None, None);
         Self {
             model_name,
             endpoint_url,
             api_key,
-            dims,
+            configured_dims: dims,
+            detected_dims: OnceLock::new(),
+            prefixes,
+            agent: ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(5))
+                .timeout_read(Duration::from_secs(30))
+                .build(),
         }
     }
-}
 
-impl Embedder for HttpOpenAiEmbedder {
-    fn model_name(&self) -> &str {
-        &self.model_name
+    pub fn with_prefixes(mut self, prefixes: EmbedPrefixes) -> Self {
+        self.prefixes = prefixes;
+        self
     }
 
-    fn dims(&self) -> usize {
-        self.dims
-    }
-
-    fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-        if texts.is_empty() {
-            return Ok(Vec::new());
-        }
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(5))
-            .timeout_read(Duration::from_secs(30))
-            .build();
-        let mut out = Vec::with_capacity(texts.len());
-        for chunk in texts.chunks(32) {
-            let mut req = agent
+    fn post_batch(&self, inputs: &[String]) -> Result<Value> {
+        let body = json!({
+            "model": self.model_name,
+            "input": inputs,
+        });
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            let mut req = self
+                .agent
                 .post(&self.endpoint_url)
                 .set("Content-Type", "application/json");
             if let Some(ref key) = self.api_key
@@ -163,46 +447,181 @@ impl Embedder for HttpOpenAiEmbedder {
             {
                 req = req.set("Authorization", &format!("Bearer {}", key.trim()));
             }
-            let body = json!({
-                "model": self.model_name,
-                "input": chunk,
-            });
-            let resp: Value = req
-                .send_json(body)
-                .map_err(|e| anyhow!("HTTP embedder request failed ({}): {e}", self.endpoint_url))?
-                .into_json()
-                .map_err(|e| anyhow!("HTTP embedder invalid JSON: {e}"))?;
-            let data = resp["data"]
-                .as_array()
-                .ok_or_else(|| anyhow!("HTTP embedder missing 'data' array"))?;
-            for item in data {
-                let arr = item["embedding"]
-                    .as_array()
-                    .ok_or_else(|| anyhow!("HTTP embedder item missing 'embedding'"))?;
-                let mut v: Vec<f32> = arr
-                    .iter()
-                    .map(|x| x.as_f64().unwrap_or(0.0) as f32)
-                    .collect();
-                let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-                if norm > 0.0 {
-                    let inv = 1.0 / norm;
-                    for x in &mut v {
-                        *x *= inv;
-                    }
+            // (message, retryable, fatal once retries are exhausted)
+            let (msg, retryable, fatal) = match req.send_json(body.clone()) {
+                Ok(resp) => {
+                    return resp
+                        .into_json()
+                        .map_err(|e| anyhow!("HTTP embedder invalid JSON: {e}"));
                 }
-                out.push(v);
+                Err(ureq::Error::Status(code, resp)) => {
+                    let text = resp.into_string().unwrap_or_default();
+                    let snippet: String = text.chars().take(300).collect();
+                    if is_too_large_response(code, &text) {
+                        return Err(embed_err(
+                            EmbedErrorKind::TooLarge,
+                            format!(
+                                "HTTP embedder rejected input as too large ({}, HTTP {code}): {snippet}",
+                                self.endpoint_url
+                            ),
+                        ));
+                    }
+                    (
+                        format!(
+                            "HTTP embedder request failed ({}): HTTP {code}: {snippet}",
+                            self.endpoint_url
+                        ),
+                        code == 429 || code >= 500,
+                        matches!(code, 429 | 502 | 503 | 504),
+                    )
+                }
+                Err(e) => (
+                    format!("HTTP embedder request failed ({}): {e}", self.endpoint_url),
+                    true,
+                    true,
+                ),
+            };
+            if retryable && attempt < HTTP_MAX_ATTEMPTS {
+                std::thread::sleep(Duration::from_millis(HTTP_RETRY_BASE_MS << (attempt - 1)));
+                continue;
             }
+            return Err(if fatal {
+                embed_err(EmbedErrorKind::Fatal, msg)
+            } else {
+                anyhow!(msg)
+            });
+        }
+    }
+
+    fn check_dims(&self, got: usize) -> Result<()> {
+        let (expected, source) = match self.configured_dims {
+            Some(d) => (d, "[embedder].dims is"),
+            None => (
+                *self.detected_dims.get_or_init(|| got),
+                "earlier responses had",
+            ),
+        };
+        if got != expected {
+            return Err(embed_err(
+                EmbedErrorKind::Fatal,
+                format!(
+                    "HTTP embedder model '{}' returned a {got}-dim vector but {source} {expected}; refusing to mix vector sizes under one model name (fix [embedder].dims or use a new model name)",
+                    self.model_name
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn parse_response(&self, resp: &Value, expected: usize) -> Result<Vec<Vec<f32>>> {
+        let data = resp["data"]
+            .as_array()
+            .ok_or_else(|| anyhow!("HTTP embedder missing 'data' array"))?;
+        if data.len() != expected {
+            return Err(anyhow!(
+                "HTTP embedder returned {} embeddings for {expected} inputs",
+                data.len()
+            ));
+        }
+        let mut slots: Vec<Option<Vec<f32>>> = vec![None; expected];
+        for (pos, item) in data.iter().enumerate() {
+            let ix = match item.get("index") {
+                None | Some(Value::Null) => pos,
+                Some(v) => v
+                    .as_u64()
+                    .map(|i| i as usize)
+                    .ok_or_else(|| anyhow!("HTTP embedder item has a non-integer 'index': {v}"))?,
+            };
+            if ix >= expected || slots[ix].is_some() {
+                return Err(anyhow!(
+                    "HTTP embedder returned an out-of-range or duplicate 'index' {ix} for {expected} inputs"
+                ));
+            }
+            let arr = item["embedding"]
+                .as_array()
+                .ok_or_else(|| anyhow!("HTTP embedder item missing 'embedding'"))?;
+            let mut v = arr
+                .iter()
+                .map(|x| x.as_f64().map(|f| f as f32))
+                .collect::<Option<Vec<f32>>>()
+                .ok_or_else(|| anyhow!("HTTP embedder returned a non-numeric embedding value"))?;
+            if v.is_empty() {
+                return Err(anyhow!("HTTP embedder returned an empty embedding"));
+            }
+            self.check_dims(v.len())?;
+            let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            if norm > 0.0 {
+                let inv = 1.0 / norm;
+                for x in &mut v {
+                    *x *= inv;
+                }
+            }
+            slots[ix] = Some(v);
+        }
+        slots
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| anyhow!("HTTP embedder response is missing an 'index'"))
+    }
+
+    fn embed_raw(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        let mut out = Vec::with_capacity(texts.len());
+        for chunk in texts.chunks(HTTP_MAX_BATCH) {
+            let resp = self.post_batch(chunk)?;
+            out.extend(self.parse_response(&resp, chunk.len())?);
         }
         Ok(out)
     }
+}
+
+/// llama-server answers an over-long input with HTTP 500 "input is too large to process"; Ollama and
+/// OpenAI-style servers use 400/413 with "context length" / "too long" wording.
+fn is_too_large_response(code: u16, body: &str) -> bool {
+    if code == 413 {
+        return true;
+    }
+    if !matches!(code, 400 | 422 | 500) {
+        return false;
+    }
+    let b = body.to_lowercase();
+    [
+        "too large",
+        "too long",
+        "context length",
+        "context size",
+        "maximum context",
+        "exceeds",
+    ]
+    .iter()
+    .any(|p| b.contains(p))
+}
+
+impl Embedder for HttpOpenAiEmbedder {
+    fn model_name(&self) -> &str {
+        &self.model_name
+    }
+
+    /// Configured dims, else the size detected from the first response (0 until then).
+    fn dims(&self) -> usize {
+        self.configured_dims
+            .or_else(|| self.detected_dims.get().copied())
+            .unwrap_or(0)
+    }
+
+    fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.prefixes.doc.is_empty() {
+            self.embed_raw(texts)
+        } else {
+            self.embed_raw(&with_prefix(&self.prefixes.doc, texts))
+        }
+    }
 
     fn embed_query(&self, text: &str) -> Result<Vec<f32>> {
-        let prefixed = if self.model_name.to_lowercase().contains("bge-") {
-            format!("Represent this sentence for searching relevant passages: {text}")
-        } else {
-            text.to_string()
-        };
-        self.embed_document(&prefixed)
+        let mut res = self.embed_raw(&[format!("{}{text}", self.prefixes.query)])?;
+        res.pop().ok_or_else(|| anyhow!("empty embedding output"))
     }
 }
 
@@ -212,6 +631,7 @@ pub struct OnnxBgeEmbedder {
     model_dir: PathBuf,
     dylib_path: PathBuf,
     dims: usize,
+    prefixes: EmbedPrefixes,
     inner: OnceLock<Result<Mutex<OnnxInner>, String>>,
 }
 
@@ -222,13 +642,20 @@ struct OnnxInner {
 
 impl OnnxBgeEmbedder {
     pub fn new(model_name: String, model_dir: PathBuf, dylib_path: PathBuf) -> Self {
+        let prefixes = EmbedPrefixes::resolve(&model_name, None, None);
         Self {
             model_name,
             model_dir,
             dylib_path,
             dims: 384,
+            prefixes,
             inner: OnceLock::new(),
         }
+    }
+
+    pub fn with_prefixes(mut self, prefixes: EmbedPrefixes) -> Self {
+        self.prefixes = prefixes;
+        self
     }
 
     pub fn assets_present(model_dir: &PathBuf, dylib_path: &PathBuf) -> bool {
@@ -308,25 +735,17 @@ impl OnnxBgeEmbedder {
 
         Ok(OnnxInner { session, tokenizer })
     }
-}
 
-impl Embedder for OnnxBgeEmbedder {
-    fn model_name(&self) -> &str {
-        &self.model_name
-    }
-
-    fn dims(&self) -> usize {
-        self.dims
-    }
-
-    fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+    fn embed_raw(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
+        // Missing/unloadable assets affect every input alike: report them as fatal.
         let mut guard = self
-            .get_or_init()?
+            .get_or_init()
+            .map_err(|e| embed_err(EmbedErrorKind::Fatal, format!("{e:#}")))?
             .lock()
-            .map_err(|_| anyhow!("ONNX embedder lock poisoned"))?;
+            .map_err(|_| embed_err(EmbedErrorKind::Fatal, "ONNX embedder lock poisoned".into()))?;
         let OnnxInner { session, tokenizer } = &mut *guard;
 
         let prepared: Vec<String> = texts
@@ -409,21 +828,35 @@ impl Embedder for OnnxBgeEmbedder {
         }
         Ok(all_vecs)
     }
+}
+
+impl Embedder for OnnxBgeEmbedder {
+    fn model_name(&self) -> &str {
+        &self.model_name
+    }
+
+    fn dims(&self) -> usize {
+        self.dims
+    }
+
+    fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        if self.prefixes.doc.is_empty() {
+            self.embed_raw(texts)
+        } else {
+            self.embed_raw(&with_prefix(&self.prefixes.doc, texts))
+        }
+    }
 
     fn embed_query(&self, text: &str) -> Result<Vec<f32>> {
-        let prefixed = if self.model_name.to_lowercase().contains("bge-") {
-            format!("Represent this sentence for searching relevant passages: {text}")
-        } else {
-            text.to_string()
-        };
-        let mut res = self.embed_documents(&[prefixed])?;
+        let mut res = self.embed_raw(&[format!("{}{text}", self.prefixes.query)])?;
         res.pop().ok_or_else(|| anyhow!("empty embedding output"))
     }
 }
 
 /// Construct the configured embedder.
-/// If `backend == "onnx"` and local ONNX assets have not been downloaded yet, returns `None`
-/// so the store gracefully runs in **FTS-only degraded mode** (writes & FTS search never fail!).
+/// If `backend == "onnx"` and local ONNX assets have not been downloaded yet (or a pinned
+/// `model_sha256` / `ort_sha256` does not match), returns `None` so the store gracefully runs in
+/// **FTS-only degraded mode** (writes & FTS search never fail!).
 pub fn create_embedder(config: &ChronicleConfig) -> Option<Box<dyn Embedder>> {
     match config.embedding_backend.trim().to_lowercase().as_str() {
         "none" | "disabled" => None,
@@ -432,12 +865,15 @@ pub fn create_embedder(config: &ChronicleConfig) -> Option<Box<dyn Embedder>> {
         ))),
         "http" | "openai" => {
             let url = config.embedding_http_url.clone()?;
-            Some(Box::new(HttpOpenAiEmbedder::new(
-                config.embedding_model.clone(),
-                url,
-                config.embedding_http_api_key.clone(),
-                config.embedding_dims.unwrap_or(384),
-            )))
+            Some(Box::new(
+                HttpOpenAiEmbedder::new(
+                    config.embedding_model.clone(),
+                    url,
+                    config.embedding_http_api_key.clone(),
+                    config.embedding_dims,
+                )
+                .with_prefixes(EmbedPrefixes::from_config(config)),
+            ))
         }
         _ => {
             let mdir = config.models_dir();
@@ -445,11 +881,16 @@ pub fn create_embedder(config: &ChronicleConfig) -> Option<Box<dyn Embedder>> {
             if !OnnxBgeEmbedder::assets_present(&mdir, &dylib) {
                 return None;
             }
-            Some(Box::new(OnnxBgeEmbedder::new(
-                config.embedding_model.clone(),
-                mdir,
-                dylib,
-            )))
+            if let Err(e) = verify_onnx_checksums(config) {
+                eprintln!(
+                    "[kiroku] WARNING: {e:#}; refusing to load the ONNX embedder (FTS-only degraded mode)."
+                );
+                return None;
+            }
+            Some(Box::new(
+                OnnxBgeEmbedder::new(config.embedding_model.clone(), mdir, dylib)
+                    .with_prefixes(EmbedPrefixes::from_config(config)),
+            ))
         }
     }
 }

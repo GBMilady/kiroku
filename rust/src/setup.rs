@@ -19,7 +19,7 @@ use tar::Archive;
 use crate::backup::backup_status_report;
 use crate::config::{ChronicleConfig, detect_local_timezone, home_dir, ort_library_filename};
 use crate::daemon::check_daemon_alive;
-use crate::embedder::OnnxBgeEmbedder;
+use crate::embedder::{OnnxBgeEmbedder, min_similarity, sha256_file, verify_onnx_checksums};
 use crate::extractor::{extract_all_harnesses, write_lineage_digests};
 use crate::storage::ChronicleStore;
 
@@ -240,7 +240,18 @@ backend = "{backend}"
 model = "BAAI/bge-small-en-v1.5"
 # Optional OpenAI-compatible local endpoint when backend = "http":
 # http_url = "http://127.0.0.1:11434/v1/embeddings"
-# dims = 768
+# dims = 768  (http: detected from the first response when unset)
+# Query/document prefixes (unset: BGE instruction for bge-*-en models only; "" disables):
+# query_prefix = "search_query: "
+# doc_prefix = "search_document: "
+# Long items are split into overlapping chunks (characters, not tokens; CJK ~1 token/char):
+# chunk_chars = 1500  (default 1500 for every backend; larger windows dilute matches)
+# chunk_overlap_chars = 225  (default 15% of chunk_chars)
+# Optional pinned SHA-256 of the ONNX model / runtime library (mismatch => FTS-only mode):
+# model_sha256 = "..."
+# ort_sha256 = "..."
+# Semantic-search cosine floor (model-specific; default 0.62 bge-*-en, 0.05 hash, 0.30 others):
+# min_similarity = 0.30
 
 [search]
 # Optional mild recency boost (0.0 disables; e.g. 0.08 adds a gentle boost for recent memories;
@@ -577,10 +588,13 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
             "raw_index_turns": raw_cnt,
             "embeddings": emb_cnt,
         });
-        let ep_emb = q("SELECT COUNT(*) FROM embeddings WHERE item_type = 'episodes'");
-        let ch_emb = q("SELECT COUNT(*) FROM embeddings WHERE item_type = 'chapters'");
-        let f_emb = q("SELECT COUNT(*) FROM embeddings WHERE item_type = 'facts'");
-        let raw_emb = q("SELECT COUNT(*) FROM embeddings WHERE item_type = 'raw_index'");
+        let ep_emb =
+            q("SELECT COUNT(DISTINCT item_id) FROM embeddings WHERE item_type = 'episodes'");
+        let ch_emb =
+            q("SELECT COUNT(DISTINCT item_id) FROM embeddings WHERE item_type = 'chapters'");
+        let f_emb = q("SELECT COUNT(DISTINCT item_id) FROM embeddings WHERE item_type = 'facts'");
+        let raw_emb =
+            q("SELECT COUNT(DISTINCT item_id) FROM embeddings WHERE item_type = 'raw_index'");
         missing_embeddings = json!({
             "episodes": (ep_all - ep_emb).max(0),
             "chapters": (q("SELECT COUNT(*) FROM chapters") - ch_emb).max(0),
@@ -592,6 +606,12 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
     let model_dir = config.models_dir();
     let dylib = config.ort_dylib_path();
     let onnx_ready = OnnxBgeEmbedder::assets_present(&model_dir, &dylib);
+    let model_file = model_dir.join("model_optimized.onnx");
+    let model_sha256 = model_file
+        .is_file()
+        .then(|| sha256_file(&model_file).ok())
+        .flatten();
+    let ort_sha256 = dylib.is_file().then(|| sha256_file(&dylib).ok()).flatten();
 
     let sock = &config.socket_path;
     let daemon_alive = check_daemon_alive(sock);
@@ -624,6 +644,14 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
         warnings.push("ONNX model/library not found — running in FTS-only degraded mode. Run `kiroku init` to enable hybrid semantic search.".to_string());
     } else if matches!(config.embedding_backend.as_str(), "none" | "disabled") && onnx_ready {
         warnings.push("ONNX model/library are present on disk, but `[embedder] backend` is set to `none`. Run `kiroku init` (or set `backend = \"onnx\"` in config.toml) to enable hybrid semantic search.".to_string());
+    }
+    if config.embedding_backend == "onnx"
+        && onnx_ready
+        && let Err(e) = verify_onnx_checksums(config)
+    {
+        warnings.push(format!(
+            "{e:#}; the ONNX embedder is refused and the store runs in FTS-only degraded mode."
+        ));
     }
     #[cfg(unix)]
     if sock.to_string_lossy().len() > 103 {
@@ -704,7 +732,20 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
             "onnx_ready": onnx_ready,
             "model_dir": model_dir.to_string_lossy(),
             "ort_library": dylib.to_string_lossy(),
+            "model_sha256": model_sha256,
+            "model_sha256_pinned": config.embedding_model_sha256,
+            "ort_sha256": ort_sha256,
+            "ort_sha256_pinned": config.ort_sha256,
             "http_url": config.embedding_http_url,
+            "min_similarity": min_similarity(
+                config,
+                if config.embedding_backend == "hash" {
+                    "hash-"
+                } else {
+                    &config.embedding_model
+                },
+            ),
+            "min_similarity_configured": config.embedding_min_similarity,
         },
         "daemon": {
             "alive": daemon_alive,
