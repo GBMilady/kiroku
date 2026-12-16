@@ -7,8 +7,8 @@ use kiroku::backup::{backup_chronicle, backup_status_report, load_sync_state, re
 use kiroku::brief::render_boot_brief;
 use kiroku::config::{ChronicleConfig, safe_socket_path};
 use kiroku::extractor::{
-    extract_extra_transcript_dirs, extract_pi_omp_transcripts, extract_t3_statev2_transcripts,
-    import_generic_transcript, infer_agent_from_model,
+    extract_codex_transcripts, extract_extra_transcript_dirs, extract_pi_omp_transcripts,
+    extract_t3_statev2_transcripts, import_generic_transcript, infer_agent_from_model,
 };
 use kiroku::mcp::{CallContext, handle_jsonrpc_message};
 use kiroku::models::RawTurn;
@@ -8340,4 +8340,263 @@ fn test_streamable_http_mcp_transport_auth_security_and_bridge() {
     // 13. Graceful shutdown
     shutdown.store(true, Ordering::SeqCst);
     handle.join().unwrap();
+}
+
+/// Builds one Codex CLI rollout line (JSONL) with the given type and payload.
+fn codex_line(ts: &str, rtype: &str, payload: serde_json::Value) -> String {
+    format!(
+        "{}\n",
+        json!({"timestamp": ts, "type": rtype, "payload": payload})
+    )
+}
+
+fn codex_msg(role: &str, blocks: serde_json::Value) -> serde_json::Value {
+    json!({"type": "message", "role": role, "content": blocks})
+}
+
+#[test]
+fn test_codex_rollout_input_output_text_turn_context_model_and_injected_context() {
+    let td = tempfile::tempdir().unwrap();
+    let sessions = td.path().join("codex-sessions");
+    let day_dir = sessions.join("2026").join("03").join("30");
+    fs::create_dir_all(&day_dir).unwrap();
+
+    let sid = "019d3d40-aaaa-7bbb-8ccc-000000000001";
+    let mut rollout = String::new();
+    rollout += &codex_line(
+        "2026-03-30T05:38:34.431Z",
+        "session_meta",
+        json!({
+            "id": sid, "timestamp": "2026-03-30T05:38:34.431Z", "cwd": "/Users/x/proj",
+            "originator": "codex-tui", "cli_version": "1.0.0", "source": "cli",
+            "model_provider": "openai", "base_instructions": {"text": "You are Codex."}
+        }),
+    );
+    // A forked rollout embeds its parent's session_meta after its own; the
+    // first one must keep naming this conversation.
+    rollout += &codex_line(
+        "2026-03-30T05:38:34.432Z",
+        "session_meta",
+        json!({"id": "019d3d40-parent-should-not-win", "cwd": "/Users/x/other", "source": "cli"}),
+    );
+    rollout += &codex_line(
+        "2026-03-30T05:38:35.000Z",
+        "event_msg",
+        json!({"type": "task_started"}),
+    );
+    rollout += &codex_line(
+        "2026-03-30T05:38:35.100Z",
+        "response_item",
+        codex_msg(
+            "developer",
+            json!([{"type": "input_text", "text": "<permissions instructions>sandboxed</permissions instructions>"}]),
+        ),
+    );
+    rollout += &codex_line(
+        "2026-03-30T05:38:35.200Z",
+        "response_item",
+        codex_msg(
+            "user",
+            json!([
+                {"type": "input_text", "text": "# AGENTS.md instructions for /Users/x/proj\n\n<INSTRUCTIONS>\nRun cargo fmt.\n</INSTRUCTIONS>"},
+                {"type": "input_text", "text": "<environment_context>\n  <cwd>/Users/x/proj</cwd>\n  <shell>zsh</shell>\n</environment_context>"}
+            ]),
+        ),
+    );
+    rollout += &codex_line(
+        "2026-03-30T05:38:36.000Z",
+        "turn_context",
+        json!({"cwd": "/Users/x/proj", "model": "gpt-5.4", "effort": "high"}),
+    );
+    rollout += &codex_line(
+        "2026-03-30T05:38:37.000Z",
+        "response_item",
+        codex_msg(
+            "user",
+            json!([
+                {"type": "input_text", "text": "commit these changes"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+            ]),
+        ),
+    );
+    rollout += &codex_line(
+        "2026-03-30T05:38:37.010Z",
+        "event_msg",
+        json!({"type": "user_message", "message": "commit these changes"}),
+    );
+    rollout += &codex_line(
+        "2026-03-30T05:38:38.000Z",
+        "response_item",
+        json!({"type": "reasoning", "summary": [], "encrypted_content": "gAAAA"}),
+    );
+    rollout += &codex_line(
+        "2026-03-30T05:38:39.000Z",
+        "response_item",
+        json!({
+            "type": "message", "role": "assistant", "phase": "commentary",
+            "content": [{"type": "output_text", "text": "I'm checking the worktree before committing."}]
+        }),
+    );
+    rollout += &codex_line(
+        "2026-03-30T05:38:40.000Z",
+        "response_item",
+        json!({"type": "function_call", "name": "shell", "arguments": "{\"cmd\":\"git status\"}", "call_id": "c1"}),
+    );
+    // Mid-session model switch.
+    rollout += &codex_line(
+        "2026-03-30T05:40:00.000Z",
+        "turn_context",
+        json!({"cwd": "/Users/x/proj", "model": "gpt-5.4-mini", "effort": "low"}),
+    );
+    rollout += &codex_line(
+        "2026-03-30T05:40:01.000Z",
+        "response_item",
+        codex_msg(
+            "user",
+            json!([{"type": "input_text", "text": "now push it"}]),
+        ),
+    );
+    rollout += &codex_line(
+        "2026-03-30T05:40:05.000Z",
+        "response_item",
+        codex_msg(
+            "assistant",
+            json!([{"type": "output_text", "text": "Pushed to origin/main."}]),
+        ),
+    );
+    fs::write(
+        day_dir.join(format!("rollout-2026-03-30T05-38-34-{sid}.jsonl")),
+        rollout,
+    )
+    .unwrap();
+
+    let mut cfg = ChronicleConfig::for_test(td.path().join("data"));
+    cfg.codex_sessions_dir = sessions.clone();
+    let turns = extract_codex_transcripts(&cfg, None, None);
+
+    let summary: Vec<(&str, &str, &str)> = turns
+        .iter()
+        .map(|t| (t.role.as_str(), t.content.as_str(), t.model_name.as_str()))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("user", "commit these changes", "gpt-5.4"),
+            (
+                "assistant",
+                "I'm checking the worktree before committing.",
+                "gpt-5.4"
+            ),
+            ("user", "now push it", "gpt-5.4-mini"),
+            ("assistant", "Pushed to origin/main.", "gpt-5.4-mini"),
+        ],
+        "developer + injected AGENTS.md/environment_context excluded, model from turn_context"
+    );
+    let cid = format!("cx:{sid}");
+    for (i, t) in turns.iter().enumerate() {
+        assert_eq!(t.conversation_id, cid);
+        assert_eq!(t.step_index, i as i64);
+        assert_eq!(t.id, format!("{cid}:{i}"));
+        assert!(!t.content.contains("sandboxed"));
+        assert!(!t.content.contains("AGENTS.md"));
+        assert!(!t.content.contains("environment_context"));
+    }
+    assert_eq!(turns[0].occurred_at, "2026-03-30T05:38:37Z");
+    assert_eq!(turns[0].thread_title, "commit these changes");
+}
+
+#[test]
+fn test_codex_plain_text_blocks_and_session_meta_model_fallback() {
+    let td = tempfile::tempdir().unwrap();
+    let sessions = td.path().join("codex-sessions");
+    fs::create_dir_all(&sessions).unwrap();
+
+    // Older / alternative shape: plain "text" blocks, model only on
+    // session_meta, no turn_context records.
+    let mut rollout = String::new();
+    rollout += &codex_line(
+        "2026-03-01T10:00:00Z",
+        "session_meta",
+        json!({"id": "legacy-1", "cwd": "/tmp/legacy", "model": "o4-mini"}),
+    );
+    rollout += &codex_line(
+        "2026-03-01T10:00:01Z",
+        "response_item",
+        codex_msg("user", json!([{"type": "text", "text": "list the files"}])),
+    );
+    rollout += &codex_line(
+        "2026-03-01T10:00:02Z",
+        "response_item",
+        codex_msg(
+            "assistant",
+            json!([{"type": "text", "text": "Listed three files."}]),
+        ),
+    );
+    fs::write(sessions.join("rollout-legacy-1.jsonl"), rollout).unwrap();
+
+    // No model anywhere -> "codex".
+    let mut bare = String::new();
+    bare += &codex_line(
+        "2026-03-02T10:00:00Z",
+        "session_meta",
+        json!({"id": "bare-1", "cwd": "/tmp/bare"}),
+    );
+    bare += &codex_line(
+        "2026-03-02T10:00:01Z",
+        "response_item",
+        codex_msg("user", json!([{"type": "input_text", "text": "hello"}])),
+    );
+    bare += &codex_line(
+        "2026-03-02T10:00:02Z",
+        "response_item",
+        codex_msg(
+            "assistant",
+            json!([{"type": "output_text", "text": "Hi there."}]),
+        ),
+    );
+    fs::write(sessions.join("rollout-bare-1.jsonl"), bare).unwrap();
+
+    let mut cfg = ChronicleConfig::for_test(td.path().join("data"));
+    cfg.codex_sessions_dir = sessions;
+    let turns = extract_codex_transcripts(&cfg, None, None);
+    let summary: Vec<(&str, &str, &str, &str)> = turns
+        .iter()
+        .map(|t| {
+            (
+                t.conversation_id.as_str(),
+                t.role.as_str(),
+                t.content.as_str(),
+                t.model_name.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("cx:legacy-1", "user", "list the files", "o4-mini"),
+            ("cx:legacy-1", "assistant", "Listed three files.", "o4-mini"),
+            ("cx:bare-1", "user", "hello", "codex"),
+            ("cx:bare-1", "assistant", "Hi there.", "codex"),
+        ]
+    );
+}
+
+#[test]
+fn test_generic_import_plain_text_blocks_unchanged() {
+    let td = tempfile::tempdir().unwrap();
+    let fp = td.path().join("generic.jsonl");
+    fs::write(
+        &fp,
+        concat!(
+            "{\"role\":\"user\",\"timestamp\":\"2026-03-01T10:00:00Z\",\"content\":[{\"type\":\"text\",\"text\":\"plain text block\"},{\"type\":\"tool_use\",\"text\":\"ignored\"}]}\n",
+            "{\"role\":\"assistant\",\"timestamp\":\"2026-03-01T10:00:01Z\",\"content\":[{\"type\":\"text\",\"text\":\"Answered via text block.\"}]}\n"
+        ),
+    )
+    .unwrap();
+    let turns = import_generic_transcript(&fp, "tester", "UTC", "imp").unwrap();
+    let contents: Vec<&str> = turns.iter().map(|t| t.content.as_str()).collect();
+    assert_eq!(
+        contents,
+        vec!["plain text block", "Answered via text block."]
+    );
 }

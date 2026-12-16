@@ -292,7 +292,12 @@ fn extract_text_blocks(content: Option<&Value>) -> String {
                         parts.push(s.to_string());
                     }
                 } else if let Some(obj) = blk.as_object()
-                    && obj.get("type").and_then(Value::as_str) == Some("text")
+                    && matches!(
+                        obj.get("type").and_then(Value::as_str),
+                        // "text": Claude / grok / pi / generic; "input_text" /
+                        // "output_text": OpenAI Responses-style blocks (Codex CLI).
+                        Some("text" | "input_text" | "output_text")
+                    )
                     && let Some(t) = obj.get("text").and_then(Value::as_str)
                     && !t.trim().is_empty()
                 {
@@ -1215,6 +1220,42 @@ fn collect_jsonl_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// True for a Codex CLI user content block that is harness-injected context
+/// rather than something the user typed: the AGENTS.md preamble
+/// (`# AGENTS.md instructions for <dir>` + `<INSTRUCTIONS>…</INSTRUCTIONS>`),
+/// `<environment_context>…</environment_context>` and the older
+/// `<user_instructions>…</user_instructions>`. Each is matched on both its
+/// opening and closing marker so a typed message that merely mentions one of
+/// them is kept.
+fn is_codex_injected_block(text: &str) -> bool {
+    let t = text.trim();
+    (t.starts_with("# AGENTS.md instructions") && t.ends_with("</INSTRUCTIONS>"))
+        || (t.starts_with("<environment_context>") && t.ends_with("</environment_context>"))
+        || (t.starts_with("<user_instructions>") && t.ends_with("</user_instructions>"))
+}
+
+/// Text of a Codex CLI user message with harness-injected blocks dropped.
+fn codex_user_text(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::Array(arr)) => {
+            let kept: Vec<Value> = arr
+                .iter()
+                .filter(|blk| {
+                    let text = blk
+                        .as_str()
+                        .or_else(|| blk.get("text").and_then(Value::as_str))
+                        .unwrap_or("");
+                    !is_codex_injected_block(text)
+                })
+                .cloned()
+                .collect();
+            extract_text_blocks(Some(&Value::Array(kept)))
+        }
+        Some(Value::String(s)) if is_codex_injected_block(s) => String::new(),
+        other => extract_text_blocks(other),
+    }
+}
+
 /// Extract OpenAI Codex CLI transcripts from `~/.codex/sessions/**/*.jsonl`.
 pub fn extract_codex_transcripts(
     config: &ChronicleConfig,
@@ -1241,10 +1282,14 @@ pub fn extract_codex_transcripts(
                 .unwrap_or("codex")
                 .to_string();
             let mut cwd = String::new();
-            let mut model_name = "codex".to_string();
+            let mut seen_session_meta = false;
+            // Fallback chain: turn_context.model (latest before each message)
+            // -> session_meta.model -> "codex".
+            let mut meta_model: Option<String> = None;
+            let mut ctx_model: Option<String> = None;
             let mut first_user_raw: Option<String> = None;
             let mut first_user_clean: Option<String> = None;
-            let mut raw_records: Vec<(i64, &str, String, String)> = Vec::new();
+            let mut raw_records: Vec<(i64, &str, String, String, String)> = Vec::new();
             let mut step_idx: i64 = 0;
             let mut has_assistant = false;
 
@@ -1273,6 +1318,13 @@ pub fn extract_codex_transcripts(
                 }
                 let rtype = obj.get("type").and_then(Value::as_str).unwrap_or("");
                 if rtype == "session_meta" {
+                    // Forked rollouts (`forked_from_id`) embed the parent's
+                    // session_meta after their own; only the first one names
+                    // this file's session.
+                    if seen_session_meta {
+                        continue;
+                    }
+                    seen_session_meta = true;
                     let payload = obj.get("payload").unwrap_or(&obj);
                     if let Some(id) = payload.get("id").and_then(Value::as_str) {
                         session_id = id.to_string();
@@ -1283,7 +1335,18 @@ pub fn extract_codex_transcripts(
                     if let Some(m) = payload.get("model").and_then(Value::as_str)
                         && !m.is_empty()
                     {
-                        model_name = m.to_string();
+                        meta_model = Some(m.to_string());
+                    }
+                    continue;
+                }
+                if rtype == "turn_context" {
+                    if let Some(m) = obj
+                        .get("payload")
+                        .and_then(|p| p.get("model"))
+                        .and_then(Value::as_str)
+                        && !m.is_empty()
+                    {
+                        ctx_model = Some(m.to_string());
                     }
                     continue;
                 }
@@ -1293,7 +1356,11 @@ pub fn extract_codex_transcripts(
                     if role != "user" && role != "assistant" {
                         continue;
                     }
-                    let raw_text = extract_text_blocks(payload.get("content"));
+                    let raw_text = if role == "user" {
+                        codex_user_text(payload.get("content"))
+                    } else {
+                        extract_text_blocks(payload.get("content"))
+                    };
                     let cleaned = if role == "user" {
                         if first_user_raw.is_none() && !raw_text.trim().is_empty() {
                             first_user_raw = Some(raw_text.clone());
@@ -1318,6 +1385,10 @@ pub fn extract_codex_transcripts(
                         if role == "user" { "user" } else { "assistant" },
                         cleaned,
                         last_ts.clone(),
+                        ctx_model
+                            .clone()
+                            .or_else(|| meta_model.clone())
+                            .unwrap_or_else(|| "codex".to_string()),
                     ));
                     step_idx += 1;
                 }
@@ -1333,7 +1404,7 @@ pub fn extract_codex_transcripts(
             let author = config.resolve_agent(Some("codex"));
 
             let mut out = Vec::new();
-            for (s_idx, role, cleaned, utc_iso) in raw_records {
+            for (s_idx, role, cleaned, utc_iso, model_name) in raw_records {
                 let local_date = to_local_date(&utc_iso, &config.timezone_name);
                 if let Some(df) = date_from
                     && local_date.as_str() < df
