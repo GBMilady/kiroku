@@ -197,6 +197,17 @@ jobs:
       - name: Run tests
         working-directory: rust
         run: cargo test --locked
+      - name: Build binary for E2E release gate
+        working-directory: rust
+        run: cargo build --locked
+      - name: Run black-box E2E release gate (version tags only)
+        shell: bash
+        run: |
+          BIN="rust/target/debug/kiroku"
+          if [ -f "rust/target/debug/kiroku.exe" ]; then
+            BIN="rust/target/debug/kiroku.exe"
+          fi
+          python3 scripts/e2e_release_gate.py --bin "$BIN"
 
   build:
     name: Build (${{ matrix.target }})

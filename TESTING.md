@@ -141,6 +141,17 @@ sqlite3 -readonly "$STAGE/chronicle.db" \
 rm -rf "$STAGE"
 ```
 
+**Automated release gate (`v*` version tags only):**
+`.github/workflows/release.yml` runs [`scripts/e2e_release_gate.py`](scripts/e2e_release_gate.py) automatically before building or publishing any `v*` tag (skipped on regular PR/branch CI in `ci.yml`). It exercises the real compiled `kiroku` binary end-to-end in an isolated temp directory: live shared daemon (Unix socket + Streamable HTTP), stdio MCP JSON-RPC round-trip (`record -> fact -> boot -> hybrid search`), Bearer-authenticated Streamable HTTP + `--remote` bridge (`401` guard + `49152` B budget), Hermes split-use multi-profile `--apply` guard & ctx auto-budgeting, live `kiroku sleep` subprocess spawn against a mock `hermes` binary, and `verify` + `backup`.
+
+Before tagging locally, run the same gate **with** `--real-db` to combine black-box E2E + Layer 4 real-workload staging in one command:
+
+```bash
+python3 scripts/e2e_release_gate.py \
+  --bin rust/target/release/kiroku \
+  --real-db ~/Kiroku/data/chronicle.db
+```
+
 **Pass criteria (hard pre-tag gates):**
 - `verify`: `ok: true`, `anomaly_count: 0`, and pre-migration rollback backup created cleanly on any schema version bump.
 - **Latency budget on a 10k+ turn / 20k+ vector store:** `boot`, `doctor`, `pending`, `search`, and no-op `embed-missing` must each complete in **< 500 ms** (typically 15–150 ms).
