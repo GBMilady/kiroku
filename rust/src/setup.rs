@@ -818,10 +818,49 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
         })),
         "backups": backup_status_report(config),
         "transcript_sources": {
+            "antigravity": {
+                "dirs": config.antigravity_dirs.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>(),
+                "existing": config.antigravity_dirs.iter().filter(|p| p.is_dir()).count(),
+                "exists": config.antigravity_dirs.iter().any(|p| p.is_dir()),
+            },
+            "claude_code": {
+                "path": config.claude_projects_dir.to_string_lossy(),
+                "exists": config.claude_projects_dir.is_dir(),
+            },
+            "opencode": {
+                "path": config.opencode_db_path.to_string_lossy(),
+                "exists": config.opencode_db_path.is_file(),
+            },
             "hermes": {
                 "state_db": config.hermes_state_db.to_string_lossy(),
                 "exists": config.hermes_state_db.is_file(),
                 "sources": config.hermes_sources,
+            },
+            "grok": {
+                "path": config.grok_sessions_dir.to_string_lossy(),
+                "exists": config.grok_sessions_dir.is_dir(),
+            },
+            "codex": {
+                "path": config.codex_sessions_dir.to_string_lossy(),
+                "exists": config.codex_sessions_dir.is_dir(),
+            },
+            "cursor": {
+                "path": config.cursor_dir.to_string_lossy(),
+                "exists": config.cursor_dir.is_dir(),
+            },
+            "pi_omp": {
+                "dirs": config.pi_omp_dirs.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>(),
+                "existing": config.pi_omp_dirs.iter().filter(|p| p.is_dir()).count(),
+                "exists": config.pi_omp_dirs.iter().any(|p| p.is_dir()),
+            },
+            "t3_statev2": {
+                "path": config.t3_userdata_dir.join("statev2.sqlite").to_string_lossy().to_string(),
+                "exists": config.t3_userdata_dir.join("statev2.sqlite").is_file(),
+            },
+            "extra_dirs": {
+                "dirs": config.extra_transcript_dirs.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>(),
+                "existing": config.extra_transcript_dirs.iter().filter(|p| p.is_dir()).count(),
+                "exists": config.extra_transcript_dirs.iter().any(|p| p.is_dir()),
             },
         },
         "warnings": warnings,

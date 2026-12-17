@@ -2523,6 +2523,23 @@ fn test_hermes_state_db_extraction_sources_subagents_and_incremental() {
             "local", "cli", "tui", "gui", "desktop", "oneshot", "subagent"
         ])
     );
+    for harness in [
+        "antigravity",
+        "claude_code",
+        "opencode",
+        "hermes",
+        "grok",
+        "codex",
+        "cursor",
+        "pi_omp",
+        "t3_statev2",
+        "extra_dirs",
+    ] {
+        assert!(
+            doc["transcript_sources"][harness].is_object(),
+            "doctor transcript_sources must report {harness}"
+        );
+    }
 
     // 6. Incremental watcher-style passes: re-indexing is idempotent and only new rows change
     let store = ChronicleStore::open(cfg.clone()).unwrap();
@@ -2548,6 +2565,34 @@ fn test_hermes_state_db_extraction_sources_subagents_and_incremental() {
     assert_eq!(full.counts["hermes"], 8);
     let third = store.index_raw_turns(&full.turns, false).unwrap();
     assert_eq!(third["changed"], 0);
+
+    // 7. Untitled compression continuations share their root session's derived thread_title
+    {
+        let conn = rusqlite::Connection::open(&state_db).unwrap();
+        conn.execute_batch(
+            "INSERT INTO sessions (id, source, model, parent_session_id, started_at, title, cwd) VALUES
+                ('s-untitled-root', 'cli', 'anthropic/claude-opus-4.6', NULL, 1797300000, NULL, '/tmp/UntitledProj'),
+                ('s-untitled-cont', 'local', 'anthropic/claude-opus-4.6', 's-untitled-root', 1797303600, NULL, '/tmp/UntitledProj');
+             INSERT INTO messages (session_id, role, content, timestamp) VALUES
+                ('s-untitled-root', 'user', 'Investigate VR4300 cache coherency', 1797300060),
+                ('s-untitled-root', 'assistant', 'Checking Bank 2 line fills now.', 1797300120),
+                ('s-untitled-cont', 'user', 'Continue after compression with VI registers', 1797303660),
+                ('s-untitled-cont', 'assistant', 'Verified VI origin alignment.', 1797303720);",
+        )
+        .unwrap();
+    }
+    let untitled_turns = extract_hermes_transcripts(&cfg, false, None, None);
+    let untitled_chain: Vec<_> = untitled_turns
+        .iter()
+        .filter(|t| t.conversation_id == "hermes:s-untitled-root")
+        .collect();
+    assert_eq!(untitled_chain.len(), 4);
+    assert!(
+        untitled_chain
+            .iter()
+            .all(|t| t.thread_title == "Investigate VR4300 cache coherency"),
+        "all turns in an untitled compression chain must share the root's derived title: {untitled_chain:#?}"
+    );
 }
 
 #[test]

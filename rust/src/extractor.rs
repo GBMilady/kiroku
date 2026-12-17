@@ -1250,6 +1250,41 @@ pub fn extract_hermes_transcripts(
         }
     }
 
+    // Precompute each compression root's earliest cleaned user message so untitled continuation
+    // sessions share their root session's derived `thread_title` under `hermes:{root_sid}`.
+    // Tuple: (from_root_session, rowid, cleaned_user_text).
+    let mut root_first_user: HashMap<String, (bool, i64, String)> = HashMap::new();
+    for (sid, s_msgs) in &msgs_by_sess {
+        let Some(sess) = sessions.get(sid) else {
+            continue;
+        };
+        if sess.source == "subagent" {
+            continue;
+        }
+        let root_sid = root_of(sid);
+        let is_root = *sid == root_sid;
+        for (rowid, role, content, _) in s_msgs {
+            if role != "user" {
+                continue;
+            }
+            let text = hermes_content_text(content);
+            let cleaned = clean_user_content(&text, 1600);
+            if cleaned.is_empty() {
+                continue;
+            }
+            let replace = match root_first_user.get(&root_sid) {
+                None => true,
+                Some((prev_root, prev_rowid, _)) => {
+                    (is_root && !*prev_root) || (is_root == *prev_root && *rowid < *prev_rowid)
+                }
+            };
+            if replace {
+                root_first_user.insert(root_sid.clone(), (is_root, *rowid, cleaned));
+            }
+            break;
+        }
+    }
+
     let mut turns = Vec::new();
     for (sid, s_msgs) in msgs_by_sess {
         let Some(sess) = sessions.get(&sid) else {
@@ -1308,7 +1343,15 @@ pub fn extract_hermes_transcripts(
             .as_deref()
             .filter(|t| !t.trim().is_empty())
             .or(sess.title.as_deref());
-        let title = derive_title(&root_sid, explicit_title, first_user_clean.as_deref());
+        let title_fallback = if is_sub {
+            first_user_clean.as_deref()
+        } else {
+            root_first_user
+                .get(&root_sid)
+                .map(|(_, _, s)| s.as_str())
+                .or(first_user_clean.as_deref())
+        };
+        let title = derive_title(&root_sid, explicit_title, title_fallback);
         let thread_kind = classify_thread_kind(first_user_raw.as_deref(), is_sub);
         let m_eff = if sess.model.trim().is_empty() {
             "hermes".to_string()
