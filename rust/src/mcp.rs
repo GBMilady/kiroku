@@ -27,7 +27,7 @@ pub fn list_tools_json() -> Value {
         "tools": [
             {
                 "name": "kiroku_boot",
-                "description": "Cold-boot Multi-Scale Memory Pyramid: loads 100% verbatim self_core (voice-isolated), guaranteed ## USER summary + drill pointer (when scope='user' is populated), neutral group_core, crew roster, ALL long-tail Era arcs & prioritized self_model/pinned/critical anchors (with soft budget cap emitting shown/total counts when trimmed, auto-graduation of era-linked unpinned critical episodes, and compact #hex handles resolvable by kiroku_read/amend/consolidate), recent self & crew episodes, active facts, and stats. Defaults to dense format='brief' (8 KB soft budget inline, safe for Antigravity & Codex 10 KiB cliff; tune via budget param or per-harness KIROKU_BRIEF_BUDGET env, 2048..32768 — budgets >=12288 auto-scale recent/fact defaults to 6/4/4/16); pass format='json' for structured JSON or verbose=True for full uncompressed dump.",
+                "description": "Cold-boot Multi-Scale Memory Pyramid: loads 100% verbatim self_core (voice-isolated), guaranteed ## USER summary + drill pointer (when scope='user' is populated), neutral group_core, crew roster, ALL long-tail Era arcs & prioritized self_model/pinned/critical anchors (with soft budget cap emitting shown/total counts when trimmed, auto-graduation of era-linked unpinned critical episodes, and compact #hex handles resolvable by kiroku_read/amend/consolidate), recent self & crew episodes, active facts, and stats. Defaults to dense format='brief' (8 KB soft budget inline, safe for Antigravity & Codex 10 KiB cliff; tune via budget param or per-harness KIROKU_BRIEF_BUDGET env, 2048..49152 — budgets >=12288 auto-scale recent/fact defaults to 6/4/4/16, >=32768 to 8/6/6/24); pass format='json' for structured JSON or verbose=True for full uncompressed dump.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -304,22 +304,59 @@ pub fn call_tool(
             let budget = args
                 .get("budget")
                 .and_then(Value::as_u64)
-                .map(|n| (n as usize).clamp(2048, 32768))
+                .map(|n| {
+                    (n as usize).clamp(
+                        crate::config::MIN_BRIEF_BUDGET_BYTES,
+                        crate::config::MAX_BRIEF_BUDGET_BYTES,
+                    )
+                })
                 .or(ctx.brief_budget)
                 .unwrap_or_else(|| store.default_brief_budget())
-                .clamp(2048, 32768);
+                .clamp(
+                    crate::config::MIN_BRIEF_BUDGET_BYTES,
+                    crate::config::MAX_BRIEF_BUDGET_BYTES,
+                );
+            let ultra_budget = budget >= 32_768;
             let high_budget = budget >= 12_288;
-            let rec_self = usize_or(args, "recent_episodes", if high_budget { 6 } else { 3 });
+            let rec_self = usize_or(
+                args,
+                "recent_episodes",
+                if ultra_budget {
+                    8
+                } else if high_budget {
+                    6
+                } else {
+                    3
+                },
+            );
             let rec_group = usize_or(
                 args,
                 "recent_group_episodes",
-                if high_budget { 4 } else { 2 },
+                if ultra_budget {
+                    6
+                } else if high_budget {
+                    4
+                } else {
+                    2
+                },
             );
-            let rec_chapters = usize_or(args, "recent_chapters", if high_budget { 4 } else { 2 });
+            let rec_chapters = usize_or(
+                args,
+                "recent_chapters",
+                if ultra_budget {
+                    6
+                } else if high_budget {
+                    4
+                } else {
+                    2
+                },
+            );
             let facts_lim = usize_or(
                 args,
                 "active_facts_limit",
-                if high_budget {
+                if ultra_budget {
+                    24
+                } else if high_budget {
                     16
                 } else if budget >= 10_000 {
                     12
@@ -665,9 +702,18 @@ pub fn call_tool(
                 let budget = ctx
                     .brief_budget
                     .unwrap_or_else(|| store.default_brief_budget())
-                    .clamp(2048, 32768);
+                    .clamp(
+                        crate::config::MIN_BRIEF_BUDGET_BYTES,
+                        crate::config::MAX_BRIEF_BUDGET_BYTES,
+                    );
                 let neighbor_cap = if budget >= 12_288 { 4000 } else { 900 };
-                let default_raw_cap = if budget >= 12_288 { 12_000 } else { 4_000 };
+                let default_raw_cap = if budget >= 32_768 {
+                    24_000
+                } else if budget >= 12_288 {
+                    12_000
+                } else {
+                    4_000
+                };
                 let raw_max_chars = args
                     .get("max_chars")
                     .and_then(Value::as_u64)

@@ -615,7 +615,10 @@ fn main() -> Result<()> {
             facts,
             budget,
         } => {
-            let eff_budget = budget.unwrap_or(cfg.brief_budget_bytes).clamp(2048, 32768);
+            let eff_budget = budget.unwrap_or(cfg.brief_budget_bytes).clamp(
+                kiroku::config::MIN_BRIEF_BUDGET_BYTES,
+                kiroku::config::MAX_BRIEF_BUDGET_BYTES,
+            );
             let store = ChronicleStore::open(cfg)?;
             let payload = store.boot(
                 cli.agent.as_deref(),

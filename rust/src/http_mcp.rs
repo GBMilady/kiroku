@@ -925,7 +925,12 @@ fn handle_http_connection(
                     .get("x-kiroku-brief-budget")
                     .or_else(|| qparams.get("budget"))
                     .and_then(|s| s.trim().parse::<usize>().ok())
-                    .map(|b| b.clamp(2048, 32768));
+                    .map(|b| {
+                        b.clamp(
+                            crate::config::MIN_BRIEF_BUDGET_BYTES,
+                            crate::config::MAX_BRIEF_BUDGET_BYTES,
+                        )
+                    });
                 let brief_budget = hdr_budget
                     .or_else(|| sess_meta.as_ref().and_then(|m| m.brief_budget))
                     .or(Some(state.store.config.brief_budget_bytes));

@@ -560,6 +560,10 @@ pub struct BootSection {
 }
 
 pub const DEFAULT_BRIEF_BUDGET_BYTES: usize = 8192;
+pub const MIN_BRIEF_BUDGET_BYTES: usize = 2048;
+/// Upper clamp for `KIROKU_BRIEF_BUDGET` / `kiroku_boot(budget=...)` (48 KiB: fits cleanly
+/// under Hermes Agent's 50,000-char default MCP inline spillover threshold with wrapper headroom).
+pub const MAX_BRIEF_BUDGET_BYTES: usize = 49_152;
 
 fn default_brief_budget_bytes() -> usize {
     DEFAULT_BRIEF_BUDGET_BYTES
@@ -1085,7 +1089,7 @@ impl ChronicleConfig {
         let brief_budget_bytes = env_kiroku("BRIEF_BUDGET")
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(file_cfg.boot.brief_budget_bytes)
-            .clamp(2048, 32768);
+            .clamp(MIN_BRIEF_BUDGET_BYTES, MAX_BRIEF_BUDGET_BYTES);
 
         let mut watcher = file_cfg.watcher;
         if let Some(v) = env_kiroku("WATCHER_ENABLED") {

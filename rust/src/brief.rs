@@ -509,11 +509,14 @@ pub fn render_boot_brief(payload: &Value, soft_budget: usize) -> String {
         lines.join("\n")
     };
 
-    // High-budget harnesses (>= 10 KB / >= 12 KB) get rich Tier 0 before stepping down through compact tiers.
+    // High-budget harnesses (>= 10 KB / >= 12 KB / >= 32 KB) get rich Tier 0 before stepping down through compact tiers.
     // Tuple: (ep_snip, crew_snip, fact_lim, fact_clip, anchor_lim)
     // Start with `usize::MAX` at each budget's top tier so anchors are never trimmed needlessly when
-    // everything already fits within `soft_budget`, then step down `20 -> 16 -> 14 -> 12 -> 10 -> 8 -> 6`.
+    // everything already fits within `soft_budget`, then step down `24 -> 20 -> 16 -> 14 -> 12 -> 10 -> 8 -> 6`.
     let mut tiers: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
+    if soft_budget >= 32_768 {
+        tiers.push((220, 160, 24, 160, usize::MAX));
+    }
     if soft_budget >= 12_288 {
         tiers.push((140, 110, 16, 110, usize::MAX));
         tiers.push((140, 110, 16, 110, 24));
@@ -745,6 +748,14 @@ mod tests {
         assert!(
             wide.contains("## ANCHORS (neon)\n"),
             "expected untrimmed header at wide budget, got:\n{wide}"
+        );
+
+        // Ultra-rich tier (>= 32 KiB up to 48 KiB max) renders cleanly without trimming
+        let ultra = render_boot_brief(&payload, crate::config::MAX_BRIEF_BUDGET_BYTES);
+        assert_eq!(crate::config::MAX_BRIEF_BUDGET_BYTES, 49_152);
+        assert!(
+            ultra.contains("## ANCHORS (neon)\n"),
+            "expected untrimmed header at ultra budget, got:\n{ultra}"
         );
     }
 }

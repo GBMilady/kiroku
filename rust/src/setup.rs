@@ -274,7 +274,7 @@ recency_half_life_days = 45.0
 # timeout_secs = 20
 
 [boot]
-# Soft byte budget for inline `kiroku_boot(format="brief")` output (2048..32768).
+# Soft byte budget for inline `kiroku_boot(format="brief")` output (2048..49152).
 # Default 8192 stays safely below Antigravity & Codex's measured 10 KiB inline MCP cliff;
 # override per-harness via KIROKU_BRIEF_BUDGET (e.g. 16384 for Claude Code, OpenCode, Grok Build, Cursor, or Pi).
 brief_budget_bytes = 8192
