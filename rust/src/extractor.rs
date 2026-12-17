@@ -1004,6 +1004,359 @@ pub fn extract_opencode_transcripts(
     turns
 }
 
+/// Return true when `table` has a column named `col` (lets optional Hermes columns degrade gracefully).
+fn sqlite_has_column(conn: &Connection, table: &str, col: &str) -> bool {
+    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) else {
+        return false;
+    };
+    rows.flatten().any(|c| c.eq_ignore_ascii_case(col))
+}
+
+/// Hermes `messages.timestamp` / `sessions.started_at` as UTC: unix seconds (REAL), unix ms, or ISO text.
+fn hermes_timestamp_utc(v: &rusqlite::types::Value) -> Option<DateTime<Utc>> {
+    use rusqlite::types::Value as SqlValue;
+    let from_secs = |s: f64| {
+        let s = if s > 1.0e12 { s / 1000.0 } else { s };
+        if s <= 0.0 {
+            return None;
+        }
+        let secs = s.trunc() as i64;
+        let nsecs = ((s.fract() * 1.0e9) as u32).min(999_999_999);
+        DateTime::<Utc>::from_timestamp(secs, nsecs)
+    };
+    match v {
+        SqlValue::Integer(i) => from_secs(*i as f64),
+        SqlValue::Real(f) => from_secs(*f),
+        SqlValue::Text(s) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .and_then(from_secs)
+            .or_else(|| parse_timestamp_utc(s).ok()),
+        _ => None,
+    }
+}
+
+/// Extract only the human-readable text of a Hermes `messages.content` cell, which is either plain
+/// text or a JSON array of typed content parts (`{"type":"text","text":...}`); image parts are dropped.
+fn hermes_content_text(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('[') {
+        return raw.to_string();
+    }
+    // Only treat it as content parts when it really looks like them (a JSON array of typed parts);
+    // a user who pasted a literal JSON array keeps their text verbatim.
+    let Ok(Value::Array(parts)) = serde_json::from_str::<Value>(trimmed) else {
+        return raw.to_string();
+    };
+    if parts.is_empty()
+        || !parts
+            .iter()
+            .all(|p| p.get("type").and_then(Value::as_str).is_some())
+    {
+        return raw.to_string();
+    }
+    parts
+        .iter()
+        .filter(|p| {
+            matches!(
+                p.get("type").and_then(Value::as_str),
+                Some("text" | "input_text" | "output_text")
+            )
+        })
+        .filter_map(|p| p.get("text").and_then(Value::as_str))
+        .filter(|t| !t.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// Extract Hermes Agent conversations from `[paths] hermes_state_db` (default `~/.hermes/state.db`).
+///
+/// Opens ONLY `state.db`, read-only (the same directory holds `.env` / `auth.json` secrets).
+/// Keeps `user` / `assistant` text content only (no tool rows, `tool_calls`, `reasoning`, or
+/// `_compressed_summary`), skips inactive/compacted rows and archived/hidden sessions, and only
+/// ingests sessions whose `source` is in `[paths] hermes_sources` (default: local interactive
+/// sources, see `default_hermes_sources`) so cron runs and bridged messaging-platform chats stay out
+/// unless explicitly opted in. Compression continuations (`parent_session_id`) share the root
+/// session's thread; `source = "subagent"` sessions are subagent threads.
+pub fn extract_hermes_transcripts(
+    config: &ChronicleConfig,
+    include_subagents: bool,
+    date_from: Option<&str>,
+    date_to: Option<&str>,
+) -> Vec<RawTurn> {
+    let db_path = &config.hermes_state_db;
+    if !db_path.is_file() || config.hermes_sources.is_empty() {
+        return Vec::new();
+    }
+    let Ok(conn) = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return Vec::new();
+    };
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(3));
+
+    let allow_all = config.hermes_sources.iter().any(|s| s == "*");
+    let source_allowed = |src: &str| {
+        allow_all
+            || config
+                .hermes_sources
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(src.trim()))
+    };
+
+    // Optional columns differ across Hermes versions; only filter on the ones that exist.
+    let col = |t: &str, c: &str| sqlite_has_column(&conn, t, c);
+    let opt_col = |t: &str, c: &str| {
+        if col(t, c) {
+            c.to_string()
+        } else {
+            "NULL".to_string()
+        }
+    };
+
+    struct HermesSession {
+        source: String,
+        parent: Option<String>,
+        title: Option<String>,
+        model: String,
+        workspace: String,
+        started_at: Option<DateTime<Utc>>,
+        eligible: bool,
+    }
+    // Load every session (not just eligible ones) so compression chains can be walked to their root
+    // even when an ancestor is archived/hidden or from a source that is not allowlisted.
+    let s_sql = format!(
+        "SELECT id, COALESCE(source, ''), {}, {}, COALESCE(model, ''), {}, {}, {}, {}, {} FROM sessions",
+        opt_col("sessions", "parent_session_id"),
+        opt_col("sessions", "title"),
+        opt_col("sessions", "git_repo_root"),
+        opt_col("sessions", "cwd"),
+        opt_col("sessions", "started_at"),
+        opt_col("sessions", "archived"),
+        opt_col("sessions", "hidden"),
+    );
+    let mut sessions: HashMap<String, HermesSession> = HashMap::new();
+    if let Ok(mut stmt) = conn.prepare(&s_sql)
+        && let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2).unwrap_or(None),
+                r.get::<_, Option<String>>(3).unwrap_or(None),
+                r.get::<_, String>(4).unwrap_or_default(),
+                r.get::<_, Option<String>>(5).unwrap_or(None),
+                r.get::<_, Option<String>>(6).unwrap_or(None),
+                r.get::<_, rusqlite::types::Value>(7)?,
+                r.get::<_, Option<i64>>(8).unwrap_or(None).unwrap_or(0) != 0
+                    || r.get::<_, Option<i64>>(9).unwrap_or(None).unwrap_or(0) != 0,
+            ))
+        })
+    {
+        for (sid, source, parent, title, model, repo_root, cwd, started, archived_or_hidden) in
+            rows.flatten()
+        {
+            let eligible = !archived_or_hidden && source_allowed(&source);
+            let ws_path = repo_root
+                .filter(|s| !s.trim().is_empty())
+                .or(cwd)
+                .unwrap_or_default();
+            sessions.insert(
+                sid,
+                HermesSession {
+                    source: source.trim().to_lowercase(),
+                    parent: parent.filter(|p| !p.trim().is_empty()),
+                    title,
+                    model,
+                    workspace: workspace_label_from_path(&ws_path),
+                    started_at: hermes_timestamp_utc(&started),
+                    eligible,
+                },
+            );
+        }
+    }
+    if !sessions.values().any(|s| s.eligible) {
+        return Vec::new();
+    }
+
+    // `parent_session_id` is NOT a subagent marker: Hermes sets it when context compression (and the
+    // TUI/relay paths) continue a conversation in a fresh child session. Walk each chain to its root
+    // (cycle guard + depth cap) so a compressed conversation stays one Kiroku thread.
+    let root_of = |sid: &str| -> String {
+        let mut cur = sid.to_string();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for _ in 0..64 {
+            if !seen.insert(cur.clone()) {
+                break;
+            }
+            match sessions.get(&cur).and_then(|s| s.parent.as_ref()) {
+                Some(p) if sessions.contains_key(p) => cur = p.clone(),
+                _ => break,
+            }
+        }
+        cur
+    };
+
+    // Fast pushdown on timestamp when date_from is provided (with 1-day UTC safety margin). Numeric
+    // comparison is conservative: ms or ISO-text timestamps always pass and are re-filtered below.
+    let since_secs: Option<f64> = date_from.and_then(|df| {
+        chrono::NaiveDate::parse_from_str(df.trim(), "%Y-%m-%d")
+            .ok()
+            .and_then(|d| d.checked_sub_days(chrono::Days::new(1)))
+            .and_then(|d| d.and_hms_opt(0, 0, 0))
+            .map(|d| d.and_utc().timestamp() as f64)
+    });
+    let mut m_where: Vec<String> = vec![
+        "role IN ('user', 'assistant')".to_string(),
+        "content IS NOT NULL".to_string(),
+    ];
+    if col("messages", "active") {
+        m_where.push("COALESCE(active, 1) != 0".to_string());
+    }
+    if col("messages", "compacted") {
+        m_where.push("COALESCE(compacted, 0) = 0".to_string());
+    }
+    if let Some(since) = since_secs {
+        m_where.push(format!("(timestamp IS NULL OR timestamp >= {since})"));
+    }
+    let m_sql = format!(
+        "SELECT rowid, session_id, role, content, timestamp FROM messages WHERE {} ORDER BY session_id ASC, rowid ASC",
+        m_where.join(" AND ")
+    );
+    let mut msgs_by_sess: HashMap<String, Vec<(i64, String, String, rusqlite::types::Value)>> =
+        HashMap::new();
+    if let Ok(mut stmt) = conn.prepare(&m_sql)
+        && let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3).unwrap_or_default(),
+                r.get::<_, rusqlite::types::Value>(4)?,
+            ))
+        })
+    {
+        for (rowid, sid, role, content, ts) in rows.flatten() {
+            if sessions.get(&sid).is_some_and(|s| s.eligible) {
+                msgs_by_sess
+                    .entry(sid)
+                    .or_default()
+                    .push((rowid, role, content, ts));
+            }
+        }
+    }
+
+    let mut turns = Vec::new();
+    for (sid, s_msgs) in msgs_by_sess {
+        let Some(sess) = sessions.get(&sid) else {
+            continue;
+        };
+        // Hermes marks delegated subagent runs with `source = "subagent"`.
+        let is_sub = sess.source == "subagent";
+        if is_sub && !include_subagents {
+            continue;
+        }
+        let author = resolve_extracted_agent(Some(&sess.model), "hermes", config);
+        // Subagent runs stay their own thread; everything else joins its compression chain's root.
+        let root_sid = if is_sub { sid.clone() } else { root_of(&sid) };
+        let root = sessions.get(&root_sid).unwrap_or(sess);
+        let cid = format!("hermes:{root_sid}");
+        let workspace = if sess.workspace == "unknown" {
+            root.workspace.clone()
+        } else {
+            sess.workspace.clone()
+        };
+
+        let mut first_user_raw: Option<String> = None;
+        let mut first_user_clean: Option<String> = None;
+        let mut session_turns: Vec<(i64, String, String, String)> = Vec::new();
+        for (rowid, role, content, ts) in s_msgs {
+            let Some(dt) = hermes_timestamp_utc(&ts).or(sess.started_at) else {
+                continue;
+            };
+            let utc_iso = dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+            let text = hermes_content_text(&content);
+            if role == "user" {
+                if first_user_raw.is_none() {
+                    first_user_raw = Some(text.clone());
+                }
+                let cleaned = clean_user_content(&text, 1600);
+                if cleaned.is_empty() {
+                    continue;
+                }
+                if first_user_clean.is_none() {
+                    first_user_clean = Some(cleaned.clone());
+                }
+                session_turns.push((rowid, role, cleaned, utc_iso));
+            } else {
+                let cleaned = clean_assistant_content(&text);
+                if cleaned.trim().is_empty() {
+                    continue;
+                }
+                session_turns.push((rowid, role, cleaned, utc_iso));
+            }
+        }
+        if session_turns.is_empty() {
+            continue;
+        }
+        let explicit_title = root
+            .title
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .or(sess.title.as_deref());
+        let title = derive_title(&root_sid, explicit_title, first_user_clean.as_deref());
+        let thread_kind = classify_thread_kind(first_user_raw.as_deref(), is_sub);
+        let m_eff = if sess.model.trim().is_empty() {
+            "hermes".to_string()
+        } else {
+            sess.model.clone()
+        };
+
+        for (step, role, cleaned, utc_iso) in session_turns {
+            let local_date = to_local_date(&utc_iso, &config.timezone_name);
+            if let Some(df) = date_from
+                && local_date.as_str() < df
+            {
+                continue;
+            }
+            if let Some(dt) = date_to
+                && local_date.as_str() > dt
+            {
+                continue;
+            }
+            let char_count = cleaned.chars().count();
+            turns.push(RawTurn {
+                id: format!("{cid}:{step}"),
+                conversation_id: cid.clone(),
+                step_index: step,
+                role,
+                occurred_at: utc_iso,
+                local_date,
+                thread_title: title.clone(),
+                workspace: workspace.clone(),
+                content: cleaned,
+                author_agent: author.clone(),
+                model_name: m_eff.clone(),
+                thread_kind: thread_kind.to_string(),
+                is_subagent: is_sub,
+                char_count,
+            });
+        }
+    }
+
+    turns.sort_by(|a, b| {
+        a.occurred_at
+            .cmp(&b.occurred_at)
+            .then_with(|| a.conversation_id.cmp(&b.conversation_id))
+            .then_with(|| a.step_index.cmp(&b.step_index))
+    });
+    turns
+}
+
 pub fn extract_grok_transcripts(
     config: &ChronicleConfig,
     date_from: Option<&str>,
@@ -2390,6 +2743,7 @@ pub fn extract_all_harnesses_with_known(
     let ag = extract_antigravity_transcripts(config, include_subagents, date_from, date_to);
     let cc = extract_claude_transcripts(config, include_subagents, date_from, date_to);
     let oc = extract_opencode_transcripts(config, include_subagents, date_from, date_to);
+    let hm = extract_hermes_transcripts(config, include_subagents, date_from, date_to);
     let gk = extract_grok_transcripts(config, date_from, date_to);
     let cx = extract_codex_transcripts(config, date_from, date_to);
     let cur = extract_cursor_transcripts(config, date_from, date_to);
@@ -2404,7 +2758,7 @@ pub fn extract_all_harnesses_with_known(
             seen_cids.insert(cid.clone());
         }
     }
-    for slice in [&ag, &cc, &oc, &gk, &cx, &cur, &pi] {
+    for slice in [&ag, &cc, &oc, &hm, &gk, &cx, &cur, &pi] {
         for t in slice {
             seen_cids.insert(t.conversation_id.clone());
             if t.role == "assistant" && first_asst_seen.insert(t.conversation_id.clone()) {
@@ -2422,6 +2776,7 @@ pub fn extract_all_harnesses_with_known(
         ag.len()
             + cc.len()
             + oc.len()
+            + hm.len()
             + gk.len()
             + cx.len()
             + cur.len()
@@ -2429,10 +2784,11 @@ pub fn extract_all_harnesses_with_known(
             + t3.len()
             + extra.len(),
     );
-    let (ag_n, cc_n, oc_n, gk_n, cx_n, cur_n, pi_n, t3_n, extra_n) = (
+    let (ag_n, cc_n, oc_n, hm_n, gk_n, cx_n, cur_n, pi_n, t3_n, extra_n) = (
         ag.len(),
         cc.len(),
         oc.len(),
+        hm.len(),
         gk.len(),
         cx.len(),
         cur.len(),
@@ -2443,6 +2799,7 @@ pub fn extract_all_harnesses_with_known(
     all.extend(ag);
     all.extend(cc);
     all.extend(oc);
+    all.extend(hm);
     all.extend(gk);
     all.extend(cx);
     all.extend(cur);
@@ -2469,6 +2826,7 @@ pub fn extract_all_harnesses_with_known(
         "antigravity": ag_n,
         "claude_code": cc_n,
         "opencode": oc_n,
+        "hermes": hm_n,
         "grok": gk_n,
         "codex": cx_n,
         "cursor": cur_n,
@@ -2479,7 +2837,7 @@ pub fn extract_all_harnesses_with_known(
         "total": all.len(),
     });
 
-    // Apply optional `[workspace_aliases]` persona routing across all 9 harnesses
+    // Apply optional `[workspace_aliases]` persona routing across all 10 harnesses
     if !config.workspace_aliases.is_empty() {
         for t in &mut all {
             t.author_agent = config.apply_workspace_alias(&t.workspace, &t.author_agent);

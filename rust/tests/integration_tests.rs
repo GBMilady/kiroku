@@ -7,14 +7,15 @@ use kiroku::backup::{backup_chronicle, backup_status_report, load_sync_state, re
 use kiroku::brief::render_boot_brief;
 use kiroku::config::{ChronicleConfig, safe_socket_path};
 use kiroku::extractor::{
-    extract_codex_transcripts, extract_extra_transcript_dirs, extract_pi_omp_transcripts,
-    extract_t3_statev2_transcripts, import_generic_transcript, infer_agent_from_model,
+    extract_all_harnesses_with_known, extract_codex_transcripts, extract_extra_transcript_dirs,
+    extract_hermes_transcripts, extract_pi_omp_transcripts, extract_t3_statev2_transcripts,
+    import_generic_transcript, infer_agent_from_model,
 };
 use kiroku::mcp::{CallContext, handle_jsonrpc_message};
 use kiroku::models::RawTurn;
 use kiroku::setup::{
-    is_newer_version, run_backfill_prepare, run_doctor, run_init, run_sleep_consolidation,
-    update_cache_path,
+    is_newer_version, run_backfill_prepare, run_backfill_prepare_with_options, run_doctor,
+    run_init, run_sleep_consolidation, update_cache_path,
 };
 use kiroku::storage::{
     AmendOpts, CURRENT_SCHEMA_VERSION, ChronicleStore, RecordEpisodeOpts, SearchOpts,
@@ -2291,6 +2292,262 @@ fn test_p1_isolation_guards_and_skip_model_doctor_ok() {
     let rd_wide_v: serde_json::Value =
         serde_json::from_str(rd_wide["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert!(rd_wide_v["context_before"][0].get("truncated").is_none());
+}
+
+#[test]
+fn test_hermes_state_db_extraction_sources_subagents_and_incremental() {
+    let td = tempfile::tempdir().unwrap();
+    let data_dir = td.path().join("data");
+    let hermes_dir = td.path().join(".hermes");
+    fs::create_dir_all(&hermes_dir).unwrap();
+    let state_db = hermes_dir.join("state.db");
+
+    // Minimal Hermes Agent state.db fixture (subset of the real schema plus a few unused extras)
+    {
+        let conn = rusqlite::Connection::open(&state_db).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY, source TEXT NOT NULL, user_id TEXT, chat_id TEXT, display_name TEXT,
+                model TEXT, parent_session_id TEXT, started_at REAL, ended_at REAL, title TEXT, cwd TEXT,
+                git_repo_root TEXT, archived INTEGER DEFAULT 0, hidden INTEGER DEFAULT 0, profile_name TEXT
+            );
+            CREATE TABLE messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT,
+                tool_call_id TEXT, tool_calls TEXT, tool_name TEXT, timestamp REAL NOT NULL, token_count INTEGER,
+                reasoning TEXT, active INTEGER DEFAULT 1, compacted INTEGER DEFAULT 0, _compressed_summary TEXT
+            );
+            INSERT INTO sessions (id, source, model, parent_session_id, started_at, title, cwd, git_repo_root) VALUES
+                ('s-cli', 'cli', 'anthropic/claude-opus-4.6', NULL, 1797069600, 'Hermes CLI Session', '/tmp/HermesProj/sub', '/tmp/HermesProj'),
+                ('s-cont', 'local', 'anthropic/claude-opus-4.6', 's-cli', 1797071400, NULL, '/tmp/HermesProj', NULL),
+                ('s-sub', 'subagent', 'openai/gpt-6.3-astra', 's-cli', 1797069900, 'Delegated research', '/tmp/HermesProj', NULL),
+                ('s-loc', 'local', 'nousresearch/hermes-4-405b', NULL, 1797080400, 'Local desktop chat', '/tmp/Other', NULL),
+                ('s-cron', 'cron', 'anthropic/claude-opus-4.6', NULL, 1797084000, 'Nightly job', NULL, NULL),
+                ('s-tg', 'telegram', 'anthropic/claude-opus-4.6', NULL, 1797073200, 'Telegram DM', NULL, NULL);
+            INSERT INTO sessions (id, source, model, started_at, title, archived) VALUES
+                ('s-arch', 'cli', 'anthropic/claude-opus-4.6', 1797076800, 'Archived', 1);
+            INSERT INTO messages (session_id, role, content, tool_calls, tool_name, timestamp, reasoning, active, compacted, _compressed_summary) VALUES
+                ('s-cli', 'user', 'Please refactor the Hermes parser', NULL, NULL, 1797069660, NULL, 1, 0, NULL),
+                ('s-cli', 'assistant', '[{"type":"text","text":"Refactored the parser into smaller pieces."},{"type":"image_url","image_url":{"url":"https://example.invalid/x.png"}}]', NULL, NULL, 1797069720, 'private chain of thought', 1, 0, NULL),
+                ('s-cli', 'assistant', '', '[{"id":"call_1","function":{"name":"terminal"}}]', NULL, 1797069780, NULL, 1, 0, NULL),
+                ('s-cli', 'tool', 'tool output that must be skipped', NULL, 'terminal', 1797069780, NULL, 1, 0, NULL),
+                ('s-cli', 'assistant', 'Stale inactive branch reply', NULL, NULL, 1797069840, NULL, 0, 0, NULL),
+                ('s-cli', 'user', 'Old compacted user message', NULL, NULL, 1797069840, NULL, 1, 1, 'summary must not be used'),
+                ('s-cont', 'user', 'Continue after compression: wire the parser', NULL, NULL, 1797071460, NULL, 1, 0, NULL),
+                ('s-cont', 'assistant', 'Wired the parser into the CLI after compression.', NULL, NULL, 1797071520, NULL, 1, 0, NULL),
+                ('s-loc', 'user', 'Summarize what changed today', NULL, NULL, 1797080460, NULL, 1, 0, NULL),
+                ('s-loc', 'assistant', 'Summarized the parser work from today.', NULL, NULL, 1797080520, NULL, 1, 0, NULL),
+                ('s-cron', 'user', 'Nightly cron prompt', NULL, NULL, 1797084060, NULL, 1, 0, NULL),
+                ('s-cron', 'assistant', 'Nightly cron report', NULL, NULL, 1797084120, NULL, 1, 0, NULL),
+                ('s-sub', 'user', 'Research the parser edge cases', NULL, NULL, 1797069960, NULL, 1, 0, NULL),
+                ('s-sub', 'assistant', 'Found three parser edge cases worth testing.', NULL, NULL, 1797070020, NULL, 1, 0, NULL),
+                ('s-tg', 'user', 'Private chat platform message', NULL, NULL, 1797073260, NULL, 1, 0, NULL),
+                ('s-tg', 'assistant', 'Private chat platform reply', NULL, NULL, 1797073320, NULL, 1, 0, NULL),
+                ('s-arch', 'user', 'Archived session message', NULL, NULL, 1797076860, NULL, 1, 0, NULL),
+                ('s-arch', 'assistant', 'Archived session reply', NULL, NULL, 1797076920, NULL, 1, 0, NULL);
+            "#,
+        )
+        .unwrap();
+    }
+    // Secrets that share the Hermes directory; the extractor must only ever open state.db
+    fs::write(
+        hermes_dir.join(".env"),
+        "OPENROUTER_API_KEY=sk-should-never-be-read\n",
+    )
+    .unwrap();
+
+    // 1. [paths] hermes_state_db / hermes_sources parse, with a local-sources-only default
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::write(
+        data_dir.join("config.toml"),
+        format!(
+            "[paths]\nhermes_state_db = \"{}\"\n",
+            state_db.to_string_lossy().replace('\\', "\\\\"),
+        ),
+    )
+    .unwrap();
+    let parsed = ChronicleConfig::from_env(Some(data_dir.clone()), None);
+    assert_eq!(parsed.hermes_state_db, state_db);
+    assert_eq!(
+        parsed.hermes_sources,
+        kiroku::config::default_hermes_sources()
+    );
+    assert!(
+        !parsed
+            .hermes_sources
+            .iter()
+            .any(|s| s == "cron" || s == "telegram")
+    );
+    fs::write(
+        data_dir.join("config.toml"),
+        "[paths]\nhermes_sources = [\" CLI \", \"Telegram\", \"cli\"]\n",
+    )
+    .unwrap();
+    let parsed = ChronicleConfig::from_env(Some(data_dir.clone()), None);
+    assert_eq!(
+        parsed.hermes_sources,
+        vec!["cli".to_string(), "telegram".to_string()]
+    );
+
+    let mut cfg = ChronicleConfig::for_test(data_dir.clone());
+    cfg.hermes_state_db = state_db.clone();
+
+    // 2. Default pass: local sources, no subagents, no cron/chat/tool/inactive/compacted/archived rows
+    let turns = extract_hermes_transcripts(&cfg, false, None, None);
+    assert_eq!(turns.len(), 6, "{turns:#?}");
+    assert_eq!(turns[0].conversation_id, "hermes:s-cli");
+    assert_eq!(turns[0].role, "user");
+    assert_eq!(turns[0].content, "Please refactor the Hermes parser");
+    assert_eq!(turns[0].occurred_at, "2026-12-12T10:01:00Z");
+    assert_eq!(turns[0].local_date, "2026-12-12");
+    assert_eq!(turns[1].role, "assistant");
+    assert_eq!(
+        turns[1].content,
+        "Refactored the parser into smaller pieces."
+    );
+    assert_eq!(turns[0].author_agent, "opus");
+    assert_eq!(turns[0].model_name, "anthropic/claude-opus-4.6");
+    assert_eq!(turns[0].thread_title, "Hermes CLI Session");
+    assert_eq!(turns[0].workspace, "HermesProj");
+    assert_eq!(turns[0].thread_kind, "direct");
+
+    // Compression continuation (parent_session_id, source=local) stays in the root thread
+    let chain: Vec<_> = turns
+        .iter()
+        .filter(|t| t.conversation_id == "hermes:s-cli")
+        .collect();
+    assert_eq!(chain.len(), 4);
+    assert!(chain.iter().all(|t| t.thread_title == "Hermes CLI Session"
+        && t.workspace == "HermesProj"
+        && t.thread_kind == "direct"
+        && !t.is_subagent));
+    assert!(
+        chain
+            .iter()
+            .any(|t| t.content == "Wired the parser into the CLI after compression.")
+    );
+    assert!(!turns.iter().any(|t| t.conversation_id == "hermes:s-cont"));
+
+    // A standalone local session is included by default; an unknown model falls back to `hermes`
+    let local: Vec<_> = turns
+        .iter()
+        .filter(|t| t.conversation_id == "hermes:s-loc")
+        .collect();
+    assert_eq!(local.len(), 2);
+    assert_eq!(local[0].author_agent, "hermes");
+    assert_eq!(local[0].workspace, "Other");
+    assert_eq!(local[0].thread_title, "Local desktop chat");
+    let joined: String = turns.iter().map(|t| t.content.as_str()).collect();
+    for banned in [
+        "tool output",
+        "Stale inactive",
+        "compacted",
+        "summary must not",
+        "chain of thought",
+        "Private chat",
+        "Archived",
+        "Nightly cron",
+        "edge cases",
+    ] {
+        assert!(!joined.contains(banned), "leaked {banned:?}");
+    }
+
+    // 3. source=subagent sessions only with include_subagents (own thread); model -> lineage mapping
+    let with_sub = extract_hermes_transcripts(&cfg, true, None, None);
+    assert_eq!(with_sub.len(), 8);
+    let sub: Vec<_> = with_sub
+        .iter()
+        .filter(|t| t.conversation_id == "hermes:s-sub")
+        .collect();
+    assert_eq!(sub.len(), 2);
+    assert!(
+        sub.iter()
+            .all(|t| t.is_subagent && t.thread_kind == "subagent")
+    );
+    assert_eq!(sub[0].author_agent, "astra");
+
+    // 4. Allowlisted chat sources are opt-in; aliases and workspace aliases still apply
+    let mut opted = cfg.clone();
+    opted.hermes_sources = vec!["cli".to_string(), "telegram".to_string()];
+    opted
+        .agent_aliases
+        .insert("anthropic/claude-opus-4.6".to_string(), "aria".to_string());
+    let opted_turns = extract_hermes_transcripts(&opted, false, None, None);
+    assert_eq!(opted_turns.len(), 4);
+    assert!(
+        opted_turns
+            .iter()
+            .any(|t| t.conversation_id == "hermes:s-tg")
+    );
+    assert!(opted_turns.iter().all(|t| t.author_agent == "aria"));
+    opted.hermes_sources = vec!["*".to_string()];
+    let everything = extract_hermes_transcripts(&opted, false, None, None);
+    assert_eq!(everything.len(), 10);
+    assert!(
+        everything
+            .iter()
+            .any(|t| t.conversation_id == "hermes:s-cron")
+    );
+    assert!(
+        !everything
+            .iter()
+            .any(|t| t.conversation_id == "hermes:s-arch")
+    );
+    opted.hermes_sources = Vec::new();
+    assert!(extract_hermes_transcripts(&opted, true, None, None).is_empty());
+    let mut ws_cfg = cfg.clone();
+    ws_cfg
+        .workspace_aliases
+        .insert("hermesproj:opus".to_string(), "muse".to_string());
+    let ws_res = extract_all_harnesses_with_known(&ws_cfg, false, None, None, None);
+    assert_eq!(ws_res.turns.len(), 6);
+    let proj: Vec<_> = ws_res
+        .turns
+        .iter()
+        .filter(|t| t.workspace == "HermesProj")
+        .collect();
+    assert_eq!(proj.len(), 4);
+    assert!(proj.iter().all(|t| t.author_agent == "muse"));
+
+    // 5. Wired into the all-harness pass, backfill --discover counts, and doctor path reporting
+    let all = extract_all_harnesses_with_known(&cfg, false, None, None, None);
+    assert_eq!(all.counts["hermes"], 6);
+    let disc =
+        run_backfill_prepare_with_options(&cfg, "multi-lineage", None, false, false, true).unwrap();
+    assert_eq!(disc["harnesses"]["hermes"], 6);
+    let doc = run_doctor(&cfg).unwrap();
+    assert_eq!(doc["transcript_sources"]["hermes"]["exists"], true);
+    assert_eq!(
+        doc["transcript_sources"]["hermes"]["sources"],
+        json!([
+            "local", "cli", "tui", "gui", "desktop", "oneshot", "subagent"
+        ])
+    );
+
+    // 6. Incremental watcher-style passes: re-indexing is idempotent and only new rows change
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+    let first = store.index_raw_turns(&all.turns, false).unwrap();
+    assert_eq!(first["changed"], 6);
+    {
+        let conn = rusqlite::Connection::open(&state_db).unwrap();
+        conn.execute_batch(
+            "INSERT INTO messages (session_id, role, content, timestamp) VALUES
+                ('s-cli', 'user', 'Now add tests for the parser', 1797238800),
+                ('s-cli', 'assistant', 'Added parser tests covering all edge cases.', 1797238860);",
+        )
+        .unwrap();
+    }
+    let known = store.existing_native_conversation_ids().unwrap_or_default();
+    let tick =
+        extract_all_harnesses_with_known(&cfg, false, Some("2026-12-14"), None, Some(&known));
+    assert_eq!(tick.counts["hermes"], 2);
+    assert!(tick.turns.iter().all(|t| t.local_date == "2026-12-14"));
+    let second = store.index_raw_turns(&tick.turns, false).unwrap();
+    assert_eq!(second["changed"], 2);
+    let full = extract_all_harnesses_with_known(&cfg, false, None, None, Some(&known));
+    assert_eq!(full.counts["hermes"], 8);
+    let third = store.index_raw_turns(&full.turns, false).unwrap();
+    assert_eq!(third["changed"], 0);
 }
 
 #[test]
