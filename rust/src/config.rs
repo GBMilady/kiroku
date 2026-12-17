@@ -53,6 +53,45 @@ pub fn normalize_user_aliases(raw: &[String]) -> Vec<String> {
     out
 }
 
+/// Comparison key for a workspace label.
+///
+/// Windows paths (drive-letter or UNC) are case-insensitive and may arrive
+/// with either separator style (e.g. `D:\\Proj` from one session and
+/// `d:/Proj` from another), so they are lowercased with `/` separators and
+/// no trailing slash. Other workspace labels (basenames, as produced by
+/// the extractors) compare case-insensitively, matching
+/// `[workspace_aliases]` routing. Callers keep the original spelling for
+/// display and group/match on this key.
+pub fn workspace_comparison_key(workspace: &str) -> String {
+    let trimmed = workspace.trim();
+    let bytes = trimmed.as_bytes();
+    let is_drive = bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/');
+    let is_unc = trimmed.starts_with("\\\\") || trimmed.starts_with("//");
+    if !is_drive && !is_unc {
+        return trimmed.replace('\\', "/").to_lowercase();
+    }
+    let mut key = trimmed.replace('\\', "/").to_lowercase();
+    while key.len() > 1 && key.ends_with('/') {
+        // Keep a bare drive root (`d:/`) intact.
+        if key.len() == 3 && key.as_bytes()[1] == b':' {
+            break;
+        }
+        key.pop();
+    }
+    key
+}
+
+/// Normalise a `[workspace_aliases]` key (`<workspace>` or
+/// `<workspace>:<lineage>`) the same way `apply_workspace_alias`
+/// normalises its candidates, so a Windows path written with backslashes
+/// or a capital drive letter still matches.
+fn normalize_workspace_alias_key(key: &str) -> String {
+    key.trim().to_lowercase().replace('\\', "/")
+}
+
 /// Pure, cross-platform helper that picks a non-generic OS account name from primary/fallback
 /// env vars or home-directory basename, skipping generic/CI usernames (`root`, `admin`,
 /// `administrator`, `runner`, `ubuntu`, `nobody`, `system`) and `"user"`.
@@ -1261,7 +1300,9 @@ impl ChronicleConfig {
         if self.workspace_aliases.is_empty() {
             return current_agent.to_string();
         }
-        let ws_lc = workspace.trim().to_lowercase();
+        // Windows workspaces compare case-insensitively with one separator
+        // style; other labels keep the historical lowercase matching.
+        let ws_lc = workspace_comparison_key(workspace);
         if ws_lc.is_empty() {
             return current_agent.to_string();
         }
@@ -1275,7 +1316,12 @@ impl ChronicleConfig {
             base_lc.to_string(),
         ];
         for key in &candidates {
-            if let Some(target) = self.workspace_aliases.get(key) {
+            if let Some(target) = self
+                .workspace_aliases
+                .iter()
+                .find(|(k, _)| normalize_workspace_alias_key(k) == *key)
+                .map(|(_, v)| v)
+            {
                 return self.resolve_agent(Some(target));
             }
         }

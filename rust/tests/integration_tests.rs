@@ -2404,6 +2404,87 @@ fn test_alias_cli_workspace_routing_and_backfill_discover() {
 }
 
 #[test]
+fn test_windows_workspace_paths_compare_case_insensitively() {
+    use kiroku::config::workspace_comparison_key;
+    assert_eq!(
+        workspace_comparison_key(r"D:\BentoFolio"),
+        workspace_comparison_key(r"d:\bentofolio")
+    );
+    assert_eq!(
+        workspace_comparison_key(r"C:\Users\USER\Documents"),
+        "c:/users/user/documents"
+    );
+    assert_eq!(
+        workspace_comparison_key(r"\\Server\Share\Proj\\"),
+        "//server/share/proj"
+    );
+    // Workspace labels (basenames) compare case-insensitively, matching
+    // [workspace_aliases] routing.
+    assert_eq!(
+        workspace_comparison_key("BentoFolio"),
+        workspace_comparison_key("bentofolio")
+    );
+
+    // [workspace_aliases] written with backslashes / capital drive letter
+    // matches either spelling, full-path and basename forms alike.
+    let td = tempfile::tempdir().unwrap();
+    let mut cfg = ChronicleConfig::for_test(td.path().join("data"));
+    cfg.workspace_aliases
+        .insert(r"D:\BentoFolio:opus".to_string(), "aria".to_string());
+    assert_eq!(cfg.apply_workspace_alias(r"d:\bentofolio", "opus"), "aria");
+    assert_eq!(cfg.apply_workspace_alias("D:/BentoFolio/", "opus"), "aria");
+    assert_eq!(cfg.apply_workspace_alias(r"d:\bentofolio", "neon"), "neon");
+
+    // --discover groups both spellings into one workspace, keeping the
+    // first-seen spelling for display.
+    let cc_dir = td.path().join("claude_projects").join("-win-proj");
+    std::fs::create_dir_all(&cc_dir).unwrap();
+    for (file, cwd) in [
+        ("s1.jsonl", r"D:\BentoFolio"),
+        ("s2.jsonl", r"d:\bentofolio"),
+    ] {
+        let lines = [
+            serde_json::json!({
+                "type": "user", "timestamp": "2026-12-14T00:00:00Z",
+                "cwd": cwd,
+                "message": { "role": "user", "content": "Session work." }
+            }),
+            serde_json::json!({
+                "type": "assistant", "timestamp": "2026-12-14T00:00:10Z",
+                "cwd": cwd,
+                "message": { "role": "assistant", "model": "claude-opus-5-5",
+                             "content": [{ "type": "text", "text": "Done." }] }
+            }),
+        ];
+        std::fs::write(
+            cc_dir.join(file),
+            lines
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+    }
+    let mut scan_cfg = ChronicleConfig::for_test(td.path().join("data2"));
+    scan_cfg.claude_projects_dir = td.path().join("claude_projects");
+    let disc = kiroku::setup::run_backfill_prepare_with_options(
+        &scan_cfg,
+        "multi-lineage",
+        None,
+        true,
+        false,
+        true,
+    )
+    .unwrap();
+    let wss = disc["workspaces_discovered"].as_array().unwrap();
+    assert_eq!(wss.len(), 1, "spellings must group: {wss:?}");
+    assert_eq!(wss[0]["workspace"], "BentoFolio");
+    assert_eq!(wss[0]["turns"], 4);
+}
+
+#[test]
 fn test_audit2_p1_short_handle_privacy_raw_paging_and_hardening() {
     let td = tempfile::tempdir().unwrap();
     let data_dir = td.path().join("data");

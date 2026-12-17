@@ -2491,10 +2491,14 @@ fn summarize_discovered_models(turns: &[crate::models::RawTurn]) -> (Vec<Value>,
         "omp",
         "antigravity",
     ];
-    // Key: (raw_model_name, resolved_lineage) -> (turns, sessions, workspaces)
-    let mut by_model: BTreeMap<(String, String), (usize, BTreeSet<String>, BTreeSet<String>)> =
-        BTreeMap::new();
-    let mut by_ws: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
+    // Key: (raw_model_name, resolved_lineage) -> (turns, sessions, workspaces).
+    // Workspaces are keyed by comparison key (Windows paths compare
+    // case-insensitively) and keep the first-seen spelling for display.
+    let mut by_model: BTreeMap<
+        (String, String),
+        (usize, BTreeSet<String>, BTreeMap<String, String>),
+    > = BTreeMap::new();
+    let mut by_ws: BTreeMap<String, (String, usize, BTreeSet<String>)> = BTreeMap::new();
 
     for t in turns {
         let model_lbl = if t.model_name.trim().is_empty() {
@@ -2504,19 +2508,21 @@ fn summarize_discovered_models(turns: &[crate::models::RawTurn]) -> (Vec<Value>,
         };
         let ent = by_model
             .entry((model_lbl, t.author_agent.clone()))
-            .or_insert_with(|| (0, BTreeSet::new(), BTreeSet::new()));
+            .or_insert_with(|| (0, BTreeSet::new(), BTreeMap::new()));
         ent.0 += 1;
         ent.1.insert(t.conversation_id.clone());
         if !t.workspace.is_empty() {
-            ent.2.insert(t.workspace.clone());
+            let key = crate::config::workspace_comparison_key(&t.workspace);
+            ent.2.entry(key).or_insert_with(|| t.workspace.clone());
         }
 
         if !t.workspace.is_empty() {
+            let key = crate::config::workspace_comparison_key(&t.workspace);
             let went = by_ws
-                .entry(t.workspace.clone())
-                .or_insert_with(|| (0, BTreeSet::new()));
-            went.0 += 1;
-            went.1.insert(t.author_agent.clone());
+                .entry(key)
+                .or_insert_with(|| (t.workspace.clone(), 0, BTreeSet::new()));
+            went.1 += 1;
+            went.2.insert(t.author_agent.clone());
         }
     }
 
@@ -2524,7 +2530,7 @@ fn summarize_discovered_models(turns: &[crate::models::RawTurn]) -> (Vec<Value>,
         .into_iter()
         .map(|((model, lineage), (tcnt, sess, wss))| {
             let is_fallback = generic_fallbacks.contains(&lineage.as_str());
-            let ws_list: Vec<String> = wss.into_iter().take(6).collect();
+            let ws_list: Vec<String> = wss.into_values().take(6).collect();
             (
                 tcnt,
                 json!({
@@ -2542,7 +2548,7 @@ fn summarize_discovered_models(turns: &[crate::models::RawTurn]) -> (Vec<Value>,
 
     let mut ws_vec: Vec<(usize, Value)> = by_ws
         .into_iter()
-        .map(|(ws, (tcnt, lins))| {
+        .map(|(_key, (ws, tcnt, lins))| {
             let l_list: Vec<String> = lins.into_iter().collect();
             (
                 tcnt,
