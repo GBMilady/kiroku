@@ -8341,3 +8341,800 @@ fn test_streamable_http_mcp_transport_auth_security_and_bridge() {
     shutdown.store(true, Ordering::SeqCst);
     handle.join().unwrap();
 }
+
+// ----------------------------------------------------------------------
+// N1/N2/N6: chunked embeddings, HTTP embedder correctness, failure isolation, checksums
+// ----------------------------------------------------------------------
+
+/// Tiny in-test OpenAI-compatible embeddings endpoint on 127.0.0.1:0. respond maps the request's
+/// "input" strings to (status, JSON body); every request's inputs are recorded.
+struct MockEmbedServer {
+    url: String,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+}
+
+fn start_mock_embed_server<F>(respond: F) -> MockEmbedServer
+where
+    F: Fn(&[String]) -> (u16, String) + Send + 'static,
+{
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = std::sync::Arc::clone(&requests);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut content_len = 0usize;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let l = line.trim_end();
+                if l.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = l.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            if reader.read_exact(&mut body).is_err() {
+                continue;
+            }
+            let req: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let inputs: Vec<String> = req["input"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(|v| v.as_str().unwrap_or_default().to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            recorded.lock().unwrap().push(inputs.clone());
+            let (status, resp) = respond(&inputs);
+            let raw = format!(
+                "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                if status == 200 { "OK" } else { "Error" },
+                resp.len()
+            );
+            let _ = stream.write_all(raw.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    MockEmbedServer {
+        url: format!("http://{addr}/v1/embeddings"),
+        requests,
+    }
+}
+
+/// OpenAI-style "data" items carrying deterministic hash vectors for each input.
+fn mock_embedding_items(inputs: &[String], dims: usize) -> Vec<serde_json::Value> {
+    use kiroku::embedder::{Embedder, HashEmbedder};
+    let vecs = HashEmbedder::new(dims).embed_documents(inputs).unwrap();
+    vecs.into_iter()
+        .enumerate()
+        .map(|(i, v)| json!({"object": "embedding", "index": i, "embedding": v}))
+        .collect()
+}
+
+fn assert_vecs_close(got: &[Vec<f32>], want: &[Vec<f32>]) {
+    assert_eq!(got.len(), want.len());
+    for (g, w) in got.iter().zip(want) {
+        assert_eq!(g.len(), w.len());
+        for (a, b) in g.iter().zip(w) {
+            assert!((a - b).abs() < 1e-5, "vector mismatch: {a} vs {b}");
+        }
+    }
+}
+
+fn http_test_config(data_dir: PathBuf, url: &str, model: &str) -> ChronicleConfig {
+    let mut cfg = ChronicleConfig::for_test(data_dir);
+    cfg.embedding_backend = "http".to_string();
+    cfg.embedding_http_url = Some(url.to_string());
+    cfg.embedding_model = model.to_string();
+    cfg
+}
+
+#[test]
+fn test_http_embedder_index_order_count_dims_and_retry() {
+    use kiroku::embedder::{
+        EmbedErrorKind, Embedder, HashEmbedder, HttpOpenAiEmbedder, embed_error_kind,
+    };
+    let texts: Vec<String> = vec![
+        "alpha apples orchard".into(),
+        "beta bananas plantation".into(),
+        "gamma grapes vineyard".into(),
+    ];
+    let want = HashEmbedder::new(16).embed_documents(&texts).unwrap();
+
+    // 1. Shuffled (reversed) response order is re-assembled by 'index'; dims auto-detected
+    let shuffled = start_mock_embed_server(|inputs| {
+        let mut items = mock_embedding_items(inputs, 16);
+        items.reverse();
+        (200, json!({"data": items}).to_string())
+    });
+    let emb = HttpOpenAiEmbedder::new("mock-embed".into(), shuffled.url.clone(), None, None);
+    assert_eq!(emb.dims(), 0, "dims unknown before the first response");
+    let got = emb.embed_documents(&texts).unwrap();
+    assert_vecs_close(&got, &want);
+    assert_eq!(emb.dims(), 16, "dims detected from the first response");
+
+    // 2. No 'index' field: falls back to response position
+    let no_index = start_mock_embed_server(|inputs| {
+        let items: Vec<serde_json::Value> = mock_embedding_items(inputs, 16)
+            .into_iter()
+            .map(|it| json!({"embedding": it["embedding"]}))
+            .collect();
+        (200, json!({"data": items}).to_string())
+    });
+    let emb = HttpOpenAiEmbedder::new("mock-embed".into(), no_index.url.clone(), None, None);
+    assert_vecs_close(&emb.embed_documents(&texts).unwrap(), &want);
+
+    // 3. Wrong count: a short response is an error, never a silent mis-assignment
+    let short = start_mock_embed_server(|inputs| {
+        let mut items = mock_embedding_items(inputs, 16);
+        items.pop();
+        (200, json!({"data": items}).to_string())
+    });
+    let emb = HttpOpenAiEmbedder::new("mock-embed".into(), short.url.clone(), None, None);
+    let err = emb.embed_documents(&texts).unwrap_err();
+    assert!(
+        err.to_string().contains("2 embeddings for 3 inputs"),
+        "{err}"
+    );
+
+    // 4. Configured dims differ from the returned vectors: fatal error
+    let emb = HttpOpenAiEmbedder::new("mock-embed".into(), shuffled.url.clone(), None, Some(32));
+    let err = emb.embed_documents(&texts).unwrap_err();
+    assert_eq!(embed_error_kind(&err), Some(EmbedErrorKind::Fatal));
+    assert!(err.to_string().contains("[embedder].dims is 32"), "{err}");
+
+    // 5. Auto-detected dims: a later response with another size is refused (no mixing)
+    let mixed = start_mock_embed_server(|inputs| {
+        let dims = if inputs.iter().any(|t| t.contains("WIDE")) {
+            24
+        } else {
+            16
+        };
+        (
+            200,
+            json!({"data": mock_embedding_items(inputs, dims)}).to_string(),
+        )
+    });
+    let emb = HttpOpenAiEmbedder::new("mock-embed".into(), mixed.url.clone(), None, None);
+    emb.embed_document("narrow input").unwrap();
+    let err = emb.embed_document("WIDE input").unwrap_err();
+    assert_eq!(embed_error_kind(&err), Some(EmbedErrorKind::Fatal));
+    assert!(
+        err.to_string().contains("refusing to mix vector sizes"),
+        "{err}"
+    );
+
+    // 6. Transient 503 is retried with backoff on the same agent
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_srv = std::sync::Arc::clone(&calls);
+    let flaky = start_mock_embed_server(move |inputs| {
+        if calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            (503, json!({"error": "loading model"}).to_string())
+        } else {
+            (
+                200,
+                json!({"data": mock_embedding_items(inputs, 16)}).to_string(),
+            )
+        }
+    });
+    let emb = HttpOpenAiEmbedder::new("mock-embed".into(), flaky.url.clone(), None, None);
+    assert_vecs_close(&emb.embed_documents(&texts).unwrap(), &want);
+    assert_eq!(flaky.requests.lock().unwrap().len(), 2);
+
+    // 7. llama-server "too large" 500 is classified TooLarge and NOT retried
+    let too_large = start_mock_embed_server(|_| {
+        (
+            500,
+            json!({"error": {"code": 500, "message": "input is too large to process. increase the physical batch size"}})
+                .to_string(),
+        )
+    });
+    let emb = HttpOpenAiEmbedder::new("mock-embed".into(), too_large.url.clone(), None, None);
+    let err = emb.embed_documents(&texts).unwrap_err();
+    assert_eq!(embed_error_kind(&err), Some(EmbedErrorKind::TooLarge));
+    assert_eq!(too_large.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn test_embed_missing_isolates_too_large_and_bad_items() {
+    let td = tempfile::tempdir().unwrap();
+    // 500 "too large" whenever an input exceeds 700 chars; 400 for any batch containing POISON.
+    let srv = start_mock_embed_server(|inputs| {
+        if inputs.iter().any(|t| t.contains("POISON")) {
+            return (400, json!({"error": "invalid input"}).to_string());
+        }
+        if inputs.iter().any(|t| t.chars().count() > 700) {
+            return (
+                500,
+                json!({"error": {"message": "input is too large to process. increase the physical batch size"}})
+                    .to_string(),
+            );
+        }
+        (
+            200,
+            json!({"data": mock_embedding_items(inputs, 32)}).to_string(),
+        )
+    });
+    let mut cfg = http_test_config(td.path().join("data"), &srv.url, "mock-embed");
+    cfg.embedding_chunk_chars = Some(1000);
+    cfg.embedding_chunk_overlap_chars = Some(100);
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+
+    let rec = |title: &str, body: &str, embed: bool| {
+        store
+            .record_episode(
+                title,
+                body,
+                RecordEpisodeOpts {
+                    occurred_at: Some("2026-12-14T10:00:00Z"),
+                    author_agent: Some("alpha"),
+                    visibility: "group",
+                    category: "engineering",
+                    embed,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    };
+    for i in 0..4 {
+        rec(
+            &format!("Short note {i}"),
+            &format!("Routine work item number {i}."),
+            false,
+        );
+    }
+    let long_body = (0..120)
+        .map(|i| format!("sentence {i} about the long migration."))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(long_body.chars().count() > 3000);
+    let long_ep = rec("Long design log", &long_body, false);
+    let bad_ep = rec("Bad item", "This narrative contains POISON bytes.", false);
+
+    // A permanently bad item is skipped; the long item is re-chunked at half size; rest completes
+    let report = store.embed_missing_report(&["episodes"], 32).unwrap();
+    assert_eq!(report.embedded, 5, "{report:?}");
+    assert_eq!(report.failed, 1, "{report:?}");
+    assert!(report.chunks > 5, "{report:?}");
+
+    let conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+    let chunk_count = |id: &str| -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM embeddings WHERE item_type = 'episodes' AND item_id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert!(
+        chunk_count(&long_ep.id) >= 6,
+        "long item stored as several chunks"
+    );
+    assert_eq!(chunk_count(&bad_ep.id), 0);
+    // The first (1000-char) attempt was rejected as too large before the half-size retry
+    assert!(
+        srv.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.len() == 1 && r[0].chars().count() > 700)
+    );
+
+    // The skipped item stays missing and is retried (and skipped) on the next pass
+    let again = store.embed_missing_report(&["episodes"], 32).unwrap();
+    assert_eq!((again.embedded, again.failed), (0, 1));
+
+    // Live write path never fails because of the embedder
+    let live_bad = rec("Live bad", "Another POISON narrative.", true);
+    assert_eq!(chunk_count(&live_bad.id), 0);
+    let live_ok = rec("Live ok", "A perfectly normal narrative.", true);
+    assert_eq!(chunk_count(&live_ok.id), 1);
+
+    // An unreachable backend is fatal for the pass (no per-item bisection storm)
+    let dead_url = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}/v1/embeddings", l.local_addr().unwrap())
+    };
+    let dead_cfg = http_test_config(td.path().join("dead"), &dead_url, "mock-embed");
+    let dead = ChronicleStore::open(dead_cfg).unwrap();
+    dead.record_episode(
+        "Unembedded",
+        "Backend is down.",
+        RecordEpisodeOpts {
+            occurred_at: Some("2026-12-14T10:00:00Z"),
+            author_agent: Some("alpha"),
+            visibility: "group",
+            category: "engineering",
+            embed: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let err = dead.embed_missing_report(&["episodes"], 32).unwrap_err();
+    assert_eq!(
+        kiroku::embedder::embed_error_kind(&err),
+        Some(kiroku::embedder::EmbedErrorKind::Fatal)
+    );
+}
+
+#[test]
+fn test_embedder_query_and_document_prefix_selection() {
+    use kiroku::embedder::{BGE_EN_QUERY_PREFIX, create_embedder, default_query_prefix};
+    assert_eq!(
+        default_query_prefix("BAAI/bge-small-en-v1.5"),
+        Some(BGE_EN_QUERY_PREFIX)
+    );
+    assert_eq!(
+        default_query_prefix("bge-large-en"),
+        Some(BGE_EN_QUERY_PREFIX)
+    );
+    assert_eq!(
+        default_query_prefix("BAAI/bge-base-en-v1.5"),
+        Some(BGE_EN_QUERY_PREFIX)
+    );
+    assert_eq!(default_query_prefix("bge-m3"), None);
+    assert_eq!(default_query_prefix("BAAI/bge-m3"), None);
+    assert_eq!(default_query_prefix("nomic-embed-text"), None);
+    assert_eq!(default_query_prefix("Qwen3-Embedding-0.6B"), None);
+
+    let td = tempfile::tempdir().unwrap();
+    let srv = start_mock_embed_server(|inputs| {
+        (
+            200,
+            json!({"data": mock_embedding_items(inputs, 8)}).to_string(),
+        )
+    });
+    let sent = |cfg: &ChronicleConfig| -> (String, String) {
+        let emb = create_embedder(cfg).expect("http embedder");
+        let before = srv.requests.lock().unwrap().len();
+        emb.embed_query("where is the cache").unwrap();
+        emb.embed_document("cache lives in the slab").unwrap();
+        let reqs = srv.requests.lock().unwrap();
+        assert_eq!(reqs.len(), before + 2);
+        (reqs[before][0].clone(), reqs[before + 1][0].clone())
+    };
+
+    // bge-m3: no instruction on either side (it is not the English v1.5 family)
+    let cfg = http_test_config(td.path().join("a"), &srv.url, "bge-m3");
+    assert_eq!(
+        sent(&cfg),
+        (
+            "where is the cache".into(),
+            "cache lives in the slab".into()
+        )
+    );
+
+    // English BGE keeps its query instruction by default; documents stay unprefixed
+    let cfg = http_test_config(td.path().join("b"), &srv.url, "BAAI/bge-small-en-v1.5");
+    let (q, d) = sent(&cfg);
+    assert_eq!(q, format!("{BGE_EN_QUERY_PREFIX}where is the cache"));
+    assert_eq!(d, "cache lives in the slab");
+
+    // Explicit empty query_prefix disables the built-in default
+    let mut cfg = http_test_config(td.path().join("c"), &srv.url, "BAAI/bge-small-en-v1.5");
+    cfg.embedding_query_prefix = Some(String::new());
+    assert_eq!(sent(&cfg).0, "where is the cache");
+
+    // Configured prefixes for other model families (nomic-style)
+    let mut cfg = http_test_config(td.path().join("d"), &srv.url, "nomic-embed-text");
+    cfg.embedding_query_prefix = Some("search_query: ".into());
+    cfg.embedding_doc_prefix = Some("search_document: ".into());
+    assert_eq!(
+        sent(&cfg),
+        (
+            "search_query: where is the cache".into(),
+            "search_document: cache lives in the slab".into()
+        )
+    );
+}
+
+#[test]
+fn test_chunk_text_windows_and_semantic_search_beyond_first_chunk() {
+    use kiroku::embedder::{MAX_CHUNKS_PER_ITEM, chunk_params, chunk_text};
+
+    // Short items keep the exact single canonical text
+    assert_eq!(
+        chunk_text("H | t\n", "short body", 100, 15),
+        vec!["H | t\nshort body".to_string()]
+    );
+    // Long bodies: header repeated, windows bounded, consecutive windows overlap, end covered
+    let header = "2026-12-14 | [alpha:engineering] Title\n";
+    let body: String = (0..400).map(|i| format!("w{i} ")).collect();
+    let chunks = chunk_text(header, &body, 300, 45);
+    assert!(chunks.len() > 5);
+    for c in &chunks {
+        assert!(c.starts_with(header));
+        assert!(c.chars().count() <= 300);
+    }
+    for pair in chunks.windows(2) {
+        let prev_tail: String = pair[0][header.len()..]
+            .chars()
+            .rev()
+            .take(20)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        assert!(pair[1].contains(prev_tail.trim()), "windows must overlap");
+    }
+    assert!(chunks.last().unwrap().ends_with("w399 "));
+    // Limits count characters, not bytes (CJK: 3 bytes/char)
+    let cjk: String = "記録".repeat(150);
+    let cjk_chunks = chunk_text("", &cjk, 100, 10);
+    assert!(cjk_chunks.iter().all(|c| c.chars().count() <= 100));
+    assert!(cjk_chunks.len() >= 3);
+    // Hard cap on vectors per item
+    let huge = "x ".repeat(200_000);
+    assert_eq!(chunk_text("", &huge, 200, 20).len(), MAX_CHUNKS_PER_ITEM);
+
+    let td = tempfile::tempdir().unwrap();
+    let (cfg, store) = make_store(td.path().join("data"));
+    assert_eq!(chunk_params(&cfg), (1500, 225));
+    let mut http_cfg = cfg.clone();
+    http_cfg.embedding_backend = "http".into();
+    assert_eq!(chunk_params(&http_cfg), (1500, 225));
+
+    let opts = || RecordEpisodeOpts {
+        occurred_at: Some("2026-12-14T10:00:00Z"),
+        author_agent: Some("alpha"),
+        visibility: "group",
+        category: "engineering",
+        embed: true,
+        ..Default::default()
+    };
+    let filler = (0..300)
+        .map(|i| format!("Routine standup note {i} covering builds, reviews and deploys."))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let long_body = format!(
+        "{filler} Finally the quokka telemetry handshake was rebuilt on zeolite capacitors."
+    );
+    assert!(long_body.chars().count() > 15_000);
+    let long_ep = store
+        .record_episode("Quarterly ops log", &long_body, opts())
+        .unwrap();
+    for i in 0..5 {
+        store
+            .record_episode(
+                &format!("Other entry {i}"),
+                &format!("Unrelated gardening diary number {i} about tomatoes."),
+                opts(),
+            )
+            .unwrap();
+    }
+
+    let conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+    let ixs: Vec<i64> = conn
+        .prepare("SELECT chunk_ix FROM embeddings WHERE item_type = 'episodes' AND item_id = ?1 ORDER BY chunk_ix")
+        .unwrap()
+        .query_map([&long_ep.id], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert!(ixs.len() > 10, "long episode embedded as many chunks");
+    assert_eq!(ixs, (0..ixs.len() as i64).collect::<Vec<_>>());
+
+    // Semantic-only search finds text that lives ~15k chars past the first chunk, once
+    let hits = store
+        .search(
+            "quokka telemetry handshake zeolite capacitors",
+            SearchOpts {
+                caller_agent: Some("alpha"),
+                mode: "semantic",
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(hits[0].item_id, long_ep.id);
+    assert_eq!(
+        hits.iter().filter(|h| h.item_id == long_ep.id).count(),
+        1,
+        "an item appears once, scored by its best chunk"
+    );
+
+    // Amending to a short body replaces all old chunks
+    store
+        .amend_item(
+            "episode",
+            &long_ep.id,
+            AmendOpts {
+                body: Some("Now a short summary."),
+                reason: "condense".into(),
+                caller_agent: Some("alpha"),
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let n: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM embeddings WHERE item_type = 'episodes' AND item_id = ?1",
+            [&long_ep.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+}
+
+#[test]
+fn test_embeddings_v3_migration_from_single_vector_table() {
+    let td = tempfile::tempdir().unwrap();
+    let (cfg, store) = make_store(td.path().join("data"));
+    let ep = store
+        .record_episode(
+            "Pre-chunking episode",
+            "Vectors written by a v2 binary with the gearbox lubricant keyword.",
+            RecordEpisodeOpts {
+                occurred_at: Some("2026-12-14T10:00:00Z"),
+                author_agent: Some("alpha"),
+                visibility: "group",
+                category: "engineering",
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    drop(store);
+
+    // Recreate the v2 single-vector table shape (PRIMARY KEY (item_type, item_id), no chunk_ix)
+    {
+        let conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE embeddings_old (
+                item_type TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                model TEXT NOT NULL,
+                dims INTEGER NOT NULL,
+                vector BLOB NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (item_type, item_id)
+            );
+            INSERT INTO embeddings_old SELECT item_type, item_id, model, dims, vector, updated_at FROM embeddings;
+            DROP TABLE embeddings;
+            ALTER TABLE embeddings_old RENAME TO embeddings;
+            CREATE INDEX IF NOT EXISTS idx_embeddings_type_model ON embeddings(item_type, model);
+            DELETE FROM schema_migrations WHERE version >= 3;
+            PRAGMA user_version = 2;
+            "#,
+        )
+        .unwrap();
+    }
+
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+    let st = store.schema_status().unwrap();
+    assert_eq!(st["schema_version"], CURRENT_SCHEMA_VERSION);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 3);
+    assert_eq!(st["pre_migration_backups"].as_array().unwrap().len(), 1);
+    {
+        let conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        let pk_cols: Vec<String> = conn
+            .prepare("SELECT name FROM pragma_table_info('embeddings') WHERE pk > 0 ORDER BY pk")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(pk_cols, vec!["item_type", "item_id", "chunk_ix"]);
+        let (n, max_ix): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), MAX(chunk_ix) FROM embeddings WHERE item_id = ?1",
+                [&ep.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((n, max_ix), (1, 0), "existing vector kept as chunk 0");
+        let mig: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM schema_migrations WHERE version = 3",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(mig, 1);
+    }
+    // Already-embedded item is not re-embedded; migrated vector is searchable
+    assert_eq!(store.embed_missing(&["episodes"], 32).unwrap(), 0);
+    let hits = store
+        .search(
+            "gearbox lubricant",
+            SearchOpts {
+                caller_agent: Some("alpha"),
+                mode: "semantic",
+                limit: 3,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(hits[0].item_id, ep.id);
+    drop(store);
+    // Re-opening a v3 DB is a no-op (no second backup)
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+    assert_eq!(
+        store.schema_status().unwrap()["pre_migration_backups"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn test_onnx_checksum_pin_mismatch_degrades_to_fts_only() {
+    use kiroku::embedder::sha256_file;
+    let td = tempfile::tempdir().unwrap();
+    let mut cfg = ChronicleConfig::for_test(td.path().join("data"));
+    cfg.embedding_backend = "onnx".into();
+    // Fake (never loaded: the session is lazy) ONNX assets inside the test data_dir
+    let model_dir = cfg.data_dir.join("models").join("bge-small-en-v1.5-onnx-Q");
+    fs::create_dir_all(&model_dir).unwrap();
+    fs::write(model_dir.join("model_optimized.onnx"), b"fake onnx model").unwrap();
+    fs::write(model_dir.join("tokenizer.json"), b"{}").unwrap();
+    let lib = cfg
+        .data_dir
+        .join("lib")
+        .join(kiroku::config::ort_library_filename());
+    fs::create_dir_all(lib.parent().unwrap()).unwrap();
+    fs::write(&lib, b"fake ort runtime").unwrap();
+    if cfg.ort_dylib_path() != lib {
+        eprintln!("ORT_DYLIB_PATH is set in the environment; skipping checksum pin test");
+        return;
+    }
+    assert_eq!(cfg.models_dir(), model_dir);
+    let model_sha = sha256_file(&model_dir.join("model_optimized.onnx")).unwrap();
+    let ort_sha = sha256_file(&lib).unwrap();
+    assert_eq!(model_sha.len(), 64);
+
+    // No pins: assets present => embedder configured (not degraded)
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+    assert!(!store.is_degraded_fts_only());
+    drop(store);
+
+    // Matching pins (case-insensitive) => still loaded
+    cfg.embedding_model_sha256 = Some(model_sha.to_uppercase());
+    cfg.ort_sha256 = Some(ort_sha.clone());
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+    assert!(!store.is_degraded_fts_only());
+    drop(store);
+
+    // Model mismatch => refused, FTS-only degraded mode; writes and FTS search keep working
+    cfg.embedding_model_sha256 = Some("0".repeat(64));
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+    assert!(store.is_degraded_fts_only());
+    let ep = store
+        .record_episode(
+            "Degraded write",
+            "Pinned checksum mismatch keeps the canary-pin-42 searchable via FTS.",
+            RecordEpisodeOpts {
+                occurred_at: Some("2026-12-14T10:00:00Z"),
+                author_agent: Some("alpha"),
+                visibility: "group",
+                category: "engineering",
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let hits = store
+        .search(
+            "canary-pin-42",
+            SearchOpts {
+                caller_agent: Some("alpha"),
+                mode: "hybrid",
+                limit: 3,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(hits[0].item_id, ep.id);
+    drop(store);
+
+    let doc = run_doctor(&cfg).unwrap();
+    assert_eq!(doc["embedder"]["model_sha256"], model_sha);
+    assert_eq!(doc["embedder"]["ort_sha256"], ort_sha);
+    let warnings = doc["warnings"].as_array().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("model_sha256 mismatch")),
+        "{warnings:?}"
+    );
+
+    // ORT library mismatch alone also fails closed
+    cfg.embedding_model_sha256 = Some(model_sha);
+    cfg.ort_sha256 = Some("f".repeat(64));
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+    assert!(store.is_degraded_fts_only());
+}
+
+#[test]
+fn test_min_similarity_defaults_are_model_specific_and_configurable() {
+    use kiroku::embedder::{default_min_similarity, min_similarity};
+    assert_eq!(default_min_similarity("BAAI/bge-small-en-v1.5"), 0.62);
+    assert_eq!(default_min_similarity("hash-128"), 0.05);
+    assert_eq!(default_min_similarity("bge-m3"), 0.30);
+    assert_eq!(default_min_similarity("nomic-embed-text"), 0.30);
+
+    // Mock "bge-m3-like" scale: the needle document sits at cosine 0.45 to every query
+    let srv = start_mock_embed_server(|inputs| {
+        let items: Vec<serde_json::Value> = inputs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let mut v = vec![0.0f32; 8];
+                if t.contains("needle") {
+                    v[0] = 0.45;
+                    v[1] = (1.0f32 - 0.45 * 0.45).sqrt();
+                } else if t.contains("unrelated") {
+                    v[2] = 1.0;
+                } else {
+                    v[0] = 1.0;
+                }
+                json!({"index": i, "embedding": v})
+            })
+            .collect();
+        (200, json!({"data": items}).to_string())
+    });
+    let td = tempfile::tempdir().unwrap();
+    let cfg = http_test_config(td.path().join("data"), &srv.url, "bge-m3");
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+    assert_eq!(min_similarity(&cfg, "bge-m3"), 0.30);
+    let opts = || RecordEpisodeOpts {
+        occurred_at: Some("2026-12-14T10:00:00Z"),
+        author_agent: Some("alpha"),
+        visibility: "group",
+        category: "engineering",
+        embed: true,
+        ..Default::default()
+    };
+    let needle = store
+        .record_episode("Cache notes", "The needle paragraph.", opts())
+        .unwrap();
+    store
+        .record_episode("Garden", "An unrelated diary entry.", opts())
+        .unwrap();
+    let query = |store: &ChronicleStore| {
+        store
+            .search(
+                "where did we put the slab cache",
+                SearchOpts {
+                    caller_agent: Some("alpha"),
+                    mode: "semantic",
+                    limit: 5,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    };
+
+    // Default 0.30 floor keeps the 0.45 match (the old hard-coded 0.62 returned nothing)
+    let hits = query(&store);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].item_id, needle.id);
+    let sim = hits[0].vec_similarity.unwrap();
+    assert!((sim - 0.45).abs() < 0.01, "{sim}");
+    drop(store);
+
+    // Explicit min_similarity = 0.6 filters it; doctor reports the effective floor
+    let mut strict = cfg.clone();
+    strict.embedding_min_similarity = Some(0.6);
+    let store = ChronicleStore::open(strict.clone()).unwrap();
+    assert!(query(&store).is_empty());
+    let doc = run_doctor(&strict).unwrap();
+    assert!((doc["embedder"]["min_similarity"].as_f64().unwrap() - 0.6).abs() < 1e-6);
+    let doc = run_doctor(&cfg).unwrap();
+    assert!((doc["embedder"]["min_similarity"].as_f64().unwrap() - 0.30).abs() < 1e-6);
+}

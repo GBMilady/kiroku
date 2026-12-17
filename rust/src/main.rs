@@ -830,10 +830,15 @@ fn main() -> Result<()> {
                 Some(v) => v.iter().map(String::as_str).collect(),
                 None => VALID_SCOPES.to_vec(),
             };
-            let count = store.embed_missing(&sc_refs, batch_size)?;
+            let report = store.embed_missing_report(&sc_refs, batch_size)?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&json!({ "embedded": count, "scopes": sc_refs }))?
+                serde_json::to_string_pretty(&json!({
+                    "embedded": report.embedded,
+                    "failed": report.failed,
+                    "chunks": report.chunks,
+                    "scopes": sc_refs,
+                }))?
             );
         }
         Commands::Pending {

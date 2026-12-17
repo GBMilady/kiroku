@@ -362,7 +362,30 @@ pub struct EmbedderSection {
     /// Optional local HTTP endpoint (e.g., "http://127.0.0.1:11434/v1/embeddings" or llama-server)
     pub http_url: Option<String>,
     pub http_api_key: Option<String>,
+    /// Vector size. Unset for "http": detected from the first response (a later mismatch is an error).
     pub dims: Option<usize>,
+    /// Retrieval instruction prepended to search queries (`KIROKU_EMBED_QUERY_PREFIX`). Unset: the
+    /// BGE v1.5 English instruction for `bge-{small,base,large}-en*` models and nothing for every
+    /// other model (including `bge-m3`). `""` disables it explicitly.
+    pub query_prefix: Option<String>,
+    /// Prefix prepended to every stored document chunk (`KIROKU_EMBED_DOC_PREFIX`), e.g.
+    /// `"search_document: "` (nomic) or `"passage: "` (E5). Unset: none.
+    pub doc_prefix: Option<String>,
+    /// Max characters per embedded chunk, item header included. Default 1500 for every backend
+    /// (larger windows dilute matches). Counted in characters, not tokens: CJK text is roughly
+    /// 1 token per character, so lower this (e.g. 400 for a 512-token model) for CJK data.
+    pub chunk_chars: Option<usize>,
+    /// Overlap between consecutive chunks, in characters. Default 15% of `chunk_chars`.
+    pub chunk_overlap_chars: Option<usize>,
+    /// Optional pinned SHA-256 (hex) of `model_optimized.onnx` (`KIROKU_EMBED_MODEL_SHA256`).
+    /// On mismatch the ONNX embedder is not loaded (FTS-only degraded mode).
+    pub model_sha256: Option<String>,
+    /// Optional pinned SHA-256 (hex) of the ONNX Runtime library (`KIROKU_ORT_SHA256`).
+    pub ort_sha256: Option<String>,
+    /// Minimum cosine similarity (0..1) for a semantic hit (`KIROKU_EMBED_MIN_SIMILARITY`).
+    /// Model-specific: unset means 0.62 for `bge-{small,base,large}-en*`, 0.05 for `hash` and
+    /// 0.30 for any other model (bge-m3 scores correct matches around 0.43-0.59).
+    pub min_similarity: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -751,6 +774,13 @@ pub struct ChronicleConfig {
     pub embedding_http_url: Option<String>,
     pub embedding_http_api_key: Option<String>,
     pub embedding_dims: Option<usize>,
+    pub embedding_query_prefix: Option<String>,
+    pub embedding_doc_prefix: Option<String>,
+    pub embedding_chunk_chars: Option<usize>,
+    pub embedding_chunk_overlap_chars: Option<usize>,
+    pub embedding_model_sha256: Option<String>,
+    pub ort_sha256: Option<String>,
+    pub embedding_min_similarity: Option<f32>,
     pub default_agent_id: String,
     pub user_aliases: Vec<String>,
     pub agent_aliases: HashMap<String, String>,
@@ -849,6 +879,15 @@ impl ChronicleConfig {
             .unwrap_or_else(|| "onnx".to_string());
         let http_url = env_kiroku("EMBED_HTTP_URL").or(file_cfg.embedder.http_url.clone());
         let http_api_key = env_kiroku("EMBED_HTTP_KEY").or(file_cfg.embedder.http_api_key.clone());
+        let query_prefix =
+            env_kiroku("EMBED_QUERY_PREFIX").or(file_cfg.embedder.query_prefix.clone());
+        let doc_prefix = env_kiroku("EMBED_DOC_PREFIX").or(file_cfg.embedder.doc_prefix.clone());
+        let model_sha256 =
+            env_kiroku("EMBED_MODEL_SHA256").or(file_cfg.embedder.model_sha256.clone());
+        let ort_sha256 = env_kiroku("ORT_SHA256").or(file_cfg.embedder.ort_sha256.clone());
+        let min_similarity = env_kiroku("EMBED_MIN_SIMILARITY")
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .or(file_cfg.embedder.min_similarity);
 
         let env_agent = env_kiroku("AGENT_ID");
         let fallback_agent = file_cfg
@@ -1034,6 +1073,13 @@ impl ChronicleConfig {
             embedding_http_url: http_url,
             embedding_http_api_key: http_api_key,
             embedding_dims: file_cfg.embedder.dims,
+            embedding_query_prefix: query_prefix,
+            embedding_doc_prefix: doc_prefix,
+            embedding_chunk_chars: file_cfg.embedder.chunk_chars,
+            embedding_chunk_overlap_chars: file_cfg.embedder.chunk_overlap_chars,
+            embedding_model_sha256: model_sha256,
+            ort_sha256,
+            embedding_min_similarity: min_similarity,
             default_agent_id: resolved_agent,
             user_aliases,
             agent_aliases: aliases,
@@ -1072,6 +1118,13 @@ impl ChronicleConfig {
             embedding_http_url: None,
             embedding_http_api_key: None,
             embedding_dims: None,
+            embedding_query_prefix: None,
+            embedding_doc_prefix: None,
+            embedding_chunk_chars: None,
+            embedding_chunk_overlap_chars: None,
+            embedding_model_sha256: None,
+            ort_sha256: None,
+            embedding_min_similarity: None,
             default_agent_id: DEFAULT_AGENT_ID.to_string(),
             user_aliases: vec![USER_SCOPE.to_string()],
             agent_aliases: HashMap::new(),
