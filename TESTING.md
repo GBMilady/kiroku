@@ -1,14 +1,15 @@
 # Testing Kiroku
 
-Kiroku has three test layers. The first runs on every change, the second against real model servers, and the third against real coding-harness transcripts.
+Kiroku has four test layers. The first runs on every change, the second against real model servers, the third against real coding-harness transcripts, and the fourth against a throwaway staging copy of a large production store before tagging a release.
 
 | Layer | What it proves | Network | How to run |
 |---|---|---|---|
 | **1. Hermetic suite** | Storage, integrity, MCP, extractors and embedder/reranker logic, against in-process mock servers | Loopback only | `cargo test --locked` |
 | **2. Live backend check** | A real OpenAI-compatible embedding server: chunking, dimension detection, similarity calibration, multilingual recall | Your embedding server | `cargo test --locked --test live_backend -- --ignored` |
 | **3. Dataset replay** | The extractors and backfill on real, third-party harness transcripts | Dataset download | See [Dataset replay](#3-dataset-replay) |
+| **4. Real-workload staging gate** | Latency, SQLite query plans, migrations, and watcher behavior on a full-scale multi-thousand-turn store | None | See [Real-workload staging gate](#4-real-workload-staging-gate) |
 
-CI runs layer 1 only. Layers 2 and 3 are opt-in and should be run before releases that touch the embedder, search or extractors.
+CI runs layer 1 only. Layers 2 and 3 are opt-in for PRs touching the embedder, search, or extractors. **Layer 4 is mandatory before pushing any release tag** that touches schema, SQLite queries, migrations, embeddings, search, or the daemon.
 
 ---
 
@@ -101,6 +102,50 @@ HOME=$H KIROKU_NO_DAEMON=1 KIROKU_NO_UPDATE_CHECK=1 KIROKU_EMBEDDER=none \
 2. Create a **fine-grained, read-only** access token with *"Read access to contents of all public gated repos you can access"*.
 3. Put it in the VM user's `~/.cache/huggingface/token` (mode `0600`). Never put it in the repo, the config, or a shell history.
 4. Download with `Authorization: Bearer $(cat ~/.cache/huggingface/token)`.
+
+---
+
+## 4. Real-workload staging gate
+
+Toy 10-row unit tests pass even when a SQLite join degrades to O(N × M) or a migration balloons runtime. For example, in `v1.3.0`, omitting `AND em.chunk_ix = 0` in `embed_missing`'s `LEFT JOIN embeddings` passed every hermetic test in milliseconds, but on a real 12,000-turn / 21,000-chunk store SQLite chose `idx_embeddings_type_model (item_type, model)` instead of the primary key—turning a 15 ms watcher check into a 20+ minute lock stall (`v1.3.2` hotfix).
+
+Before tagging any release that touches SQLite schemas, queries, migrations, embeddings, search, or daemon loops, dogfood the candidate `--release` binary on a **disposable copy** of a real full-scale store (thousands of turns, tens of thousands of vectors):
+
+```bash
+# 1. Build candidate release binary
+cd rust && cargo build --release --locked && cd ..
+BIN=./rust/target/release/kiroku
+
+# 2. Copy a real store into a throwaway staging directory (never test unverified migrations on live data!)
+STAGE=/tmp/kiroku-staging-$(date +%s)
+mkdir -p "$STAGE"
+sqlite3 ~/Kiroku/data/chronicle.db ".backup '$STAGE/chronicle.db'"
+cp ~/Kiroku/data/config.toml "$STAGE/config.toml" 2>/dev/null || true
+cp ~/Kiroku/data/.integrity_heads.json "$STAGE/.integrity_heads.json" 2>/dev/null || true
+
+# 3. Time every hot-path read, integrity, and maintenance command against the real-scale corpus
+time "$BIN" --data-dir "$STAGE" verify
+time "$BIN" --data-dir "$STAGE" doctor
+time "$BIN" --data-dir "$STAGE" boot --format brief >/dev/null
+time "$BIN" --data-dir "$STAGE" search "architecture" --mode hybrid >/dev/null
+time "$BIN" --data-dir "$STAGE" pending >/dev/null
+time "$BIN" --data-dir "$STAGE" embed-missing --scopes raw_index
+
+# 4. Inspect EXPLAIN QUERY PLAN for any new or modified SQL joining `embeddings` / `raw_index` / `episodes`
+sqlite3 -readonly "$STAGE/chronicle.db" \
+  "EXPLAIN QUERY PLAN SELECT r.id FROM raw_index r \
+   LEFT JOIN embeddings em ON em.item_type='raw_index' AND em.item_id=r.id AND em.chunk_ix=0 AND em.model='BAAI/bge-small-en-v1.5' \
+   WHERE em.item_id IS NULL;"
+
+# 5. Clean up staging copy
+rm -rf "$STAGE"
+```
+
+**Pass criteria (hard pre-tag gates):**
+- `verify`: `ok: true`, `anomaly_count: 0`, and pre-migration rollback backup created cleanly on any schema version bump.
+- **Latency budget on a 10k+ turn / 20k+ vector store:** `boot`, `doctor`, `pending`, `search`, and no-op `embed-missing` must each complete in **< 500 ms** (typically 15–150 ms).
+- **Query plans:** Every hot-path join against `embeddings` must hit `sqlite_autoindex_embeddings_1` (`PRIMARY KEY (item_type, item_id, chunk_ix)`) or a covering index—never an O(N × M) scan on a low-cardinality secondary index.
+- **Daemon responsiveness:** When testing daemon/watcher changes, run the staging daemon through at least one watcher tick and confirm concurrent `boot` / `search` calls stay sub-second with zero CPU pinning.
 
 ---
 
