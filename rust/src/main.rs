@@ -10,7 +10,7 @@ use kiroku::backup::{
     backup_chronicle, backup_status_report, backup_transcript_replays, restore_chronicle,
     sync_offsite_vault,
 };
-use kiroku::brief::render_boot_brief;
+use kiroku::brief::{render_boot_brief, render_boot_stage2};
 use kiroku::config::{ChronicleConfig, env_kiroku, expand_tilde};
 use kiroku::daemon::{run_daemon, run_mcp_stdio};
 use kiroku::extractor::{
@@ -243,6 +243,9 @@ enum Commands {
         /// Optional soft byte budget for `brief` output (default: config `brief_budget_bytes` / 8192)
         #[arg(long)]
         budget: Option<usize>,
+        /// Boot stage for `brief` output: `full` (default Stage 1) or `context` (Stage 2 multi-harness continuation)
+        #[arg(long, default_value = "full")]
+        stage: String,
     },
 
     /// Run hybrid/FTS/semantic search
@@ -637,21 +640,44 @@ fn main() -> Result<()> {
             chapters,
             facts,
             budget,
+            stage,
         } => {
             let eff_budget = budget.unwrap_or(cfg.brief_budget_bytes).clamp(
                 kiroku::config::MIN_BRIEF_BUDGET_BYTES,
                 kiroku::config::MAX_BRIEF_BUDGET_BYTES,
             );
             let store = ChronicleStore::open(cfg)?;
-            let payload = store.boot(
-                cli.agent.as_deref(),
-                episodes,
-                group_episodes,
-                chapters,
-                facts,
-            )?;
+            let is_stage2 = matches!(
+                stage.trim().to_lowercase().as_str(),
+                "context" | "stage2" | "2"
+            );
+            let eff_eps = if format == "brief" {
+                episodes.max(6)
+            } else {
+                episodes
+            };
+            let eff_grp = if format == "brief" {
+                group_episodes.max(4)
+            } else {
+                group_episodes
+            };
+            let eff_chs = if format == "brief" {
+                chapters.max(4)
+            } else {
+                chapters
+            };
+            let eff_facts = if format == "brief" {
+                facts.max(16)
+            } else {
+                facts
+            };
+            let payload = store.boot(cli.agent.as_deref(), eff_eps, eff_grp, eff_chs, eff_facts)?;
             if format == "brief" {
-                println!("{}", render_boot_brief(&payload, eff_budget));
+                if is_stage2 {
+                    println!("{}", render_boot_stage2(&payload, eff_budget));
+                } else {
+                    println!("{}", render_boot_brief(&payload, eff_budget));
+                }
             } else {
                 println!("{}", serde_json::to_string_pretty(&payload)?);
             }

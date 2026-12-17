@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 
-use crate::brief::{clip_text, render_boot_brief};
+use crate::brief::clip_text;
 use crate::storage::{AmendOpts, ChronicleStore, RecordEpisodeOpts, SearchOpts};
 
 pub const SERVER_NAME: &str = "kiroku";
@@ -27,11 +27,12 @@ pub fn list_tools_json() -> Value {
         "tools": [
             {
                 "name": "kiroku_boot",
-                "description": "Cold-boot Multi-Scale Memory Pyramid: loads 100% verbatim self_core (voice-isolated), guaranteed ## USER summary + drill pointer (when scope='user' is populated), neutral group_core, crew roster, ALL long-tail Era arcs & prioritized self_model/pinned/critical anchors (with soft budget cap emitting shown/total counts when trimmed, auto-graduation of era-linked unpinned critical episodes, and compact #hex handles resolvable by kiroku_read/amend/consolidate), recent self & crew episodes, active facts, and stats. Defaults to dense format='brief' (8 KB soft budget inline, safe for Antigravity & Codex 10 KiB cliff; tune via budget param or per-harness KIROKU_BRIEF_BUDGET env, 2048..49152 — budgets >=12288 auto-scale recent/fact defaults to 6/4/4/16, >=32768 to 8/6/6/24); pass format='json' for structured JSON or verbose=True for full uncompressed dump.",
+                "description": "Cold-boot Multi-Scale Memory Pyramid: loads 100% verbatim self_core (voice-isolated), guaranteed ## USER summary + drill pointer (when scope='user' is populated), neutral group_core, crew roster, ALL long-tail Era arcs & prioritized self_model/pinned/critical anchors (with soft budget cap emitting shown/total counts when trimmed, auto-graduation of era-linked unpinned critical episodes, and compact #hex handles resolvable by kiroku_read/amend/consolidate), recent self & crew episodes, active facts, 24h cross-harness active sessions, and stats. Defaults to dense format='brief' (8 KB inline-safe soft budget for Antigravity & Codex 10 KiB cliff; tune via budget param or KIROKU_BRIEF_BUDGET env, 2048..49152 — >=12288 scales to 6/4/4/16, >=32768 to 8/6/6/24). TWO-STAGE BOOT CONTRACT: if the brief ends with `[BOOT CONTINUATION REQUIRED (Stage 2/2)]`, immediately call `kiroku_boot(agent_id=<your_id>, stage='context')` before replying — Stage 2 is pre-rendered in RAM at Stage 1 (<1 ms, zero SQLite lock, inline-safe) and delivers full multi-harness recall (any clipped group_core, remaining anchors, expanded crew summaries, additional facts, and 24h cross-harness active sessions). Pass format='json' for structured JSON or verbose=True for full uncompressed dump.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "agent_id": { "type": ["string", "null"] },
+                        "stage": { "type": "string", "enum": ["full", "context"], "default": "full" },
                         "recent_episodes": { "type": "integer", "default": 3 },
                         "recent_group_episodes": { "type": "integer", "default": 2 },
                         "recent_chapters": { "type": "integer", "default": 2 },
@@ -316,73 +317,112 @@ pub fn call_tool(
                     crate::config::MIN_BRIEF_BUDGET_BYTES,
                     crate::config::MAX_BRIEF_BUDGET_BYTES,
                 );
-            let ultra_budget = budget >= 32_768;
-            let high_budget = budget >= 12_288;
-            let rec_self = usize_or(
-                args,
-                "recent_episodes",
-                if ultra_budget {
-                    8
-                } else if high_budget {
-                    6
+            let verbose = bool_or(args, "verbose", false);
+            let fmt = str_opt(args, "format").unwrap_or("brief");
+            let stage_raw = str_opt(args, "stage")
+                .unwrap_or("full")
+                .trim()
+                .to_lowercase();
+            let is_stage2 = matches!(stage_raw.as_str(), "context" | "stage2" | "2");
+            if !is_stage2 && !matches!(stage_raw.as_str(), "full" | "core" | "stage1" | "1" | "") {
+                Err(anyhow::anyhow!(
+                    "stage must be 'full' or 'context' (got {stage_raw:?})"
+                ))
+            } else if is_stage2 && fmt == "brief" && !verbose {
+                if let Some(cached) = store.get_cached_boot_stage2(Some(ag), budget) {
+                    Ok(cached)
                 } else {
-                    3
-                },
-            );
-            let rec_group = usize_or(
-                args,
-                "recent_group_episodes",
-                if ultra_budget {
-                    6
-                } else if high_budget {
-                    4
-                } else {
-                    2
-                },
-            );
-            let rec_chapters = usize_or(
-                args,
-                "recent_chapters",
-                if ultra_budget {
-                    6
-                } else if high_budget {
-                    4
-                } else {
-                    2
-                },
-            );
-            let facts_lim = usize_or(
-                args,
-                "active_facts_limit",
-                if ultra_budget {
-                    24
-                } else if high_budget {
-                    16
-                } else if budget >= 10_000 {
-                    12
-                } else {
-                    8
-                },
-            );
-            let payload = store.boot(Some(ag), rec_self, rec_group, rec_chapters, facts_lim);
-            payload.map(|p| {
-                if bool_or(args, "verbose", false) {
-                    return serde_json::to_string_pretty(&p).unwrap_or_default();
+                    let ultra_budget = budget >= 32_768;
+                    let rec_self =
+                        usize_or(args, "recent_episodes", if ultra_budget { 8 } else { 6 });
+                    let rec_group = usize_or(
+                        args,
+                        "recent_group_episodes",
+                        if ultra_budget { 6 } else { 4 },
+                    );
+                    let rec_chapters =
+                        usize_or(args, "recent_chapters", if ultra_budget { 6 } else { 4 });
+                    let facts_lim = usize_or(
+                        args,
+                        "active_facts_limit",
+                        if ultra_budget { 24 } else { 16 },
+                    );
+                    store
+                        .boot(Some(ag), rec_self, rec_group, rec_chapters, facts_lim)
+                        .map(|p| crate::brief::render_boot_stage2(&p, budget))
                 }
-                let fmt = str_opt(args, "format").unwrap_or("brief");
-                if fmt == "brief" {
-                    return render_boot_brief(&p, budget);
-                }
-                // Compact JSON mode (matching Python server.py)
-                let mut self_core = serde_json::Map::new();
-                if let Some(arr) = p["self_core"].as_array() {
-                    for s in arr {
-                        self_core.insert(
-                            s["section"].as_str().unwrap_or("").to_string(),
-                            s["content"].clone(),
-                        );
+            } else {
+                let ultra_budget = budget >= 32_768;
+                let high_budget = budget >= 12_288;
+                let fetch_rich = fmt == "brief" && !verbose;
+                let rec_self = usize_or(
+                    args,
+                    "recent_episodes",
+                    if ultra_budget {
+                        8
+                    } else if high_budget || fetch_rich {
+                        6
+                    } else {
+                        3
+                    },
+                );
+                let rec_group = usize_or(
+                    args,
+                    "recent_group_episodes",
+                    if ultra_budget {
+                        6
+                    } else if high_budget || fetch_rich {
+                        4
+                    } else {
+                        2
+                    },
+                );
+                let rec_chapters = usize_or(
+                    args,
+                    "recent_chapters",
+                    if ultra_budget {
+                        6
+                    } else if high_budget || fetch_rich {
+                        4
+                    } else {
+                        2
+                    },
+                );
+                let facts_lim = usize_or(
+                    args,
+                    "active_facts_limit",
+                    if ultra_budget {
+                        24
+                    } else if high_budget || fetch_rich {
+                        16
+                    } else if budget >= 10_000 {
+                        12
+                    } else {
+                        8
+                    },
+                );
+                let payload = store.boot(Some(ag), rec_self, rec_group, rec_chapters, facts_lim);
+                payload.map(|p| {
+                    if verbose {
+                        return serde_json::to_string_pretty(&p).unwrap_or_default();
                     }
-                }
+                    if fmt == "brief" {
+                        let ts = crate::brief::render_boot_two_stage(&p, budget);
+                        if let Some(s2) = ts.stage2 {
+                            store.store_boot_stage2(Some(ag), budget, s2);
+                        }
+                        return ts.stage1;
+                    }
+                    // Compact JSON mode (matching Python server.py)
+                    let mut self_core = serde_json::Map::new();
+                    if let Some(arr) = p["self_core"].as_array() {
+                        for s in arr {
+                            self_core.insert(
+                                s["section"].as_str().unwrap_or("").to_string(),
+                                s["content"].clone(),
+                            );
+                        }
+                    }
                 let mut user_core = serde_json::Map::new();
                 if let Some(arr) = p["user_core"].as_array() {
                     for s in arr {
@@ -560,6 +600,7 @@ pub fn call_tool(
                 });
                 serde_json::to_string(&compact).unwrap_or_default()
             })
+            }
         }
         "kiroku_timeline" | "chronicle_timeline" => {
             let ag = str_opt(args, "agent_id").unwrap_or(default_ag);
@@ -886,6 +927,11 @@ pub fn call_tool(
                                 sec.content.chars().count()
                             )),
                         );
+                    }
+                    if let Some(adv) = store.core_budget_advisory(Some(caller))
+                        && let Some(obj) = out.as_object_mut()
+                    {
+                        obj.insert("core_budget_advisory".into(), adv);
                     }
                     serde_json::to_string(&out).unwrap_or_default()
                 })

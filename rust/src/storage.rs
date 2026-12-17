@@ -43,6 +43,15 @@ const FACT_DUPLICATE_MAX_HINTS: usize = 3;
 pub const STALE_VOLATILE_FACT_DAYS: i64 = 14;
 const NEIGHBOR_MAX_CHARS: usize = 4000;
 
+/// Soft working-memory advisory budgets for Tier 1 always-hot core memory (`self_core + user.summary + group_core`).
+/// Advisory-only: never blocks writes; nudges agents on `kiroku_core_update` to keep Tier 1 crisp so
+/// low-cap 8 KB harnesses (Antigravity / Codex) keep generous room for anchors, crew episodes, and facts.
+pub const RECOMMENDED_MAX_CORE_BYTES: usize = 5_500;
+pub const RECOMMENDED_MAX_GROUP_CORE_BYTES: usize = 3_500;
+pub const RECOMMENDED_MAX_SECTION_BYTES: usize = 1_800;
+const STAGE2_CACHE_TTL_SECS: u64 = 120;
+const STAGE2_CACHE_MAX_ENTRIES: usize = 32;
+
 /// Returns true for volatile snapshot predicates that should be refreshed or retired over time
 /// rather than silently fossilizing (`status`, `*_status`, `latest_*`, `current_*`).
 pub fn is_volatile_predicate(predicate: &str) -> bool {
@@ -724,17 +733,76 @@ pub struct AmendOpts<'a> {
     pub embed: bool,
 }
 
+struct CachedBootStage2 {
+    rendered: String,
+    cached_at: std::time::Instant,
+    mutation_gen: u64,
+}
+
 pub struct ChronicleStore {
     pub config: ChronicleConfig,
     conn: Mutex<Connection>,
     embedder: Option<Box<dyn Embedder>>,
     vec_cache: Mutex<HashMap<String, CachedScopeSlab>>,
+    stage2_cache: Mutex<HashMap<(String, usize), CachedBootStage2>>,
+    mutation_gen: std::sync::atomic::AtomicU64,
 }
 
 impl ChronicleStore {
     /// Returns true when neither the SQLite connection mutex nor vector cache mutex has been poisoned.
     pub fn is_healthy(&self) -> bool {
-        !self.conn.is_poisoned() && !self.vec_cache.is_poisoned()
+        !self.conn.is_poisoned()
+            && !self.vec_cache.is_poisoned()
+            && !self.stage2_cache.is_poisoned()
+    }
+
+    pub fn bump_boot_cache_gen(&self) {
+        self.mutation_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut guard) = self.stage2_cache.lock() {
+            guard.clear();
+        }
+    }
+
+    /// Store pre-rendered Stage 2 (`stage="context"`) boot text in RAM so the follow-up call
+    /// returns instantaneously (< 1 ms, zero SQLite queries) while the store generation is unchanged.
+    pub fn store_boot_stage2(&self, agent_id: Option<&str>, budget: usize, rendered: String) {
+        let caller = self.resolve_agent(agent_id);
+        let cur_gen = self.mutation_gen.load(std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut guard) = self.stage2_cache.lock() {
+            if guard.len() >= STAGE2_CACHE_MAX_ENTRIES {
+                guard.retain(|_, v| {
+                    v.mutation_gen == cur_gen
+                        && v.cached_at.elapsed() < Duration::from_secs(STAGE2_CACHE_TTL_SECS)
+                });
+                if guard.len() >= STAGE2_CACHE_MAX_ENTRIES {
+                    guard.clear();
+                }
+            }
+            guard.insert(
+                (caller, budget),
+                CachedBootStage2 {
+                    rendered,
+                    cached_at: std::time::Instant::now(),
+                    mutation_gen: cur_gen,
+                },
+            );
+        }
+    }
+
+    /// Fetch a fresh pre-rendered Stage 2 (`stage="context"`) boot string from RAM if valid.
+    pub fn get_cached_boot_stage2(&self, agent_id: Option<&str>, budget: usize) -> Option<String> {
+        let caller = self.resolve_agent(agent_id);
+        let cur_gen = self.mutation_gen.load(std::sync::atomic::Ordering::SeqCst);
+        let guard = self.stage2_cache.lock().ok()?;
+        let entry = guard.get(&(caller, budget))?;
+        if entry.mutation_gen == cur_gen
+            && entry.cached_at.elapsed() < Duration::from_secs(STAGE2_CACHE_TTL_SECS)
+        {
+            Some(entry.rendered.clone())
+        } else {
+            None
+        }
     }
 
     pub fn default_brief_budget(&self) -> usize {
@@ -912,6 +980,8 @@ impl ChronicleStore {
             conn: Mutex::new(conn),
             embedder,
             vec_cache: Mutex::new(HashMap::new()),
+            stage2_cache: Mutex::new(HashMap::new()),
+            mutation_gen: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -1758,6 +1828,7 @@ impl ChronicleStore {
         };
 
         self.write_core_markdown_with_authors(&resolved_scope, &sections_for_md, &authors_for_md)?;
+        self.bump_boot_cache_gen();
         Ok(CoreSection {
             scope: resolved_scope,
             section: sec_key,
@@ -4097,10 +4168,73 @@ impl ChronicleStore {
         Ok(report)
     }
 
+    /// Non-blocking housekeeping advisory for Tier 1 always-hot core memory (`self_core + user.summary + group_core`).
+    /// Returns `None` when within healthy soft budgets, or a compact breakdown of largest sections when bloated.
+    pub fn core_budget_advisory(&self, caller_agent: Option<&str>) -> Option<Value> {
+        let caller = self.resolve_agent(caller_agent);
+        let conn = self.conn.lock().ok()?;
+        let self_core = Self::core_get_all_conn(&conn, &caller).ok()?;
+        let (user_core, _) = Self::core_get_user_shared_conn(&conn, self.integrity_key()).ok()?;
+        let group_core = Self::core_get_all_conn(&conn, GROUP_SCOPE).ok()?;
+
+        let self_bytes: usize = self_core
+            .iter()
+            .map(|s| s.section.len() + s.content.len() + 12)
+            .sum();
+        let group_bytes: usize = group_core
+            .iter()
+            .map(|s| s.section.len() + s.content.len() + 12)
+            .sum();
+        let user_summary_bytes: usize = user_core
+            .iter()
+            .find(|s| s.section == "summary")
+            .map(|s| s.content.chars().take(600).collect::<String>().len() + 24)
+            .unwrap_or(0);
+        let combined = self_bytes + group_bytes + user_summary_bytes;
+
+        let mut all_secs: Vec<(&str, &str, usize)> = Vec::new();
+        for s in &group_core {
+            all_secs.push((GROUP_SCOPE, s.section.as_str(), s.content.len()));
+        }
+        for s in &self_core {
+            all_secs.push((caller.as_str(), s.section.as_str(), s.content.len()));
+        }
+        all_secs.sort_by(|a, b| b.2.cmp(&a.2));
+        let oversized_section = all_secs
+            .first()
+            .is_some_and(|(_, _, len)| *len > RECOMMENDED_MAX_SECTION_BYTES);
+
+        if combined <= RECOMMENDED_MAX_CORE_BYTES
+            && group_bytes <= RECOMMENDED_MAX_GROUP_CORE_BYTES
+            && !oversized_section
+        {
+            return None;
+        }
+
+        let largest: Vec<Value> = all_secs
+            .into_iter()
+            .take(4)
+            .map(|(sc, sec, bytes)| json!({ "scope": sc, "section": sec, "bytes": bytes }))
+            .collect();
+
+        Some(json!({
+            "status": "housekeeping_recommended",
+            "combined_bytes": combined,
+            "recommended_max_bytes": RECOMMENDED_MAX_CORE_BYTES,
+            "self_core_bytes": self_bytes,
+            "group_core_bytes": group_bytes,
+            "recommended_max_group_bytes": RECOMMENDED_MAX_GROUP_CORE_BYTES,
+            "user_summary_bytes": user_summary_bytes,
+            "largest_sections": largest,
+            "tip": "Tier 1 cores stay hot on every cold boot; trim cross-section duplication or move historical details into episodes/facts so low-cap 8 KB harnesses keep rich room for anchors, crew episodes, and facts.",
+        }))
+    }
+
     fn invalidate_vec_cache(&self, scope: &str) {
         if let Ok(mut guard) = self.vec_cache.lock() {
             guard.remove(scope);
         }
+        self.bump_boot_cache_gen();
     }
 
     /// Count items that currently have only a single `chunk_ix = 0` embedding under `model_name`
@@ -4686,6 +4820,64 @@ impl ChronicleStore {
             .collect();
 
         let reflection = Self::reflection_summary_conn(&conn, &caller, 15)?;
+        // Lightweight indexed 24h cross-harness active sessions rollup (uses `idx_raw_occurred`)
+        // so agents switching harnesses immediately see in-flight work even before sleep consolidation.
+        let active_since = (Utc::now() - chrono::Duration::hours(24))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let active_sessions_24h: Vec<Value> = conn
+            .prepare(
+                "SELECT conversation_id, author_agent, workspace, MAX(thread_title), COUNT(*), MAX(occurred_at) AS last_at \
+                 FROM raw_index \
+                 WHERE occurred_at >= ?1 \
+                   AND is_subagent = 0 \
+                   AND thread_kind NOT IN ('sleep', 'subagent', 'noise') \
+                 GROUP BY conversation_id, author_agent \
+                 ORDER BY last_at DESC \
+                 LIMIT 6",
+            )
+            .and_then(|mut stmt| {
+                let rows = stmt.query_map(params![active_since], |r| {
+                    let cid: String = r.get(0)?;
+                    let ag: String = r.get(1)?;
+                    let ws: String = r.get(2)?;
+                    let title: String = r.get(3)?;
+                    let turns: i64 = r.get(4)?;
+                    let last_at: String = r.get(5)?;
+                    let harness = if cid.starts_with("ag:") {
+                        "antigravity"
+                    } else if cid.starts_with("cc:") {
+                        "claude"
+                    } else if cid.starts_with("cx:") {
+                        "codex"
+                    } else if cid.starts_with("oc:") {
+                        "opencode"
+                    } else if cid.starts_with("gk:") {
+                        "grok"
+                    } else if cid.starts_with("cur:") {
+                        "cursor"
+                    } else if cid.starts_with("pi:") || cid.starts_with("omp:") {
+                        "pi"
+                    } else if cid.starts_with("t3:") {
+                        "t3"
+                    } else if cid.starts_with("hermes:") {
+                        "hermes"
+                    } else {
+                        "raw"
+                    };
+                    Ok(json!({
+                        "conversation_id": cid,
+                        "harness": harness,
+                        "author_agent": ag,
+                        "workspace": ws,
+                        "thread_title": title,
+                        "turns_24h": turns,
+                        "last_occurred_at": last_at,
+                    }))
+                })?;
+                Ok(rows.flatten().collect::<Vec<_>>())
+            })
+            .unwrap_or_default();
         let update_notice = crate::setup::read_cached_update(&self.config)
             .filter(|u| u["update_available"].as_bool().unwrap_or(false));
         let total_items_for_maint = ep_count + ch_count + total_fact_count + raw_count;
@@ -4733,6 +4925,7 @@ impl ChronicleStore {
             "recent_episodes": self_ep_vals,
             "recent_chapters": ch_vals,
             "active_facts": fact_vals,
+            "active_sessions_24h": active_sessions_24h,
             "reflection": reflection,
             "update": update_notice,
             "maintenance_nudges": maintenance_nudges,

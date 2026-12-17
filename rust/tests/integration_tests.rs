@@ -11319,3 +11319,280 @@ fn test_v1_3_4_hermes_profile_lifecycle_ctx_budget_and_sleep() {
         ]
     );
 }
+
+#[test]
+fn test_two_stage_boot_hard_ceiling_ram_cache_active_sessions_and_core_advisory() {
+    use kiroku::mcp::{CallContext, call_tool};
+    use kiroku::models::RawTurn;
+
+    let td = tempfile::tempdir().unwrap();
+    let cfg = ChronicleConfig::for_test(td.path().join("two-stage"));
+    let store = ChronicleStore::open(cfg).unwrap();
+
+    // Lean self_core + user summary -> no core_budget_advisory yet!
+    let ctx_8k = CallContext {
+        default_agent_id: "neon".to_string(),
+        brief_budget: Some(8192),
+        thread_id: None,
+    };
+    let (upd_lean, is_err) = call_tool(
+        &store,
+        "kiroku_core_update",
+        &json!({
+            "agent_id": "neon",
+            "scope": "neon",
+            "section": "identity",
+            "content": "VERBATIM_VOICE_IDENTITY_NEON_CHAN_NEVER_CLIP",
+        }),
+        &ctx_8k,
+    );
+    assert!(!is_err);
+    let lean_val: serde_json::Value = serde_json::from_str(&upd_lean).unwrap();
+    assert!(
+        lean_val.get("core_budget_advisory").is_none(),
+        "lean core must not emit housekeeping advisory: {lean_val}"
+    );
+
+    store
+        .core_update_with_provenance(
+            "summary",
+            "VERBATIM_USER_SUMMARY_NEVER_CLIP",
+            "seed",
+            Some("user"),
+            Some("neon"),
+            None,
+        )
+        .unwrap();
+
+    // Keep self_core realistic (~2.4 KB, NEVER clipped) + group_core (~5.1 KB across 3 sections,
+    // with active_projects = 3.4 KB) so Stage 1 unclipped (~9 KB) exceeds 8192 B and MUST clip
+    // ONLY active_projects, while Stage 2 delivers the full 3.4 KB active_projects verbatim <= 8192 B!
+    store
+        .core_update_with_provenance(
+            "personal_focus",
+            &format!(
+                "SELF_FOCUS_VERBATIM {}",
+                "detailed-self-focus-context ".repeat(82)
+            ),
+            "seed",
+            Some("neon"),
+            Some("neon"),
+            None,
+        )
+        .unwrap();
+    let huge_projects = format!(
+        "BIG_GROUP_PROJECTS_HEAD {} BIG_GROUP_PROJECTS_TAIL_MARKER",
+        "project-alpha-status-details-and-commit-shas ".repeat(76)
+    );
+    let med_rules = format!(
+        "MED_GROUP_RULES_HEAD {}",
+        "shared-operational-rule-entry ".repeat(26)
+    );
+    let med_focus = format!(
+        "MED_GROUP_FOCUS_HEAD {}",
+        "current-shared-focus-summary ".repeat(26)
+    );
+    let (upd_bloat, is_err) = call_tool(
+        &store,
+        "kiroku_core_update",
+        &json!({
+            "agent_id": "neon",
+            "scope": "group",
+            "section": "active_projects",
+            "content": huge_projects,
+        }),
+        &ctx_8k,
+    );
+    assert!(!is_err);
+    let bloat_val: serde_json::Value = serde_json::from_str(&upd_bloat).unwrap();
+    assert_eq!(
+        bloat_val["core_budget_advisory"]["status"], "housekeeping_recommended",
+        "bloated group_core must attach non-blocking core_budget_advisory: {bloat_val}"
+    );
+    store
+        .core_update_with_provenance(
+            "shared_preferences_and_rules",
+            &med_rules,
+            "seed",
+            Some("group"),
+            Some("neon"),
+            None,
+        )
+        .unwrap();
+    store
+        .core_update_with_provenance(
+            "current_focus",
+            &med_focus,
+            "seed",
+            Some("group"),
+            Some("neon"),
+            None,
+        )
+        .unwrap();
+
+    // Seed 12 pinned anchors, 4 crew episodes, 12 facts, and a live 24h cross-harness Claude Code session.
+    for i in 0..12 {
+        store
+            .record_episode(
+                &format!("Pinned Anchor {i:02}"),
+                &format!("Detailed anchor narrative number {i} for two-stage recall testing."),
+                RecordEpisodeOpts {
+                    author_agent: Some("neon"),
+                    category: "engineering",
+                    pinned: true,
+                    embed: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    for i in 0..4 {
+        store
+            .record_episode(
+                &format!("Crew Opus Milestone {i}"),
+                &format!("Opus shipped cross-harness milestone {i} with full details."),
+                RecordEpisodeOpts {
+                    author_agent: Some("opus"),
+                    visibility: "group",
+                    category: "engineering",
+                    embed: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    for i in 0..12 {
+        let (_, err_f) = call_tool(
+            &store,
+            "kiroku_fact_set",
+            &json!({
+                "author_agent": "neon",
+                "scope": "group",
+                "subject": format!("Proj{i:02}"),
+                "predicate": "status",
+                "object": format!("active milestone {i} value"),
+            }),
+            &ctx_8k,
+        );
+        assert!(!err_f);
+    }
+    let now_ts = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    store
+        .index_raw_turns(
+            &[RawTurn {
+                id: "cc-live-1".to_string(),
+                conversation_id: "cc:live-session-1".to_string(),
+                step_index: 1,
+                role: "user".to_string(),
+                occurred_at: now_ts,
+                local_date: "2026-12-17".to_string(),
+                thread_title: "Cross-Harness Live Claude Session".to_string(),
+                workspace: "Kiroku".to_string(),
+                content: "Working on two-stage boot in Claude Code right now.".to_string(),
+                author_agent: "opus".to_string(),
+                model_name: "claude-opus-4".to_string(),
+                thread_kind: "direct".to_string(),
+                is_subagent: false,
+                char_count: 50,
+            }],
+            false,
+        )
+        .unwrap();
+
+    // 1. Low-cap 8 KB Stage 1 MUST stay strictly <= 8192 bytes, keep SELF CORE & USER 100% verbatim,
+    //    clip oversized group_core cleanly, emit `[BOOT CONTINUATION REQUIRED (Stage 2/2)]`, AND populate RAM cache!
+    let (stage1, is_err) = call_tool(
+        &store,
+        "kiroku_boot",
+        &json!({ "agent_id": "neon", "format": "brief" }),
+        &ctx_8k,
+    );
+    assert!(!is_err);
+    assert!(
+        stage1.len() <= 8192,
+        "Stage 1 must NEVER exceed 8192 B soft budget (got {} B):\n{stage1}",
+        stage1.len()
+    );
+    assert!(stage1.contains("VERBATIM_VOICE_IDENTITY_NEON_CHAN_NEVER_CLIP"));
+    assert!(stage1.contains("VERBATIM_USER_SUMMARY_NEVER_CLIP"));
+    assert!(
+        stage1.contains("chars → stage=\"context\"]"),
+        "expected clipped group_core pointer in Stage 1:\n{stage1}"
+    );
+    assert!(
+        stage1.contains("[BOOT CONTINUATION REQUIRED (Stage 2/2):"),
+        "expected imperative Stage 2 continuation cue:\n{stage1}"
+    );
+    // RAM cache MUST be immediately populated!
+    assert!(
+        store.get_cached_boot_stage2(Some("neon"), 8192).is_some(),
+        "Stage 1 must pre-render & cache Stage 2 in RAM"
+    );
+
+    // 2. Stage 2 (`stage="context"`) returns instantaneously from RAM cache, stays <= 8192 B,
+    //    delivers full verbatim clipped group_core, remaining anchors, crew, facts & 24h active sessions!
+    let (stage2, is_err) = call_tool(
+        &store,
+        "kiroku_boot",
+        &json!({ "agent_id": "neon", "stage": "context", "format": "brief" }),
+        &ctx_8k,
+    );
+    assert!(!is_err);
+    assert!(
+        stage2.len() <= 8192,
+        "Stage 2 must also stay inline-safe <= 8192 B (got {} B)",
+        stage2.len()
+    );
+    assert!(stage2.contains("## GROUP CORE (FULL VERBATIM)"));
+    assert!(stage2.contains("BIG_GROUP_PROJECTS_TAIL_MARKER"));
+    assert!(stage2.contains("## ACTIVE SESSIONS (24h across harnesses)"));
+    assert!(stage2.contains("[claude/opus] Kiroku · Cross-Harness Live Claude Session"));
+    assert!(stage2.contains("## MORE ANCHORS"));
+    assert!(stage2.contains("## MORE FACTS"));
+
+    // 3. Any mutation invalidates the Stage 2 RAM cache so stale data is never served!
+    store
+        .core_update_with_provenance(
+            "active_projects",
+            "Concise lean projects list.",
+            "housekeeping",
+            Some("group"),
+            Some("neon"),
+            None,
+        )
+        .unwrap();
+    store
+        .core_update_with_provenance(
+            "shared_preferences_and_rules",
+            "Concise lean rules.",
+            "housekeeping",
+            Some("group"),
+            Some("neon"),
+            None,
+        )
+        .unwrap();
+    assert!(
+        store.get_cached_boot_stage2(Some("neon"), 8192).is_none(),
+        "core_update must invalidate Stage 2 RAM cache"
+    );
+
+    // 4. High-cap 16 KB harness fits everything (including 24h active sessions!) in Stage 1 with NO Stage 2 cue!
+    let ctx_16k = CallContext {
+        default_agent_id: "neon".to_string(),
+        brief_budget: Some(16384),
+        thread_id: None,
+    };
+    let (wide_boot, is_err) = call_tool(
+        &store,
+        "kiroku_boot",
+        &json!({ "agent_id": "neon", "format": "brief" }),
+        &ctx_16k,
+    );
+    assert!(!is_err);
+    assert!(wide_boot.contains("## ACTIVE SESSIONS (24h across harnesses)"));
+    assert!(wide_boot.contains("Cross-Harness Live Claude Session"));
+    assert!(
+        !wide_boot.contains("[BOOT CONTINUATION REQUIRED"),
+        "16 KB boot that fits everything must not demand Stage 2:\n{wide_boot}"
+    );
+}

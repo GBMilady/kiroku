@@ -87,7 +87,33 @@ fn select_anchors<'a>(anchors: &'a [Value], anchor_lim: usize) -> Vec<&'a Value>
     ranked
 }
 
+/// Output of two-stage cold-boot brief rendering.
+/// - `stage1`: Always guaranteed inline-safe (`<= soft_budget` whenever `self_core` + `user` fit),
+///   preserving 100% verbatim `SELF CORE` & `USER` summary.
+/// - `stage2`: `Some(...)` whenever `stage1` had to clip `group_core`, hide anchors/crew/facts,
+///   or defer `active_sessions_24h` on a low-cap harness; `None` when Stage 1 already contains
+///   the complete boot context (e.g. high-cap 16K–48K harnesses).
+#[derive(Debug, Clone)]
+pub struct TwoStageBoot {
+    pub stage1: String,
+    pub stage2: Option<String>,
+}
+
 pub fn render_boot_brief(payload: &Value, soft_budget: usize) -> String {
+    render_boot_two_stage(payload, soft_budget).stage1
+}
+
+pub fn render_boot_stage2(payload: &Value, soft_budget: usize) -> String {
+    let ts = render_boot_two_stage(payload, soft_budget);
+    ts.stage2.unwrap_or_else(|| {
+        let caller = payload["caller_agent"].as_str().unwrap_or("default");
+        format!(
+            "# KIROKU BOOT STAGE 2 (CONTEXT) | caller={caller}\n\n(Stage 1 already fit all core sections, anchors, crew episodes, facts, and active sessions within budget — nothing deferred.)"
+        )
+    })
+}
+
+pub fn render_boot_two_stage(payload: &Value, soft_budget: usize) -> TwoStageBoot {
     let caller = payload["caller_agent"].as_str().unwrap_or("default");
     let st = &payload["stats"];
 
@@ -97,6 +123,7 @@ pub fn render_boot_brief(payload: &Value, soft_budget: usize) -> String {
     let mut seen_ids: HashSet<&str> = HashSet::new();
     for list_key in [
         "era_chapters",
+        "recent_chapters",
         "self_anchors",
         "recent_self_episodes",
         "recent_group_episodes",
@@ -157,12 +184,33 @@ pub fn render_boot_brief(payload: &Value, soft_budget: usize) -> String {
         format!("ok({})", parts.join(","))
     };
 
+    struct Stage1Meta {
+        clipped_group_sections: Vec<String>,
+        shown_anchor_ids: HashSet<String>,
+        omitted_anchors: usize,
+        shown_self_ids: HashSet<String>,
+        omitted_self: usize,
+        shown_crew_ids: HashSet<String>,
+        omitted_crew: usize,
+        crew_had_snippets: bool,
+        shown_facts: usize,
+        omitted_facts: usize,
+        showed_active_sessions: bool,
+        active_sessions_count: usize,
+    }
+
+    #[allow(clippy::too_many_arguments)]
     let build = |ep_snip: usize,
                  crew_snip: usize,
+                 self_lim: usize,
+                 crew_lim: usize,
                  fact_lim: usize,
                  fact_clip: usize,
-                 anchor_lim: usize|
-     -> String {
+                 anchor_lim: usize,
+                 group_sec_clip: usize,
+                 include_active_sessions: bool|
+     -> (String, Stage1Meta) {
+        let mut clipped_group_sections: Vec<String> = Vec::new();
         let mut lines: Vec<String> = vec![format!(
             "# KIROKU BOOT | caller={caller} | span={span_start}..{span_end} | ep={}({by_ag}) ch={} facts={} raw={} | integrity={int_badge}",
             st["episodes"].as_i64().unwrap_or(0),
@@ -266,11 +314,19 @@ pub fn render_boot_brief(payload: &Value, soft_budget: usize) -> String {
         lines.push("## GROUP CORE".to_string());
         if let Some(arr) = payload["group_core"].as_array() {
             for s in arr {
-                lines.push(format!(
-                    "[{}] {}",
-                    s["section"].as_str().unwrap_or(""),
-                    s["content"].as_str().unwrap_or(""),
-                ));
+                let sec_name = s["section"].as_str().unwrap_or("");
+                let raw_content = s["content"].as_str().unwrap_or("");
+                if group_sec_clip > 0 && raw_content.chars().count() > group_sec_clip {
+                    let total_chars = raw_content.chars().count();
+                    let preview = clip_text(raw_content, group_sec_clip);
+                    let hidden = total_chars.saturating_sub(group_sec_clip);
+                    clipped_group_sections.push(sec_name.to_string());
+                    lines.push(format!(
+                        "[{sec_name}] {preview} [+{hidden} chars → stage=\"context\"]"
+                    ));
+                } else {
+                    lines.push(format!("[{sec_name}] {raw_content}"));
+                }
             }
         }
 
@@ -365,15 +421,22 @@ pub fn render_boot_brief(payload: &Value, soft_budget: usize) -> String {
             }
         }
 
+        let mut shown_self_ids: HashSet<String> = HashSet::new();
+        let mut omitted_self: usize = 0;
         if let Some(rec_self_all) = payload["recent_self_episodes"].as_array() {
-            let rec_self: Vec<&Value> = rec_self_all
+            let eligible_self: Vec<&Value> = rec_self_all
                 .iter()
                 .filter(|e| ep_snip > 0 || !anchor_ids.contains(e["id"].as_str().unwrap_or("")))
                 .collect();
+            let keep_start = eligible_self.len().saturating_sub(self_lim);
+            omitted_self = keep_start;
+            let rec_self = &eligible_self[keep_start..];
             if !rec_self.is_empty() {
                 lines.push(String::new());
                 lines.push(format!("## RECENT ({caller})"));
                 for e in rec_self {
+                    let id = e["id"].as_str().unwrap_or("");
+                    shown_self_ids.insert(id.to_string());
                     let sn = if ep_snip > 0 {
                         format!(
                             " — {}",
@@ -383,7 +446,7 @@ pub fn render_boot_brief(payload: &Value, soft_budget: usize) -> String {
                         String::new()
                     };
                     let cat = short_cat(e["category"].as_str().unwrap_or(""));
-                    let handle = render_handle(e["id"].as_str().unwrap_or(""), &suffix_counts);
+                    let handle = render_handle(id, &suffix_counts);
                     lines.push(format!(
                         "- {} [{cat}] {}{sn} ({handle})",
                         e["local_date"].as_str().unwrap_or(""),
@@ -393,33 +456,46 @@ pub fn render_boot_brief(payload: &Value, soft_budget: usize) -> String {
             }
         }
 
-        if let Some(rec_crew) = payload["recent_group_episodes"].as_array()
-            && !rec_crew.is_empty()
+        let mut shown_crew_ids: HashSet<String> = HashSet::new();
+        let mut omitted_crew: usize = 0;
+        if let Some(rec_crew_all) = payload["recent_group_episodes"].as_array()
+            && !rec_crew_all.is_empty()
         {
-            lines.push(String::new());
-            lines.push("## CREW (perspective=other)".to_string());
-            for e in rec_crew {
-                let sn = if crew_snip > 0 {
-                    format!(
-                        " — {}",
-                        clip_text(e["narrative"].as_str().unwrap_or(""), crew_snip)
-                    )
-                } else {
-                    String::new()
-                };
-                let cat = short_cat(e["category"].as_str().unwrap_or(""));
-                let handle = render_handle(e["id"].as_str().unwrap_or(""), &suffix_counts);
-                lines.push(format!(
-                    "- {} [{}/{cat}] {}{sn} ({handle})",
-                    e["local_date"].as_str().unwrap_or(""),
-                    e["author_agent"].as_str().unwrap_or(""),
-                    e["title"].as_str().unwrap_or(""),
-                ));
+            let keep_start = rec_crew_all.len().saturating_sub(crew_lim);
+            omitted_crew = keep_start;
+            let rec_crew = &rec_crew_all[keep_start..];
+            if !rec_crew.is_empty() {
+                lines.push(String::new());
+                lines.push("## CREW (perspective=other)".to_string());
+                for e in rec_crew {
+                    let id = e["id"].as_str().unwrap_or("");
+                    shown_crew_ids.insert(id.to_string());
+                    let sn = if crew_snip > 0 {
+                        format!(
+                            " — {}",
+                            clip_text(e["narrative"].as_str().unwrap_or(""), crew_snip)
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let cat = short_cat(e["category"].as_str().unwrap_or(""));
+                    let handle = render_handle(id, &suffix_counts);
+                    lines.push(format!(
+                        "- {} [{}/{cat}] {}{sn} ({handle})",
+                        e["local_date"].as_str().unwrap_or(""),
+                        e["author_agent"].as_str().unwrap_or(""),
+                        e["title"].as_str().unwrap_or(""),
+                    ));
+                }
             }
         }
 
+        let mut shown_facts: usize = 0;
+        let mut omitted_facts: usize = 0;
         if let Some(facts_all) = payload["active_facts"].as_array() {
             let facts: Vec<&Value> = facts_all.iter().take(fact_lim).collect();
+            shown_facts = facts.len();
+            omitted_facts = facts_all.len().saturating_sub(facts.len());
             if !facts.is_empty() {
                 let total_active = st["active_facts"].as_i64().unwrap_or(0) as usize;
                 let rem = total_active.saturating_sub(facts.len());
@@ -438,6 +514,27 @@ pub fn render_boot_brief(payload: &Value, soft_budget: usize) -> String {
                         clip_text(f["object"].as_str().unwrap_or(""), fact_clip),
                     ));
                 }
+            }
+        }
+
+        let active_sessions = payload["active_sessions_24h"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let active_sessions_count = active_sessions.len();
+        let showed_active_sessions = include_active_sessions && !active_sessions.is_empty();
+        if showed_active_sessions {
+            lines.push(String::new());
+            lines.push("## ACTIVE SESSIONS (24h across harnesses)".to_string());
+            for s in active_sessions.iter().take(5) {
+                lines.push(format!(
+                    "- [{}/{}] {} · {} ({} turns)",
+                    s["harness"].as_str().unwrap_or("raw"),
+                    s["author_agent"].as_str().unwrap_or(""),
+                    s["workspace"].as_str().unwrap_or("unknown"),
+                    clip_text(s["thread_title"].as_str().unwrap_or(""), 70),
+                    s["turns_24h"].as_i64().unwrap_or(0),
+                ));
             }
         }
 
@@ -506,44 +603,346 @@ pub fn render_boot_brief(payload: &Value, soft_budget: usize) -> String {
             }
         }
 
-        lines.join("\n")
+        let omitted_anchors = anchors_slice.len().saturating_sub(anchor_ids.len());
+        let meta = Stage1Meta {
+            clipped_group_sections,
+            shown_anchor_ids: anchor_ids,
+            omitted_anchors,
+            shown_self_ids,
+            omitted_self,
+            shown_crew_ids,
+            omitted_crew,
+            crew_had_snippets: crew_snip > 0,
+            shown_facts,
+            omitted_facts,
+            showed_active_sessions,
+            active_sessions_count,
+        };
+        (lines.join("\n"), meta)
     };
 
     // High-budget harnesses (>= 10 KB / >= 12 KB / >= 32 KB) get rich Tier 0 before stepping down through compact tiers.
-    // Tuple: (ep_snip, crew_snip, fact_lim, fact_clip, anchor_lim)
-    // Start with `usize::MAX` at each budget's top tier so anchors are never trimmed needlessly when
-    // everything already fits within `soft_budget`, then step down `24 -> 20 -> 16 -> 14 -> 12 -> 10 -> 8 -> 6`.
-    let mut tiers: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
+    // Tuple: (ep_snip, crew_snip, self_lim, crew_lim, fact_lim, fact_clip, anchor_lim, group_sec_clip, include_active_sessions)
+    // `group_sec_clip == 0` means full verbatim `GROUP CORE` (preferred!). Only if even the floor tier exceeds
+    // `soft_budget` do we progressively clamp oversized `GROUP CORE` sections (NEVER `SELF CORE` or `USER` summary!)
+    // so Stage 1 stays strictly inline-safe under low-cap harness cliffs (e.g. Antigravity / Codex 10 KiB).
+    let mut tiers: Vec<(usize, usize, usize, usize, usize, usize, usize, usize, bool)> = Vec::new();
     if soft_budget >= 32_768 {
-        tiers.push((220, 160, 24, 160, usize::MAX));
+        tiers.push((220, 160, 8, 6, 24, 160, usize::MAX, 0, true));
     }
     if soft_budget >= 12_288 {
-        tiers.push((140, 110, 16, 110, usize::MAX));
-        tiers.push((140, 110, 16, 110, 24));
+        tiers.push((140, 110, 6, 4, 16, 110, usize::MAX, 0, true));
+        tiers.push((140, 110, 6, 4, 16, 110, 24, 0, true));
     }
     if soft_budget >= 10_000 {
-        tiers.push((120, 95, 12, 95, usize::MAX));
-        tiers.push((120, 95, 12, 95, 20));
+        tiers.push((120, 95, 4, 3, 12, 95, usize::MAX, 0, true));
+        tiers.push((120, 95, 4, 3, 12, 95, 20, 0, false));
     }
     tiers.extend_from_slice(&[
-        (85, 75, 8, 80, usize::MAX),
-        (85, 75, 8, 80, 20),
-        (70, 60, 8, 75, 16),
-        (55, 50, 7, 70, 14),
-        (55, 50, 6, 66, 12),
-        (40, 35, 5, 60, 10),
-        (0, 0, 5, 58, 8),
-        (0, 0, 3, 52, 6),
+        (85, 75, 3, 2, 8, 80, usize::MAX, 0, false),
+        (85, 75, 3, 2, 8, 80, 20, 0, false),
+        (70, 60, 3, 2, 8, 75, 16, 0, false),
+        (55, 50, 3, 2, 7, 70, 14, 0, false),
+        (55, 50, 3, 2, 6, 66, 12, 0, false),
+        (40, 35, 3, 2, 5, 60, 10, 0, false),
+        (0, 0, 3, 2, 5, 58, 8, 0, false),
+        (0, 0, 3, 2, 3, 52, 6, 0, false),
+        // Hard inline ceiling overflow tiers (only reached if GROUP CORE alone is huge for soft_budget):
+        (0, 0, 3, 2, 3, 52, 6, 900, false),
+        (0, 0, 3, 2, 3, 52, 6, 600, false),
+        (0, 0, 3, 2, 2, 48, 6, 400, false),
+        (0, 0, 2, 2, 0, 48, 6, 260, false),
+        (0, 0, 2, 1, 0, 48, 4, 160, false),
     ]);
 
-    let mut rendered = String::new();
-    for (ep_s, cr_s, f_lim, f_clip, a_lim) in tiers {
-        rendered = build(ep_s, cr_s, f_lim, f_clip, a_lim);
-        if rendered.len() <= soft_budget {
-            return rendered;
+    let make_stage2_cue = |meta: &Stage1Meta| -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        if !meta.clipped_group_sections.is_empty() {
+            parts.push(format!(
+                "{} full group_core section(s)",
+                meta.clipped_group_sections.len()
+            ));
+        }
+        if meta.omitted_anchors > 0 {
+            parts.push(format!("+{} anchors", meta.omitted_anchors));
+        }
+        if meta.omitted_crew > 0 {
+            parts.push(format!("+{} crew", meta.omitted_crew));
+        } else if !meta.crew_had_snippets && !meta.shown_crew_ids.is_empty() {
+            parts.push("expanded crew summaries".to_string());
+        }
+        if meta.omitted_self > 0 {
+            parts.push(format!("+{} recent", meta.omitted_self));
+        }
+        if meta.omitted_facts > 0 {
+            parts.push(format!("+{} facts", meta.omitted_facts));
+        }
+        if !meta.showed_active_sessions && meta.active_sessions_count > 0 {
+            parts.push(format!(
+                "{} active 24h sessions",
+                meta.active_sessions_count
+            ));
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "\n\n[BOOT CONTINUATION REQUIRED (Stage 2/2): {} · call kiroku_boot(agent_id=\"{caller}\", stage=\"context\") NOW before replying for full multi-harness recall (pre-cached, <1ms, inline-safe)]",
+            parts.join(", ")
+        ))
+    };
+
+    let mut chosen_stage1 = String::new();
+    let mut chosen_meta: Option<Stage1Meta> = None;
+    for (ep_s, cr_s, s_lim, c_lim, f_lim, f_clip, a_lim, grp_clip, inc_sess) in tiers {
+        let (candidate, meta) = build(
+            ep_s, cr_s, s_lim, c_lim, f_lim, f_clip, a_lim, grp_clip, inc_sess,
+        );
+        let cue = make_stage2_cue(&meta);
+        let total_len = candidate.len() + cue.as_ref().map_or(0, String::len);
+        chosen_stage1 = match cue {
+            Some(c) => format!("{candidate}{c}"),
+            None => candidate,
+        };
+        chosen_meta = Some(meta);
+        if total_len <= soft_budget {
+            break;
         }
     }
-    rendered
+
+    let meta = chosen_meta.unwrap();
+    let has_stage2 = make_stage2_cue(&meta).is_some();
+    if !has_stage2 {
+        return TwoStageBoot {
+            stage1: chosen_stage1,
+            stage2: None,
+        };
+    }
+
+    // Pre-render Stage 2 (`stage="context"`) within `soft_budget` so it is inline-safe too!
+    let build_stage2 = |s2_ep_snip: usize,
+                        s2_crew_snip: usize,
+                        s2_fact_clip: usize,
+                        s2_anchor_lim: usize,
+                        s2_chapter_lim: usize,
+                        s2_grp_clip: usize|
+     -> String {
+        let mut lines: Vec<String> = vec![format!(
+            "# KIROKU BOOT STAGE 2 (MULTI-HARNESS CONTEXT) | caller={caller} | integrity={int_badge}"
+        )];
+
+        // 1. Any group_core sections clipped in Stage 1 (100% verbatim unless a single section alone exceeds soft_budget!)
+        if !meta.clipped_group_sections.is_empty()
+            && let Some(arr) = payload["group_core"].as_array()
+        {
+            lines.push(String::new());
+            lines.push("## GROUP CORE (FULL VERBATIM)".to_string());
+            for s in arr {
+                let sec_name = s["section"].as_str().unwrap_or("");
+                if meta.clipped_group_sections.iter().any(|x| x == sec_name) {
+                    let raw = s["content"].as_str().unwrap_or("");
+                    if s2_grp_clip > 0 && raw.chars().count() > s2_grp_clip {
+                        let hidden = raw.chars().count().saturating_sub(s2_grp_clip);
+                        lines.push(format!(
+                            "[{sec_name}] {} [+{hidden} chars · trim via kiroku_core_update(scope=\"group\", section=\"{sec_name}\")]",
+                            clip_text(raw, s2_grp_clip)
+                        ));
+                    } else {
+                        lines.push(format!("[{sec_name}] {raw}"));
+                    }
+                }
+            }
+        }
+
+        // 2. Live 24h cross-harness active sessions from raw_index (real-time multi-harness awareness!)
+        if let Some(active_sessions) = payload["active_sessions_24h"].as_array()
+            && !active_sessions.is_empty()
+            && !meta.showed_active_sessions
+        {
+            lines.push(String::new());
+            lines.push("## ACTIVE SESSIONS (24h across harnesses)".to_string());
+            for s in active_sessions.iter().take(6) {
+                lines.push(format!(
+                    "- [{}/{}] {} · {} ({} turns)",
+                    s["harness"].as_str().unwrap_or("raw"),
+                    s["author_agent"].as_str().unwrap_or(""),
+                    s["workspace"].as_str().unwrap_or("unknown"),
+                    clip_text(s["thread_title"].as_str().unwrap_or(""), 72),
+                    s["turns_24h"].as_i64().unwrap_or(0),
+                ));
+            }
+        }
+
+        // 3. Expanded multi-harness CREW episodes (full narrative snippets + any omitted in Stage 1)
+        if let Some(rec_crew) = payload["recent_group_episodes"].as_array()
+            && !rec_crew.is_empty()
+            && (meta.omitted_crew > 0 || !meta.crew_had_snippets)
+        {
+            lines.push(String::new());
+            lines.push("## CREW (FULL MULTI-HARNESS CONTEXT)".to_string());
+            for e in rec_crew {
+                let sn = if s2_crew_snip > 0 {
+                    format!(
+                        " — {}",
+                        clip_text(e["narrative"].as_str().unwrap_or(""), s2_crew_snip)
+                    )
+                } else {
+                    String::new()
+                };
+                let cat = short_cat(e["category"].as_str().unwrap_or(""));
+                let handle = render_handle(e["id"].as_str().unwrap_or(""), &suffix_counts);
+                lines.push(format!(
+                    "- {} [{}/{cat}] {}{sn} ({handle})",
+                    e["local_date"].as_str().unwrap_or(""),
+                    e["author_agent"].as_str().unwrap_or(""),
+                    e["title"].as_str().unwrap_or(""),
+                ));
+            }
+        }
+
+        // 4. Remaining hidden ANCHORS not already shown in Stage 1
+        if let Some(anchors_all) = payload["self_anchors"].as_array() {
+            let remaining_anchors: Vec<&Value> = anchors_all
+                .iter()
+                .filter(|a| {
+                    !meta
+                        .shown_anchor_ids
+                        .contains(a["id"].as_str().unwrap_or(""))
+                })
+                .collect();
+            if !remaining_anchors.is_empty() {
+                let total_rem = remaining_anchors.len();
+                let take_n = total_rem.min(s2_anchor_lim);
+                let header_suffix = if take_n < total_rem {
+                    format!(
+                        " ({take_n}/{total_rem} remaining · +{} via kiroku_timeline)",
+                        total_rem - take_n
+                    )
+                } else {
+                    format!(" ({total_rem} remaining)")
+                };
+                lines.push(String::new());
+                lines.push(format!("## MORE ANCHORS{header_suffix}"));
+                for a in remaining_anchors.into_iter().take(take_n) {
+                    let id = a["id"].as_str().unwrap_or("");
+                    let rec = if a["reconstructed"].as_bool().unwrap_or(false) {
+                        "|hist"
+                    } else {
+                        ""
+                    };
+                    let pin = if a["pinned"].as_bool().unwrap_or(false) {
+                        "|pin"
+                    } else {
+                        ""
+                    };
+                    let cat = short_cat(a["category"].as_str().unwrap_or(""));
+                    let handle = render_handle(id, &suffix_counts);
+                    lines.push(format!(
+                        "- {} [{cat}{rec}{pin}] {} ({handle})",
+                        a["local_date"].as_str().unwrap_or(""),
+                        a["title"].as_str().unwrap_or(""),
+                    ));
+                }
+            }
+        }
+
+        // 5. Additional RECENT self episodes omitted from Stage 1
+        if meta.omitted_self > 0
+            && let Some(rec_self_all) = payload["recent_self_episodes"].as_array()
+        {
+            let extra_self: Vec<&Value> = rec_self_all
+                .iter()
+                .filter(|e| !meta.shown_self_ids.contains(e["id"].as_str().unwrap_or("")))
+                .collect();
+            if !extra_self.is_empty() {
+                lines.push(String::new());
+                lines.push(format!("## MORE RECENT ({caller})"));
+                for e in extra_self {
+                    let sn = if s2_ep_snip > 0 {
+                        format!(
+                            " — {}",
+                            clip_text(e["narrative"].as_str().unwrap_or(""), s2_ep_snip)
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let cat = short_cat(e["category"].as_str().unwrap_or(""));
+                    let handle = render_handle(e["id"].as_str().unwrap_or(""), &suffix_counts);
+                    lines.push(format!(
+                        "- {} [{cat}] {}{sn} ({handle})",
+                        e["local_date"].as_str().unwrap_or(""),
+                        e["title"].as_str().unwrap_or(""),
+                    ));
+                }
+            }
+        }
+
+        // 6. Recent chapters (non-era chapters for mid-scale context)
+        if s2_chapter_lim > 0
+            && let Some(chs) = payload["recent_chapters"].as_array()
+        {
+            let non_era: Vec<&Value> = chs
+                .iter()
+                .filter(|c| c["level"].as_str() != Some("era"))
+                .take(s2_chapter_lim)
+                .collect();
+            if !non_era.is_empty() {
+                lines.push(String::new());
+                lines.push("## RECENT CHAPTERS".to_string());
+                for c in non_era {
+                    let handle = render_handle(c["id"].as_str().unwrap_or(""), &suffix_counts);
+                    lines.push(format!(
+                        "- {}..{} [{}] {} ({handle})",
+                        c["start_date"].as_str().unwrap_or(""),
+                        c["end_date"].as_str().unwrap_or(""),
+                        c["author_agent"].as_str().unwrap_or(""),
+                        c["title"].as_str().unwrap_or(""),
+                    ));
+                }
+            }
+        }
+
+        // 7. Remaining active FACTS not shown in Stage 1
+        if let Some(facts_all) = payload["active_facts"].as_array() {
+            let rem_facts: Vec<&Value> = facts_all.iter().skip(meta.shown_facts).collect();
+            if !rem_facts.is_empty() {
+                lines.push(String::new());
+                lines.push(format!("## MORE FACTS ({} additional)", rem_facts.len()));
+                for f in rem_facts {
+                    lines.push(format!(
+                        "- {}.{} = {}",
+                        f["subject"].as_str().unwrap_or(""),
+                        f["predicate"].as_str().unwrap_or(""),
+                        clip_text(f["object"].as_str().unwrap_or(""), s2_fact_clip),
+                    ));
+                }
+            }
+        }
+
+        lines.join("\n")
+    };
+
+    let stage2_tiers = [
+        (110usize, 110usize, 110usize, usize::MAX, 4usize, 0usize),
+        (75, 85, 90, 24, 3, 0),
+        (45, 60, 75, 18, 2, 0),
+        (0, 40, 64, 14, 0, 0),
+        (0, 0, 56, 10, 0, 0),
+        (0, 0, 48, 8, 0, 3500),
+        (0, 0, 40, 6, 0, 2000),
+    ];
+    let mut chosen_stage2 = String::new();
+    for (ep_s, cr_s, f_clip, a_lim, ch_lim, g_clip) in stage2_tiers {
+        chosen_stage2 = build_stage2(ep_s, cr_s, f_clip, a_lim, ch_lim, g_clip);
+        if chosen_stage2.len() <= soft_budget {
+            break;
+        }
+    }
+
+    TwoStageBoot {
+        stage1: chosen_stage1,
+        stage2: Some(chosen_stage2),
+    }
 }
 
 #[cfg(test)]
