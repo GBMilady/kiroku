@@ -494,6 +494,18 @@ pub fn render_boot_brief(payload: &Value, soft_budget: usize) -> String {
             ));
         }
 
+        if let Some(nudges) = payload["maintenance_nudges"].as_array() {
+            for nudge in nudges.iter().take(3) {
+                let tag = nudge["tag"].as_str().unwrap_or("MAINTENANCE");
+                if let Some(msg) = nudge["message"].as_str()
+                    && !msg.trim().is_empty()
+                {
+                    lines.push(String::new());
+                    lines.push(format!("[{tag}: {msg}]"));
+                }
+            }
+        }
+
         lines.join("\n")
     };
 

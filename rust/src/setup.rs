@@ -19,7 +19,9 @@ use tar::Archive;
 use crate::backup::backup_status_report;
 use crate::config::{ChronicleConfig, detect_local_timezone, home_dir, ort_library_filename};
 use crate::daemon::check_daemon_alive;
-use crate::embedder::{OnnxBgeEmbedder, min_similarity, sha256_file, verify_onnx_checksums};
+use crate::embedder::{
+    Embedder, OnnxBgeEmbedder, min_similarity, sha256_file, verify_onnx_checksums,
+};
 use crate::extractor::{extract_all_harnesses, write_lineage_digests};
 use crate::storage::ChronicleStore;
 
@@ -554,6 +556,10 @@ pub fn run_init_with_options(
     }))
 }
 
+/// Concise capability rundown for the current binary release (surfaced in `kiroku doctor`
+/// and once per lineage in `[UPGRADED: ...]` on the first `kiroku_boot` after an upgrade).
+pub const RELEASE_HIGHLIGHTS: &str = "Streamable HTTP & --remote bridge, Schema v3 chunked embeddings (--rechunk), optional HTTP reranker, Hermes & Codex fixes, 10-harness doctor, self-clearing peak-ability nudges";
+
 /// Fast (~50 ms) health check across SQLite integrity, FTS/embedding coverage, ONNX assets,
 /// live daemon state, socket permissions, and backup freshness.
 pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
@@ -563,6 +569,7 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
     let mut schema_version: i64 = 0;
     let mut counts = json!({});
     let mut missing_embeddings = json!({});
+    let mut rechunk_pending: i64 = 0;
     let mut epistemic_integrity: Option<Value> = None;
     let mut epistemic_integrity_err: Option<String> = None;
 
@@ -615,6 +622,21 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
             "facts": (q("SELECT COUNT(*) FROM facts") - f_emb).max(0),
             "raw_index": (raw_cnt - raw_emb).max(0),
         });
+        if schema_version >= 3 {
+            let active_model = match config.embedding_backend.trim().to_lowercase().as_str() {
+                "none" | "disabled" => None,
+                "hash" => Some(
+                    crate::embedder::HashEmbedder::new(config.embedding_dims.unwrap_or(128))
+                        .model_name()
+                        .to_string(),
+                ),
+                _ => Some(config.embedding_model.clone()),
+            };
+            if let Some(ref m) = active_model {
+                let (chunk_chars, _) = crate::embedder::chunk_params(config);
+                rechunk_pending = ChronicleStore::count_rechunk_pending_conn(&conn, m, chunk_chars);
+            }
+        }
     }
 
     let model_dir = config.models_dir();
@@ -665,6 +687,11 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
     {
         warnings.push(format!(
             "{e:#}; the ONNX embedder is refused and the store runs in FTS-only degraded mode."
+        ));
+    }
+    if rechunk_pending > 0 {
+        warnings.push(format!(
+            "{rechunk_pending} long item(s) still use pre-v3 single-chunk vectors — run `kiroku embed-missing --rechunk` for full-turn semantic recall."
         ));
     }
     #[cfg(unix)]
@@ -736,6 +763,7 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
     Ok(json!({
         "ok": warnings.is_empty(),
         "version": env!("CARGO_PKG_VERSION"),
+        "release_highlights": RELEASE_HIGHLIGHTS,
         "platform": format!("{}/{}", env::consts::OS, env::consts::ARCH),
         "data_dir": config.data_dir.to_string_lossy(),
         "config_toml_exists": config.config_toml_path().exists(),
@@ -750,6 +778,7 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
             "pre_migration_backups": pre_migration_backups,
             "counts": counts,
             "missing_embeddings": missing_embeddings,
+            "rechunk_pending": rechunk_pending,
         },
         "epistemic_integrity": epistemic_integrity,
         "embedder": {

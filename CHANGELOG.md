@@ -5,6 +5,17 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ---
 
+## [1.3.1] — 2026-12-16
+
+### Added
+- **Self-clearing post-upgrade & peak-ability nudges (`#13`):**
+  - `kiroku_boot` (`maintenance_nudges` + compact footer lines) and `kiroku doctor` (`database.rechunk_pending` + warning) now automatically nudge agents and operators whenever a store isn't yet operating at full capability, and vanish completely (0 bytes) once resolved:
+    - **`[UPGRADE TIP]` (`rechunk_pending`):** Surfaces the exact count of long items still sitting on pre-v3 single-chunk vectors after a Schema v2 → v3 upgrade and points straight to `kiroku embed-missing --rechunk`.
+    - **`[MAINTENANCE]` (`embedder_degraded` / `missing_embeddings`):** Surfaces ONNX FTS-only degradation (missing assets or checksum pin mismatch) and large unembedded backlogs (`>= 25` with watcher auto-embed off, `>= 200` with watcher on).
+    - **`[UPGRADED]` (`upgraded_version`):** One-shot per-lineage wake-up cue (tracked in `<data_dir>/.boot_seen_versions.json`, zero SQLite/hash-chain writes, silent on fresh installs) so each agent knows when their binary stepped up to a new release.
+
+---
+
 ## [1.3.0] — 2026-12-16
 
 ### Added

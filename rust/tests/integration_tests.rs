@@ -10550,3 +10550,122 @@ fn test_reconciliation_rechunk_amend_cleanup_hybrid_fallback_and_floor_step() {
     let recovered = http_store.embed_missing_report(&["episodes"], 16).unwrap();
     assert_eq!(recovered.embedded, 1);
 }
+
+#[test]
+fn test_v1_3_1_self_clearing_post_upgrade_and_peak_ability_nudges() {
+    let td = tempfile::tempdir().unwrap();
+    let mut cfg = ChronicleConfig::for_test(td.path().join("nudges"));
+    cfg.embedding_backend = "hash".to_string();
+    cfg.embedding_chunk_chars = Some(300);
+    cfg.watcher.enabled = false;
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+
+    // 1. Fresh healthy store emits ZERO maintenance nudges (zero boot-brief overhead).
+    let snap0 = store.boot(Some("neon"), 3, 2, 2, 8).unwrap();
+    assert_eq!(
+        snap0["maintenance_nudges"].as_array().unwrap().len(),
+        0,
+        "healthy fresh store must emit no maintenance nudges"
+    );
+    let brief0 = render_boot_brief(&snap0, 8192);
+    assert!(!brief0.contains("[UPGRADE TIP:"));
+    assert!(!brief0.contains("[UPGRADED:"));
+    assert!(!brief0.contains("[MAINTENANCE:"));
+
+    // 2. Pre-v3 single-chunk long item triggers [UPGRADE TIP] in boot & warning in doctor,
+    //    then self-clears completely after `embed-missing --rechunk`.
+    let long_ep = store
+        .record_episode(
+            "Long migrated episode",
+            &"Legacy v2 single-vector narrative content past chunk boundary. ".repeat(12),
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    {
+        let conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        conn.execute(
+            "DELETE FROM embeddings WHERE item_type = 'episodes' AND item_id = ?1 AND chunk_ix > 0",
+            rusqlite::params![long_ep.id],
+        )
+        .unwrap();
+    }
+    let snap1 = store.boot(Some("neon"), 3, 2, 2, 8).unwrap();
+    let nudges1 = snap1["maintenance_nudges"].as_array().unwrap();
+    assert!(
+        nudges1
+            .iter()
+            .any(|n| n["kind"] == "rechunk_pending" && n["count"] == 1),
+        "expected rechunk_pending nudge: {nudges1:?}"
+    );
+    let brief1 = render_boot_brief(&snap1, 8192);
+    assert!(brief1.contains("[UPGRADE TIP: 1 long item(s) still use pre-v3 single-chunk vectors"));
+    assert!(brief1.contains("kiroku embed-missing --rechunk"));
+
+    let doc1 = run_doctor(&cfg).unwrap();
+    assert_eq!(doc1["database"]["rechunk_pending"], 1);
+    assert!(
+        doc1["release_highlights"]
+            .as_str()
+            .is_some_and(|s| s.contains("Schema v3"))
+    );
+    assert!(doc1["warnings"].as_array().unwrap().iter().any(|w| {
+        w.as_str()
+            .unwrap_or("")
+            .contains("kiroku embed-missing --rechunk")
+    }));
+
+    // Run --rechunk -> nudge & doctor warning vanish automatically!
+    let rep = store
+        .embed_missing_report_with_options(&["episodes"], 32, true)
+        .unwrap();
+    assert_eq!(rep.embedded, 1);
+    let snap2 = store.boot(Some("neon"), 3, 2, 2, 8).unwrap();
+    assert_eq!(snap2["maintenance_nudges"].as_array().unwrap().len(), 0);
+    let brief2 = render_boot_brief(&snap2, 8192);
+    assert!(!brief2.contains("[UPGRADE TIP:"));
+    let doc2 = run_doctor(&cfg).unwrap();
+    assert_eq!(doc2["database"]["rechunk_pending"], 0);
+
+    // 3. One-shot per-lineage [UPGRADED] ping when waking up on a newer binary version.
+    fs::write(
+        cfg.data_dir.join(".boot_seen_versions.json"),
+        r#"{"neon":"1.2.0","opus":"1.2.0"}"#,
+    )
+    .unwrap();
+    let snap_up1 = store.boot(Some("neon"), 3, 2, 2, 8).unwrap();
+    let brief_up1 = render_boot_brief(&snap_up1, 8192);
+    assert!(
+        brief_up1.contains("[UPGRADED: kiroku v1.2.0 -> v"),
+        "first boot after upgrade must surface one-shot UPGRADED cue: {brief_up1}"
+    );
+    assert!(
+        brief_up1.contains("Schema v3"),
+        "UPGRADED cue must include release highlights rundown: {brief_up1}"
+    );
+    // Second boot for neon clears silently, while opus still gets its own one-shot ping.
+    let snap_up2 = store.boot(Some("neon"), 3, 2, 2, 8).unwrap();
+    assert!(
+        !render_boot_brief(&snap_up2, 8192).contains("[UPGRADED:"),
+        "UPGRADED cue must be strictly one-shot per lineage"
+    );
+    let snap_opus = store.boot(Some("opus"), 3, 2, 2, 8).unwrap();
+    assert!(
+        render_boot_brief(&snap_opus, 8192).contains("[UPGRADED: kiroku v1.2.0 -> v"),
+        "sibling lineage must still receive its own one-shot UPGRADED cue"
+    );
+
+    // 4. Degraded ONNX mode (missing assets) surfaces [MAINTENANCE: ONNX embedder inactive ...].
+    let mut deg_cfg = ChronicleConfig::for_test(td.path().join("degraded_onnx"));
+    deg_cfg.embedding_backend = "onnx".to_string();
+    let deg_store = ChronicleStore::open(deg_cfg).unwrap();
+    let snap_deg = deg_store.boot(Some("neon"), 3, 2, 2, 8).unwrap();
+    let brief_deg = render_boot_brief(&snap_deg, 8192);
+    assert!(
+        brief_deg.contains("[MAINTENANCE: ONNX embedder inactive (running FTS-only)"),
+        "degraded ONNX store must surface MAINTENANCE cue: {brief_deg}"
+    );
+}

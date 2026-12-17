@@ -4072,6 +4072,139 @@ impl ChronicleStore {
         }
     }
 
+    /// Count items that currently have only a single `chunk_ix = 0` embedding under `model_name`
+    /// while their body alone exceeds `chunk_chars` (candidates for `kiroku embed-missing --rechunk`).
+    pub fn count_rechunk_pending_conn(
+        conn: &Connection,
+        model_name: &str,
+        chunk_chars: usize,
+    ) -> i64 {
+        let lim = chunk_chars as i64;
+        let q = |sql: &str| -> i64 {
+            conn.query_row(sql, params![lim, model_name], |r| r.get(0))
+                .unwrap_or(0)
+        };
+        q(
+            "SELECT COUNT(*) FROM episodes t WHERE LENGTH(t.narrative) > ?1 AND EXISTS (SELECT 1 FROM embeddings e WHERE e.item_type='episodes' AND e.item_id=t.id AND e.model=?2 AND e.chunk_ix=0) AND NOT EXISTS (SELECT 1 FROM embeddings e2 WHERE e2.item_type='episodes' AND e2.item_id=t.id AND e2.model=?2 AND e2.chunk_ix > 0)",
+        ) + q(
+            "SELECT COUNT(*) FROM chapters t WHERE LENGTH(t.summary) > ?1 AND EXISTS (SELECT 1 FROM embeddings e WHERE e.item_type='chapters' AND e.item_id=t.id AND e.model=?2 AND e.chunk_ix=0) AND NOT EXISTS (SELECT 1 FROM embeddings e2 WHERE e2.item_type='chapters' AND e2.item_id=t.id AND e2.model=?2 AND e2.chunk_ix > 0)",
+        ) + q(
+            "SELECT COUNT(*) FROM facts t WHERE (LENGTH(t.object) + LENGTH(COALESCE(t.notes, ''))) > ?1 AND EXISTS (SELECT 1 FROM embeddings e WHERE e.item_type='facts' AND e.item_id=t.id AND e.model=?2 AND e.chunk_ix=0) AND NOT EXISTS (SELECT 1 FROM embeddings e2 WHERE e2.item_type='facts' AND e2.item_id=t.id AND e2.model=?2 AND e2.chunk_ix > 0)",
+        ) + q(
+            "SELECT COUNT(*) FROM raw_index t WHERE LENGTH(t.content) > ?1 AND EXISTS (SELECT 1 FROM embeddings e WHERE e.item_type='raw_index' AND e.item_id=t.id AND e.model=?2 AND e.chunk_ix=0) AND NOT EXISTS (SELECT 1 FROM embeddings e2 WHERE e2.item_type='raw_index' AND e2.item_id=t.id AND e2.model=?2 AND e2.chunk_ix > 0)",
+        )
+    }
+
+    /// Count items across all 4 scopes that lack any embedding under `model_name`.
+    pub fn count_missing_embeddings_conn(conn: &Connection, model_name: &str) -> i64 {
+        let q = |sql: &str| -> i64 {
+            conn.query_row(sql, params![model_name], |r| r.get(0))
+                .unwrap_or(0)
+        };
+        q(
+            "SELECT COUNT(*) FROM episodes t WHERE NOT EXISTS (SELECT 1 FROM embeddings e WHERE e.item_type='episodes' AND e.item_id=t.id AND e.model=?1 AND e.chunk_ix=0)",
+        ) + q(
+            "SELECT COUNT(*) FROM chapters t WHERE NOT EXISTS (SELECT 1 FROM embeddings e WHERE e.item_type='chapters' AND e.item_id=t.id AND e.model=?1 AND e.chunk_ix=0)",
+        ) + q(
+            "SELECT COUNT(*) FROM facts t WHERE NOT EXISTS (SELECT 1 FROM embeddings e WHERE e.item_type='facts' AND e.item_id=t.id AND e.model=?1 AND e.chunk_ix=0)",
+        ) + q(
+            "SELECT COUNT(*) FROM raw_index t WHERE NOT EXISTS (SELECT 1 FROM embeddings e WHERE e.item_type='raw_index' AND e.item_id=t.id AND e.model=?1 AND e.chunk_ix=0)",
+        )
+    }
+
+    /// Track per-lineage last-booted Kiroku version in `<data_dir>/.boot_seen_versions.json`.
+    /// Returns `Some((prev, cur))` exactly once per lineage when booting on a strictly newer
+    /// binary version than previously seen; stays silent on brand-new installs and repeat boots.
+    fn check_and_record_boot_version(
+        data_dir: &std::path::Path,
+        caller: &str,
+    ) -> Option<(String, String)> {
+        let path = data_dir.join(".boot_seen_versions.json");
+        let cur = env!("CARGO_PKG_VERSION").to_string();
+        let mut map: HashMap<String, String> = fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let prev = map.get(caller).cloned();
+        let upgraded = prev
+            .as_deref()
+            .filter(|p| crate::setup::is_newer_version(&cur, p))
+            .map(|p| (p.to_string(), cur.clone()));
+        if prev.as_deref() != Some(cur.as_str()) {
+            map.insert(caller.to_string(), cur);
+            if let Ok(payload) = serde_json::to_string_pretty(&map) {
+                let tmp = data_dir.join(".boot_seen_versions.json.tmp");
+                if fs::write(&tmp, payload).is_ok() {
+                    let _ = fs::rename(&tmp, &path);
+                }
+            }
+        }
+        upgraded
+    }
+
+    /// Build self-clearing post-upgrade and peak-ability maintenance nudges for `kiroku_boot`.
+    /// Empty when the store is healthy and up to date (0 bytes added to boot briefs).
+    fn maintenance_nudges_conn(&self, conn: &Connection, caller: &str) -> Vec<Value> {
+        let mut nudges = Vec::new();
+        if let Some(emb) = &self.embedder {
+            let model = emb.model_name();
+            let (chunk_chars, _) = chunk_params(&self.config);
+            let rechunk_n = Self::count_rechunk_pending_conn(conn, model, chunk_chars);
+            if rechunk_n > 0 {
+                nudges.push(json!({
+                    "kind": "rechunk_pending",
+                    "tag": "UPGRADE TIP",
+                    "count": rechunk_n,
+                    "command": "kiroku embed-missing --rechunk",
+                    "message": format!(
+                        "{rechunk_n} long item(s) still use pre-v3 single-chunk vectors · run 'kiroku embed-missing --rechunk' for full-turn semantic recall"
+                    ),
+                }));
+            }
+            let missing_n = Self::count_missing_embeddings_conn(conn, model);
+            let threshold = if self.config.watcher.enabled && self.config.watcher.embed_new_turns {
+                200
+            } else {
+                25
+            };
+            if missing_n >= threshold {
+                nudges.push(json!({
+                    "kind": "missing_embeddings",
+                    "tag": "MAINTENANCE",
+                    "count": missing_n,
+                    "command": "kiroku embed-missing",
+                    "message": format!(
+                        "{missing_n} item(s) lack semantic vectors under '{model}' · run 'kiroku embed-missing' for full hybrid recall"
+                    ),
+                }));
+            }
+        } else if self.config.embedding_backend.eq_ignore_ascii_case("onnx") {
+            nudges.push(json!({
+                "kind": "embedder_degraded",
+                "tag": "MAINTENANCE",
+                "command": "kiroku doctor",
+                "message": "ONNX embedder inactive (running FTS-only) · run 'kiroku doctor' to inspect missing assets or checksum pin mismatch",
+            }));
+        }
+
+        if let Some((prev, cur)) =
+            Self::check_and_record_boot_version(&self.config.data_dir, caller)
+        {
+            nudges.push(json!({
+                "kind": "upgraded_version",
+                "tag": "UPGRADED",
+                "previous_version": prev,
+                "current_version": cur,
+                "highlights": crate::setup::RELEASE_HIGHLIGHTS,
+                "message": format!(
+                    "kiroku v{prev} -> v{cur} · {} (details: 'kiroku doctor' / CHANGELOG.md)",
+                    crate::setup::RELEASE_HIGHLIGHTS
+                ),
+            }));
+        }
+        nudges
+    }
+
     fn list_user_facts_conn(conn: &Connection, aliases: &[String]) -> Result<Vec<Fact>> {
         let mut lc_aliases: Vec<String> = aliases
             .iter()
@@ -4315,6 +4448,7 @@ impl ChronicleStore {
         let reflection = Self::reflection_summary_conn(&conn, &caller, 15)?;
         let update_notice = crate::setup::read_cached_update(&self.config)
             .filter(|u| u["update_available"].as_bool().unwrap_or(false));
+        let maintenance_nudges = self.maintenance_nudges_conn(&conn, &caller);
 
         // Verify ALL semantic scopes + in-DB `raw_index` state inside one WAL snapshot so an agent
         // never boots `integrity=ok` while a sibling's group-visible episode in `## CREW` was altered!
@@ -4359,6 +4493,7 @@ impl ChronicleStore {
             "active_facts": fact_vals,
             "reflection": reflection,
             "update": update_notice,
+            "maintenance_nudges": maintenance_nudges,
             "integrity": integrity_report,
             "stats": {
                 "core_sections": self_core.len() + user_core.len() + group_core.len(),
