@@ -1636,16 +1636,28 @@ fn collect_jsonl_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
 /// True for a Codex CLI user content block that is harness-injected context
 /// rather than something the user typed: the AGENTS.md preamble
 /// (`# AGENTS.md instructions for <dir>` + `<INSTRUCTIONS>…</INSTRUCTIONS>`),
-/// `<environment_context>…</environment_context>` and the older
-/// `<user_instructions>…</user_instructions>`. Each is matched on both its
-/// opening and closing marker so a typed message that merely mentions one of
-/// them is kept.
+/// and any whole block wrapped in one of [`CODEX_INJECTED_TAGS`]
+/// (`<environment_context>…</environment_context>`, the older
+/// `<user_instructions>…</user_instructions>`, interrupt/subagent/plugin/IDE
+/// notices). Each is matched on both its opening and closing marker so a typed
+/// message that merely mentions one of them is kept.
 fn is_codex_injected_block(text: &str) -> bool {
     let t = text.trim();
     (t.starts_with("# AGENTS.md instructions") && t.ends_with("</INSTRUCTIONS>"))
-        || (t.starts_with("<environment_context>") && t.ends_with("</environment_context>"))
-        || (t.starts_with("<user_instructions>") && t.ends_with("</user_instructions>"))
+        || CODEX_INJECTED_TAGS
+            .iter()
+            .any(|tag| t.starts_with(&format!("<{tag}>")) && t.ends_with(&format!("</{tag}>")))
 }
+
+/// Tags whose whole-block wrappers Codex CLI injects into user messages.
+const CODEX_INJECTED_TAGS: [&str; 6] = [
+    "environment_context",
+    "user_instructions",
+    "turn_aborted",
+    "subagent_notification",
+    "recommended_plugins",
+    "user_action",
+];
 
 /// Text of a Codex CLI user message with harness-injected blocks dropped.
 fn codex_user_text(content: Option<&Value>) -> String {
@@ -1670,8 +1682,14 @@ fn codex_user_text(content: Option<&Value>) -> String {
 }
 
 /// Extract OpenAI Codex CLI transcripts from `~/.codex/sessions/**/*.jsonl`.
+///
+/// Subagent rollouts (`session_meta.payload.source` is an object with a
+/// `subagent` key, e.g. `{"subagent":"review"}` or
+/// `{"subagent":{"thread_spawn":{...}}}`) are skipped unless
+/// `include_subagents` is set, and otherwise marked `is_subagent`.
 pub fn extract_codex_transcripts(
     config: &ChronicleConfig,
+    include_subagents: bool,
     date_from: Option<&str>,
     date_to: Option<&str>,
 ) -> Vec<RawTurn> {
@@ -1696,13 +1714,16 @@ pub fn extract_codex_transcripts(
                 .to_string();
             let mut cwd = String::new();
             let mut seen_session_meta = false;
+            let mut is_sub = false;
             // Fallback chain: turn_context.model (latest before each message)
-            // -> session_meta.model -> "codex".
+            // -> the session's first turn_context.model (for messages before
+            // it) -> session_meta.model -> "codex".
             let mut meta_model: Option<String> = None;
             let mut ctx_model: Option<String> = None;
+            let mut first_ctx_model: Option<String> = None;
             let mut first_user_raw: Option<String> = None;
             let mut first_user_clean: Option<String> = None;
-            let mut raw_records: Vec<(i64, &str, String, String, String)> = Vec::new();
+            let mut raw_records: Vec<(i64, &str, String, String, Option<String>)> = Vec::new();
             let mut step_idx: i64 = 0;
             let mut has_assistant = false;
 
@@ -1750,6 +1771,13 @@ pub fn extract_codex_transcripts(
                     {
                         meta_model = Some(m.to_string());
                     }
+                    is_sub = payload
+                        .get("source")
+                        .and_then(|s| s.get("subagent"))
+                        .is_some();
+                    if is_sub && !include_subagents {
+                        return Vec::new();
+                    }
                     continue;
                 }
                 if rtype == "turn_context" {
@@ -1760,6 +1788,9 @@ pub fn extract_codex_transcripts(
                         && !m.is_empty()
                     {
                         ctx_model = Some(m.to_string());
+                        if first_ctx_model.is_none() {
+                            first_ctx_model = ctx_model.clone();
+                        }
                     }
                     continue;
                 }
@@ -1798,10 +1829,7 @@ pub fn extract_codex_transcripts(
                         if role == "user" { "user" } else { "assistant" },
                         cleaned,
                         last_ts.clone(),
-                        ctx_model
-                            .clone()
-                            .or_else(|| meta_model.clone())
-                            .unwrap_or_else(|| "codex".to_string()),
+                        ctx_model.clone(),
                     ));
                     step_idx += 1;
                 }
@@ -1813,7 +1841,10 @@ pub fn extract_codex_transcripts(
             let cid = format!("cx:{session_id}");
             let title = derive_title(&session_id, None, first_user_clean.as_deref());
             let workspace = workspace_label_from_path(&cwd);
-            let thread_kind = classify_thread_kind(first_user_raw.as_deref(), false);
+            let thread_kind = classify_thread_kind(first_user_raw.as_deref(), is_sub);
+            let fallback_model = first_ctx_model
+                .or(meta_model)
+                .unwrap_or_else(|| "codex".to_string());
             let author = config.resolve_agent(Some("codex"));
 
             let mut out = Vec::new();
@@ -1841,9 +1872,9 @@ pub fn extract_codex_transcripts(
                     workspace: workspace.clone(),
                     content: cleaned,
                     author_agent: author.clone(),
-                    model_name: model_name.clone(),
+                    model_name: model_name.unwrap_or_else(|| fallback_model.clone()),
                     thread_kind: thread_kind.to_string(),
-                    is_subagent: false,
+                    is_subagent: is_sub,
                     char_count,
                 });
             }
@@ -2788,7 +2819,7 @@ pub fn extract_all_harnesses_with_known(
     let oc = extract_opencode_transcripts(config, include_subagents, date_from, date_to);
     let hm = extract_hermes_transcripts(config, include_subagents, date_from, date_to);
     let gk = extract_grok_transcripts(config, date_from, date_to);
-    let cx = extract_codex_transcripts(config, date_from, date_to);
+    let cx = extract_codex_transcripts(config, include_subagents, date_from, date_to);
     let cur = extract_cursor_transcripts(config, date_from, date_to);
     let pi = extract_pi_omp_transcripts(config, date_from, date_to);
 
