@@ -635,6 +635,25 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
             if let Some(ref m) = active_model {
                 let (chunk_chars, _) = crate::embedder::chunk_params(config);
                 rechunk_pending = ChronicleStore::count_rechunk_pending_conn(&conn, m, chunk_chars);
+                let missing_total = ChronicleStore::count_missing_embeddings_conn(&conn, m);
+                let total_items = ep_all
+                    + q("SELECT COUNT(*) FROM chapters")
+                    + q("SELECT COUNT(*) FROM facts")
+                    + raw_cnt;
+                let cache = crate::storage::MaintenanceCache {
+                    model: m.clone(),
+                    chunk_chars,
+                    schema_version,
+                    rechunk_pending,
+                    missing_embeddings: missing_total,
+                    rechunk_clean: schema_version >= 3
+                        && total_items > 0
+                        && rechunk_pending == 0
+                        && missing_total == 0,
+                    checked_at_epoch: chrono::Utc::now().timestamp(),
+                    total_items_at_check: total_items,
+                };
+                ChronicleStore::write_maintenance_cache(&config.data_dir, &cache);
             }
         }
     }

@@ -10695,4 +10695,40 @@ fn test_v1_3_1_self_clearing_post_upgrade_and_peak_ability_nudges() {
             "embed_missing must never scan idx_embeddings_type_model, got plan:\n{plan}"
         );
     }
+
+    // 6. v1.3.3 (#14): maintenance cache is written on embed-missing/doctor/boot, serves boot in O(1),
+    //    and records rechunk_clean=true once a populated Schema v3 store is clean.
+    let cache = ChronicleStore::read_maintenance_cache(&cfg.data_dir)
+        .expect("maintenance cache must be written");
+    assert_eq!(cache.rechunk_pending, 0);
+    assert_eq!(cache.missing_embeddings, 0);
+    assert!(cache.rechunk_clean);
+    assert_eq!(cache.total_items_at_check, 1);
+
+    // Pre-seeded fresh cache is read directly by boot (0 SQL scans) even without re-scanning DB.
+    let seeded = kiroku::storage::MaintenanceCache {
+        model: cache.model.clone(),
+        chunk_chars: cache.chunk_chars,
+        schema_version: CURRENT_SCHEMA_VERSION,
+        rechunk_pending: 42,
+        missing_embeddings: 0,
+        rechunk_clean: false,
+        checked_at_epoch: chrono::Utc::now().timestamp(),
+        total_items_at_check: 1,
+    };
+    ChronicleStore::write_maintenance_cache(&cfg.data_dir, &seeded);
+    let snap_cached = store.boot(Some("neon"), 3, 2, 2, 8).unwrap();
+    assert!(
+        snap_cached["maintenance_nudges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["kind"] == "rechunk_pending" && n["count"] == 42),
+        "boot must read fresh .maintenance_cache.json in O(1) without rescanning"
+    );
+
+    // Running readonly refresh (as watcher/embed-missing/background thread does) resets cache to real state.
+    let refreshed = store.refresh_maintenance_cache_readonly_now().unwrap();
+    assert_eq!(refreshed.rechunk_pending, 0);
+    assert!(refreshed.rechunk_clean);
 }

@@ -50,10 +50,12 @@ pub fn run_watcher_tick(store: &ChronicleStore, config: &ChronicleConfig) -> usi
         Some(&known_cids),
     );
     if res.turns.is_empty() {
+        store.refresh_maintenance_cache_if_stale();
         return 0;
     }
     let count = res.turns.len();
     let _ = store.index_raw_turns(&res.turns, config.watcher.embed_new_turns);
+    store.refresh_maintenance_cache_if_stale();
     count
 }
 

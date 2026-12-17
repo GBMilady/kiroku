@@ -5,6 +5,16 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ---
 
+## [1.3.3] — 2026-12-16
+
+### Fixed
+- **Move boot maintenance nudge scans off `kiroku_boot` hot path (`#14`, reported by [@nealrauhauser](https://github.com/nealrauhauser)):**
+  - Persists `rechunk_pending` and `missing_embeddings` in `<data_dir>/.maintenance_cache.json` refreshed off the boot path by `kiroku embed-missing`, `kiroku doctor`, background watcher ticks, and (for non-watcher / standalone large stores) a single deduplicated read-only SQLite WAL background thread (`SQLITE_OPEN_READ_ONLY`, zero contention on `ChronicleStore::conn`).
+  - Records `rechunk_clean = true` once a populated Schema v3 store reaches `rechunk_pending == 0` for `(model, chunk_chars, schema_version)` so large stores skip the 4 `LENGTH(body)` rechunk scans permanently unless model/chunk size/schema changes.
+  - Restores O(1) (~0 ms nudge overhead) `kiroku_boot` latency even on 1M-turn / 1M-chunk corpora while preserving immediate self-clearing behavior on small stores and after `embed-missing --rechunk`.
+
+---
+
 ## [1.3.2] — 2026-12-16
 
 ### Fixed

@@ -4,12 +4,14 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, NaiveDate, Utc};
 use chrono_tz::Tz;
 use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -637,6 +639,31 @@ pub struct EmbedMissingReport {
     /// Chunk vectors stored for the embedded items.
     pub chunks: usize,
 }
+
+/// Cached post-upgrade / peak-ability maintenance counts persisted in
+/// `<data_dir>/.maintenance_cache.json` so `kiroku_boot` never runs O(N) full-table scans on
+/// large stores while holding `self.conn`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MaintenanceCache {
+    pub model: String,
+    pub chunk_chars: usize,
+    pub schema_version: i64,
+    pub rechunk_pending: i64,
+    pub missing_embeddings: i64,
+    #[serde(default)]
+    pub rechunk_clean: bool,
+    pub checked_at_epoch: i64,
+    pub total_items_at_check: i64,
+}
+
+/// Stores with at most this many total items may compute maintenance counts synchronously on a
+/// cold/stale boot cache (< 5 ms). Larger stores NEVER scan synchronously on `kiroku_boot`: they
+/// read `.maintenance_cache.json` in O(1) and refresh asynchronously on a separate read-only WAL
+/// connection (or via `embed-missing` / `doctor` / watcher ticks).
+pub const MAINTENANCE_SYNC_MAX_ITEMS: i64 = 5_000;
+const MAINTENANCE_CACHE_TTL_SECS: i64 = 900;
+static MAINTENANCE_REFRESH_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 struct CachedScopeSlab {
     db_stamp: (i64, u64),
@@ -4065,6 +4092,8 @@ impl ChronicleStore {
             }
             self.invalidate_vec_cache(itype);
         }
+        // Keep `.maintenance_cache.json` fresh off the boot hot path (separate read-only WAL handle).
+        self.refresh_maintenance_cache_readonly_now();
         Ok(report)
     }
 
@@ -4144,14 +4173,224 @@ impl ChronicleStore {
         upgraded
     }
 
+    /// Path to the off-hot-path maintenance cache file (`<data_dir>/.maintenance_cache.json`).
+    pub fn maintenance_cache_path(data_dir: &std::path::Path) -> PathBuf {
+        data_dir.join(".maintenance_cache.json")
+    }
+
+    pub fn read_maintenance_cache(data_dir: &std::path::Path) -> Option<MaintenanceCache> {
+        let raw = fs::read_to_string(Self::maintenance_cache_path(data_dir)).ok()?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    pub fn write_maintenance_cache(data_dir: &std::path::Path, cache: &MaintenanceCache) {
+        let path = Self::maintenance_cache_path(data_dir);
+        if let Ok(payload) = serde_json::to_string_pretty(cache) {
+            let tmp = data_dir.join(format!(
+                ".maintenance_cache.{}.{}.tmp",
+                std::process::id(),
+                Uuid::new_v4().simple()
+            ));
+            if fs::write(&tmp, payload).is_ok() {
+                let _ = fs::rename(&tmp, &path);
+            }
+        }
+    }
+
+    /// Recompute `MaintenanceCache` on an independent `SQLITE_OPEN_READ_ONLY` WAL connection
+    /// (zero lock contention on `ChronicleStore::conn`) and persist it atomically.
+    pub fn compute_and_write_maintenance_cache_readonly(
+        db_path: &std::path::Path,
+        data_dir: &std::path::Path,
+        model_name: &str,
+        chunk_chars: usize,
+    ) -> Option<MaintenanceCache> {
+        let conn = Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()?;
+        let _ = conn.busy_timeout(Duration::from_secs(2));
+        let schema_version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        let q = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
+        let total_items = q("SELECT COUNT(*) FROM episodes")
+            + q("SELECT COUNT(*) FROM chapters")
+            + q("SELECT COUNT(*) FROM facts")
+            + q("SELECT COUNT(*) FROM raw_index");
+        let prev = Self::read_maintenance_cache(data_dir);
+        let skip_rechunk_scan = schema_version >= 3
+            && total_items > MAINTENANCE_SYNC_MAX_ITEMS
+            && prev.as_ref().is_some_and(|c| {
+                c.rechunk_clean
+                    && c.model == model_name
+                    && c.chunk_chars == chunk_chars
+                    && c.schema_version == schema_version
+            });
+        let rechunk_pending = if schema_version < 3 || skip_rechunk_scan {
+            0
+        } else {
+            Self::count_rechunk_pending_conn(&conn, model_name, chunk_chars)
+        };
+        let missing_embeddings = Self::count_missing_embeddings_conn(&conn, model_name);
+        let rechunk_clean = skip_rechunk_scan
+            || (schema_version >= 3
+                && total_items > 0
+                && rechunk_pending == 0
+                && missing_embeddings == 0);
+        let cache = MaintenanceCache {
+            model: model_name.to_string(),
+            chunk_chars,
+            schema_version,
+            rechunk_pending,
+            missing_embeddings,
+            rechunk_clean,
+            checked_at_epoch: Utc::now().timestamp(),
+            total_items_at_check: total_items,
+        };
+        Self::write_maintenance_cache(data_dir, &cache);
+        Some(cache)
+    }
+
+    /// Synchronously refresh `.maintenance_cache.json` using an independent read-only WAL handle.
+    pub fn refresh_maintenance_cache_readonly_now(&self) -> Option<MaintenanceCache> {
+        let emb = self.embedder.as_ref()?;
+        let (chunk_chars, _) = chunk_params(&self.config);
+        Self::compute_and_write_maintenance_cache_readonly(
+            &self.config.db_path(),
+            &self.config.data_dir,
+            emb.model_name(),
+            chunk_chars,
+        )
+    }
+
+    /// Refresh `.maintenance_cache.json` off the hot path if missing, model/chunk_chars changed,
+    /// or older than `MAINTENANCE_CACHE_TTL_SECS`. Called by the background watcher tick.
+    pub fn refresh_maintenance_cache_if_stale(&self) {
+        let Some(emb) = self.embedder.as_ref() else {
+            return;
+        };
+        let model = emb.model_name();
+        let (chunk_chars, _) = chunk_params(&self.config);
+        let now = Utc::now().timestamp();
+        let fresh = Self::read_maintenance_cache(&self.config.data_dir).is_some_and(|c| {
+            c.model == model
+                && c.chunk_chars == chunk_chars
+                && now.saturating_sub(c.checked_at_epoch) < MAINTENANCE_CACHE_TTL_SECS
+        });
+        if !fresh {
+            let _ = self.refresh_maintenance_cache_readonly_now();
+        }
+    }
+
+    /// Spawn at most one detached read-only WAL thread to refresh `.maintenance_cache.json`
+    /// without blocking `kiroku_boot` or holding `self.conn` (serves non-watcher / standalone users).
+    fn spawn_maintenance_cache_refresh(&self, model_name: &str, chunk_chars: usize) {
+        if MAINTENANCE_REFRESH_IN_FLIGHT
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let db_path = self.config.db_path();
+        let data_dir = self.config.data_dir.clone();
+        let model = model_name.to_string();
+        let spawn_res = std::thread::Builder::new()
+            .name("kiroku-maint-refresh".to_string())
+            .spawn(move || {
+                struct InFlightReset;
+                impl Drop for InFlightReset {
+                    fn drop(&mut self) {
+                        MAINTENANCE_REFRESH_IN_FLIGHT
+                            .store(false, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                let _guard = InFlightReset;
+                let _ = Self::compute_and_write_maintenance_cache_readonly(
+                    &db_path,
+                    &data_dir,
+                    &model,
+                    chunk_chars,
+                );
+            });
+        if spawn_res.is_err() {
+            MAINTENANCE_REFRESH_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     /// Build self-clearing post-upgrade and peak-ability maintenance nudges for `kiroku_boot`.
     /// Empty when the store is healthy and up to date (0 bytes added to boot briefs).
-    fn maintenance_nudges_conn(&self, conn: &Connection, caller: &str) -> Vec<Value> {
+    ///
+    /// On stores larger than [`MAINTENANCE_SYNC_MAX_ITEMS`], NEVER runs O(N) full-table scans on
+    /// the boot hot path: reads `.maintenance_cache.json` in O(1) and schedules a non-blocking
+    /// read-only WAL refresh when stale (covering both watcher and non-watcher deployments).
+    fn maintenance_nudges_conn(
+        &self,
+        conn: &Connection,
+        caller: &str,
+        total_items: i64,
+    ) -> Vec<Value> {
         let mut nudges = Vec::new();
         if let Some(emb) = &self.embedder {
             let model = emb.model_name();
             let (chunk_chars, _) = chunk_params(&self.config);
-            let rechunk_n = Self::count_rechunk_pending_conn(conn, model, chunk_chars);
+            let now = Utc::now().timestamp();
+            let cached = Self::read_maintenance_cache(&self.config.data_dir)
+                .filter(|c| c.model == model && c.chunk_chars == chunk_chars);
+            let cache_fresh = cached.as_ref().is_some_and(|c| {
+                let age_ok = now.saturating_sub(c.checked_at_epoch) < MAINTENANCE_CACHE_TTL_SECS;
+                if total_items <= MAINTENANCE_SYNC_MAX_ITEMS {
+                    age_ok && c.total_items_at_check == total_items
+                } else {
+                    age_ok && (total_items - c.total_items_at_check).abs() < 200
+                }
+            });
+
+            let (rechunk_n, missing_n) = if cache_fresh {
+                let c = cached.unwrap();
+                (c.rechunk_pending, c.missing_embeddings)
+            } else if total_items <= MAINTENANCE_SYNC_MAX_ITEMS {
+                // Small store: exact check takes < 5 ms; persist cache for subsequent boots.
+                let schema_version: i64 = conn
+                    .query_row("PRAGMA user_version", [], |r| r.get(0))
+                    .unwrap_or(0);
+                let rechunk_n = if schema_version >= 3 {
+                    Self::count_rechunk_pending_conn(conn, model, chunk_chars)
+                } else {
+                    0
+                };
+                let missing_n = Self::count_missing_embeddings_conn(conn, model);
+                let fresh_cache = MaintenanceCache {
+                    model: model.to_string(),
+                    chunk_chars,
+                    schema_version,
+                    rechunk_pending: rechunk_n,
+                    missing_embeddings: missing_n,
+                    rechunk_clean: schema_version >= 3
+                        && total_items > 0
+                        && rechunk_n == 0
+                        && missing_n == 0,
+                    checked_at_epoch: now,
+                    total_items_at_check: total_items,
+                };
+                Self::write_maintenance_cache(&self.config.data_dir, &fresh_cache);
+                (rechunk_n, missing_n)
+            } else {
+                // Large store: ZERO O(N) scans on boot! Use cached values if present and trigger
+                // a single detached read-only WAL refresh for the next boot.
+                self.spawn_maintenance_cache_refresh(model, chunk_chars);
+                match cached {
+                    Some(c) => (c.rechunk_pending, c.missing_embeddings),
+                    None => (0, 0),
+                }
+            };
+
             if rechunk_n > 0 {
                 nudges.push(json!({
                     "kind": "rechunk_pending",
@@ -4163,7 +4402,6 @@ impl ChronicleStore {
                     ),
                 }));
             }
-            let missing_n = Self::count_missing_embeddings_conn(conn, model);
             let threshold = if self.config.watcher.enabled && self.config.watcher.embed_new_turns {
                 200
             } else {
@@ -4450,7 +4688,9 @@ impl ChronicleStore {
         let reflection = Self::reflection_summary_conn(&conn, &caller, 15)?;
         let update_notice = crate::setup::read_cached_update(&self.config)
             .filter(|u| u["update_available"].as_bool().unwrap_or(false));
-        let maintenance_nudges = self.maintenance_nudges_conn(&conn, &caller);
+        let total_items_for_maint = ep_count + ch_count + total_fact_count + raw_count;
+        let maintenance_nudges =
+            self.maintenance_nudges_conn(&conn, &caller, total_items_for_maint);
 
         // Verify ALL semantic scopes + in-DB `raw_index` state inside one WAL snapshot so an agent
         // never boots `integrity=ok` while a sibling's group-visible episode in `## CREW` was altered!
