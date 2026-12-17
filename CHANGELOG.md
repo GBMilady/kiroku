@@ -5,6 +5,13 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ---
 
+## [1.3.2] — 2026-12-16
+
+### Fixed
+- **Critical P0 SQLite query-planner regression on Schema v3 (`storage.rs`):** Pin `AND em.chunk_ix = 0` in `embed_missing`'s `LEFT JOIN embeddings` query so SQLite performs an exact PRIMARY KEY `(item_type, item_id, chunk_ix)` point lookup (~15 ms on 12k+ turns) instead of picking `idx_embeddings_type_model (item_type, model)` and performing an O(N × M) 265M-row scan while holding the DB lock during 60s background watcher ticks (which starved concurrent `kiroku_boot` MCP calls into EOF timeouts). Added an `EXPLAIN QUERY PLAN` regression test to prevent recurrence.
+
+---
+
 ## [1.3.1] — 2026-12-16
 
 ### Added

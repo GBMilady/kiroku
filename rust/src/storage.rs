@@ -3864,8 +3864,10 @@ impl ChronicleStore {
                              WHERE em.item_id IS NULL OR NOT EXISTS (SELECT 1 FROM embeddings em2 WHERE em2.item_type='{itype}' AND em2.item_id={alias}.id AND em2.model=?1 AND em2.chunk_ix > 0)"
                         )
                     } else {
+                        // CRITICAL: pin `em.chunk_ix = 0` so SQLite uses PRIMARY KEY (item_type, item_id, chunk_ix)
+                        // instead of `idx_embeddings_type_model (item_type, model)` (which causes an O(N*M) scan!).
                         format!(
-                            "LEFT JOIN embeddings em ON em.item_type='{itype}' AND em.item_id={alias}.id AND em.model=?1 WHERE em.item_id IS NULL"
+                            "LEFT JOIN embeddings em ON em.item_type='{itype}' AND em.item_id={alias}.id AND em.chunk_ix=0 AND em.model=?1 WHERE em.item_id IS NULL"
                         )
                     }
                 };

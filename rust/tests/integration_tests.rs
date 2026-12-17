@@ -10668,4 +10668,31 @@ fn test_v1_3_1_self_clearing_post_upgrade_and_peak_ability_nudges() {
         brief_deg.contains("[MAINTENANCE: ONNX embedder inactive (running FTS-only)"),
         "degraded ONNX store must surface MAINTENANCE cue: {brief_deg}"
     );
+
+    // 5. v1.3.2 regression guard: embed_missing LEFT JOIN must use PRIMARY KEY (item_type, item_id, chunk_ix)
+    //    and never degrade to an O(N*M) scan on idx_embeddings_type_model.
+    {
+        let conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT r.id FROM raw_index r \
+                 LEFT JOIN embeddings em ON em.item_type='raw_index' AND em.item_id=r.id AND em.chunk_ix=0 AND em.model=?1 \
+                 WHERE em.item_id IS NULL",
+            )
+            .unwrap();
+        let plan: String = stmt
+            .query_map(rusqlite::params!["hash-128"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            plan.contains("sqlite_autoindex_embeddings_1") && plan.contains("chunk_ix=?"),
+            "embed_missing must use exact PK point lookup, got plan:\n{plan}"
+        );
+        assert!(
+            !plan.contains("idx_embeddings_type_model"),
+            "embed_missing must never scan idx_embeddings_type_model, got plan:\n{plan}"
+        );
+    }
 }
