@@ -1,0 +1,76 @@
+# Changelog
+
+All notable changes to **Kiroku (記録)** are documented in this file.
+Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+---
+
+## [1.3.0] — 2026-12-16
+
+### Added
+- **MCP Streamable HTTP transport & Windows shared-daemon support (`http_mcp.rs`):** Zero-dependency HTTP/1.1 listener (`kiroku daemon --http`, `[http]` in `config.toml`), bearer token auth (`kiroku http-token [--rotate]`), strict `Origin` / DNS-rebinding guards, `kiroku install-mcp --http`, and `kiroku mcp --remote <url>` stdio bridge for Tailscale/remote sharing and shared-daemon RAM savings on Windows.
+- **Chunked embeddings & Schema v3 (`PR #7` by [@nealrauhauser](https://github.com/nealrauhauser), closes #2 & #3):**
+  - Migrates `embeddings` primary key to `(item_type, item_id, chunk_ix)` with automatic pre-migration backup (`PRAGMA user_version = 3`). Older `v1.2.x` binaries cleanly refuse a v3 store.
+  - Splits long items into overlapping windows (`chunk_chars = 1500`, `chunk_overlap_chars = 15%`, header repeated per chunk, capped at 64 chunks) and deduplicates slab search to each item's best-scoring chunk in O(1).
+  - Adds `kiroku embed-missing --rechunk` to expand existing migrated Schema v2 single-vector long items into multi-chunk vectors without re-embedding short items.
+  - Configurable `query_prefix` / `doc_prefix` (`KIROKU_EMBED_QUERY_PREFIX=""` / `KIROKU_EMBED_DOC_PREFIX=""` explicitly disable defaults), model-aware `min_similarity` (`0.62` for `bge-*-en*`, `0.05` for `hash-*`, `0.30` default for models such as `bge-m3`), and optional `model_sha256` / `ort_sha256` ONNX checksum pins.
+  - Adds `TESTING.md` and opt-in `rust/tests/live_backend.rs` live-endpoint suite.
+- **Optional cross-encoder reranking stage (`PR #8` by [@nealrauhauser](https://github.com/nealrauhauser), closes #4):**
+  - Opt-in `[reranker]` section (`enabled = false` by default) supporting both Cohere/Jina/`llama-server` and TEI `/v1/rerank` shapes, pooled `ureq::Agent` connections, CJK-bigram + word query-window selection, `413`/too-large window halving down to 256 chars, automatic fallback to RRF order (`metadata.rerank = "applied" | "fallback"`), and `doctor` reachability probing without exposing API keys.
+- **Hermes Agent extractor (`PR #9` by [@nealrauhauser](https://github.com/nealrauhauser), closes #5):**
+  - Strictly read-only (`SQLITE_OPEN_READ_ONLY`) ingestion from `~/.hermes/state.db` (`[paths] hermes_state_db`, `hermes_sources`), folding context-compression continuations (`parent_session_id`) into `hermes:{root}` with cycle guard and unified root `thread_title`, separating `source == "subagent"` runs behind `include_subagents`, and keeping `cron` / chat-platform bridges opt-in.
+- **Full-harness `doctor` diagnostics:** Expanded `kiroku doctor` `transcript_sources` to report all 10 harnesses (`antigravity`, `claude_code`, `opencode`, `hermes`, `grok`, `codex`, `cursor`, `pi_omp`, `t3_statev2`, `extra_dirs`).
+
+### Fixed
+- **Codex CLI 0-turn extraction blackout (`PR #10` by [@nealrauhauser](https://github.com/nealrauhauser), closes #1):** Recognizes `"input_text"` and `"output_text"` content blocks, tracks per-turn `turn_context.payload.model` (with `session_meta.model` → `"codex"` fallback), ignores embedded parent `session_meta` in forked rollouts, and strips harness-injected `AGENTS.md` / `<environment_context>` / `<user_instructions>` blocks.
+- **HTTP embedder correctness & resilience (`PR #7` + follow-up):** Matches response vectors by `index`, validates vector count and dimensions (auto-detecting `dims` when unset), reuses a pooled `ureq::Agent` with transient 429/5xx retry, isolates failing batches via bisection + re-chunking down to `MIN_CHUNK_CHARS` (200), prevents BGE-v1.5 query instructions from leaking onto `bge-m3`, clears stale pre-amend vectors when live re-embedding fails, and gracefully falls back to FTS-only if `embed_query` fails during `hybrid` search.
+- **Windows case-insensitive workspace grouping (`PR #11` by [@kanalia7355](https://github.com/kanalia7355), closes #6):** Splits Windows paths on both `\` and `/` on POSIX hosts, compares drive-letter and UNC workspaces case-insensitively with normalized `/` separators and stripped trailing slashes (keeping original display spelling), and aligns `[workspace_aliases]` lookup normalization.
+
+### Upgrade Notes (`v1.2.x` → `v1.3.0`)
+- Opening an existing DB automatically snapshots a rollback backup under `<data_dir>/backups/pre-migration/` and upgrades `PRAGMA user_version` from `2` to `3` in one atomic transaction.
+- Existing single-vector rows become `chunk_ix = 0` with zero forced re-embedding; run `kiroku embed-missing --rechunk` anytime if you want to expand long historical items into multi-chunk vectors.
+
+---
+
+## [1.2.0] — 2026-12-15
+
+### Added
+- **Anchor & Pin Lifecycle:** Soft `anchor_lim` tier ladder in `render_boot_brief` (`self_model` → newest pinned → newest unpinned critical), read-time auto-graduation of caller-authored era-linked critical anchors, advisory `pin_budget` (`RECOMMENDED_MAX_PINS = 10`), and slow-wave anchor hygiene prompts in unattended sleep.
+- **Fact Deduplication & Hygiene:** Write-time `existing_predicates_for_subject` echo and privacy-scoped cosine collision hints (`>= 0.80`), plus sleep-time Fact GC (`active_facts_by_subject`) and stale volatile-predicate advisories (`> 14d`).
+- **Crew-Maintained User Memory (`scope="user"`):** Reserved shared `user` scope with dedicated hash-chain head, chain-sealed provenance (`author_agent`, `source_episode_id`, `reason`), `markdown/USER.md` mirror, guaranteed `## USER` cold-boot slot, `kiroku_read("user", "profile")`, and OS-detected `[user] aliases`.
+
+---
+
+## [1.1.1] — 2026-12-14
+
+### Fixed
+- Scoped sleep-session exclusion checks to opening turns so mid-chat mentions never drop real conversations.
+- Added `--` separator for Claude Code CLI invocations during unattended sleep consolidation.
+
+---
+
+## [1.1.0] — 2026-12-14
+
+### Added
+- **Schema v2 Epistemic Integrity Layer (`EPISTEMIC_INTEGRITY.md`):** Append-only SHA-256 (or keyed HMAC-SHA256 via `KIROKU_INTEGRITY_KEY` / `[integrity] key_file`) per-agent hash chains across `core_memory`, `episodes`, `chapters`, `facts`, `agents`, `amendment_history`, and transactional `raw_index` accumulators, with hash-bound pre-image snapshots, forensic diffs, and agent-owned recovery cues in `kiroku_pending(action="integrity")`.
+
+---
+
+## [1.0.2] — 2026-12-14
+
+### Added
+- Native Windows background daemon support, Docker host sleep helper (`--emit-host-helper`), and release workflow hardening.
+
+---
+
+## [1.0.1] — 2026-12-14
+
+### Added
+- Windows ONNX Runtime auto-download and full offline release bundles (with ONNX Runtime + quantized `bge-small-en-v1.5` weights) alongside light archives.
+
+---
+
+## [1.0.0] — 2026-12-14
+
+### Added
+- Initial public release of **Kiroku (記録)**: local-first, multi-lineage 3-tier autobiographical memory engine in Rust (`SQLite` + `FTS5` + local ONNX `bge-small-en-v1.5`), shared local daemon, 11 MCP tools, 9-harness transcript extraction & self-authored backpropagation, unattended first-person sleep consolidation, and verified 3-2-1 backups.

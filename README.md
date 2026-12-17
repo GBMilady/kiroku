@@ -288,7 +288,8 @@ Because Kiroku keys memory by **agent identity** rather than orchestrator, every
 - **`[user]`**: case-insensitive `aliases = ["user", "<your_name>"]` matched by `kiroku_read("user", "profile")` and `kiroku_boot` user-fact counts (auto-populated from your non-generic OS username on `kiroku init` / `kiroku setup`, or pass `--user-aliases "user,name,handle"`)
 - **`[aliases]`**: custom/local model or version-split lineage mappings (`kiroku alias set <key> <lineage>`; exact model strings beat unified family defaults)
 - **`[workspace_aliases]`**: optional multi-persona routing by workspace (`kiroku alias set --workspace <workspace[:lineage]> <persona>`)
-- **`[embedder]`**: built-in `onnx` (`BAAI/bge-small-en-v1.5`), local OpenAI-compatible `http` (Ollama / `llama-server`), or `none` (FTS-only)
+- **`[embedder]`**: built-in `onnx` (`BAAI/bge-small-en-v1.5`, optional `model_sha256` / `ort_sha256` pins), OpenAI-compatible `http` (Ollama / `llama-server` / LiteLLM with auto-detected `dims`), or `none` (FTS-only); overlapping chunked embeddings (`chunk_chars`, `chunk_overlap_chars`; `kiroku embed-missing --rechunk` to expand migrated v2 long items), configurable `query_prefix` / `doc_prefix`, and model-aware `min_similarity`
+- **`[reranker]`**: optional opt-in HTTP cross-encoder reranking stage (`enabled = false` default, Cohere/Jina/`llama-server` and TEI shapes, CJK-aware query windowing, automatic RRF fallback)
 - **`[boot]`**: inline brief soft budget (`brief_budget_bytes = 8192` default, clamped `2048..32768`; override per harness via `KIROKU_BRIEF_BUDGET` — `8192` for Antigravity & Codex's measured `10 KiB` cliff, `16384` for Claude Code / OpenCode / Grok Build / Cursor / Pi)
 - **`[search]`**: optional mild recency weighting (`pinned` and `self_model` episodes are exempt from decay)
 - **`[watcher]`**: background incremental transcript indexing (`enabled = true`, `interval_secs = 120` down to `10s`, `embed_new_turns = true`)
