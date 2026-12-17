@@ -347,6 +347,9 @@ enum Commands {
         scopes: Option<Vec<String>>,
         #[arg(long, default_value_t = 64)]
         batch_size: usize,
+        /// Also re-embed existing single-vector (chunk_ix = 0 only) items whose text exceeds chunk_chars (useful after upgrading Schema v2 -> v3)
+        #[arg(long)]
+        rechunk: bool,
     },
 
     /// Check settled unreviewed sessions for first-person sleep consolidation (per-lineage or all lineages)
@@ -824,19 +827,24 @@ fn main() -> Result<()> {
                 serde_json::to_string_pretty(&json!({ "rebuilt": res }))?
             );
         }
-        Commands::EmbedMissing { scopes, batch_size } => {
+        Commands::EmbedMissing {
+            scopes,
+            batch_size,
+            rechunk,
+        } => {
             let store = ChronicleStore::open(cfg)?;
             let sc_refs: Vec<&str> = match &scopes {
                 Some(v) => v.iter().map(String::as_str).collect(),
                 None => VALID_SCOPES.to_vec(),
             };
-            let report = store.embed_missing_report(&sc_refs, batch_size)?;
+            let report = store.embed_missing_report_with_options(&sc_refs, batch_size, rechunk)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "embedded": report.embedded,
                     "failed": report.failed,
                     "chunks": report.chunks,
+                    "rechunk": rechunk,
                     "scopes": sc_refs,
                 }))?
             );

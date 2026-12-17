@@ -259,6 +259,18 @@ model = "BAAI/bge-small-en-v1.5"
 recency_weight = 0.0
 recency_half_life_days = 45.0
 
+# [reranker]
+# Optional HTTP cross-encoder reranking stage (off by default).
+# Privacy note: cross-agent isolation is preserved (another agent's private items are never sent),
+# but the calling agent's own private items are sent during their own search — use a local/trusted server.
+# enabled = false
+# backend = "http"
+# url = "http://127.0.0.1:8080/v1/rerank"
+# model = "bge-reranker-v2-m3"
+# candidates = 50
+# max_doc_chars = 1500
+# timeout_secs = 20
+
 [boot]
 # Soft byte budget for inline `kiroku_boot(format="brief")` output (2048..32768).
 # Default 8192 stays safely below Antigravity & Codex's measured 10 KiB inline MCP cliff;

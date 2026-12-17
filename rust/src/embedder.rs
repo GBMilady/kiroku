@@ -246,8 +246,8 @@ pub fn embed_item_chunks(
         let too_large = results
             .iter()
             .any(|r| r.as_ref().err().and_then(embed_error_kind) == Some(EmbedErrorKind::TooLarge));
-        if too_large && size / 2 >= MIN_CHUNK_CHARS {
-            size /= 2;
+        if too_large && size > MIN_CHUNK_CHARS {
+            size = (size / 2).max(MIN_CHUNK_CHARS);
             continue;
         }
         return results.into_iter().collect();

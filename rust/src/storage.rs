@@ -3834,6 +3834,18 @@ impl ChronicleStore {
         item_types: &[&str],
         batch_size: usize,
     ) -> Result<EmbedMissingReport> {
+        self.embed_missing_report_with_options(item_types, batch_size, false)
+    }
+
+    /// Like [`Self::embed_missing_report`]; when `rechunk` is true, also re-embeds existing
+    /// single-vector (`chunk_ix = 0` only) items whose text splits into multiple chunks under the
+    /// current `chunk_chars` setting (useful after migrating a Schema v2 store to v3).
+    pub fn embed_missing_report_with_options(
+        &self,
+        item_types: &[&str],
+        batch_size: usize,
+        rechunk: bool,
+    ) -> Result<EmbedMissingReport> {
         let mut report = EmbedMissingReport::default();
         let Some(emb) = &self.embedder else {
             return Ok(report);
@@ -3845,12 +3857,29 @@ impl ChronicleStore {
             // (id, header, body): header is repeated in every chunk of the body.
             let missing: Vec<(String, String, String)> = {
                 let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+                let filter_clause = |alias: &str| -> String {
+                    if rechunk {
+                        format!(
+                            "LEFT JOIN embeddings em ON em.item_type='{itype}' AND em.item_id={alias}.id AND em.model=?1 AND em.chunk_ix=0 \
+                             WHERE em.item_id IS NULL OR NOT EXISTS (SELECT 1 FROM embeddings em2 WHERE em2.item_type='{itype}' AND em2.item_id={alias}.id AND em2.model=?1 AND em2.chunk_ix > 0)"
+                        )
+                    } else {
+                        format!(
+                            "LEFT JOIN embeddings em ON em.item_type='{itype}' AND em.item_id={alias}.id AND em.model=?1 WHERE em.item_id IS NULL"
+                        )
+                    }
+                };
+                let keep_row = |has_emb: bool, header: &str, body: &str| -> bool {
+                    !has_emb || chunk_text(header, body, chunk_chars, overlap_chars).len() > 1
+                };
                 match itype {
                     "episodes" => {
                         // Use exact canonical write-path text format so re-embedded rows match record_episode 1.0000
-                        let mut stmt = conn.prepare(
-                            "SELECT e.id, e.local_date, e.author_agent, e.category, e.title, e.projects_json, e.people_json, e.tags_json, e.narrative FROM episodes e LEFT JOIN embeddings em ON em.item_type='episodes' AND em.item_id=e.id AND em.model=?1 WHERE em.item_id IS NULL",
-                        )?;
+                        let sql = format!(
+                            "SELECT e.id, e.local_date, e.author_agent, e.category, e.title, e.projects_json, e.people_json, e.tags_json, e.narrative, (em.item_id IS NOT NULL) FROM episodes e {}",
+                            filter_clause("e")
+                        );
+                        let mut stmt = conn.prepare(&sql)?;
                         let rows = stmt
                             .query_map(params![model_name], |r| {
                                 let id: String = r.get(0)?;
@@ -3872,6 +3901,7 @@ impl ChronicleStore {
                                     .get::<_, Option<String>>(7)?
                                     .unwrap_or_else(|| "[]".to_string());
                                 let narr: String = r.get(8)?;
+                                let has_emb: bool = r.get::<_, i64>(9)? != 0;
                                 let projs: Vec<String> =
                                     serde_json::from_str(&proj_s).unwrap_or_default();
                                 let ppl: Vec<String> =
@@ -3887,15 +3917,20 @@ impl ChronicleStore {
                                     &ppl,
                                     &tags,
                                 );
-                                Ok((id, header, narr))
+                                Ok((id, header, narr, has_emb))
                             })?
                             .collect::<std::result::Result<Vec<_>, _>>()?;
-                        rows
+                        rows.into_iter()
+                            .filter(|(_, h, b, has_emb)| keep_row(*has_emb, h, b))
+                            .map(|(id, h, b, _)| (id, h, b))
+                            .collect()
                     }
                     "chapters" => {
-                        let mut stmt = conn.prepare(
-                            "SELECT c.id, c.level, c.author_agent, c.start_date, c.end_date, c.title, c.tags_json, c.summary FROM chapters c LEFT JOIN embeddings em ON em.item_type='chapters' AND em.item_id=c.id AND em.model=?1 WHERE em.item_id IS NULL",
-                        )?;
+                        let sql = format!(
+                            "SELECT c.id, c.level, c.author_agent, c.start_date, c.end_date, c.title, c.tags_json, c.summary, (em.item_id IS NOT NULL) FROM chapters c {}",
+                            filter_clause("c")
+                        );
+                        let mut stmt = conn.prepare(&sql)?;
                         let rows = stmt
                             .query_map(params![model_name], |r| {
                                 let id: String = r.get(0)?;
@@ -3910,19 +3945,25 @@ impl ChronicleStore {
                                     .get::<_, Option<String>>(6)?
                                     .unwrap_or_else(|| "[]".to_string());
                                 let summary: String = r.get(7)?;
+                                let has_emb: bool = r.get::<_, i64>(8)? != 0;
                                 let tags: Vec<String> =
                                     serde_json::from_str(&tags_s).unwrap_or_default();
                                 let header =
                                     chapter_embed_header(&lvl, &author, &sd, &ed, &title, &tags);
-                                Ok((id, header, summary))
+                                Ok((id, header, summary, has_emb))
                             })?
                             .collect::<std::result::Result<Vec<_>, _>>()?;
-                        rows
+                        rows.into_iter()
+                            .filter(|(_, h, b, has_emb)| keep_row(*has_emb, h, b))
+                            .map(|(id, h, b, _)| (id, h, b))
+                            .collect()
                     }
                     "facts" => {
-                        let mut stmt = conn.prepare(
-                            "SELECT f.id, f.scope, f.subject, f.predicate, f.object, f.notes FROM facts f LEFT JOIN embeddings em ON em.item_type='facts' AND em.item_id=f.id AND em.model=?1 WHERE em.item_id IS NULL",
-                        )?;
+                        let sql = format!(
+                            "SELECT f.id, f.scope, f.subject, f.predicate, f.object, f.notes, (em.item_id IS NOT NULL) FROM facts f {}",
+                            filter_clause("f")
+                        );
+                        let mut stmt = conn.prepare(&sql)?;
                         let rows = stmt
                             .query_map(params![model_name], |r| {
                                 let id: String = r.get(0)?;
@@ -3934,23 +3975,37 @@ impl ChronicleStore {
                                 let obj: String = r.get(4)?;
                                 let notes: String =
                                     r.get::<_, Option<String>>(5)?.unwrap_or_default();
+                                let has_emb: bool = r.get::<_, i64>(6)? != 0;
                                 let (header, body) =
                                     fact_embed_parts(&scope, &subj, &pred, &obj, &notes);
-                                Ok((id, header, body))
+                                Ok((id, header, body, has_emb))
                             })?
                             .collect::<std::result::Result<Vec<_>, _>>()?;
-                        rows
+                        rows.into_iter()
+                            .filter(|(_, h, b, has_emb)| keep_row(*has_emb, h, b))
+                            .map(|(id, h, b, _)| (id, h, b))
+                            .collect()
                     }
                     "raw_index" => {
-                        let mut stmt = conn.prepare(
-                            "SELECT r.id, r.local_date || ' | ' || r.thread_title || ' (' || r.role || ')\n', r.content FROM raw_index r LEFT JOIN embeddings em ON em.item_type='raw_index' AND em.item_id=r.id AND em.model=?1 WHERE em.item_id IS NULL",
-                        )?;
+                        let sql = format!(
+                            "SELECT r.id, r.local_date || ' | ' || r.thread_title || ' (' || r.role || ')\n', r.content, (em.item_id IS NOT NULL) FROM raw_index r {}",
+                            filter_clause("r")
+                        );
+                        let mut stmt = conn.prepare(&sql)?;
                         let rows = stmt
                             .query_map(params![model_name], |r| {
-                                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, String>(1)?,
+                                    r.get::<_, String>(2)?,
+                                    r.get::<_, i64>(3)? != 0,
+                                ))
                             })?
                             .collect::<std::result::Result<Vec<_>, _>>()?;
-                        rows
+                        rows.into_iter()
+                            .filter(|(_, h, b, has_emb)| keep_row(*has_emb, h, b))
+                            .map(|(id, h, b, _)| (id, h, b))
+                            .collect()
                     }
                     _ => continue,
                 }
@@ -3974,14 +4029,10 @@ impl ChronicleStore {
                         r.as_ref().err().and_then(embed_error_kind)
                             == Some(EmbedErrorKind::TooLarge)
                     });
-                    let outcome = if too_large && chunk_chars / 2 >= MIN_CHUNK_CHARS {
-                        embed_item_chunks(
-                            emb.as_ref(),
-                            header,
-                            body,
-                            chunk_chars / 2,
-                            overlap_chars / 2,
-                        )
+                    let outcome = if too_large && chunk_chars > MIN_CHUNK_CHARS {
+                        let next_chars = (chunk_chars / 2).max(MIN_CHUNK_CHARS);
+                        let next_overlap = overlap_chars * next_chars / chunk_chars.max(1);
+                        embed_item_chunks(emb.as_ref(), header, body, next_chars, next_overlap)
                     } else {
                         item.into_iter().collect::<Result<Vec<_>>>()
                     };
@@ -4612,25 +4663,36 @@ impl ChronicleStore {
         if (mode == "hybrid" || mode == "semantic")
             && let Some(emb) = &self.embedder
         {
-            let q_vec = emb.embed_query(q)?;
-            let model_name = emb.model_name();
-            for scope in &target_scopes {
-                let scored = self.vec_scope_search(
-                    scope,
-                    &q_vec,
-                    model_name,
-                    &caller,
-                    filter_author.as_deref(),
-                    filter_cat.as_deref(),
-                    filter_kind.as_deref(),
-                    opts.date_from,
-                    opts.date_to,
-                    as_of_iso.as_deref(),
-                    opts.include_superseded,
-                    candidate_k,
-                )?;
-                for (idx, (id, sim)) in scored.into_iter().enumerate() {
-                    vec_ranks.insert((scope.clone(), id), (idx + 1, sim));
+            let q_vec_opt = match emb.embed_query(q) {
+                Ok(v) => Some(v),
+                Err(e) if mode == "hybrid" => {
+                    eprintln!(
+                        "[kiroku] WARNING: query embedding failed during hybrid search ({e:#}); falling back to FTS-only"
+                    );
+                    None
+                }
+                Err(e) => return Err(e),
+            };
+            if let Some(q_vec) = q_vec_opt {
+                let model_name = emb.model_name();
+                for scope in &target_scopes {
+                    let scored = self.vec_scope_search(
+                        scope,
+                        &q_vec,
+                        model_name,
+                        &caller,
+                        filter_author.as_deref(),
+                        filter_cat.as_deref(),
+                        filter_kind.as_deref(),
+                        opts.date_from,
+                        opts.date_to,
+                        as_of_iso.as_deref(),
+                        opts.include_superseded,
+                        candidate_k,
+                    )?;
+                    for (idx, (id, sim)) in scored.into_iter().enumerate() {
+                        vec_ranks.insert((scope.clone(), id), (idx + 1, sim));
+                    }
                 }
             }
         }
@@ -6489,9 +6551,10 @@ impl ChronicleStore {
                 (ep, cnt, pin_budget)
             };
 
-            // Compute & persist updated document embedding outside the read-modify-write lock
-            if opts.embed
-                && let Some((model, vecs)) = self.embed_item_live(
+            // Compute & persist updated document embedding outside the read-modify-write lock.
+            // If re-embedding fails, drop stale pre-amend vectors so `embed-missing` refreshes it.
+            if opts.embed && self.embedder.is_some() {
+                if let Some((model, vecs)) = self.embed_item_live(
                     "episodes",
                     &episode_embed_header(
                         &ep.local_date,
@@ -6503,12 +6566,18 @@ impl ChronicleStore {
                         &ep.tags,
                     ),
                     &ep.narrative,
-                )
-            {
-                let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
-                let tx = conn.unchecked_transaction()?;
-                Self::replace_embeddings_conn(&tx, "episodes", &ep.id, &model, &vecs)?;
-                tx.commit()?;
+                ) {
+                    let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+                    let tx = conn.unchecked_transaction()?;
+                    Self::replace_embeddings_conn(&tx, "episodes", &ep.id, &model, &vecs)?;
+                    tx.commit()?;
+                } else {
+                    let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+                    conn.execute(
+                        "DELETE FROM embeddings WHERE item_type = 'episodes' AND item_id = ?1",
+                        params![ep.id],
+                    )?;
+                }
             }
             self.invalidate_vec_cache("episodes");
             self.write_episode_markdown(&ep)?;
@@ -6632,8 +6701,8 @@ impl ChronicleStore {
             (ch, cnt)
         };
 
-        if opts.embed
-            && let Some((model, vecs)) = self.embed_item_live(
+        if opts.embed && self.embedder.is_some() {
+            if let Some((model, vecs)) = self.embed_item_live(
                 "chapters",
                 &chapter_embed_header(
                     &ch.level,
@@ -6644,12 +6713,18 @@ impl ChronicleStore {
                     &ch.tags,
                 ),
                 &ch.summary,
-            )
-        {
-            let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
-            let tx = conn.unchecked_transaction()?;
-            Self::replace_embeddings_conn(&tx, "chapters", &ch.id, &model, &vecs)?;
-            tx.commit()?;
+            ) {
+                let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+                let tx = conn.unchecked_transaction()?;
+                Self::replace_embeddings_conn(&tx, "chapters", &ch.id, &model, &vecs)?;
+                tx.commit()?;
+            } else {
+                let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+                conn.execute(
+                    "DELETE FROM embeddings WHERE item_type = 'chapters' AND item_id = ?1",
+                    params![ch.id],
+                )?;
+            }
         }
         self.invalidate_vec_cache("chapters");
         self.write_chapter_markdown(&ch)?;

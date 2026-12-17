@@ -86,10 +86,25 @@ pub fn workspace_comparison_key(workspace: &str) -> String {
 
 /// Normalise a `[workspace_aliases]` key (`<workspace>` or
 /// `<workspace>:<lineage>`) the same way `apply_workspace_alias`
-/// normalises its candidates, so a Windows path written with backslashes
-/// or a capital drive letter still matches.
+/// normalises its candidates, so a Windows path written with backslashes,
+/// a trailing slash, or a capital drive letter still matches.
 fn normalize_workspace_alias_key(key: &str) -> String {
-    key.trim().to_lowercase().replace('\\', "/")
+    let trimmed = key.trim();
+    let bytes = trimmed.as_bytes();
+    // Skip any leading Windows drive colon (`C:`) when splitting `<workspace>:<lineage>`.
+    let search_from = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        2
+    } else {
+        0
+    };
+    if let Some(rel) = trimmed[search_from..].rfind(':') {
+        let split_at = search_from + rel;
+        let ws = workspace_comparison_key(&trimmed[..split_at]);
+        let ag = trimmed[split_at + 1..].trim().to_lowercase();
+        format!("{ws}:{ag}")
+    } else {
+        workspace_comparison_key(trimmed)
+    }
 }
 
 /// Pure, cross-platform helper that picks a non-generic OS account name from primary/fallback
@@ -159,6 +174,14 @@ pub fn env_kiroku(suffix: &str) -> Option<String> {
                 .ok()
                 .filter(|s| !s.trim().is_empty())
         })
+}
+
+/// Like [`env_kiroku`], but preserves an explicit empty value (`""`) when the variable is set
+/// (needed for `KIROKU_EMBED_QUERY_PREFIX=""` / `KIROKU_EMBED_DOC_PREFIX=""` to disable defaults).
+pub fn env_kiroku_allow_empty(suffix: &str) -> Option<String> {
+    env::var(format!("KIROKU_{suffix}"))
+        .ok()
+        .or_else(|| env::var(format!("NEON_CHRONICLE_{suffix}")).ok())
 }
 
 /// Detect the host's local IANA timezone (falling back cleanly to UTC).
@@ -252,6 +275,12 @@ impl Default for HttpSection {
 /// Optional cross-encoder reranker applied to the top RRF candidates of hybrid/semantic search.
 /// Any reranker error or timeout falls back to the RRF order; search never fails because of it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+/// Optional HTTP cross-encoder reranker stage (`[reranker]`).
+///
+/// Privacy note: cross-agent visibility is enforced before reranking (another agent's private
+/// items are never sent), while the calling agent's own `visibility = "private"` items *are*
+/// sent during their own search. Point `url` at a local/trusted server if you store sensitive
+/// private episodes.
 pub struct RerankerSection {
     /// Enable the reranker stage (default: false; opt-in).
     #[serde(default)]
@@ -983,8 +1012,9 @@ impl ChronicleConfig {
         let http_url = env_kiroku("EMBED_HTTP_URL").or(file_cfg.embedder.http_url.clone());
         let http_api_key = env_kiroku("EMBED_HTTP_KEY").or(file_cfg.embedder.http_api_key.clone());
         let query_prefix =
-            env_kiroku("EMBED_QUERY_PREFIX").or(file_cfg.embedder.query_prefix.clone());
-        let doc_prefix = env_kiroku("EMBED_DOC_PREFIX").or(file_cfg.embedder.doc_prefix.clone());
+            env_kiroku_allow_empty("EMBED_QUERY_PREFIX").or(file_cfg.embedder.query_prefix.clone());
+        let doc_prefix =
+            env_kiroku_allow_empty("EMBED_DOC_PREFIX").or(file_cfg.embedder.doc_prefix.clone());
         let model_sha256 =
             env_kiroku("EMBED_MODEL_SHA256").or(file_cfg.embedder.model_sha256.clone());
         let ort_sha256 = env_kiroku("ORT_SHA256").or(file_cfg.embedder.ort_sha256.clone());

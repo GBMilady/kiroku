@@ -3,8 +3,14 @@
 //! Calls a `/v1/rerank`-style HTTP endpoint (llama-server `--reranking`, TEI, Infinity, Jina,
 //! Cohere-compatible gateways) and returns per-document relevance scores. Scores may be raw
 //! logits (negative, unbounded); callers must only rely on their relative order.
+//!
+//! Privacy boundary: callers only pass hits that survived `hydrate_hit` visibility filtering, so
+//! another agent's `visibility = "private"` items are never sent. The calling agent's *own*
+//! private items are still sent during their own search, so prefer a local/trusted reranker when
+//! storing sensitive private memories.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -14,6 +20,28 @@ use crate::config::RerankerSection;
 
 /// Documents are never cut below this many characters when retrying a "too large" rejection.
 pub const RETRY_FLOOR_CHARS: usize = 256;
+
+/// Reuse a pooled `ureq::Agent` per timeout bucket instead of building a fresh client on every search.
+fn cached_agent(timeout_secs: u64) -> ureq::Agent {
+    static AGENTS: OnceLock<Mutex<HashMap<u64, ureq::Agent>>> = OnceLock::new();
+    let timeout = timeout_secs.max(1);
+    let map = AGENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        return guard
+            .entry(timeout)
+            .or_insert_with(|| {
+                ureq::AgentBuilder::new()
+                    .timeout_connect(Duration::from_secs(timeout.clamp(1, 5)))
+                    .timeout(Duration::from_secs(timeout))
+                    .build()
+            })
+            .clone();
+    }
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(timeout.clamp(1, 5)))
+        .timeout(Duration::from_secs(timeout))
+        .build()
+}
 
 /// Score `docs` (`(header, body)` pairs) against `query`. Each document sent is the header plus
 /// the query-relevant window of the body, capped at `max_doc_chars`. If the server rejects the
@@ -42,10 +70,7 @@ pub fn rerank(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow!("[reranker] url is not set"))?;
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(cfg.timeout_secs.clamp(1, 5)))
-        .timeout(Duration::from_secs(cfg.timeout_secs.max(1)))
-        .build();
+    let agent = cached_agent(cfg.timeout_secs);
     let terms = query_terms(query);
     let mut cap = cfg.max_doc_chars.max(1);
     loop {

@@ -2431,9 +2431,21 @@ fn test_windows_workspace_paths_compare_case_insensitively() {
     let mut cfg = ChronicleConfig::for_test(td.path().join("data"));
     cfg.workspace_aliases
         .insert(r"D:\BentoFolio:opus".to_string(), "aria".to_string());
+    cfg.workspace_aliases
+        .insert(r"E:\TrailingSlash\:neon".to_string(), "muse".to_string());
+    cfg.workspace_aliases
+        .insert("F:/TrailingWide/".to_string(), "astra".to_string());
     assert_eq!(cfg.apply_workspace_alias(r"d:\bentofolio", "opus"), "aria");
     assert_eq!(cfg.apply_workspace_alias("D:/BentoFolio/", "opus"), "aria");
     assert_eq!(cfg.apply_workspace_alias(r"d:\bentofolio", "neon"), "neon");
+    assert_eq!(
+        cfg.apply_workspace_alias(r"e:\trailingslash", "neon"),
+        "muse"
+    );
+    assert_eq!(
+        cfg.apply_workspace_alias(r"f:\trailingwide", "opus"),
+        "astra"
+    );
 
     // --discover groups both spellings into one workspace, keeping the
     // first-seen spelling for display.
@@ -10035,4 +10047,204 @@ fn test_generic_import_plain_text_blocks_unchanged() {
         contents,
         vec!["plain text block", "Answered via text block."]
     );
+}
+
+#[test]
+fn test_reconciliation_rechunk_amend_cleanup_hybrid_fallback_and_floor_step() {
+    use kiroku::config::{env_kiroku, env_kiroku_allow_empty};
+    use kiroku::embedder::{MIN_CHUNK_CHARS, embed_item_chunks};
+
+    // 1. env_kiroku_allow_empty preserves explicit "" (unlike env_kiroku) so
+    //    KIROKU_EMBED_QUERY_PREFIX="" can disable the default BGE-en instruction.
+    unsafe {
+        std::env::set_var("KIROKU_RECON_EMPTY_TEST", "");
+    }
+    assert_eq!(env_kiroku("RECON_EMPTY_TEST"), None);
+    assert_eq!(
+        env_kiroku_allow_empty("RECON_EMPTY_TEST"),
+        Some(String::new())
+    );
+    unsafe {
+        std::env::remove_var("KIROKU_RECON_EMPTY_TEST");
+    }
+
+    // 2. embed_item_chunks steps all the way down to MIN_CHUNK_CHARS (200), not stopping at 375.
+    let srv_floor = start_mock_embed_server(|inputs| {
+        if inputs.iter().any(|s| s.chars().count() > 260) {
+            return (
+                500,
+                r#"{"error":{"message":"input is too large to process"}}"#.to_string(),
+            );
+        }
+        let data: Vec<serde_json::Value> = (0..inputs.len())
+            .map(|i| json!({"index": i, "embedding": [1.0, 0.0, 0.0, 0.0]}))
+            .collect();
+        (200, json!({"data": data}).to_string())
+    });
+    let emb_floor = kiroku::embedder::HttpOpenAiEmbedder::new(
+        "bge-m3".to_string(),
+        srv_floor.url.clone(),
+        None,
+        Some(4),
+    );
+    let long_body = "alpha beta gamma delta epsilon ".repeat(40);
+    let vecs = embed_item_chunks(&emb_floor, "H\n", &long_body, 1500, 225).unwrap();
+    assert!(
+        vecs.len() > 2,
+        "must re-chunk down to MIN_CHUNK_CHARS={MIN_CHUNK_CHARS} instead of stopping at 375"
+    );
+
+    // 3. --rechunk expands existing single-vector (chunk_ix=0) long items without touching short items.
+    let td = tempfile::tempdir().unwrap();
+    let mut cfg = ChronicleConfig::for_test(td.path().join("rechunk"));
+    cfg.embedding_backend = "hash".to_string();
+    cfg.embedding_chunk_chars = Some(300);
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+    let short_ep = store
+        .record_episode(
+            "Short note",
+            "Fits easily in one chunk.",
+            RecordEpisodeOpts {
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let long_ep = store
+        .record_episode(
+            "Long v2 note",
+            &"This paragraph simulates a migrated v2 episode that used to have only chunk 0. "
+                .repeat(12),
+            RecordEpisodeOpts {
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    // Simulate a Schema v2 -> v3 migrated DB where long_ep only has chunk_ix = 0.
+    {
+        let conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        conn.execute(
+            "DELETE FROM embeddings WHERE item_type = 'episodes' AND item_id = ?1 AND chunk_ix > 0",
+            rusqlite::params![long_ep.id],
+        )
+        .unwrap();
+    }
+    let no_rechunk = store.embed_missing_report(&["episodes"], 32).unwrap();
+    assert_eq!(no_rechunk.embedded, 0);
+    let with_rechunk = store
+        .embed_missing_report_with_options(&["episodes"], 32, true)
+        .unwrap();
+    assert_eq!(
+        with_rechunk.embedded, 1,
+        "only the long single-vector item is re-chunked (short item untouched)"
+    );
+    assert!(with_rechunk.chunks > 1);
+    {
+        let conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        let short_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM embeddings WHERE item_type = 'episodes' AND item_id = ?1",
+                rusqlite::params![short_ep.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let long_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM embeddings WHERE item_type = 'episodes' AND item_id = ?1",
+                rusqlite::params![long_ep.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(short_cnt, 1);
+        assert!(long_cnt > 1);
+    }
+
+    // 4. Amend deletes stale pre-amend vectors when re-embedding fails, AND hybrid search
+    //    gracefully falls back to FTS when query embedding fails (while semantic mode errors).
+    let fail_now = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fail_flag = std::sync::Arc::clone(&fail_now);
+    let srv_toggle = start_mock_embed_server(move |inputs| {
+        if fail_flag.load(std::sync::atomic::Ordering::SeqCst) {
+            return (400, r#"{"error":"simulated bad request"}"#.to_string());
+        }
+        let data: Vec<serde_json::Value> = (0..inputs.len())
+            .map(|i| json!({"index": i, "embedding": [1.0, 0.0, 0.0, 0.0]}))
+            .collect();
+        (200, json!({"data": data}).to_string())
+    });
+    let mut http_cfg = ChronicleConfig::for_test(td.path().join("amend_fallback"));
+    http_cfg.embedding_backend = "http".to_string();
+    http_cfg.embedding_model = "bge-m3".to_string();
+    http_cfg.embedding_http_url = Some(srv_toggle.url.clone());
+    http_cfg.embedding_dims = Some(4);
+    let http_store = ChronicleStore::open(http_cfg.clone()).unwrap();
+    let ep = http_store
+        .record_episode(
+            "Quasar beacon",
+            "Initial quasar telemetry report.",
+            RecordEpisodeOpts {
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    // Flip embedder into failure mode and amend the episode.
+    fail_now.store(true, std::sync::atomic::Ordering::SeqCst);
+    http_store
+        .amend_item(
+            "episode",
+            &ep.id,
+            AmendOpts {
+                body: Some("Amended magnetar calibration notes."),
+                reason: "update reading",
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    {
+        let conn = rusqlite::Connection::open(http_cfg.db_path()).unwrap();
+        let cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM embeddings WHERE item_type = 'episodes' AND item_id = ?1",
+                rusqlite::params![ep.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            cnt, 0,
+            "stale pre-amend vector must be deleted when live re-embedding fails"
+        );
+    }
+    // While embedder is down, hybrid search still succeeds via FTS fallback...
+    let hybrid_hits = http_store
+        .search(
+            "magnetar calibration",
+            SearchOpts {
+                mode: "hybrid",
+                scopes: Some(vec!["episodes".into()]),
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(hybrid_hits.len(), 1);
+    assert_eq!(hybrid_hits[0].item_id, ep.id);
+    // ...while explicit semantic mode surfaces the embedder error.
+    let sem_err = http_store.search(
+        "magnetar calibration",
+        SearchOpts {
+            mode: "semantic",
+            scopes: Some(vec!["episodes".into()]),
+            limit: 5,
+            ..Default::default()
+        },
+    );
+    assert!(sem_err.is_err());
+
+    // Once embedder recovers, embed-missing automatically picks up the amended episode.
+    fail_now.store(false, std::sync::atomic::Ordering::SeqCst);
+    let recovered = http_store.embed_missing_report(&["episodes"], 16).unwrap();
+    assert_eq!(recovered.embedded, 1);
 }
