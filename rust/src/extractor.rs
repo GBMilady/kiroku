@@ -1,6 +1,6 @@
 //! Rayon-parallelized deterministic 4-harness transcript extractor (Antigravity, Claude Code, OpenCode, Grok).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -1073,25 +1073,82 @@ fn hermes_content_text(raw: &str) -> String {
         .join("\n\n")
 }
 
-/// Extract Hermes Agent conversations from `[paths] hermes_state_db` (default `~/.hermes/state.db`).
+/// Extract Hermes Agent conversations from `[paths] hermes_state_db` (default `$HERMES_HOME/state.db`
+/// or `~/.hermes/state.db`) and any explicitly opted-in `[paths] hermes_profiles`.
 ///
 /// Opens ONLY `state.db`, read-only (the same directory holds `.env` / `auth.json` secrets).
 /// Keeps `user` / `assistant` text content only (no tool rows, `tool_calls`, `reasoning`, or
-/// `_compressed_summary`), skips inactive/compacted rows and archived/hidden sessions, and only
+/// `_compressed_summary`), skips inactive/compacted rows, archived/hidden sessions, and
+/// `source = "kiroku_sleep"` headless consolidation runs (even under `["*"]`), and only
 /// ingests sessions whose `source` is in `[paths] hermes_sources` (default: local interactive
-/// sources, see `default_hermes_sources`) so cron runs and bridged messaging-platform chats stay out
-/// unless explicitly opted in. Compression continuations (`parent_session_id`) share the root
-/// session's thread; `source = "subagent"` sessions are subagent threads.
+/// sources, see `default_hermes_sources`) so cron/photon/tool runs and bridged messaging-platform
+/// chats stay out unless explicitly opted in. Compression continuations (`parent_session_id`) share
+/// the root session's thread; `source = "subagent"` sessions are subagent threads.
+/// Named profiles use `hermes:{profile}:{root_sid}` conversation IDs to prevent cross-profile
+/// collisions and never auto-glob `~/.hermes/profiles/*`.
 pub fn extract_hermes_transcripts(
     config: &ChronicleConfig,
     include_subagents: bool,
     date_from: Option<&str>,
     date_to: Option<&str>,
 ) -> Vec<RawTurn> {
-    let db_path = &config.hermes_state_db;
-    if !db_path.is_file() || config.hermes_sources.is_empty() {
+    if config.hermes_sources.is_empty() {
         return Vec::new();
     }
+    let mut seen_dbs: HashSet<PathBuf> = HashSet::new();
+    let mut all_turns: Vec<RawTurn> = Vec::new();
+
+    if config.hermes_state_db.is_file() {
+        let canon = fs::canonicalize(&config.hermes_state_db)
+            .unwrap_or_else(|_| config.hermes_state_db.clone());
+        if seen_dbs.insert(canon) {
+            all_turns.extend(extract_hermes_db(
+                &config.hermes_state_db,
+                None,
+                config,
+                include_subagents,
+                date_from,
+                date_to,
+            ));
+        }
+    }
+
+    for profile in &config.hermes_profiles {
+        if profile.eq_ignore_ascii_case("default") {
+            continue;
+        }
+        let Some(prof_dir) = config.hermes_profile_dir(profile) else {
+            continue;
+        };
+        let prof_db = prof_dir.join("state.db");
+        if !prof_db.is_file() {
+            continue;
+        }
+        let canon = fs::canonicalize(&prof_db).unwrap_or_else(|_| prof_db.clone());
+        if !seen_dbs.insert(canon) {
+            continue;
+        }
+        all_turns.extend(extract_hermes_db(
+            &prof_db,
+            Some(profile.as_str()),
+            config,
+            include_subagents,
+            date_from,
+            date_to,
+        ));
+    }
+
+    all_turns
+}
+
+fn extract_hermes_db(
+    db_path: &Path,
+    profile_ns: Option<&str>,
+    config: &ChronicleConfig,
+    include_subagents: bool,
+    date_from: Option<&str>,
+    date_to: Option<&str>,
+) -> Vec<RawTurn> {
     let Ok(conn) = Connection::open_with_flags(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -1102,11 +1159,16 @@ pub fn extract_hermes_transcripts(
 
     let allow_all = config.hermes_sources.iter().any(|s| s == "*");
     let source_allowed = |src: &str| {
+        let trimmed = src.trim();
+        // Always exclude Kiroku's own headless sleep consolidation runs to prevent recursive feedback.
+        if trimmed.eq_ignore_ascii_case("kiroku_sleep") {
+            return false;
+        }
         allow_all
             || config
                 .hermes_sources
                 .iter()
-                .any(|a| a.eq_ignore_ascii_case(src.trim()))
+                .any(|a| a.eq_ignore_ascii_case(trimmed))
     };
 
     // Optional columns differ across Hermes versions; only filter on the ones that exist.
@@ -1299,7 +1361,10 @@ pub fn extract_hermes_transcripts(
         // Subagent runs stay their own thread; everything else joins its compression chain's root.
         let root_sid = if is_sub { sid.clone() } else { root_of(&sid) };
         let root = sessions.get(&root_sid).unwrap_or(sess);
-        let cid = format!("hermes:{root_sid}");
+        let cid = match profile_ns {
+            Some(p) => format!("hermes:{p}:{root_sid}"),
+            None => format!("hermes:{root_sid}"),
+        };
         let workspace = if sess.workspace == "unknown" {
             root.workspace.clone()
         } else {

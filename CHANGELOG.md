@@ -5,6 +5,27 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ---
 
+## [1.3.4] — 2026-12-16
+
+### Added
+- **Complete Hermes Agent lifecycle (`#16`):**
+  - **Profile-aware `kiroku install-mcp [--http] --harness hermes`:** Supports `--profile <name>` and `--budget <bytes>`, emits native `hermes [-p <profile>] mcp add kiroku ...` CLI commands + YAML snippets (stdio and Streamable HTTP), and **refuses `--apply` without an explicit `--profile`** when multiple Hermes profiles are detected so split-use installations never cross-contaminate separate personas.
+  - **Per-profile context-window auto-sizing for `KIROKU_BRIEF_BUDGET`:** Inspects `<profile_home>/config.yaml` (`model.default`, `model.context_length`, `tool_budget.mcp_result_size_chars`) and `<profile_home>/context_length_cache.yaml` strictly read-only (never touching `.env` or `auth.json`), mirroring Hermes's `tools/budget_config.py` spillover math so each profile automatically gets full recall without spillover (16K → ~8K, 32K → ~16K, 64K → ~33K, 128K+ → 42.5K–48K).
+  - **Opt-in multi-profile Hermes extraction & `HERMES_HOME` support:** Respects `$HERMES_HOME`, adds explicit opt-in `[paths] hermes_profiles = []` (never auto-globs `~/.hermes/profiles/*`), namespaces named profiles as `hermes:{profile}:{root_sid}`, preserves `hermes_sources = []` as a full kill-switch across default + profiles, and reports configured profiles in `kiroku doctor`.
+  - **Native headless sleep consolidation (`harness = "hermes"`):** Invokes `hermes [-p <profile>] chat --oneshot -Q --yolo --source kiroku_sleep --run-budget <timeout> [-m <model>] -q <prompt>` (supported in both `kiroku sleep` and Docker host helpers), with unconditional anti-loop exclusion of `source = "kiroku_sleep"` in `extractor.rs` even when `hermes_sources = ["*"]`.
+  - **Hermes docs (`BOOTSTRAP.md`):** Documents profile-verified MCP setup, `skills/kiroku/SKILL.md` installation, `photon`/`tool`/`kiroku_sleep` source handling, and avoiding memory-tool overlap.
+- **48 KiB (`49152` B) brief budget ceiling + `>= 32768` ultra-rich recall tier (`51cc5c1`):**
+  - Raises `KIROKU_BRIEF_BUDGET` / `kiroku_boot(budget=...)` upper clamp from `32768` → `49152` (48 KiB, fitting cleanly under Hermes's 50,000-char MCP spillover threshold).
+  - Adds an ultra-rich `>= 32768` tier scaling `kiroku_boot` defaults to `8/6/6/24` (self/group/chapters/facts) with `220/160`-char snippets & unlimited anchors, and `kiroku_read` default raw cap to `24,000` chars.
+
+### Fixed
+- **Codex CLI subagent rollouts, injected notices & early-message model backfill (`PR #17`, [@nealrauhauser](https://github.com/nealrauhauser)):**
+  - Gates Codex subagent rollouts (`session_meta.payload.source.subagent` across all 3 shapes) behind `include_subagents` (matching Claude/OpenCode/Hermes) and marks them `is_subagent = true`, `thread_kind = "subagent"`.
+  - Strips Codex-injected `<turn_aborted>`, `<subagent_notification>`, `<recommended_plugins>`, and `<user_action>` wrapper blocks while keeping typed text that merely mentions those tags.
+  - Backfills messages appearing before the first `turn_context` with the session's first `turn_context` model instead of falling back to `"codex"`.
+
+---
+
 ## [1.3.3] — 2026-12-16
 
 ### Fixed

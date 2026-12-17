@@ -405,11 +405,14 @@ fn load_integrity_key(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SleepAgentConfig {
     pub agent_id: String,
-    /// Harness CLI to invoke: agy | claude | codex | opencode | grok | omp | pi | cursor
+    /// Harness CLI to invoke: agy | claude | codex | opencode | grok | omp | pi | cursor | hermes
     pub harness: String,
-    /// Optional explicit model ID passed via `--model`
+    /// Optional explicit model ID passed via `--model` / `-m`
     #[serde(default)]
     pub model: Option<String>,
+    /// Optional named profile (used by `harness = "hermes"` -> `hermes -p <profile> ...`)
+    #[serde(default)]
+    pub profile: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -464,12 +467,17 @@ pub struct PathsSection {
     pub claude_projects_dir: Option<String>,
     /// Optional override for OpenCode SQLite DB path.
     pub opencode_db_path: Option<String>,
-    /// Optional override for the Hermes Agent SQLite DB (default `~/.hermes/state.db`; opened read-only).
+    /// Optional override for the Hermes Agent SQLite DB (default `$HERMES_HOME/state.db` or `~/.hermes/state.db`; opened read-only).
     pub hermes_state_db: Option<String>,
     /// Hermes `sessions.source` values to ingest (default: local interactive sources, see
-    /// `default_hermes_sources`; `["*"]` = all sources, `[]` = none). `cron` and messaging/bot sources
-    /// (`telegram`, `bot_room`, `webui`, `api_server`, ...) are skipped unless listed.
+    /// `default_hermes_sources`; `["*"]` = all sources except `kiroku_sleep`, `[]` = none).
+    /// `cron`, `photon`, `tool`, and messaging/bot sources (`telegram`, `bot_room`, `webui`, `api_server`, ...)
+    /// are skipped unless listed.
     pub hermes_sources: Option<Vec<String>>,
+    /// Explicit opt-in allowlist of named Hermes profiles under `<HERMES_HOME>/profiles/<name>/state.db`.
+    /// Empty by default so Kiroku never auto-globs split-use multi-profile installations.
+    #[serde(default)]
+    pub hermes_profiles: Vec<String>,
     /// Optional override for Grok CLI sessions directory (default `~/.grok/sessions`).
     pub grok_sessions_dir: Option<String>,
     /// Optional override for Codex CLI sessions directory (default `~/.codex/sessions`).
@@ -871,6 +879,28 @@ fn normalize_hermes_sources(raw: &[String]) -> Vec<String> {
     out
 }
 
+/// Validate a Hermes profile name (rejects empty strings, `.`/`..`, and path separators).
+pub fn is_valid_hermes_profile_name(raw: &str) -> bool {
+    let v = raw.trim();
+    !v.is_empty()
+        && v != "."
+        && v != ".."
+        && !v.contains('/')
+        && !v.contains('\\')
+        && !v.contains('\0')
+}
+
+fn normalize_hermes_profiles(raw: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for s in raw {
+        let v = s.trim();
+        if is_valid_hermes_profile_name(v) && !out.iter().any(|x| x == v) {
+            out.push(v.to_string());
+        }
+    }
+    out
+}
+
 /// Default data directory:
 /// 1. `<exe_parent_parent>/data` if binary lives in `<root>/bin/kiroku` and `<root>/data` exists
 /// 2. `$XDG_DATA_HOME/kiroku` (Unix) / `%LOCALAPPDATA%\kiroku` (Windows) / `~/.local/share/kiroku`
@@ -931,8 +961,10 @@ pub struct ChronicleConfig {
     pub antigravity_dirs: Vec<PathBuf>,
     pub claude_projects_dir: PathBuf,
     pub opencode_db_path: PathBuf,
+    pub hermes_home: PathBuf,
     pub hermes_state_db: PathBuf,
     pub hermes_sources: Vec<String>,
+    pub hermes_profiles: Vec<String>,
     pub grok_sessions_dir: PathBuf,
     pub codex_sessions_dir: PathBuf,
     pub cursor_dir: PathBuf,
@@ -1182,17 +1214,24 @@ impl ChronicleConfig {
             .filter(|s| !s.trim().is_empty())
             .map(|s| expand_tilde(&s))
             .unwrap_or_else(default_opencode_db_path);
+        let hermes_home = env::var("HERMES_HOME")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(|s| expand_tilde(&s))
+            .unwrap_or_else(|| home.join(".hermes"));
         let hermes_state_db = env_kiroku("HERMES_STATE_DB")
             .or(file_cfg.paths.hermes_state_db.clone())
             .filter(|s| !s.trim().is_empty())
             .map(|s| expand_tilde(&s))
-            .unwrap_or_else(|| home.join(".hermes").join("state.db"));
+            .unwrap_or_else(|| hermes_home.join("state.db"));
         let hermes_sources = file_cfg
             .paths
             .hermes_sources
             .as_ref()
             .map(|v| normalize_hermes_sources(v))
             .unwrap_or_else(default_hermes_sources);
+        let hermes_profiles = normalize_hermes_profiles(&file_cfg.paths.hermes_profiles);
         let grok_sessions_dir = env_kiroku("GROK_SESSIONS_DIR")
             .or(file_cfg.paths.grok_sessions_dir.clone())
             .filter(|s| !s.trim().is_empty())
@@ -1279,8 +1318,10 @@ impl ChronicleConfig {
             antigravity_dirs: ag_dirs,
             claude_projects_dir,
             opencode_db_path,
+            hermes_home,
             hermes_state_db,
             hermes_sources,
+            hermes_profiles,
             grok_sessions_dir,
             codex_sessions_dir,
             cursor_dir,
@@ -1327,8 +1368,10 @@ impl ChronicleConfig {
             antigravity_dirs: vec![data_dir.join("__no_ag__")],
             claude_projects_dir: data_dir.join("__no_cc__"),
             opencode_db_path: data_dir.join("__no_oc.db"),
+            hermes_home: data_dir.join("__no_hermes__"),
             hermes_state_db: data_dir.join("__no_hermes.db"),
             hermes_sources: default_hermes_sources(),
+            hermes_profiles: Vec::new(),
             grok_sessions_dir: data_dir.join("__no_gk__"),
             codex_sessions_dir: data_dir.join("__no_cx__"),
             cursor_dir: data_dir.join("__no_cur__"),
@@ -1372,6 +1415,19 @@ impl ChronicleConfig {
             http_token: None,
             reranker: RerankerSection::default(),
         }
+    }
+
+    /// Resolve a Hermes profile home directory (`default` -> `self.hermes_home`,
+    /// `<name>` -> `self.hermes_home/profiles/<name>`). Returns `None` on invalid/traversal names.
+    pub fn hermes_profile_dir(&self, profile: &str) -> Option<PathBuf> {
+        let p = profile.trim();
+        if p.eq_ignore_ascii_case("default") {
+            return Some(self.hermes_home.clone());
+        }
+        if !is_valid_hermes_profile_name(p) {
+            return None;
+        }
+        Some(self.hermes_home.join("profiles").join(p))
     }
 
     pub fn resolve_agent(&self, agent_id: Option<&str>) -> String {

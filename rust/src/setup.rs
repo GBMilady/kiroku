@@ -323,8 +323,9 @@ bind = "127.0.0.1:47717"
 # antigravity_dirs = ["~/.gemini/antigravity-cli", "/custom/antigravity"]
 # claude_projects_dir = "~/.claude/projects"
 # opencode_db_path = "~/.local/share/opencode/opencode.db"
-# hermes_state_db = "~/.hermes/state.db"   # opened read-only; nothing else in ~/.hermes is read
-# hermes_sources = ["local", "cli", "tui", "gui", "desktop", "oneshot", "subagent"]  # add "cron" / chat platforms explicitly, or ["*"]
+# hermes_state_db = "~/.hermes/state.db"   # opened read-only (respects $HERMES_HOME); nothing else in ~/.hermes is read
+# hermes_sources = ["local", "cli", "tui", "gui", "desktop", "oneshot", "subagent"]  # add "cron" / chat platforms explicitly, ["*"], or [] to disable Hermes extraction
+# hermes_profiles = []                     # explicit opt-in list of named profiles under ~/.hermes/profiles/<name>/state.db (never auto-globbed)
 # codex_sessions_dir = "~/.codex/sessions"
 # grok_sessions_dir = "~/.grok/sessions"
 # cursor_dir = "~/.config/Cursor/User"
@@ -558,7 +559,7 @@ pub fn run_init_with_options(
 
 /// Concise capability rundown for the current binary release (surfaced in `kiroku doctor`
 /// and once per lineage in `[UPGRADED: ...]` on the first `kiroku_boot` after an upgrade).
-pub const RELEASE_HIGHLIGHTS: &str = "Streamable HTTP & --remote bridge, Schema v3 chunked embeddings (--rechunk), optional HTTP reranker, Hermes & Codex fixes, 10-harness doctor, self-clearing peak-ability nudges";
+pub const RELEASE_HIGHLIGHTS: &str = "Full Hermes lifecycle (profile-aware install-mcp with ctx auto-budget up to 48 KiB, opt-in multi-profile extraction, headless sleep), Codex subagent/wrapper fixes, O(1) cached boot nudges, Schema v3 chunked embeddings";
 
 /// Fast (~50 ms) health check across SQLite integrity, FTS/embedding coverage, ONNX assets,
 /// live daemon state, socket permissions, and backup freshness.
@@ -880,9 +881,19 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
                 "exists": config.opencode_db_path.is_file(),
             },
             "hermes": {
+                "hermes_home": config.hermes_home.to_string_lossy(),
                 "state_db": config.hermes_state_db.to_string_lossy(),
                 "exists": config.hermes_state_db.is_file(),
                 "sources": config.hermes_sources,
+                "profiles": config.hermes_profiles.iter().filter_map(|p| {
+                    let dir = config.hermes_profile_dir(p)?;
+                    let db = dir.join("state.db");
+                    Some(json!({
+                        "name": p,
+                        "state_db": db.to_string_lossy(),
+                        "exists": db.is_file(),
+                    }))
+                }).collect::<Vec<_>>(),
             },
             "grok": {
                 "path": config.grok_sessions_dir.to_string_lossy(),
@@ -1116,11 +1127,291 @@ fn ensure_json_permission_allow(settings_path: &Path, rule: &str) -> Result<bool
 
 /// Generate ready-to-paste MCP Streamable HTTP AND stdio-to-HTTP bridge snippets
 /// for remote/Tailscale sharing or Windows shared-daemon setups.
+#[derive(Debug, Clone)]
+pub struct HermesProfileInspection {
+    pub profile: String,
+    pub profile_dir: PathBuf,
+    pub detected_model: Option<String>,
+    pub detected_context_tokens: Option<usize>,
+    pub context_source: &'static str,
+    pub mcp_result_size_chars: usize,
+    pub hermes_inline_cap_chars: usize,
+    pub recommended_brief_budget: usize,
+}
+
+fn unquote_yaml_scalar(raw: &str) -> String {
+    let mut s = raw.trim();
+    if let Some(q) = s.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+        return q.to_string();
+    }
+    if let Some(q) = s.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
+        return q.to_string();
+    }
+    if let Some((before, _)) = s.split_once(" #") {
+        s = before.trim();
+    }
+    s.to_string()
+}
+
+fn parse_yaml_positive_usize(raw: &str) -> Option<usize> {
+    let s = unquote_yaml_scalar(raw).replace('_', "");
+    s.parse::<usize>().ok().filter(|&n| n > 0)
+}
+
+fn infer_hermes_model_context_tokens(model: &str) -> Option<usize> {
+    let m = model.trim().to_lowercase();
+    if m.is_empty() {
+        return None;
+    }
+    if m.contains("gemini-") || m.contains("gpt-4.1") {
+        return Some(1_000_000);
+    }
+    if m.contains("claude-") {
+        return Some(200_000);
+    }
+    if m.contains("gpt-5")
+        || m.contains("gpt-4o")
+        || m.contains("codex")
+        || m.starts_with("o3")
+        || m.contains("/o3")
+        || m.starts_with("o4")
+        || m.contains("/o4")
+        || m.contains("grok-")
+        || m.contains("deepseek")
+        || m.contains("qwen")
+        || m.contains("kimi")
+        || m.contains("minimax")
+        || m.contains("glm-4")
+        || m.contains("llama-3")
+        || m.contains("mistral")
+    {
+        return Some(128_000);
+    }
+    None
+}
+
+/// Pure budget calculator mirroring Hermes Agent's `tools/budget_config.py`:
+/// `hermes_cap = min(mcp_result_size_chars, clamp(ctx_tokens * 4 * 0.15, 8000, 100000))`
+/// `KIROKU_BRIEF_BUDGET = clamp(hermes_cap * 0.85, MIN_BRIEF_BUDGET_BYTES, MAX_BRIEF_BUDGET_BYTES)`.
+pub fn compute_hermes_brief_budget(
+    detected_ctx_tokens: Option<usize>,
+    mcp_result_size_chars: Option<usize>,
+    budget_override: Option<usize>,
+) -> (usize, usize) {
+    let mcp_cap = mcp_result_size_chars.unwrap_or(50_000).max(2_048);
+    let (hermes_cap, computed) = if let Some(ctx) = detected_ctx_tokens {
+        let ctx_cap = (((ctx as f64) * 4.0 * 0.15).round() as usize).clamp(8_000, 100_000);
+        let cap = mcp_cap.min(ctx_cap);
+        let rec = (((cap as f64) * 0.85).round() as usize).clamp(
+            crate::config::MIN_BRIEF_BUDGET_BYTES,
+            crate::config::MAX_BRIEF_BUDGET_BYTES,
+        );
+        (cap, rec)
+    } else {
+        let cap = mcp_cap;
+        let rec = 16_384usize
+            .min(((cap as f64) * 0.85).round() as usize)
+            .clamp(
+                crate::config::MIN_BRIEF_BUDGET_BYTES,
+                crate::config::MAX_BRIEF_BUDGET_BYTES,
+            );
+        (cap, rec)
+    };
+    let final_budget = budget_override
+        .map(|b| {
+            b.clamp(
+                crate::config::MIN_BRIEF_BUDGET_BYTES,
+                crate::config::MAX_BRIEF_BUDGET_BYTES,
+            )
+        })
+        .unwrap_or(computed);
+    (hermes_cap, final_budget)
+}
+
+/// Discover Hermes profiles under `<HERMES_HOME>` (`default` + sorted names in `profiles/`).
+pub fn discover_hermes_profiles(hermes_home: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if hermes_home.join("config.yaml").is_file() || hermes_home.join("state.db").is_file() {
+        out.push("default".to_string());
+    }
+    let profiles_dir = hermes_home.join("profiles");
+    if let Ok(entries) = fs::read_dir(&profiles_dir) {
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if !p.is_dir() {
+                    return None;
+                }
+                let name = e.file_name().to_string_lossy().to_string();
+                if crate::config::is_valid_hermes_profile_name(&name)
+                    && !name.eq_ignore_ascii_case("default")
+                {
+                    Some(name)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        names.sort();
+        out.extend(names);
+    }
+    out
+}
+
+/// Strictly read-only inspection of a Hermes profile's `config.yaml` and `context_length_cache.yaml`
+/// (NEVER touches `.env`, `auth.json`, `SOUL.md`, or `state.db`) to auto-size `KIROKU_BRIEF_BUDGET`.
+pub fn inspect_hermes_profile(
+    profile: &str,
+    profile_dir: &Path,
+    budget_override: Option<usize>,
+) -> HermesProfileInspection {
+    let mut detected_model: Option<String> = None;
+    let mut explicit_ctx: Option<usize> = None;
+    let mut mcp_cap_override: Option<usize> = None;
+
+    if let Ok(raw) = fs::read_to_string(profile_dir.join("config.yaml")) {
+        let mut section: Option<String> = None;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+            if indent == 0 {
+                if let Some((k, rest)) = trimmed.split_once(':') {
+                    let key = unquote_yaml_scalar(k);
+                    let rest_val = unquote_yaml_scalar(rest);
+                    if rest_val.is_empty() {
+                        section = Some(key);
+                    } else {
+                        if key == "model" && detected_model.is_none() {
+                            detected_model = Some(rest_val);
+                        }
+                        section = None;
+                    }
+                } else {
+                    section = None;
+                }
+                continue;
+            }
+            if let Some(sec) = section.as_deref()
+                && let Some((k, rest)) = trimmed.split_once(':')
+            {
+                let key = unquote_yaml_scalar(k);
+                match (sec, key.as_str()) {
+                    ("model", "default") if detected_model.is_none() => {
+                        let v = unquote_yaml_scalar(rest);
+                        if !v.is_empty() {
+                            detected_model = Some(v);
+                        }
+                    }
+                    ("model", "context_length") if explicit_ctx.is_none() => {
+                        explicit_ctx = parse_yaml_positive_usize(rest);
+                    }
+                    ("tool_budget", "mcp_result_size_chars") if mcp_cap_override.is_none() => {
+                        mcp_cap_override = parse_yaml_positive_usize(rest);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let mut cached_ctx: Option<usize> = None;
+    if explicit_ctx.is_none()
+        && let Some(model) = detected_model.as_deref()
+        && let Ok(raw) = fs::read_to_string(profile_dir.join("context_length_cache.yaml"))
+    {
+        let model_lc = model.trim().to_lowercase();
+        let mut exact_hit: Option<usize> = None;
+        let mut suffix_hit: Option<usize> = None;
+        let mut in_ctx_section = true;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+            if indent == 0
+                && let Some((k, rest)) = trimmed.split_once(':')
+            {
+                let key = unquote_yaml_scalar(k);
+                if unquote_yaml_scalar(rest).is_empty() {
+                    in_ctx_section = key == "context_lengths";
+                    continue;
+                }
+            }
+            if !in_ctx_section {
+                continue;
+            }
+            if let Some((k_raw, v_raw)) = trimmed.rsplit_once(':')
+                && let Some(val) = parse_yaml_positive_usize(v_raw)
+            {
+                let k = unquote_yaml_scalar(k_raw).to_lowercase();
+                if k == model_lc {
+                    exact_hit = Some(val);
+                    break;
+                }
+                if k.ends_with(&format!("|{model_lc}"))
+                    || k.ends_with(&format!("::{model_lc}"))
+                    || k.ends_with(&format!("/{model_lc}"))
+                {
+                    suffix_hit = Some(val);
+                }
+            }
+        }
+        cached_ctx = exact_hit.or(suffix_hit);
+    }
+
+    let (detected_context_tokens, context_source) = if let Some(ctx) = explicit_ctx {
+        (Some(ctx), "config.yaml:model.context_length")
+    } else if let Some(ctx) = cached_ctx {
+        (Some(ctx), "context_length_cache.yaml")
+    } else if let Some(ctx) = detected_model
+        .as_deref()
+        .and_then(infer_hermes_model_context_tokens)
+    {
+        (Some(ctx), "model_heuristic")
+    } else {
+        (None, "fallback")
+    };
+
+    let mcp_result_size_chars = mcp_cap_override.unwrap_or(50_000);
+    let (hermes_inline_cap_chars, recommended_brief_budget) = compute_hermes_brief_budget(
+        detected_context_tokens,
+        Some(mcp_result_size_chars),
+        budget_override,
+    );
+
+    HermesProfileInspection {
+        profile: profile.to_string(),
+        profile_dir: profile_dir.to_path_buf(),
+        detected_model,
+        detected_context_tokens,
+        context_source,
+        mcp_result_size_chars,
+        hermes_inline_cap_chars,
+        recommended_brief_budget,
+    }
+}
+
 pub fn run_install_mcp_http(
     config: &ChronicleConfig,
     harness: &str,
     agent_id: &str,
     url_override: Option<&str>,
+) -> Result<Value> {
+    run_install_mcp_http_with_options(config, harness, agent_id, url_override, None, None)
+}
+
+pub fn run_install_mcp_http_with_options(
+    config: &ChronicleConfig,
+    harness: &str,
+    agent_id: &str,
+    url_override: Option<&str>,
+    profile: Option<&str>,
+    budget_override: Option<usize>,
 ) -> Result<Value> {
     let bin = current_bin_path();
     let raw_target = url_override
@@ -1141,6 +1432,7 @@ pub fn run_install_mcp_http(
         "gemini",
         "omp",
         "pi",
+        "hermes",
     ];
     let selected: Vec<&str> = if target == "all" || target.is_empty() {
         all_harnesses.to_vec()
@@ -1161,11 +1453,84 @@ pub fn run_install_mcp_http(
 
     let mut out = serde_json::Map::new();
     for h in selected {
-        let budget = if matches!(h, "antigravity" | "gemini" | "codex") {
-            8192usize
-        } else {
-            16384usize
-        };
+        if h == "hermes" {
+            let prof_name = profile
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default");
+            let prof_dir = config.hermes_profile_dir(prof_name).ok_or_else(|| {
+                anyhow!("Invalid Hermes profile name {prof_name:?} (must not contain path separators or '..')")
+            })?;
+            let discovered = discover_hermes_profiles(&config.hermes_home);
+            let split_use = discovered.len() > 1;
+            let insp = inspect_hermes_profile(prof_name, &prof_dir, budget_override);
+            let budget = insp.recommended_brief_budget;
+            let sep = if base_mcp_url.contains('?') { '&' } else { '?' };
+            let url_with_ctx = format!("{base_mcp_url}{sep}agent_id={agent_id}&budget={budget}");
+            let prof_flag = if prof_name.eq_ignore_ascii_case("default") {
+                String::new()
+            } else {
+                format!("-p {prof_name} ")
+            };
+            let cli_cmd =
+                format!("hermes {prof_flag}mcp add kiroku --url \"{url_with_ctx}\" --auth header");
+            let yaml_snippet = format!(
+                "mcp_servers:\n  kiroku:\n    url: \"{url_with_ctx}\"\n    headers:\n      Authorization: \"Bearer <YOUR_KIROKU_HTTP_TOKEN>\"\n"
+            );
+            let stdio_bridge = json!({
+                "command": bin,
+                "args": ["mcp", "--remote", base_mcp_url],
+                "env": {
+                    "KIROKU_AGENT_ID": agent_id,
+                    "KIROKU_BRIEF_BUDGET": budget.to_string(),
+                    "KIROKU_REMOTE_TOKEN": "<YOUR_KIROKU_HTTP_TOKEN>",
+                }
+            });
+            let mut hermes_obj = json!({
+                "transport": "streamable-http",
+                "profile": prof_name,
+                "profile_dir": prof_dir.to_string_lossy(),
+                "config_path": prof_dir.join("config.yaml").to_string_lossy(),
+                "skills_install_path": prof_dir.join("skills").join("kiroku").join("SKILL.md").to_string_lossy(),
+                "discovered_profiles_count": discovered.len(),
+                "split_use_profile_warning": if split_use {
+                    Some("Multiple Hermes profiles detected — verify which profile/persona should receive Kiroku MCP (`--profile default` or `--profile <name>`) to avoid cross-contaminating separate personas.")
+                } else {
+                    None
+                },
+                "auto_budget": {
+                    "detected_model": insp.detected_model,
+                    "detected_context_tokens": insp.detected_context_tokens,
+                    "context_source": insp.context_source,
+                    "mcp_result_size_chars": insp.mcp_result_size_chars,
+                    "hermes_inline_cap_chars": insp.hermes_inline_cap_chars,
+                    "recommended_brief_budget": budget,
+                    "budget_overridden": budget_override.is_some(),
+                },
+                "native_http_cli": cli_cmd,
+                "yaml_snippet": yaml_snippet,
+                "stdio_bridge_fallback": stdio_bridge,
+            });
+            if target == "hermes" || profile.is_some() {
+                hermes_obj["discovered_profiles"] = json!(discovered);
+            }
+            out.insert(h.to_string(), hermes_obj);
+            continue;
+        }
+        let budget = budget_override
+            .map(|b| {
+                b.clamp(
+                    crate::config::MIN_BRIEF_BUDGET_BYTES,
+                    crate::config::MAX_BRIEF_BUDGET_BYTES,
+                )
+            })
+            .unwrap_or_else(|| {
+                if matches!(h, "antigravity" | "gemini" | "codex") {
+                    8192usize
+                } else {
+                    16384usize
+                }
+            });
         let sep = if base_mcp_url.contains('?') { '&' } else { '?' };
         let url_with_ctx = format!("{base_mcp_url}{sep}agent_id={agent_id}&budget={budget}");
         let stdio_bridge = json!({
@@ -1251,6 +1616,17 @@ pub fn run_install_mcp(
     agent_id: &str,
     apply: bool,
 ) -> Result<Value> {
+    run_install_mcp_with_options(config, harness, agent_id, apply, None, None)
+}
+
+pub fn run_install_mcp_with_options(
+    config: &ChronicleConfig,
+    harness: &str,
+    agent_id: &str,
+    apply: bool,
+    profile: Option<&str>,
+    budget_override: Option<usize>,
+) -> Result<Value> {
     let bin = current_bin_path();
     let data_dir = config.data_dir.to_string_lossy().to_string();
     let home = home_dir();
@@ -1266,6 +1642,7 @@ pub fn run_install_mcp(
         "gemini",
         "omp",
         "pi",
+        "hermes",
     ];
     let selected: Vec<&str> = if target == "all" || target.is_empty() {
         all_harnesses.to_vec()
@@ -1517,6 +1894,107 @@ pub fn run_install_mcp(
                     "toml_snippet": toml_snippet
                 })
             }
+            "hermes" => {
+                let explicit_prof = profile.map(str::trim).filter(|s| !s.is_empty());
+                let prof_name = explicit_prof.unwrap_or("default");
+                let prof_dir = config.hermes_profile_dir(prof_name).ok_or_else(|| {
+                    anyhow!("Invalid Hermes profile name {prof_name:?} (must not contain path separators or '..')")
+                })?;
+                let discovered = discover_hermes_profiles(&config.hermes_home);
+                let split_use = discovered.len() > 1;
+                let insp = inspect_hermes_profile(prof_name, &prof_dir, budget_override);
+                let budget = insp.recommended_brief_budget;
+                let prof_flag = if prof_name.eq_ignore_ascii_case("default") {
+                    String::new()
+                } else {
+                    format!("-p {prof_name} ")
+                };
+                let cli_cmd = format!(
+                    "hermes {prof_flag}mcp add kiroku --command \"{bin}\" --env KIROKU_DATA_DIR=\"{data_dir}\" KIROKU_AGENT_ID=\"{agent_id}\" KIROKU_BRIEF_BUDGET=\"{budget}\" --args mcp"
+                );
+                let yaml_snippet = format!(
+                    "mcp_servers:\n  kiroku:\n    command: \"{bin}\"\n    args:\n      - \"mcp\"\n    env:\n      KIROKU_DATA_DIR: \"{data_dir}\"\n      KIROKU_AGENT_ID: \"{agent_id}\"\n      KIROKU_BRIEF_BUDGET: \"{budget}\"\n"
+                );
+                let mut applied = false;
+                let mut apply_error: Option<String> = None;
+                let mut requires_explicit_profile = false;
+                if apply {
+                    if split_use && explicit_prof.is_none() {
+                        requires_explicit_profile = true;
+                        apply_error = Some(format!(
+                            "Refused to auto-apply to Hermes because {} profiles exist ({}). Pass `--profile default` or `--profile <name>` explicitly so unrelated personas are never modified.",
+                            discovered.len(),
+                            discovered.join(", ")
+                        ));
+                    } else {
+                        let mut cmd = std::process::Command::new("hermes");
+                        if !prof_name.eq_ignore_ascii_case("default") {
+                            cmd.args(["-p", prof_name]);
+                        }
+                        cmd.args([
+                            "mcp",
+                            "add",
+                            "kiroku",
+                            "--command",
+                            &bin,
+                            "--env",
+                            &format!("KIROKU_DATA_DIR={data_dir}"),
+                            &format!("KIROKU_AGENT_ID={agent_id}"),
+                            &format!("KIROKU_BRIEF_BUDGET={budget}"),
+                            "--args",
+                            "mcp",
+                        ]);
+                        match cmd.output() {
+                            Ok(o) if o.status.success() => applied = true,
+                            Ok(o) => {
+                                let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                                apply_error = Some(if err.is_empty() {
+                                    format!("`hermes mcp add` exited with status {}", o.status)
+                                } else {
+                                    err
+                                });
+                            }
+                            Err(e) => {
+                                apply_error = Some(format!(
+                                    "Could not invoke `hermes mcp add` ({e}); paste `yaml_snippet` into {} or run `cli_command` manually.",
+                                    prof_dir.join("config.yaml").display()
+                                ));
+                            }
+                        }
+                    }
+                }
+                let mut hermes_obj = json!({
+                    "profile": prof_name,
+                    "profile_dir": prof_dir.to_string_lossy(),
+                    "config_path": prof_dir.join("config.yaml").to_string_lossy(),
+                    "skills_install_path": prof_dir.join("skills").join("kiroku").join("SKILL.md").to_string_lossy(),
+                    "applied": applied,
+                    "requires_explicit_profile": requires_explicit_profile,
+                    "apply_error": apply_error,
+                    "discovered_profiles_count": discovered.len(),
+                    "split_use_profile_warning": if split_use {
+                        Some("Multiple Hermes profiles detected — verify which profile/persona should receive Kiroku MCP (`--profile default` or `--profile <name>`) to avoid cross-contaminating separate personas.")
+                    } else {
+                        None
+                    },
+                    "auto_budget": {
+                        "detected_model": insp.detected_model,
+                        "detected_context_tokens": insp.detected_context_tokens,
+                        "context_source": insp.context_source,
+                        "mcp_result_size_chars": insp.mcp_result_size_chars,
+                        "hermes_inline_cap_chars": insp.hermes_inline_cap_chars,
+                        "recommended_brief_budget": budget,
+                        "budget_overridden": budget_override.is_some(),
+                    },
+                    "cli_command": cli_cmd,
+                    "yaml_snippet": yaml_snippet,
+                    "memory_overlap_note": "If this Hermes profile also enables Hermes native `memory` or another memory MCP, instruct the profile to use Kiroku (`kiroku_*`) as its canonical autobiographical chronicle so it doesn't split memories across tools.",
+                });
+                if target == "hermes" || explicit_prof.is_some() {
+                    hermes_obj["discovered_profiles"] = json!(discovered);
+                }
+                hermes_obj
+            }
             _ => json!({}),
         };
         out.insert(h.to_string(), entry);
@@ -1559,6 +2037,8 @@ pub fn sleep_interval_elapsed(config: &ChronicleConfig) -> bool {
 fn build_harness_sleep_command(
     harness: &str,
     model: Option<&str>,
+    profile: Option<&str>,
+    timeout_secs: u64,
     prompt: &str,
 ) -> Result<(String, Vec<String>)> {
     let h = harness.trim().to_lowercase();
@@ -1632,9 +2112,36 @@ fn build_harness_sleep_command(
             args.push(prompt.into());
             "cursor-agent".to_string()
         }
+        "hermes" => {
+            if let Some(p) = profile
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+            {
+                if !crate::config::is_valid_hermes_profile_name(p) {
+                    return Err(anyhow!("Invalid Hermes sleep profile name {p:?}"));
+                }
+                args.push("-p".into());
+                args.push(p.into());
+            }
+            args.push("chat".into());
+            args.push("--oneshot".into());
+            args.push("-Q".into());
+            args.push("--yolo".into());
+            args.push("--source".into());
+            args.push("kiroku_sleep".into());
+            args.push("--run-budget".into());
+            args.push(timeout_secs.max(30).to_string());
+            if let Some(mv) = m {
+                args.push("-m".into());
+                args.push(mv.into());
+            }
+            args.push("-q".into());
+            args.push(prompt.into());
+            "hermes".to_string()
+        }
         other => {
             return Err(anyhow!(
-                "Unsupported sleep harness {other:?}; expected one of: agy, claude, codex, opencode, grok, omp, pi, cursor"
+                "Unsupported sleep harness {other:?}; expected one of: agy, claude, codex, opencode, grok, omp, pi, cursor, hermes"
             ));
         }
     };
@@ -1851,22 +2358,27 @@ pub fn run_sleep_consolidation(
         }
 
         let prompt = ChronicleStore::render_reflection_prompt(&pend);
-        let (program, args) =
-            match build_harness_sleep_command(&entry.harness, entry.model.as_deref(), &prompt) {
-                Ok(v) => v,
-                Err(e) => {
-                    results.push(json!({
-                        "agent_id": ag,
-                        "harness": entry.harness,
-                        "status": "invalid_harness",
-                        "error": e.to_string(),
-                    }));
-                    continue;
-                }
-            };
+        let (program, args) = match build_harness_sleep_command(
+            &entry.harness,
+            entry.model.as_deref(),
+            entry.profile.as_deref(),
+            config.sleep.timeout_secs,
+            &prompt,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                results.push(json!({
+                    "agent_id": ag,
+                    "harness": entry.harness,
+                    "status": "invalid_harness",
+                    "error": e.to_string(),
+                }));
+                continue;
+            }
+        };
 
         if dry_run {
-            results.push(json!({
+            let mut row = json!({
                 "agent_id": ag,
                 "harness": entry.harness,
                 "model": entry.model,
@@ -1875,7 +2387,19 @@ pub fn run_sleep_consolidation(
                 "pending_sessions": sess_cnt,
                 "unconsolidated_episodes": ep_cnt,
                 "prompt_chars": prompt.chars().count(),
-            }));
+            });
+            if let Some(p) = entry.profile.as_deref().filter(|s| !s.trim().is_empty()) {
+                row["profile"] = json!(p);
+            }
+            if entry.harness.trim().eq_ignore_ascii_case("hermes") {
+                row["args_preview"] = json!(
+                    args.iter()
+                        .take(args.len().saturating_sub(1))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                );
+            }
+            results.push(row);
             continue;
         }
 
@@ -1997,8 +2521,13 @@ pub fn emit_docker_sleep_host_helper(
         let ag = config.resolve_agent(Some(&entry.agent_id));
         let ag_sh = sh_single_quote(&ag);
         let ag_ps = ps_single_quote(&ag);
-        let (prog, args) =
-            build_harness_sleep_command(&entry.harness, entry.model.as_deref(), PROMPT_SENTINEL)?;
+        let (prog, args) = build_harness_sleep_command(
+            &entry.harness,
+            entry.model.as_deref(),
+            entry.profile.as_deref(),
+            config.sleep.timeout_secs,
+            PROMPT_SENTINEL,
+        )?;
 
         let mut sh_parts = vec![format!("KIROKU_AGENT_ID={ag_sh}"), sh_single_quote(&prog)];
         let mut ps_parts = vec!["&".to_string(), ps_single_quote(&prog)];

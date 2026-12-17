@@ -11003,3 +11003,319 @@ fn test_v1_3_1_self_clearing_post_upgrade_and_peak_ability_nudges() {
     assert_eq!(refreshed.rechunk_pending, 0);
     assert!(refreshed.rechunk_clean);
 }
+
+#[test]
+fn test_v1_3_4_hermes_profile_lifecycle_ctx_budget_and_sleep() {
+    use kiroku::config::{MAX_BRIEF_BUDGET_BYTES, SleepAgentConfig};
+    use kiroku::extractor::extract_hermes_transcripts;
+    use kiroku::setup::{
+        compute_hermes_brief_budget, discover_hermes_profiles, inspect_hermes_profile,
+        run_install_mcp_http_with_options, run_install_mcp_with_options, run_sleep_consolidation,
+    };
+
+    // 1. Pure budget formula mirrors Hermes tools/budget_config.py across 16K..200K contexts + 48 KiB ceiling.
+    assert_eq!(MAX_BRIEF_BUDGET_BYTES, 49_152);
+    assert_eq!(
+        compute_hermes_brief_budget(Some(16_384), None, None),
+        (9_830, 8_356)
+    );
+    assert_eq!(
+        compute_hermes_brief_budget(Some(32_768), None, None),
+        (19_661, 16_712)
+    );
+    assert_eq!(
+        compute_hermes_brief_budget(Some(65_536), None, None),
+        (39_322, 33_424)
+    );
+    assert_eq!(
+        compute_hermes_brief_budget(Some(200_000), None, None),
+        (50_000, 42_500)
+    );
+    // Custom higher tool_budget.mcp_result_size_chars hits Kiroku's 48 KiB max (49152) cleanly.
+    assert_eq!(
+        compute_hermes_brief_budget(Some(200_000), Some(60_000), None),
+        (60_000, 49_152)
+    );
+    // Unknown context falls back safely to 16384; explicit --budget clamps into 2048..49152.
+    assert_eq!(
+        compute_hermes_brief_budget(None, None, None),
+        (50_000, 16_384)
+    );
+    assert_eq!(
+        compute_hermes_brief_budget(Some(16_384), None, Some(99_999)),
+        (9_830, 49_152)
+    );
+
+    // 2. Multi-profile Hermes home: default (explicit 32K ctx), coder (cached 200K + 60K mcp cap),
+    //    and private_other (never opted in!).
+    let td = tempfile::tempdir().unwrap();
+    let hermes_home = td.path().join("hermes-home");
+    let coder_dir = hermes_home.join("profiles").join("coder");
+    let private_dir = hermes_home.join("profiles").join("private_other");
+    fs::create_dir_all(&coder_dir).unwrap();
+    fs::create_dir_all(&private_dir).unwrap();
+
+    fs::write(
+        hermes_home.join("config.yaml"),
+        "model:\n  default: local/my-32k-quant\n  context_length: 32768\n",
+    )
+    .unwrap();
+    fs::write(
+        coder_dir.join("config.yaml"),
+        "model:\n  default: custom/big-coder\ntool_budget:\n  mcp_result_size_chars: 60000\n",
+    )
+    .unwrap();
+    fs::write(
+        coder_dir.join("context_length_cache.yaml"),
+        "context_lengths:\n  \"https://api.example.test/v1|custom/big-coder\": 200000\n",
+    )
+    .unwrap();
+
+    let discovered = discover_hermes_profiles(&hermes_home);
+    assert_eq!(discovered, vec!["default", "coder", "private_other"]);
+
+    let insp_default = inspect_hermes_profile("default", &hermes_home, None);
+    assert_eq!(insp_default.detected_context_tokens, Some(32_768));
+    assert_eq!(
+        insp_default.context_source,
+        "config.yaml:model.context_length"
+    );
+    assert_eq!(insp_default.recommended_brief_budget, 16_712);
+
+    let insp_coder = inspect_hermes_profile("coder", &coder_dir, None);
+    assert_eq!(insp_coder.detected_context_tokens, Some(200_000));
+    assert_eq!(insp_coder.context_source, "context_length_cache.yaml");
+    assert_eq!(insp_coder.mcp_result_size_chars, 60_000);
+    assert_eq!(insp_coder.recommended_brief_budget, 49_152);
+
+    let mut cfg = ChronicleConfig::for_test(td.path().join("data"));
+    cfg.hermes_home = hermes_home.clone();
+    cfg.hermes_state_db = hermes_home.join("state.db");
+
+    // 3. Split-use safety guard: --apply WITHOUT --profile refuses when multiple profiles exist!
+    let refused = run_install_mcp_with_options(&cfg, "hermes", "opus", true, None, None).unwrap();
+    let hm_ref = &refused["harnesses"]["hermes"];
+    assert_eq!(hm_ref["applied"], false);
+    assert_eq!(hm_ref["requires_explicit_profile"], true);
+    assert_eq!(hm_ref["discovered_profiles_count"], 3);
+    assert!(
+        hm_ref["apply_error"]
+            .as_str()
+            .unwrap()
+            .contains("--profile")
+    );
+
+    // Explicit profile preview (both stdio and --http) uses that profile's auto-sized 48 KiB budget + `-p coder`.
+    let preview =
+        run_install_mcp_with_options(&cfg, "hermes", "opus", false, Some("coder"), None).unwrap();
+    let hm_pre = &preview["harnesses"]["hermes"];
+    assert_eq!(hm_pre["profile"], "coder");
+    assert_eq!(hm_pre["auto_budget"]["recommended_brief_budget"], 49_152);
+    assert!(
+        hm_pre["cli_command"]
+            .as_str()
+            .unwrap()
+            .contains("hermes -p coder mcp add kiroku")
+    );
+    assert!(
+        hm_pre["cli_command"]
+            .as_str()
+            .unwrap()
+            .contains("KIROKU_BRIEF_BUDGET=\"49152\"")
+    );
+
+    let http_pre = run_install_mcp_http_with_options(
+        &cfg,
+        "hermes",
+        "opus",
+        Some("http://127.0.0.1:47717/mcp"),
+        Some("coder"),
+        None,
+    )
+    .unwrap();
+    let hm_http = &http_pre["harnesses"]["hermes"];
+    assert!(
+        hm_http["native_http_cli"]
+            .as_str()
+            .unwrap()
+            .contains("hermes -p coder mcp add kiroku --url \"http://127.0.0.1:47717/mcp?agent_id=opus&budget=49152\"")
+    );
+
+    // 4. Opt-in multi-profile extraction + anti-loop `kiroku_sleep` exclusion + isolation of unlisted profiles.
+    let make_db = |db_path: &std::path::Path, sid: &str, source: &str, text: &str| {
+        let c = rusqlite::Connection::open(db_path).unwrap();
+        c.execute_batch(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, model TEXT, title TEXT, started_at REAL);
+             CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, content TEXT, timestamp REAL);",
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO sessions VALUES (?1, ?2, 'claude-sonnet-4', ?3, 1775000000.0)",
+            rusqlite::params![sid, source, format!("Title {sid}")],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO messages (session_id, role, content, timestamp) VALUES (?1, 'user', ?2, 1775000001.0)",
+            rusqlite::params![sid, text],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO messages (session_id, role, content, timestamp) VALUES (?1, 'assistant', 'Replied cleanly.', 1775000002.0)",
+            rusqlite::params![sid],
+        )
+        .unwrap();
+    };
+    make_db(
+        &hermes_home.join("state.db"),
+        "s-def",
+        "cli",
+        "Default profile engineering turn",
+    );
+    // Also insert a kiroku_sleep session into default DB — must be skipped even under ["*"]!
+    {
+        let c = rusqlite::Connection::open(hermes_home.join("state.db")).unwrap();
+        c.execute(
+            "INSERT INTO sessions VALUES ('s-sleep', 'kiroku_sleep', 'claude-sonnet-4', 'Sleep', 1775000100.0)",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO messages (session_id, role, content, timestamp) VALUES ('s-sleep', 'user', 'Headless sleep prompt', 1775000101.0)",
+            [],
+        )
+        .unwrap();
+    }
+    make_db(
+        &coder_dir.join("state.db"),
+        "s-shared",
+        "cli",
+        "Coder profile engineering turn",
+    );
+    make_db(
+        &private_dir.join("state.db"),
+        "s-secret",
+        "cli",
+        "Private persona turn must stay isolated",
+    );
+
+    // With hermes_profiles = [] (default), ONLY default DB is read; coder & private_other are untouched.
+    cfg.hermes_sources = vec!["*".to_string()];
+    let default_only = extract_hermes_transcripts(&cfg, false, None, None);
+    let cids_def: Vec<&str> = default_only
+        .iter()
+        .map(|t| t.conversation_id.as_str())
+        .collect();
+    assert_eq!(cids_def, vec!["hermes:s-def", "hermes:s-def"]);
+
+    // Opting in ONLY `coder` extracts `hermes:coder:s-shared` while keeping `private_other` completely out!
+    cfg.hermes_profiles = vec!["coder".to_string()];
+    let with_coder = extract_hermes_transcripts(&cfg, false, None, None);
+    let cids_coder: std::collections::BTreeSet<&str> = with_coder
+        .iter()
+        .map(|t| t.conversation_id.as_str())
+        .collect();
+    assert_eq!(
+        cids_coder,
+        std::collections::BTreeSet::from(["hermes:s-def", "hermes:coder:s-shared"])
+    );
+    assert!(
+        !with_coder
+            .iter()
+            .any(|t| t.content.contains("Private persona")),
+        "unlisted sibling profile must never be ingested"
+    );
+    assert!(
+        !with_coder
+            .iter()
+            .any(|t| t.conversation_id.contains("s-sleep")),
+        "kiroku_sleep source must always be skipped even with hermes_sources=[\"*\"]"
+    );
+
+    // Setting hermes_sources = [] disables BOTH default DB and opted-in hermes_profiles!
+    cfg.hermes_sources = Vec::new();
+    assert!(extract_hermes_transcripts(&cfg, false, None, None).is_empty());
+
+    // 5. Native headless sleep dry-run with `harness = "hermes"` + `profile = "coder"`.
+    cfg.sleep.enabled = true;
+    cfg.sleep.timeout_secs = 240;
+    cfg.sleep.agents = vec![SleepAgentConfig {
+        agent_id: "opus".to_string(),
+        harness: "hermes".to_string(),
+        model: Some("claude-sonnet-4".to_string()),
+        profile: Some("coder".to_string()),
+    }];
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+    let old_ts = (chrono::Utc::now() - chrono::Duration::hours(2))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let user_body = "Let's finalize the Hermes lifecycle integration with profile-aware MCP install, per-profile context auto-budgeting up to 48 KiB, and headless sleep consolidation.";
+    let asst_body = "Implemented profile-verified install-mcp for Hermes, read-only config/context_length_cache inspection, opt-in hermes_profiles extraction with hermes:<profile>:<sid> namespacing, and --source kiroku_sleep anti-loop headless consolidation.";
+    store
+        .index_raw_turns(
+            &[
+                kiroku::models::RawTurn {
+                    id: "hm-turn-1".to_string(),
+                    conversation_id: "hermes:coder:s-shared".to_string(),
+                    step_index: 1,
+                    role: "user".to_string(),
+                    occurred_at: old_ts.clone(),
+                    local_date: "2026-04-01".to_string(),
+                    thread_title: "Coder session".to_string(),
+                    workspace: "proj".to_string(),
+                    content: user_body.to_string(),
+                    author_agent: "opus".to_string(),
+                    model_name: "claude-sonnet-4".to_string(),
+                    thread_kind: "direct".to_string(),
+                    is_subagent: false,
+                    char_count: user_body.len(),
+                },
+                kiroku::models::RawTurn {
+                    id: "hm-turn-2".to_string(),
+                    conversation_id: "hermes:coder:s-shared".to_string(),
+                    step_index: 2,
+                    role: "assistant".to_string(),
+                    occurred_at: old_ts.clone(),
+                    local_date: "2026-04-01".to_string(),
+                    thread_title: "Coder session".to_string(),
+                    workspace: "proj".to_string(),
+                    content: asst_body.to_string(),
+                    author_agent: "opus".to_string(),
+                    model_name: "claude-sonnet-4".to_string(),
+                    thread_kind: "direct".to_string(),
+                    is_subagent: false,
+                    char_count: asst_body.len(),
+                },
+            ],
+            false,
+        )
+        .unwrap();
+    let dry = run_sleep_consolidation(&cfg, Some(&store), Some("opus"), true).unwrap();
+    let res0 = &dry["results"][0];
+    assert_eq!(res0["status"], "would_run");
+    assert_eq!(res0["program"], "hermes");
+    assert_eq!(res0["profile"], "coder");
+    let preview_args: Vec<&str> = res0["args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(
+        preview_args,
+        vec![
+            "-p",
+            "coder",
+            "chat",
+            "--oneshot",
+            "-Q",
+            "--yolo",
+            "--source",
+            "kiroku_sleep",
+            "--run-budget",
+            "240",
+            "-m",
+            "claude-sonnet-4",
+            "-q",
+        ]
+    );
+}

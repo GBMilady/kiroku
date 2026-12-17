@@ -23,7 +23,8 @@ use kiroku::http_mcp::{
 use kiroku::setup::{
     check_for_updates, emit_docker_sleep_host_helper, run_alias_list, run_alias_remove,
     run_alias_set, run_backfill_prepare_with_options, run_doctor, run_init_with_options,
-    run_install_mcp, run_install_mcp_http, run_set_default_agent, run_sleep_consolidation,
+    run_install_mcp_http_with_options, run_install_mcp_with_options, run_set_default_agent,
+    run_sleep_consolidation,
 };
 use kiroku::storage::{ChronicleStore, SearchOpts, VALID_SCOPES};
 
@@ -126,18 +127,24 @@ enum Commands {
 
     /// Generate (or --apply) MCP configuration blocks and zero-friction auto-allow rules for supported harnesses
     InstallMcp {
-        /// Target harness: all | claude | codex | cursor | opencode | grok | antigravity | gemini | omp | pi
+        /// Target harness: all | claude | codex | cursor | opencode | grok | antigravity | gemini | omp | pi | hermes
         #[arg(long, default_value = "all")]
         harness: String,
         /// Agent identity to set in KIROKU_AGENT_ID (defaults to configured default)
         #[arg(long)]
         agent_id: Option<String>,
-        /// Apply directly to supported JSON config & permission files (Claude, Cursor, Antigravity, Gemini, OMP, Pi)
+        /// Apply directly to supported config & permission files (Claude, Cursor, Antigravity, Gemini, OMP, Pi, Hermes)
         #[arg(long)]
         apply: bool,
         /// Emit Streamable HTTP & `--remote` bridge snippets instead of local stdio (optional URL/bind override)
         #[arg(long, num_args = 0..=1, default_missing_value = "")]
         http: Option<String>,
+        /// Optional named Hermes profile (`default` or a profile under `<HERMES_HOME>/profiles/<name>`)
+        #[arg(long)]
+        profile: Option<String>,
+        /// Optional explicit `KIROKU_BRIEF_BUDGET` override in bytes (2048..49152; overrides auto-sizing)
+        #[arg(long)]
+        budget: Option<usize>,
     },
 
     /// Print or rotate the `0600` Bearer authentication token for `kiroku daemon --http`
@@ -477,6 +484,8 @@ fn main() -> Result<()> {
             agent_id,
             apply,
             http,
+            profile,
+            budget,
         } => {
             let aid = agent_id.as_deref().unwrap_or(&cfg.default_agent_id);
             let res = if let Some(http_target) = http {
@@ -485,9 +494,23 @@ fn main() -> Result<()> {
                 } else {
                     Some(http_target.as_str())
                 };
-                run_install_mcp_http(&cfg, &harness, aid, ov)?
+                run_install_mcp_http_with_options(
+                    &cfg,
+                    &harness,
+                    aid,
+                    ov,
+                    profile.as_deref(),
+                    budget,
+                )?
             } else {
-                run_install_mcp(&cfg, &harness, aid, apply)?
+                run_install_mcp_with_options(
+                    &cfg,
+                    &harness,
+                    aid,
+                    apply,
+                    profile.as_deref(),
+                    budget,
+                )?
             };
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
