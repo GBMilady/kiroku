@@ -11,5 +11,6 @@ pub mod http_mcp;
 pub mod integrity;
 pub mod mcp;
 pub mod models;
+pub mod reranker;
 pub mod setup;
 pub mod storage;

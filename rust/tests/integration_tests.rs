@@ -9138,3 +9138,561 @@ fn test_min_similarity_defaults_are_model_specific_and_configurable() {
     let doc = run_doctor(&cfg).unwrap();
     assert!((doc["embedder"]["min_similarity"].as_f64().unwrap() - 0.30).abs() < 1e-6);
 }
+
+/// Minimal in-test `/v1/rerank` mock on 127.0.0.1:0. `respond` maps the parsed request body to
+/// `(status, response_body, delay_ms)`. Returns the endpoint URL and the captured
+/// `(authorization_header, request_body)` pairs.
+#[allow(clippy::type_complexity)]
+fn spawn_rerank_mock<F>(
+    respond: F,
+) -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<Vec<(Option<String>, serde_json::Value)>>>,
+)
+where
+    F: Fn(&serde_json::Value) -> (u16, String, u64) + Send + 'static,
+{
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_bg = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut content_len = 0usize;
+            let mut auth: Option<String> = None;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let l = line.trim_end();
+                if l.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = l.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    } else if k.eq_ignore_ascii_case("authorization") {
+                        auth = Some(v.trim().to_string());
+                    }
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            let _ = reader.read_exact(&mut body);
+            let req: serde_json::Value =
+                serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+            seen_bg.lock().unwrap().push((auth, req.clone()));
+            let (status, resp, delay_ms) = respond(&req);
+            if delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            let reason = if status == 200 {
+                "OK"
+            } else {
+                "Internal Server Error"
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                resp.len()
+            );
+        }
+    });
+    (format!("http://{addr}/v1/rerank"), seen)
+}
+
+/// Opens a test store with the reranker enabled against `url` and seeds four group-visible
+/// "orchid" episodes (one with a long narrative, to check full-text documents & the char cap).
+fn make_rerank_store(dir: PathBuf, url: &str, timeout_secs: u64) -> ChronicleStore {
+    make_rerank_store_with_cap(dir, url, timeout_secs, 500)
+}
+
+fn make_rerank_store_with_cap(
+    dir: PathBuf,
+    url: &str,
+    timeout_secs: u64,
+    max_doc_chars: usize,
+) -> ChronicleStore {
+    let mut cfg = ChronicleConfig::for_test(dir);
+    cfg.reranker.enabled = true;
+    cfg.reranker.url = Some(url.to_string());
+    cfg.reranker.model = Some("bge-reranker-v2-m3".into());
+    cfg.reranker.api_key = Some("sekrit-rerank-key-123".into());
+    cfg.reranker.max_doc_chars = max_doc_chars;
+    cfg.reranker.timeout_secs = timeout_secs;
+    let store = ChronicleStore::open(cfg).expect("open store");
+    let long_tail = "petals and greenhouse humidity notes ".repeat(40);
+    for (title, narrative) in [
+        (
+            "Orchid repotting alpha",
+            "Orchid orchid orchid repotting session.".to_string(),
+        ),
+        (
+            "Orchid fertilizer bravo",
+            "Orchid fertilizer schedule.".to_string(),
+        ),
+        (
+            "Orchid lighting charlie",
+            "Lighting for the orchid shelf.".to_string(),
+        ),
+        (
+            "Greenhouse delta",
+            format!("An orchid mention. {long_tail}"),
+        ),
+    ] {
+        store
+            .record_episode(
+                title,
+                &narrative,
+                RecordEpisodeOpts {
+                    author_agent: Some("alpha"),
+                    visibility: "group",
+                    embed: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    store
+}
+
+fn rerank_search(
+    store: &ChronicleStore,
+    mode: &str,
+    limit: usize,
+) -> Vec<kiroku::models::SearchHit> {
+    store
+        .search(
+            "orchid",
+            SearchOpts {
+                scopes: Some(vec!["episodes".into()]),
+                mode,
+                limit,
+                caller_agent: Some("alpha"),
+                ..Default::default()
+            },
+        )
+        .expect("search must never fail because of the reranker")
+}
+
+#[test]
+fn test_reranker_reorders_with_cohere_and_tei_shapes_and_negative_logits() {
+    // 1. Cohere/Jina/llama-server shape, sorted desc: last RRF candidate scores highest.
+    let (url, seen) = spawn_rerank_mock(|req| {
+        let n = req["documents"].as_array().map(|a| a.len()).unwrap_or(0);
+        let mut results: Vec<_> = (0..n)
+            .map(|i| json!({"index": i, "relevance_score": i as f64}))
+            .collect();
+        results.reverse();
+        (200, json!({"results": results}).to_string(), 0)
+    });
+    let td = tempfile::tempdir().unwrap();
+    let store = make_rerank_store(td.path().join("cohere"), &url, 5);
+    let hits = rerank_search(&store, "hybrid", 2);
+
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1, "exactly one rerank call per search");
+    let (auth, body) = &calls[0];
+    assert_eq!(auth.as_deref(), Some("Bearer sekrit-rerank-key-123"));
+    assert_eq!(body["model"], "bge-reranker-v2-m3");
+    assert_eq!(body["query"], "orchid");
+    let docs: Vec<String> = body["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        docs.len(),
+        4,
+        "all candidates (beyond limit=2) are reranked"
+    );
+    assert_eq!(body["top_n"], 4);
+    assert!(docs.iter().all(|d| d.chars().count() <= 500));
+    let long_doc = docs
+        .iter()
+        .find(|d| d.starts_with("Greenhouse delta"))
+        .unwrap();
+    assert_eq!(
+        long_doc.chars().count(),
+        500,
+        "full text (not the 280-char snippet), capped at max_doc_chars"
+    );
+
+    assert_eq!(hits.len(), 2, "reranked list is cut to the limit");
+    assert!(
+        docs[3].starts_with(&hits[0].title),
+        "best rerank score first"
+    );
+    assert!(docs[2].starts_with(&hits[1].title));
+    for h in &hits {
+        assert_eq!(h.metadata["rerank"], "applied");
+        assert_eq!(h.metadata["rrf_score"], json!(h.score), "RRF score kept");
+    }
+    assert_eq!(hits[0].metadata["rerank_score"], json!(3.0));
+    assert_eq!(hits[1].metadata["rerank_score"], json!(2.0));
+
+    // 2. TEI shape (top-level array, unsorted) with raw negative logits, in semantic mode.
+    let (tei_url, tei_seen) = spawn_rerank_mock(|req| {
+        let n = req["documents"].as_array().map(|a| a.len()).unwrap_or(0);
+        let arr: Vec<_> = (0..n)
+            .map(|i| json!({"index": i, "score": -11.03 + 1.1 * i as f64}))
+            .collect();
+        (200, serde_json::Value::Array(arr).to_string(), 0)
+    });
+    let td2 = tempfile::tempdir().unwrap();
+    let tei_store = make_rerank_store(td2.path().join("tei"), &tei_url, 5);
+    let tei_hits = rerank_search(&tei_store, "semantic", 3);
+    let tei_docs = tei_seen.lock().unwrap()[0].1["documents"].clone();
+    let n = tei_docs.as_array().unwrap().len();
+    assert!(n >= 3);
+    assert_eq!(tei_hits.len(), 3);
+    assert!(
+        tei_docs[n - 1]
+            .as_str()
+            .unwrap()
+            .starts_with(&tei_hits[0].title)
+    );
+    let scores: Vec<f64> = tei_hits
+        .iter()
+        .map(|h| h.metadata["rerank_score"].as_f64().unwrap())
+        .collect();
+    assert!(
+        scores.iter().all(|s| *s < 0.0),
+        "raw logits are accepted: {scores:?}"
+    );
+    assert!(
+        scores.windows(2).all(|w| w[0] > w[1]),
+        "sorted by logit desc: {scores:?}"
+    );
+}
+
+#[test]
+fn test_reranker_error_or_timeout_falls_back_to_rrf_order() {
+    let (err_url, err_seen) = spawn_rerank_mock(|_| (500, r#"{"error":"boom"}"#.to_string(), 0));
+    let (slow_url, slow_seen) = spawn_rerank_mock(|_| (200, r#"{"results":[]}"#.to_string(), 3000));
+    let td = tempfile::tempdir().unwrap();
+    for (name, url, timeout) in [("err", &err_url, 5u64), ("slow", &slow_url, 1u64)] {
+        let store = make_rerank_store(td.path().join(name), url, timeout);
+        let hits = rerank_search(&store, "hybrid", 3);
+        assert_eq!(hits.len(), 3, "{name}: fallback still returns results");
+        for h in &hits {
+            assert_eq!(h.metadata["rerank"], "fallback", "{name}");
+            assert!(h.metadata.get("rerank_score").is_none(), "{name}");
+            assert_eq!(h.metadata["rrf_score"], json!(h.score), "{name}");
+        }
+        assert!(
+            hits.windows(2).all(|w| w[0].score >= w[1].score),
+            "{name}: fallback keeps RRF order"
+        );
+    }
+    assert_eq!(err_seen.lock().unwrap().len(), 1);
+    assert_eq!(slow_seen.lock().unwrap().len(), 1);
+
+    // Unreachable endpoint (closed port) also falls back instead of failing the search.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_url = format!("http://{}/v1/rerank", closed.local_addr().unwrap());
+    drop(closed);
+    let dead_store = make_rerank_store(td.path().join("dead"), &dead_url, 2);
+    let dead_hits = rerank_search(&dead_store, "hybrid", 2);
+    assert_eq!(dead_hits.len(), 2);
+    assert_eq!(dead_hits[0].metadata["rerank"], "fallback");
+}
+
+#[test]
+fn test_reranker_disabled_by_default_and_never_sees_private_items() {
+    // 1. Disabled by default: config defaults, and no rerank metadata on hits.
+    let td = tempfile::tempdir().unwrap();
+    let (cfg, store) = make_store(td.path().join("default"));
+    assert!(!cfg.reranker.enabled);
+    assert_eq!(cfg.reranker.backend, "http");
+    assert_eq!(cfg.reranker.candidates, 50);
+    assert_eq!(cfg.reranker.max_doc_chars, 1500);
+    assert_eq!(cfg.reranker.timeout_secs, 20);
+    store
+        .record_episode(
+            "Orchid baseline",
+            "Orchid care notes.",
+            RecordEpisodeOpts {
+                visibility: "group",
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let hits = store
+        .search(
+            "orchid",
+            SearchOpts {
+                mode: "hybrid",
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].metadata.get("rerank").is_none());
+    assert!(hits[0].metadata.get("rrf_score").is_none());
+    let doc = run_doctor(&cfg).unwrap();
+    assert_eq!(doc["reranker"]["enabled"], false);
+    assert!(doc["reranker"]["reachable"].is_null());
+
+    // 2. `[reranker]` in config.toml is parsed (defaults fill omitted keys).
+    let cfg_dir = td.path().join("from_toml");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::write(
+        cfg_dir.join("config.toml"),
+        "[reranker]\nenabled = true\nurl = \"http://127.0.0.1:9/v1/rerank\"\nmodel = \"bge-reranker-v2-m3\"\ncandidates = 30\n",
+    )
+    .unwrap();
+    let parsed = ChronicleConfig::from_env(Some(cfg_dir), Some("alpha"));
+    assert!(parsed.reranker.enabled);
+    assert_eq!(parsed.reranker.candidates, 30);
+    assert_eq!(parsed.reranker.max_doc_chars, 1500);
+    assert_eq!(parsed.reranker.timeout_secs, 20);
+
+    // 3. Privacy: beta's private episode is never sent to the reranker on alpha's search.
+    let (url, seen) = spawn_rerank_mock(|req| {
+        let n = req["documents"].as_array().map(|a| a.len()).unwrap_or(0);
+        let results: Vec<_> = (0..n)
+            .map(|i| json!({"index": i, "relevance_score": 1.0}))
+            .collect();
+        (200, json!({"results": results}).to_string(), 0)
+    });
+    let store = make_rerank_store(td.path().join("privacy"), &url, 5);
+    store
+        .record_episode(
+            "Orchid beta secret",
+            "Orchid zebra-private-canary-77 for beta only.",
+            RecordEpisodeOpts {
+                author_agent: Some("beta"),
+                visibility: "private",
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let alpha_hits = rerank_search(&store, "hybrid", 10);
+    assert!(!alpha_hits.is_empty());
+    assert!(alpha_hits.iter().all(|h| h.title != "Orchid beta secret"));
+    {
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let sent = calls[0].1["documents"].to_string();
+        assert!(
+            !sent.contains("zebra-private-canary-77"),
+            "private items must never leave the box via the reranker"
+        );
+    }
+    let beta_hits = store
+        .search(
+            "orchid",
+            SearchOpts {
+                scopes: Some(vec!["episodes".into()]),
+                mode: "hybrid",
+                limit: 10,
+                caller_agent: Some("beta"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(beta_hits.iter().any(|h| h.title == "Orchid beta secret"));
+    let calls = seen.lock().unwrap();
+    assert!(
+        calls[1].1["documents"]
+            .to_string()
+            .contains("zebra-private-canary-77"),
+        "the author's own search may rerank their private item"
+    );
+}
+
+#[test]
+fn test_reranker_doctor_reports_config_and_reachability_without_key() {
+    let (url, _seen) = spawn_rerank_mock(|_| {
+        (
+            200,
+            r#"{"results":[{"index":0,"relevance_score":-7.75}]}"#.to_string(),
+            0,
+        )
+    });
+    let td = tempfile::tempdir().unwrap();
+    let mut cfg = ChronicleConfig::for_test(td.path().join("doc"));
+    cfg.reranker.enabled = true;
+    cfg.reranker.url = Some(url.clone());
+    cfg.reranker.model = Some("bge-reranker-v2-m3".into());
+    cfg.reranker.api_key = Some("sekrit-rerank-key-123".into());
+    let doc = run_doctor(&cfg).unwrap();
+    let rr = &doc["reranker"];
+    assert_eq!(rr["enabled"], true);
+    assert_eq!(rr["url"], url.as_str());
+    assert_eq!(rr["model"], "bge-reranker-v2-m3");
+    assert_eq!(rr["api_key_configured"], true);
+    assert_eq!(rr["reachable"], true);
+    assert!(
+        !doc.to_string().contains("sekrit-rerank-key-123"),
+        "doctor must never print the reranker key"
+    );
+
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    cfg.reranker.url = Some(format!("http://{}/v1/rerank", closed.local_addr().unwrap()));
+    drop(closed);
+    let doc2 = run_doctor(&cfg).unwrap();
+    assert_eq!(doc2["reranker"]["reachable"], false);
+    assert!(doc2["warnings"].as_array().unwrap().iter().any(|w| {
+        w.as_str()
+            .unwrap_or("")
+            .contains("Reranker is enabled but unreachable")
+    }));
+}
+
+fn rerank_docs(call: &(Option<String>, serde_json::Value)) -> Vec<String> {
+    call.1["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d.as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn test_reranker_retries_too_large_input_with_halved_documents() {
+    // Mimics llama.cpp behind LiteLLM: any document over 600 chars fails the whole batch.
+    let (url, seen) = spawn_rerank_mock(|req| {
+        let docs = req["documents"].as_array().cloned().unwrap_or_default();
+        if docs
+            .iter()
+            .any(|d| d.as_str().unwrap_or("").chars().count() > 600)
+        {
+            return (
+                500,
+                r#"{"error":{"message":"input (2110 tokens) is too large to process. increase the physical batch size"}}"#
+                    .to_string(),
+                0,
+            );
+        }
+        let results: Vec<_> = (0..docs.len())
+            .map(|i| json!({"index": i, "relevance_score": i as f64}))
+            .collect();
+        (200, json!({"results": results}).to_string(), 0)
+    });
+    let td = tempfile::tempdir().unwrap();
+    let store = make_rerank_store_with_cap(td.path().join("retry"), &url, 5, 1500);
+    let hits = rerank_search(&store, "hybrid", 3);
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 3, "1500 -> 750 -> 375 chars");
+    let longest = |c: &(Option<String>, serde_json::Value)| {
+        rerank_docs(c)
+            .iter()
+            .map(|d| d.chars().count())
+            .max()
+            .unwrap()
+    };
+    assert_eq!(longest(&calls[0]), 1500);
+    assert!(longest(&calls[1]) <= 750);
+    assert!(longest(&calls[2]) <= 375);
+    assert!(
+        rerank_docs(&calls[2])
+            .iter()
+            .any(|d| d.starts_with("Greenhouse delta")),
+        "header kept at the front of cut documents"
+    );
+    assert_eq!(hits.len(), 3);
+    assert!(hits.iter().all(|h| h.metadata["rerank"] == "applied"));
+
+    // Still too large at the 256-char floor -> RRF fallback, search still succeeds.
+    let (url2, seen2) =
+        spawn_rerank_mock(|_| (413, r#"{"error":"Payload Too Large"}"#.to_string(), 0));
+    let store2 = make_rerank_store_with_cap(td.path().join("floor"), &url2, 5, 1500);
+    let hits2 = rerank_search(&store2, "hybrid", 3);
+    let calls2 = seen2.lock().unwrap().clone();
+    assert_eq!(calls2.len(), 4, "1500 -> 750 -> 375 -> 256, then give up");
+    assert!(
+        rerank_docs(&calls2[3])
+            .iter()
+            .all(|d| d.chars().count() <= 256)
+    );
+    assert_eq!(hits2.len(), 3);
+    assert!(hits2.iter().all(|h| h.metadata["rerank"] == "fallback"));
+}
+
+#[test]
+fn test_reranker_sends_query_relevant_window_of_long_documents() {
+    // The mock only rewards documents that contain the passage at the END of a long item.
+    let (url, seen) = spawn_rerank_mock(|req| {
+        let docs = req["documents"].as_array().cloned().unwrap_or_default();
+        let results: Vec<_> = docs
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                let s = if d.as_str().unwrap_or("").contains("needle-passage-zx9") {
+                    5.0
+                } else {
+                    -5.0
+                };
+                json!({"index": i, "relevance_score": s})
+            })
+            .collect();
+        (200, json!({"results": results}).to_string(), 0)
+    });
+    let td = tempfile::tempdir().unwrap();
+    let store = make_rerank_store_with_cap(td.path().join("window"), &url, 5, 1500);
+    let narrative = format!(
+        "{}The orchid bloom ratio needle-passage-zx9 was measured at dusk.",
+        "Filler lorem ipsum text block. ".repeat(165)
+    );
+    assert!(narrative.chars().count() > 5000);
+    store
+        .record_episode(
+            "Archive dump",
+            &narrative,
+            RecordEpisodeOpts {
+                author_agent: Some("alpha"),
+                visibility: "group",
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let hits = rerank_search(&store, "hybrid", 3);
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    let docs = rerank_docs(&calls[0]);
+    let archive = docs
+        .iter()
+        .find(|d| d.starts_with("Archive dump\n\n"))
+        .expect("title stays at the front of the window");
+    assert!(archive.chars().count() <= 1500);
+    assert!(
+        archive.contains("needle-passage-zx9"),
+        "window must cover the query match deep in the text"
+    );
+    assert_eq!(hits[0].title, "Archive dump");
+    assert_eq!(hits[0].metadata["rerank_score"], json!(5.0));
+
+    // CJK: character bigrams find a Japanese needle near the end of a 5000+ char turn.
+    use kiroku::reranker::{build_document, query_terms, select_window};
+    let body = format!(
+        "{}東京タワーの夜景がきれいでした。",
+        "あいうえお".repeat(1010)
+    );
+    let terms = query_terms("東京タワーの夜景");
+    assert!(terms.contains("東京") && terms.contains("夜景"));
+    let w = select_window(&body, &terms, 1500);
+    assert_eq!(w.chars().count(), 1500);
+    assert!(w.contains("東京タワーの夜景"), "CJK needle window");
+    let doc = build_document("[user] 旅行メモ", &body, &terms, 1500);
+    assert!(doc.starts_with("[user] 旅行メモ\n\n"));
+    assert!(doc.contains("東京タワーの夜景") && doc.chars().count() <= 1500);
+
+    // No overlap -> start of the text; short text is sent whole.
+    let none = select_window(&body, &query_terms("unrelated words"), 100);
+    assert!(none.starts_with("あいうえお"));
+    assert_eq!(select_window("short body", &terms, 100), "short body");
+    let mixed = query_terms("Rust orchid 東京");
+    assert!(mixed.contains("rust") && mixed.contains("orchid") && mixed.contains("東京"));
+}
