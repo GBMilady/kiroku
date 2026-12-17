@@ -10222,7 +10222,7 @@ fn test_codex_rollout_input_output_text_turn_context_model_and_injected_context(
 
     let mut cfg = ChronicleConfig::for_test(td.path().join("data"));
     cfg.codex_sessions_dir = sessions.clone();
-    let turns = extract_codex_transcripts(&cfg, None, None);
+    let turns = extract_codex_transcripts(&cfg, false, None, None);
 
     let summary: Vec<(&str, &str, &str)> = turns
         .iter()
@@ -10308,7 +10308,7 @@ fn test_codex_plain_text_blocks_and_session_meta_model_fallback() {
 
     let mut cfg = ChronicleConfig::for_test(td.path().join("data"));
     cfg.codex_sessions_dir = sessions;
-    let turns = extract_codex_transcripts(&cfg, None, None);
+    let turns = extract_codex_transcripts(&cfg, false, None, None);
     let summary: Vec<(&str, &str, &str, &str)> = turns
         .iter()
         .map(|t| {
@@ -10328,6 +10328,277 @@ fn test_codex_plain_text_blocks_and_session_meta_model_fallback() {
             ("cx:bare-1", "user", "hello", "codex"),
             ("cx:bare-1", "assistant", "Hi there.", "codex"),
         ]
+    );
+}
+
+#[test]
+fn test_codex_subagent_rollouts_gated_by_include_subagents() {
+    let td = tempfile::tempdir().unwrap();
+    let sessions = td.path().join("codex-sessions");
+    fs::create_dir_all(&sessions).unwrap();
+
+    let write_rollout = |id: &str, ts: &str, source: serde_json::Value, text: &str| {
+        let mut r = String::new();
+        r += &codex_line(
+            ts,
+            "session_meta",
+            json!({"id": id, "cwd": "/Users/x/proj", "source": source}),
+        );
+        r += &codex_line(
+            ts,
+            "turn_context",
+            json!({"cwd": "/Users/x/proj", "model": "gpt-5.4"}),
+        );
+        r += &codex_line(
+            ts,
+            "response_item",
+            codex_msg("user", json!([{"type": "input_text", "text": text}])),
+        );
+        r += &codex_line(
+            ts,
+            "response_item",
+            codex_msg(
+                "assistant",
+                json!([{"type": "output_text", "text": format!("done: {text}")}]),
+            ),
+        );
+        fs::write(sessions.join(format!("rollout-{id}.jsonl")), r).unwrap();
+    };
+    write_rollout(
+        "parent-1",
+        "2026-04-01T10:00:00Z",
+        json!("cli"),
+        "refactor the parser",
+    );
+    write_rollout(
+        "review-1",
+        "2026-04-01T10:01:00Z",
+        json!({"subagent": "review"}),
+        "review the parser diff",
+    );
+    write_rollout(
+        "spawn-1",
+        "2026-04-01T10:02:00Z",
+        json!({"subagent": {"thread_spawn": {
+            "parent_thread_id": "parent-1", "depth": 1, "agent_path": null,
+            "agent_nickname": "Archimedes", "agent_role": "explorer"
+        }}}),
+        "explore the tokenizer",
+    );
+
+    let mut cfg = ChronicleConfig::for_test(td.path().join("data"));
+    cfg.codex_sessions_dir = sessions;
+
+    let without = extract_codex_transcripts(&cfg, false, None, None);
+    let cids: Vec<&str> = without.iter().map(|t| t.conversation_id.as_str()).collect();
+    assert_eq!(cids, vec!["cx:parent-1", "cx:parent-1"]);
+    for t in &without {
+        assert!(!t.is_subagent);
+        assert_eq!(t.thread_kind, "direct");
+    }
+
+    let with = extract_codex_transcripts(&cfg, true, None, None);
+    let summary: Vec<(&str, bool, &str)> = with
+        .iter()
+        .map(|t| {
+            (
+                t.conversation_id.as_str(),
+                t.is_subagent,
+                t.thread_kind.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("cx:parent-1", false, "direct"),
+            ("cx:parent-1", false, "direct"),
+            ("cx:review-1", true, "subagent"),
+            ("cx:review-1", true, "subagent"),
+            ("cx:spawn-1", true, "subagent"),
+            ("cx:spawn-1", true, "subagent"),
+        ]
+    );
+    assert_eq!(with[4].thread_title, "explore the tokenizer");
+
+    // The all-harness pass forwards include_subagents to the Codex extractor.
+    assert_eq!(
+        extract_all_harnesses_with_known(&cfg, false, None, None, None).counts["codex"],
+        2
+    );
+    assert_eq!(
+        extract_all_harnesses_with_known(&cfg, true, None, None, None).counts["codex"],
+        6
+    );
+}
+
+#[test]
+fn test_codex_injected_wrapper_blocks_dropped_but_typed_mentions_kept() {
+    let td = tempfile::tempdir().unwrap();
+    let sessions = td.path().join("codex-sessions");
+    fs::create_dir_all(&sessions).unwrap();
+
+    let wrappers = [
+        "<turn_aborted>\nThe user interrupted the previous turn on purpose.\n</turn_aborted>",
+        "<subagent_notification>\n{\"agent_path\":\"019d\",\"status\":{\"completed\":\"Implemented Task 1\"}}\n</subagent_notification>",
+        "<recommended_plugins>\nHere is a list of plugins that are available but not installed.\n- Slack (slack@openai-curated-remote)\n</recommended_plugins>",
+        "<user_action>\n  <context>User initiated a review task.</context>\n  <action>review</action>\n  <results>\n  No actionable issues.\n  </results>\n  </user_action>",
+    ];
+    let typed = [
+        "why did I get a turn_aborted marker earlier? typedmarkerone",
+        "<subagent_notification> blocks keep showing up typedmarkertwo",
+        "please strip <recommended_plugins> from the log typedmarkerthree",
+        "typedmarkerfour: what is </user_action> for",
+    ];
+
+    let mut r = String::new();
+    r += &codex_line(
+        "2026-04-02T10:00:00Z",
+        "session_meta",
+        json!({"id": "wrap-1", "cwd": "/Users/x/proj", "source": "cli"}),
+    );
+    r += &codex_line(
+        "2026-04-02T10:00:00Z",
+        "turn_context",
+        json!({"model": "gpt-5.4"}),
+    );
+    let mut ts_n = 1;
+    for (wrapper, typed_text) in wrappers.iter().zip(typed.iter()) {
+        // A message made only of the wrapper produces no user turn at all.
+        r += &codex_line(
+            &format!("2026-04-02T10:00:{ts_n:02}Z"),
+            "response_item",
+            codex_msg("user", json!([{"type": "input_text", "text": wrapper}])),
+        );
+        // A wrapper block alongside typed text: only the typed text survives.
+        r += &codex_line(
+            &format!("2026-04-02T10:00:{:02}Z", ts_n + 1),
+            "response_item",
+            codex_msg(
+                "user",
+                json!([
+                    {"type": "input_text", "text": wrapper},
+                    {"type": "input_text", "text": typed_text}
+                ]),
+            ),
+        );
+        r += &codex_line(
+            &format!("2026-04-02T10:00:{:02}Z", ts_n + 2),
+            "response_item",
+            codex_msg(
+                "assistant",
+                json!([{"type": "output_text", "text": "Acknowledged."}]),
+            ),
+        );
+        ts_n += 3;
+    }
+    fs::write(sessions.join("rollout-wrap-1.jsonl"), r).unwrap();
+
+    let mut cfg = ChronicleConfig::for_test(td.path().join("data"));
+    cfg.codex_sessions_dir = sessions;
+    let turns = extract_codex_transcripts(&cfg, false, None, None);
+    let users: Vec<&str> = turns
+        .iter()
+        .filter(|t| t.role == "user")
+        .map(|t| t.content.as_str())
+        .collect();
+    assert_eq!(users.len(), 4, "one user turn per typed message: {users:?}");
+    for (content, marker) in users.iter().zip([
+        "typedmarkerone",
+        "typedmarkertwo",
+        "typedmarkerthree",
+        "typedmarkerfour",
+    ]) {
+        assert!(content.contains(marker), "{content:?} lost {marker}");
+        for leaked in [
+            "interrupted the previous turn",
+            "Implemented Task 1",
+            "available but not installed",
+            "User initiated a review task",
+        ] {
+            assert!(!content.contains(leaked), "{content:?} kept {leaked:?}");
+        }
+    }
+}
+
+#[test]
+fn test_codex_messages_before_first_turn_context_use_its_model() {
+    let td = tempfile::tempdir().unwrap();
+    let sessions = td.path().join("codex-sessions");
+    fs::create_dir_all(&sessions).unwrap();
+
+    let mut r = String::new();
+    r += &codex_line(
+        "2026-04-03T10:00:00Z",
+        "session_meta",
+        json!({"id": "early-1", "cwd": "/Users/x/proj", "source": "exec", "model": "meta-model"}),
+    );
+    r += &codex_line(
+        "2026-04-03T10:00:01Z",
+        "response_item",
+        codex_msg(
+            "user",
+            json!([{"type": "input_text", "text": "run the benchmarks"}]),
+        ),
+    );
+    r += &codex_line(
+        "2026-04-03T10:00:02Z",
+        "response_item",
+        codex_msg(
+            "assistant",
+            json!([{"type": "output_text", "text": "Starting the benchmarks."}]),
+        ),
+    );
+    r += &codex_line(
+        "2026-04-03T10:00:03Z",
+        "turn_context",
+        json!({"model": "gpt-5.5"}),
+    );
+    r += &codex_line(
+        "2026-04-03T10:00:04Z",
+        "response_item",
+        codex_msg(
+            "assistant",
+            json!([{"type": "output_text", "text": "Benchmarks finished."}]),
+        ),
+    );
+    r += &codex_line(
+        "2026-04-03T10:00:05Z",
+        "turn_context",
+        json!({"model": "gpt-5.5-mini"}),
+    );
+    r += &codex_line(
+        "2026-04-03T10:00:06Z",
+        "response_item",
+        codex_msg("user", json!([{"type": "input_text", "text": "summarize"}])),
+    );
+    r += &codex_line(
+        "2026-04-03T10:00:07Z",
+        "response_item",
+        codex_msg(
+            "assistant",
+            json!([{"type": "output_text", "text": "All green."}]),
+        ),
+    );
+    fs::write(sessions.join("rollout-early-1.jsonl"), r).unwrap();
+
+    let mut cfg = ChronicleConfig::for_test(td.path().join("data"));
+    cfg.codex_sessions_dir = sessions;
+    let turns = extract_codex_transcripts(&cfg, false, None, None);
+    let summary: Vec<(&str, &str)> = turns
+        .iter()
+        .map(|t| (t.content.as_str(), t.model_name.as_str()))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("run the benchmarks", "gpt-5.5"),
+            ("Starting the benchmarks.", "gpt-5.5"),
+            ("Benchmarks finished.", "gpt-5.5"),
+            ("summarize", "gpt-5.5-mini"),
+            ("All green.", "gpt-5.5-mini"),
+        ],
+        "pre-turn_context messages take the first turn_context model, not session_meta"
     );
 }
 
