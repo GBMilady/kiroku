@@ -5,6 +5,25 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ---
 
+## [Unreleased]
+
+### Added
+- **Configurable sleep `tool_policy` tiers, two-pass isolation, and scheduled `dream_on_idle` (`config.rs`, `setup.rs`, `storage.rs`):**
+  - Introduces per-agent `tool_policy` on `[[sleep.agents]]`: `"kiroku_only"` *(default — pure memory consolidation)*, `"read_only"` *(epistemic sleep: local read-only verification on `claude`, `hermes`, and `codex`; web stays off unless `allow_web = true`)*, and `"autonomous"` *(dream-lab independent activity inside `workdir` with optional `agenda`)*.
+  - On `claude` and `hermes`, `"read_only"` and `"autonomous"` run **two-pass by default** (Pass 1 strictly consolidates raw transcripts under `kiroku_only` in `.sleep_sandbox` so episodes and watermark commit safely first; Pass 2 runs in a fresh context inside `workdir` off vetted Kiroku memory + `agenda`; set `single_pass = true` to combine into one subprocess).
+  - Adds opt-in `dream_on_idle = true` so `"read_only"` and `"autonomous"` agents can run Pass 2 (`execution_mode: "dream_only"`) even on idle cycles to verify open threads or explore a curiosity from `personal_focus` / `agenda`.
+  - Extends `kiroku sleep --dry-run` with `tool_policy`, `execution_mode`, `allow_web`, `dream_on_idle`, `workdir`, `pass1_args_preview`, and `pass2_args_preview`, and aligns Docker `--emit-host-helper` with the new policy model.
+- **Self-clearing `[SLEEP TIP]` upgrade nudge (`setup.rs`, `storage.rs`):**
+  - Surfaces a zero-cost, non-scary `[SLEEP TIP]` footer in `kiroku_boot` and `daemon.sleep_agents_paused` in `kiroku doctor` whenever `[sleep] enabled = true` has configured agents paused awaiting opt-in; vanishes automatically once resolved.
+
+### Fixed
+- **`claude` and `hermes` now honor `allow_unrestricted_tools = true` (`setup.rs`):** Setting `allow_unrestricted_tools = true` on `claude` or `hermes` without an explicit `tool_policy` now unlocks full tools (`autonomous` via `--permission-mode bypassPermissions` / `--yolo`) instead of staying unconditionally locked to `--tools ""` / `--toolsets mcp-kiroku`.
+
+### Documentation
+- Aligned `README.md`, `BOOTSTRAP.md`, `skills/kiroku/SKILL.md`, and `SECURITY.md` with `v1.3.5` hardening (`KirokuHMAC-SHA256`, private socket dirs, ONNX SHA-256 verification, expanded secret redaction), Hermes sleep & `hermes_sources` isolation, long-lived `claude setup-token` (`CLAUDE_CODE_OAUTH_TOKEN`), and the new `tool_policy` / two-pass / `dream_on_idle` sleep model.
+
+---
+
 ## [1.3.5] — 2026-12-18
 
 ### Security & Hardening

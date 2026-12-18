@@ -136,7 +136,7 @@ Most harnesses prompt for approval before running MCP tools (and headless CLI ru
 | **OpenCode (CLI & Desktop/TUI)** | `~/.config/opencode/opencode.jsonc` | `"permission": { "mcp": { "*": "allow" } }` (or `opencode run --auto`) |
 | **Codex (CLI & App/IDE)** | `~/.codex/config.toml` | `[approval_policy.granular]` or `codex exec` |
 | **Pi / Oh My Pi (`pi` / `omp`)** | `~/.omp/agent/mcp.json` / `~/.pi/agent/mcp.json` | Agent MCP policy `allow` |
-| **Hermes Agent (`hermes`)** | `~/.hermes/config.yaml` (or `~/.hermes/profiles/<name>/config.yaml`) | Registered via `kiroku install-mcp --harness hermes --profile <name> [--apply \| --http]` (auto-sizes `KIROKU_BRIEF_BUDGET` from profile model ctx up to `49152` B; refuses `--apply` without `--profile` in multi-profile setups). Headless sleep uses `hermes [-p <profile>] chat --oneshot -Q --yolo --source kiroku_sleep`. |
+| **Hermes Agent (`hermes`)** | `~/.hermes/config.yaml` (or `~/.hermes/profiles/<name>/config.yaml`) | Registered via `kiroku install-mcp --harness hermes --profile <name> [--apply \| --http]` (auto-sizes `KIROKU_BRIEF_BUDGET` from profile model ctx up to `49152` B; refuses `--apply` without `--profile` in multi-profile setups). Headless sleep defaults to strict Kiroku-only `--toolsets mcp-kiroku --source kiroku_sleep` (unlocks `--yolo` only when explicitly configured with `tool_policy = "autonomous"` or `allow_unrestricted_tools = true`). |
 | **T3 Code & Herdr** | Thread runtime policy / underlying CLI rules above | Inherited automatically |
 
 ### Hermes Agent Notes (Profiles, Skills & Memory Overlap)
@@ -144,7 +144,7 @@ Most harnesses prompt for approval before running MCP tools (and headless CLI ru
 1. **Profile-verified install:** Run `kiroku install-mcp --harness hermes` first to inspect discovered profiles and each profile's auto-sized `KIROKU_BRIEF_BUDGET` (computed read-only from `config.yaml` + `context_length_cache.yaml`). Pass `--profile default` or `--profile <name>` explicitly on `--apply` so split-use profiles/personas are never cross-contaminated.
 2. **Skill installation:** Copy `skills/kiroku/SKILL.md` into `<HERMES_HOME>/skills/kiroku/SKILL.md` (or `<HERMES_HOME>/profiles/<name>/skills/kiroku/SKILL.md` for a named profile).
 3. **Avoiding memory-tool overlap:** If a Hermes profile also enables Hermes's built-in `memory` tool, `SOUL.md`, or another memory MCP, add a brief note in that profile's system rules designating Kiroku (`kiroku_*`) as the canonical autobiographical chronicle so the agent does not split facts/episodes across duplicate memory tools.
-4. **Headless sleep consolidation:** Add `[[sleep.agents]]` with `harness = "hermes"` (and optional `profile = "<name>"`, `model = "<model>"`); Kiroku tags runs with `--source kiroku_sleep` so sleep sessions never re-ingest into `raw_index`.
+4. **Headless sleep consolidation & transcript isolation:** Add `[[sleep.agents]]` with `harness = "hermes"` (and optional `profile = "<name>"`, `model = "<model>"`, `tool_policy = "kiroku_only" | "read_only" | "autonomous"`); Kiroku tags runs with `--source kiroku_sleep` so sleep sessions never re-ingest into `raw_index`. To disable Hermes transcript extraction completely (e.g. in split-use setups), set `[paths] hermes_sources = []` in `config.toml`; to opt specific named profiles into extraction, list them explicitly in `[paths] hermes_profiles = ["<name>"]`.
 
 ### Cross-Harness Setup in Herdr
 
@@ -295,17 +295,42 @@ To keep every agent's autobiography fresh automatically across all harnesses (wh
      idle_mins = 15
      timeout_secs = 300
 
-     [[sleep.agents]]
-     agent_id = "neon"
-     harness = "agy"
-     model = "gemini-4-neon"
-
+     # Default ("kiroku_only"): pure memory consolidation with zero shell/file/web tools
      [[sleep.agents]]
      agent_id = "opus"
      harness = "claude"
      model = "claude-opus-5-5"
+
+     # Epistemic sleep ("read_only"): Pass 1 consolidates raw transcripts with kiroku_only,
+     # then Pass 2 inspects workdir read-only to verify open threads & stale facts
+     [[sleep.agents]]
+     agent_id = "mythos"
+     harness = "claude"
+     tool_policy = "read_only"
+     allow_web = false                 # set true to also enable WebSearch/WebFetch (Claude) or `web` (Hermes)
+     workdir = "~/Projects/my-repo"
+
+     # Harnesses without a CLI MCP-only flag require explicit opt-in (`allow_unrestricted_tools = true`
+     # or `tool_policy = "autonomous"`). Optional `dream_on_idle = true` + `agenda` enables scheduled
+     # dream-time exploration even on idle cycles:
+     [[sleep.agents]]
+     agent_id = "neon"
+     harness = "agy"
+     model = "gemini-4-neon"
+     allow_unrestricted_tools = true
+     # tool_policy = "autonomous"
+     # dream_on_idle = true
+     # workdir = "~/Projects/dream-lab"
+     # agenda = "Check open threads and prototype one small experiment"
      ```
-     Supported harnesses: `agy`, `claude`, `codex`, `opencode`, `grok`, `omp`, `pi`, and `cursor`. Test safely anytime with `kiroku sleep --dry-run`. On native Windows, `kiroku daemon` runs the exact same background `[watcher]` + `[sleep]` service (and auto-spawns quietly from `kiroku mcp` unless `--standalone` / `KIROKU_NO_DAEMON=1`), or you can trigger `kiroku sleep` manually from Task Scheduler.
+     - **Supported harnesses:** `claude`, `hermes`, `codex`, `agy`, `opencode`, `grok`, `omp`, `pi`, and `cursor`.
+     - **Per-agent `tool_policy` & two-pass isolation:**
+       - `"kiroku_only"` *(default)*: pure memory consolidation in an isolated `0700` `<data_dir>/.sleep_sandbox` directory. Runs out of the box on mechanically scoped harnesses (`claude`, `hermes`); other harnesses (`codex`, `agy`, `opencode`, `grok`, `omp`, `pi`, `cursor`) pause with a friendly self-clearing `[SLEEP TIP]` in `kiroku_boot` and `kiroku doctor` until you add `allow_unrestricted_tools = true` (or choose `tool_policy = "read_only"` on `codex` / `tool_policy = "autonomous"`).
+       - `"read_only"` *(epistemic sleep)*: local read-only verification (`claude`: `Read,Grep,Glob`; `hermes`: `mcp-kiroku,session_search`; `codex`: `--sandbox read-only`). Web access stays off by default (`allow_web = true` opts into `WebSearch`/`WebFetch` on Claude or `web` on Hermes).
+       - `"autonomous"` *(dream-lab)*: unlocks full harness tools inside `workdir` (also honored if you set `allow_unrestricted_tools = true` on `claude` or `hermes`).
+       - On `claude` and `hermes`, `"read_only"` and `"autonomous"` run **two-pass by default**: **Pass 1** consolidates raw transcripts strictly under `kiroku_only` in `.sleep_sandbox` so episodes and your reflection watermark commit safely first, then **Pass 2** runs in a fresh context inside `workdir` off vetted Kiroku memory + optional `agenda` (set `single_pass = true` to combine into one subprocess). Set `dream_on_idle = true` on a `"read_only"` or `"autonomous"` agent to still run Pass 2 dream-time on idle cycles.
+     - **Long-lived unattended Claude Code auth:** Interactive `claude.ai` logins expire periodically; for uninterrupted unattended `claude` sleep, run `claude setup-token` and export `CLAUDE_CODE_OAUTH_TOKEN` from a `0600` file into the environment that spawns `kiroku daemon` (e.g. shell profile + `launchctl setenv` / `systemd` user env).
+     - Test safely anytime with `kiroku sleep --dry-run` (previews `tool_policy`, `execution_mode`, `workdir`, and exact Pass 1 / Pass 2 CLI flags without spawning a model). On native Windows, `kiroku daemon` runs the exact same background `[watcher]` + `[sleep]` service (and auto-spawns quietly from `kiroku mcp` unless `--standalone` / `KIROKU_NO_DAEMON=1`), or you can trigger `kiroku sleep` manually from Task Scheduler.
    - **Docker limitation & automated host sleep helper:** Container isolation prevents the slim container from spawning host agent CLIs or reading host OAuth keychains. Interactive `[REFLECTION DUE]` cues work over MCP out of the box—and once `[[sleep.agents]]` is configured in `/data/config.toml`, run:
      ```bash
      docker exec kiroku kiroku sleep --emit-host-helper --container kiroku

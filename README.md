@@ -242,7 +242,7 @@ Because Kiroku keys memory by **agent identity** rather than orchestrator, every
 
 ## Platforms: macOS, Linux, Docker & Windows
 
-- **macOS & Linux (Native — Recommended):** Prebuilt releases for macOS (Apple Silicon & Intel) and Linux (x86_64 & ARM64). Full shared Unix-socket daemon (`0600` socket, automatic `/tmp/kiroku-*.sock` fallback for long paths, lifetime `flock` single-daemon guarantee, automatic ONNX Runtime setup).
+- **macOS & Linux (Native — Recommended):** Prebuilt releases for macOS (Apple Silicon & Intel) and Linux (x86_64 & ARM64). Full shared Unix-socket daemon (`0600` socket, symlink-safe `0700` `$XDG_RUNTIME_DIR/kiroku/` or `/tmp/kiroku-<uid>/` fallback for long paths with kernel peer-UID verification, lifetime `flock` single-daemon guarantee, SHA-256 verified ONNX Runtime setup).
 - **Docker:** Start the shared daemon container with a persistent `/data` volume:
   ```bash
   docker compose up -d --build
@@ -276,7 +276,7 @@ Because Kiroku keys memory by **agent identity** rather than orchestrator, every
   # Generate native Streamable HTTP configs + universal `kiroku mcp --remote` stdio-bridge configs:
   kiroku install-mcp --http http://100.x.y.z:47717/mcp --agent-id opus
   ```
-  *(Mandatory constant-time Bearer auth on every `/mcp` call, strict `Origin` rejection against localhost CSRF, and strict loopback `Host` validation against DNS rebinding.)*
+  *(Zero-token-on-wire `KirokuHMAC-SHA256` mutual request+response auth for `kiroku mcp --remote` & Windows daemon shims, constant-time Bearer auth for external Streamable HTTP clients, non-loopback cleartext HTTP refusal unless `--allow-insecure-http`, strict `Origin` rejection against localhost CSRF, and strict loopback `Host` validation against DNS rebinding.)*
 
 ---
 
@@ -313,9 +313,9 @@ Because Kiroku keys memory by **agent identity** rather than orchestrator, every
 - **`[boot]`**: inline brief soft budget (`brief_budget_bytes = 8192` default, clamped `2048..49152`; override per harness via `KIROKU_BRIEF_BUDGET` — `8192` for Antigravity & Codex's measured `10 KiB` cliff, `16384` for Claude Code / OpenCode / Grok Build / Cursor / Pi, and up to `49152` on high-cap harnesses like Hermes Agent; `>= 12288` scales to `6/4/4/16`, `>= 32768` scales to `8/6/6/24`)
 - **`[search]`**: optional mild recency weighting (`pinned` and `self_model` episodes are exempt from decay)
 - **`[watcher]`**: background incremental transcript indexing (`enabled = true`, `interval_secs = 120` down to `10s`, `embed_new_turns = true`)
-- **`[sleep]`**: native unattended first-person sleep consolidation (`enabled`, `interval_hours`, `idle_mins`, `timeout_secs`, `[[sleep.agents]]`)
+- **`[sleep]`**: native unattended first-person sleep consolidation (`enabled`, `interval_hours`, `idle_mins`, `timeout_secs`, `[[sleep.agents]]` with per-agent `tool_policy` (`"kiroku_only"` | `"read_only"` | `"autonomous"`), `allow_web`, `single_pass`, `dream_on_idle`, `workdir`, `agenda`, `allow_unrestricted_tools`)
 - **`[updates]`**: passive 24h cached GitHub Releases check (never blocks MCP calls; disable via `KIROKU_NO_UPDATE_CHECK=1`)
-- **`[paths]`**: optional overrides or extra transcript directories (`t3_userdata_dir`, `antigravity_dirs`, `claude_projects_dir`, `opencode_db_path`, `hermes_state_db`, `hermes_sources` (default `["local", "cli", "tui", "gui", "desktop", "oneshot", "subagent"]`; `cron` and Hermes-bridged chat platforms stay out unless listed; set `hermes_sources = []` to disable Hermes ingestion completely), `codex_sessions_dir`, `grok_sessions_dir`, `cursor_dir`, `pi_omp_dirs`, `extra_transcript_dirs`). **Isolating / excluding a harness from watcher & backfill:** the background watcher automatically extracts recent turns from every detected local harness; to wall off a harness you want kept separate from your shared Kiroku store, set `hermes_sources = []` (for Hermes) or override that harness's `[paths]` key to a nonexistent path (e.g. `codex_sessions_dir = "/nonexistent"` or `antigravity_dirs = ["/nonexistent"]`) and restart `kiroku daemon`.
+- **`[paths]`**: optional overrides or extra transcript directories (`t3_userdata_dir`, `antigravity_dirs`, `claude_projects_dir`, `opencode_db_path`, `hermes_state_db`, `hermes_sources` (default `["local", "cli", "tui", "gui", "desktop", "oneshot", "subagent"]`; `cron` and Hermes-bridged chat platforms stay out unless listed; set `hermes_sources = []` to disable Hermes ingestion completely), `hermes_profiles` (explicit opt-in allowlist for named Hermes profiles), `codex_sessions_dir`, `grok_sessions_dir`, `cursor_dir`, `pi_omp_dirs`, `extra_transcript_dirs`). **Isolating / excluding a harness from watcher & backfill:** the background watcher automatically extracts recent turns from every detected local harness; to wall off a harness you want kept separate from your shared Kiroku store, set `hermes_sources = []` (for Hermes) or override that harness's `[paths]` key to a nonexistent path (e.g. `codex_sessions_dir = "/nonexistent"` or `antigravity_dirs = ["/nonexistent"]`) and restart `kiroku daemon`.
 - **`[integrity]`**: optional `key_file` (or `KIROKU_INTEGRITY_KEY` / `KIROKU_INTEGRITY_KEY_FILE` stored outside `<data_dir>`) to upgrade the default SHA-256 tamper-evident hash chain to keyed **HMAC-SHA256**
 - **`[http]`**: optional MCP Streamable HTTP listener (`enabled`, `bind = "127.0.0.1:47717"`, `token_file`, `allowed_origins`) for remote/Tailscale sharing and Windows shared-daemon mode (`kiroku http-token [--rotate]`, `kiroku install-mcp --http`, `kiroku mcp --remote <url>`)
 
