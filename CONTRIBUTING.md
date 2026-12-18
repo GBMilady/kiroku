@@ -29,8 +29,15 @@ cargo build --release --locked
 - **Non-destructive versioned schema migrations:** Never break or drop existing user data in place. Any structural/schema change MUST increment `CURRENT_SCHEMA_VERSION`, append an atomic transactional step in `apply_versioned_migrations` (which automatically creates a SHA-256-verified pre-migration rollback snapshot under `<data_dir>/backups/pre-migration/` before touching DDL), and preserve rollback compatibility with `kiroku restore`.
 - **Cross-platform builds:** Keep Unix-only syscalls (`libc`, `flock`, Unix sockets, POSIX permissions) gated under `#[cfg(unix)]` with clean `#[cfg(not(unix))]` fallbacks so macOS, Linux, and Windows all stay green in CI.
 
+## Branching & Release Model
+
+- **`main` (default branch — latest stable release):** Always matches the latest published GitHub Release so visitors, prebuilt binaries, `README.md`, `BOOTSTRAP.md`, and `skills/kiroku/SKILL.md` stay 100% in sync. `main` only advances on tagged releases (merged from `dev`) or urgent security hotfixes (back-merged to `dev`).
+- **`dev` (rolling integration branch):** Target branch for all feature, enhancement, and non-hotfix bugfix PRs. Branch off `dev` (`feat/...`, `fix/...`) and open your PR against `dev`.
+- **Urgent security hotfixes:** Branch off `main` (`hotfix/...`), release a patch tag on `main`, and merge forward into `dev`.
+
 ## Pull Requests
 
+- Target **`dev`** by default (use **`main`** only for urgent security hotfixes or release PRs).
 - Keep PRs focused and include an integration test in `rust/tests/integration_tests.rs` for new behavior or bug fixes.
-- Ensure `cargo test --locked` and `cargo build --release --locked` succeed with zero compiler warnings.
+- Ensure `cargo fmt --check`, `cargo test --locked`, and `cargo build --release --locked` succeed with zero compiler warnings.
 - By submitting a contribution, you agree that it is dual-licensed under **MIT OR Apache-2.0**.

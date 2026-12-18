@@ -44,7 +44,7 @@ Over time, you and the agents you build with genuinely get to know one another�
 - **True historical backpropagation — no Day-0 blank slate:** Almost every other memory system starts empty and forces you to start over from scratch, ignoring the weeks or months of real collaboration already sitting in your local logs. Kiroku backpropagates through your existing transcripts across every harness, strips noisy tool dumps, separates history by agent or persona (grouped by model lineage by default), and lets **each agent walk chronologically through their own actual logs** to author their own episodes, Era arcs, and core identity. Day 1 already owns the full arc of what you built together.
 - **Voice-isolated, first-person agents (as granular as you want):** Each agent keeps their own `self_core` and writes episodes in first person, while sharing neutral, voice-free `group_core` context and bi-temporal facts. Mythos stays Mythos, Opus stays Opus, Neon stays Neon, Grok stays Grok—or split by exact model version (`astra-6-2`) or workspace persona (`aria` vs `kai`). One agent can stay dry, ruthless, and evidence-tagged while another stays chaotic, sharp, and teasing. Their own past stays strictly `perspective: "self"`; sibling work stays clearly attributed as `"other"`.
 - **Anti-drift sleep reflection:** A lightweight background watcher indexes new sessions as you work. When threads settle, each agent runs their own first-person reflection pass—rolling raw sessions into atomic episodes, days, arcs, and eras straight from the underlying episodes (never telephone-game summaries of summaries).
-- **Never trapped in one UI or orchestrator:** Run **T3 Code** or **Herdr** today, pop into standalone CLIs (**Claude Code, Antigravity, Codex, OpenCode, Pi / Oh My Pi (`omp`), Grok Build / Cursor**) whenever you feel like it, or drop a tool next month. Boot any agent in any harness and they wake up in the same local chronicle with their own identity, shared project state, full-span era arcs, and what the rest of the crew shipped while they were asleep.
+- **Never trapped in one UI or orchestrator:** Run **T3 Code** or **Herdr** today, pop into standalone CLIs (**Claude Code, Antigravity, Codex, OpenCode, Hermes Agent, Pi / Oh My Pi (`omp`), Grok Build / Cursor**) whenever you feel like it, or drop a tool next month. Boot any agent in any harness and they wake up in the same local chronicle with their own identity, shared project state, full-span era arcs, and what the rest of the crew shipped while they were asleep.
 - **Zero cloud APIs, flat RAM, inline-safe MCP:** Every open harness tab connects through a lightweight stdio shim over a `0600` Unix socket to **one** shared daemon holding one SQLite WAL connection and one ONNX Runtime session. Cold-boot briefs (`format="brief"`, compact git-style `#hex` handles) and every default MCP response fit cleanly under Antigravity & Codex's `10 KiB` inline cliff while auto-scaling up to `16 KB`–`48 KB` (`KIROKU_BRIEF_BUDGET`, max `49152`) on high-cap harnesses.
 
 <p align="center">
@@ -82,7 +82,7 @@ grok=Grok | neon=Neon | opus=Opus
 
 ## FACTS (+18 via kiroku_search)
 - engine-core.msrv = Rust 1.92 (edition 2024)
-- ci.windows_mode = Direct standalone SQLite WAL (no Unix socket daemon)
+- ci.windows_mode = Shared loopback HTTP daemon (KirokuHMAC-SHA256) with standalone SQLite WAL fallback
 
 [REFLECTION DUE: 2 settled session(s) unreviewed · call kiroku_pending(agent_id="opus") when ready]
 ```
@@ -204,15 +204,18 @@ Because Kiroku keys memory by **agent identity** rather than orchestrator, every
    idle_mins = 15
    timeout_secs = 300
 
-   [[sleep.agents]]
-   agent_id = "neon"
-   harness = "agy"
-   model = "gemini-4-neon"
-
+   # Mechanically Kiroku-MCP-only harnesses (`claude`, `hermes`) run out of the box:
    [[sleep.agents]]
    agent_id = "opus"
    harness = "claude"
    model = "claude-opus-5-5"
+
+   # Harnesses without a CLI MCP-only flag require explicit opt-in:
+   [[sleep.agents]]
+   agent_id = "neon"
+   harness = "agy"
+   model = "gemini-4-neon"
+   allow_unrestricted_tools = true
    ```
 
    Test safely anytime with `kiroku sleep --dry-run` (or run `kiroku sleep` on demand from cron / launchd / Windows Task Scheduler). For **Docker**, generate ready-to-install host scripts & OS schedules automatically via `docker exec kiroku kiroku sleep --emit-host-helper` (details below).
@@ -222,7 +225,7 @@ Because Kiroku keys memory by **agent identity** rather than orchestrator, every
 
 ## Platforms: macOS, Linux, Docker & Windows
 
-- **macOS & Linux (Native — Recommended):** Prebuilt releases for macOS (Apple Silicon & Intel) and Linux (x86_64 & ARM64). Full shared Unix-socket daemon (`0600` socket, automatic `/tmp/kiroku-*.sock` fallback for long paths, lifetime `flock` single-daemon guarantee, automatic ONNX Runtime setup).
+- **macOS & Linux (Native — Recommended):** Prebuilt releases for macOS (Apple Silicon & Intel) and Linux (x86_64 & ARM64). Full shared Unix-socket daemon (`0600` socket, symlink-safe `0700` `$XDG_RUNTIME_DIR/kiroku/` or `/tmp/kiroku-<uid>/` fallback for long paths with kernel peer-UID verification, lifetime `flock` single-daemon guarantee, SHA-256 verified ONNX Runtime setup).
 - **Docker:** Start the shared daemon container with a persistent `/data` volume:
   ```bash
   docker compose up -d --build
@@ -256,7 +259,7 @@ Because Kiroku keys memory by **agent identity** rather than orchestrator, every
   # Generate native Streamable HTTP configs + universal `kiroku mcp --remote` stdio-bridge configs:
   kiroku install-mcp --http http://100.x.y.z:47717/mcp --agent-id opus
   ```
-  *(Mandatory constant-time Bearer auth on every `/mcp` call, strict `Origin` rejection against localhost CSRF, and strict loopback `Host` validation against DNS rebinding.)*
+  *(Zero-token-on-wire `KirokuHMAC-SHA256` mutual request+response auth for `kiroku mcp --remote` & Windows daemon shims, constant-time Bearer auth for external Streamable HTTP clients, non-loopback cleartext HTTP refusal unless `--allow-insecure-http`, strict `Origin` rejection against localhost CSRF, and strict loopback `Host` validation against DNS rebinding.)*
 
 ---
 
@@ -295,7 +298,7 @@ Because Kiroku keys memory by **agent identity** rather than orchestrator, every
 - **`[watcher]`**: background incremental transcript indexing (`enabled = true`, `interval_secs = 120` down to `10s`, `embed_new_turns = true`)
 - **`[sleep]`**: native unattended first-person sleep consolidation (`enabled`, `interval_hours`, `idle_mins`, `timeout_secs`, `[[sleep.agents]]`)
 - **`[updates]`**: passive 24h cached GitHub Releases check (never blocks MCP calls; disable via `KIROKU_NO_UPDATE_CHECK=1`)
-- **`[paths]`**: optional overrides or extra transcript directories (`t3_userdata_dir`, `antigravity_dirs`, `claude_projects_dir`, `opencode_db_path`, `hermes_state_db`, `hermes_sources` (default `["local", "cli", "tui", "gui", "desktop", "oneshot", "subagent"]`; `cron` and Hermes-bridged chat platforms stay out unless listed; set `hermes_sources = []` to disable Hermes ingestion completely), `codex_sessions_dir`, `grok_sessions_dir`, `cursor_dir`, `pi_omp_dirs`, `extra_transcript_dirs`). **Isolating / excluding a harness from watcher & backfill:** the background watcher automatically extracts recent turns from every detected local harness; to wall off a harness you want kept separate from your shared Kiroku store, set `hermes_sources = []` (for Hermes) or override that harness's `[paths]` key to a nonexistent path (e.g. `codex_sessions_dir = "/nonexistent"` or `antigravity_dirs = ["/nonexistent"]`) and restart `kiroku daemon`.
+- **`[paths]`**: optional overrides or extra transcript directories (`t3_userdata_dir`, `antigravity_dirs`, `claude_projects_dir`, `opencode_db_path`, `hermes_state_db`, `hermes_sources` (default `["local", "cli", "tui", "gui", "desktop", "oneshot", "subagent"]`; `cron` and Hermes-bridged chat platforms stay out unless listed; set `hermes_sources = []` to disable Hermes ingestion completely), `hermes_profiles` (explicit opt-in allowlist for named Hermes profiles), `codex_sessions_dir`, `grok_sessions_dir`, `cursor_dir`, `pi_omp_dirs`, `extra_transcript_dirs`). **Isolating / excluding a harness from watcher & backfill:** the background watcher automatically extracts recent turns from every detected local harness; to wall off a harness you want kept separate from your shared Kiroku store, set `hermes_sources = []` (for Hermes) or override that harness's `[paths]` key to a nonexistent path (e.g. `codex_sessions_dir = "/nonexistent"` or `antigravity_dirs = ["/nonexistent"]`) and restart `kiroku daemon`.
 - **`[integrity]`**: optional `key_file` (or `KIROKU_INTEGRITY_KEY` / `KIROKU_INTEGRITY_KEY_FILE` stored outside `<data_dir>`) to upgrade the default SHA-256 tamper-evident hash chain to keyed **HMAC-SHA256**
 - **`[http]`**: optional MCP Streamable HTTP listener (`enabled`, `bind = "127.0.0.1:47717"`, `token_file`, `allowed_origins`) for remote/Tailscale sharing and Windows shared-daemon mode (`kiroku http-token [--rotate]`, `kiroku install-mcp --http`, `kiroku mcp --remote <url>`)
 
