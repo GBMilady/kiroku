@@ -1,0 +1,107 @@
+name: Sync Release Docs
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "BOOTSTRAP.md"
+      - "skills/kiroku/SKILL.md"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  sync-docs:
+    name: Reconcile release BOOTSTRAP.md & SKILL.md
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Reconcile matching release assets & pinned doc links
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(python3 - <<'PY'
+          import re
+          txt = open("rust/Cargo.toml", encoding="utf-8").read()
+          m = re.search(r'(?m)^\s*version\s*=\s*"([^"]+)"', txt)
+          assert m, "Could not parse version from rust/Cargo.toml"
+          print(m.group(1))
+          PY
+          )
+          TAG="v${VERSION}"
+          SHORT_SHA="${COMMIT_SHA:0:7}"
+
+          if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG does not exist yet — skipping post-release doc reconciliation."
+            exit 0
+          fi
+
+          # Upload ONLY reconciled doc assets — never touch binary archives or SHA256SUMS.txt.
+          ASSETS=()
+          if [ -f BOOTSTRAP.md ]; then
+            cp BOOTSTRAP.md /tmp/BOOTSTRAP.md
+            ASSETS+=(/tmp/BOOTSTRAP.md)
+          fi
+          if [ -f skills/kiroku/SKILL.md ]; then
+            cp skills/kiroku/SKILL.md /tmp/SKILL.md
+            ASSETS+=(/tmp/SKILL.md)
+          fi
+          if [ "${#ASSETS[@]}" -gt 0 ]; then
+            gh release upload "$TAG" -R "$GITHUB_REPOSITORY" "${ASSETS[@]}" --clobber
+          fi
+
+          # Update pinned Browse links in the release notes to this reconciled commit SHA so they stay
+          # permanently pinned to the last doc revision matching this binary even after future releases.
+          TAG="$TAG" SHORT_SHA="$SHORT_SHA" python3 - <<'PY'
+          import os, re, subprocess
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["TAG"]
+          short_sha = os.environ["SHORT_SHA"]
+
+          body = subprocess.check_output(
+              ["gh", "release", "view", tag, "-R", repo, "--json", "body", "--jq", ".body"],
+              text=True,
+          ).rstrip()
+
+          docs_block = (
+              f"### Version-Pinned Docs & Bootstrap (`{tag}`)\n"
+              f"- **Agent Bootstrap Guide (`BOOTSTRAP.md`):** "
+              f"[Browse (`{tag}` docs)](https://github.com/{repo}/blob/{short_sha}/BOOTSTRAP.md) · "
+              f"[Direct Download](https://github.com/{repo}/releases/download/{tag}/BOOTSTRAP.md)\n"
+              f"- **Agent Skill (`SKILL.md`):** "
+              f"[Browse (`{tag}` docs)](https://github.com/{repo}/blob/{short_sha}/skills/kiroku/SKILL.md) · "
+              f"[Direct Download](https://github.com/{repo}/releases/download/{tag}/SKILL.md)\n"
+              f"- **Changelog (`CHANGELOG.md`):** "
+              f"[View at `{tag}`](https://github.com/{repo}/blob/{tag}/CHANGELOG.md)"
+          )
+
+          block_re = re.compile(
+              r"### Version-Pinned Docs & Bootstrap \(`[^`]+`\)\n(?:- \*\*.*\n?)+",
+              re.MULTILINE,
+          )
+          if block_re.search(body):
+              new_body = block_re.sub(docs_block + "\n", body, count=1).rstrip()
+          elif "**Full Changelog**:" in body:
+              pre, post = body.split("**Full Changelog**:", 1)
+              new_body = pre.rstrip() + "\n\n" + docs_block + "\n\n**Full Changelog**:" + post
+          else:
+              new_body = body + "\n\n" + docs_block
+
+          if new_body.rstrip() != body.rstrip():
+              with open("/tmp/reconciled-notes.md", "w", encoding="utf-8") as fh:
+                  fh.write(new_body + "\n")
+              subprocess.run(
+                  ["gh", "release", "edit", tag, "-R", repo, "--notes-file", "/tmp/reconciled-notes.md"],
+                  check=True,
+              )
+              print(f"Reconciled {tag} release notes to commit {short_sha}.")
+          else:
+              print(f"{tag} release notes already up to date at {short_sha}.")
+          PY
