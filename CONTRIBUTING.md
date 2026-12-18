@@ -31,7 +31,7 @@ cargo build --release --locked
 
 ## Branching & Release Model
 
-- **`main` (default branch — latest stable release):** Always matches the latest published GitHub Release so visitors, prebuilt binaries, `README.md`, `BOOTSTRAP.md`, and `skills/kiroku/SKILL.md` stay 100% in sync. `main` only advances on tagged releases (merged from `dev`) or urgent security hotfixes (back-merged to `dev`).
+- **`main` (default branch — latest stable release):** Always matches the latest published GitHub Release so visitors, prebuilt binaries, `README.md`, `BOOTSTRAP.md`, and `skills/kiroku/SKILL.md` stay 100% in sync. `main` only advances on tagged releases (merged from `dev`), urgent security hotfixes (back-merged to `dev`), or post-release doc fixes matching the current binary (which automatically reconcile the matching GitHub Release's `BOOTSTRAP.md` / `SKILL.md` assets & pinned links via `sync-release-docs.yml` without touching binary checksums).
 - **`dev` (rolling integration branch):** Target branch for all feature, enhancement, and non-hotfix bugfix PRs. Branch off `dev` (`feat/...`, `fix/...`) and open your PR against `dev`.
 - **Urgent security hotfixes:** Branch off `main` (`hotfix/...`), release a patch tag on `main`, and merge forward into `dev`.
 
