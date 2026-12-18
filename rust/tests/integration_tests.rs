@@ -11734,9 +11734,42 @@ fn test_ghsa_q9hq_2r25_5h2x_security_hardening() {
     assert_eq!(neon_r["status"], "blocked_unrestricted_harness");
     assert_eq!(astra_r["status"], "blocked_unrestricted_harness");
 
-    // Explicit opt-in unblocks opencode and codex (codex still carries `--sandbox read-only`)
+    // Self-clearing upgrade nudge: both `kiroku_boot` and `kiroku doctor` gently surface paused sleep agents
+    // and vanish completely once `allow_unrestricted_tools = true` is set!
+    let boot_paused = store.boot(Some("neon"), 3, 2, 2, 8).unwrap();
+    let brief_paused = render_boot_brief(&boot_paused, 8192);
+    assert!(
+        brief_paused
+            .contains("[SLEEP TIP: Unattended sleep is paused for neon (opencode), astra (codex)"),
+        "boot must gently nudge about paused sleep agents:\n{brief_paused}"
+    );
+    let doc_paused = kiroku::setup::run_doctor(&cfg).unwrap();
+    assert_eq!(
+        doc_paused["daemon"]["sleep_agents_paused"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Explicit opt-in unblocks opencode and codex (codex still carries `--sandbox read-only`) and clears nudges!
     cfg.sleep.agents[0].allow_unrestricted_tools = true;
     cfg.sleep.agents[1].allow_unrestricted_tools = true;
+    let doc_opted = kiroku::setup::run_doctor(&cfg).unwrap();
+    assert!(
+        doc_opted["daemon"]["sleep_agents_paused"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "doctor sleep_agents_paused must self-clear once opted in"
+    );
+    let store_opted = ChronicleStore::open(cfg.clone()).unwrap();
+    let brief_opted = render_boot_brief(&store_opted.boot(Some("neon"), 3, 2, 2, 8).unwrap(), 8192);
+    assert!(
+        !brief_opted.contains("[SLEEP TIP:"),
+        "boot SLEEP TIP nudge must self-clear once opted in"
+    );
+    drop(store_opted);
     let dry2 = run_sleep_consolidation(&cfg, Some(&store), None, true).unwrap();
     let res2 = dry2["results"].as_array().unwrap();
     assert_eq!(

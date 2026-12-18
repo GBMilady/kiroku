@@ -4565,6 +4565,27 @@ impl ChronicleStore {
             }));
         }
 
+        let paused_sleep = crate::setup::paused_sleep_agents(&self.config);
+        if !paused_sleep.is_empty() {
+            let summary = if paused_sleep.len() <= 3 {
+                paused_sleep.join(", ")
+            } else {
+                format!(
+                    "{}, +{} more",
+                    paused_sleep[..3].join(", "),
+                    paused_sleep.len() - 3
+                )
+            };
+            nudges.push(json!({
+                "kind": "sleep_agents_paused",
+                "tag": "SLEEP TIP",
+                "agents": paused_sleep,
+                "message": format!(
+                    "Unattended sleep is paused for {summary} — add `allow_unrestricted_tools = true` on their `[[sleep.agents]]` entry in config.toml (or use `claude`/`hermes`) to keep them consolidating on schedule"
+                ),
+            }));
+        }
+
         if let Some((prev, cur)) =
             Self::check_and_record_boot_version(&self.config.data_dir, caller)
         {

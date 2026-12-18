@@ -784,6 +784,13 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
             "{rechunk_pending} long item(s) still use pre-v3 single-chunk vectors — run `kiroku embed-missing --rechunk` for full-turn semantic recall."
         ));
     }
+    let sleep_agents_paused = paused_sleep_agents(config);
+    if !sleep_agents_paused.is_empty() {
+        warnings.push(format!(
+            "Sleep consolidation is paused for {} — add `allow_unrestricted_tools = true` to their `[[sleep.agents]]` entry in config.toml (or switch harness to `claude`/`hermes`) to keep them consolidating on schedule.",
+            sleep_agents_paused.join(", ")
+        ));
+    }
     #[cfg(unix)]
     if sock.to_string_lossy().len() > 103 {
         warnings.push(format!("Socket path exceeds 103 bytes: {}", sock.display()));
@@ -915,6 +922,7 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
             "sleep_enabled": config.sleep.enabled,
             "sleep_interval_hours": config.sleep.interval_hours,
             "sleep_agents": config.sleep.agents.iter().map(|a| a.agent_id.clone()).collect::<Vec<_>>(),
+            "sleep_agents_paused": sleep_agents_paused,
             "sleep_last_state": read_sleep_state(config),
             "http": {
                 "enabled": config.http.enabled,
@@ -2279,6 +2287,29 @@ pub fn sleep_interval_elapsed(config: &ChronicleConfig) -> bool {
 /// `grok`, `omp`, `pi`, `cursor`) require explicit `allow_unrestricted_tools = true` on `[[sleep.agents]]`.
 pub fn sleep_harness_is_mechanically_scoped(harness: &str) -> bool {
     matches!(harness.trim().to_lowercase().as_str(), "claude" | "hermes")
+}
+
+/// Return configured `[[sleep.agents]]` entries paused awaiting `allow_unrestricted_tools = true`
+/// (empty when `[sleep] enabled = false` or every agent is scoped / explicitly opted in).
+pub fn paused_sleep_agents(config: &ChronicleConfig) -> Vec<String> {
+    if !config.sleep.enabled {
+        return Vec::new();
+    }
+    config
+        .sleep
+        .agents
+        .iter()
+        .filter(|a| {
+            !sleep_harness_is_mechanically_scoped(&a.harness) && !a.allow_unrestricted_tools
+        })
+        .map(|a| {
+            format!(
+                "{} ({})",
+                config.resolve_agent(Some(&a.agent_id)),
+                a.harness
+            )
+        })
+        .collect()
 }
 
 fn build_claude_sleep_mcp_config(
