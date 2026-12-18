@@ -413,6 +413,10 @@ pub struct SleepAgentConfig {
     /// Optional named profile (used by `harness = "hermes"` -> `hermes -p <profile> ...`)
     #[serde(default)]
     pub profile: Option<String>,
+    /// Explicit opt-in required for harnesses whose headless CLI cannot mechanically restrict
+    /// tools to Kiroku MCP / read-only sandbox (agy, opencode, omp, pi, cursor). Default: false.
+    #[serde(default)]
+    pub allow_unrestricted_tools: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -931,8 +935,86 @@ pub fn default_data_dir() -> PathBuf {
     }
 }
 
+/// Ensure a Unix directory exists, is NOT a symlink, is owned by the current effective UID,
+/// and has strict `0700` permissions (no group/other access) using `O_NOFOLLOW | O_DIRECTORY`
+/// and `fstat`/`fchmod` on the opened file descriptor (symlink-race safe).
+#[cfg(unix)]
+pub fn ensure_private_unix_dir(dir: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(cpath) = CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let uid = unsafe { libc::geteuid() };
+
+    let open_dir_nofollow = || -> libc::c_int {
+        unsafe {
+            libc::open(
+                cpath.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        }
+    };
+
+    let mut fd = open_dir_nofollow();
+    if fd < 0 {
+        // Attempt atomic single-level mkdir(dir, 0700); never follows a trailing symlink.
+        let rc = unsafe { libc::mkdir(cpath.as_ptr(), 0o700) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EEXIST) {
+                return false;
+            }
+        }
+        fd = open_dir_nofollow();
+        if fd < 0 {
+            return false;
+        }
+    }
+
+    let ok = unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        if libc::fstat(fd, &mut st) != 0 {
+            false
+        } else if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR || st.st_uid != uid {
+            false
+        } else if (st.st_mode & 0o077) != 0 {
+            libc::fchmod(fd, 0o700) == 0
+                && libc::fstat(fd, &mut st) == 0
+                && st.st_uid == uid
+                && (st.st_mode & 0o077) == 0
+        } else {
+            true
+        }
+    };
+    unsafe {
+        libc::close(fd);
+    }
+    ok
+}
+
+/// Verify an existing directory is a real (non-symlink) directory owned by current `euid`
+/// and neither group- nor world-writable (`mode & 0o022 == 0`).
+#[cfg(unix)]
+pub fn is_trusted_unix_dir(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let uid = unsafe { libc::geteuid() };
+    fs::symlink_metadata(dir)
+        .map(|m| {
+            !m.file_type().is_symlink() && m.is_dir() && m.uid() == uid && (m.mode() & 0o022) == 0
+        })
+        .unwrap_or(false)
+}
+
+/// Path to the persisted fallback socket path marker inside `<data_dir>`.
+pub fn persisted_socket_marker_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(".daemon_socket")
+}
+
 /// Compute a safe Unix socket path guaranteed to fit within the 104-byte `sun_path` limit on macOS/BSD/Linux.
-/// On non-Unix (Windows), no `sun_path` socket is bound so the preferred path is returned unchanged.
+/// Persists/reads fallback paths via `<data_dir>/.daemon_socket` so processes with different
+/// `$XDG_RUNTIME_DIR` values still meet at the exact same private `0700` socket directory.
+/// Never falls back to an attacker-squatted or foreign-owned directory.
 pub fn safe_socket_path(preferred: PathBuf, data_dir: &Path) -> PathBuf {
     #[cfg(not(unix))]
     {
@@ -941,15 +1023,84 @@ pub fn safe_socket_path(preferred: PathBuf, data_dir: &Path) -> PathBuf {
     }
     #[cfg(unix)]
     {
-        let s = preferred.to_string_lossy();
+        use std::os::unix::fs::MetadataExt;
+        // If `data_dir` itself is a user-configured symlink (e.g. pointing to an external drive),
+        // canonicalize it once so socket binding & parent ownership/mode checks operate on the real
+        // directory rather than rejecting the user's symlinked data_dir.
+        let eff_preferred = if preferred.parent() == Some(data_dir)
+            && let Some(fname) = preferred.file_name()
+            && let Ok(canon) = fs::canonicalize(data_dir)
+        {
+            canon.join(fname)
+        } else {
+            preferred
+        };
+        let s = eff_preferred.to_string_lossy();
         if s.len() <= 96 {
-            return preferred;
+            return eff_preferred;
         }
+        let uid = unsafe { libc::geteuid() };
+
+        // 0. If a daemon already persisted a verified fallback socket path inside our own data_dir,
+        //    reuse it so clients with different $XDG_RUNTIME_DIR settings still find the live daemon.
+        let marker = persisted_socket_marker_path(data_dir);
+        if let Ok(mmeta) = fs::symlink_metadata(&marker)
+            && !mmeta.file_type().is_symlink()
+            && mmeta.is_file()
+            && mmeta.uid() == uid
+            && let Ok(saved) = fs::read_to_string(&marker)
+        {
+            let cand = PathBuf::from(saved.trim());
+            if cand.to_string_lossy().len() <= 96
+                && cand.parent().is_some_and(ensure_private_unix_dir)
+            {
+                return cand;
+            }
+        }
+
         let mut h = Sha256::new();
         h.update(data_dir.to_string_lossy().as_bytes());
         let hex_hash = hex::encode(h.finalize());
-        let uid = unsafe { libc::geteuid() };
-        PathBuf::from(format!("/tmp/kiroku-{uid}-{}.sock", &hex_hash[..10]))
+        let short = &hex_hash[..10];
+
+        // 1. Prefer $XDG_RUNTIME_DIR/kiroku/ if $XDG_RUNTIME_DIR itself is trusted & private.
+        if let Ok(xdg) = env::var("XDG_RUNTIME_DIR")
+            && !xdg.trim().is_empty()
+        {
+            let xdg_root = PathBuf::from(xdg.trim());
+            let xdg_dir = xdg_root.join("kiroku");
+            let cand = xdg_dir.join(format!("k-{short}.sock"));
+            if cand.to_string_lossy().len() <= 96
+                && is_trusted_unix_dir(&xdg_root)
+                && ensure_private_unix_dir(&xdg_dir)
+            {
+                return cand;
+            }
+        }
+
+        // 2. Fallback: private 0700 per-user directory under /tmp (never directly in /tmp).
+        let priv_dir = PathBuf::from(format!("/tmp/kiroku-{uid}"));
+        if ensure_private_unix_dir(&priv_dir) {
+            return priv_dir.join(format!("k-{short}.sock"));
+        }
+
+        // 3. Secondary fallback keyed by uid + hash if /tmp/kiroku-<uid> was squatted.
+        let alt_dir = PathBuf::from(format!("/tmp/kiroku-{uid}-{short}"));
+        if ensure_private_unix_dir(&alt_dir) {
+            return alt_dir.join("k.sock");
+        }
+
+        // 4. Unpredictable private 0700 directory under /tmp if both predictable paths were squatted.
+        for _ in 0..8 {
+            let rnd = &uuid::Uuid::new_v4().simple().to_string()[..10];
+            let rnd_dir = PathBuf::from(format!("/tmp/k-{uid}-{rnd}"));
+            if ensure_private_unix_dir(&rnd_dir) {
+                return rnd_dir.join("k.sock");
+            }
+        }
+
+        // Fail closed: return the overlong preferred path inside data_dir rather than any foreign dir!
+        eff_preferred
     }
 }
 
@@ -982,6 +1133,9 @@ pub struct ChronicleConfig {
     pub embedding_chunk_overlap_chars: Option<usize>,
     pub embedding_model_sha256: Option<String>,
     pub ort_sha256: Option<String>,
+    /// Opt-out flag (`KIROKU_ALLOW_UNVERIFIED_ONNX=1`) to allow custom/local ONNX model or ORT
+    /// binaries that do not match Kiroku's built-in default SHA-256 pins. Default: false.
+    pub allow_unverified_onnx: bool,
     pub embedding_min_similarity: Option<f32>,
     pub default_agent_id: String,
     pub user_aliases: Vec<String>,
@@ -1090,6 +1244,9 @@ impl ChronicleConfig {
         let model_sha256 =
             env_kiroku("EMBED_MODEL_SHA256").or(file_cfg.embedder.model_sha256.clone());
         let ort_sha256 = env_kiroku("ORT_SHA256").or(file_cfg.embedder.ort_sha256.clone());
+        let allow_unverified_onnx = env_kiroku("ALLOW_UNVERIFIED_ONNX")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes"))
+            .unwrap_or(false);
         let min_similarity = env_kiroku("EMBED_MIN_SIMILARITY")
             .and_then(|s| s.trim().parse::<f32>().ok())
             .or(file_cfg.embedder.min_similarity);
@@ -1339,6 +1496,7 @@ impl ChronicleConfig {
             embedding_chunk_overlap_chars: file_cfg.embedder.chunk_overlap_chars,
             embedding_model_sha256: model_sha256,
             ort_sha256,
+            allow_unverified_onnx,
             embedding_min_similarity: min_similarity,
             default_agent_id: resolved_agent,
             user_aliases,
@@ -1389,6 +1547,7 @@ impl ChronicleConfig {
             embedding_chunk_overlap_chars: None,
             embedding_model_sha256: None,
             ort_sha256: None,
+            allow_unverified_onnx: false,
             embedding_min_similarity: None,
             default_agent_id: DEFAULT_AGENT_ID.to_string(),
             user_aliases: vec![USER_SCOPE.to_string()],

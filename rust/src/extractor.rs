@@ -53,11 +53,41 @@ fn long_base64_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"[A-Za-z0-9+/]{256,}={0,2}").expect("re"))
 }
 
+fn pem_private_key_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(concat!(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
+            r"|-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\r\n]+[A-Za-z0-9+/=\s]{20,}",
+        ))
+        .expect("re")
+    })
+}
+
 fn secret_token_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|sq_[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xai-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}|AKIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{10,})\b|Bearer\s+[A-Za-z0-9._-]{20,}")
-            .expect("re")
+        Regex::new(concat!(
+            r"\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}",
+            r"|sk_live_[A-Za-z0-9]{16,}",
+            r"|rk_live_[A-Za-z0-9]{16,}",
+            r"|sq_[A-Za-z0-9_-]{16,}",
+            r"|gh[posu]_[A-Za-z0-9]{20,}",
+            r"|github_pat_[A-Za-z0-9_]{20,}",
+            r"|glpat-[A-Za-z0-9_-]{16,}",
+            r"|hf_[A-Za-z0-9]{20,}",
+            r"|xai-[A-Za-z0-9_-]{20,}",
+            r"|AIza[0-9A-Za-z_-]{30,}",
+            r"|AKIA[0-9A-Z]{16}",
+            r"|xox[baprs]-[0-9A-Za-z-]{10,}",
+            r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b",
+            r"|(?i:Bearer\s+[A-Za-z0-9._-]{16,})",
+            r"|(?i:Authorization:\s*Basic\s+[A-Za-z0-9+/=]{12,})",
+            r"|(?i:aws_secret_access_key\s*[:=]\s*['\x22]?[A-Za-z0-9/+=]{32,}['\x22]?)",
+            r"|(?i:KIROKU_(?:REMOTE|HTTP)_TOKEN\s*[:=]\s*['\x22]?[0-9a-fA-F]{32,}['\x22]?)",
+            r"|(?:postgres(?:ql)?|mysql|mssql|mongodb(?:\+srv)?|rediss?|amqps?|https?)://[^\s:@/]*:[^\s@]+@",
+        ))
+        .expect("re")
     })
 }
 
@@ -88,9 +118,10 @@ fn percent_decode(s: &str) -> String {
 }
 
 pub fn strip_base64_and_noise(text: &str) -> String {
-    let s = data_uri_re().replace_all(text, "[inline-media-base64 omitted]");
-    let s = long_base64_re().replace_all(&s, "[base64-blob omitted]");
+    let s = pem_private_key_re().replace_all(text, "[redacted-private-key]");
+    let s = data_uri_re().replace_all(&s, "[inline-media-base64 omitted]");
     let s = secret_token_re().replace_all(&s, "[redacted-secret]");
+    let s = long_base64_re().replace_all(&s, "[base64-blob omitted]");
     let s = s.replace("\r\n", "\n");
     let s = excess_nl_re().replace_all(&s, "\n\n");
     s.trim().to_string()

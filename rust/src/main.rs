@@ -18,12 +18,12 @@ use kiroku::extractor::{
 };
 use kiroku::http_mcp::{
     load_or_create_http_token, normalize_mcp_url, read_existing_http_token, rotate_http_token,
-    run_mcp_http_bridge,
+    run_mcp_http_bridge_with_options,
 };
 use kiroku::setup::{
     check_for_updates, emit_docker_sleep_host_helper, run_alias_list, run_alias_remove,
     run_alias_set, run_backfill_prepare_with_options, run_doctor, run_init_with_options,
-    run_install_mcp_http_with_options, run_install_mcp_with_options, run_set_default_agent,
+    run_install_mcp_full, run_install_mcp_http_with_options, run_set_default_agent,
     run_sleep_consolidation,
 };
 use kiroku::storage::{ChronicleStore, SearchOpts, VALID_SCOPES};
@@ -145,6 +145,9 @@ enum Commands {
         /// Optional explicit `KIROKU_BRIEF_BUDGET` override in bytes (2048..49152; overrides auto-sizing)
         #[arg(long)]
         budget: Option<usize>,
+        /// When `--apply` is set, skip adding wildcard `kiroku` auto-allow rules to harness permission files
+        #[arg(long)]
+        no_auto_allow: bool,
     },
 
     /// Print or rotate the `0600` Bearer authentication token for `kiroku daemon --http`
@@ -219,6 +222,9 @@ enum Commands {
         /// Bearer token for `--remote` (or set `KIROKU_REMOTE_TOKEN` / `KIROKU_HTTP_TOKEN` / local `.http_token`)
         #[arg(long)]
         token: Option<String>,
+        /// Allow cleartext `http://` to non-loopback `--remote` URLs (NOT recommended; use HTTPS, Tailscale HTTPS, or SSH tunneling)
+        #[arg(long)]
+        allow_insecure_http: bool,
     },
 
     /// Run the shared background daemon (Unix socket on Unix, optional Streamable HTTP on all OSes + watcher/sleep loops)
@@ -489,6 +495,7 @@ fn main() -> Result<()> {
             http,
             profile,
             budget,
+            no_auto_allow,
         } => {
             let aid = agent_id.as_deref().unwrap_or(&cfg.default_agent_id);
             let res = if let Some(http_target) = http {
@@ -506,13 +513,14 @@ fn main() -> Result<()> {
                     budget,
                 )?
             } else {
-                run_install_mcp_with_options(
+                run_install_mcp_full(
                     &cfg,
                     &harness,
                     aid,
                     apply,
                     profile.as_deref(),
                     budget,
+                    no_auto_allow,
                 )?
             };
             println!("{}", serde_json::to_string_pretty(&res)?);
@@ -604,6 +612,7 @@ fn main() -> Result<()> {
             standalone,
             remote,
             token,
+            allow_insecure_http,
         } => {
             let remote_url = remote
                 .filter(|s| !s.trim().is_empty())
@@ -618,7 +627,7 @@ fn main() -> Result<()> {
                             "Missing Bearer token for `--remote {url}`. Pass `--token <TOKEN>`, set KIROKU_REMOTE_TOKEN, or run `kiroku http-token` on the host."
                         )
                     })?;
-                run_mcp_http_bridge(&cfg, &url, &resolved_tok)?;
+                run_mcp_http_bridge_with_options(&cfg, &url, &resolved_tok, allow_insecure_http)?;
             } else {
                 run_mcp_stdio(cfg, standalone)?;
             }

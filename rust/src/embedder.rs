@@ -262,29 +262,135 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Verify the optional pinned checksums (`[embedder] model_sha256` / `ort_sha256`) of the ONNX
-/// model and ONNX Runtime library. Errors on any mismatch or unreadable pinned file.
+/// Built-in pinned SHA-256 digests for default `Qdrant/bge-small-en-v1.5-onnx-Q` model files
+/// and official Microsoft ONNX Runtime `v1.20.1` archives & shared libraries.
+pub const DEFAULT_BGE_MODEL_SHA256: &str =
+    "51f1bd0addd6e859e42c2c8021a5e5461385bb676a649f4b269aa445449f2431";
+
+pub fn default_bge_file_sha256(filename: &str) -> Option<&'static str> {
+    match filename {
+        "model_optimized.onnx" => {
+            Some("51f1bd0addd6e859e42c2c8021a5e5461385bb676a649f4b269aa445449f2431")
+        }
+        "tokenizer.json" => {
+            Some("d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66")
+        }
+        "config.json" => Some("13582bcf2effc85b7bf3d3f5532e686bc1c9ce86bb009d10f0ec33cbe92299dd"),
+        "special_tokens_map.json" => {
+            Some("5d5b662e421ea9fac075174bb0688ee0d9431699900b90662acd44b2a350503a")
+        }
+        "tokenizer_config.json" => {
+            Some("0b29c7bfc889e53b36d9dd3e686dd4300f6525110eaa98c76a5dafceb2029f53")
+        }
+        _ => None,
+    }
+}
+
+/// Official SHA-256 of the downloaded ONNX Runtime `v1.20.1` release archive per platform slug.
+pub fn default_ort_archive_sha256(slug: &str) -> Option<&'static str> {
+    match slug {
+        "osx-arm64" => Some("b678fc3c2354c771fea4fba420edeccfba205140088334df801e7fc40e83a57a"),
+        "osx-x86_64" => Some("0f73006813af2a1a5d1723ed7dfb694fc629d15037124081bb61b7bf7d99fc78"),
+        "linux-x64" => Some("67db4dc1561f1e3fd42e619575c82c601ef89849afc7ea85a003abbac1a1a105"),
+        "linux-aarch64" => Some("ae4fedbdc8c18d688c01306b4b50c63de3445cdf2dbd720e01a2fa3810b8106a"),
+        "win-x64" => Some("78d447051e48bd2e1e778bba378bec4ece11191c9e538cf7b2c4a4565e8f5581"),
+        "win-arm64" => Some("21ded41cf725dec14bf138f891438afd06f5363fe8b2477049e7262bd7238ce2"),
+        _ => None,
+    }
+}
+
+/// Official SHA-256 of the extracted ONNX Runtime `v1.20.1` shared library per platform slug.
+pub fn default_ort_lib_sha256(slug: &str) -> Option<&'static str> {
+    match slug {
+        "osx-arm64" => Some("530cdb5a0de774677d369a83ec8912b0242e9769acd12d34b61412ee6ae368ae"),
+        "osx-x86_64" => Some("2d2306de2ea691044b0afa552d1b8ffb0e51baee3172d0988be587f0b68f27a0"),
+        "linux-x64" => Some("a5faaf78a37590d3fe640f887620e74f6022d34550172b91ad2131bf0ad77d64"),
+        "linux-aarch64" => Some("f8407a59e7e4c4dddf3b6e01198a24444aa66ac4ad93b4b4284b6e98d1f938b1"),
+        "win-x64" => Some("4cb41e89b8bf30578e1dd95e9c40292d61974a4bfcd666409302c4f0c5aa8ce0"),
+        "win-arm64" => Some("91225c3049c0b4d49c2c407298a1dd0e20032519af1efa30ee47c093c1f7eb9f"),
+        _ => None,
+    }
+}
+
+pub fn current_platform_ort_slug() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => Some("osx-arm64"),
+        ("macos", "x86_64") => Some("osx-x86_64"),
+        ("linux", "x86_64") => Some("linux-x64"),
+        ("linux", "aarch64") => Some("linux-aarch64"),
+        ("windows", "x86_64") => Some("win-x64"),
+        ("windows", "aarch64") => Some("win-arm64"),
+        _ => None,
+    }
+}
+
+/// Verify pinned checksums of the ONNX model, tokenizer, and ONNX Runtime library before `dlopen`/load.
+/// Enforces explicit `[embedder] model_sha256` / `ort_sha256` when configured; otherwise enforces
+/// Kiroku's built-in SHA-256 pins for the default BGE-small model (`model_optimized.onnx` +
+/// `tokenizer.json`) and ORT `v1.20.1` library unless `KIROKU_ALLOW_UNVERIFIED_ONNX=1` is set.
 pub fn verify_onnx_checksums(config: &ChronicleConfig) -> Result<()> {
+    let model_dir = config.models_dir();
+    let uses_default_bge_dir = model_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("bge-small-en-v1.5-onnx-Q"));
+    let is_default_bge = uses_default_bge_dir
+        || config
+            .embedding_model
+            .eq_ignore_ascii_case(crate::config::DEFAULT_EMBEDDING_MODEL);
+
+    let default_model_pin = if !config.allow_unverified_onnx && is_default_bge {
+        Some(DEFAULT_BGE_MODEL_SHA256)
+    } else {
+        None
+    };
+    // Verify tokenizer.json when using the default BGE directory without an explicit custom model pin.
+    let explicit_model_pin = config
+        .embedding_model_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let default_tokenizer_pin =
+        if !config.allow_unverified_onnx && is_default_bge && explicit_model_pin.is_none() {
+            default_bge_file_sha256("tokenizer.json")
+        } else {
+            None
+        };
+    let default_ort_pin = if !config.allow_unverified_onnx {
+        current_platform_ort_slug().and_then(default_ort_lib_sha256)
+    } else {
+        None
+    };
+
+    let model_expected = explicit_model_pin.or(default_model_pin);
+    let ort_expected = config
+        .ort_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(default_ort_pin);
+
     let checks = [
         (
             "model_sha256",
-            config.embedding_model_sha256.as_deref(),
-            config.models_dir().join("model_optimized.onnx"),
+            model_expected,
+            model_dir.join("model_optimized.onnx"),
         ),
         (
-            "ort_sha256",
-            config.ort_sha256.as_deref(),
-            config.ort_dylib_path(),
+            "tokenizer_sha256",
+            default_tokenizer_pin,
+            model_dir.join("tokenizer.json"),
         ),
+        ("ort_sha256", ort_expected, config.ort_dylib_path()),
     ];
     for (key, expected, path) in checks {
-        let Some(expected) = expected.map(str::trim).filter(|s| !s.is_empty()) else {
+        let Some(expected) = expected else {
             continue;
         };
         let actual = sha256_file(&path)?;
         if !actual.eq_ignore_ascii_case(expected) {
             return Err(anyhow!(
-                "[embedder] {key} mismatch for {}: expected {expected}, actual {actual}",
+                "[embedder] {key} mismatch for {}: expected {expected}, actual {actual} (set explicit [embedder] {key} or KIROKU_ALLOW_UNVERIFIED_ONNX=1 for custom binaries)",
                 path.display()
             ));
         }

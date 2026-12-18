@@ -20,7 +20,8 @@ use crate::backup::backup_status_report;
 use crate::config::{ChronicleConfig, detect_local_timezone, home_dir, ort_library_filename};
 use crate::daemon::check_daemon_alive;
 use crate::embedder::{
-    Embedder, OnnxBgeEmbedder, min_similarity, sha256_file, verify_onnx_checksums,
+    Embedder, OnnxBgeEmbedder, default_bge_file_sha256, default_ort_archive_sha256,
+    default_ort_lib_sha256, min_similarity, sha256_file, verify_onnx_checksums,
 };
 use crate::extractor::{extract_all_harnesses, write_lineage_digests};
 use crate::storage::ChronicleStore;
@@ -35,7 +36,7 @@ const BGE_FILES: &[&str] = &[
 ];
 const ORT_VERSION: &str = "1.20.1";
 
-fn download_file_atomic(url: &str, dst: &Path) -> Result<u64> {
+fn download_file_atomic(url: &str, dst: &Path, expected_sha256: Option<&str>) -> Result<u64> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -52,11 +53,20 @@ fn download_file_atomic(url: &str, dst: &Path) -> Result<u64> {
     let mut out = File::create(&tmp)?;
     let n = io::copy(&mut reader, &mut out)?;
     drop(out);
+    if let Some(expected) = expected_sha256 {
+        let actual = sha256_file(&tmp)?;
+        if !actual.eq_ignore_ascii_case(expected.trim()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(anyhow!(
+                "SHA-256 verification failed for download {url}: expected {expected}, got {actual}"
+            ));
+        }
+    }
     fs::rename(&tmp, dst)?;
     Ok(n)
 }
 
-fn platform_ort_release_url() -> Option<(String, &'static str)> {
+fn platform_ort_release_url() -> Option<(String, &'static str, &'static str)> {
     let os = env::consts::OS;
     let arch = env::consts::ARCH;
     let (slug, ext) = match (os, arch) {
@@ -71,11 +81,11 @@ fn platform_ort_release_url() -> Option<(String, &'static str)> {
     let url = format!(
         "https://github.com/microsoft/onnxruntime/releases/download/v{ORT_VERSION}/onnxruntime-{slug}-{ORT_VERSION}.{ext}"
     );
-    Some((url, ort_library_filename()))
+    Some((url, ort_library_filename(), slug))
 }
 
-fn download_ort_library(lib_dir: &Path) -> Result<PathBuf> {
-    let Some((url, lib_name)) = platform_ort_release_url() else {
+fn download_ort_library(lib_dir: &Path, allow_unverified: bool) -> Result<PathBuf> {
+    let Some((url, lib_name, slug)) = platform_ort_release_url() else {
         return Err(anyhow!(
             "Unsupported platform {}/{} for automatic ONNX Runtime download; set ORT_DYLIB_PATH manually",
             env::consts::OS,
@@ -84,14 +94,46 @@ fn download_ort_library(lib_dir: &Path) -> Result<PathBuf> {
     };
     fs::create_dir_all(lib_dir)?;
     let dst_lib = lib_dir.join(lib_name);
+    let expected_archive_sha = if allow_unverified {
+        None
+    } else {
+        default_ort_archive_sha256(slug)
+    };
+    let expected_lib_sha = if allow_unverified {
+        None
+    } else {
+        default_ort_lib_sha256(slug)
+    };
     if dst_lib.is_file() {
+        if let Some(expected) = expected_lib_sha {
+            let actual = sha256_file(&dst_lib)?;
+            if !actual.eq_ignore_ascii_case(expected) {
+                return Err(anyhow!(
+                    "Existing ONNX Runtime library {} failed SHA-256 verification (expected {expected}, got {actual}; replace with verified v{ORT_VERSION} or set KIROKU_ALLOW_UNVERIFIED_ONNX=1)",
+                    dst_lib.display()
+                ));
+            }
+        }
         return Ok(dst_lib);
     }
 
     let td = tempfile::Builder::new().prefix("kiroku-ort-").tempdir()?;
     let is_zip = url.ends_with(".zip");
     let archive_path = td.path().join(if is_zip { "ort.zip" } else { "ort.tgz" });
-    download_file_atomic(&url, &archive_path)?;
+    download_file_atomic(&url, &archive_path, expected_archive_sha)?;
+
+    let verify_extracted_lib = |tmp_path: &Path| -> Result<()> {
+        if let Some(expected) = expected_lib_sha {
+            let actual = sha256_file(tmp_path)?;
+            if !actual.eq_ignore_ascii_case(expected) {
+                let _ = fs::remove_file(tmp_path);
+                return Err(anyhow!(
+                    "SHA-256 verification failed for extracted {lib_name}: expected {expected}, got {actual}"
+                ));
+            }
+        }
+        Ok(())
+    };
 
     let mut extracted = false;
     if is_zip {
@@ -102,7 +144,7 @@ fn download_ort_library(lib_dir: &Path) -> Result<PathBuf> {
             if entry.is_dir() {
                 continue;
             }
-            let raw_name = entry.name().to_string();
+            let raw_name = entry.name()?.to_string();
             let fname = Path::new(&raw_name)
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -112,6 +154,7 @@ fn download_ort_library(lib_dir: &Path) -> Result<PathBuf> {
                 let mut out = File::create(&tmp)?;
                 io::copy(&mut entry, &mut out)?;
                 drop(out);
+                verify_extracted_lib(&tmp)?;
                 fs::rename(&tmp, &dst_lib)?;
                 extracted = true;
             } else if fname.eq_ignore_ascii_case("onnxruntime_providers_shared.dll") {
@@ -143,6 +186,7 @@ fn download_ort_library(lib_dir: &Path) -> Result<PathBuf> {
                 let mut out = File::create(&tmp)?;
                 io::copy(&mut entry, &mut out)?;
                 drop(out);
+                verify_extracted_lib(&tmp)?;
                 #[cfg(unix)]
                 let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
                 fs::rename(&tmp, &dst_lib)?;
@@ -294,11 +338,15 @@ enabled = false
 interval_hours = 12
 idle_mins = 15
 timeout_secs = 300
-# Opt in per lineage so you control which models run unattended:
+# Opt in per lineage so you control which models run unattended.
+# Mechanically tool-scoped harnesses (`claude`, `hermes`) run by default;
+# harnesses without verified Kiroku-MCP-only restriction (`codex`, `agy`, `opencode`, `grok`, `omp`, `pi`, `cursor`)
+# require explicit `allow_unrestricted_tools = true` on their entry:
 # [[sleep.agents]]
 # agent_id = "opus"
-# harness = "claude"           # agy | claude | codex | opencode | grok | omp | pi | cursor
+# harness = "claude"           # claude | hermes (or codex/agy/opencode/grok/omp/pi/cursor with allow_unrestricted_tools = true)
 # model = "claude-opus-5-5"    # optional
+# allow_unrestricted_tools = false
 
 [updates]
 # Passive cached release check against GitHub Releases (never blocks MCP boot; disable with check_enabled = false or KIROKU_NO_UPDATE_CHECK=1)
@@ -411,21 +459,43 @@ pub fn run_init_with_options(
         fs::create_dir_all(&mdir)?;
         for fname in BGE_FILES {
             let dst = mdir.join(fname);
-            if !dst.is_file() {
-                if let Some(src) = bundled_mdir
-                    .as_ref()
-                    .map(|d| d.join(fname))
-                    .filter(|p| p.is_file())
-                {
-                    let sz = fs::copy(&src, &dst)?;
-                    downloaded_model_files
-                        .push(json!({"file": fname, "bytes": sz, "source": "bundled"}));
-                } else {
-                    let url = format!("{HF_BGE_BASE}/{fname}");
-                    eprintln!("Downloading {fname}...");
-                    let sz = download_file_atomic(&url, &dst)?;
-                    downloaded_model_files.push(json!({"file": fname, "bytes": sz}));
+            let expected_sha = if config.allow_unverified_onnx {
+                None
+            } else {
+                default_bge_file_sha256(fname)
+            };
+            if dst.is_file() {
+                if let Some(exp) = expected_sha {
+                    let actual = sha256_file(&dst)?;
+                    if !actual.eq_ignore_ascii_case(exp) {
+                        return Err(anyhow!(
+                            "Existing model file {} failed SHA-256 verification (expected {exp}, got {actual}; remove it to re-download or set KIROKU_ALLOW_UNVERIFIED_ONNX=1)",
+                            dst.display()
+                        ));
+                    }
                 }
+            } else if let Some(src) = bundled_mdir
+                .as_ref()
+                .map(|d| d.join(fname))
+                .filter(|p| p.is_file())
+            {
+                if let Some(exp) = expected_sha {
+                    let actual = sha256_file(&src)?;
+                    if !actual.eq_ignore_ascii_case(exp) {
+                        return Err(anyhow!(
+                            "Bundled model file {} failed SHA-256 verification (expected {exp}, got {actual})",
+                            src.display()
+                        ));
+                    }
+                }
+                let sz = fs::copy(&src, &dst)?;
+                downloaded_model_files
+                    .push(json!({"file": fname, "bytes": sz, "source": "bundled"}));
+            } else {
+                let url = format!("{HF_BGE_BASE}/{fname}");
+                eprintln!("Downloading {fname}...");
+                let sz = download_file_atomic(&url, &dst, expected_sha)?;
+                downloaded_model_files.push(json!({"file": fname, "bytes": sz}));
             }
         }
         let lib_name = ort_library_filename();
@@ -471,7 +541,7 @@ pub fn run_init_with_options(
                     env::consts::OS,
                     env::consts::ARCH
                 );
-                let p = download_ort_library(&data_lib_dir)?;
+                let p = download_ort_library(&data_lib_dir, config.allow_unverified_onnx)?;
                 ort_status = format!("downloaded ({})", p.display());
             }
         }
@@ -559,7 +629,7 @@ pub fn run_init_with_options(
 
 /// Concise capability rundown for the current binary release (surfaced in `kiroku doctor`
 /// and once per lineage in `[UPGRADED: ...]` on the first `kiroku_boot` after an upgrade).
-pub const RELEASE_HIGHLIGHTS: &str = "Full Hermes lifecycle (profile-aware install-mcp with ctx auto-budget up to 48 KiB, opt-in multi-profile extraction, headless sleep), Codex subagent/wrapper fixes, O(1) cached boot nudges, Schema v3 chunked embeddings";
+pub const RELEASE_HIGHLIGHTS: &str = "Security hardening (least-privilege sleep, mutual HMAC /health, bounded HTTP & HTTPS guard, framed boot data, SHA-256 ONNX/ORT pins, private socket dir, rusqlite/zip updates) + two-stage boot";
 
 /// Fast (~50 ms) health check across SQLite integrity, FTS/embedding coverage, ONNX assets,
 /// live daemon state, socket permissions, and backup freshness.
@@ -851,7 +921,10 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
                 "bind": config.http.bind,
                 "mcp_url": crate::http_mcp::normalize_mcp_url(&config.http.bind),
                 "alive": if config.http.enabled {
-                    crate::http_mcp::check_http_health(&config.http.bind)
+                    crate::http_mcp::read_existing_http_token(config)
+                        .is_some_and(|tok| {
+                            crate::http_mcp::check_http_health_authenticated(&config.http.bind, &tok)
+                        })
                 } else {
                     false
                 },
@@ -949,6 +1022,99 @@ pub fn update_cache_path(data_dir: &Path) -> PathBuf {
     data_dir.join(".update_check.json")
 }
 
+/// Validate a GitHub `owner/repo` slug (`[A-Za-z0-9._-]+/[A-Za-z0-9._-]+`).
+pub fn sanitize_github_repo(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((owner, name)) = trimmed.split_once('/') {
+        let valid_part = |p: &str| {
+            !p.is_empty()
+                && p.len() <= 100
+                && p != "."
+                && p != ".."
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        };
+        if valid_part(owner) && valid_part(name) && !name.contains('/') {
+            return format!("{owner}/{name}");
+        }
+    }
+    "GBMilady/kiroku".to_string()
+}
+
+/// Strictly validate a release tag (`v?MAJOR.MINOR.PATCH(-(alpha|beta|rc|pre|dev)(\.N)?)?`).
+/// Rejects arbitrary prerelease prose (preventing prompt injection via tag names) and returns the
+/// canonical version without leading `v`, or `None` if malformed/untrusted.
+pub fn sanitize_update_tag(raw: &str) -> Option<String> {
+    let clean = raw.trim().trim_start_matches(['v', 'V']);
+    if clean.is_empty() || clean.len() > 28 {
+        return None;
+    }
+    let (core, pre) = match clean.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (clean, None),
+    };
+    let mut parts = core.split('.');
+    let maj = parts.next()?;
+    let min = parts.next()?;
+    let pat = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if [maj, min, pat].iter().any(|s| {
+        s.is_empty()
+            || s.len() > 6
+            || !s.bytes().all(|b| b.is_ascii_digit())
+            || s.parse::<u64>().is_err()
+    }) {
+        return None;
+    }
+    if let Some(p) = pre {
+        let p_lc = p.to_ascii_lowercase();
+        let (label, num_opt) = match p_lc.split_once('.') {
+            Some((l, n)) => (l, Some(n)),
+            None => (p_lc.as_str(), None),
+        };
+        if !matches!(label, "alpha" | "beta" | "rc" | "pre" | "dev") {
+            return None;
+        }
+        if let Some(n) = num_opt
+            && (n.is_empty() || n.len() > 4 || !n.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return None;
+        }
+        return Some(format!("{core}-{p_lc}"));
+    }
+    Some(core.to_string())
+}
+
+/// Deterministically construct a safe GitHub release URL solely from validated `owner/repo`
+/// and validated semver tag (never trusts path traversal, query params, or arbitrary API URLs).
+pub fn build_github_release_url(repo: &str, validated_version: Option<&str>) -> String {
+    let safe_repo = sanitize_github_repo(repo);
+    match validated_version.and_then(sanitize_update_tag) {
+        Some(ver) => format!("https://github.com/{safe_repo}/releases/tag/v{ver}"),
+        None => format!("https://github.com/{safe_repo}/releases"),
+    }
+}
+
+/// Strictly validate a GitHub release URL: only accepts exact `https://github.com/<repo>/releases`
+/// or `https://github.com/<repo>/releases/tag/v<valid_semver>` (no `..`, `%`, `?`, `#`, or extra paths).
+pub fn sanitize_github_release_url(raw: &str, repo: &str) -> String {
+    let safe_repo = sanitize_github_repo(repo);
+    let fallback = format!("https://github.com/{safe_repo}/releases");
+    let trimmed = raw.trim();
+    if trimmed == fallback {
+        return fallback;
+    }
+    let tag_prefix = format!("https://github.com/{safe_repo}/releases/tag/");
+    if let Some(raw_tag) = trimmed.strip_prefix(&tag_prefix)
+        && let Some(ver) = sanitize_update_tag(raw_tag)
+    {
+        return format!("https://github.com/{safe_repo}/releases/tag/v{ver}");
+    }
+    fallback
+}
+
 /// Read the local cached update status (zero network I/O, safe on every `kiroku_boot`).
 pub fn read_cached_update(config: &ChronicleConfig) -> Option<Value> {
     if !config.updates.check_enabled {
@@ -958,14 +1124,26 @@ pub fn read_cached_update(config: &ChronicleConfig) -> Option<Value> {
     let txt = fs::read_to_string(&path).ok()?;
     let mut val: Value = serde_json::from_str(&txt).ok()?;
     let current = env!("CARGO_PKG_VERSION");
-    let latest = val
+    let safe_repo = sanitize_github_repo(&config.updates.repo);
+    let sanitized_latest = val
         .get("latest_version")
         .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let avail = !latest.is_empty() && is_newer_version(&latest, current);
+        .and_then(sanitize_update_tag);
+    let safe_url = build_github_release_url(&safe_repo, sanitized_latest.as_deref());
+    let avail = sanitized_latest
+        .as_deref()
+        .is_some_and(|l| is_newer_version(l, current));
     if let Some(obj) = val.as_object_mut() {
+        obj.insert("repo".into(), json!(safe_repo));
         obj.insert("current_version".into(), json!(current));
+        obj.insert(
+            "latest_version".into(),
+            match sanitized_latest {
+                Some(ref l) => json!(l),
+                None => Value::Null,
+            },
+        );
+        obj.insert("release_url".into(), json!(safe_url));
         obj.insert("update_available".into(), json!(avail));
     }
     Some(val)
@@ -975,7 +1153,7 @@ pub fn read_cached_update(config: &ChronicleConfig) -> Option<Value> {
 /// Never errors out on offline/404/rate-limit; returns structured status JSON.
 pub fn check_for_updates(config: &ChronicleConfig, force: bool) -> Value {
     let current = env!("CARGO_PKG_VERSION");
-    let repo = config.updates.repo.trim();
+    let repo = sanitize_github_repo(&config.updates.repo);
     if !force && !config.updates.check_enabled {
         return json!({
             "check_enabled": false,
@@ -995,14 +1173,25 @@ pub fn check_for_updates(config: &ChronicleConfig, force: bool) -> Value {
         let age_secs = (chrono::Utc::now() - checked_dt.with_timezone(&chrono::Utc)).num_seconds();
         let ttl_secs = (config.updates.check_interval_hours.max(1) as i64) * 3600;
         if age_secs >= 0 && age_secs < ttl_secs {
-            let latest = cached
+            let sanitized_latest = cached
                 .get("latest_version")
                 .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let avail = !latest.is_empty() && is_newer_version(&latest, current);
+                .and_then(sanitize_update_tag);
+            let safe_url = build_github_release_url(&repo, sanitized_latest.as_deref());
+            let avail = sanitized_latest
+                .as_deref()
+                .is_some_and(|l| is_newer_version(l, current));
             if let Some(obj) = cached.as_object_mut() {
+                obj.insert("repo".into(), json!(repo));
                 obj.insert("current_version".into(), json!(current));
+                obj.insert(
+                    "latest_version".into(),
+                    match sanitized_latest {
+                        Some(ref l) => json!(l),
+                        None => Value::Null,
+                    },
+                );
+                obj.insert("release_url".into(), json!(safe_url));
                 obj.insert("update_available".into(), json!(avail));
                 obj.insert("from_cache".into(), json!(true));
             }
@@ -1025,25 +1214,30 @@ pub fn check_for_updates(config: &ChronicleConfig, force: bool) -> Value {
     {
         Ok(resp) => match resp.into_json::<Value>() {
             Ok(body) => {
-                let tag = body
+                let raw_tag = body
                     .get("tag_name")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim();
-                let latest = tag.trim_start_matches(['v', 'V']);
-                let release_url = body
-                    .get("html_url")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("https://github.com/{repo}/releases"));
-                let avail = !latest.is_empty() && is_newer_version(latest, current);
+                let sanitized_latest = sanitize_update_tag(raw_tag);
+                let safe_tag = sanitized_latest.as_ref().map(|v| format!("v{v}"));
+                let release_url = build_github_release_url(&repo, sanitized_latest.as_deref());
+                let avail = sanitized_latest
+                    .as_deref()
+                    .is_some_and(|l| is_newer_version(l, current));
                 json!({
                     "status": "ok",
                     "check_enabled": config.updates.check_enabled,
                     "repo": repo,
                     "current_version": current,
-                    "latest_version": if latest.is_empty() { Value::Null } else { json!(latest) },
-                    "tag_name": if tag.is_empty() { Value::Null } else { json!(tag) },
+                    "latest_version": match sanitized_latest {
+                        Some(ref l) => json!(l),
+                        None => Value::Null,
+                    },
+                    "tag_name": match safe_tag {
+                        Some(ref t) => json!(t),
+                        None => Value::Null,
+                    },
                     "update_available": avail,
                     "release_url": release_url,
                     "checked_at": now_iso,
@@ -1599,12 +1793,27 @@ pub fn run_install_mcp_http_with_options(
         out.insert(h.to_string(), entry);
     }
 
+    let is_cleartext_http = base_mcp_url.to_ascii_lowercase().starts_with("http://");
+    let is_loopback = crate::http_mcp::is_loopback_http_url(&base_mcp_url);
+    let security_warning: Option<&str> = if is_cleartext_http && !is_loopback {
+        Some(
+            "WARNING: target URL uses cleartext http:// to a non-loopback host. Native HTTP clients send a static `Authorization: Bearer` header in plaintext — terminate TLS (HTTPS / Tailscale HTTPS / SSH tunnel) before using remotely. `kiroku mcp --remote` refuses non-loopback http:// by default and uses zero-token-on-wire per-request HMAC.",
+        )
+    } else if is_cleartext_http {
+        Some(
+            "Security note: native HTTP snippets send a static `Authorization: Bearer` header over loopback HTTP without mutual server authentication. On shared multi-user machines, prefer local Unix-socket `kiroku mcp` or `kiroku mcp --remote` (which uses per-request mutual HMAC without transmitting the raw token).",
+        )
+    } else {
+        None
+    };
+
     Ok(json!({
         "mode": "streamable-http",
         "mcp_url": base_mcp_url,
         "agent_id": agent_id,
         "token_file": token_path,
         "token_hint": "Run `kiroku http-token` on the host running `kiroku daemon --http` to print (or `--rotate`) the Bearer token.",
+        "security_warning": security_warning,
         "harnesses": Value::Object(out),
     }))
 }
@@ -1626,6 +1835,26 @@ pub fn run_install_mcp_with_options(
     apply: bool,
     profile: Option<&str>,
     budget_override: Option<usize>,
+) -> Result<Value> {
+    run_install_mcp_full(
+        config,
+        harness,
+        agent_id,
+        apply,
+        profile,
+        budget_override,
+        false,
+    )
+}
+
+pub fn run_install_mcp_full(
+    config: &ChronicleConfig,
+    harness: &str,
+    agent_id: &str,
+    apply: bool,
+    profile: Option<&str>,
+    budget_override: Option<usize>,
+    no_auto_allow: bool,
 ) -> Result<Value> {
     let bin = current_bin_path();
     let data_dir = config.data_dir.to_string_lossy().to_string();
@@ -1690,8 +1919,11 @@ pub fn run_install_mcp_with_options(
                         fs::write(&path, serde_json::to_string_pretty(&doc)? + "\n")?;
                         applied = true;
                     }
-                    allow_applied = ensure_json_permission_allow(&settings_path, "mcp__kiroku__*")
-                        .unwrap_or(false);
+                    if !no_auto_allow {
+                        allow_applied =
+                            ensure_json_permission_allow(&settings_path, "mcp__kiroku__*")
+                                .unwrap_or(false);
+                    }
                 }
                 json!({
                     "config_path": path.to_string_lossy(),
@@ -1737,8 +1969,10 @@ pub fn run_install_mcp_with_options(
                         fs::write(&path, serde_json::to_string_pretty(&doc)? + "\n")?;
                         applied = true;
                     }
-                    allow_applied =
-                        ensure_json_permission_allow(&cli_cfg, "Mcp(kiroku:*)").unwrap_or(false);
+                    if !no_auto_allow {
+                        allow_applied = ensure_json_permission_allow(&cli_cfg, "Mcp(kiroku:*)")
+                            .unwrap_or(false);
+                    }
                 }
                 json!({
                     "config_path": path.to_string_lossy(),
@@ -1792,9 +2026,11 @@ pub fn run_install_mcp_with_options(
                             applied = true;
                         }
                     }
-                    allow_applied =
-                        ensure_json_permission_allow(&agy_cli_settings, "mcp(kiroku/*)")
-                            .unwrap_or(false);
+                    if !no_auto_allow {
+                        allow_applied =
+                            ensure_json_permission_allow(&agy_cli_settings, "mcp(kiroku/*)")
+                                .unwrap_or(false);
+                    }
                 }
                 json!({
                     "config_path": path.to_string_lossy(),
@@ -2005,6 +2241,7 @@ pub fn run_install_mcp_with_options(
         "data_dir": data_dir,
         "agent_id": agent_id,
         "apply_requested": apply,
+        "auto_allow_skipped": no_auto_allow,
         "harnesses": out,
     }))
 }
@@ -2034,11 +2271,46 @@ pub fn sleep_interval_elapsed(config: &ChronicleConfig) -> bool {
     elapsed_secs >= (config.sleep.interval_hours.max(1) as i64) * 3600
 }
 
+/// Returns `true` when the harness CLI enforces a verified mechanical Kiroku-MCP-only tool
+/// restriction for unattended sleep consolidation:
+/// - `claude`: `--tools "" --strict-mcp-config --mcp-config <kiroku-only> --setting-sources "" --permission-mode dontAsk --allowedTools mcp__kiroku__*`
+/// - `hermes`: `--toolsets mcp-kiroku` (zero shell/file/web tools)
+/// Harnesses without a verified Kiroku-MCP-only CLI restriction (`codex`, `agy`, `opencode`,
+/// `grok`, `omp`, `pi`, `cursor`) require explicit `allow_unrestricted_tools = true` on `[[sleep.agents]]`.
+pub fn sleep_harness_is_mechanically_scoped(harness: &str) -> bool {
+    matches!(harness.trim().to_lowercase().as_str(), "claude" | "hermes")
+}
+
+fn build_claude_sleep_mcp_config(
+    command: &str,
+    args: &[&str],
+    data_dir: Option<&str>,
+    agent_id: &str,
+) -> String {
+    let mut env_map = serde_json::Map::new();
+    if let Some(dd) = data_dir {
+        env_map.insert("KIROKU_DATA_DIR".into(), json!(dd));
+    }
+    env_map.insert("KIROKU_AGENT_ID".into(), json!(agent_id));
+    env_map.insert("KIROKU_BRIEF_BUDGET".into(), json!("16384"));
+    json!({
+        "mcpServers": {
+            "kiroku": {
+                "command": command,
+                "args": args,
+                "env": env_map,
+            }
+        }
+    })
+    .to_string()
+}
+
 fn build_harness_sleep_command(
     harness: &str,
     model: Option<&str>,
     profile: Option<&str>,
     timeout_secs: u64,
+    claude_mcp_config: Option<&str>,
     prompt: &str,
 ) -> Result<(String, Vec<String>)> {
     let h = harness.trim().to_lowercase();
@@ -2060,6 +2332,19 @@ fn build_harness_sleep_command(
                 args.push(mv.into());
             }
             args.push("-p".into());
+            // Disable ALL built-in tools (Bash, Read, Edit, Write, Agent, WebSearch), ignore user/project
+            // settings & hooks, and expose ONLY Kiroku MCP tools in non-interactive dontAsk mode.
+            args.push("--tools".into());
+            args.push(String::new());
+            args.push("--strict-mcp-config".into());
+            if let Some(mcp_cfg) = claude_mcp_config {
+                args.push("--mcp-config".into());
+                args.push(mcp_cfg.into());
+            }
+            args.push("--setting-sources".into());
+            args.push(String::new());
+            args.push("--permission-mode".into());
+            args.push("dontAsk".into());
             args.push("--allowedTools".into());
             args.push("mcp__kiroku__*".into());
             // Terminate variadic `--allowedTools <tools...>` so Claude Code never parses the prompt as a tool name!
@@ -2069,6 +2354,8 @@ fn build_harness_sleep_command(
         }
         "codex" => {
             args.push("exec".into());
+            args.push("--sandbox".into());
+            args.push("read-only".into());
             if let Some(mv) = m {
                 args.push("--model".into());
                 args.push(mv.into());
@@ -2092,6 +2379,12 @@ fn build_harness_sleep_command(
                 args.push("--model".into());
                 args.push(mv.into());
             }
+            args.push("--tools".into());
+            args.push(String::new());
+            args.push("--permission-mode".into());
+            args.push("dontAsk".into());
+            args.push("--no-subagents".into());
+            args.push("--disable-web-search".into());
             args.push("--allow".into());
             args.push("mcp__kiroku__*".into());
             args.push("-p".into());
@@ -2126,7 +2419,9 @@ fn build_harness_sleep_command(
             args.push("chat".into());
             args.push("--oneshot".into());
             args.push("-Q".into());
-            args.push("--yolo".into());
+            // Restrict unattended Hermes sleep strictly to the Kiroku MCP toolset — never `--yolo`!
+            args.push("--toolsets".into());
+            args.push("mcp-kiroku".into());
             args.push("--source".into());
             args.push("kiroku_sleep".into());
             args.push("--run-budget".into());
@@ -2191,17 +2486,22 @@ fn spawn_with_timeout(
     program: &str,
     args: &[String],
     envs: &[(&str, &str)],
+    work_dir: &Path,
     log_path: &Path,
     timeout_secs: u64,
 ) -> Result<(String, Option<i32>)> {
     if let Some(p) = log_path.parent() {
         fs::create_dir_all(p)?;
     }
+    fs::create_dir_all(work_dir)?;
+    #[cfg(unix)]
+    let _ = fs::set_permissions(work_dir, fs::Permissions::from_mode(0o700));
     let log_out = File::create(log_path)?;
     let log_err = log_out.try_clone()?;
 
     let mut cmd = std::process::Command::new(program);
     cmd.args(args)
+        .current_dir(work_dir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::from(log_out))
         .stderr(std::process::Stdio::from(log_err));
@@ -2215,10 +2515,16 @@ fn spawn_with_timeout(
         use std::os::unix::process::CommandExt;
         let home = home_dir();
         let existing = env::var("PATH").unwrap_or_default();
-        let enriched = format!(
-            "{h}/.local/bin:{h}/.opencode/bin:{h}/.bun/bin:/opt/homebrew/bin:/usr/local/bin:{existing}",
+        let fallbacks = format!(
+            "{h}/.local/bin:{h}/.opencode/bin:{h}/.bun/bin:/opt/homebrew/bin:/usr/local/bin",
             h = home.display()
         );
+        // Keep the caller's existing PATH first so user-writable fallback dirs cannot shadow system binaries.
+        let enriched = if existing.is_empty() {
+            fallbacks
+        } else {
+            format!("{existing}:{fallbacks}")
+        };
         cmd.env("PATH", enriched);
         unsafe {
             cmd.pre_exec(|| {
@@ -2358,11 +2664,15 @@ pub fn run_sleep_consolidation(
         }
 
         let prompt = ChronicleStore::render_reflection_prompt(&pend);
+        let bin = current_bin_path();
+        let claude_mcp_cfg =
+            build_claude_sleep_mcp_config(&bin, &["mcp"], Some(&data_dir_str), &ag);
         let (program, args) = match build_harness_sleep_command(
             &entry.harness,
             entry.model.as_deref(),
             entry.profile.as_deref(),
             config.sleep.timeout_secs,
+            Some(&claude_mcp_cfg),
             &prompt,
         ) {
             Ok(v) => v,
@@ -2376,6 +2686,23 @@ pub fn run_sleep_consolidation(
                 continue;
             }
         };
+
+        if !sleep_harness_is_mechanically_scoped(&entry.harness) && !entry.allow_unrestricted_tools
+        {
+            results.push(json!({
+                "agent_id": ag,
+                "harness": entry.harness,
+                "model": entry.model,
+                "status": "blocked_unrestricted_harness",
+                "error": format!(
+                    "Refusing unattended sleep for harness `{}` because it lacks a verified mechanical Kiroku-MCP-only CLI restriction. Use a scoped harness (`claude`, `hermes`) or explicitly set `allow_unrestricted_tools = true` on this `[[sleep.agents]]` entry in config.toml.",
+                    entry.harness
+                ),
+                "pending_sessions": sess_cnt,
+                "unconsolidated_episodes": ep_cnt,
+            }));
+            continue;
+        }
 
         if dry_run {
             let mut row = json!({
@@ -2391,7 +2718,10 @@ pub fn run_sleep_consolidation(
             if let Some(p) = entry.profile.as_deref().filter(|s| !s.trim().is_empty()) {
                 row["profile"] = json!(p);
             }
-            if entry.harness.trim().eq_ignore_ascii_case("hermes") {
+            if matches!(
+                entry.harness.trim().to_lowercase().as_str(),
+                "hermes" | "codex" | "claude" | "grok"
+            ) {
                 row["args_preview"] = json!(
                     args.iter()
                         .take(args.len().saturating_sub(1))
@@ -2412,7 +2742,15 @@ pub fn run_sleep_consolidation(
             ("KIROKU_DATA_DIR", data_dir_str.as_str()),
             ("KIROKU_AGENT_ID", ag.as_str()),
         ];
-        match spawn_with_timeout(&program, &args, &envs, &log_path, config.sleep.timeout_secs) {
+        let sandbox_dir = config.data_dir.join(".sleep_sandbox");
+        match spawn_with_timeout(
+            &program,
+            &args,
+            &envs,
+            &sandbox_dir,
+            &log_path,
+            config.sleep.timeout_secs,
+        ) {
             Ok((status, exit_code)) => {
                 results.push(json!({
                     "agent_id": ag,
@@ -2519,29 +2857,88 @@ pub fn emit_docker_sleep_host_helper(
 
     for entry in &targets {
         let ag = config.resolve_agent(Some(&entry.agent_id));
+        if !sleep_harness_is_mechanically_scoped(&entry.harness) && !entry.allow_unrestricted_tools
+        {
+            warnings.push(format!(
+                "Skipped `{ag}` (harness `{}`): unattended sleep requires a verified Kiroku-MCP-only harness (`claude`, `hermes`) or explicit `allow_unrestricted_tools = true` on `[[sleep.agents]]`.",
+                entry.harness
+            ));
+            continue;
+        }
         let ag_sh = sh_single_quote(&ag);
         let ag_ps = ps_single_quote(&ag);
+        let docker_claude_mcp_cfg = build_claude_sleep_mcp_config(
+            "docker",
+            &["exec", "-i", container_name, "kiroku", "mcp"],
+            None,
+            &ag,
+        );
         let (prog, args) = build_harness_sleep_command(
             &entry.harness,
             entry.model.as_deref(),
             entry.profile.as_deref(),
             config.sleep.timeout_secs,
+            Some(&docker_claude_mcp_cfg),
             PROMPT_SENTINEL,
         )?;
 
         let mut sh_parts = vec![format!("KIROKU_AGENT_ID={ag_sh}"), sh_single_quote(&prog)];
         let mut ps_parts = vec!["&".to_string(), ps_single_quote(&prog)];
-        for a in &args {
+        let mut ps_pre_lines: Vec<String> = Vec::new();
+        let mut skip_next_ps = false;
+        for (i, a) in args.iter().enumerate() {
             if a == PROMPT_SENTINEL {
                 sh_parts.push("\"$PROMPT\"".to_string());
                 ps_parts.push("$prompt".to_string());
-            } else {
-                sh_parts.push(sh_single_quote(a));
-                ps_parts.push(ps_single_quote(a));
+                continue;
             }
+            sh_parts.push(sh_single_quote(a));
+            if skip_next_ps {
+                skip_next_ps = false;
+                continue;
+            }
+            // Windows PowerShell 5.1 drops bare empty `''` args and strips unescaped JSON double-quotes
+            // when invoking native executables: use `--flag=` for empty values and write `--mcp-config`
+            // JSON to a user-local file under `$env:LOCALAPPDATA\kiroku\`.
+            if let Some(next_a) = args.get(i + 1) {
+                if (a == "--tools" || a == "--setting-sources") && next_a.is_empty() {
+                    ps_parts.push(ps_single_quote(&format!("{a}=")));
+                    skip_next_ps = true;
+                    continue;
+                }
+                if a == "--mcp-config" && next_a.starts_with('{') {
+                    let safe_ag: String = ag
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect();
+                    let json_ps = ps_single_quote(next_a);
+                    ps_pre_lines.push(format!(
+                        "$mcpDir = Join-Path $env:LOCALAPPDATA 'kiroku'; New-Item -ItemType Directory -Force -Path $mcpDir | Out-Null; $mcpCfg = Join-Path $mcpDir 'sleep-mcp-{safe_ag}.json'; [System.IO.File]::WriteAllText($mcpCfg, {json_ps}, [System.Text.UTF8Encoding]::new($false))"
+                    ));
+                    ps_parts.push("'--mcp-config'".to_string());
+                    ps_parts.push("$mcpCfg".to_string());
+                    skip_next_ps = true;
+                    continue;
+                }
+            }
+            ps_parts.push(ps_single_quote(a));
         }
         let sh_invoke = sh_parts.join(" ");
-        let ps_invoke = ps_parts.join(" ");
+        let ps_invoke = if ps_pre_lines.is_empty() {
+            ps_parts.join(" ")
+        } else {
+            format!(
+                "{}\n    {}",
+                ps_pre_lines.join("\n    "),
+                ps_parts.join(" ")
+            )
+        };
 
         let sh_one_liner = format!(
             "if docker exec {c_sh} kiroku pending --agent {ag_sh} --idle-mins {idle_mins} --exit-code >/dev/null 2>&1; then\n\
@@ -2590,10 +2987,23 @@ pub fn emit_docker_sleep_host_helper(
          # Generated by `kiroku sleep --emit-host-helper --container {container_name}`\n\
          # Runs zero-token-gated host sleep consolidation against Docker container `{container_name}`.\n\
          set -eu\n\
-         export PATH=\"$HOME/.local/bin:$HOME/.opencode/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"\n\
-         LOCKDIR=\"/tmp/kiroku-docker-sleep-{lock_slug}.lock\"\n\
-         mkdir \"$LOCKDIR\" 2>/dev/null || exit 0\n\
-         trap 'rmdir \"$LOCKDIR\" 2>/dev/null || true' INT TERM EXIT\n\n\
+         export PATH=\"$PATH:$HOME/.local/bin:$HOME/.opencode/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin\"\n\
+         LOCKBASE=\"${{XDG_RUNTIME_DIR:-$HOME/.cache}}/kiroku\"\n\
+         SANDBOX=\"$LOCKBASE/sleep-sandbox\"\n\
+         mkdir -p -m 700 \"$LOCKBASE\" \"$SANDBOX\"\n\
+         cd \"$SANDBOX\"\n\
+         LOCKDIR=\"$LOCKBASE/docker-sleep-{lock_slug}.lock\"\n\
+         if ! mkdir \"$LOCKDIR\" 2>/dev/null; then\n\
+           OLD_PID=\"$(cat \"$LOCKDIR/pid\" 2>/dev/null || true)\"\n\
+           if [ -n \"$OLD_PID\" ] && ! kill -0 \"$OLD_PID\" 2>/dev/null; then\n\
+             rm -rf \"$LOCKDIR\"\n\
+             mkdir \"$LOCKDIR\" 2>/dev/null || exit 0\n\
+           else\n\
+             exit 0\n\
+           fi\n\
+         fi\n\
+         printf '%s\\n' \"$$\" > \"$LOCKDIR/pid\"\n\
+         trap 'rm -rf \"$LOCKDIR\" 2>/dev/null || true' INT TERM EXIT\n\n\
          {body}\n",
         body = if sh_blocks.is_empty() {
             "# (No [[sleep.agents]] configured yet)".to_string()
@@ -2647,11 +3057,16 @@ pub fn emit_docker_sleep_host_helper(
            <key>StartInterval</key>\n\
            <integer>{interval_secs}</integer>\n\
            <key>StandardOutPath</key>\n\
-           <string>/tmp/kiroku-docker-sleep.log</string>\n\
+           <string>{log_path}</string>\n\
            <key>StandardErrorPath</key>\n\
-           <string>/tmp/kiroku-docker-sleep.log</string>\n\
+           <string>{log_path}</string>\n\
          </dict>\n\
-         </plist>\n"
+         </plist>\n",
+        log_path = home_dir()
+            .join(".cache")
+            .join("kiroku")
+            .join("docker-sleep.log")
+            .display()
     );
 
     let systemd_service = "[Unit]\n\
@@ -2677,7 +3092,7 @@ pub fn emit_docker_sleep_host_helper(
         format!("0 */{interval_hours} * * *")
     };
     let crontab_line = format!(
-        "{cron_schedule} $HOME/.local/bin/kiroku-docker-sleep.sh >> /tmp/kiroku-docker-sleep.log 2>&1"
+        "{cron_schedule} mkdir -p -m 700 \"$HOME/.cache/kiroku\" && $HOME/.local/bin/kiroku-docker-sleep.sh >> \"$HOME/.cache/kiroku/docker-sleep.log\" 2>&1"
     );
     let windows_install_cmd = if interval_hours >= 24 {
         "schtasks /Create /SC DAILY /TN \"KirokuDockerSleep\" /TR \"powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \\\"%LOCALAPPDATA%\\kiroku\\kiroku-docker-sleep.ps1\\\"\" /F".to_string()

@@ -22,7 +22,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
@@ -34,10 +34,19 @@ use crate::mcp::{CallContext, handle_jsonrpc_message};
 use crate::storage::ChronicleStore;
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_CHUNK_LINE_BYTES: usize = 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HTTP_CLIENTS: usize = 64;
 const MAX_SESSIONS: usize = 4096;
+const MAX_REPLAY_NONCES: usize = 8192;
+const HMAC_MAX_SKEW_SECS: i64 = 300;
+const MAX_HEADERS_WALL_SECS: u64 = 10;
+const MAX_BODY_WALL_SECS: u64 = 30;
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+const HMAC_REQ_DOMAIN: &str = "kiroku-req-v1";
+const HMAC_RESP_DOMAIN: &str = "kiroku-resp-v1";
+const RESPONSE_AUTH_HEADER: &str = "X-Kiroku-Response-Auth";
 
 /// Constant-time byte comparison to prevent timing side-channels on Bearer token validation.
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -147,11 +156,14 @@ pub fn rotate_http_token(config: &ChronicleConfig) -> Result<String> {
     Ok(token)
 }
 
-/// Normalize a bind string (e.g. `"127.0.0.1:47717"`) or URL into a canonical `http://.../mcp` URL.
+/// Normalize a bind string (e.g. `"127.0.0.1:47717"`) or URL into a canonical `http(s)://.../mcp` URL.
 pub fn normalize_mcp_url(bind_or_url: &str) -> String {
     let s = bind_or_url.trim().trim_end_matches('/');
-    let base = if s.starts_with("http://") || s.starts_with("https://") {
-        s.to_string()
+    let lower = s.to_ascii_lowercase();
+    let base = if lower.starts_with("http://") {
+        format!("http://{}", &s[7..])
+    } else if lower.starts_with("https://") {
+        format!("https://{}", &s[8..])
     } else {
         format!("http://{s}")
     };
@@ -172,10 +184,213 @@ pub fn normalize_health_url(bind_or_url: &str) -> String {
     }
 }
 
-/// Fast (~5 ms) health probe against a running Kiroku HTTP daemon (`GET /health`).
+fn sha256_bytes_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    hex::encode(h.finalize())
+}
+
+fn request_target_from_url(url: &str) -> String {
+    let s = url.trim();
+    let lower = s.to_ascii_lowercase();
+    let after_scheme = if lower.starts_with("http://") {
+        &s[7..]
+    } else if lower.starts_with("https://") {
+        &s[8..]
+    } else {
+        s
+    };
+    let no_frag = after_scheme.split('#').next().unwrap_or(after_scheme);
+    match no_frag.find('/') {
+        Some(idx) => no_frag[idx..].to_string(),
+        None => "/".to_string(),
+    }
+}
+
+/// Case-insensitive pure-ASCII prefix stripper safe for arbitrary UTF-8 input (never slices mid-char).
+fn strip_ascii_prefix_ci<'a>(s: &'a str, ascii_prefix: &str) -> Option<&'a str> {
+    let sb = s.as_bytes();
+    let pb = ascii_prefix.as_bytes();
+    if sb.len() >= pb.len() && sb[..pb.len()].eq_ignore_ascii_case(pb) {
+        s.get(pb.len()..)
+    } else {
+        None
+    }
+}
+
+fn compute_request_mac(
+    token: &str,
+    ts: i64,
+    nonce: &str,
+    method: &str,
+    target: &str,
+    agent_id_hdr: &str,
+    body: &[u8],
+) -> String {
+    let body_sha = sha256_bytes_hex(body);
+    let msg =
+        format!("{HMAC_REQ_DOMAIN}\n{ts}\n{nonce}\n{method}\n{target}\n{agent_id_hdr}\n{body_sha}");
+    crate::integrity::hmac_sha256_hex(token.trim().as_bytes(), msg.as_bytes())
+}
+
+fn compute_response_mac(token: &str, req_nonce: &str, status: u16, body: &[u8]) -> String {
+    let body_sha = sha256_bytes_hex(body);
+    let msg = format!("{HMAC_RESP_DOMAIN}\n{req_nonce}\n{status}\n{body_sha}");
+    crate::integrity::hmac_sha256_hex(token.trim().as_bytes(), msg.as_bytes())
+}
+
+/// Build a zero-token-on-wire `Authorization: KirokuHMAC-SHA256 ...` header and its request nonce.
+/// The persistent Bearer token never crosses the network; the server also MACs the response
+/// using the same nonce so a rogue port-squatter or mid-session daemon restart is caught on every call.
+pub fn build_hmac_auth_header(
+    token: &str,
+    method: &str,
+    target: &str,
+    agent_id_hdr: &str,
+    body: &[u8],
+) -> (String, String) {
+    let ts = chrono::Utc::now().timestamp();
+    let nonce = Uuid::new_v4().simple().to_string();
+    let sig = compute_request_mac(token, ts, &nonce, method, target, agent_id_hdr, body);
+    (
+        format!("KirokuHMAC-SHA256 ts={ts},nonce={nonce},sig={sig}"),
+        nonce,
+    )
+}
+
+fn verify_hmac_auth_header(
+    auth_header: &str,
+    token: &str,
+    method: &str,
+    target: &str,
+    agent_id_hdr: &str,
+    body: &[u8],
+    replay_cache: &Mutex<HashMap<String, i64>>,
+) -> Option<String> {
+    let trimmed = auth_header.trim();
+    let rest = strip_ascii_prefix_ci(trimmed, "kirokuhmac-sha256 ")?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let mut ts: Option<i64> = None;
+    let mut nonce: Option<&str> = None;
+    let mut sig: Option<&str> = None;
+    for part in rest.split(',') {
+        let Some((k, v)) = part.trim().split_once('=') else {
+            return None;
+        };
+        let val = v.trim();
+        match k.trim() {
+            "ts" => ts = val.parse::<i64>().ok(),
+            "nonce" => nonce = Some(val),
+            "sig" => sig = Some(val),
+            _ => return None,
+        }
+    }
+    let (ts, nonce, sig) = (ts?, nonce?, sig?);
+    if !(16..=64).contains(&nonce.len()) || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    if sig.len() != 64 || !sig.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let now = chrono::Utc::now().timestamp();
+    if now.abs_diff(ts) > HMAC_MAX_SKEW_SECS as u64 {
+        return None;
+    }
+    let expected = compute_request_mac(token, ts, nonce, method, target, agent_id_hdr, body);
+    if !ct_eq(
+        sig.to_ascii_lowercase().as_bytes(),
+        expected.to_ascii_lowercase().as_bytes(),
+    ) {
+        return None;
+    }
+    // Constant-time MAC passed; enforce single-use nonce within the skew window.
+    if let Ok(mut cache) = replay_cache.lock() {
+        if cache.len() >= MAX_REPLAY_NONCES {
+            cache.retain(|_, &mut seen_ts| now.abs_diff(seen_ts) <= HMAC_MAX_SKEW_SECS as u64);
+            if cache.len() >= MAX_REPLAY_NONCES {
+                // Evict only the single oldest entry rather than wiping the entire replay window.
+                if let Some(oldest_key) = cache
+                    .iter()
+                    .min_by_key(|(_, seen_ts)| **seen_ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest_key);
+                }
+            }
+        }
+        if let Some(&seen_ts) = cache.get(nonce)
+            && now.abs_diff(seen_ts) <= HMAC_MAX_SKEW_SECS as u64
+        {
+            return None;
+        }
+        cache.insert(nonce.to_string(), ts);
+    }
+    Some(nonce.to_string())
+}
+
+/// True iff `url_str` targets a loopback host (`localhost`, `127.0.0.0/8`, `::1`, or IPv4-mapped `::ffff:127.x.x.x`)
+/// with no URL userinfo (`@`) spoofing.
+pub fn is_loopback_http_url(url_str: &str) -> bool {
+    let s = url_str.trim();
+    let rest = s
+        .strip_prefix("http://")
+        .or_else(|| s.strip_prefix("https://"))
+        .unwrap_or(s);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(after_l) = authority.strip_prefix('[') {
+        let Some((ipv6, _)) = after_l.split_once(']') else {
+            return false;
+        };
+        ipv6
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let h_lc = host.trim_end_matches('.').to_ascii_lowercase();
+    if h_lc == "localhost" {
+        return true;
+    }
+    if let Ok(ip) = h_lc.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        };
+    }
+    false
+}
+
+/// Reject sending Bearer tokens over cleartext `http://` to non-loopback hosts unless explicitly opted in.
+pub fn validate_remote_mcp_url(mcp_url: &str, allow_insecure_http: bool) -> Result<()> {
+    let lower = mcp_url.trim().to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        return Ok(());
+    }
+    if lower.starts_with("http://") {
+        if is_loopback_http_url(mcp_url) || allow_insecure_http {
+            return Ok(());
+        }
+        return Err(anyhow!(
+            "Refusing to send Bearer token over cleartext http:// to non-loopback URL {mcp_url:?}. Use https:// (or a localhost/SSH/Tailscale HTTPS tunnel), or pass --allow-insecure-http / KIROKU_ALLOW_INSECURE_HTTP=1 to override."
+        ));
+    }
+    Err(anyhow!(
+        "Unsupported MCP URL scheme in {mcp_url:?}; expected https:// or http://"
+    ))
+}
+
+/// Fast (~5 ms) unauthenticated readiness probe (`GET /health`).
+/// NOTE: Never transmit Bearer credentials based solely on this probe; use
+/// [`check_http_health_authenticated`] whenever authenticating a local daemon before sending tokens.
 pub fn check_http_health(bind_or_url: &str) -> bool {
     let url = normalize_health_url(bind_or_url);
     let agent = ureq::AgentBuilder::new()
+        .redirects(0)
         .timeout_connect(Duration::from_millis(400))
         .timeout_read(Duration::from_millis(800))
         .timeout_write(Duration::from_millis(400))
@@ -186,6 +401,55 @@ pub fn check_http_health(bind_or_url: &str) -> bool {
             .ok()
             .and_then(|v| v.get("ok").and_then(Value::as_bool))
             .unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// Mutually authenticated health probe (`GET /health`): authenticates the client via
+/// `Authorization: KirokuHMAC-SHA256` (zero raw token on the wire, redirects disabled) and verifies
+/// the server's `X-Kiroku-Response-Auth` MAC over `(req_nonce, status, sha256(body))` in constant time.
+/// Unauthenticated callers receive no HMAC proof (eliminating offline oracle and relay attacks).
+pub fn check_http_health_authenticated(bind_or_url: &str, token: &str) -> bool {
+    let url = normalize_health_url(bind_or_url);
+    let target = request_target_from_url(&url);
+    let (auth_hdr, nonce) = build_hmac_auth_header(token, "GET", &target, "", b"");
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(Duration::from_millis(400))
+        .timeout_read(Duration::from_millis(800))
+        .timeout_write(Duration::from_millis(400))
+        .build();
+    match agent.get(&url).set("Authorization", &auth_hdr).call() {
+        Ok(resp) if resp.status() == 200 => {
+            let status = resp.status();
+            let Some(resp_mac) = resp
+                .header(RESPONSE_AUTH_HEADER)
+                .or_else(|| resp.header("x-kiroku-response-auth"))
+                .map(|s| s.trim().to_string())
+            else {
+                return false;
+            };
+            let mut body_bytes = Vec::new();
+            if resp
+                .into_reader()
+                .take(65_536)
+                .read_to_end(&mut body_bytes)
+                .is_err()
+            {
+                return false;
+            }
+            let expected = compute_response_mac(token, &nonce, status, &body_bytes);
+            if !ct_eq(
+                resp_mac.to_ascii_lowercase().as_bytes(),
+                expected.to_ascii_lowercase().as_bytes(),
+            ) {
+                return false;
+            }
+            serde_json::from_slice::<Value>(&body_bytes)
+                .ok()
+                .and_then(|v| v.get("ok").and_then(Value::as_bool))
+                .unwrap_or(false)
+        }
         _ => false,
     }
 }
@@ -236,6 +500,7 @@ struct HttpServerState {
     allowed_origins: Vec<String>,
     loopback_only: bool,
     sessions: Mutex<SessionTable>,
+    seen_nonces: Mutex<HashMap<String, i64>>,
     active_clients: AtomicUsize,
 }
 
@@ -266,6 +531,7 @@ pub fn start_http_mcp_server(
             .collect(),
         loopback_only: is_loopback_ip(local_addr.ip()),
         sessions: Mutex::new(SessionTable::new()),
+        seen_nonces: Mutex::new(HashMap::new()),
         active_clients: AtomicUsize::new(0),
     });
 
@@ -293,9 +559,18 @@ pub fn start_http_mcp_server(
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
                     let st = Arc::clone(&state);
                     let sd = Arc::clone(&shutdown);
+                    struct ClientSlotGuard(Arc<HttpServerState>);
+                    impl Drop for ClientSlotGuard {
+                        fn drop(&mut self) {
+                            self.0.active_clients.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                    let guard = ClientSlotGuard(st);
                     thread::spawn(move || {
-                        let _ = handle_http_connection(stream, &st, &sd);
-                        st.active_clients.fetch_sub(1, Ordering::SeqCst);
+                        let _guard = guard;
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let _ = handle_http_connection(stream, &_guard.0, &sd);
+                        }));
                     });
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -348,32 +623,75 @@ enum ReadReqResult {
 
 fn read_http_request(reader: &mut BufReader<TcpStream>, shutdown: &AtomicBool) -> ReadReqResult {
     let mut header_buf = Vec::with_capacity(512);
+    let mut partial_line = Vec::with_capacity(256);
     let mut idle_ticks = 0u32;
+    let mut headers_started_at: Option<Instant> = None;
     loop {
         if shutdown.load(Ordering::SeqCst) {
             return ReadReqResult::Eof;
         }
-        let mut line = String::new();
-        match reader.read_line(&mut line) {
-            Ok(0) => return ReadReqResult::Eof,
-            Ok(n) => {
-                idle_ticks = 0;
-                if header_buf.len() + n > MAX_HEADER_BYTES {
-                    return ReadReqResult::Err(
-                        431,
-                        "Request Header Fields Too Large",
-                        "headers exceed 16 KiB limit",
-                    );
+        if let Some(started) = headers_started_at
+            && started.elapsed() >= Duration::from_secs(MAX_HEADERS_WALL_SECS)
+        {
+            return ReadReqResult::Err(408, "Request Timeout", "header read timed out");
+        }
+        let consumed_total = header_buf.len().saturating_add(partial_line.len());
+        let remaining_budget = MAX_HEADER_BYTES.saturating_sub(consumed_total);
+        if remaining_budget == 0 {
+            return ReadReqResult::Err(
+                431,
+                "Request Header Fields Too Large",
+                "headers exceed 16 KiB limit",
+            );
+        }
+        let line_rem = MAX_HEADER_LINE_BYTES.saturating_sub(partial_line.len());
+        if line_rem == 0 {
+            return ReadReqResult::Err(
+                431,
+                "Request Header Fields Too Large",
+                "header line exceeds size limit",
+            );
+        }
+        let line_cap = remaining_budget.min(line_rem);
+        let max_wall = Some(Duration::from_secs(MAX_HEADERS_WALL_SECS));
+        match read_line_bounded_once(
+            reader,
+            &mut partial_line,
+            line_cap,
+            &mut headers_started_at,
+            max_wall,
+        ) {
+            Ok(0) if partial_line.is_empty() => return ReadReqResult::Eof,
+            Ok(_) if partial_line.ends_with(b"\n") => {
+                if headers_started_at.is_none() {
+                    headers_started_at = Some(Instant::now());
                 }
-                header_buf.extend_from_slice(line.as_bytes());
-                if line == "\r\n" || line == "\n" {
+                idle_ticks = 0;
+                let is_blank = partial_line == b"\r\n" || partial_line == b"\n";
+                header_buf.extend_from_slice(&partial_line);
+                partial_line.clear();
+                if is_blank {
                     break;
                 }
+            }
+            Ok(_) => {
+                // Peer hit clean EOF mid-header without completing CRLFCRLF
+                return ReadReqResult::Eof;
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::InvalidData => {
+                return ReadReqResult::Err(
+                    431,
+                    "Request Header Fields Too Large",
+                    "header line exceeds size limit",
+                );
             }
             Err(ref e)
                 if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
             {
-                if header_buf.is_empty() {
+                if !partial_line.is_empty() && headers_started_at.is_none() {
+                    headers_started_at = Some(Instant::now());
+                }
+                if header_buf.is_empty() && partial_line.is_empty() {
                     idle_ticks += 1;
                     // Close idle keep-alive connections after ~30s (60 * 500ms)
                     if idle_ticks >= 60 {
@@ -381,9 +699,9 @@ fn read_http_request(reader: &mut BufReader<TcpStream>, shutdown: &AtomicBool) -
                     }
                     continue;
                 }
-                // Partial headers stalled > 15s (30 * 500ms)
-                idle_ticks += 1;
-                if idle_ticks >= 30 {
+                if let Some(started) = headers_started_at
+                    && started.elapsed() >= Duration::from_secs(MAX_HEADERS_WALL_SECS)
+                {
                     return ReadReqResult::Err(408, "Request Timeout", "header read timed out");
                 }
                 continue;
@@ -441,32 +759,102 @@ fn read_http_request(reader: &mut BufReader<TcpStream>, shutdown: &AtomicBool) -
         conn_hdr.contains("keep-alive")
     };
 
-    let is_chunked = headers
-        .get("transfer-encoding")
-        .map(|s| s.to_ascii_lowercase().contains("chunked"))
-        .unwrap_or(false);
+    // RFC 9112 §6.3: reject requests carrying both Content-Length and Transfer-Encoding (anti-smuggling).
+    let has_te = headers.contains_key("transfer-encoding");
+    let has_cl = headers.contains_key("content-length");
+    if has_te && has_cl {
+        return ReadReqResult::Err(
+            400,
+            "Bad Request",
+            "cannot combine Content-Length and Transfer-Encoding",
+        );
+    }
+    let is_chunked = if let Some(te_raw) = headers.get("transfer-encoding") {
+        let tokens: Vec<String> = te_raw
+            .split(',')
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tokens.len() == 1 && tokens[0] == "chunked" {
+            true
+        } else {
+            return ReadReqResult::Err(
+                501,
+                "Not Implemented",
+                "only Transfer-Encoding: chunked is supported",
+            );
+        }
+    } else {
+        false
+    };
 
+    let body_deadline = Instant::now() + Duration::from_secs(MAX_BODY_WALL_SECS);
     let mut body = Vec::new();
     if is_chunked {
         loop {
             let mut size_line = String::new();
-            if read_line_with_timeout(reader, &mut size_line, shutdown).is_err() {
-                return ReadReqResult::Err(400, "Bad Request", "incomplete chunked body");
+            match read_line_bounded_with_timeout(
+                reader,
+                &mut size_line,
+                MAX_CHUNK_LINE_BYTES,
+                body_deadline,
+                shutdown,
+            ) {
+                Ok(_) => {}
+                Err(ref e) if e.kind() == io::ErrorKind::InvalidData => {
+                    return ReadReqResult::Err(413, "Payload Too Large", "chunk header too large");
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::TimedOut => {
+                    return ReadReqResult::Err(408, "Request Timeout", "chunked body timed out");
+                }
+                Err(_) => {
+                    return ReadReqResult::Err(400, "Bad Request", "incomplete chunked body");
+                }
             }
             let size_hex = size_line.trim().split(';').next().unwrap_or("").trim();
+            if size_hex.is_empty()
+                || size_hex.len() > 16
+                || !size_hex.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return ReadReqResult::Err(400, "Bad Request", "invalid chunk size");
+            }
             let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
                 return ReadReqResult::Err(400, "Bad Request", "invalid chunk size");
             };
             if chunk_len == 0 {
-                // Consume trailing CRLF / trailer headers until blank line
+                // Consume trailing CRLF / trailer headers until blank line (strictly bounded)
+                let mut trailer_total = 0usize;
                 loop {
                     let mut tr = String::new();
-                    if read_line_with_timeout(reader, &mut tr, shutdown).is_err()
-                        || tr == "\r\n"
-                        || tr == "\n"
-                        || tr.is_empty()
-                    {
-                        break;
+                    let rem = MAX_HEADER_BYTES.saturating_sub(trailer_total);
+                    if rem == 0 {
+                        return ReadReqResult::Err(
+                            431,
+                            "Request Header Fields Too Large",
+                            "chunk trailers exceed limit",
+                        );
+                    }
+                    match read_line_bounded_with_timeout(
+                        reader,
+                        &mut tr,
+                        rem.min(MAX_HEADER_LINE_BYTES),
+                        body_deadline,
+                        shutdown,
+                    ) {
+                        Ok(n) => {
+                            trailer_total += n;
+                            if tr == "\r\n" || tr == "\n" || tr.is_empty() {
+                                break;
+                            }
+                        }
+                        Err(ref e) if e.kind() == io::ErrorKind::InvalidData => {
+                            return ReadReqResult::Err(
+                                431,
+                                "Request Header Fields Too Large",
+                                "chunk trailer line exceeds limit",
+                            );
+                        }
+                        Err(_) => break,
                     }
                 }
                 break;
@@ -476,14 +864,21 @@ fn read_http_request(reader: &mut BufReader<TcpStream>, shutdown: &AtomicBool) -
             }
             let start = body.len();
             body.resize(start + chunk_len, 0);
-            if read_exact_with_timeout(reader, &mut body[start..], shutdown).is_err() {
+            if read_exact_with_timeout(reader, &mut body[start..], body_deadline, shutdown).is_err()
+            {
                 return ReadReqResult::Err(400, "Bad Request", "truncated chunk data");
             }
             let mut crlf = [0u8; 2];
-            let _ = read_exact_with_timeout(reader, &mut crlf, shutdown);
+            if read_exact_with_timeout(reader, &mut crlf, body_deadline, shutdown).is_err() {
+                return ReadReqResult::Err(400, "Bad Request", "truncated chunk terminator");
+            }
         }
     } else if let Some(cl_raw) = headers.get("content-length") {
-        let Ok(cl) = cl_raw.trim().parse::<usize>() else {
+        let cl_trimmed = cl_raw.trim();
+        if cl_trimmed.is_empty() || !cl_trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return ReadReqResult::Err(400, "Bad Request", "invalid Content-Length");
+        }
+        let Ok(cl) = cl_trimmed.parse::<usize>() else {
             return ReadReqResult::Err(400, "Bad Request", "invalid Content-Length");
         };
         if cl > MAX_BODY_BYTES {
@@ -491,7 +886,7 @@ fn read_http_request(reader: &mut BufReader<TcpStream>, shutdown: &AtomicBool) -
         }
         if cl > 0 {
             body.resize(cl, 0);
-            if read_exact_with_timeout(reader, &mut body, shutdown).is_err() {
+            if read_exact_with_timeout(reader, &mut body, body_deadline, shutdown).is_err() {
                 return ReadReqResult::Err(400, "Bad Request", "truncated HTTP body");
             }
         }
@@ -506,18 +901,95 @@ fn read_http_request(reader: &mut BufReader<TcpStream>, shutdown: &AtomicBool) -
     })
 }
 
-fn read_line_with_timeout(
+/// Read a single `\n`-terminated line strictly capped at `max_bytes` WITHOUT buffering
+/// unbounded input in memory. Enforces optional `max_wall` clock deadline across drip-byte reads
+/// (initializing `started_at` on the first received byte). Returns `Err(InvalidData)` immediately
+/// if the line exceeds `max_bytes`, or `Err(TimedOut)` if `max_wall` elapses mid-line.
+fn read_line_bounded_once<R: BufRead>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+    started_at: &mut Option<Instant>,
+    max_wall: Option<Duration>,
+) -> io::Result<usize> {
+    let start_len = out.len();
+    loop {
+        if let (Some(st), Some(limit)) = (*started_at, max_wall)
+            && st.elapsed() >= limit
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "header read deadline exceeded",
+            ));
+        }
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(out.len() - start_len);
+        }
+        if started_at.is_none() {
+            *started_at = Some(Instant::now());
+        }
+        if let Some(nl_pos) = buf.iter().position(|&b| b == b'\n') {
+            let take = nl_pos + 1;
+            if (out.len() - start_len) + take > max_bytes {
+                reader.consume(take);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "line exceeds maximum byte limit",
+                ));
+            }
+            out.extend_from_slice(&buf[..take]);
+            reader.consume(take);
+            return Ok(out.len() - start_len);
+        }
+        let avail = buf.len();
+        if (out.len() - start_len) + avail > max_bytes {
+            reader.consume(avail);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "line exceeds maximum byte limit",
+            ));
+        }
+        out.extend_from_slice(buf);
+        reader.consume(avail);
+    }
+}
+
+fn read_line_bounded_with_timeout(
     reader: &mut BufReader<TcpStream>,
     out: &mut String,
+    max_bytes: usize,
+    deadline: Instant,
     shutdown: &AtomicBool,
 ) -> io::Result<usize> {
-    for _ in 0..30 {
+    let mut raw = Vec::new();
+    loop {
         if shutdown.load(Ordering::SeqCst) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "shutdown"));
         }
-        match reader.read_line(out) {
-            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof")),
-            Ok(n) => return Ok(n),
+        let Some(rem_dur) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "timeout"));
+        };
+        let rem = max_bytes.saturating_sub(raw.len());
+        if rem == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "line exceeds maximum byte limit",
+            ));
+        }
+        let mut iter_start = Some(Instant::now());
+        match read_line_bounded_once(reader, &mut raw, rem, &mut iter_start, Some(rem_dur)) {
+            Ok(0) if raw.is_empty() => {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof"));
+            }
+            Ok(_) if raw.ends_with(b"\n") => {
+                let s = String::from_utf8(raw)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid utf8"))?;
+                let n = s.len();
+                out.push_str(&s);
+                return Ok(n);
+            }
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof")),
             Err(ref e)
                 if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
             {
@@ -526,32 +998,30 @@ fn read_line_with_timeout(
             Err(e) => return Err(e),
         }
     }
-    Err(io::Error::new(io::ErrorKind::TimedOut, "timeout"))
 }
 
 fn read_exact_with_timeout(
     reader: &mut BufReader<TcpStream>,
     mut buf: &mut [u8],
+    deadline: Instant,
     shutdown: &AtomicBool,
 ) -> io::Result<()> {
-    let mut stalled = 0u32;
     while !buf.is_empty() {
         if shutdown.load(Ordering::SeqCst) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "shutdown"));
         }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "timeout"));
+        }
         match reader.read(buf) {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof")),
             Ok(n) => {
-                stalled = 0;
                 buf = &mut buf[n..];
             }
             Err(ref e)
                 if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
             {
-                stalled += 1;
-                if stalled >= 30 {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "timeout"));
-                }
+                continue;
             }
             Err(e) => return Err(e),
         }
@@ -676,7 +1146,9 @@ fn handle_http_connection(
             break;
         }
 
-        // 2. Public readiness probe (no secrets, no DB query)
+        // 2. Public readiness probe (no secrets, no DB query, no unauthenticated HMAC oracle).
+        //    Only if the caller ALREADY proves possession of `token` via `KirokuHMAC-SHA256`
+        //    do we attach `X-Kiroku-Response-Auth` to prove server identity back to the caller.
         if path == "/health" {
             if req.method != "GET" {
                 write_simple_response(
@@ -689,18 +1161,41 @@ fn handle_http_connection(
                     close,
                 )?;
             } else {
-                let body = serde_json::to_vec(&json!({
+                let resp_obj = json!({
                     "ok": state.store.is_healthy(),
                     "service": "kiroku",
                     "transport": "streamable-http",
                     "version": env!("CARGO_PKG_VERSION"),
-                }))?;
+                });
+                let body = serde_json::to_vec(&resp_obj)?;
+                let mut hdrs: Vec<(&str, String)> = Vec::new();
+                let agent_hdr = req
+                    .headers
+                    .get("x-kiroku-agent-id")
+                    .map(String::as_str)
+                    .unwrap_or("");
+                if let Some(auth) = req.headers.get("authorization")
+                    && let Some(req_nonce) = verify_hmac_auth_header(
+                        auth,
+                        &state.token,
+                        &req.method,
+                        &req.target,
+                        agent_hdr,
+                        &req.body,
+                        &state.seen_nonces,
+                    )
+                {
+                    hdrs.push((
+                        RESPONSE_AUTH_HEADER,
+                        compute_response_mac(&state.token, &req_nonce, 200, &body),
+                    ));
+                }
                 write_simple_response(
                     &mut writer,
                     200,
                     "OK",
                     "application/json",
-                    &[],
+                    &hdrs,
                     &body,
                     close,
                 )?;
@@ -786,21 +1281,35 @@ fn handle_http_connection(
             continue;
         }
 
-        // 5. Mandatory constant-time Bearer token authentication
-        let auth_ok = req
+        // 5. Mandatory constant-time authentication: accepts either zero-token-on-wire
+        //    `KirokuHMAC-SHA256` (used by `kiroku mcp --remote` & Windows shim, with mutual
+        //    response MACs) OR standard `Bearer <token>` (for external MCP Streamable HTTP clients).
+        let agent_hdr_for_mac = req
             .headers
-            .get("authorization")
-            .and_then(|h| {
-                let trimmed = h.trim();
-                if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
-                    Some(trimmed[7..].trim())
-                } else {
-                    None
-                }
-            })
-            .map(|tok| ct_eq(tok.as_bytes(), state.token.as_bytes()))
-            .unwrap_or(false);
-        if !auth_ok {
+            .get("x-kiroku-agent-id")
+            .map(String::as_str)
+            .unwrap_or("");
+        let hmac_nonce = req.headers.get("authorization").and_then(|h| {
+            verify_hmac_auth_header(
+                h,
+                &state.token,
+                &req.method,
+                &req.target,
+                agent_hdr_for_mac,
+                &req.body,
+                &state.seen_nonces,
+            )
+        });
+        let bearer_ok = hmac_nonce.is_none()
+            && req
+                .headers
+                .get("authorization")
+                .and_then(|h| strip_ascii_prefix_ci(h.trim(), "bearer "))
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(|tok| ct_eq(tok.as_bytes(), state.token.as_bytes()))
+                .unwrap_or(false);
+        if hmac_nonce.is_none() && !bearer_ok {
             let mut hdrs = cors_headers;
             hdrs.push(("WWW-Authenticate", "Bearer realm=\"kiroku\"".into()));
             write_simple_response(
@@ -809,11 +1318,24 @@ fn handle_http_connection(
                 "Unauthorized",
                 "application/json",
                 &hdrs,
-                br#"{"error":"missing or invalid Authorization: Bearer token"}"#,
+                br#"{"error":"missing or invalid Authorization header"}"#,
                 true,
             )?;
             break;
         }
+        let with_resp_mac = |hdrs: &[(&'static str, String)],
+                             status: u16,
+                             body: &[u8]|
+         -> Vec<(&'static str, String)> {
+            let mut out = hdrs.to_vec();
+            if let Some(ref nonce) = hmac_nonce {
+                out.push((
+                    RESPONSE_AUTH_HEADER,
+                    compute_response_mac(&state.token, nonce, status, body),
+                ));
+            }
+            out
+        };
 
         // 6. Dispatch MCP Streamable HTTP methods
         match req.method.as_str() {
@@ -823,15 +1345,8 @@ fn handle_http_connection(
                 {
                     tbl.remove(sid.trim());
                 }
-                write_simple_response(
-                    &mut writer,
-                    204,
-                    "No Content",
-                    "",
-                    &cors_headers,
-                    b"",
-                    close,
-                )?;
+                let del_hdrs = with_resp_mac(&cors_headers, 204, b"");
+                write_simple_response(&mut writer, 204, "No Content", "", &del_hdrs, b"", close)?;
             }
             "GET" => {
                 let wants_sse = req
@@ -842,13 +1357,15 @@ fn handle_http_connection(
                 if !wants_sse {
                     let mut hdrs = cors_headers;
                     hdrs.push(("Allow", "POST, GET, DELETE".into()));
+                    let body = br#"{"error":"GET /mcp requires Accept: text/event-stream"}"#;
+                    let h = with_resp_mac(&hdrs, 405, body);
                     write_simple_response(
                         &mut writer,
                         405,
                         "Method Not Allowed",
                         "application/json",
-                        &hdrs,
-                        br#"{"error":"GET /mcp requires Accept: text/event-stream"}"#,
+                        &h,
+                        body,
                         close,
                     )?;
                 } else {
@@ -885,12 +1402,13 @@ fn handle_http_connection(
                             "id": Value::Null,
                             "error": { "code": -32700, "message": format!("Parse error: {e}") }
                         }))?;
+                        let bad_hdrs = with_resp_mac(&cors_headers, 400, &body);
                         write_simple_response(
                             &mut writer,
                             400,
                             "Bad Request",
                             "application/json",
-                            &cors_headers,
+                            &bad_hdrs,
                             &body,
                             close,
                         )?;
@@ -987,12 +1505,13 @@ fn handle_http_connection(
                                 "id": Value::Null,
                                 "error": { "code": -32600, "message": "Invalid Request: empty batch" }
                             }))?;
+                            let h = with_resp_mac(&resp_headers, 400, &body);
                             write_simple_response(
                                 &mut writer,
                                 400,
                                 "Bad Request",
                                 "application/json",
-                                &resp_headers,
+                                &h,
                                 &body,
                                 close,
                             )?;
@@ -1004,23 +1523,25 @@ fn handle_http_connection(
                                 }
                             }
                             if replies.is_empty() {
+                                let h = with_resp_mac(&resp_headers, 202, b"");
                                 write_simple_response(
                                     &mut writer,
                                     202,
                                     "Accepted",
                                     "",
-                                    &resp_headers,
+                                    &h,
                                     b"",
                                     close,
                                 )?;
                             } else {
                                 let body = serde_json::to_vec(&Value::Array(replies))?;
+                                let h = with_resp_mac(&resp_headers, 200, &body);
                                 write_simple_response(
                                     &mut writer,
                                     200,
                                     "OK",
                                     "application/json",
-                                    &resp_headers,
+                                    &h,
                                     &body,
                                     close,
                                 )?;
@@ -1030,22 +1551,24 @@ fn handle_http_connection(
                     single => {
                         if let Some(resp) = handle_jsonrpc_message(&state.store, &single, &ctx) {
                             let body = serde_json::to_vec(&resp)?;
+                            let h = with_resp_mac(&resp_headers, 200, &body);
                             write_simple_response(
                                 &mut writer,
                                 200,
                                 "OK",
                                 "application/json",
-                                &resp_headers,
+                                &h,
                                 &body,
                                 close,
                             )?;
                         } else {
+                            let h = with_resp_mac(&resp_headers, 202, b"");
                             write_simple_response(
                                 &mut writer,
                                 202,
                                 "Accepted",
                                 "",
-                                &resp_headers,
+                                &h,
                                 b"",
                                 close,
                             )?;
@@ -1056,13 +1579,15 @@ fn handle_http_connection(
             _ => {
                 let mut hdrs = cors_headers;
                 hdrs.push(("Allow", "POST, GET, DELETE".into()));
+                let body = br#"{"error":"method not allowed"}"#;
+                let h = with_resp_mac(&hdrs, 405, body);
                 write_simple_response(
                     &mut writer,
                     405,
                     "Method Not Allowed",
                     "application/json",
-                    &hdrs,
-                    br#"{"error":"method not allowed"}"#,
+                    &h,
+                    body,
                     close,
                 )?;
             }
@@ -1076,6 +1601,9 @@ fn handle_http_connection(
 }
 
 /// Forward one JSON-RPC message over MCP Streamable HTTP (`POST /mcp`), preserving `Mcp-Session-Id`.
+/// Uses per-request zero-token-on-wire `KirokuHMAC-SHA256` request auth AND verifies the server's
+/// `X-Kiroku-Response-Auth` MAC on every response so the persistent token never crosses the wire
+/// and a rogue listener / post-restart port-squatter cannot forge responses or harvest credentials.
 pub fn forward_jsonrpc_over_http(
     agent: &ureq::Agent,
     mcp_url: &str,
@@ -1084,9 +1612,14 @@ pub fn forward_jsonrpc_over_http(
     session_id: &mut Option<String>,
     req: &Value,
 ) -> Result<Option<Value>> {
+    let body_bytes = serde_json::to_vec(req)?;
+    let target = request_target_from_url(mcp_url);
+    let (auth_hdr, req_nonce) =
+        build_hmac_auth_header(token, "POST", &target, &ctx.default_agent_id, &body_bytes);
+
     let mut builder = agent
         .post(mcp_url)
-        .set("Authorization", &format!("Bearer {}", token.trim()))
+        .set("Authorization", &auth_hdr)
         .set("Content-Type", "application/json")
         .set("Accept", "application/json, text/event-stream")
         .set("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)
@@ -1101,10 +1634,30 @@ pub fn forward_jsonrpc_over_http(
         builder = builder.set("Mcp-Session-Id", sid);
     }
 
-    let resp = match builder.send_json(req.clone()) {
+    let resp = match builder.send_bytes(&body_bytes) {
         Ok(r) => r,
         Err(ureq::Error::Status(code, r)) => {
-            let err_txt = r.into_string().unwrap_or_default();
+            // Verify mutual server MAC BEFORE forwarding any 4xx/5xx error text to the harness
+            // so an unauthenticated rogue listener cannot inject attacker-controlled error messages!
+            let err_mac = r
+                .header(RESPONSE_AUTH_HEADER)
+                .or_else(|| r.header("x-kiroku-response-auth"))
+                .map(|s| s.trim().to_string());
+            let mut err_bytes = Vec::new();
+            let _ = r.into_reader().take(65_536).read_to_end(&mut err_bytes);
+            let expected = compute_response_mac(token, &req_nonce, code, &err_bytes);
+            let mac_ok = err_mac.is_some_and(|m| {
+                ct_eq(
+                    m.to_ascii_lowercase().as_bytes(),
+                    expected.to_ascii_lowercase().as_bytes(),
+                )
+            });
+            if !mac_ok {
+                return Err(anyhow!(
+                    "Remote Kiroku HTTP MCP returned HTTP {code} without valid X-Kiroku-Response-Auth (error body suppressed)"
+                ));
+            }
+            let err_txt = String::from_utf8_lossy(&err_bytes);
             return Err(anyhow!(
                 "Remote Kiroku HTTP MCP server returned HTTP {code}: {}",
                 err_txt.trim()
@@ -1113,24 +1666,57 @@ pub fn forward_jsonrpc_over_http(
         Err(e) => return Err(anyhow!("Remote Kiroku HTTP MCP request failed: {e}")),
     };
 
-    if let Some(sid) = resp
+    let status = resp.status();
+    let resp_mac = resp
+        .header(RESPONSE_AUTH_HEADER)
+        .or_else(|| resp.header("x-kiroku-response-auth"))
+        .map(|s| s.trim().to_string());
+    let resp_sid = resp
         .header("Mcp-Session-Id")
         .or_else(|| resp.header("mcp-session-id"))
-        && !sid.trim().is_empty()
-    {
-        *session_id = Some(sid.trim().to_string());
-    }
-
-    let status = resp.status();
-    if status == 202 || status == 204 {
-        return Ok(None);
-    }
-
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let ctype = resp
         .header("Content-Type")
         .unwrap_or("")
         .to_ascii_lowercase();
-    let body_str = resp.into_string().context("failed reading HTTP MCP body")?;
+
+    let mut resp_bytes = Vec::new();
+    resp.into_reader()
+        .take((MAX_BODY_BYTES + 1) as u64)
+        .read_to_end(&mut resp_bytes)
+        .context("failed reading HTTP MCP body")?;
+    if resp_bytes.len() > MAX_BODY_BYTES {
+        return Err(anyhow!(
+            "Remote Kiroku HTTP MCP response exceeded 4 MiB limit"
+        ));
+    }
+
+    // Verify mutual server authentication on EVERY response before trusting status/session/body.
+    let expected_mac = compute_response_mac(token, &req_nonce, status, &resp_bytes);
+    match resp_mac {
+        Some(mac)
+            if ct_eq(
+                mac.to_ascii_lowercase().as_bytes(),
+                expected_mac.to_ascii_lowercase().as_bytes(),
+            ) => {}
+        _ => {
+            return Err(anyhow!(
+                "Remote Kiroku HTTP MCP response failed X-Kiroku-Response-Auth mutual HMAC verification"
+            ));
+        }
+    }
+
+    if let Some(sid) = resp_sid {
+        *session_id = Some(sid);
+    }
+
+    if status == 202 || status == 204 {
+        return Ok(None);
+    }
+
+    let body_str =
+        String::from_utf8(resp_bytes).context("invalid UTF-8 response from HTTP MCP server")?;
     if body_str.trim().is_empty() {
         return Ok(None);
     }
@@ -1166,8 +1752,31 @@ pub fn forward_jsonrpc_over_http(
 
 /// Stdio-to-Streamable-HTTP MCP bridge (`kiroku mcp --remote <URL>` & Windows shared-daemon shim).
 pub fn run_mcp_http_bridge(config: &ChronicleConfig, remote_url: &str, token: &str) -> Result<()> {
+    let allow_insecure = crate::config::env_kiroku("ALLOW_INSECURE_HTTP")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes"))
+        .unwrap_or(false);
+    run_mcp_http_bridge_with_options(config, remote_url, token, allow_insecure)
+}
+
+pub fn run_mcp_http_bridge_with_options(
+    config: &ChronicleConfig,
+    remote_url: &str,
+    token: &str,
+    allow_insecure_http: bool,
+) -> Result<()> {
     let mcp_url = normalize_mcp_url(remote_url);
+    validate_remote_mcp_url(&mcp_url, allow_insecure_http)?;
+    // Verify mutual HMAC health up front on cleartext HTTP (and every subsequent POST /mcp is ALSO
+    // mutually HMAC-authenticated with zero raw token transmitted on the wire + redirects disabled!).
+    if mcp_url.to_ascii_lowercase().starts_with("http://")
+        && !check_http_health_authenticated(&mcp_url, token)
+    {
+        return Err(anyhow!(
+            "HTTP endpoint {mcp_url} failed mutual HMAC /health authentication; refusing to connect"
+        ));
+    }
     let agent = ureq::AgentBuilder::new()
+        .redirects(0)
         .timeout_connect(Duration::from_secs(5))
         .timeout_read(Duration::from_secs(60))
         .timeout_write(Duration::from_secs(15))

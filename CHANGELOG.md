@@ -5,6 +5,40 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ---
 
+## [1.3.5] — 2026-12-18
+
+### Security & Hardening
+- **Least-privilege unattended sleep consolidation (`setup.rs`, `config.rs`):**
+  - **Claude Code:** Restricts headless sleep strictly to Kiroku MCP tools (`--tools "" --strict-mcp-config --mcp-config <kiroku-only> --setting-sources "" --permission-mode dontAsk --allowedTools mcp__kiroku__* --`).
+  - **Hermes Agent:** Replaces `--yolo` with `--toolsets mcp-kiroku` (zero shell/filesystem/web tools).
+  - **Codex CLI:** Adds `--sandbox read-only` to `codex exec` (and requires `allow_unrestricted_tools = true` since `read-only` still permits reading files outside Kiroku).
+  - **Sandbox CWD & unrestricted harness opt-in:** Runs all headless sleep subprocesses with `current_dir` isolated to an empty `0700` `<data_dir>/.sleep_sandbox` directory (instead of `$HOME`). Harnesses without a verified Kiroku-MCP-only CLI restriction (`codex`, `agy`, `opencode`, `grok`, `omp`, `pi`, `cursor`) now refuse unattended sleep by default unless `allow_unrestricted_tools = true` is explicitly set on their `[[sleep.agents]]` entry.
+- **Zero-token-on-wire per-request mutual HTTP authentication (`http_mcp.rs`, `daemon.rs`, `setup.rs`):**
+  - Introduces `Authorization: KirokuHMAC-SHA256 ts=...,nonce=...,sig=...` with single-use replay protection, `.redirects(0)`, and per-response `X-Kiroku-Response-Auth` server MACs. `kiroku mcp --remote`, the Windows shared-daemon shim, and `kiroku doctor` now authenticate every request and verify every response without transmitting the raw Bearer token on the wire. Standard `Authorization: Bearer <token>` remains supported for external MCP Streamable HTTP clients (with explicit cleartext warnings in `install-mcp --http`).
+  - Refuses cleartext `http://` to non-loopback `--remote` URLs unless `--allow-insecure-http` / `KIROKU_ALLOW_INSECURE_HTTP=1` is explicitly passed.
+- **HTTP/1.1 parser & framing hardening (`http_mcp.rs`):**
+  - Replaces unbounded `read_line` with strictly capped line/chunk/trailer readers, preserves partial lines across socket timeouts, enforces single wall-clock header/body deadlines, rejects combined `Content-Length` + `Transfer-Encoding` requests (`400 Bad Request`), and validates strict hex chunk sizes.
+- **Per-render boot & sleep data boundaries (`brief.rs`, `storage.rs`, `mcp.rs`):**
+  - Wraps cold-boot stored memory (`Stage 1` & `Stage 2`) and all sleep-consolidation prompt sections (sessions, unconsolidated episodes, active facts, stale facts) inside per-render random-nonce boundary tags (`<stored_memory_data_<nonce>>` / `<untrusted_transcript_data_<nonce>>`), strips C0 control and Unicode `Cf` invisible/bidi/tag characters, flattens single-line fields (and rejects newlines/control chars in titles, subjects, and predicates on write), and emits all protocol footers (`[STAGE 2 AVAILABLE (2/2)]`, `[REFLECTION DUE]`, `[UPDATE AVAILABLE]`, `[MAINTENANCE]`) strictly after the closing boundary tag.
+- **Built-in SHA-256 verification for ONNX model & runtime (`embedder.rs`, `setup.rs`, `config.rs`):**
+  - Verifies downloaded and loaded default `Qdrant/bge-small-en-v1.5-onnx-Q` model/tokenizer files and Microsoft ONNX Runtime `v1.20.1` archives & extracted libraries against built-in SHA-256 digests across all 6 platforms (`osx-arm64`, `osx-x86_64`, `linux-x64`, `linux-aarch64`, `win-x64`, `win-arm64`). Custom/system binaries can pin explicit `[embedder] model_sha256` / `ort_sha256` or opt out via `KIROKU_ALLOW_UNVERIFIED_ONNX=1`.
+- **Private Unix socket directory & kernel peer-credential verification (`config.rs`, `daemon.rs`):**
+  - Eliminates direct `/tmp` fallback sockets in favor of symlink-safe `O_NOFOLLOW` / `fchmod(0o700)` private directories (`$XDG_RUNTIME_DIR/kiroku/` or `/tmp/kiroku-<uid>/`), persists the fallback path in `<data_dir>/.daemon_socket` (`0600`), binds with atomic `umask(0o177)`, verifies parent/socket ownership and `getpeereid` / `SO_PEERCRED` peer UID on every client connection, and verifies `.pid` file ownership before signaling.
+- **Additional defense-in-depth (`setup.rs`, `extractor.rs`, `main.rs`):**
+  - Strictly validates release tags and deterministically builds GitHub release URLs in update checks; adds `kiroku install-mcp --no-auto-allow`; expands transcript secret redaction (PEM/PGP private keys, JWTs, credentialed DB/HTTP URIs, `hf_`/`ghs_`/`glpat-`/`sk_live_`/`aws_secret_access_key`/`Authorization: Basic`/`KIROKU_*_TOKEN`); keeps caller `PATH` ahead of fallback user bin dirs in sleep runners; adds stale-PID lock recovery and private log paths in Docker sleep host helpers.
+- **Dependency updates (`Cargo.toml`, `Cargo.lock`):**
+  - Upgraded `rusqlite` `0.32.1` → `0.44.0` (`libsqlite3-sys` `0.41.0`) and `zip` `2.6.1` → `9.10.0` to resolve upstream SQLite and ZIP security advisories.
+
+### Added
+- **Two-stage RAM-cached cold boot & 24h cross-harness active sessions (`brief.rs`, `storage.rs`, `mcp.rs`):**
+  - Guarantees `kiroku_boot(format="brief")` stays inline-safe under low-cap harness cliffs (8 KiB) while preserving 100% verbatim `SELF CORE` and `## USER` summary, pre-rendering `stage="context"` in RAM for `<1 ms` continuation, surfacing a 24h cross-harness `## ACTIVE SESSIONS` rollup, and attaching a non-blocking `core_budget_advisory` on `kiroku_core_update`.
+
+### Upgrade Notes (`v1.3.4` → `v1.3.5`)
+- **Custom/older ONNX Runtime libraries:** `v1.3.5` verifies `libonnxruntime` against Microsoft ONNX Runtime `v1.20.1` by default. If you use a system-packaged or older local `libonnxruntime`, either replace it with verified `v1.20.1` (via `kiroku init`), pin its hash in `[embedder] ort_sha256 = "<sha256>"`, or set `KIROKU_ALLOW_UNVERIFIED_ONNX=1`.
+- **Unattended sleep harnesses:** If your `config.toml` runs `[[sleep.agents]]` on `codex`, `agy`, `opencode`, `grok`, `omp`, `pi`, or `cursor`, either switch to a verified Kiroku-MCP-only harness (`claude`, `hermes`) or explicitly add `allow_unrestricted_tools = true` to that agent entry.
+
+---
+
 ## [1.3.4] — 2026-12-16
 
 ### Added

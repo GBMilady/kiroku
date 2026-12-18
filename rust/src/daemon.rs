@@ -135,7 +135,7 @@ mod platform {
     use std::thread;
     use std::time::{Duration, Instant, UNIX_EPOCH};
 
-    use anyhow::{Context, Result};
+    use anyhow::{Context, Result, anyhow};
     use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
 
@@ -311,9 +311,45 @@ mod platform {
             return Ok(());
         };
 
-        // We exclusively own this data_dir's daemon slot; any leftover socket file is guaranteed stale.
-        if sock.exists() {
-            let _ = fs::remove_file(&sock);
+        // Verify parent directory ownership/permissions and refuse to unlink foreign or non-socket paths.
+        {
+            use std::os::unix::fs::{FileTypeExt, MetadataExt};
+            let uid = unsafe { libc::geteuid() };
+            if let Some(parent) = sock.parent() {
+                // Self-heal a fresh euid-owned `data_dir` (including canonical target of a symlinked
+                // `data_dir`) created under umask 002 before rejecting!
+                let canon_data_dir = fs::canonicalize(&config.data_dir).ok();
+                if parent == config.data_dir || canon_data_dir.as_deref() == Some(parent) {
+                    let _ = crate::config::ensure_private_unix_dir(parent);
+                }
+                let pmeta = fs::symlink_metadata(parent).with_context(|| {
+                    format!("failed to stat socket parent dir {}", parent.display())
+                })?;
+                if pmeta.file_type().is_symlink() || !pmeta.is_dir() || pmeta.uid() != uid {
+                    return Err(anyhow!(
+                        "Refusing to bind Unix socket in untrusted directory {} (must be a real directory owned by uid {uid})",
+                        parent.display()
+                    ));
+                }
+                if (pmeta.mode() & 0o022) != 0 {
+                    return Err(anyhow!(
+                        "Refusing to bind Unix socket in group/world-writable directory {}",
+                        parent.display()
+                    ));
+                }
+            }
+            if let Ok(smeta) = fs::symlink_metadata(&sock) {
+                if smeta.file_type().is_symlink()
+                    || !smeta.file_type().is_socket()
+                    || smeta.uid() != uid
+                {
+                    return Err(anyhow!(
+                        "Refusing to remove pre-existing non-socket or foreign-owned path {}",
+                        sock.display()
+                    ));
+                }
+                fs::remove_file(&sock)?;
+            }
         }
 
         let db_path = config.db_path();
@@ -321,14 +357,35 @@ mod platform {
         let store = Arc::new(ChronicleStore::open_for_daemon(config)?);
         let initial_inode = db_file_inode(&db_path);
 
-        let listener = UnixListener::bind(&sock)
-            .with_context(|| format!("failed to bind Unix socket {}", sock.display()))?;
-        // Strictly user-only permissions (0600)
+        // Bind with tight umask (0177 -> 0600) so there is zero race window before chmod.
+        let listener = {
+            let old_umask = unsafe { libc::umask(0o177) };
+            let res = UnixListener::bind(&sock);
+            unsafe { libc::umask(old_umask) };
+            res.with_context(|| format!("failed to bind Unix socket {}", sock.display()))?
+        };
         let _ = fs::set_permissions(&sock, fs::Permissions::from_mode(0o600));
         listener.set_nonblocking(true)?;
 
         let pid_path = sock.with_extension("pid");
         let _ = fs::write(&pid_path, std::process::id().to_string());
+        let _ = fs::set_permissions(&pid_path, fs::Permissions::from_mode(0o600));
+
+        // Persist fallback socket path in `<data_dir>/.daemon_socket` (0600) so clients with
+        // different $XDG_RUNTIME_DIR environments always meet at the exact same private socket.
+        let sock_marker = crate::config::persisted_socket_marker_path(&cfg_for_bg.data_dir);
+        let default_sock = fs::canonicalize(&cfg_for_bg.data_dir)
+            .unwrap_or_else(|_| cfg_for_bg.data_dir.clone())
+            .join("kiroku.sock");
+        if sock != default_sock {
+            let tmp_marker = sock_marker.with_extension(format!("tmp.{}", std::process::id()));
+            if fs::write(&tmp_marker, format!("{}\n", sock.display())).is_ok() {
+                let _ = fs::set_permissions(&tmp_marker, fs::Permissions::from_mode(0o600));
+                let _ = fs::rename(&tmp_marker, &sock_marker);
+            }
+        } else {
+            let _ = fs::remove_file(&sock_marker);
+        }
 
         // Release restore_sh now that DB is open & socket is bound; keep _daemon_lock held until exit!
         drop(restore_sh);
@@ -410,6 +467,9 @@ mod platform {
         }
 
         let _ = fs::remove_file(&pid_path);
+        if sock != default_sock {
+            let _ = fs::remove_file(&sock_marker);
+        }
         drop(store);
 
         // If chronicle.db was manually swapped underneath us (inode changed), SQLite deliberately
@@ -600,46 +660,192 @@ mod platform {
         Some((sig, healthy))
     }
 
-    /// Gracefully stop a running daemon bound to `socket_path` and wait until its `.daemon.lock`
-    /// is completely released (confirming all in-flight client writes drained and DB FD closed).
-    /// Returns `Ok(true)` if a live daemon was detected and stopped, `Ok(false)` if none was running.
+    fn verify_connected_peer_euid(stream: &UnixStream, uid: libc::uid_t) -> Result<()> {
+        use std::os::unix::io::AsRawFd;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            let mut peer_uid: libc::uid_t = 0;
+            let mut peer_gid: libc::gid_t = 0;
+            let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut peer_uid, &mut peer_gid) };
+            if rc != 0 || peer_uid != uid {
+                return Err(anyhow!(
+                    "Refusing Unix socket connection: peer uid check failed (expected {uid})"
+                ));
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+            let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_PEERCRED,
+                    (&mut cred as *mut libc::ucred).cast(),
+                    &mut len,
+                )
+            };
+            if rc != 0 || cred.uid != uid {
+                return Err(anyhow!(
+                    "Refusing Unix socket connection: SO_PEERCRED uid mismatch (expected {uid})"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn legacy_tmp_socket_path(data_dir: &Path) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(data_dir.to_string_lossy().as_bytes());
+        let short = &hex::encode(h.finalize())[..10];
+        let uid = unsafe { libc::geteuid() };
+        PathBuf::from(format!("/tmp/kiroku-{uid}-{short}.sock"))
+    }
+
+    /// Connect to a legacy pre-v1.3.5 `/tmp/kiroku-<uid>-<hash>.sock` socket solely to check its
+    /// version or send `daemon/shutdown` during upgrade. Still strictly verifies non-symlink `lstat`,
+    /// `S_IFSOCK`, socket owner `uid == euid`, and kernel peer credentials (`getpeereid`/`SO_PEERCRED`).
+    fn connect_verified_legacy_tmp_socket(legacy_sock: &Path) -> Result<UnixStream> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let uid = unsafe { libc::geteuid() };
+        let smeta = fs::symlink_metadata(legacy_sock)
+            .with_context(|| format!("failed to stat legacy socket {}", legacy_sock.display()))?;
+        if smeta.file_type().is_symlink() || !smeta.file_type().is_socket() || smeta.uid() != uid {
+            return Err(anyhow!(
+                "Refusing legacy socket {}: not an euid-owned Unix socket",
+                legacy_sock.display()
+            ));
+        }
+        let stream = UnixStream::connect(legacy_sock)?;
+        verify_connected_peer_euid(&stream, uid)?;
+        Ok(stream)
+    }
+
+    /// Verify socket path, parent directory, and connected peer UID all belong to `geteuid()`.
+    fn connect_verified_unix_socket(socket_path: &Path) -> Result<UnixStream> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let uid = unsafe { libc::geteuid() };
+        if let Some(parent) = socket_path.parent() {
+            let pmeta = fs::symlink_metadata(parent)
+                .with_context(|| format!("failed to stat socket parent {}", parent.display()))?;
+            if pmeta.file_type().is_symlink()
+                || !pmeta.is_dir()
+                || pmeta.uid() != uid
+                || (pmeta.mode() & 0o022) != 0
+            {
+                return Err(anyhow!(
+                    "Refusing to connect to Unix socket in untrusted directory {}",
+                    parent.display()
+                ));
+            }
+        }
+        let smeta = fs::symlink_metadata(socket_path)
+            .with_context(|| format!("failed to stat socket {}", socket_path.display()))?;
+        if smeta.file_type().is_symlink() || !smeta.file_type().is_socket() || smeta.uid() != uid {
+            return Err(anyhow!(
+                "Refusing to connect to non-socket or foreign-owned path {}",
+                socket_path.display()
+            ));
+        }
+        let stream = UnixStream::connect(socket_path)?;
+        verify_connected_peer_euid(&stream, uid)?;
+        Ok(stream)
+    }
+
+    fn read_verified_pid(pid_path: &Path) -> Option<libc::pid_t> {
+        use std::os::unix::fs::MetadataExt;
+        let uid = unsafe { libc::geteuid() };
+        if let Some(parent) = pid_path.parent() {
+            let pm = fs::symlink_metadata(parent).ok()?;
+            if pm.file_type().is_symlink()
+                || !pm.is_dir()
+                || pm.uid() != uid
+                || (pm.mode() & 0o022) != 0
+            {
+                return None;
+            }
+        }
+        let meta = fs::symlink_metadata(pid_path).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.uid() != uid {
+            return None;
+        }
+        let pid_str = fs::read_to_string(pid_path).ok()?;
+        let pid = pid_str.trim().parse::<libc::pid_t>().ok()?;
+        if pid > 1 { Some(pid) } else { None }
+    }
+
+    /// Gracefully stop a running daemon bound to `socket_path` (or a legacy pre-v1.3.5 fallback path)
+    /// and wait until its `.daemon.lock` is completely released.
     pub fn stop_daemon_if_running(socket_path: &Path, data_dir: &Path) -> Result<bool> {
-        let pid_path = socket_path.with_extension("pid");
         let dlock = daemon_lock_path(data_dir);
         let mut was_running = false;
 
-        if let Ok(mut stream) = UnixStream::connect(socket_path) {
-            was_running = true;
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-            let env_msg = DaemonEnvelope {
-                default_agent_id: "default".to_string(),
-                thread_id: None,
-                request: json!({"jsonrpc": "2.0", "id": 0, "method": "daemon/shutdown"}),
-                client_sig: Some(binary_build_signature()),
-                brief_budget: None,
+        // Probe primary socket path + any persisted marker + legacy v1.3.4 /tmp/kiroku-<uid>-<hash>.sock
+        let mut candidates: Vec<(PathBuf, bool)> = vec![(socket_path.to_path_buf(), false)];
+        let marker = crate::config::persisted_socket_marker_path(data_dir);
+        if let Ok(saved) = fs::read_to_string(&marker) {
+            let p = PathBuf::from(saved.trim());
+            if !p.as_os_str().is_empty() && !candidates.iter().any(|(c, _)| c == &p) {
+                candidates.push((p, false));
+            }
+        }
+        let legacy = legacy_tmp_socket_path(data_dir);
+        if !candidates.iter().any(|(c, _)| c == &legacy) {
+            candidates.push((legacy, true));
+        }
+
+        for (cand, is_legacy_tmp) in &candidates {
+            let conn = if *is_legacy_tmp {
+                connect_verified_legacy_tmp_socket(cand)
+            } else {
+                connect_verified_unix_socket(cand)
             };
-            if let Ok(mut wire) = serde_json::to_string(&env_msg) {
-                wire.push('\n');
-                let _ = stream.write_all(wire.as_bytes());
-                let _ = stream.flush();
-                let mut reader = BufReader::new(stream);
-                let mut buf = String::new();
-                let _ = reader.read_line(&mut buf);
-            }
-            // Wait up to 3.5s for graceful daemon exit + .daemon.lock release
-            for _ in 0..175 {
-                let sock_gone = !socket_path.exists() || UnixStream::connect(socket_path).is_err();
-                let lock_free = FileLock::try_acquire_exclusive(&dlock)
-                    .ok()
-                    .flatten()
-                    .is_some();
-                if sock_gone && lock_free {
-                    return Ok(true);
+            if let Ok(mut stream) = conn {
+                was_running = true;
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                let env_msg = DaemonEnvelope {
+                    default_agent_id: "default".to_string(),
+                    thread_id: None,
+                    request: json!({"jsonrpc": "2.0", "id": 0, "method": "daemon/shutdown"}),
+                    client_sig: Some(binary_build_signature()),
+                    brief_budget: None,
+                };
+                if let Ok(mut wire) = serde_json::to_string(&env_msg) {
+                    wire.push('\n');
+                    let _ = stream.write_all(wire.as_bytes());
+                    let _ = stream.flush();
+                    let mut reader = BufReader::new(stream);
+                    let mut buf = String::new();
+                    let _ = reader.read_line(&mut buf);
                 }
-                thread::sleep(Duration::from_millis(20));
+                for _ in 0..175 {
+                    let sock_gone = if *is_legacy_tmp {
+                        !cand.exists() || connect_verified_legacy_tmp_socket(cand).is_err()
+                    } else {
+                        !cand.exists() || connect_verified_unix_socket(cand).is_err()
+                    };
+                    let lock_free = FileLock::try_acquire_exclusive(&dlock)
+                        .ok()
+                        .flatten()
+                        .is_some();
+                    if sock_gone && lock_free {
+                        return Ok(true);
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
             }
-        } else if FileLock::try_acquire_exclusive(&dlock)
+        }
+
+        if FileLock::try_acquire_exclusive(&dlock)
             .ok()
             .flatten()
             .is_none()
@@ -648,23 +854,21 @@ mod platform {
             was_running = true;
         }
 
-        // Fallback: SIGTERM PID from pidfile if still running
-        if (socket_path.exists() && UnixStream::connect(socket_path).is_ok())
+        // Fallback: SIGTERM PID from verified euid-owned pidfile if still running
+        let pid_path = socket_path.with_extension("pid");
+        if connect_verified_unix_socket(socket_path).is_ok()
             || FileLock::try_acquire_exclusive(&dlock)
                 .ok()
                 .flatten()
                 .is_none()
         {
             was_running = true;
-            if let Ok(pid_str) = fs::read_to_string(&pid_path)
-                && let Ok(pid) = pid_str.trim().parse::<libc::pid_t>()
-                && pid > 1
-            {
+            if let Some(pid) = read_verified_pid(&pid_path) {
                 unsafe {
                     libc::kill(pid, libc::SIGTERM);
                 }
                 for _ in 0..150 {
-                    let sock_gone = UnixStream::connect(socket_path).is_err();
+                    let sock_gone = connect_verified_unix_socket(socket_path).is_err();
                     let lock_free = FileLock::try_acquire_exclusive(&dlock)
                         .ok()
                         .flatten()
@@ -675,8 +879,13 @@ mod platform {
                     thread::sleep(Duration::from_millis(20));
                 }
             }
-            let _ = fs::remove_file(socket_path);
-            let _ = fs::remove_file(&pid_path);
+            if socket_path
+                .parent()
+                .is_some_and(crate::config::is_trusted_unix_dir)
+            {
+                let _ = fs::remove_file(socket_path);
+                let _ = fs::remove_file(&pid_path);
+            }
         }
 
         if FileLock::try_acquire_exclusive(&dlock)
@@ -700,7 +909,7 @@ mod platform {
         let sock = &config.socket_path;
         let my_sig = binary_build_signature_for_key(config.integrity_key.as_deref());
 
-        if let Ok(mut s) = UnixStream::connect(sock) {
+        if let Ok(mut s) = connect_verified_unix_socket(sock) {
             // Verify daemon binary signature + health.
             // "Newer wins": an older client shim NEVER kills a newer running daemon (stops stale-shim
             // ping-pong loops during in-place upgrades!).
@@ -718,6 +927,34 @@ mod platform {
                 }
                 _ => {
                     drop(s);
+                    let _ = stop_daemon_if_running(sock, &config.data_dir);
+                }
+            }
+        }
+
+        // Seamless upgrade handoff: if `.daemon.lock` is held by an older pre-v1.3.5 daemon still
+        // listening on the legacy `/tmp/kiroku-<uid>-<hash>.sock` path, verify peer UID + version
+        // and gracefully stop it before spawning the new private-dir daemon!
+        let dlock = daemon_lock_path(&config.data_dir);
+        if FileLock::try_acquire_exclusive(&dlock)
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            let legacy = legacy_tmp_socket_path(&config.data_dir);
+            if legacy != *sock
+                && let Ok(mut ls) = connect_verified_legacy_tmp_socket(&legacy)
+            {
+                let my_ver = env!("CARGO_PKG_VERSION");
+                let keep_legacy = match query_daemon_version(&mut ls) {
+                    Some((ref sig, true)) => {
+                        let daemon_ver = sig.split(':').next().unwrap_or("");
+                        crate::setup::is_newer_version(daemon_ver, my_ver)
+                    }
+                    _ => false,
+                };
+                drop(ls);
+                if !keep_legacy {
                     let _ = stop_daemon_if_running(sock, &config.data_dir);
                 }
             }
@@ -758,7 +995,7 @@ mod platform {
         // Wait up to 45 seconds (in 25 ms increments) for socket readiness so first-time migrations
         // on large 500 MB+ v1 stores never time out while fast boots still connect in ~25 ms!
         for _ in 0..1800 {
-            if let Ok(s) = UnixStream::connect(sock) {
+            if let Ok(s) = connect_verified_unix_socket(sock) {
                 let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
                 let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
                 return Ok(s);
@@ -963,7 +1200,7 @@ mod platform {
     }
 
     pub fn check_daemon_alive(socket_path: &Path) -> bool {
-        socket_path.exists() && UnixStream::connect(socket_path).is_ok()
+        connect_verified_unix_socket(socket_path).is_ok()
     }
 } // mod platform (unix)
 
@@ -981,7 +1218,7 @@ mod platform {
     use std::thread;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-    use anyhow::{Context, Result};
+    use anyhow::{Context, Result, anyhow};
     use serde_json::Value;
 
     use crate::config::ChronicleConfig;
@@ -1312,21 +1549,24 @@ mod platform {
             let _ = maybe_spawn_background_daemon(&config);
         }
 
-        // When `[http] enabled = true` on Windows, proxy MCP calls over loopback Streamable HTTP
-        // to the shared background daemon so all open harness tabs share ONE ONNX session + ONE vector slab!
+        // When `[http] enabled = true` on Windows with a loopback bind, proxy MCP calls over
+        // mutually HMAC-authenticated loopback Streamable HTTP so all open harness tabs share ONE
+        // ONNX session + ONE vector slab without ever transmitting the raw Bearer token on the wire.
         if !force_standalone && config.http.enabled {
-            for _ in 0..80 {
-                if crate::http_mcp::check_http_health(&config.http.bind) {
-                    if let Some(tok) = crate::http_mcp::read_existing_http_token(&config) {
+            let local_url = crate::http_mcp::normalize_mcp_url(&config.http.bind);
+            if crate::http_mcp::is_loopback_http_url(&local_url)
+                && let Ok(tok) = crate::http_mcp::load_or_create_http_token(&config)
+            {
+                for _ in 0..80 {
+                    if crate::http_mcp::check_http_health_authenticated(&config.http.bind, &tok) {
                         return crate::http_mcp::run_mcp_http_bridge(
                             &config,
                             &config.http.bind,
                             &tok,
                         );
                     }
-                    break;
+                    thread::sleep(Duration::from_millis(125));
                 }
-                thread::sleep(Duration::from_millis(125));
             }
         }
 
