@@ -361,6 +361,11 @@ jobs:
     needs: [plan, build]
     runs-on: ubuntu-24.04
     steps:
+      - name: Checkout release tag docs
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.tag }}
+
       - name: Download built artifacts
         uses: actions/download-artifact@v8
         with:
@@ -383,6 +388,16 @@ jobs:
           if [ "${#ARCHIVES[@]}" -eq 0 ]; then
             echo "No release archives found in dist/" >&2
             exit 1
+          fi
+
+          DOC_ASSETS=()
+          if [ -f BOOTSTRAP.md ]; then
+            cp BOOTSTRAP.md dist/BOOTSTRAP.md
+            DOC_ASSETS+=(dist/BOOTSTRAP.md)
+          fi
+          if [ -f skills/kiroku/SKILL.md ]; then
+            cp skills/kiroku/SKILL.md dist/SKILL.md
+            DOC_ASSETS+=(dist/SKILL.md)
           fi
 
           (
@@ -420,10 +435,48 @@ jobs:
               for name in sorted(sums):
                   out.write(f"{sums[name]}  {name}\n")
           PY
-            gh release upload "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" "${ARCHIVES[@]}" dist/SHA256SUMS.txt --clobber
+            gh release upload "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" "${ARCHIVES[@]}" "${DOC_ASSETS[@]}" dist/SHA256SUMS.txt --clobber
           else
             sort -k2 /tmp/new-sums.txt > dist/SHA256SUMS.txt
-            CREATE_ARGS=(release create "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" --verify-tag "${ARCHIVES[@]}" dist/SHA256SUMS.txt --generate-notes)
+            python3 - <<'PY'
+          import os, re
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["RELEASE_TAG"]
+          ver = tag.lstrip("v").split("-", 1)[0]
+
+          sections = []
+          if os.path.exists("CHANGELOG.md"):
+              txt = open("CHANGELOG.md", encoding="utf-8").read()
+              pat = re.compile(
+                  rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+                  re.MULTILINE | re.DOTALL,
+              )
+              m = pat.search(txt)
+              if m:
+                  body = m.group(1).strip()
+                  body = re.sub(r"\n---\s*$", "", body).strip()
+                  if body:
+                      sections.append(body)
+
+          docs_block = (
+              f"### Version-Pinned Docs & Bootstrap (`{tag}`)\n"
+              f"- **Agent Bootstrap Guide (`BOOTSTRAP.md`):** "
+              f"[Browse at `{tag}`](https://github.com/{repo}/blob/{tag}/BOOTSTRAP.md) · "
+              f"[Direct Download](https://github.com/{repo}/releases/download/{tag}/BOOTSTRAP.md)\n"
+              f"- **Agent Skill (`SKILL.md`):** "
+              f"[Browse at `{tag}`](https://github.com/{repo}/blob/{tag}/skills/kiroku/SKILL.md) · "
+              f"[Direct Download](https://github.com/{repo}/releases/download/{tag}/SKILL.md)\n"
+              f"- **Changelog (`CHANGELOG.md`):** "
+              f"[View at `{tag}`](https://github.com/{repo}/blob/{tag}/CHANGELOG.md)\n"
+          )
+          sections.append(docs_block)
+
+          with open("/tmp/release-notes.md", "w", encoding="utf-8") as out:
+              out.write("\n\n---\n\n".join(sections) + "\n")
+          PY
+            NOTES_TEXT="$(cat /tmp/release-notes.md)"
+            CREATE_ARGS=(release create "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" --verify-tag "${ARCHIVES[@]}" "${DOC_ASSETS[@]}" dist/SHA256SUMS.txt --notes "$NOTES_TEXT" --generate-notes)
             if [ "$PRERELEASE" = "true" ]; then
               echo "Creating OS-scoped prerelease $RELEASE_TAG ($PLATFORM — /releases/latest untouched)"
               CREATE_ARGS+=(--prerelease)
