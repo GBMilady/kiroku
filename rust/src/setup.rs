@@ -343,11 +343,11 @@ idle_mins = 15
 timeout_secs = 300
 # Opt in per lineage so you control which models run unattended.
 # Per-agent `tool_policy`: "kiroku_only" (default) | "read_only" (epistemic verification) | "autonomous" (dream-lab).
-# On `claude`, `hermes`, `grok`, and `opencode`, "read_only" and "autonomous" run two-pass by default (Pass 1 strictly kiroku_only,
+# On `claude`, `hermes`, `grok`, `opencode`, and `pi`, "read_only" and "autonomous" run two-pass by default (Pass 1 strictly kiroku_only,
 # Pass 2 in `workdir` with vetted Kiroku memory + optional `agenda`; set `single_pass = true` for one pass).
 # [[sleep.agents]]
 # agent_id = "opus"
-# harness = "claude"           # claude | hermes | grok | opencode (or codex/agy/omp/pi/cursor with allow_unrestricted_tools = true)
+# harness = "claude"           # claude | hermes | grok | opencode | pi (or codex/agy/omp/cursor with allow_unrestricted_tools = true)
 # model = "claude-opus-5-5"    # optional
 # tool_policy = "kiroku_only"  # kiroku_only | read_only | autonomous
 # allow_web = false            # optional for read_only: enable WebSearch/WebFetch (claude) or `web` (hermes)
@@ -795,7 +795,7 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
     let sleep_agents_paused = paused_sleep_agents(config);
     if !sleep_agents_paused.is_empty() {
         warnings.push(format!(
-            "Sleep consolidation is paused for {} — add `allow_unrestricted_tools = true` to their `[[sleep.agents]]` entry in config.toml (or switch harness to `claude`/`hermes`/`grok`/`opencode`) to keep them consolidating on schedule.",
+            "Sleep consolidation is paused for {} — add `allow_unrestricted_tools = true` to their `[[sleep.agents]]` entry in config.toml (or switch harness to `claude`/`hermes`/`grok`/`opencode`/`pi`) to keep them consolidating on schedule.",
             sleep_agents_paused.join(", ")
         ));
     }
@@ -2293,14 +2293,15 @@ pub fn sleep_interval_elapsed(config: &ChronicleConfig) -> bool {
 /// - `hermes`: `--toolsets mcp-kiroku` (zero shell/file/web tools)
 /// - `grok`: hermetic `HOME`/`GROK_HOME` (all `[compat.*]` disabled, Kiroku-only `config.toml`, isolated `--leader-socket`) + `--tools search_tool,use_tool --permission-mode dontAsk --no-subagents --disable-web-search --no-memory --no-plan --allow mcp__kiroku__*`
 /// - `opencode`: hermetic `HOME`/`XDG_*` + ephemeral `opencode.jsonc` (Kiroku-only MCP + `kiroku-sleep` agent denying `*` and allowing `kiroku_*`) + `opencode run --standalone --auto --archived --agent kiroku-sleep`
+/// - `pi`: hermetic `HOME`/`PI_CODING_AGENT_DIR` (Kiroku-only `mcp.json` with `"exposure": "direct"`, symlinked `auth.json`/`models.json`) + `--no-builtin-tools --no-extensions -e builtin:mcp --no-skills --no-context-files --no-prompt-templates --no-themes --no-session --no-approve --tools mcp__kiroku__*`
 ///
 /// Harnesses without a verified Kiroku-MCP-only CLI restriction (`codex`, `agy`,
-/// `omp`, `pi`, `cursor`) require explicit `allow_unrestricted_tools = true` (or
+/// `omp`, `cursor`) require explicit `allow_unrestricted_tools = true` (or
 /// `tool_policy = "autonomous"` / `tool_policy = "read_only"` where supported).
 pub fn sleep_harness_is_mechanically_scoped(harness: &str) -> bool {
     matches!(
         harness.trim().to_lowercase().as_str(),
-        "claude" | "hermes" | "grok" | "opencode"
+        "claude" | "hermes" | "grok" | "opencode" | "pi"
     )
 }
 
@@ -2319,8 +2320,8 @@ pub fn sleep_harness_supports_read_only(harness: &str) -> bool {
 /// Resolve the effective `SleepToolPolicy` for a `[[sleep.agents]]` entry:
 /// - Explicit `tool_policy` (`"kiroku_only"` | `"read_only"` | `"autonomous"`) always wins.
 /// - When `tool_policy` is omitted on a mechanically scoped harness (`claude`, `hermes`, `grok`,
-///   `opencode`) and `allow_unrestricted_tools = true`, unlocks `Autonomous` so users opting in on
-///   those harnesses are no longer kept locked to Kiroku MCP.
+///   `opencode`, `pi`) and `allow_unrestricted_tools = true`, unlocks `Autonomous` so users opting
+///   in on those harnesses are no longer kept locked to Kiroku MCP.
 /// - Otherwise defaults to `KirokuOnly` (preserving `v1.3.5` behavior on un-scopable harnesses where
 ///   `allow_unrestricted_tools = true` unblocks pure consolidation without surprise Pass 2 writes).
 pub fn resolve_sleep_tool_policy(entry: &SleepAgentConfig) -> Result<SleepToolPolicy> {
@@ -2791,6 +2792,92 @@ pub fn prepare_opencode_sleep_sandbox(
     })
 }
 
+/// Build a Kiroku-only Pi Coding Agent (`earendil-works/pi`) `mcp.json` using `"exposure": "direct"`
+/// so all `mcp__kiroku__*` tools are declared directly without `codemode` or `tool_search` and
+/// the first prompt waits for Kiroku to finish connecting.
+pub fn build_pi_sleep_mcp_json(
+    command: &str,
+    args: &[&str],
+    data_dir: Option<&str>,
+    agent_id: &str,
+) -> Value {
+    let mut env_map = serde_json::Map::new();
+    if let Some(dd) = data_dir {
+        env_map.insert("KIROKU_DATA_DIR".into(), json!(dd));
+    }
+    env_map.insert("KIROKU_AGENT_ID".into(), json!(agent_id));
+    env_map.insert("KIROKU_BRIEF_BUDGET".into(), json!("16384"));
+    json!({
+        "mcpServers": {
+            "kiroku": {
+                "command": command,
+                "args": args,
+                "exposure": "direct",
+                "env": env_map,
+            }
+        }
+    })
+}
+
+/// Create an ephemeral `0700` hermetic sandbox for `pi` (`earendil-works/pi`) `KirokuOnly` sleep
+/// consolidation: empty `HOME`, isolated `PI_CODING_AGENT_DIR` with `0600` Kiroku-only `mcp.json`
+/// (`"exposure": "direct"`), symlinked `auth.json` and `models.json` when present (omitting
+/// ambient `settings.json`, extensions, skills, and `AGENTS.md`), and empty `work_dir`.
+pub fn prepare_pi_sleep_sandbox(
+    real_home: &Path,
+    kiroku_bin: &str,
+    data_dir: &str,
+    agent_id: &str,
+) -> Result<HermeticSleepSandbox> {
+    let td = tempfile::Builder::new()
+        .prefix("kiroku-pi-sleep-")
+        .tempdir()?;
+    #[cfg(unix)]
+    let _ = fs::set_permissions(td.path(), fs::Permissions::from_mode(0o700));
+
+    let fake_home = td.path().join("home");
+    let pi_agent = td.path().join("pi_agent");
+    let work_dir = td.path().join("work");
+    for d in [&fake_home, &pi_agent, &work_dir] {
+        fs::create_dir_all(d)?;
+        #[cfg(unix)]
+        let _ = fs::set_permissions(d, fs::Permissions::from_mode(0o700));
+    }
+
+    let real_pi_agent = real_home.join(".pi").join("agent");
+    for fname in ["auth.json", "models.json"] {
+        link_or_copy_auth_file(&real_pi_agent.join(fname), &pi_agent.join(fname));
+    }
+
+    let config_path = pi_agent.join("mcp.json");
+    let mcp_json = build_pi_sleep_mcp_json(kiroku_bin, &["mcp"], Some(data_dir), agent_id);
+    fs::write(&config_path, serde_json::to_string_pretty(&mcp_json)?)?;
+    #[cfg(unix)]
+    let _ = fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600));
+
+    #[allow(unused_mut)]
+    let mut env_overrides = vec![
+        ("HOME".to_string(), fake_home.to_string_lossy().into_owned()),
+        (
+            "PI_CODING_AGENT_DIR".to_string(),
+            pi_agent.to_string_lossy().into_owned(),
+        ),
+    ];
+    #[cfg(windows)]
+    env_overrides.push((
+        "USERPROFILE".to_string(),
+        fake_home.to_string_lossy().into_owned(),
+    ));
+
+    Ok(HermeticSleepSandbox {
+        _tempdir: td,
+        work_dir,
+        env_overrides,
+        leader_socket: None,
+        config_path,
+    })
+}
+
 fn prepare_hermetic_sleep_sandbox(
     harness: &str,
     policy: SleepToolPolicy,
@@ -2807,6 +2894,9 @@ fn prepare_hermetic_sleep_sandbox(
             &real_home, kiroku_bin, data_dir, agent_id,
         )?)),
         "opencode" => Ok(Some(prepare_opencode_sleep_sandbox(
+            &real_home, kiroku_bin, data_dir, agent_id,
+        )?)),
+        "pi" => Ok(Some(prepare_pi_sleep_sandbox(
             &real_home, kiroku_bin, data_dir, agent_id,
         )?)),
         _ => Ok(None),
@@ -3016,14 +3106,57 @@ fn build_harness_sleep_command(
             args.push(prompt.into());
             "grok".to_string()
         }
-        "omp" | "pi" => {
+        "omp" => {
             if let Some(mv) = m {
                 args.push("--model".into());
                 args.push(mv.into());
             }
             args.push("-p".into());
             args.push(prompt.into());
-            h
+            "omp".to_string()
+        }
+        "pi" => {
+            if let Some(mv) = m {
+                args.push("--model".into());
+                args.push(mv.into());
+            }
+            match policy {
+                SleepToolPolicy::KirokuOnly => {
+                    // Disable built-in tools (`read`, `bash`, `edit`, `write`), ambient extensions,
+                    // skills, AGENTS.md context files, prompt templates, themes, session writes,
+                    // and project auto-trust; load ONLY `builtin:mcp` and allow ONLY `mcp__kiroku__*`
+                    // (paired with hermetic `PI_CODING_AGENT_DIR/mcp.json` using `"exposure": "direct"`).
+                    args.push("--no-builtin-tools".into());
+                    args.push("--no-extensions".into());
+                    args.push("-e".into());
+                    args.push("builtin:mcp".into());
+                    args.push("--no-skills".into());
+                    args.push("--no-context-files".into());
+                    args.push("--no-prompt-templates".into());
+                    args.push("--no-themes".into());
+                    args.push("--no-session".into());
+                    args.push("--no-approve".into());
+                    args.push("--tools".into());
+                    args.push("mcp__kiroku__*".into());
+                }
+                SleepToolPolicy::ReadOnly => {
+                    args.push("--no-extensions".into());
+                    args.push("-e".into());
+                    args.push("builtin:mcp".into());
+                    args.push("--no-skills".into());
+                    args.push("--no-context-files".into());
+                    args.push("--no-prompt-templates".into());
+                    args.push("--no-themes".into());
+                    args.push("--no-session".into());
+                    args.push("--no-approve".into());
+                    args.push("--tools".into());
+                    args.push("read,grep,find,ls,mcp__kiroku__*".into());
+                }
+                SleepToolPolicy::Autonomous => {}
+            }
+            args.push("-p".into());
+            args.push(prompt.into());
+            "pi".to_string()
         }
         "cursor" => {
             args.push("-p".into());
@@ -3288,7 +3421,7 @@ pub fn run_sleep_consolidation(
     let preview_args = |harness_name: &str, cmd_args: &[String]| -> Option<Value> {
         if matches!(
             harness_name.trim().to_lowercase().as_str(),
-            "hermes" | "codex" | "claude" | "grok" | "opencode"
+            "hermes" | "codex" | "claude" | "grok" | "opencode" | "pi"
         ) {
             Some(json!(
                 cmd_args
@@ -3357,7 +3490,7 @@ pub fn run_sleep_consolidation(
                     entry.harness
                 ),
                 _ => format!(
-                    "Refusing unattended sleep for harness `{}` because it lacks a verified mechanical Kiroku-MCP-only CLI restriction. Use a scoped harness (`claude`, `hermes`, `grok`, `opencode`) or explicitly set `allow_unrestricted_tools = true` (or `tool_policy = \"autonomous\"`) on this `[[sleep.agents]]` entry in config.toml.",
+                    "Refusing unattended sleep for harness `{}` because it lacks a verified mechanical Kiroku-MCP-only CLI restriction. Use a scoped harness (`claude`, `hermes`, `grok`, `opencode`, `pi`) or explicitly set `allow_unrestricted_tools = true` (or `tool_policy = \"autonomous\"`) on this `[[sleep.agents]]` entry in config.toml.",
                     entry.harness
                 ),
             };
@@ -3934,7 +4067,7 @@ pub fn emit_docker_sleep_host_helper(
         };
         if !sleep_policy_is_authorized(&entry.harness, policy, entry.allow_unrestricted_tools) {
             warnings.push(format!(
-                "Skipped `{ag}` (harness `{}`, tool_policy `{}`): unattended sleep requires a mechanically scoped harness (`claude`, `hermes`, `grok`, `opencode`, or `codex` for `read_only`) or explicit `allow_unrestricted_tools = true` / `tool_policy = \"autonomous\"` on `[[sleep.agents]]`.",
+                "Skipped `{ag}` (harness `{}`, tool_policy `{}`): unattended sleep requires a mechanically scoped harness (`claude`, `hermes`, `grok`, `opencode`, `pi`, or `codex` for `read_only`) or explicit `allow_unrestricted_tools = true` / `tool_policy = \"autonomous\"` on `[[sleep.agents]]`.",
                 entry.harness,
                 policy.as_str()
             ));
@@ -4057,6 +4190,24 @@ pub fn emit_docker_sleep_host_helper(
                  \x20   (cd \"$OC_TMP/work\" && HOME=\"$OC_TMP/home\" XDG_CONFIG_HOME=\"$OC_TMP/config\" XDG_DATA_HOME=\"$OC_TMP/share\" XDG_STATE_HOME=\"$OC_TMP/state\" XDG_CACHE_HOME=\"$OC_TMP/cache\" {cmd_line}) || true\n\
                  \x20   rm -rf \"$OC_TMP\""
             )
+        } else if h_norm == "pi" && policy == SleepToolPolicy::KirokuOnly {
+            let pi_mcp_json = serde_json::to_string(&build_pi_sleep_mcp_json(
+                "docker",
+                &["exec", "-i", container_name, "kiroku", "mcp"],
+                None,
+                &ag,
+            ))?;
+            let json_sh = sh_single_quote(&pi_mcp_json);
+            let cmd_line = sh_parts.join(" ");
+            format!(
+                "PI_TMP=\"$(mktemp -d)\"\n\
+                 \x20   mkdir -p -m 700 \"$PI_TMP/home\" \"$PI_TMP/pi_agent\" \"$PI_TMP/work\"\n\
+                 \x20   [ -f \"$HOME/.pi/agent/auth.json\" ] && ln -s \"$HOME/.pi/agent/auth.json\" \"$PI_TMP/pi_agent/auth.json\" || true\n\
+                 \x20   [ -f \"$HOME/.pi/agent/models.json\" ] && ln -s \"$HOME/.pi/agent/models.json\" \"$PI_TMP/pi_agent/models.json\" || true\n\
+                 \x20   printf '%s' {json_sh} > \"$PI_TMP/pi_agent/mcp.json\" && chmod 600 \"$PI_TMP/pi_agent/mcp.json\"\n\
+                 \x20   (cd \"$PI_TMP/work\" && HOME=\"$PI_TMP/home\" PI_CODING_AGENT_DIR=\"$PI_TMP/pi_agent\" {cmd_line}) || true\n\
+                 \x20   rm -rf \"$PI_TMP\""
+            )
         } else {
             format!("{} || true", sh_parts.join(" "))
         };
@@ -4099,6 +4250,26 @@ pub fn emit_docker_sleep_host_helper(
                  \x20     $prevHome = $env:HOME; $prevUp = $env:USERPROFILE; $prevXc = $env:XDG_CONFIG_HOME; $prevXd = $env:XDG_DATA_HOME; $prevXs = $env:XDG_STATE_HOME; $prevXk = $env:XDG_CACHE_HOME\n\
                  \x20     try {{ $env:HOME = $fakeHome; $env:USERPROFILE = $fakeHome; $env:XDG_CONFIG_HOME = Join-Path $ocTmp 'config'; $env:XDG_DATA_HOME = Join-Path $ocTmp 'share'; $env:XDG_STATE_HOME = Join-Path $ocTmp 'state'; $env:XDG_CACHE_HOME = Join-Path $ocTmp 'cache'; Push-Location $workDir; {cmd_line} }} finally {{ Pop-Location; $env:HOME = $prevHome; $env:USERPROFILE = $prevUp; $env:XDG_CONFIG_HOME = $prevXc; $env:XDG_DATA_HOME = $prevXd; $env:XDG_STATE_HOME = $prevXs; $env:XDG_CACHE_HOME = $prevXk }}\n\
                  \x20   }} finally {{ Remove-Item -Recurse -Force $ocTmp -ErrorAction SilentlyContinue }}"
+            )
+        } else if h_norm == "pi" && policy == SleepToolPolicy::KirokuOnly {
+            let pi_mcp_json = serde_json::to_string(&build_pi_sleep_mcp_json(
+                "docker",
+                &["exec", "-i", container_name, "kiroku", "mcp"],
+                None,
+                &ag,
+            ))?;
+            let json_ps = ps_single_quote(&pi_mcp_json);
+            let cmd_line = ps_parts.join(" ");
+            format!(
+                "$piTmp = Join-Path ([System.IO.Path]::GetTempPath()) ('kiroku-pi-sleep-' + [System.Guid]::NewGuid().ToString('N'))\n\
+                 \x20   try {{\n\
+                 \x20     $piAgent = Join-Path $piTmp 'pi_agent'; $fakeHome = Join-Path $piTmp 'home'; $workDir = Join-Path $piTmp 'work'\n\
+                 \x20     New-Item -ItemType Directory -Force -Path $piAgent,$fakeHome,$workDir | Out-Null\n\
+                 \x20     foreach ($f in @('auth.json','models.json')) {{ $src = Join-Path (Join-Path (Join-Path $env:USERPROFILE '.pi') 'agent') $f; if (Test-Path $src) {{ Copy-Item $src (Join-Path $piAgent $f) -Force }} }}\n\
+                 \x20     [System.IO.File]::WriteAllText((Join-Path $piAgent 'mcp.json'), {json_ps}, [System.Text.UTF8Encoding]::new($false))\n\
+                 \x20     $prevHome = $env:HOME; $prevUp = $env:USERPROFILE; $prevPi = $env:PI_CODING_AGENT_DIR\n\
+                 \x20     try {{ $env:HOME = $fakeHome; $env:USERPROFILE = $fakeHome; $env:PI_CODING_AGENT_DIR = $piAgent; Push-Location $workDir; {cmd_line} }} finally {{ Pop-Location; $env:HOME = $prevHome; $env:USERPROFILE = $prevUp; $env:PI_CODING_AGENT_DIR = $prevPi }}\n\
+                 \x20   }} finally {{ Remove-Item -Recurse -Force $piTmp -ErrorAction SilentlyContinue }}"
             )
         } else if ps_pre_lines.is_empty() {
             ps_parts.join(" ")

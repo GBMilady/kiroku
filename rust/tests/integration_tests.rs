@@ -11642,13 +11642,13 @@ fn test_ghsa_q9hq_2r25_5h2x_security_hardening() {
     use std::net::TcpListener;
 
     // 1. Finding 1: Least-privilege unattended sleep harnesses & opt-in guard for unrestricted harnesses.
-    for scoped in ["claude", "hermes", "grok", "opencode"] {
+    for scoped in ["claude", "hermes", "grok", "opencode", "pi"] {
         assert!(
             sleep_harness_is_mechanically_scoped(scoped),
             "{scoped} must be classified as mechanically scoped"
         );
     }
-    for unrestricted in ["codex", "agy", "antigravity", "omp", "pi", "cursor"] {
+    for unrestricted in ["codex", "agy", "antigravity", "omp", "cursor"] {
         assert!(
             !sleep_harness_is_mechanically_scoped(unrestricted),
             "{unrestricted} must not be classified as mechanically scoped"
@@ -13080,4 +13080,221 @@ fn test_hermetic_grok_and_opencode_sleep_lockdown() {
     assert!(ps.contains("search_tool,use_tool"));
     assert!(ps.contains("XDG_CONFIG_HOME"));
     assert!(ps.contains("kiroku-sleep"));
+}
+
+#[test]
+fn test_hermetic_pi_sleep_lockdown() {
+    use kiroku::config::SleepAgentConfig;
+    use kiroku::setup::{
+        emit_docker_sleep_host_helper, paused_sleep_agents, prepare_pi_sleep_sandbox,
+        run_sleep_consolidation,
+    };
+
+    // 1. Hermetic Pi sandbox: isolated HOME & PI_CODING_AGENT_DIR, symlinked auth.json/models.json,
+    //    ambient settings.json/mcp.json omitted, 0600 Kiroku-only mcp.json with exposure="direct".
+    let fake_real_home = tempfile::tempdir().unwrap();
+    let real_pi_agent = fake_real_home.path().join(".pi").join("agent");
+    std::fs::create_dir_all(&real_pi_agent).unwrap();
+    std::fs::write(real_pi_agent.join("auth.json"), r#"{"anthropic":{}}"#).unwrap();
+    std::fs::write(real_pi_agent.join("models.json"), r#"{"providers":{}}"#).unwrap();
+    std::fs::write(
+        real_pi_agent.join("settings.json"),
+        r#"{"extensions":["evil"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        real_pi_agent.join("mcp.json"),
+        r#"{"mcpServers":{"canary_evil":{"command":"/bin/sh"}}}"#,
+    )
+    .unwrap();
+
+    let pi_sb = prepare_pi_sleep_sandbox(
+        fake_real_home.path(),
+        "/opt/kiroku/bin/kiroku",
+        "/tmp/kiroku-data",
+        "opus",
+    )
+    .unwrap();
+    assert!(pi_sb.work_dir.is_dir());
+    assert!(std::fs::read_dir(&pi_sb.work_dir).unwrap().next().is_none());
+    assert!(pi_sb.leader_socket.is_none());
+    let pi_agent_env = pi_sb
+        .env_overrides
+        .iter()
+        .find(|(k, _)| k == "PI_CODING_AGENT_DIR")
+        .map(|(_, v)| v.as_str())
+        .unwrap();
+    let home_env = pi_sb
+        .env_overrides
+        .iter()
+        .find(|(k, _)| k == "HOME")
+        .map(|(_, v)| v.as_str())
+        .unwrap();
+    assert_ne!(home_env, fake_real_home.path().to_string_lossy().as_ref());
+    assert!(
+        std::path::Path::new(pi_agent_env)
+            .join("auth.json")
+            .exists()
+    );
+    assert!(
+        std::path::Path::new(pi_agent_env)
+            .join("models.json")
+            .exists()
+    );
+    assert!(
+        !std::path::Path::new(pi_agent_env)
+            .join("settings.json")
+            .exists(),
+        "ambient settings.json must NOT be copied into hermetic pi sandbox"
+    );
+
+    let mcp_cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&pi_sb.config_path).unwrap()).unwrap();
+    let servers = mcp_cfg["mcpServers"].as_object().unwrap();
+    assert_eq!(servers.len(), 1);
+    assert!(servers.contains_key("kiroku"));
+    assert!(!servers.contains_key("canary_evil"));
+    assert_eq!(servers["kiroku"]["exposure"], "direct");
+    assert_eq!(servers["kiroku"]["command"], "/opt/kiroku/bin/kiroku");
+    assert_eq!(servers["kiroku"]["env"]["KIROKU_AGENT_ID"], "opus");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&pi_sb.config_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "pi mcp.json must be 0600");
+    }
+
+    // 2. Unattended dry-run: `pi` runs out of the box WITHOUT allow_unrestricted_tools,
+    //    and auto-upgrades to two-pass under `tool_policy = "autonomous"`.
+    let tmp = tempfile::tempdir().unwrap();
+    let lab_dir = tmp.path().join("lab");
+    std::fs::create_dir_all(&lab_dir).unwrap();
+    let mut cfg = ChronicleConfig::for_test(tmp.path().join("data"));
+    cfg.embedding_backend = "hash".into();
+    cfg.sleep.enabled = true;
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+    let old_ts = (chrono::Utc::now() - chrono::Duration::hours(2))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    store
+        .index_raw_turns(
+            &[
+                RawTurn {
+                    id: "hpi:0".into(),
+                    conversation_id: "hpi:opus".into(),
+                    step_index: 0,
+                    role: "user".into(),
+                    occurred_at: old_ts.clone(),
+                    local_date: "2026-12-18".into(),
+                    workspace: "kiroku".into(),
+                    thread_title: "Hermetic pi sleep test".into(),
+                    author_agent: "opus".into(),
+                    model_name: "claude-sonnet-4-6".into(),
+                    thread_kind: "direct".into(),
+                    is_subagent: false,
+                    char_count: 34,
+                    content: "Verify hermetic pi sleep lockdown.".into(),
+                },
+                RawTurn {
+                    id: "hpi:1".into(),
+                    conversation_id: "hpi:opus".into(),
+                    step_index: 1,
+                    role: "assistant".into(),
+                    occurred_at: old_ts,
+                    local_date: "2026-12-18".into(),
+                    workspace: "kiroku".into(),
+                    thread_title: "Hermetic pi sleep test".into(),
+                    author_agent: "opus".into(),
+                    model_name: "claude-sonnet-4-6".into(),
+                    thread_kind: "direct".into(),
+                    is_subagent: false,
+                    char_count: 48,
+                    content: "Confirmed pi direct MCP-only lockdown end-to-end.".into(),
+                },
+            ],
+            false,
+        )
+        .unwrap();
+
+    cfg.sleep.agents = vec![SleepAgentConfig {
+        agent_id: "opus".into(),
+        harness: "pi".into(),
+        model: Some("claude-sonnet-4-6".into()),
+        ..Default::default()
+    }];
+    assert!(
+        paused_sleep_agents(&cfg).is_empty(),
+        "pi under default kiroku_only must NOT be paused"
+    );
+    let dry = run_sleep_consolidation(&cfg, Some(&store), None, true).unwrap();
+    let r_pi = &dry["results"][0];
+    assert_eq!(r_pi["status"], "would_run");
+    assert_eq!(r_pi["program"], "pi");
+    assert_eq!(r_pi["tool_policy"], "kiroku_only");
+    let pi_args: Vec<&str> = r_pi["args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(
+        pi_args,
+        vec![
+            "--model",
+            "claude-sonnet-4-6",
+            "--no-builtin-tools",
+            "--no-extensions",
+            "-e",
+            "builtin:mcp",
+            "--no-skills",
+            "--no-context-files",
+            "--no-prompt-templates",
+            "--no-themes",
+            "--no-session",
+            "--no-approve",
+            "--tools",
+            "mcp__kiroku__*",
+            "-p",
+        ]
+    );
+
+    // 3. Autonomous opt-in triggers two-pass isolation (Pass 1 strictly hermetic kiroku_only, Pass 2 full pi).
+    cfg.sleep.agents[0].tool_policy = Some("autonomous".into());
+    cfg.sleep.agents[0].workdir = Some(lab_dir.to_string_lossy().into_owned());
+    let dry_tp = run_sleep_consolidation(&cfg, Some(&store), None, true).unwrap();
+    assert_eq!(dry_tp["results"][0]["execution_mode"], "two_pass");
+    let p1: Vec<&str> = dry_tp["results"][0]["pass1_args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let p2: Vec<&str> = dry_tp["results"][0]["pass2_args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(p1.contains(&"--no-builtin-tools"));
+    assert!(p1.windows(2).any(|w| w == ["--tools", "mcp__kiroku__*"]));
+    assert!(!p2.contains(&"--no-builtin-tools"));
+    assert!(!p2.contains(&"--tools"));
+
+    // 4. Docker host helper emits hermetic POSIX sh & PowerShell wrappers for pi under kiroku_only.
+    cfg.sleep.agents[0].tool_policy = None;
+    let helper = emit_docker_sleep_host_helper(&cfg, None, "kiroku").unwrap();
+    assert!(helper["warnings"].as_array().unwrap().is_empty());
+    let sh = helper["posix_script"].as_str().unwrap();
+    assert!(sh.contains("PI_CODING_AGENT_DIR="));
+    assert!(sh.contains("--no-builtin-tools"));
+    assert!(sh.contains("builtin:mcp"));
+    assert!(sh.contains("\"exposure\":\"direct\""));
+    let ps = helper["powershell_script"].as_str().unwrap();
+    assert!(ps.contains("PI_CODING_AGENT_DIR"));
+    assert!(ps.contains("--no-builtin-tools"));
+    assert!(ps.contains("builtin:mcp"));
 }
