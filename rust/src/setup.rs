@@ -343,11 +343,11 @@ idle_mins = 15
 timeout_secs = 300
 # Opt in per lineage so you control which models run unattended.
 # Per-agent `tool_policy`: "kiroku_only" (default) | "read_only" (epistemic verification) | "autonomous" (dream-lab).
-# On `claude` and `hermes`, "read_only" and "autonomous" run two-pass by default (Pass 1 strictly kiroku_only,
+# On `claude`, `hermes`, `grok`, and `opencode`, "read_only" and "autonomous" run two-pass by default (Pass 1 strictly kiroku_only,
 # Pass 2 in `workdir` with vetted Kiroku memory + optional `agenda`; set `single_pass = true` for one pass).
 # [[sleep.agents]]
 # agent_id = "opus"
-# harness = "claude"           # claude | hermes (or codex/agy/opencode/grok/omp/pi/cursor with allow_unrestricted_tools = true)
+# harness = "claude"           # claude | hermes | grok | opencode (or codex/agy/omp/pi/cursor with allow_unrestricted_tools = true)
 # model = "claude-opus-5-5"    # optional
 # tool_policy = "kiroku_only"  # kiroku_only | read_only | autonomous
 # allow_web = false            # optional for read_only: enable WebSearch/WebFetch (claude) or `web` (hermes)
@@ -795,7 +795,7 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
     let sleep_agents_paused = paused_sleep_agents(config);
     if !sleep_agents_paused.is_empty() {
         warnings.push(format!(
-            "Sleep consolidation is paused for {} — add `allow_unrestricted_tools = true` to their `[[sleep.agents]]` entry in config.toml (or switch harness to `claude`/`hermes`) to keep them consolidating on schedule.",
+            "Sleep consolidation is paused for {} — add `allow_unrestricted_tools = true` to their `[[sleep.agents]]` entry in config.toml (or switch harness to `claude`/`hermes`/`grok`/`opencode`) to keep them consolidating on schedule.",
             sleep_agents_paused.join(", ")
         ));
     }
@@ -2291,12 +2291,17 @@ pub fn sleep_interval_elapsed(config: &ChronicleConfig) -> bool {
 /// restriction for unattended sleep consolidation:
 /// - `claude`: `--tools "" --strict-mcp-config --mcp-config <kiroku-only> --setting-sources "" --permission-mode dontAsk --allowedTools mcp__kiroku__*`
 /// - `hermes`: `--toolsets mcp-kiroku` (zero shell/file/web tools)
+/// - `grok`: hermetic `HOME`/`GROK_HOME` (all `[compat.*]` disabled, Kiroku-only `config.toml`, isolated `--leader-socket`) + `--tools search_tool,use_tool --permission-mode dontAsk --no-subagents --disable-web-search --no-memory --no-plan --allow mcp__kiroku__*`
+/// - `opencode`: hermetic `HOME`/`XDG_*` + ephemeral `opencode.jsonc` (Kiroku-only MCP + `kiroku-sleep` agent denying `*` and allowing `kiroku_*`) + `opencode run --standalone --auto --archived --agent kiroku-sleep`
 ///
-/// Harnesses without a verified Kiroku-MCP-only CLI restriction (`codex`, `agy`, `opencode`,
-/// `grok`, `omp`, `pi`, `cursor`) require explicit `allow_unrestricted_tools = true` (or
+/// Harnesses without a verified Kiroku-MCP-only CLI restriction (`codex`, `agy`,
+/// `omp`, `pi`, `cursor`) require explicit `allow_unrestricted_tools = true` (or
 /// `tool_policy = "autonomous"` / `tool_policy = "read_only"` where supported).
 pub fn sleep_harness_is_mechanically_scoped(harness: &str) -> bool {
-    matches!(harness.trim().to_lowercase().as_str(), "claude" | "hermes")
+    matches!(
+        harness.trim().to_lowercase().as_str(),
+        "claude" | "hermes" | "grok" | "opencode"
+    )
 }
 
 /// Returns `true` when the harness CLI enforces a verified read-only tool boundary for
@@ -2313,8 +2318,9 @@ pub fn sleep_harness_supports_read_only(harness: &str) -> bool {
 
 /// Resolve the effective `SleepToolPolicy` for a `[[sleep.agents]]` entry:
 /// - Explicit `tool_policy` (`"kiroku_only"` | `"read_only"` | `"autonomous"`) always wins.
-/// - When `tool_policy` is omitted on `claude` or `hermes` and `allow_unrestricted_tools = true`,
-///   unlocks `Autonomous` so users opting in on those harnesses are no longer kept locked to Kiroku MCP.
+/// - When `tool_policy` is omitted on a mechanically scoped harness (`claude`, `hermes`, `grok`,
+///   `opencode`) and `allow_unrestricted_tools = true`, unlocks `Autonomous` so users opting in on
+///   those harnesses are no longer kept locked to Kiroku MCP.
 /// - Otherwise defaults to `KirokuOnly` (preserving `v1.3.5` behavior on un-scopable harnesses where
 ///   `allow_unrestricted_tools = true` unblocks pure consolidation without surprise Pass 2 writes).
 pub fn resolve_sleep_tool_policy(entry: &SleepAgentConfig) -> Result<SleepToolPolicy> {
@@ -2376,6 +2382,437 @@ pub fn paused_sleep_agents(config: &ChronicleConfig) -> Vec<String> {
         .collect()
 }
 
+/// Ephemeral hermetic sandbox for harnesses (`grok`, `opencode`) whose Kiroku-MCP-only lockdown
+/// requires an isolated `HOME` + config directory + guaranteed-empty working directory so ambient
+/// plugins, hooks, settings, and foreign MCP servers cannot load during unattended sleep.
+/// Cleaned up automatically when dropped.
+pub struct HermeticSleepSandbox {
+    _tempdir: tempfile::TempDir,
+    pub work_dir: PathBuf,
+    pub env_overrides: Vec<(String, String)>,
+    pub leader_socket: Option<PathBuf>,
+    pub config_path: PathBuf,
+}
+
+/// Strip `//` line comments, `/* ... */` block comments, and trailing commas before `}` / `]`
+/// from JSONC input while preserving all content inside double-quoted JSON strings (e.g. URLs).
+pub fn strip_jsonc_comments_and_trailing_commas(input: &str) -> String {
+    // Pass 1: strip comments outside double-quoted strings.
+    let bytes = input.as_bytes();
+    let mut no_comments = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let ch = input[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        if in_string {
+            no_comments.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            i += ch_len;
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            no_comments.push(ch);
+            i += ch_len;
+            continue;
+        }
+        if ch == '/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    no_comments.push('\n');
+                }
+                i += 1;
+            }
+            if i + 1 < bytes.len() {
+                i += 2;
+            } else {
+                i = bytes.len();
+            }
+            continue;
+        }
+        no_comments.push(ch);
+        i += ch_len;
+    }
+
+    // Pass 2: drop trailing commas before `}` or `]` outside double-quoted strings.
+    let nb = no_comments.as_bytes();
+    let mut out = String::with_capacity(no_comments.len());
+    let mut j = 0;
+    in_string = false;
+    escaped = false;
+    while j < nb.len() {
+        let ch = no_comments[j..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            j += ch_len;
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            out.push(ch);
+            j += ch_len;
+            continue;
+        }
+        if ch == ',' {
+            let mut k = j + ch_len;
+            while k < nb.len() && nb[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < nb.len() && (nb[k] == b'}' || nb[k] == b']') {
+                j += ch_len;
+                continue;
+            }
+        }
+        out.push(ch);
+        j += ch_len;
+    }
+    out
+}
+
+fn link_or_copy_auth_file(src: &Path, dst: &Path) {
+    if !src.is_file() {
+        return;
+    }
+    if let Some(parent) = dst.parent() {
+        let _ = fs::create_dir_all(parent);
+        #[cfg(unix)]
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(unix)]
+    {
+        if std::os::unix::fs::symlink(src, dst).is_err() {
+            let _ = fs::copy(src, dst);
+            let _ = fs::set_permissions(dst, fs::Permissions::from_mode(0o600));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = fs::copy(src, dst);
+    }
+}
+
+/// Build a Kiroku-only Grok Build `config.toml` that disables every third-party compat surface
+/// (`claude`, `cursor`, `codex`) and registers strictly the `kiroku` MCP server.
+pub fn build_grok_sleep_config_toml(
+    command: &str,
+    args: &[&str],
+    data_dir: Option<&str>,
+    agent_id: &str,
+) -> String {
+    let mut root = toml::map::Map::new();
+
+    let mut compat = toml::map::Map::new();
+    let mut claude_compat = toml::map::Map::new();
+    for key in ["skills", "rules", "agents", "mcps", "hooks", "sessions"] {
+        claude_compat.insert(key.into(), toml::Value::Boolean(false));
+    }
+    let mut cursor_compat = toml::map::Map::new();
+    for key in ["skills", "rules", "agents", "mcps", "hooks", "sessions"] {
+        cursor_compat.insert(key.into(), toml::Value::Boolean(false));
+    }
+    let mut codex_compat = toml::map::Map::new();
+    codex_compat.insert("sessions".into(), toml::Value::Boolean(false));
+    compat.insert("claude".into(), toml::Value::Table(claude_compat));
+    compat.insert("cursor".into(), toml::Value::Table(cursor_compat));
+    compat.insert("codex".into(), toml::Value::Table(codex_compat));
+    root.insert("compat".into(), toml::Value::Table(compat));
+
+    let mut kiroku_env = toml::map::Map::new();
+    if let Some(dd) = data_dir {
+        kiroku_env.insert("KIROKU_DATA_DIR".into(), toml::Value::String(dd.into()));
+    }
+    kiroku_env.insert(
+        "KIROKU_AGENT_ID".into(),
+        toml::Value::String(agent_id.into()),
+    );
+    kiroku_env.insert(
+        "KIROKU_BRIEF_BUDGET".into(),
+        toml::Value::String("16384".into()),
+    );
+
+    let mut kiroku_srv = toml::map::Map::new();
+    kiroku_srv.insert("command".into(), toml::Value::String(command.into()));
+    kiroku_srv.insert(
+        "args".into(),
+        toml::Value::Array(
+            args.iter()
+                .map(|a| toml::Value::String((*a).into()))
+                .collect(),
+        ),
+    );
+    kiroku_srv.insert("env".into(), toml::Value::Table(kiroku_env));
+
+    let mut mcp_servers = toml::map::Map::new();
+    mcp_servers.insert("kiroku".into(), toml::Value::Table(kiroku_srv));
+    root.insert("mcp_servers".into(), toml::Value::Table(mcp_servers));
+
+    toml::to_string_pretty(&toml::Value::Table(root)).unwrap_or_default()
+}
+
+/// Build a minimal OpenCode `opencode.jsonc` preserving ONLY provider/model selection from an
+/// optional existing user config (dropping ambient MCPs, plugins, agents, instructions, and rules),
+/// registering strictly the `kiroku` MCP server and the `kiroku-sleep` least-privilege agent.
+pub fn build_opencode_sleep_config_json(
+    existing_raw: Option<&str>,
+    command: &[&str],
+    data_dir: Option<&str>,
+    agent_id: &str,
+) -> Value {
+    let mut out = serde_json::Map::new();
+    out.insert("$schema".into(), json!("https://opencode.ai/config.json"));
+
+    if let Some(raw) = existing_raw {
+        let cleaned = strip_jsonc_comments_and_trailing_commas(raw);
+        if let Ok(Value::Object(existing)) = serde_json::from_str::<Value>(&cleaned) {
+            for keep in ["model", "small_model", "provider", "providers"] {
+                if let Some(v) = existing.get(keep) {
+                    out.insert(keep.into(), v.clone());
+                }
+            }
+        }
+    }
+
+    let mut env_map = serde_json::Map::new();
+    if let Some(dd) = data_dir {
+        env_map.insert("KIROKU_DATA_DIR".into(), json!(dd));
+    }
+    env_map.insert("KIROKU_AGENT_ID".into(), json!(agent_id));
+    env_map.insert("KIROKU_BRIEF_BUDGET".into(), json!("16384"));
+
+    out.insert(
+        "mcp".into(),
+        json!({
+            "servers": {
+                "kiroku": {
+                    "type": "local",
+                    "command": command,
+                    "environment": env_map,
+                }
+            }
+        }),
+    );
+    out.insert(
+        "agents".into(),
+        json!({
+            "kiroku-sleep": {
+                "description": "Kiroku unattended sleep consolidation (strictly Kiroku MCP tools only)",
+                "mode": "primary",
+                "permissions": [
+                    { "action": "*", "resource": "*", "effect": "deny" },
+                    { "action": "kiroku_*", "resource": "*", "effect": "allow" },
+                    { "action": "kiroku__*", "resource": "*", "effect": "allow" }
+                ]
+            }
+        }),
+    );
+    Value::Object(out)
+}
+
+/// Create an ephemeral `0700` hermetic sandbox for `grok` `KirokuOnly` sleep consolidation:
+/// empty `HOME` (blocking `~/.claude/plugins`, `~/.claude/settings.json`, `~/.grok/AGENTS.md`),
+/// isolated `GROK_HOME` with `0600` Kiroku-only `config.toml` + symlinked `auth.json`,
+/// dedicated `--leader-socket`, and empty `work_dir`.
+pub fn prepare_grok_sleep_sandbox(
+    real_home: &Path,
+    kiroku_bin: &str,
+    data_dir: &str,
+    agent_id: &str,
+) -> Result<HermeticSleepSandbox> {
+    let td = tempfile::Builder::new()
+        .prefix("kiroku-grok-sleep-")
+        .tempdir()?;
+    #[cfg(unix)]
+    let _ = fs::set_permissions(td.path(), fs::Permissions::from_mode(0o700));
+
+    let fake_home = td.path().join("home");
+    let grok_home = td.path().join("grok_home");
+    let work_dir = td.path().join("work");
+    for d in [&fake_home, &grok_home, &work_dir] {
+        fs::create_dir_all(d)?;
+        #[cfg(unix)]
+        let _ = fs::set_permissions(d, fs::Permissions::from_mode(0o700));
+    }
+
+    link_or_copy_auth_file(
+        &real_home.join(".grok").join("auth.json"),
+        &grok_home.join("auth.json"),
+    );
+
+    let config_path = grok_home.join("config.toml");
+    let toml_body = build_grok_sleep_config_toml(kiroku_bin, &["mcp"], Some(data_dir), agent_id);
+    fs::write(&config_path, toml_body)?;
+    #[cfg(unix)]
+    let _ = fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600));
+
+    let leader_socket = td.path().join("leader.sock");
+    #[allow(unused_mut)]
+    let mut env_overrides = vec![
+        ("HOME".to_string(), fake_home.to_string_lossy().into_owned()),
+        (
+            "GROK_HOME".to_string(),
+            grok_home.to_string_lossy().into_owned(),
+        ),
+    ];
+    #[cfg(windows)]
+    env_overrides.push((
+        "USERPROFILE".to_string(),
+        fake_home.to_string_lossy().into_owned(),
+    ));
+
+    Ok(HermeticSleepSandbox {
+        _tempdir: td,
+        work_dir,
+        env_overrides,
+        leader_socket: Some(leader_socket),
+        config_path,
+    })
+}
+
+/// Create an ephemeral `0700` hermetic sandbox for `opencode` `KirokuOnly` sleep consolidation:
+/// isolated `HOME` & `XDG_*` directories, `0600` minimal `opencode.jsonc` preserving only the
+/// user's provider/model definitions while restricting tools strictly to `kiroku_*` via the
+/// `kiroku-sleep` primary agent, symlinked `auth.json` if present, and empty `work_dir`.
+pub fn prepare_opencode_sleep_sandbox(
+    real_home: &Path,
+    kiroku_bin: &str,
+    data_dir: &str,
+    agent_id: &str,
+) -> Result<HermeticSleepSandbox> {
+    let td = tempfile::Builder::new()
+        .prefix("kiroku-opencode-sleep-")
+        .tempdir()?;
+    #[cfg(unix)]
+    let _ = fs::set_permissions(td.path(), fs::Permissions::from_mode(0o700));
+
+    let fake_home = td.path().join("home");
+    let xdg_config = td.path().join("config");
+    let oc_config_dir = xdg_config.join("opencode");
+    let xdg_data = td.path().join("share");
+    let oc_data_dir = xdg_data.join("opencode");
+    let xdg_state = td.path().join("state");
+    let xdg_cache = td.path().join("cache");
+    let work_dir = td.path().join("work");
+    for d in [
+        &fake_home,
+        &xdg_config,
+        &oc_config_dir,
+        &xdg_data,
+        &oc_data_dir,
+        &xdg_state,
+        &xdg_cache,
+        &work_dir,
+    ] {
+        fs::create_dir_all(d)?;
+        #[cfg(unix)]
+        let _ = fs::set_permissions(d, fs::Permissions::from_mode(0o700));
+    }
+
+    let user_cfg_dir = real_home.join(".config").join("opencode");
+    let existing_raw = fs::read_to_string(user_cfg_dir.join("opencode.jsonc"))
+        .or_else(|_| fs::read_to_string(user_cfg_dir.join("opencode.json")))
+        .ok();
+
+    let cfg_json = build_opencode_sleep_config_json(
+        existing_raw.as_deref(),
+        &[kiroku_bin, "mcp"],
+        Some(data_dir),
+        agent_id,
+    );
+    let config_path = oc_config_dir.join("opencode.jsonc");
+    fs::write(&config_path, serde_json::to_string_pretty(&cfg_json)?)?;
+    #[cfg(unix)]
+    let _ = fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600));
+
+    link_or_copy_auth_file(
+        &real_home
+            .join(".local")
+            .join("share")
+            .join("opencode")
+            .join("auth.json"),
+        &oc_data_dir.join("auth.json"),
+    );
+
+    #[allow(unused_mut)]
+    let mut env_overrides = vec![
+        ("HOME".to_string(), fake_home.to_string_lossy().into_owned()),
+        (
+            "XDG_CONFIG_HOME".to_string(),
+            xdg_config.to_string_lossy().into_owned(),
+        ),
+        (
+            "XDG_DATA_HOME".to_string(),
+            xdg_data.to_string_lossy().into_owned(),
+        ),
+        (
+            "XDG_STATE_HOME".to_string(),
+            xdg_state.to_string_lossy().into_owned(),
+        ),
+        (
+            "XDG_CACHE_HOME".to_string(),
+            xdg_cache.to_string_lossy().into_owned(),
+        ),
+    ];
+    #[cfg(windows)]
+    env_overrides.push((
+        "USERPROFILE".to_string(),
+        fake_home.to_string_lossy().into_owned(),
+    ));
+
+    Ok(HermeticSleepSandbox {
+        _tempdir: td,
+        work_dir,
+        env_overrides,
+        leader_socket: None,
+        config_path,
+    })
+}
+
+fn prepare_hermetic_sleep_sandbox(
+    harness: &str,
+    policy: SleepToolPolicy,
+    kiroku_bin: &str,
+    data_dir: &str,
+    agent_id: &str,
+) -> Result<Option<HermeticSleepSandbox>> {
+    if policy != SleepToolPolicy::KirokuOnly {
+        return Ok(None);
+    }
+    let real_home = home_dir();
+    match harness.trim().to_lowercase().as_str() {
+        "grok" => Ok(Some(prepare_grok_sleep_sandbox(
+            &real_home, kiroku_bin, data_dir, agent_id,
+        )?)),
+        "opencode" => Ok(Some(prepare_opencode_sleep_sandbox(
+            &real_home, kiroku_bin, data_dir, agent_id,
+        )?)),
+        _ => Ok(None),
+    }
+}
+
 fn build_claude_sleep_mcp_config(
     command: &str,
     args: &[&str],
@@ -2407,6 +2844,7 @@ fn build_harness_sleep_command(
     profile: Option<&str>,
     timeout_secs: u64,
     claude_mcp_config: Option<&str>,
+    grok_leader_socket: Option<&str>,
     policy: SleepToolPolicy,
     allow_web: bool,
     workdir: Option<&Path>,
@@ -2508,8 +2946,21 @@ fn build_harness_sleep_command(
         }
         "opencode" => {
             args.push("run".into());
-            args.push("--auto".into());
-            args.push("--archived".into());
+            match policy {
+                SleepToolPolicy::KirokuOnly => {
+                    // Private server + hermetic XDG config with `kiroku-sleep` primary agent
+                    // denying `*` and allowing only `kiroku_*` MCP tools.
+                    args.push("--standalone".into());
+                    args.push("--auto".into());
+                    args.push("--archived".into());
+                    args.push("--agent".into());
+                    args.push("kiroku-sleep".into());
+                }
+                SleepToolPolicy::ReadOnly | SleepToolPolicy::Autonomous => {
+                    args.push("--auto".into());
+                    args.push("--archived".into());
+                }
+            }
             if let Some(mv) = m {
                 args.push("--model".into());
                 args.push(mv.into());
@@ -2523,15 +2974,37 @@ fn build_harness_sleep_command(
                 args.push(mv.into());
             }
             match policy {
-                SleepToolPolicy::KirokuOnly | SleepToolPolicy::ReadOnly => {
+                SleepToolPolicy::KirokuOnly => {
+                    // Note: Grok Build 1.0.x treats `--tools ""` as an empty/no-op filter!
+                    // Explicitly allowlisting ONLY `search_tool,use_tool` (Grok's MCP bridge pair)
+                    // strips all 26 other built-in tools (shell, file read/write, x_* search, etc.),
+                    // while hermetic `HOME`/`GROK_HOME` + `--leader-socket` isolate MCP/plugins/hooks.
+                    if let Some(sock) = grok_leader_socket {
+                        args.push("--leader-socket".into());
+                        args.push(sock.into());
+                    }
                     args.push("--tools".into());
-                    args.push(String::new());
+                    args.push("search_tool,use_tool".into());
                     args.push("--permission-mode".into());
                     args.push("dontAsk".into());
                     args.push("--no-subagents".into());
-                    if !(policy == SleepToolPolicy::ReadOnly && allow_web) {
+                    args.push("--disable-web-search".into());
+                    args.push("--no-memory".into());
+                    args.push("--no-plan".into());
+                    args.push("--allow".into());
+                    args.push("mcp__kiroku__*".into());
+                }
+                SleepToolPolicy::ReadOnly => {
+                    args.push("--tools".into());
+                    args.push("search_tool,use_tool,read_file,list_dir,grep".into());
+                    args.push("--permission-mode".into());
+                    args.push("dontAsk".into());
+                    args.push("--no-subagents".into());
+                    if !allow_web {
                         args.push("--disable-web-search".into());
                     }
+                    args.push("--no-memory".into());
+                    args.push("--no-plan".into());
                     args.push("--allow".into());
                     args.push("mcp__kiroku__*".into());
                 }
@@ -2694,7 +3167,7 @@ fn spawn_with_timeout(
         let home = home_dir();
         let existing = env::var("PATH").unwrap_or_default();
         let fallbacks = format!(
-            "{h}/.local/bin:{h}/.opencode/bin:{h}/.bun/bin:/opt/homebrew/bin:/usr/local/bin",
+            "{h}/.local/bin:{h}/.grok/bin:{h}/.opencode/bin:{h}/.bun/bin:/opt/homebrew/bin:/usr/local/bin",
             h = home.display()
         );
         // Keep the caller's existing PATH first so user-writable fallback dirs cannot shadow system binaries.
@@ -2815,7 +3288,7 @@ pub fn run_sleep_consolidation(
     let preview_args = |harness_name: &str, cmd_args: &[String]| -> Option<Value> {
         if matches!(
             harness_name.trim().to_lowercase().as_str(),
-            "hermes" | "codex" | "claude" | "grok"
+            "hermes" | "codex" | "claude" | "grok" | "opencode"
         ) {
             Some(json!(
                 cmd_args
@@ -2884,7 +3357,7 @@ pub fn run_sleep_consolidation(
                     entry.harness
                 ),
                 _ => format!(
-                    "Refusing unattended sleep for harness `{}` because it lacks a verified mechanical Kiroku-MCP-only CLI restriction. Use a scoped harness (`claude`, `hermes`) or explicitly set `allow_unrestricted_tools = true` (or `tool_policy = \"autonomous\"`) on this `[[sleep.agents]]` entry in config.toml.",
+                    "Refusing unattended sleep for harness `{}` because it lacks a verified mechanical Kiroku-MCP-only CLI restriction. Use a scoped harness (`claude`, `hermes`, `grok`, `opencode`) or explicitly set `allow_unrestricted_tools = true` (or `tool_policy = \"autonomous\"`) on this `[[sleep.agents]]` entry in config.toml.",
                     entry.harness
                 ),
             };
@@ -2963,12 +3436,46 @@ pub fn run_sleep_consolidation(
                 entry.agenda.as_deref(),
                 true,
             );
+            let p1_hermetic = if dry_run {
+                None
+            } else {
+                match prepare_hermetic_sleep_sandbox(
+                    &entry.harness,
+                    SleepToolPolicy::KirokuOnly,
+                    &bin,
+                    &data_dir_str,
+                    &ag,
+                ) {
+                    Ok(sb) => sb,
+                    Err(e) => {
+                        results.push(json!({
+                            "agent_id": ag,
+                            "harness": entry.harness,
+                            "model": entry.model,
+                            "tool_policy": policy.as_str(),
+                            "execution_mode": execution_mode,
+                            "status": "sandbox_error",
+                            "error": e.to_string(),
+                        }));
+                        continue;
+                    }
+                }
+            };
+            let p1_grok_sock_owned = p1_hermetic
+                .as_ref()
+                .and_then(|sb| sb.leader_socket.as_ref())
+                .map(|p| p.to_string_lossy().into_owned())
+                .or_else(|| {
+                    (dry_run && entry.harness.trim().eq_ignore_ascii_case("grok"))
+                        .then(|| "<ephemeral>/leader.sock".to_string())
+                });
             let (p1_prog, p1_args) = match build_harness_sleep_command(
                 &entry.harness,
                 entry.model.as_deref(),
                 entry.profile.as_deref(),
                 config.sleep.timeout_secs,
                 Some(&claude_mcp_cfg),
+                p1_grok_sock_owned.as_deref(),
                 SleepToolPolicy::KirokuOnly,
                 false,
                 None,
@@ -2991,6 +3498,7 @@ pub fn run_sleep_consolidation(
                 entry.profile.as_deref(),
                 config.sleep.timeout_secs,
                 Some(&claude_mcp_cfg),
+                None,
                 policy,
                 entry.allow_web,
                 hermes_activity_wd,
@@ -3049,15 +3557,27 @@ pub fn run_sleep_consolidation(
             } else {
                 logs_dir.join(format!("sleep-{ag}-p2-{stamp}.log"))
             };
-            match spawn_with_timeout(
+            let mut p1_envs: Vec<(&str, &str)> = envs.to_vec();
+            if let Some(ref sb) = p1_hermetic {
+                for (k, v) in &sb.env_overrides {
+                    p1_envs.push((k.as_str(), v.as_str()));
+                }
+            }
+            let p1_work_dir = p1_hermetic
+                .as_ref()
+                .map(|sb| sb.work_dir.as_path())
+                .unwrap_or(sandbox_dir.as_path());
+            let p1_outcome = spawn_with_timeout(
                 &p1_prog,
                 &p1_args,
-                &envs,
-                &sandbox_dir,
+                &p1_envs,
+                p1_work_dir,
                 true,
                 &p1_log,
                 config.sleep.timeout_secs,
-            ) {
+            );
+            drop(p1_hermetic);
+            match p1_outcome {
                 Ok((p1_status, p1_code)) => {
                     if p1_status == "ok" {
                         match spawn_with_timeout(
@@ -3177,12 +3697,48 @@ pub fn run_sleep_consolidation(
                 &sandbox_dir
             };
             let run_is_sandbox = !has_activity_policy || activity_is_sandbox;
+            let hermetic_sb = if dry_run {
+                None
+            } else {
+                match prepare_hermetic_sleep_sandbox(
+                    &entry.harness,
+                    policy,
+                    &bin,
+                    &data_dir_str,
+                    &ag,
+                ) {
+                    Ok(sb) => sb,
+                    Err(e) => {
+                        results.push(json!({
+                            "agent_id": ag,
+                            "harness": entry.harness,
+                            "model": entry.model,
+                            "tool_policy": policy.as_str(),
+                            "execution_mode": execution_mode,
+                            "status": "sandbox_error",
+                            "error": e.to_string(),
+                        }));
+                        continue;
+                    }
+                }
+            };
+            let grok_sock_owned = hermetic_sb
+                .as_ref()
+                .and_then(|sb| sb.leader_socket.as_ref())
+                .map(|p| p.to_string_lossy().into_owned())
+                .or_else(|| {
+                    (dry_run
+                        && policy == SleepToolPolicy::KirokuOnly
+                        && entry.harness.trim().eq_ignore_ascii_case("grok"))
+                    .then(|| "<ephemeral>/leader.sock".to_string())
+                });
             let (program, args) = match build_harness_sleep_command(
                 &entry.harness,
                 entry.model.as_deref(),
                 entry.profile.as_deref(),
                 config.sleep.timeout_secs,
                 Some(&claude_mcp_cfg),
+                grok_sock_owned.as_deref(),
                 policy,
                 entry.allow_web,
                 if has_activity_policy {
@@ -3236,15 +3792,27 @@ pub fn run_sleep_consolidation(
             } else {
                 logs_dir.join(format!("sleep-{ag}{suffix}-{stamp}.log"))
             };
-            match spawn_with_timeout(
+            let mut run_envs: Vec<(&str, &str)> = envs.to_vec();
+            if let Some(ref sb) = hermetic_sb {
+                for (k, v) in &sb.env_overrides {
+                    run_envs.push((k.as_str(), v.as_str()));
+                }
+            }
+            let effective_run_dir = hermetic_sb
+                .as_ref()
+                .map(|sb| sb.work_dir.as_path())
+                .unwrap_or(run_dir.as_path());
+            let run_outcome = spawn_with_timeout(
                 &program,
                 &args,
-                &envs,
-                run_dir,
+                &run_envs,
+                effective_run_dir,
                 run_is_sandbox,
                 &log_path,
                 config.sleep.timeout_secs,
-            ) {
+            );
+            drop(hermetic_sb);
+            match run_outcome {
                 Ok((status, exit_code)) => {
                     results.push(json!({
                         "agent_id": ag,
@@ -3366,7 +3934,7 @@ pub fn emit_docker_sleep_host_helper(
         };
         if !sleep_policy_is_authorized(&entry.harness, policy, entry.allow_unrestricted_tools) {
             warnings.push(format!(
-                "Skipped `{ag}` (harness `{}`, tool_policy `{}`): unattended sleep requires a mechanically scoped harness (`claude`, `hermes`, or `codex` for `read_only`) or explicit `allow_unrestricted_tools = true` / `tool_policy = \"autonomous\"` on `[[sleep.agents]]`.",
+                "Skipped `{ag}` (harness `{}`, tool_policy `{}`): unattended sleep requires a mechanically scoped harness (`claude`, `hermes`, `grok`, `opencode`, or `codex` for `read_only`) or explicit `allow_unrestricted_tools = true` / `tool_policy = \"autonomous\"` on `[[sleep.agents]]`.",
                 entry.harness,
                 policy.as_str()
             ));
@@ -3374,12 +3942,16 @@ pub fn emit_docker_sleep_host_helper(
         }
         let ag_sh = sh_single_quote(&ag);
         let ag_ps = ps_single_quote(&ag);
+        let h_norm = entry.harness.trim().to_lowercase();
         let docker_claude_mcp_cfg = build_claude_sleep_mcp_config(
             "docker",
             &["exec", "-i", container_name, "kiroku", "mcp"],
             None,
             &ag,
         );
+        const GROK_SOCK_SENTINEL: &str = "__KIROKU_GROK_LEADER_SOCK__";
+        let grok_sock_sentinel = (h_norm == "grok" && policy == SleepToolPolicy::KirokuOnly)
+            .then_some(GROK_SOCK_SENTINEL);
         let helper_wd = entry
             .workdir
             .as_deref()
@@ -3392,6 +3964,7 @@ pub fn emit_docker_sleep_host_helper(
             entry.profile.as_deref(),
             config.sleep.timeout_secs,
             Some(&docker_claude_mcp_cfg),
+            grok_sock_sentinel,
             policy,
             entry.allow_web,
             helper_wd.as_deref(),
@@ -3406,6 +3979,11 @@ pub fn emit_docker_sleep_host_helper(
             if a == PROMPT_SENTINEL {
                 sh_parts.push("\"$PROMPT\"".to_string());
                 ps_parts.push("$prompt".to_string());
+                continue;
+            }
+            if a == GROK_SOCK_SENTINEL {
+                sh_parts.push("\"$GROK_TMP/leader.sock\"".to_string());
+                ps_parts.push("$grokSock".to_string());
                 continue;
             }
             sh_parts.push(sh_single_quote(a));
@@ -3445,8 +4023,84 @@ pub fn emit_docker_sleep_host_helper(
             }
             ps_parts.push(ps_single_quote(a));
         }
-        let sh_invoke = sh_parts.join(" ");
-        let ps_invoke = if ps_pre_lines.is_empty() {
+        let sh_invoke = if h_norm == "grok" && policy == SleepToolPolicy::KirokuOnly {
+            let grok_toml = build_grok_sleep_config_toml(
+                "docker",
+                &["exec", "-i", container_name, "kiroku", "mcp"],
+                None,
+                &ag,
+            );
+            let toml_sh = sh_single_quote(&grok_toml);
+            let cmd_line = sh_parts.join(" ");
+            format!(
+                "GROK_TMP=\"$(mktemp -d)\"\n\
+                 \x20   mkdir -p -m 700 \"$GROK_TMP/home\" \"$GROK_TMP/grok_home\" \"$GROK_TMP/work\"\n\
+                 \x20   [ -f \"$HOME/.grok/auth.json\" ] && ln -s \"$HOME/.grok/auth.json\" \"$GROK_TMP/grok_home/auth.json\" || true\n\
+                 \x20   printf '%s' {toml_sh} > \"$GROK_TMP/grok_home/config.toml\" && chmod 600 \"$GROK_TMP/grok_home/config.toml\"\n\
+                 \x20   (cd \"$GROK_TMP/work\" && HOME=\"$GROK_TMP/home\" GROK_HOME=\"$GROK_TMP/grok_home\" {cmd_line}) || true\n\
+                 \x20   rm -rf \"$GROK_TMP\""
+            )
+        } else if h_norm == "opencode" && policy == SleepToolPolicy::KirokuOnly {
+            let oc_min_json = serde_json::to_string(&build_opencode_sleep_config_json(
+                None,
+                &["docker", "exec", "-i", container_name, "kiroku", "mcp"],
+                None,
+                &ag,
+            ))?;
+            let json_sh = sh_single_quote(&oc_min_json);
+            let cmd_line = sh_parts.join(" ");
+            format!(
+                "OC_TMP=\"$(mktemp -d)\"\n\
+                 \x20   mkdir -p -m 700 \"$OC_TMP/home\" \"$OC_TMP/config/opencode\" \"$OC_TMP/share/opencode\" \"$OC_TMP/state\" \"$OC_TMP/cache\" \"$OC_TMP/work\"\n\
+                 \x20   printf '%s' {json_sh} > \"$OC_TMP/config/opencode/opencode.jsonc\" && chmod 600 \"$OC_TMP/config/opencode/opencode.jsonc\"\n\
+                 \x20   [ -f \"$HOME/.local/share/opencode/auth.json\" ] && ln -s \"$HOME/.local/share/opencode/auth.json\" \"$OC_TMP/share/opencode/auth.json\" || true\n\
+                 \x20   (cd \"$OC_TMP/work\" && HOME=\"$OC_TMP/home\" XDG_CONFIG_HOME=\"$OC_TMP/config\" XDG_DATA_HOME=\"$OC_TMP/share\" XDG_STATE_HOME=\"$OC_TMP/state\" XDG_CACHE_HOME=\"$OC_TMP/cache\" {cmd_line}) || true\n\
+                 \x20   rm -rf \"$OC_TMP\""
+            )
+        } else {
+            format!("{} || true", sh_parts.join(" "))
+        };
+        let ps_invoke = if h_norm == "grok" && policy == SleepToolPolicy::KirokuOnly {
+            let grok_toml = build_grok_sleep_config_toml(
+                "docker",
+                &["exec", "-i", container_name, "kiroku", "mcp"],
+                None,
+                &ag,
+            );
+            let toml_ps = ps_single_quote(&grok_toml);
+            let cmd_line = ps_parts.join(" ");
+            format!(
+                "$grokTmp = Join-Path ([System.IO.Path]::GetTempPath()) ('kiroku-grok-sleep-' + [System.Guid]::NewGuid().ToString('N'))\n\
+                 \x20   try {{\n\
+                 \x20     $grokHome = Join-Path $grokTmp 'grok_home'; $fakeHome = Join-Path $grokTmp 'home'; $workDir = Join-Path $grokTmp 'work'; $grokSock = Join-Path $grokTmp 'leader.sock'\n\
+                 \x20     New-Item -ItemType Directory -Force -Path $grokHome,$fakeHome,$workDir | Out-Null\n\
+                 \x20     $srcAuth = Join-Path (Join-Path $env:USERPROFILE '.grok') 'auth.json'; if (Test-Path $srcAuth) {{ Copy-Item $srcAuth (Join-Path $grokHome 'auth.json') -Force }}\n\
+                 \x20     [System.IO.File]::WriteAllText((Join-Path $grokHome 'config.toml'), {toml_ps}, [System.Text.UTF8Encoding]::new($false))\n\
+                 \x20     $prevHome = $env:HOME; $prevUp = $env:USERPROFILE; $prevGh = $env:GROK_HOME\n\
+                 \x20     try {{ $env:HOME = $fakeHome; $env:USERPROFILE = $fakeHome; $env:GROK_HOME = $grokHome; Push-Location $workDir; {cmd_line} }} finally {{ Pop-Location; $env:HOME = $prevHome; $env:USERPROFILE = $prevUp; $env:GROK_HOME = $prevGh }}\n\
+                 \x20   }} finally {{ Remove-Item -Recurse -Force $grokTmp -ErrorAction SilentlyContinue }}"
+            )
+        } else if h_norm == "opencode" && policy == SleepToolPolicy::KirokuOnly {
+            let oc_min_json = serde_json::to_string(&build_opencode_sleep_config_json(
+                None,
+                &["docker", "exec", "-i", container_name, "kiroku", "mcp"],
+                None,
+                &ag,
+            ))?;
+            let json_ps = ps_single_quote(&oc_min_json);
+            let cmd_line = ps_parts.join(" ");
+            format!(
+                "$ocTmp = Join-Path ([System.IO.Path]::GetTempPath()) ('kiroku-opencode-sleep-' + [System.Guid]::NewGuid().ToString('N'))\n\
+                 \x20   try {{\n\
+                 \x20     $ocCfgDir = Join-Path (Join-Path $ocTmp 'config') 'opencode'; $ocDataDir = Join-Path (Join-Path $ocTmp 'share') 'opencode'; $fakeHome = Join-Path $ocTmp 'home'; $workDir = Join-Path $ocTmp 'work'\n\
+                 \x20     New-Item -ItemType Directory -Force -Path $ocCfgDir,$ocDataDir,$fakeHome,$workDir,(Join-Path $ocTmp 'state'),(Join-Path $ocTmp 'cache') | Out-Null\n\
+                 \x20     [System.IO.File]::WriteAllText((Join-Path $ocCfgDir 'opencode.jsonc'), {json_ps}, [System.Text.UTF8Encoding]::new($false))\n\
+                 \x20     $srcAuth = Join-Path (Join-Path (Join-Path (Join-Path $env:USERPROFILE '.local') 'share') 'opencode') 'auth.json'; if (Test-Path $srcAuth) {{ Copy-Item $srcAuth (Join-Path $ocDataDir 'auth.json') -Force }}\n\
+                 \x20     $prevHome = $env:HOME; $prevUp = $env:USERPROFILE; $prevXc = $env:XDG_CONFIG_HOME; $prevXd = $env:XDG_DATA_HOME; $prevXs = $env:XDG_STATE_HOME; $prevXk = $env:XDG_CACHE_HOME\n\
+                 \x20     try {{ $env:HOME = $fakeHome; $env:USERPROFILE = $fakeHome; $env:XDG_CONFIG_HOME = Join-Path $ocTmp 'config'; $env:XDG_DATA_HOME = Join-Path $ocTmp 'share'; $env:XDG_STATE_HOME = Join-Path $ocTmp 'state'; $env:XDG_CACHE_HOME = Join-Path $ocTmp 'cache'; Push-Location $workDir; {cmd_line} }} finally {{ Pop-Location; $env:HOME = $prevHome; $env:USERPROFILE = $prevUp; $env:XDG_CONFIG_HOME = $prevXc; $env:XDG_DATA_HOME = $prevXd; $env:XDG_STATE_HOME = $prevXs; $env:XDG_CACHE_HOME = $prevXk }}\n\
+                 \x20   }} finally {{ Remove-Item -Recurse -Force $ocTmp -ErrorAction SilentlyContinue }}"
+            )
+        } else if ps_pre_lines.is_empty() {
             ps_parts.join(" ")
         } else {
             format!(
@@ -3460,7 +4114,7 @@ pub fn emit_docker_sleep_host_helper(
             "if docker exec {c_sh} kiroku pending --agent {ag_sh} --idle-mins {idle_mins} --exit-code >/dev/null 2>&1; then\n\
              \x20 PROMPT=\"$(docker exec {c_sh} kiroku pending --agent {ag_sh} --idle-mins {idle_mins} --emit-prompt)\"\n\
              \x20 if [ -n \"$PROMPT\" ]; then\n\
-             \x20   {sh_invoke} || true\n\
+             \x20   {sh_invoke}\n\
              \x20 fi\n\
              fi"
         );
@@ -3503,7 +4157,7 @@ pub fn emit_docker_sleep_host_helper(
          # Generated by `kiroku sleep --emit-host-helper --container {container_name}`\n\
          # Runs zero-token-gated host sleep consolidation against Docker container `{container_name}`.\n\
          set -eu\n\
-         export PATH=\"$PATH:$HOME/.local/bin:$HOME/.opencode/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin\"\n\
+         export PATH=\"$PATH:$HOME/.local/bin:$HOME/.grok/bin:$HOME/.opencode/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin\"\n\
          LOCKBASE=\"${{XDG_RUNTIME_DIR:-$HOME/.cache}}/kiroku\"\n\
          SANDBOX=\"$LOCKBASE/sleep-sandbox\"\n\
          mkdir -p -m 700 \"$LOCKBASE\" \"$SANDBOX\"\n\

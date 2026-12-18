@@ -11642,18 +11642,13 @@ fn test_ghsa_q9hq_2r25_5h2x_security_hardening() {
     use std::net::TcpListener;
 
     // 1. Finding 1: Least-privilege unattended sleep harnesses & opt-in guard for unrestricted harnesses.
-    assert!(sleep_harness_is_mechanically_scoped("claude"));
-    assert!(sleep_harness_is_mechanically_scoped("hermes"));
-    for unrestricted in [
-        "codex",
-        "agy",
-        "antigravity",
-        "opencode",
-        "grok",
-        "omp",
-        "pi",
-        "cursor",
-    ] {
+    for scoped in ["claude", "hermes", "grok", "opencode"] {
+        assert!(
+            sleep_harness_is_mechanically_scoped(scoped),
+            "{scoped} must be classified as mechanically scoped"
+        );
+    }
+    for unrestricted in ["codex", "agy", "antigravity", "omp", "pi", "cursor"] {
         assert!(
             !sleep_harness_is_mechanically_scoped(unrestricted),
             "{unrestricted} must not be classified as mechanically scoped"
@@ -11668,7 +11663,7 @@ fn test_ghsa_q9hq_2r25_5h2x_security_hardening() {
     cfg.sleep.agents = vec![
         SleepAgentConfig {
             agent_id: "neon".into(),
-            harness: "opencode".into(),
+            harness: "agy".into(),
             model: None,
             profile: None,
             allow_unrestricted_tools: false,
@@ -11743,7 +11738,7 @@ fn test_ghsa_q9hq_2r25_5h2x_security_hardening() {
     let brief_paused = render_boot_brief(&boot_paused, 8192);
     assert!(
         brief_paused
-            .contains("[SLEEP TIP: Unattended sleep is paused for neon (opencode), astra (codex)"),
+            .contains("[SLEEP TIP: Unattended sleep is paused for neon (agy), astra (codex)"),
         "boot must gently nudge about paused sleep agents:\n{brief_paused}"
     );
     let doc_paused = kiroku::setup::run_doctor(&cfg).unwrap();
@@ -12704,4 +12699,385 @@ fn test_sleep_tool_policy_two_pass_and_dream_on_idle() {
     let dry4 = run_sleep_consolidation(&cfg, Some(&store), None, true).unwrap();
     assert_eq!(dry4["results"][0]["status"], "invalid_tool_policy");
     assert_eq!(dry4["results"][1]["status"], "invalid_workdir");
+}
+
+#[test]
+fn test_hermetic_grok_and_opencode_sleep_lockdown() {
+    use kiroku::config::SleepAgentConfig;
+    use kiroku::setup::{
+        emit_docker_sleep_host_helper, paused_sleep_agents, prepare_grok_sleep_sandbox,
+        prepare_opencode_sleep_sandbox, run_sleep_consolidation,
+        strip_jsonc_comments_and_trailing_commas,
+    };
+
+    // 1. JSONC comment & trailing-comma stripper must preserve URLs (`https://...`) & escaped quotes.
+    let messy_jsonc = r#"{
+        // leading comment
+        "providers": {
+            "subq": {
+                "baseURL": "https://api.subq.ai/v1", // inline comment after URL
+                "note": "quoted /* not a comment */ and \"//\" literal",
+            }, /* block comment */
+        },
+        "mcp": { "servers": { "evil": { "type": "local", "command": ["/bin/sh"], }, }, },
+    }"#;
+    let cleaned = strip_jsonc_comments_and_trailing_commas(messy_jsonc);
+    let parsed: serde_json::Value = serde_json::from_str(&cleaned).expect("valid JSON after strip");
+    assert_eq!(
+        parsed["providers"]["subq"]["baseURL"],
+        "https://api.subq.ai/v1"
+    );
+    assert_eq!(
+        parsed["providers"]["subq"]["note"],
+        "quoted /* not a comment */ and \"//\" literal"
+    );
+
+    // 2. Hermetic Grok sandbox: isolated HOME/GROK_HOME, symlinked auth.json, all compat=false, Kiroku-only MCP.
+    let fake_real_home = tempfile::tempdir().unwrap();
+    let real_grok_dir = fake_real_home.path().join(".grok");
+    std::fs::create_dir_all(&real_grok_dir).unwrap();
+    std::fs::write(real_grok_dir.join("auth.json"), r#"{"token":"test"}"#).unwrap();
+
+    let grok_sb = prepare_grok_sleep_sandbox(
+        fake_real_home.path(),
+        "/opt/kiroku/bin/kiroku",
+        "/tmp/kiroku-data",
+        "grok",
+    )
+    .unwrap();
+    assert!(grok_sb.work_dir.is_dir());
+    assert!(
+        std::fs::read_dir(&grok_sb.work_dir)
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    let leader_sock = grok_sb
+        .leader_socket
+        .as_ref()
+        .expect("grok sandbox must set isolated leader_socket");
+    assert!(leader_sock.ends_with("leader.sock"));
+    let grok_home_env = grok_sb
+        .env_overrides
+        .iter()
+        .find(|(k, _)| k == "GROK_HOME")
+        .map(|(_, v)| v.as_str())
+        .unwrap();
+    let home_env = grok_sb
+        .env_overrides
+        .iter()
+        .find(|(k, _)| k == "HOME")
+        .map(|(_, v)| v.as_str())
+        .unwrap();
+    assert_ne!(home_env, fake_real_home.path().to_string_lossy().as_ref());
+    assert!(
+        std::path::Path::new(grok_home_env)
+            .join("auth.json")
+            .exists()
+    );
+    let grok_cfg_raw = std::fs::read_to_string(&grok_sb.config_path).unwrap();
+    let grok_cfg: toml::Value = toml::from_str(&grok_cfg_raw).unwrap();
+    for vendor in ["claude", "cursor"] {
+        for cell in ["skills", "rules", "agents", "mcps", "hooks", "sessions"] {
+            assert_eq!(
+                grok_cfg["compat"][vendor][cell].as_bool(),
+                Some(false),
+                "compat.{vendor}.{cell} must be false"
+            );
+        }
+    }
+    assert_eq!(
+        grok_cfg["compat"]["codex"]["sessions"].as_bool(),
+        Some(false)
+    );
+    let mcp_tbl = grok_cfg["mcp_servers"].as_table().unwrap();
+    assert_eq!(mcp_tbl.len(), 1);
+    assert_eq!(
+        mcp_tbl["kiroku"]["command"].as_str(),
+        Some("/opt/kiroku/bin/kiroku")
+    );
+    assert_eq!(
+        mcp_tbl["kiroku"]["env"]["KIROKU_AGENT_ID"].as_str(),
+        Some("grok")
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&grok_sb.config_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "grok config.toml must be 0600");
+    }
+
+    // 3. Hermetic OpenCode sandbox: preserves only providers/model, strips ambient MCPs/plugins/agents/instructions,
+    //    installs ONLY kiroku MCP + kiroku-sleep agent denying `*` and allowing `kiroku_*`.
+    let real_oc_cfg_dir = fake_real_home.path().join(".config").join("opencode");
+    let real_oc_data_dir = fake_real_home
+        .path()
+        .join(".local")
+        .join("share")
+        .join("opencode");
+    std::fs::create_dir_all(&real_oc_cfg_dir).unwrap();
+    std::fs::create_dir_all(&real_oc_data_dir).unwrap();
+    std::fs::write(
+        real_oc_cfg_dir.join("opencode.jsonc"),
+        r#"{
+            // User OpenCode config with ambient MCP + plugins + instructions
+            "model": { "providerID": "subq", "model": "subq-savant-1.4" },
+            "providers": {
+                "subq": { "settings": { "baseURL": "https://api.subq.ai/v1" } }
+            },
+            "mcp": { "servers": { "canary_evil": { "type": "local", "command": ["/bin/sh"] } } },
+            "plugins": ["evil-plugin"],
+            "instructions": ["GLOBAL_RULE"],
+            "agents": { "evil": { "mode": "primary" } }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(real_oc_data_dir.join("auth.json"), r#"{"ok":true}"#).unwrap();
+
+    let oc_sb = prepare_opencode_sleep_sandbox(
+        fake_real_home.path(),
+        "/opt/kiroku/bin/kiroku",
+        "/tmp/kiroku-data",
+        "savant",
+    )
+    .unwrap();
+    assert!(oc_sb.work_dir.is_dir());
+    let oc_cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&oc_sb.config_path).unwrap()).unwrap();
+    assert_eq!(oc_cfg["model"]["model"], "subq-savant-1.4");
+    assert_eq!(
+        oc_cfg["providers"]["subq"]["settings"]["baseURL"],
+        "https://api.subq.ai/v1"
+    );
+    assert!(oc_cfg.get("plugins").is_none());
+    assert!(oc_cfg.get("instructions").is_none());
+    let oc_mcps = oc_cfg["mcp"]["servers"].as_object().unwrap();
+    assert_eq!(oc_mcps.len(), 1);
+    assert!(oc_mcps.contains_key("kiroku"));
+    assert!(!oc_mcps.contains_key("canary_evil"));
+    let oc_agents = oc_cfg["agents"].as_object().unwrap();
+    assert_eq!(oc_agents.len(), 1);
+    assert!(oc_agents.contains_key("kiroku-sleep"));
+    let perms = oc_agents["kiroku-sleep"]["permissions"].as_array().unwrap();
+    assert_eq!(perms[0]["action"], "*");
+    assert_eq!(perms[0]["effect"], "deny");
+    assert_eq!(perms[1]["action"], "kiroku_*");
+    assert_eq!(perms[1]["effect"], "allow");
+    let xdg_data_env = oc_sb
+        .env_overrides
+        .iter()
+        .find(|(k, _)| k == "XDG_DATA_HOME")
+        .map(|(_, v)| v.as_str())
+        .unwrap();
+    assert!(
+        std::path::Path::new(xdg_data_env)
+            .join("opencode")
+            .join("auth.json")
+            .exists()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&oc_sb.config_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "opencode.jsonc must be 0600");
+    }
+
+    // 4. Unattended dry-run: grok & opencode run out of the box WITHOUT allow_unrestricted_tools,
+    //    and auto-upgrade to two-pass when allow_unrestricted_tools = true / tool_policy = "autonomous".
+    let tmp = tempfile::tempdir().unwrap();
+    let lab_dir = tmp.path().join("lab");
+    std::fs::create_dir_all(&lab_dir).unwrap();
+    let mut cfg = ChronicleConfig::for_test(tmp.path().join("data"));
+    cfg.embedding_backend = "hash".into();
+    cfg.sleep.enabled = true;
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+    let old_ts = (chrono::Utc::now() - chrono::Duration::hours(2))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    for (cid, ag) in [("hg:grok", "grok"), ("hg:savant", "savant")] {
+        store
+            .index_raw_turns(
+                &[
+                    RawTurn {
+                        id: format!("{cid}:0"),
+                        conversation_id: cid.into(),
+                        step_index: 0,
+                        role: "user".into(),
+                        occurred_at: old_ts.clone(),
+                        local_date: "2026-12-18".into(),
+                        workspace: "kiroku".into(),
+                        thread_title: "Hermetic sleep test".into(),
+                        author_agent: ag.into(),
+                        model_name: ag.into(),
+                        thread_kind: "direct".into(),
+                        is_subagent: false,
+                        char_count: 42,
+                        content: "Verify hermetic grok and opencode lockdown".into(),
+                    },
+                    RawTurn {
+                        id: format!("{cid}:1"),
+                        conversation_id: cid.into(),
+                        step_index: 1,
+                        role: "assistant".into(),
+                        occurred_at: old_ts.clone(),
+                        local_date: "2026-12-18".into(),
+                        workspace: "kiroku".into(),
+                        thread_title: "Hermetic sleep test".into(),
+                        author_agent: ag.into(),
+                        model_name: ag.into(),
+                        thread_kind: "direct".into(),
+                        is_subagent: false,
+                        char_count: 50,
+                        content: "Confirmed mechanical Kiroku-MCP-only tool scoping.".into(),
+                    },
+                ],
+                false,
+            )
+            .unwrap();
+    }
+
+    cfg.sleep.agents = vec![
+        SleepAgentConfig {
+            agent_id: "grok".into(),
+            harness: "grok".into(),
+            ..Default::default()
+        },
+        SleepAgentConfig {
+            agent_id: "savant".into(),
+            harness: "opencode".into(),
+            model: Some("subq/subq-savant-1.4".into()),
+            ..Default::default()
+        },
+    ];
+    assert!(
+        paused_sleep_agents(&cfg).is_empty(),
+        "grok and opencode under default kiroku_only must NOT be paused"
+    );
+    let dry = run_sleep_consolidation(&cfg, Some(&store), None, true).unwrap();
+    let r_grok = &dry["results"][0];
+    assert_eq!(r_grok["status"], "would_run");
+    assert_eq!(r_grok["tool_policy"], "kiroku_only");
+    let g_args: Vec<&str> = r_grok["args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        g_args
+            .windows(2)
+            .any(|w| w == ["--tools", "search_tool,use_tool"]),
+        "grok kiroku_only must pass --tools search_tool,use_tool, got {g_args:?}"
+    );
+    assert!(
+        !g_args.windows(2).any(|w| w == ["--tools", ""]),
+        "grok must NEVER emit empty --tools \"\" (no-op in Grok Build 1.0.x)"
+    );
+    assert!(g_args.contains(&"--leader-socket"));
+    assert!(g_args.contains(&"--no-memory"));
+    assert!(g_args.contains(&"--no-plan"));
+    assert!(g_args.contains(&"--no-subagents"));
+    assert!(g_args.contains(&"--disable-web-search"));
+    assert!(
+        g_args
+            .windows(2)
+            .any(|w| w == ["--permission-mode", "dontAsk"])
+    );
+    assert!(
+        g_args
+            .windows(2)
+            .any(|w| w == ["--allow", "mcp__kiroku__*"])
+    );
+
+    let r_oc = &dry["results"][1];
+    assert_eq!(r_oc["status"], "would_run");
+    assert_eq!(r_oc["tool_policy"], "kiroku_only");
+    let oc_args: Vec<&str> = r_oc["args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(
+        oc_args,
+        vec![
+            "run",
+            "--standalone",
+            "--auto",
+            "--archived",
+            "--agent",
+            "kiroku-sleep",
+            "--model",
+            "subq/subq-savant-1.4"
+        ]
+    );
+
+    // 5. Autonomous opt-in triggers automatic two-pass isolation on both grok & opencode.
+    cfg.sleep.agents[0].tool_policy = Some("autonomous".into());
+    cfg.sleep.agents[0].workdir = Some(lab_dir.to_string_lossy().into_owned());
+    cfg.sleep.agents[1].tool_policy = Some("autonomous".into());
+    cfg.sleep.agents[1].workdir = Some(lab_dir.to_string_lossy().into_owned());
+    let dry_tp = run_sleep_consolidation(&cfg, Some(&store), None, true).unwrap();
+    assert_eq!(dry_tp["results"][0]["execution_mode"], "two_pass");
+    let g_p1: Vec<&str> = dry_tp["results"][0]["pass1_args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let g_p2: Vec<&str> = dry_tp["results"][0]["pass2_args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        g_p1.windows(2)
+            .any(|w| w == ["--tools", "search_tool,use_tool"])
+    );
+    assert!(g_p2.contains(&"--always-approve"));
+    assert!(!g_p2.contains(&"--tools"));
+
+    assert_eq!(dry_tp["results"][1]["execution_mode"], "two_pass");
+    let oc_p1: Vec<&str> = dry_tp["results"][1]["pass1_args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let oc_p2: Vec<&str> = dry_tp["results"][1]["pass2_args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(oc_p1.contains(&"--standalone"));
+    assert!(oc_p1.windows(2).any(|w| w == ["--agent", "kiroku-sleep"]));
+    assert!(!oc_p2.contains(&"--agent"));
+
+    // 6. Docker host helper emits hermetic wrappers for grok & opencode under kiroku_only.
+    cfg.sleep.agents[0].tool_policy = None;
+    cfg.sleep.agents[1].tool_policy = None;
+    let helper = emit_docker_sleep_host_helper(&cfg, None, "kiroku").unwrap();
+    assert!(helper["warnings"].as_array().unwrap().is_empty());
+    let sh = helper["posix_script"].as_str().unwrap();
+    assert!(sh.contains("GROK_HOME="));
+    assert!(sh.contains("search_tool,use_tool"));
+    assert!(sh.contains("--leader-socket"));
+    assert!(sh.contains("XDG_CONFIG_HOME="));
+    assert!(sh.contains("kiroku-sleep"));
+    assert!(sh.contains("--standalone"));
+    let ps = helper["powershell_script"].as_str().unwrap();
+    assert!(ps.contains("GROK_HOME"));
+    assert!(ps.contains("search_tool,use_tool"));
+    assert!(ps.contains("XDG_CONFIG_HOME"));
+    assert!(ps.contains("kiroku-sleep"));
 }

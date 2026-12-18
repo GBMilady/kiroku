@@ -448,9 +448,10 @@ pub struct SleepAgentConfig {
     #[serde(default)]
     pub profile: Option<String>,
     /// Explicit opt-in required for harnesses whose headless CLI cannot mechanically restrict
-    /// tools for the requested `tool_policy` (e.g. `kiroku_only` on agy/opencode/codex/grok/omp/pi/cursor).
-    /// On `claude` and `hermes`, setting `allow_unrestricted_tools = true` without an explicit
-    /// `tool_policy` also unlocks full tools (`autonomous`) instead of keeping them locked to Kiroku MCP.
+    /// tools for the requested `tool_policy` (e.g. `kiroku_only` on agy/codex/omp/pi/cursor).
+    /// On mechanically scoped harnesses (`claude`, `hermes`, `grok`, `opencode`), setting
+    /// `allow_unrestricted_tools = true` without an explicit `tool_policy` also unlocks full
+    /// tools (`autonomous`) instead of keeping them locked to Kiroku MCP.
     #[serde(default)]
     pub allow_unrestricted_tools: bool,
     /// Optional tool capability tier: `"kiroku_only"` (default) | `"read_only"` | `"autonomous"`.
