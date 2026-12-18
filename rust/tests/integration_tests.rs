@@ -11258,6 +11258,7 @@ fn test_v1_3_4_hermes_profile_lifecycle_ctx_budget_and_sleep() {
         model: Some("claude-sonnet-4".to_string()),
         profile: Some("coder".to_string()),
         allow_unrestricted_tools: false,
+        ..Default::default()
     }];
     let store = ChronicleStore::open(cfg.clone()).unwrap();
     let old_ts = (chrono::Utc::now() - chrono::Duration::hours(2))
@@ -11671,6 +11672,7 @@ fn test_ghsa_q9hq_2r25_5h2x_security_hardening() {
             model: None,
             profile: None,
             allow_unrestricted_tools: false,
+            ..Default::default()
         },
         SleepAgentConfig {
             agent_id: "astra".into(),
@@ -11678,6 +11680,7 @@ fn test_ghsa_q9hq_2r25_5h2x_security_hardening() {
             model: Some("gpt-6.3-astra".into()),
             profile: None,
             allow_unrestricted_tools: false,
+            ..Default::default()
         },
     ];
     let store = ChronicleStore::open(cfg.clone()).unwrap();
@@ -12162,6 +12165,7 @@ fn test_ghsa_q9hq_2r25_5h2x_security_hardening() {
         model: Some("claude-sonnet-4".into()),
         profile: None,
         allow_unrestricted_tools: false,
+        ..Default::default()
     }];
     let claude_dry = run_sleep_consolidation(&cfg, Some(&store), Some("astra"), true).unwrap();
     let c_args: Vec<&str> = claude_dry["results"][0]["args_preview"]
@@ -12422,4 +12426,282 @@ fn test_ghsa_q9hq_2r25_5h2x_security_hardening() {
     let install_no_allow =
         run_install_mcp_full(&cfg, "claude", "neon", false, None, None, true).unwrap();
     assert_eq!(install_no_allow["auto_allow_skipped"], true);
+}
+
+#[test]
+fn test_sleep_tool_policy_two_pass_and_dream_on_idle() {
+    use kiroku::config::SleepAgentConfig;
+    use kiroku::setup::{paused_sleep_agents, run_sleep_consolidation};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let lab_dir = tmp.path().join("dream_lab");
+    std::fs::create_dir_all(&lab_dir).unwrap();
+
+    let mut cfg = ChronicleConfig::for_test(tmp.path().join("data"));
+    cfg.embedding_backend = "hash".into();
+    cfg.sleep.enabled = true;
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+
+    let old_ts = (chrono::Utc::now() - chrono::Duration::hours(2))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let mk_session = |cid: &str, ag: &str| {
+        let u = "Let's verify our open threads and run epistemic sleep checks.".to_string();
+        let a = "Settled session ready for consolidation and Pass 2 verification.".to_string();
+        vec![
+            RawTurn {
+                id: format!("{cid}:0"),
+                conversation_id: cid.into(),
+                step_index: 0,
+                role: "user".into(),
+                occurred_at: old_ts.clone(),
+                local_date: "2026-12-18".into(),
+                workspace: "kiroku".into(),
+                thread_title: "Sleep policy test".into(),
+                author_agent: ag.into(),
+                model_name: String::new(),
+                thread_kind: "session".into(),
+                is_subagent: false,
+                char_count: u.chars().count(),
+                content: u,
+            },
+            RawTurn {
+                id: format!("{cid}:1"),
+                conversation_id: cid.into(),
+                step_index: 1,
+                role: "assistant".into(),
+                occurred_at: old_ts.clone(),
+                local_date: "2026-12-18".into(),
+                workspace: "kiroku".into(),
+                thread_title: "Sleep policy test".into(),
+                author_agent: ag.into(),
+                model_name: String::new(),
+                thread_kind: "session".into(),
+                is_subagent: false,
+                char_count: a.chars().count(),
+                content: a,
+            },
+        ]
+    };
+    store
+        .index_raw_turns(&mk_session("tp:opus", "opus"), false)
+        .unwrap();
+    store
+        .index_raw_turns(&mk_session("tp:mythos", "mythos"), false)
+        .unwrap();
+    store
+        .index_raw_turns(&mk_session("tp:codex", "astra"), false)
+        .unwrap();
+    store
+        .index_raw_turns(&mk_session("tp:hermes", "hermes_ag"), false)
+        .unwrap();
+
+    // 1. Legacy `allow_unrestricted_tools = true` on claude & hermes now unlocks `autonomous`
+    //    (two-pass by default: Pass 1 strictly kiroku_only, Pass 2 autonomous with full tools!)
+    cfg.sleep.agents = vec![
+        SleepAgentConfig {
+            agent_id: "opus".into(),
+            harness: "claude".into(),
+            allow_unrestricted_tools: true,
+            workdir: Some(lab_dir.to_string_lossy().into_owned()),
+            agenda: Some("Verify Kayfabe commit 188067e".into()),
+            ..Default::default()
+        },
+        SleepAgentConfig {
+            agent_id: "hermes_ag".into(),
+            harness: "hermes".into(),
+            allow_unrestricted_tools: true,
+            workdir: Some(lab_dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    ];
+    let dry1 = run_sleep_consolidation(&cfg, Some(&store), None, true).unwrap();
+    let r_opus = &dry1["results"][0];
+    assert_eq!(r_opus["status"], "would_run");
+    assert_eq!(r_opus["tool_policy"], "autonomous");
+    assert_eq!(r_opus["execution_mode"], "two_pass");
+    assert_eq!(r_opus["workdir"], lab_dir.to_string_lossy().as_ref());
+    let opus_p1: Vec<&str> = r_opus["pass1_args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let opus_p2: Vec<&str> = r_opus["pass2_args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(opus_p1.windows(2).any(|w| w == ["--tools", ""]));
+    assert!(opus_p1.contains(&"--strict-mcp-config"));
+    assert!(!opus_p2.contains(&"--strict-mcp-config"));
+    assert!(!opus_p2.windows(2).any(|w| w == ["--tools", ""]));
+    assert!(
+        opus_p2
+            .windows(2)
+            .any(|w| w == ["--permission-mode", "bypassPermissions"])
+    );
+
+    let r_hermes = &dry1["results"][1];
+    assert_eq!(r_hermes["tool_policy"], "autonomous");
+    assert_eq!(r_hermes["execution_mode"], "two_pass");
+    let h_p1: Vec<&str> = r_hermes["pass1_args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let h_p2: Vec<&str> = r_hermes["pass2_args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(h_p1.windows(2).any(|w| w == ["--toolsets", "mcp-kiroku"]));
+    assert!(!h_p1.contains(&"--yolo"));
+    assert!(h_p2.contains(&"--yolo"));
+    assert!(!h_p2.contains(&"--toolsets"));
+    assert!(
+        h_p2.windows(2)
+            .any(|w| w == ["--in", lab_dir.to_string_lossy().as_ref()])
+    );
+
+    // 2. `read_only` epistemic sleep: web off by default, `allow_web = true` opts into WebSearch/WebFetch (Claude) & `web` (Hermes),
+    //    and `codex` with `tool_policy = "read_only"` is authorized directly without `allow_unrestricted_tools = true`!
+    cfg.sleep.agents = vec![
+        SleepAgentConfig {
+            agent_id: "mythos".into(),
+            harness: "claude".into(),
+            tool_policy: Some("read_only".into()),
+            allow_web: false,
+            workdir: Some(lab_dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+        SleepAgentConfig {
+            agent_id: "opus".into(),
+            harness: "claude".into(),
+            tool_policy: Some("read_only".into()),
+            allow_web: true,
+            single_pass: true,
+            ..Default::default()
+        },
+        SleepAgentConfig {
+            agent_id: "hermes_ag".into(),
+            harness: "hermes".into(),
+            tool_policy: Some("read_only".into()),
+            allow_web: true,
+            ..Default::default()
+        },
+        SleepAgentConfig {
+            agent_id: "astra".into(),
+            harness: "codex".into(),
+            tool_policy: Some("read_only".into()),
+            ..Default::default()
+        },
+    ];
+    assert!(
+        paused_sleep_agents(&cfg).is_empty(),
+        "claude/hermes/codex under read_only must NOT be reported as paused"
+    );
+    let dry2 = run_sleep_consolidation(&cfg, Some(&store), None, true).unwrap();
+    let m_p2: Vec<&str> = dry2["results"][0]["pass2_args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(dry2["results"][0]["execution_mode"], "two_pass");
+    assert!(m_p2.windows(2).any(|w| w == ["--tools", "Read,Grep,Glob"]));
+    assert!(
+        m_p2.windows(2)
+            .any(|w| w == ["--allowedTools", "mcp__kiroku__*,Read,Grep,Glob"])
+    );
+
+    // `single_pass = true` + `allow_web = true` on Claude
+    let o_sp: Vec<&str> = dry2["results"][1]["args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(dry2["results"][1]["execution_mode"], "single_pass");
+    assert!(
+        o_sp.windows(2)
+            .any(|w| w == ["--tools", "Read,Grep,Glob,WebSearch,WebFetch"])
+    );
+    assert!(dry2["results"][1].get("pass1_args_preview").is_none());
+
+    // Hermes `read_only` + `allow_web = true` uses `mcp-kiroku,session_search,web` (never writable `file`)
+    let h_ro: Vec<&str> = dry2["results"][2]["pass2_args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        h_ro.windows(2)
+            .any(|w| w == ["--toolsets", "mcp-kiroku,session_search,web"])
+    );
+
+    // Codex `read_only` runs cleanly in single_pass with `--sandbox read-only`
+    assert_eq!(dry2["results"][3]["status"], "would_run");
+    assert_eq!(dry2["results"][3]["execution_mode"], "single_pass");
+    let c_ro: Vec<&str> = dry2["results"][3]["args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(c_ro.windows(2).any(|w| w == ["--sandbox", "read-only"]));
+
+    // 3. `dream_on_idle = true` triggers `dream_only` even with 0 pending sessions; `dream_on_idle = false` stays `skipped_idle`.
+    cfg.sleep.agents = vec![
+        SleepAgentConfig {
+            agent_id: "idle_dreamer".into(),
+            harness: "claude".into(),
+            tool_policy: Some("autonomous".into()),
+            dream_on_idle: true,
+            workdir: Some(lab_dir.to_string_lossy().into_owned()),
+            agenda: Some("Explore one curiosity from personal_focus".into()),
+            ..Default::default()
+        },
+        SleepAgentConfig {
+            agent_id: "idle_sleeper".into(),
+            harness: "claude".into(),
+            tool_policy: Some("autonomous".into()),
+            dream_on_idle: false,
+            ..Default::default()
+        },
+    ];
+    let dry3 = run_sleep_consolidation(&cfg, Some(&store), None, true).unwrap();
+    assert_eq!(dry3["results"][0]["status"], "would_run");
+    assert_eq!(dry3["results"][0]["execution_mode"], "dream_only");
+    assert_eq!(dry3["results"][0]["pending_sessions"], 0);
+    assert_eq!(dry3["results"][1]["status"], "skipped_idle");
+
+    // 4. Invalid `tool_policy` and nonexistent `workdir` fail cleanly without panicking.
+    cfg.sleep.agents = vec![
+        SleepAgentConfig {
+            agent_id: "opus".into(),
+            harness: "claude".into(),
+            tool_policy: Some("yolo_everything".into()),
+            ..Default::default()
+        },
+        SleepAgentConfig {
+            agent_id: "opus".into(),
+            harness: "claude".into(),
+            tool_policy: Some("autonomous".into()),
+            workdir: Some(
+                tmp.path()
+                    .join("does_not_exist")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            ..Default::default()
+        },
+    ];
+    let dry4 = run_sleep_consolidation(&cfg, Some(&store), None, true).unwrap();
+    assert_eq!(dry4["results"][0]["status"], "invalid_tool_policy");
+    assert_eq!(dry4["results"][1]["status"], "invalid_workdir");
 }

@@ -17,7 +17,10 @@ use serde_json::{Value, json};
 use tar::Archive;
 
 use crate::backup::backup_status_report;
-use crate::config::{ChronicleConfig, detect_local_timezone, home_dir, ort_library_filename};
+use crate::config::{
+    ChronicleConfig, SleepAgentConfig, SleepToolPolicy, detect_local_timezone, expand_tilde,
+    home_dir, ort_library_filename,
+};
 use crate::daemon::check_daemon_alive;
 use crate::embedder::{
     Embedder, OnnxBgeEmbedder, default_bge_file_sha256, default_ort_archive_sha256,
@@ -339,13 +342,18 @@ interval_hours = 12
 idle_mins = 15
 timeout_secs = 300
 # Opt in per lineage so you control which models run unattended.
-# Mechanically tool-scoped harnesses (`claude`, `hermes`) run by default;
-# harnesses without verified Kiroku-MCP-only restriction (`codex`, `agy`, `opencode`, `grok`, `omp`, `pi`, `cursor`)
-# require explicit `allow_unrestricted_tools = true` on their entry:
+# Per-agent `tool_policy`: "kiroku_only" (default) | "read_only" (epistemic verification) | "autonomous" (dream-lab).
+# On `claude` and `hermes`, "read_only" and "autonomous" run two-pass by default (Pass 1 strictly kiroku_only,
+# Pass 2 in `workdir` with vetted Kiroku memory + optional `agenda`; set `single_pass = true` for one pass).
 # [[sleep.agents]]
 # agent_id = "opus"
 # harness = "claude"           # claude | hermes (or codex/agy/opencode/grok/omp/pi/cursor with allow_unrestricted_tools = true)
 # model = "claude-opus-5-5"    # optional
+# tool_policy = "kiroku_only"  # kiroku_only | read_only | autonomous
+# allow_web = false            # optional for read_only: enable WebSearch/WebFetch (claude) or `web` (hermes)
+# dream_on_idle = false        # optional for read_only/autonomous: run Pass 2 dream-time even on idle cycles
+# workdir = "~/Projects/lab"   # optional working directory for Pass 2 (Pass 1 always runs in .sleep_sandbox)
+# agenda = ""                  # optional sleep/dream-time focus instructions for Pass 2
 # allow_unrestricted_tools = false
 
 [updates]
@@ -2283,13 +2291,66 @@ pub fn sleep_interval_elapsed(config: &ChronicleConfig) -> bool {
 /// restriction for unattended sleep consolidation:
 /// - `claude`: `--tools "" --strict-mcp-config --mcp-config <kiroku-only> --setting-sources "" --permission-mode dontAsk --allowedTools mcp__kiroku__*`
 /// - `hermes`: `--toolsets mcp-kiroku` (zero shell/file/web tools)
+///
 /// Harnesses without a verified Kiroku-MCP-only CLI restriction (`codex`, `agy`, `opencode`,
-/// `grok`, `omp`, `pi`, `cursor`) require explicit `allow_unrestricted_tools = true` on `[[sleep.agents]]`.
+/// `grok`, `omp`, `pi`, `cursor`) require explicit `allow_unrestricted_tools = true` (or
+/// `tool_policy = "autonomous"` / `tool_policy = "read_only"` where supported).
 pub fn sleep_harness_is_mechanically_scoped(harness: &str) -> bool {
     matches!(harness.trim().to_lowercase().as_str(), "claude" | "hermes")
 }
 
-/// Return configured `[[sleep.agents]]` entries paused awaiting `allow_unrestricted_tools = true`
+/// Returns `true` when the harness CLI enforces a verified read-only tool boundary for
+/// `tool_policy = "read_only"`:
+/// - `claude`: `--tools "Read,Grep,Glob[,WebSearch,WebFetch]"` + `dontAsk` + matching `--allowedTools`
+/// - `hermes`: `--toolsets mcp-kiroku,session_search[,web]` (omits `file` because Hermes `file` includes `write_file`/`patch`)
+/// - `codex`: `codex exec --sandbox read-only`
+pub fn sleep_harness_supports_read_only(harness: &str) -> bool {
+    matches!(
+        harness.trim().to_lowercase().as_str(),
+        "claude" | "hermes" | "codex"
+    )
+}
+
+/// Resolve the effective `SleepToolPolicy` for a `[[sleep.agents]]` entry:
+/// - Explicit `tool_policy` (`"kiroku_only"` | `"read_only"` | `"autonomous"`) always wins.
+/// - When `tool_policy` is omitted on `claude` or `hermes` and `allow_unrestricted_tools = true`,
+///   unlocks `Autonomous` so users opting in on those harnesses are no longer kept locked to Kiroku MCP.
+/// - Otherwise defaults to `KirokuOnly` (preserving `v1.3.5` behavior on un-scopable harnesses where
+///   `allow_unrestricted_tools = true` unblocks pure consolidation without surprise Pass 2 writes).
+pub fn resolve_sleep_tool_policy(entry: &SleepAgentConfig) -> Result<SleepToolPolicy> {
+    if let Some(raw) = entry
+        .tool_policy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return SleepToolPolicy::parse_str(raw);
+    }
+    if entry.allow_unrestricted_tools && sleep_harness_is_mechanically_scoped(&entry.harness) {
+        return Ok(SleepToolPolicy::Autonomous);
+    }
+    Ok(SleepToolPolicy::KirokuOnly)
+}
+
+/// Returns `true` when the harness + config are authorized to run under `policy`.
+pub fn sleep_policy_is_authorized(
+    harness: &str,
+    policy: SleepToolPolicy,
+    allow_unrestricted_tools: bool,
+) -> bool {
+    match policy {
+        SleepToolPolicy::KirokuOnly => {
+            sleep_harness_is_mechanically_scoped(harness) || allow_unrestricted_tools
+        }
+        SleepToolPolicy::ReadOnly => {
+            sleep_harness_supports_read_only(harness) || allow_unrestricted_tools
+        }
+        // Explicit `tool_policy = "autonomous"` is itself an explicit opt-in to full tools.
+        SleepToolPolicy::Autonomous => true,
+    }
+}
+
+/// Return configured `[[sleep.agents]]` entries paused awaiting opt-in
 /// (empty when `[sleep] enabled = false` or every agent is scoped / explicitly opted in).
 pub fn paused_sleep_agents(config: &ChronicleConfig) -> Vec<String> {
     if !config.sleep.enabled {
@@ -2299,8 +2360,11 @@ pub fn paused_sleep_agents(config: &ChronicleConfig) -> Vec<String> {
         .sleep
         .agents
         .iter()
-        .filter(|a| {
-            !sleep_harness_is_mechanically_scoped(&a.harness) && !a.allow_unrestricted_tools
+        .filter(|a| match resolve_sleep_tool_policy(a) {
+            Ok(policy) => {
+                !sleep_policy_is_authorized(&a.harness, policy, a.allow_unrestricted_tools)
+            }
+            Err(_) => false,
         })
         .map(|a| {
             format!(
@@ -2336,12 +2400,16 @@ fn build_claude_sleep_mcp_config(
     .to_string()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_harness_sleep_command(
     harness: &str,
     model: Option<&str>,
     profile: Option<&str>,
     timeout_secs: u64,
     claude_mcp_config: Option<&str>,
+    policy: SleepToolPolicy,
+    allow_web: bool,
+    workdir: Option<&Path>,
     prompt: &str,
 ) -> Result<(String, Vec<String>)> {
     let h = harness.trim().to_lowercase();
@@ -2363,22 +2431,59 @@ fn build_harness_sleep_command(
                 args.push(mv.into());
             }
             args.push("-p".into());
-            // Disable ALL built-in tools (Bash, Read, Edit, Write, Agent, WebSearch), ignore user/project
-            // settings & hooks, and expose ONLY Kiroku MCP tools in non-interactive dontAsk mode.
-            args.push("--tools".into());
-            args.push(String::new());
-            args.push("--strict-mcp-config".into());
-            if let Some(mcp_cfg) = claude_mcp_config {
-                args.push("--mcp-config".into());
-                args.push(mcp_cfg.into());
+            match policy {
+                SleepToolPolicy::KirokuOnly => {
+                    // Disable ALL built-in tools (Bash, Read, Edit, Write, Agent, WebSearch), ignore user/project
+                    // settings & hooks, and expose ONLY Kiroku MCP tools in non-interactive dontAsk mode.
+                    args.push("--tools".into());
+                    args.push(String::new());
+                    args.push("--strict-mcp-config".into());
+                    if let Some(mcp_cfg) = claude_mcp_config {
+                        args.push("--mcp-config".into());
+                        args.push(mcp_cfg.into());
+                    }
+                    args.push("--setting-sources".into());
+                    args.push(String::new());
+                    args.push("--permission-mode".into());
+                    args.push("dontAsk".into());
+                    args.push("--allowedTools".into());
+                    args.push("mcp__kiroku__*".into());
+                }
+                SleepToolPolicy::ReadOnly => {
+                    // Epistemic sleep: strictly local read-only file/search tools + Kiroku MCP
+                    // (plus WebSearch/WebFetch only when `allow_web = true`).
+                    let built_in = if allow_web {
+                        "Read,Grep,Glob,WebSearch,WebFetch"
+                    } else {
+                        "Read,Grep,Glob"
+                    };
+                    let allowed = format!("mcp__kiroku__*,{built_in}");
+                    args.push("--tools".into());
+                    args.push(built_in.into());
+                    args.push("--strict-mcp-config".into());
+                    if let Some(mcp_cfg) = claude_mcp_config {
+                        args.push("--mcp-config".into());
+                        args.push(mcp_cfg.into());
+                    }
+                    args.push("--setting-sources".into());
+                    args.push(String::new());
+                    args.push("--permission-mode".into());
+                    args.push("dontAsk".into());
+                    args.push("--allowedTools".into());
+                    args.push(allowed);
+                }
+                SleepToolPolicy::Autonomous => {
+                    // Explicit dream-lab / autonomous opt-in: unlock full built-in tools and user
+                    // MCP config while still merging Kiroku MCP so the agent can record findings.
+                    if let Some(mcp_cfg) = claude_mcp_config {
+                        args.push("--mcp-config".into());
+                        args.push(mcp_cfg.into());
+                    }
+                    args.push("--permission-mode".into());
+                    args.push("bypassPermissions".into());
+                }
             }
-            args.push("--setting-sources".into());
-            args.push(String::new());
-            args.push("--permission-mode".into());
-            args.push("dontAsk".into());
-            args.push("--allowedTools".into());
-            args.push("mcp__kiroku__*".into());
-            // Terminate variadic `--allowedTools <tools...>` so Claude Code never parses the prompt as a tool name!
+            // Terminate variadic flags so Claude Code never parses the prompt as a tool name!
             args.push("--".into());
             args.push(prompt.into());
             "claude".to_string()
@@ -2386,7 +2491,14 @@ fn build_harness_sleep_command(
         "codex" => {
             args.push("exec".into());
             args.push("--sandbox".into());
-            args.push("read-only".into());
+            match policy {
+                SleepToolPolicy::KirokuOnly | SleepToolPolicy::ReadOnly => {
+                    args.push("read-only".into());
+                }
+                SleepToolPolicy::Autonomous => {
+                    args.push("workspace-write".into());
+                }
+            }
             if let Some(mv) = m {
                 args.push("--model".into());
                 args.push(mv.into());
@@ -2410,14 +2522,23 @@ fn build_harness_sleep_command(
                 args.push("--model".into());
                 args.push(mv.into());
             }
-            args.push("--tools".into());
-            args.push(String::new());
-            args.push("--permission-mode".into());
-            args.push("dontAsk".into());
-            args.push("--no-subagents".into());
-            args.push("--disable-web-search".into());
-            args.push("--allow".into());
-            args.push("mcp__kiroku__*".into());
+            match policy {
+                SleepToolPolicy::KirokuOnly | SleepToolPolicy::ReadOnly => {
+                    args.push("--tools".into());
+                    args.push(String::new());
+                    args.push("--permission-mode".into());
+                    args.push("dontAsk".into());
+                    args.push("--no-subagents".into());
+                    if !(policy == SleepToolPolicy::ReadOnly && allow_web) {
+                        args.push("--disable-web-search".into());
+                    }
+                    args.push("--allow".into());
+                    args.push("mcp__kiroku__*".into());
+                }
+                SleepToolPolicy::Autonomous => {
+                    args.push("--always-approve".into());
+                }
+            }
             args.push("-p".into());
             args.push(prompt.into());
             "grok".to_string()
@@ -2450,9 +2571,32 @@ fn build_harness_sleep_command(
             args.push("chat".into());
             args.push("--oneshot".into());
             args.push("-Q".into());
-            // Restrict unattended Hermes sleep strictly to the Kiroku MCP toolset — never `--yolo`!
-            args.push("--toolsets".into());
-            args.push("mcp-kiroku".into());
+            match policy {
+                SleepToolPolicy::KirokuOnly => {
+                    // Restrict unattended Hermes sleep strictly to the Kiroku MCP toolset — never `--yolo`!
+                    args.push("--toolsets".into());
+                    args.push("mcp-kiroku".into());
+                }
+                SleepToolPolicy::ReadOnly => {
+                    // Hermes's `file` toolset includes `write_file`/`patch`, so read_only stays strictly
+                    // on read-only toolsets (`mcp-kiroku,session_search`, plus `web` only when `allow_web = true`).
+                    let toolsets = if allow_web {
+                        "mcp-kiroku,session_search,web"
+                    } else {
+                        "mcp-kiroku,session_search"
+                    };
+                    args.push("--toolsets".into());
+                    args.push(toolsets.into());
+                }
+                SleepToolPolicy::Autonomous => {
+                    // Explicit autonomous / allow_unrestricted_tools opt-in: unlock full Hermes toolsets.
+                    args.push("--yolo".into());
+                }
+            }
+            if let Some(wd) = workdir {
+                args.push("--in".into());
+                args.push(wd.to_string_lossy().into_owned());
+            }
             args.push("--source".into());
             args.push("kiroku_sleep".into());
             args.push("--run-budget".into());
@@ -2518,15 +2662,18 @@ fn spawn_with_timeout(
     args: &[String],
     envs: &[(&str, &str)],
     work_dir: &Path,
+    private_sandbox: bool,
     log_path: &Path,
     timeout_secs: u64,
 ) -> Result<(String, Option<i32>)> {
     if let Some(p) = log_path.parent() {
         fs::create_dir_all(p)?;
     }
-    fs::create_dir_all(work_dir)?;
-    #[cfg(unix)]
-    let _ = fs::set_permissions(work_dir, fs::Permissions::from_mode(0o700));
+    if private_sandbox {
+        fs::create_dir_all(work_dir)?;
+        #[cfg(unix)]
+        let _ = fs::set_permissions(work_dir, fs::Permissions::from_mode(0o700));
+    }
     let log_out = File::create(log_path)?;
     let log_err = log_out.try_clone()?;
 
@@ -2665,17 +2812,53 @@ pub fn run_sleep_consolidation(
         write_sleep_state_atomic(&config.data_dir, &initial);
     }
 
+    let preview_args = |harness_name: &str, cmd_args: &[String]| -> Option<Value> {
+        if matches!(
+            harness_name.trim().to_lowercase().as_str(),
+            "hermes" | "codex" | "claude" | "grok"
+        ) {
+            Some(json!(
+                cmd_args
+                    .iter()
+                    .take(cmd_args.len().saturating_sub(1))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            ))
+        } else {
+            None
+        }
+    };
+
     for (idx, entry) in targets.iter().enumerate() {
         let ag = config.resolve_agent(Some(&entry.agent_id));
+        let policy = match resolve_sleep_tool_policy(entry) {
+            Ok(p) => p,
+            Err(e) => {
+                results.push(json!({
+                    "agent_id": ag,
+                    "harness": entry.harness,
+                    "status": "invalid_tool_policy",
+                    "error": e.to_string(),
+                }));
+                continue;
+            }
+        };
         let pend = store.pending_consolidation(Some(&ag), config.sleep.idle_mins, 12, false)?;
-        let due = pend["reflection_due"].as_bool().unwrap_or(false);
+        let consolidation_due = pend["reflection_due"].as_bool().unwrap_or(false);
         let sess_cnt = pend["pending_sessions_count"].as_u64().unwrap_or(0);
         let ep_cnt = pend["unconsolidated_episodes_count"].as_u64().unwrap_or(0);
+        let has_activity_policy = matches!(
+            policy,
+            SleepToolPolicy::ReadOnly | SleepToolPolicy::Autonomous
+        );
+        let pass2_due = has_activity_policy && (consolidation_due || entry.dream_on_idle);
 
-        if !due {
+        if !consolidation_due && !pass2_due {
             results.push(json!({
                 "agent_id": ag,
                 "harness": entry.harness,
+                "tool_policy": policy.as_str(),
+                "dream_on_idle": entry.dream_on_idle,
                 "status": "skipped_idle",
                 "pending_sessions": sess_cnt,
                 "unconsolidated_episodes": ep_cnt,
@@ -2694,115 +2877,401 @@ pub fn run_sleep_consolidation(
             continue;
         }
 
-        let prompt = ChronicleStore::render_reflection_prompt(&pend);
-        let bin = current_bin_path();
-        let claude_mcp_cfg =
-            build_claude_sleep_mcp_config(&bin, &["mcp"], Some(&data_dir_str), &ag);
-        let (program, args) = match build_harness_sleep_command(
-            &entry.harness,
-            entry.model.as_deref(),
-            entry.profile.as_deref(),
-            config.sleep.timeout_secs,
-            Some(&claude_mcp_cfg),
-            &prompt,
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                results.push(json!({
-                    "agent_id": ag,
-                    "harness": entry.harness,
-                    "status": "invalid_harness",
-                    "error": e.to_string(),
-                }));
-                continue;
-            }
-        };
-
-        if !sleep_harness_is_mechanically_scoped(&entry.harness) && !entry.allow_unrestricted_tools
-        {
+        if !sleep_policy_is_authorized(&entry.harness, policy, entry.allow_unrestricted_tools) {
+            let msg = match policy {
+                SleepToolPolicy::ReadOnly => format!(
+                    "Refusing unattended `read_only` sleep for harness `{}` because it lacks a verified mechanical read-only CLI restriction. Use `claude`, `hermes`, or `codex` (or set `allow_unrestricted_tools = true` / `tool_policy = \"autonomous\"` on this `[[sleep.agents]]` entry in config.toml).",
+                    entry.harness
+                ),
+                _ => format!(
+                    "Refusing unattended sleep for harness `{}` because it lacks a verified mechanical Kiroku-MCP-only CLI restriction. Use a scoped harness (`claude`, `hermes`) or explicitly set `allow_unrestricted_tools = true` (or `tool_policy = \"autonomous\"`) on this `[[sleep.agents]]` entry in config.toml.",
+                    entry.harness
+                ),
+            };
             results.push(json!({
                 "agent_id": ag,
                 "harness": entry.harness,
                 "model": entry.model,
+                "tool_policy": policy.as_str(),
                 "status": "blocked_unrestricted_harness",
-                "error": format!(
-                    "Refusing unattended sleep for harness `{}` because it lacks a verified mechanical Kiroku-MCP-only CLI restriction. Use a scoped harness (`claude`, `hermes`) or explicitly set `allow_unrestricted_tools = true` on this `[[sleep.agents]]` entry in config.toml.",
-                    entry.harness
-                ),
+                "error": msg,
                 "pending_sessions": sess_cnt,
                 "unconsolidated_episodes": ep_cnt,
             }));
             continue;
         }
 
-        if dry_run {
-            let mut row = json!({
-                "agent_id": ag,
-                "harness": entry.harness,
-                "model": entry.model,
-                "status": "would_run",
-                "program": program,
-                "pending_sessions": sess_cnt,
-                "unconsolidated_episodes": ep_cnt,
-                "prompt_chars": prompt.chars().count(),
-            });
-            if let Some(p) = entry.profile.as_deref().filter(|s| !s.trim().is_empty()) {
-                row["profile"] = json!(p);
+        let sandbox_dir = config.data_dir.join(".sleep_sandbox");
+        let (activity_workdir, activity_is_sandbox) = if has_activity_policy {
+            if let Some(raw_wd) = entry
+                .workdir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let expanded = expand_tilde(raw_wd);
+                if !expanded.is_dir() {
+                    results.push(json!({
+                        "agent_id": ag,
+                        "harness": entry.harness,
+                        "model": entry.model,
+                        "tool_policy": policy.as_str(),
+                        "status": "invalid_workdir",
+                        "error": format!(
+                            "Configured sleep workdir {} does not exist or is not a directory.",
+                            expanded.display()
+                        ),
+                    }));
+                    continue;
+                }
+                (expanded, false)
+            } else {
+                (sandbox_dir.clone(), true)
             }
-            if matches!(
-                entry.harness.trim().to_lowercase().as_str(),
-                "hermes" | "codex" | "claude" | "grok"
-            ) {
-                row["args_preview"] = json!(
-                    args.iter()
-                        .take(args.len().saturating_sub(1))
-                        .cloned()
-                        .collect::<Vec<_>>()
-                );
-            }
-            results.push(row);
-            continue;
-        }
-
-        let log_path = if targets.len() > 1 {
-            logs_dir.join(format!("sleep-{ag}-{idx}-{stamp}.log"))
         } else {
-            logs_dir.join(format!("sleep-{ag}-{stamp}.log"))
+            (sandbox_dir.clone(), true)
         };
+        let hermes_activity_wd = (!activity_is_sandbox).then_some(activity_workdir.as_path());
+
+        let bin = current_bin_path();
+        let claude_mcp_cfg =
+            build_claude_sleep_mcp_config(&bin, &["mcp"], Some(&data_dir_str), &ag);
+        let can_scope_pass1 = sleep_harness_is_mechanically_scoped(&entry.harness);
+        let use_two_pass =
+            has_activity_policy && consolidation_due && can_scope_pass1 && !entry.single_pass;
+        let dream_only = has_activity_policy && !consolidation_due && entry.dream_on_idle;
+        let execution_mode = if dream_only {
+            "dream_only"
+        } else if use_two_pass {
+            "two_pass"
+        } else {
+            "single_pass"
+        };
+
         let envs = [
             ("KIROKU_DATA_DIR", data_dir_str.as_str()),
             ("KIROKU_AGENT_ID", ag.as_str()),
         ];
-        let sandbox_dir = config.data_dir.join(".sleep_sandbox");
-        match spawn_with_timeout(
-            &program,
-            &args,
-            &envs,
-            &sandbox_dir,
-            &log_path,
-            config.sleep.timeout_secs,
-        ) {
-            Ok((status, exit_code)) => {
-                results.push(json!({
+
+        if use_two_pass {
+            let p1_prompt = ChronicleStore::render_reflection_prompt(&pend);
+            let p2_prompt = ChronicleStore::render_sleep_activity_prompt(
+                &ag,
+                policy,
+                entry.allow_web,
+                &activity_workdir,
+                entry.agenda.as_deref(),
+                true,
+            );
+            let (p1_prog, p1_args) = match build_harness_sleep_command(
+                &entry.harness,
+                entry.model.as_deref(),
+                entry.profile.as_deref(),
+                config.sleep.timeout_secs,
+                Some(&claude_mcp_cfg),
+                SleepToolPolicy::KirokuOnly,
+                false,
+                None,
+                &p1_prompt,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    results.push(json!({
+                        "agent_id": ag,
+                        "harness": entry.harness,
+                        "status": "invalid_harness",
+                        "error": e.to_string(),
+                    }));
+                    continue;
+                }
+            };
+            let (p2_prog, p2_args) = match build_harness_sleep_command(
+                &entry.harness,
+                entry.model.as_deref(),
+                entry.profile.as_deref(),
+                config.sleep.timeout_secs,
+                Some(&claude_mcp_cfg),
+                policy,
+                entry.allow_web,
+                hermes_activity_wd,
+                &p2_prompt,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    results.push(json!({
+                        "agent_id": ag,
+                        "harness": entry.harness,
+                        "status": "invalid_harness",
+                        "error": e.to_string(),
+                    }));
+                    continue;
+                }
+            };
+
+            if dry_run {
+                let mut row = json!({
                     "agent_id": ag,
                     "harness": entry.harness,
                     "model": entry.model,
-                    "status": status,
-                    "exit_code": exit_code,
+                    "tool_policy": policy.as_str(),
+                    "execution_mode": execution_mode,
+                    "allow_web": entry.allow_web,
+                    "dream_on_idle": entry.dream_on_idle,
+                    "workdir": activity_workdir.to_string_lossy(),
+                    "status": "would_run",
+                    "program": p1_prog,
                     "pending_sessions": sess_cnt,
                     "unconsolidated_episodes": ep_cnt,
-                    "log_file": log_path.to_string_lossy(),
-                }));
+                    "prompt_chars": p1_prompt.chars().count(),
+                    "pass2_prompt_chars": p2_prompt.chars().count(),
+                });
+                if let Some(p) = entry.profile.as_deref().filter(|s| !s.trim().is_empty()) {
+                    row["profile"] = json!(p);
+                }
+                if let Some(a1) = preview_args(&entry.harness, &p1_args) {
+                    row["pass1_args_preview"] = a1;
+                }
+                if let Some(a2) = preview_args(&entry.harness, &p2_args) {
+                    row["pass2_args_preview"] = a2.clone();
+                    row["args_preview"] = a2;
+                }
+                results.push(row);
+                continue;
             }
-            Err(e) => {
-                results.push(json!({
+
+            let p1_log = if targets.len() > 1 {
+                logs_dir.join(format!("sleep-{ag}-{idx}-p1-{stamp}.log"))
+            } else {
+                logs_dir.join(format!("sleep-{ag}-p1-{stamp}.log"))
+            };
+            let p2_log = if targets.len() > 1 {
+                logs_dir.join(format!("sleep-{ag}-{idx}-p2-{stamp}.log"))
+            } else {
+                logs_dir.join(format!("sleep-{ag}-p2-{stamp}.log"))
+            };
+            match spawn_with_timeout(
+                &p1_prog,
+                &p1_args,
+                &envs,
+                &sandbox_dir,
+                true,
+                &p1_log,
+                config.sleep.timeout_secs,
+            ) {
+                Ok((p1_status, p1_code)) => {
+                    if p1_status == "ok" {
+                        match spawn_with_timeout(
+                            &p2_prog,
+                            &p2_args,
+                            &envs,
+                            &activity_workdir,
+                            activity_is_sandbox,
+                            &p2_log,
+                            config.sleep.timeout_secs,
+                        ) {
+                            Ok((p2_status, p2_code)) => {
+                                results.push(json!({
+                                    "agent_id": ag,
+                                    "harness": entry.harness,
+                                    "model": entry.model,
+                                    "tool_policy": policy.as_str(),
+                                    "execution_mode": execution_mode,
+                                    "workdir": activity_workdir.to_string_lossy(),
+                                    "status": p2_status,
+                                    "exit_code": p2_code,
+                                    "pending_sessions": sess_cnt,
+                                    "unconsolidated_episodes": ep_cnt,
+                                    "log_file": p2_log.to_string_lossy(),
+                                    "pass1": {
+                                        "status": p1_status,
+                                        "exit_code": p1_code,
+                                        "log_file": p1_log.to_string_lossy(),
+                                    },
+                                    "pass2": {
+                                        "status": p2_status,
+                                        "exit_code": p2_code,
+                                        "log_file": p2_log.to_string_lossy(),
+                                    },
+                                }));
+                            }
+                            Err(e) => {
+                                results.push(json!({
+                                    "agent_id": ag,
+                                    "harness": entry.harness,
+                                    "model": entry.model,
+                                    "tool_policy": policy.as_str(),
+                                    "execution_mode": execution_mode,
+                                    "status": "spawn_error",
+                                    "error": e.to_string(),
+                                    "log_file": p2_log.to_string_lossy(),
+                                    "pass1": {
+                                        "status": p1_status,
+                                        "exit_code": p1_code,
+                                        "log_file": p1_log.to_string_lossy(),
+                                    },
+                                }));
+                            }
+                        }
+                    } else {
+                        results.push(json!({
+                            "agent_id": ag,
+                            "harness": entry.harness,
+                            "model": entry.model,
+                            "tool_policy": policy.as_str(),
+                            "execution_mode": execution_mode,
+                            "status": p1_status,
+                            "exit_code": p1_code,
+                            "pending_sessions": sess_cnt,
+                            "unconsolidated_episodes": ep_cnt,
+                            "log_file": p1_log.to_string_lossy(),
+                            "pass1": {
+                                "status": p1_status,
+                                "exit_code": p1_code,
+                                "log_file": p1_log.to_string_lossy(),
+                            },
+                            "pass2": {
+                                "status": "skipped_pass1_failed",
+                            },
+                        }));
+                    }
+                }
+                Err(e) => {
+                    results.push(json!({
+                        "agent_id": ag,
+                        "harness": entry.harness,
+                        "model": entry.model,
+                        "tool_policy": policy.as_str(),
+                        "execution_mode": execution_mode,
+                        "status": "spawn_error",
+                        "error": e.to_string(),
+                        "log_file": p1_log.to_string_lossy(),
+                    }));
+                }
+            }
+        } else {
+            let prompt = if dream_only {
+                ChronicleStore::render_sleep_activity_prompt(
+                    &ag,
+                    policy,
+                    entry.allow_web,
+                    &activity_workdir,
+                    entry.agenda.as_deref(),
+                    false,
+                )
+            } else {
+                let mut base = ChronicleStore::render_reflection_prompt(&pend);
+                if has_activity_policy {
+                    base.push_str(&ChronicleStore::render_sleep_activity_addendum(
+                        &ag,
+                        policy,
+                        entry.allow_web,
+                        &activity_workdir,
+                        entry.agenda.as_deref(),
+                    ));
+                }
+                base
+            };
+            let run_dir = if has_activity_policy {
+                &activity_workdir
+            } else {
+                &sandbox_dir
+            };
+            let run_is_sandbox = !has_activity_policy || activity_is_sandbox;
+            let (program, args) = match build_harness_sleep_command(
+                &entry.harness,
+                entry.model.as_deref(),
+                entry.profile.as_deref(),
+                config.sleep.timeout_secs,
+                Some(&claude_mcp_cfg),
+                policy,
+                entry.allow_web,
+                if has_activity_policy {
+                    hermes_activity_wd
+                } else {
+                    None
+                },
+                &prompt,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    results.push(json!({
+                        "agent_id": ag,
+                        "harness": entry.harness,
+                        "status": "invalid_harness",
+                        "error": e.to_string(),
+                    }));
+                    continue;
+                }
+            };
+
+            if dry_run {
+                let mut row = json!({
                     "agent_id": ag,
                     "harness": entry.harness,
                     "model": entry.model,
-                    "status": "spawn_error",
-                    "error": e.to_string(),
-                    "log_file": log_path.to_string_lossy(),
-                }));
+                    "tool_policy": policy.as_str(),
+                    "execution_mode": execution_mode,
+                    "allow_web": entry.allow_web,
+                    "dream_on_idle": entry.dream_on_idle,
+                    "workdir": run_dir.to_string_lossy(),
+                    "status": "would_run",
+                    "program": program,
+                    "pending_sessions": sess_cnt,
+                    "unconsolidated_episodes": ep_cnt,
+                    "prompt_chars": prompt.chars().count(),
+                });
+                if let Some(p) = entry.profile.as_deref().filter(|s| !s.trim().is_empty()) {
+                    row["profile"] = json!(p);
+                }
+                if let Some(ap) = preview_args(&entry.harness, &args) {
+                    row["args_preview"] = ap;
+                }
+                results.push(row);
+                continue;
+            }
+
+            let suffix = if dream_only { "-dream" } else { "" };
+            let log_path = if targets.len() > 1 {
+                logs_dir.join(format!("sleep-{ag}-{idx}{suffix}-{stamp}.log"))
+            } else {
+                logs_dir.join(format!("sleep-{ag}{suffix}-{stamp}.log"))
+            };
+            match spawn_with_timeout(
+                &program,
+                &args,
+                &envs,
+                run_dir,
+                run_is_sandbox,
+                &log_path,
+                config.sleep.timeout_secs,
+            ) {
+                Ok((status, exit_code)) => {
+                    results.push(json!({
+                        "agent_id": ag,
+                        "harness": entry.harness,
+                        "model": entry.model,
+                        "tool_policy": policy.as_str(),
+                        "execution_mode": execution_mode,
+                        "workdir": run_dir.to_string_lossy(),
+                        "status": status,
+                        "exit_code": exit_code,
+                        "pending_sessions": sess_cnt,
+                        "unconsolidated_episodes": ep_cnt,
+                        "log_file": log_path.to_string_lossy(),
+                    }));
+                }
+                Err(e) => {
+                    results.push(json!({
+                        "agent_id": ag,
+                        "harness": entry.harness,
+                        "model": entry.model,
+                        "tool_policy": policy.as_str(),
+                        "execution_mode": execution_mode,
+                        "status": "spawn_error",
+                        "error": e.to_string(),
+                        "log_file": log_path.to_string_lossy(),
+                    }));
+                }
             }
         }
         let progress = json!({
@@ -2888,11 +3357,18 @@ pub fn emit_docker_sleep_host_helper(
 
     for entry in &targets {
         let ag = config.resolve_agent(Some(&entry.agent_id));
-        if !sleep_harness_is_mechanically_scoped(&entry.harness) && !entry.allow_unrestricted_tools
-        {
+        let policy = match resolve_sleep_tool_policy(entry) {
+            Ok(p) => p,
+            Err(e) => {
+                warnings.push(format!("Skipped `{ag}`: {e}"));
+                continue;
+            }
+        };
+        if !sleep_policy_is_authorized(&entry.harness, policy, entry.allow_unrestricted_tools) {
             warnings.push(format!(
-                "Skipped `{ag}` (harness `{}`): unattended sleep requires a verified Kiroku-MCP-only harness (`claude`, `hermes`) or explicit `allow_unrestricted_tools = true` on `[[sleep.agents]]`.",
-                entry.harness
+                "Skipped `{ag}` (harness `{}`, tool_policy `{}`): unattended sleep requires a mechanically scoped harness (`claude`, `hermes`, or `codex` for `read_only`) or explicit `allow_unrestricted_tools = true` / `tool_policy = \"autonomous\"` on `[[sleep.agents]]`.",
+                entry.harness,
+                policy.as_str()
             ));
             continue;
         }
@@ -2904,12 +3380,21 @@ pub fn emit_docker_sleep_host_helper(
             None,
             &ag,
         );
+        let helper_wd = entry
+            .workdir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(expand_tilde);
         let (prog, args) = build_harness_sleep_command(
             &entry.harness,
             entry.model.as_deref(),
             entry.profile.as_deref(),
             config.sleep.timeout_secs,
             Some(&docker_claude_mcp_cfg),
+            policy,
+            entry.allow_web,
+            helper_wd.as_deref(),
             PROMPT_SENTINEL,
         )?;
 

@@ -402,7 +402,41 @@ fn load_integrity_key(
     (None, None)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Per-agent tool capability policy for unattended sleep consolidation & independent dream-time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SleepToolPolicy {
+    /// Pure memory consolidation only — zero shell, filesystem, or web tools.
+    #[default]
+    KirokuOnly,
+    /// Epistemic sleep — local read-only inspection + Kiroku MCP (web off unless `allow_web = true`).
+    ReadOnly,
+    /// Dream-lab independent activity — full harness tools inside `workdir` with optional `agenda`.
+    Autonomous,
+}
+
+impl SleepToolPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::KirokuOnly => "kiroku_only",
+            Self::ReadOnly => "read_only",
+            Self::Autonomous => "autonomous",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> anyhow::Result<Self> {
+        match raw.trim().to_lowercase().as_str() {
+            "kiroku_only" | "kiroku-only" => Ok(Self::KirokuOnly),
+            "read_only" | "read-only" => Ok(Self::ReadOnly),
+            "autonomous" => Ok(Self::Autonomous),
+            other => Err(anyhow::anyhow!(
+                "Invalid sleep tool_policy {other:?}; expected one of: \"kiroku_only\", \"read_only\", \"autonomous\""
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SleepAgentConfig {
     pub agent_id: String,
     /// Harness CLI to invoke: agy | claude | codex | opencode | grok | omp | pi | cursor | hermes
@@ -414,9 +448,34 @@ pub struct SleepAgentConfig {
     #[serde(default)]
     pub profile: Option<String>,
     /// Explicit opt-in required for harnesses whose headless CLI cannot mechanically restrict
-    /// tools to Kiroku MCP / read-only sandbox (agy, opencode, omp, pi, cursor). Default: false.
+    /// tools for the requested `tool_policy` (e.g. `kiroku_only` on agy/opencode/codex/grok/omp/pi/cursor).
+    /// On `claude` and `hermes`, setting `allow_unrestricted_tools = true` without an explicit
+    /// `tool_policy` also unlocks full tools (`autonomous`) instead of keeping them locked to Kiroku MCP.
     #[serde(default)]
     pub allow_unrestricted_tools: bool,
+    /// Optional tool capability tier: `"kiroku_only"` (default) | `"read_only"` | `"autonomous"`.
+    #[serde(default)]
+    pub tool_policy: Option<String>,
+    /// Allow read-only web lookup (`WebSearch`/`WebFetch` on Claude, `web` toolset on Hermes)
+    /// when `tool_policy = "read_only"`. Default: false.
+    #[serde(default)]
+    pub allow_web: bool,
+    /// Force single-pass execution instead of Pass 1 (`kiroku_only` raw transcript consolidation)
+    /// followed by Pass 2 (`read_only` / `autonomous` independent activity). Default: false.
+    #[serde(default)]
+    pub single_pass: bool,
+    /// When `tool_policy` is `"read_only"` or `"autonomous"`, also run Pass 2 dream-time on idle
+    /// cycles (no new pending sessions/episodes) so the agent can verify open threads or pursue a
+    /// curiosity from `personal_focus` / `agenda` and leave a morning episode. Default: false.
+    #[serde(default)]
+    pub dream_on_idle: bool,
+    /// Optional working directory for Pass 2 (`read_only` / `autonomous`) independent activity
+    /// (supports `~`). Pass 1 raw transcript consolidation ALWAYS runs in `<data_dir>/.sleep_sandbox`.
+    #[serde(default)]
+    pub workdir: Option<String>,
+    /// Optional user-defined sleep/dream-time agenda or focus instructions for Pass 2.
+    #[serde(default)]
+    pub agenda: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

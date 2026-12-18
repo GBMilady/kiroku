@@ -204,18 +204,38 @@ Because Kiroku keys memory by **agent identity** rather than orchestrator, every
    idle_mins = 15
    timeout_secs = 300
 
-   [[sleep.agents]]
-   agent_id = "neon"
-   harness = "agy"
-   model = "gemini-4-neon"
-
+   # Default ("kiroku_only"): pure memory consolidation with zero shell/file/web tools
    [[sleep.agents]]
    agent_id = "opus"
    harness = "claude"
    model = "claude-opus-5-5"
+
+   # Epistemic sleep ("read_only"): Pass 1 consolidates raw transcripts with kiroku_only,
+   # then Pass 2 inspects your repo read-only to verify open threads & stale facts!
+   [[sleep.agents]]
+   agent_id = "mythos"
+   harness = "claude"
+   tool_policy = "read_only"
+   allow_web = false                 # set true to also allow WebSearch/WebFetch (Claude) or `web` (Hermes)
+   workdir = "~/Projects/my-repo"
+
+   # Dream-lab ("autonomous"): Pass 1 commits memory safely, then Pass 2 explores your
+   # agenda / personal_focus in workdir (even on idle cycles when dream_on_idle = true!)
+   [[sleep.agents]]
+   agent_id = "neon"
+   harness = "agy"
+   model = "gemini-4-neon"
+   allow_unrestricted_tools = true   # required for harnesses without a CLI MCP-only flag
+   # tool_policy = "autonomous"
+   # dream_on_idle = true
+   # workdir = "~/Projects/dream-lab"
+   # agenda = "Check open threads and prototype one small experiment"
    ```
 
-   Test safely anytime with `kiroku sleep --dry-run` (or run `kiroku sleep` on demand from cron / launchd / Windows Task Scheduler). For **Docker**, generate ready-to-install host scripts & OS schedules automatically via `docker exec kiroku kiroku sleep --emit-host-helper` (details below).
+   - **Per-agent `tool_policy` tiers:** `"kiroku_only"` *(default — pure memory consolidation)*, `"read_only"` *(epistemic verification with local read-only tools; web off unless `allow_web = true`)*, and `"autonomous"` *(full independent dream-time activity inside `workdir`)*.
+   - **Two-pass isolation by default:** On harnesses that support strict Kiroku-only Pass 1 (`claude`, `hermes`), `"read_only"` and `"autonomous"` automatically run **Pass 1** (`kiroku_only` in `.sleep_sandbox`) to ingest raw transcripts and commit your watermark safely first, then launch **Pass 2** in a fresh context inside `workdir` working only off vetted Kiroku open threads and your optional `agenda` (set `single_pass = true` to combine into one subprocess).
+   - **Scheduled dream-time on idle cycles:** Set `dream_on_idle = true` on a `"read_only"` or `"autonomous"` agent so it still runs Pass 2 on idle ticks to follow a curiosity from its `personal_focus` / `open_threads` and leave you a morning episode.
+   - Test safely anytime with `kiroku sleep --dry-run` (or run `kiroku sleep` on demand from cron / launchd / Windows Task Scheduler). For **Docker**, generate ready-to-install host scripts & OS schedules automatically via `docker exec kiroku kiroku sleep --emit-host-helper` (details below).
 3. **Orchestrator-Native Schedules:** In **T3 Code**, schedule a periodic `schedule_task` (`freshSession: true`) per agent; in **Herdr**, gate on `kiroku pending --exit-code` and spawn short panes via `hc` with `kiroku pending --agent <id> --emit-prompt`.
 
 ---
