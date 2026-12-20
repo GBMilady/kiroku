@@ -1457,10 +1457,7 @@ pub fn backup_status_report(config: &ChronicleConfig) -> Value {
             }
         }
     }
-    let existing_sched = state
-        .get("scheduler")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
+    let existing_sched = state.get("scheduler").cloned().unwrap_or_else(|| json!({}));
     let dests = configured_backup_dests(config);
     if let Some(obj) = state.as_object_mut() {
         obj.insert(

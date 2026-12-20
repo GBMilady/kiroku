@@ -848,12 +848,7 @@ fn main() -> Result<()> {
                 .or_else(|| cfg.backup.vault_dir.clone())
                 .filter(|s| !s.trim().is_empty());
             if let Some(vraw) = vd {
-                match sync_offsite_vault(
-                    &cfg,
-                    &expand_tilde(&vraw),
-                    eff_push,
-                    eff_vault_replays,
-                ) {
+                match sync_offsite_vault(&cfg, &expand_tilde(&vraw), eff_push, eff_vault_replays) {
                     Ok(v) => {
                         out.insert("offsite_vault".into(), v);
                     }
