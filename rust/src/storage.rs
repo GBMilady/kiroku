@@ -739,21 +739,29 @@ struct CachedBootStage2 {
     mutation_gen: u64,
 }
 
+struct CachedBootIntegrity {
+    db_stamp: (i64, u64),
+    anchor_sha256: Option<[u8; 32]>,
+    report: Value,
+}
+
 pub struct ChronicleStore {
     pub config: ChronicleConfig,
     conn: Mutex<Connection>,
     embedder: Option<Box<dyn Embedder>>,
     vec_cache: Mutex<HashMap<String, CachedScopeSlab>>,
     stage2_cache: Mutex<HashMap<(String, usize), CachedBootStage2>>,
+    integrity_boot_cache: Mutex<HashMap<String, CachedBootIntegrity>>,
     mutation_gen: std::sync::atomic::AtomicU64,
 }
 
 impl ChronicleStore {
-    /// Returns true when neither the SQLite connection mutex nor vector cache mutex has been poisoned.
+    /// Returns true when neither the SQLite connection mutex nor internal caches have been poisoned.
     pub fn is_healthy(&self) -> bool {
         !self.conn.is_poisoned()
             && !self.vec_cache.is_poisoned()
             && !self.stage2_cache.is_poisoned()
+            && !self.integrity_boot_cache.is_poisoned()
     }
 
     pub fn bump_boot_cache_gen(&self) {
@@ -761,6 +769,102 @@ impl ChronicleStore {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if let Ok(mut guard) = self.stage2_cache.lock() {
             guard.clear();
+        }
+        if let Ok(mut guard) = self.integrity_boot_cache.lock() {
+            guard.clear();
+        }
+    }
+
+    fn anchor_file_sha256(data_dir: &std::path::Path) -> Option<[u8; 32]> {
+        use sha2::Digest;
+        let bytes = std::fs::read(crate::integrity::anchor_path(data_dir)).ok()?;
+        let mut h = sha2::Sha256::new();
+        h.update(&bytes);
+        Some(h.finalize().into())
+    }
+
+    /// Pre-warm local ONNX embedder session and in-RAM vector slabs off the request path
+    /// (called asynchronously right after daemon startup so the first `kiroku_search` hits warm speed).
+    pub fn warmup_search_caches(&self) {
+        let Some(ref emb) = self.embedder else {
+            return;
+        };
+        let model_name = emb.model_name().to_string();
+        if self.config.embedding_backend.eq_ignore_ascii_case("onnx") {
+            let _ = emb.embed_query("warmup");
+        }
+        let mut dims = emb.dims();
+        if dims == 0 {
+            if let Ok(conn) = self.conn.lock() {
+                dims = conn
+                    .query_row(
+                        "SELECT dims FROM embeddings WHERE model = ?1 LIMIT 1",
+                        params![&model_name],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .ok()
+                    .filter(|&d| d > 0)
+                    .map(|d| d as usize)
+                    .unwrap_or(0);
+            }
+        }
+        if dims == 0 {
+            return;
+        }
+        for scope in ["episodes", "chapters", "facts", "raw_index"] {
+            let db_stamp_and_sig = {
+                let Ok(conn) = self.conn.lock() else { return };
+                let Ok(dv) = conn.pragma_query_value::<i64, _>(None, "data_version", |r| r.get(0))
+                else {
+                    return;
+                };
+                let db_stamp = (dv, conn.total_changes());
+                let Ok((cnt, mx)) = conn.query_row(
+                    "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM embeddings WHERE item_type = ?1 AND model = ?2",
+                    params![scope, &model_name],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+                ) else {
+                    continue;
+                };
+                if cnt == 0 {
+                    continue;
+                }
+                let state_extra: i64 = match scope {
+                    "episodes" => conn
+                        .query_row("SELECT COUNT(*) FROM episodes WHERE archived = 1", [], |r| {
+                            r.get(0)
+                        })
+                        .unwrap_or(0),
+                    "chapters" => conn
+                        .query_row("SELECT COUNT(*) FROM chapters WHERE archived = 1", [], |r| {
+                            r.get(0)
+                        })
+                        .unwrap_or(0),
+                    "facts" => conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM facts WHERE valid_to IS NOT NULL OR superseded_by IS NOT NULL",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0),
+                    _ => 0,
+                };
+                let sig = CacheSig {
+                    model: model_name.clone(),
+                    count: cnt,
+                    max_updated: mx,
+                    state_extra,
+                };
+                match Self::load_scope_slab(&conn, scope, &model_name, dims, db_stamp, sig) {
+                    Ok(slab) => Some(slab),
+                    Err(_) => None,
+                }
+            };
+            if let Some(slab) = db_stamp_and_sig
+                && let Ok(mut cache) = self.vec_cache.lock()
+            {
+                cache.insert(scope.to_string(), slab);
+            }
         }
     }
 
@@ -981,6 +1085,7 @@ impl ChronicleStore {
             embedder,
             vec_cache: Mutex::new(HashMap::new()),
             stage2_cache: Mutex::new(HashMap::new()),
+            integrity_boot_cache: Mutex::new(HashMap::new()),
             mutation_gen: std::sync::atomic::AtomicU64::new(0),
         })
     }
@@ -4861,7 +4966,7 @@ impl ChronicleStore {
                  WHERE occurred_at >= ?1 \
                    AND is_subagent = 0 \
                    AND thread_kind NOT IN ('sleep', 'subagent', 'noise') \
-                 GROUP BY conversation_id, author_agent \
+                 GROUP BY +conversation_id, +author_agent \
                  ORDER BY last_at DESC \
                  LIMIT 6",
             )
@@ -4915,30 +5020,72 @@ impl ChronicleStore {
 
         // Verify ALL semantic scopes + in-DB `raw_index` state inside one WAL snapshot so an agent
         // never boots `integrity=ok` while a sibling's group-visible episode in `## CREW` was altered!
-        let mut integrity_report = crate::integrity::verify_integrity_for_agent(
-            &conn,
-            &self.config.data_dir,
-            self.integrity_key(),
-            None,
-            false,
-            Some(&caller),
-        )
-        .unwrap_or_else(|e| {
-            json!({
-                "ok": false,
-                "mode": crate::integrity::active_algo(self.integrity_key()),
-                "anomaly_count": 1,
-                "anomalies": [{ "kind": "verify_error", "detail": e.to_string() }],
+        // Cached strictly per `(PRAGMA data_version, conn.total_changes(), anchor_sha256, caller)`:
+        // any external SQLite write immediately bumps `data_version`, any internal write bumps
+        // `total_changes()`, and any `.integrity_heads.json` change flips `anchor_sha256`.
+        let boot_db_stamp: Option<(i64, u64)> = conn
+            .pragma_query_value(None, "data_version", |r| r.get::<_, i64>(0))
+            .ok()
+            .map(|dv| (dv, conn.total_changes()));
+        let anchor_fp = Self::anchor_file_sha256(&self.config.data_dir);
+        let cached_integrity: Option<Value> = boot_db_stamp.and_then(|stamp| {
+            let guard = self.integrity_boot_cache.lock().ok()?;
+            guard.get(&caller).and_then(|entry| {
+                if entry.db_stamp == stamp && entry.anchor_sha256 == anchor_fp {
+                    Some(entry.report.clone())
+                } else {
+                    None
+                }
             })
         });
-        // Redact other lineages' private items (`core_memory`, lineage `fact`, `amendment`, and
-        // private/deleted/unproven `episode`s) in `anomalies` before returning boot JSON.
-        crate::integrity::redact_cross_lineage_anomalies(
-            &conn,
-            self.integrity_key(),
-            &caller,
-            &mut integrity_report,
-        );
+        let integrity_report = if let Some(cached) = cached_integrity {
+            cached
+        } else {
+            let mut report = crate::integrity::verify_integrity_for_agent(
+                &conn,
+                &self.config.data_dir,
+                self.integrity_key(),
+                None,
+                false,
+                Some(&caller),
+            )
+            .unwrap_or_else(|e| {
+                json!({
+                    "ok": false,
+                    "mode": crate::integrity::active_algo(self.integrity_key()),
+                    "anomaly_count": 1,
+                    "anomalies": [{ "kind": "verify_error", "detail": e.to_string() }],
+                })
+            });
+            // Redact other lineages' private items (`core_memory`, lineage `fact`, `amendment`, and
+            // private/deleted/unproven `episode`s) in `anomalies` before returning boot JSON.
+            crate::integrity::redact_cross_lineage_anomalies(
+                &conn,
+                self.integrity_key(),
+                &caller,
+                &mut report,
+            );
+            if let Some(stamp) = boot_db_stamp
+                && let Ok(mut guard) = self.integrity_boot_cache.lock()
+            {
+                if guard
+                    .values()
+                    .next()
+                    .is_some_and(|e| e.db_stamp != stamp || e.anchor_sha256 != anchor_fp)
+                {
+                    guard.clear();
+                }
+                guard.insert(
+                    caller.clone(),
+                    CachedBootIntegrity {
+                        db_stamp: stamp,
+                        anchor_sha256: anchor_fp,
+                        report: report.clone(),
+                    },
+                );
+            }
+            report
+        };
 
         Ok(json!({
             "caller_agent": caller,
@@ -7551,24 +7698,45 @@ impl ChronicleStore {
 
         let mut stmt = conn.prepare(
             r#"
-            SELECT conversation_id, MIN(occurred_at), MAX(occurred_at), COUNT(*), SUM(char_count)
-            FROM raw_index
-            WHERE author_agent = ?1 AND is_subagent = 0 AND thread_kind != 'subagent'
-              AND conversation_id NOT IN (
-                  SELECT DISTINCT conversation_id FROM raw_index
-                  WHERE role = 'user' AND step_index <= 1
-                    AND (
-                        ltrim(content) LIKE '# Kiroku First-Person Sleep Consolidation%'
-                        OR ltrim(content) LIKE '<user_query>%# Kiroku First-Person Sleep Consolidation%'
-                        OR ltrim(content) LIKE '<USER_REQUEST>%# Kiroku First-Person Sleep Consolidation%'
-                        OR ltrim(content) LIKE '<user_request>%# Kiroku First-Person Sleep Consolidation%'
-                    )
-              )
-            GROUP BY conversation_id
-            HAVING MAX(occurred_at) > ?2
-               AND MAX(occurred_at) <= ?3
-               AND (COUNT(*) >= 2 OR SUM(char_count) >= 400)
-            ORDER BY MAX(occurred_at) ASC
+            WITH recent_cids AS (
+                SELECT DISTINCT conversation_id
+                FROM raw_index
+                WHERE author_agent = ?1 AND is_subagent = 0 AND thread_kind != 'subagent' AND occurred_at > ?2
+            ),
+            clean_cids AS MATERIALIZED (
+                SELECT rc.conversation_id FROM recent_cids rc
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM raw_index u
+                    WHERE u.conversation_id = rc.conversation_id AND u.role = 'user'
+                      AND u.step_index = (
+                          SELECT MIN(u2.step_index) FROM raw_index u2
+                          WHERE u2.conversation_id = rc.conversation_id AND u2.role = 'user'
+                      )
+                      AND (
+                          ltrim(u.content) LIKE '# Kiroku First-Person Sleep Consolidation%'
+                          OR ltrim(u.content) LIKE '<user_query>%# Kiroku First-Person Sleep Consolidation%'
+                          OR ltrim(u.content) LIKE '<USER_REQUEST>%# Kiroku First-Person Sleep Consolidation%'
+                          OR ltrim(u.content) LIKE '<user_request>%# Kiroku First-Person Sleep Consolidation%'
+                          OR ltrim(u.content) LIKE '# Kiroku Epistemic Sleep%'
+                          OR ltrim(u.content) LIKE '<user_query>%# Kiroku Epistemic Sleep%'
+                          OR ltrim(u.content) LIKE '<USER_REQUEST>%# Kiroku Epistemic Sleep%'
+                          OR ltrim(u.content) LIKE '<user_request>%# Kiroku Epistemic Sleep%'
+                          OR ltrim(u.content) LIKE '# Kiroku Independent Dream-Time%'
+                          OR ltrim(u.content) LIKE '<user_query>%# Kiroku Independent Dream-Time%'
+                          OR ltrim(u.content) LIKE '<USER_REQUEST>%# Kiroku Independent Dream-Time%'
+                          OR ltrim(u.content) LIKE '<user_request>%# Kiroku Independent Dream-Time%'
+                      )
+                )
+            )
+            SELECT r.conversation_id, MIN(r.occurred_at), MAX(r.occurred_at), COUNT(*), SUM(r.char_count)
+            FROM clean_cids cc
+            CROSS JOIN raw_index r ON r.conversation_id = cc.conversation_id
+            WHERE +r.author_agent = ?1 AND r.is_subagent = 0 AND r.thread_kind != 'subagent'
+            GROUP BY r.conversation_id
+            HAVING MAX(r.occurred_at) > ?2
+               AND MAX(r.occurred_at) <= ?3
+               AND (COUNT(*) >= 2 OR SUM(r.char_count) >= 400)
+            ORDER BY MAX(r.occurred_at) ASC
             "#,
         )?;
         let mut pending_sessions = 0usize;
@@ -7628,67 +7796,85 @@ impl ChronicleStore {
 
         let sql = if include_trivial {
             r#"
-            SELECT conversation_id, MAX(thread_title), MAX(workspace), MIN(occurred_at), MAX(occurred_at), COUNT(*), SUM(char_count)
-            FROM raw_index
-            WHERE author_agent = ?1 AND is_subagent = 0 AND thread_kind != 'subagent'
-              AND conversation_id NOT IN (
-                  SELECT DISTINCT r.conversation_id FROM raw_index r
-                  WHERE r.role = 'user'
-                    AND r.step_index = (
-                        SELECT MIN(r2.step_index) FROM raw_index r2
-                        WHERE r2.conversation_id = r.conversation_id AND r2.role = 'user'
-                    )
-                    AND (
-                        ltrim(r.content) LIKE '# Kiroku First-Person Sleep Consolidation%'
-                        OR ltrim(r.content) LIKE '<user_query>%# Kiroku First-Person Sleep Consolidation%'
-                        OR ltrim(r.content) LIKE '<USER_REQUEST>%# Kiroku First-Person Sleep Consolidation%'
-                        OR ltrim(r.content) LIKE '<user_request>%# Kiroku First-Person Sleep Consolidation%'
-                        OR ltrim(r.content) LIKE '# Kiroku Epistemic Sleep%'
-                        OR ltrim(r.content) LIKE '<user_query>%# Kiroku Epistemic Sleep%'
-                        OR ltrim(r.content) LIKE '<USER_REQUEST>%# Kiroku Epistemic Sleep%'
-                        OR ltrim(r.content) LIKE '<user_request>%# Kiroku Epistemic Sleep%'
-                        OR ltrim(r.content) LIKE '# Kiroku Independent Dream-Time%'
-                        OR ltrim(r.content) LIKE '<user_query>%# Kiroku Independent Dream-Time%'
-                        OR ltrim(r.content) LIKE '<USER_REQUEST>%# Kiroku Independent Dream-Time%'
-                        OR ltrim(r.content) LIKE '<user_request>%# Kiroku Independent Dream-Time%'
-                    )
-              )
-            GROUP BY conversation_id
-            HAVING MAX(occurred_at) > ?2 AND MAX(occurred_at) <= ?3
-            ORDER BY MAX(occurred_at) ASC
+            WITH recent_cids AS (
+                SELECT DISTINCT conversation_id
+                FROM raw_index
+                WHERE author_agent = ?1 AND is_subagent = 0 AND thread_kind != 'subagent' AND occurred_at > ?2
+            ),
+            clean_cids AS MATERIALIZED (
+                SELECT rc.conversation_id FROM recent_cids rc
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM raw_index u
+                    WHERE u.conversation_id = rc.conversation_id AND u.role = 'user'
+                      AND u.step_index = (
+                          SELECT MIN(u2.step_index) FROM raw_index u2
+                          WHERE u2.conversation_id = rc.conversation_id AND u2.role = 'user'
+                      )
+                      AND (
+                          ltrim(u.content) LIKE '# Kiroku First-Person Sleep Consolidation%'
+                          OR ltrim(u.content) LIKE '<user_query>%# Kiroku First-Person Sleep Consolidation%'
+                          OR ltrim(u.content) LIKE '<USER_REQUEST>%# Kiroku First-Person Sleep Consolidation%'
+                          OR ltrim(u.content) LIKE '<user_request>%# Kiroku First-Person Sleep Consolidation%'
+                          OR ltrim(u.content) LIKE '# Kiroku Epistemic Sleep%'
+                          OR ltrim(u.content) LIKE '<user_query>%# Kiroku Epistemic Sleep%'
+                          OR ltrim(u.content) LIKE '<USER_REQUEST>%# Kiroku Epistemic Sleep%'
+                          OR ltrim(u.content) LIKE '<user_request>%# Kiroku Epistemic Sleep%'
+                          OR ltrim(u.content) LIKE '# Kiroku Independent Dream-Time%'
+                          OR ltrim(u.content) LIKE '<user_query>%# Kiroku Independent Dream-Time%'
+                          OR ltrim(u.content) LIKE '<USER_REQUEST>%# Kiroku Independent Dream-Time%'
+                          OR ltrim(u.content) LIKE '<user_request>%# Kiroku Independent Dream-Time%'
+                      )
+                )
+            )
+            SELECT r.conversation_id, MAX(r.thread_title), MAX(r.workspace), MIN(r.occurred_at), MAX(r.occurred_at), COUNT(*), SUM(r.char_count)
+            FROM clean_cids cc
+            CROSS JOIN raw_index r ON r.conversation_id = cc.conversation_id
+            WHERE +r.author_agent = ?1 AND r.is_subagent = 0 AND r.thread_kind != 'subagent'
+            GROUP BY r.conversation_id
+            HAVING MAX(r.occurred_at) > ?2 AND MAX(r.occurred_at) <= ?3
+            ORDER BY MAX(r.occurred_at) ASC
             "#
         } else {
             r#"
-            SELECT conversation_id, MAX(thread_title), MAX(workspace), MIN(occurred_at), MAX(occurred_at), COUNT(*), SUM(char_count)
-            FROM raw_index
-            WHERE author_agent = ?1 AND is_subagent = 0 AND thread_kind != 'subagent'
-              AND conversation_id NOT IN (
-                  SELECT DISTINCT r.conversation_id FROM raw_index r
-                  WHERE r.role = 'user'
-                    AND r.step_index = (
-                        SELECT MIN(r2.step_index) FROM raw_index r2
-                        WHERE r2.conversation_id = r.conversation_id AND r2.role = 'user'
-                    )
-                    AND (
-                        ltrim(r.content) LIKE '# Kiroku First-Person Sleep Consolidation%'
-                        OR ltrim(r.content) LIKE '<user_query>%# Kiroku First-Person Sleep Consolidation%'
-                        OR ltrim(r.content) LIKE '<USER_REQUEST>%# Kiroku First-Person Sleep Consolidation%'
-                        OR ltrim(r.content) LIKE '<user_request>%# Kiroku First-Person Sleep Consolidation%'
-                        OR ltrim(r.content) LIKE '# Kiroku Epistemic Sleep%'
-                        OR ltrim(r.content) LIKE '<user_query>%# Kiroku Epistemic Sleep%'
-                        OR ltrim(r.content) LIKE '<USER_REQUEST>%# Kiroku Epistemic Sleep%'
-                        OR ltrim(r.content) LIKE '<user_request>%# Kiroku Epistemic Sleep%'
-                        OR ltrim(r.content) LIKE '# Kiroku Independent Dream-Time%'
-                        OR ltrim(r.content) LIKE '<user_query>%# Kiroku Independent Dream-Time%'
-                        OR ltrim(r.content) LIKE '<USER_REQUEST>%# Kiroku Independent Dream-Time%'
-                        OR ltrim(r.content) LIKE '<user_request>%# Kiroku Independent Dream-Time%'
-                    )
-              )
-            GROUP BY conversation_id
-            HAVING MAX(occurred_at) > ?2
-               AND MAX(occurred_at) <= ?3
-               AND (COUNT(*) >= 2 OR SUM(char_count) >= 400)
-            ORDER BY MAX(occurred_at) ASC
+            WITH recent_cids AS (
+                SELECT DISTINCT conversation_id
+                FROM raw_index
+                WHERE author_agent = ?1 AND is_subagent = 0 AND thread_kind != 'subagent' AND occurred_at > ?2
+            ),
+            clean_cids AS MATERIALIZED (
+                SELECT rc.conversation_id FROM recent_cids rc
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM raw_index u
+                    WHERE u.conversation_id = rc.conversation_id AND u.role = 'user'
+                      AND u.step_index = (
+                          SELECT MIN(u2.step_index) FROM raw_index u2
+                          WHERE u2.conversation_id = rc.conversation_id AND u2.role = 'user'
+                      )
+                      AND (
+                          ltrim(u.content) LIKE '# Kiroku First-Person Sleep Consolidation%'
+                          OR ltrim(u.content) LIKE '<user_query>%# Kiroku First-Person Sleep Consolidation%'
+                          OR ltrim(u.content) LIKE '<USER_REQUEST>%# Kiroku First-Person Sleep Consolidation%'
+                          OR ltrim(u.content) LIKE '<user_request>%# Kiroku First-Person Sleep Consolidation%'
+                          OR ltrim(u.content) LIKE '# Kiroku Epistemic Sleep%'
+                          OR ltrim(u.content) LIKE '<user_query>%# Kiroku Epistemic Sleep%'
+                          OR ltrim(u.content) LIKE '<USER_REQUEST>%# Kiroku Epistemic Sleep%'
+                          OR ltrim(u.content) LIKE '<user_request>%# Kiroku Epistemic Sleep%'
+                          OR ltrim(u.content) LIKE '# Kiroku Independent Dream-Time%'
+                          OR ltrim(u.content) LIKE '<user_query>%# Kiroku Independent Dream-Time%'
+                          OR ltrim(u.content) LIKE '<USER_REQUEST>%# Kiroku Independent Dream-Time%'
+                          OR ltrim(u.content) LIKE '<user_request>%# Kiroku Independent Dream-Time%'
+                      )
+                )
+            )
+            SELECT r.conversation_id, MAX(r.thread_title), MAX(r.workspace), MIN(r.occurred_at), MAX(r.occurred_at), COUNT(*), SUM(r.char_count)
+            FROM clean_cids cc
+            CROSS JOIN raw_index r ON r.conversation_id = cc.conversation_id
+            WHERE +r.author_agent = ?1 AND r.is_subagent = 0 AND r.thread_kind != 'subagent'
+            GROUP BY r.conversation_id
+            HAVING MAX(r.occurred_at) > ?2
+               AND MAX(r.occurred_at) <= ?3
+               AND (COUNT(*) >= 2 OR SUM(r.char_count) >= 400)
+            ORDER BY MAX(r.occurred_at) ASC
             "#
         };
 

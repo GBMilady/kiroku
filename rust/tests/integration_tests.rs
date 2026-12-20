@@ -13426,3 +13426,104 @@ fn test_sleep_filter_handles_nonzero_opening_step_index_and_preserves_midchat_qu
         .collect();
     assert_eq!(after_cids, vec!["oc:normal_chat"]);
 }
+
+#[test]
+fn test_perf_boot_integrity_cache_invalidation_and_query_plans() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = ChronicleConfig::for_test(tmp.path().join("data"));
+    cfg.embedding_backend = "hash".into();
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+
+    let ep = store
+        .record_episode(
+            "Original milestone",
+            "Clean verified memory body for cache invalidation test.",
+            RecordEpisodeOpts {
+                occurred_at: Some("2026-12-20T12:00:00Z"),
+                author_agent: Some("neon"),
+                category: "engineering",
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let ep_id = ep.id.clone();
+
+    // 1. Warmup search caches cleanly
+    store.warmup_search_caches();
+
+    // 2. First boot verifies full chain; second boot hits `(data_version, total_changes, anchor_sha256)` cache
+    let b1 = store.boot(Some("neon"), 3, 2, 2, 8).unwrap();
+    let b2 = store.boot(Some("neon"), 3, 2, 2, 8).unwrap();
+    assert_eq!(b1["integrity"]["ok"], true);
+    assert_eq!(b2["integrity"]["ok"], true);
+    assert_eq!(b1["integrity"], b2["integrity"]);
+
+    // 3. Out-of-band external SQLite tamper MUST immediately invalidate boot cache via PRAGMA data_version!
+    {
+        let ext_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        ext_conn
+            .execute(
+                "UPDATE episodes SET title = 'TAMPERED EXTERNALLY' WHERE id = ?1",
+                rusqlite::params![&ep_id],
+            )
+            .unwrap();
+    }
+    let b_tampered = store.boot(Some("neon"), 3, 2, 2, 8).unwrap();
+    assert_eq!(
+        b_tampered["integrity"]["ok"], false,
+        "external SQLite UPDATE must immediately bust boot integrity cache via PRAGMA data_version"
+    );
+
+    // 4. Restore original title, verify clean again, then tamper ONLY `.integrity_heads.json` on disk!
+    {
+        let ext_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        ext_conn
+            .execute(
+                "UPDATE episodes SET title = 'Original milestone' WHERE id = ?1",
+                rusqlite::params![&ep_id],
+            )
+            .unwrap();
+    }
+    let b_restored = store.boot(Some("neon"), 3, 2, 2, 8).unwrap();
+    assert_eq!(b_restored["integrity"]["ok"], true);
+
+    let anchor_file = kiroku::integrity::anchor_path(&cfg.data_dir);
+    assert!(anchor_file.exists());
+    std::fs::write(
+        &anchor_file,
+        r#"{"heads":{"neon":{"seq":999,"chain_hash":"deadbeef"}}}"#,
+    )
+    .unwrap();
+    let b_anchor_tampered = store.boot(Some("neon"), 3, 2, 2, 8).unwrap();
+    assert_eq!(
+        b_anchor_tampered["integrity"]["ok"], false,
+        "modifying .integrity_heads.json without touching SQLite must immediately bust boot integrity cache"
+    );
+
+    // 5. EXPLAIN QUERY PLAN check for 24h active sessions (`GROUP BY +conversation_id, +author_agent`)
+    let q_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+    let active_plan: Vec<String> = q_conn
+        .prepare(
+            "EXPLAIN QUERY PLAN \
+             SELECT conversation_id, author_agent, workspace, MAX(thread_title), COUNT(*), MAX(occurred_at) AS last_at \
+             FROM raw_index \
+             WHERE occurred_at >= '2026-12-19T00:00:00Z' \
+               AND is_subagent = 0 \
+               AND thread_kind NOT IN ('sleep', 'subagent', 'noise') \
+             GROUP BY +conversation_id, +author_agent \
+             ORDER BY last_at DESC \
+             LIMIT 6",
+        )
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(3))
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    assert!(
+        active_plan
+            .iter()
+            .any(|s| s.contains("SEARCH raw_index USING INDEX idx_raw_occurred")),
+        "active_sessions_24h must range-seek idx_raw_occurred, got plan: {active_plan:?}"
+    );
+}

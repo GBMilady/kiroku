@@ -66,6 +66,24 @@ fn spawn_background_workers(
     config: ChronicleConfig,
     shutdown: &'static AtomicBool,
 ) {
+    // 0. One-shot async startup maintenance: auto-clean duplicate T3 / leaked sleep rows and
+    //    pre-warm ONNX + vector slabs off the request path so the very first `kiroku_search` hits warm latency.
+    {
+        let st_warm = Arc::clone(&store);
+        let cfg_warm = config.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            if shutdown.load(Ordering::SeqCst) {
+                return;
+            }
+            let _ = st_warm.purge_duplicate_t3_raw_turns(&cfg_warm.t3_userdata_dir);
+            if shutdown.load(Ordering::SeqCst) {
+                return;
+            }
+            st_warm.warmup_search_caches();
+        });
+    }
+
     // 1. Optional incremental transcript watcher
     if config.watcher.enabled {
         let st_watch = Arc::clone(&store);
