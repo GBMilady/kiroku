@@ -4745,7 +4745,7 @@ impl ChronicleStore {
                 "tag": "SLEEP TIP",
                 "agents": paused_sleep,
                 "message": format!(
-                    "Unattended sleep is paused for {summary} — add `allow_unrestricted_tools = true` on their `[[sleep.agents]]` entry in config.toml (or use `claude`/`hermes`/`grok`/`opencode`/`pi`) to keep them consolidating on schedule"
+                    "Unattended sleep is paused for {summary} — add `allow_unrestricted_tools = true` on their `[[sleep.agents]]` entry in config.toml (or use `claude`/`hermes`/`grok`/`opencode`/`pi`/`agy`) to keep them consolidating on schedule"
                 ),
             }));
         }

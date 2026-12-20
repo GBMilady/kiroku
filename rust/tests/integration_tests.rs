@@ -11642,13 +11642,21 @@ fn test_ghsa_q9hq_2r25_5h2x_security_hardening() {
     use std::net::TcpListener;
 
     // 1. Finding 1: Least-privilege unattended sleep harnesses & opt-in guard for unrestricted harnesses.
-    for scoped in ["claude", "hermes", "grok", "opencode", "pi"] {
+    for scoped in [
+        "claude",
+        "hermes",
+        "grok",
+        "opencode",
+        "pi",
+        "agy",
+        "antigravity",
+    ] {
         assert!(
             sleep_harness_is_mechanically_scoped(scoped),
             "{scoped} must be classified as mechanically scoped"
         );
     }
-    for unrestricted in ["codex", "agy", "antigravity", "omp", "cursor"] {
+    for unrestricted in ["codex", "omp", "cursor"] {
         assert!(
             !sleep_harness_is_mechanically_scoped(unrestricted),
             "{unrestricted} must not be classified as mechanically scoped"
@@ -11663,7 +11671,7 @@ fn test_ghsa_q9hq_2r25_5h2x_security_hardening() {
     cfg.sleep.agents = vec![
         SleepAgentConfig {
             agent_id: "neon".into(),
-            harness: "agy".into(),
+            harness: "cursor".into(),
             model: None,
             profile: None,
             allow_unrestricted_tools: false,
@@ -11738,7 +11746,7 @@ fn test_ghsa_q9hq_2r25_5h2x_security_hardening() {
     let brief_paused = render_boot_brief(&boot_paused, 8192);
     assert!(
         brief_paused
-            .contains("[SLEEP TIP: Unattended sleep is paused for neon (agy), astra (codex)"),
+            .contains("[SLEEP TIP: Unattended sleep is paused for neon (cursor), astra (codex)"),
         "boot must gently nudge about paused sleep agents:\n{brief_paused}"
     );
     let doc_paused = kiroku::setup::run_doctor(&cfg).unwrap();
@@ -13297,6 +13305,185 @@ fn test_hermetic_pi_sleep_lockdown() {
     assert!(ps.contains("PI_CODING_AGENT_DIR"));
     assert!(ps.contains("--no-builtin-tools"));
     assert!(ps.contains("builtin:mcp"));
+}
+
+#[test]
+fn test_hermetic_agy_sleep_lockdown() {
+    use kiroku::config::SleepAgentConfig;
+    use kiroku::setup::{
+        emit_docker_sleep_host_helper, paused_sleep_agents, prepare_agy_sleep_sandbox,
+        run_sleep_consolidation,
+    };
+
+    // 1. Hermetic agy sandbox: 0700 workdir with ONLY 0600 .agents/agents/kiroku-sleep/agent.md,
+    //    preserves real HOME (no HOME override), strips built-ins (`excludeDefaultComponents: true`,
+    //    `tools: []`), scopes mcpServers strictly to `kiroku` with 8192 brief budget, and documents
+    //    Kiroku tool names in the body.
+    let agy_sb =
+        prepare_agy_sleep_sandbox("/opt/kiroku/bin/kiroku", "/tmp/kiroku data/dir", "neon")
+            .unwrap();
+    assert!(agy_sb.work_dir.is_dir());
+    assert!(agy_sb.env_overrides.is_empty());
+    assert!(agy_sb.leader_socket.is_none());
+    assert_eq!(
+        agy_sb.config_path,
+        agy_sb
+            .work_dir
+            .join(".agents")
+            .join("agents")
+            .join("kiroku-sleep")
+            .join("agent.md")
+    );
+    let md = std::fs::read_to_string(&agy_sb.config_path).unwrap();
+    assert!(md.contains("name: kiroku-sleep"));
+    assert!(md.contains("mainAgent: true"));
+    assert!(md.contains("subagent: false"));
+    assert!(md.contains("excludeDefaultComponents: true"));
+    assert!(md.contains("tools: []"));
+    assert!(md.contains("command: \"/opt/kiroku/bin/kiroku\""));
+    assert!(md.contains("KIROKU_DATA_DIR: \"/tmp/kiroku data/dir\""));
+    assert!(md.contains("KIROKU_AGENT_ID: \"neon\""));
+    assert!(md.contains("KIROKU_BRIEF_BUDGET: \"8192\""));
+    assert!(md.contains("kiroku_boot"));
+    assert!(md.contains("kiroku_pending"));
+    assert!(md.contains("kiroku_record"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&agy_sb.config_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "agy agent.md must be 0600");
+    }
+
+    // 2. Unattended dry-run: `agy` and `antigravity` run out of the box WITHOUT
+    //    allow_unrestricted_tools, and auto-upgrade to two-pass under `tool_policy = "autonomous"`.
+    let tmp = tempfile::tempdir().unwrap();
+    let lab_dir = tmp.path().join("lab");
+    std::fs::create_dir_all(&lab_dir).unwrap();
+    let mut cfg = ChronicleConfig::for_test(tmp.path().join("data"));
+    cfg.embedding_backend = "hash".into();
+    cfg.sleep.enabled = true;
+    cfg.sleep.timeout_secs = 240;
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+    let old_ts = (chrono::Utc::now() - chrono::Duration::hours(2))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    store
+        .index_raw_turns(
+            &[
+                RawTurn {
+                    id: "hagy:0".into(),
+                    conversation_id: "hagy:neon".into(),
+                    step_index: 0,
+                    role: "user".into(),
+                    occurred_at: old_ts.clone(),
+                    local_date: "2026-12-20".into(),
+                    workspace: "kiroku".into(),
+                    thread_title: "Hermetic agy sleep test".into(),
+                    author_agent: "neon".into(),
+                    model_name: "gemini-4-neon".into(),
+                    thread_kind: "direct".into(),
+                    is_subagent: false,
+                    char_count: 35,
+                    content: "Verify hermetic agy sleep lockdown.".into(),
+                },
+                RawTurn {
+                    id: "hagy:1".into(),
+                    conversation_id: "hagy:neon".into(),
+                    step_index: 1,
+                    role: "assistant".into(),
+                    occurred_at: old_ts,
+                    local_date: "2026-12-20".into(),
+                    workspace: "kiroku".into(),
+                    thread_title: "Hermetic agy sleep test".into(),
+                    author_agent: "neon".into(),
+                    model_name: "gemini-4-neon".into(),
+                    thread_kind: "direct".into(),
+                    is_subagent: false,
+                    char_count: 52,
+                    content: "Confirmed agy excludeDefaultComponents MCP lockdown.".into(),
+                },
+            ],
+            false,
+        )
+        .unwrap();
+
+    cfg.sleep.agents = vec![SleepAgentConfig {
+        agent_id: "neon".into(),
+        harness: "agy".into(),
+        model: Some("gemini-4-neon".into()),
+        ..Default::default()
+    }];
+    assert!(
+        paused_sleep_agents(&cfg).is_empty(),
+        "agy under default kiroku_only must NOT be paused"
+    );
+    let dry = run_sleep_consolidation(&cfg, Some(&store), None, true).unwrap();
+    let r_agy = &dry["results"][0];
+    assert_eq!(r_agy["status"], "would_run");
+    assert_eq!(r_agy["program"], "agy");
+    assert_eq!(r_agy["tool_policy"], "kiroku_only");
+    let agy_args: Vec<&str> = r_agy["args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(
+        agy_args,
+        vec![
+            "--model",
+            "gemini-4-neon",
+            "--no-server",
+            "--disable-slash-commands",
+            "--agent",
+            "kiroku-sleep",
+            "--settings",
+            r#"{"permissions":{"allow":["mcp(kiroku/*)"]}}"#,
+            "--print-timeout",
+            "240s",
+            "-p",
+        ]
+    );
+
+    // 3. Autonomous opt-in triggers two-pass isolation (Pass 1 hermetic kiroku_only, Pass 2 full agy).
+    cfg.sleep.agents[0].tool_policy = Some("autonomous".into());
+    cfg.sleep.agents[0].workdir = Some(lab_dir.to_string_lossy().into_owned());
+    let dry_tp = run_sleep_consolidation(&cfg, Some(&store), None, true).unwrap();
+    assert_eq!(dry_tp["results"][0]["execution_mode"], "two_pass");
+    let p1: Vec<&str> = dry_tp["results"][0]["pass1_args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let p2: Vec<&str> = dry_tp["results"][0]["pass2_args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(p1.contains(&"--no-server"));
+    assert!(p1.windows(2).any(|w| w == ["--agent", "kiroku-sleep"]));
+    assert!(!p2.contains(&"--agent"));
+    assert!(!p2.contains(&"--no-server"));
+
+    // 4. Docker host helper emits hermetic POSIX sh & PowerShell wrappers for agy under kiroku_only.
+    cfg.sleep.agents[0].tool_policy = None;
+    let helper = emit_docker_sleep_host_helper(&cfg, None, "kiroku").unwrap();
+    assert!(helper["warnings"].as_array().unwrap().is_empty());
+    let sh = helper["posix_script"].as_str().unwrap();
+    assert!(sh.contains(".agents/agents/kiroku-sleep/agent.md"));
+    assert!(sh.contains("excludeDefaultComponents: true"));
+    assert!(sh.contains("--no-server"));
+    assert!(sh.contains("kiroku-sleep"));
+    let ps = helper["powershell_script"].as_str().unwrap();
+    assert!(ps.contains("kiroku-sleep"));
+    assert!(ps.contains("$agySettings"));
+    assert!(ps.contains("excludeDefaultComponents: true"));
 }
 
 #[test]
