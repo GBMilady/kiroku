@@ -311,10 +311,10 @@ enum Commands {
     Backup {
         #[arg(long)]
         dest: Vec<String>,
-        #[arg(long, default_value_t = 14)]
-        keep_daily: usize,
-        #[arg(long, default_value_t = 4)]
-        keep_weekly: usize,
+        #[arg(long)]
+        keep_daily: Option<usize>,
+        #[arg(long)]
+        keep_weekly: Option<usize>,
         #[arg(long)]
         include_slim: bool,
         #[arg(long)]
@@ -815,15 +815,29 @@ fn main() -> Result<()> {
             no_push,
             no_vault_replays,
         } => {
-            let dests = parse_path_list(&dest, "BACKUP_DIRS", vec![cfg.data_dir.join("backups")]);
+            let default_dests = kiroku::backup::configured_backup_dests(&cfg);
+            let dests = parse_path_list(&dest, "BACKUP_DIRS", default_dests);
+            let eff_keep_daily = keep_daily.unwrap_or(cfg.backup.keep_daily).max(1);
+            let eff_keep_weekly = keep_weekly.unwrap_or(cfg.backup.keep_weekly).max(1);
+            let eff_include_slim = include_slim || cfg.backup.include_slim;
+            let eff_include_transcripts = include_transcripts || cfg.backup.include_transcripts;
+            let eff_push = !no_push && cfg.backup.vault_push;
+            let eff_vault_replays = !no_vault_replays && cfg.backup.vault_replays;
             let mut out = serde_json::Map::new();
             out.insert(
                 "chronicle".into(),
-                backup_chronicle(&cfg, &dests, keep_daily, keep_weekly, include_slim)?,
+                backup_chronicle(
+                    &cfg,
+                    &dests,
+                    eff_keep_daily,
+                    eff_keep_weekly,
+                    eff_include_slim,
+                )?,
             );
-            if include_transcripts {
+            if eff_include_transcripts {
+                let default_tr_dests = kiroku::backup::configured_transcript_dests(&cfg, &dests);
                 let tr_dests =
-                    parse_path_list(&transcript_dest, "TRANSCRIPT_BACKUP_DIRS", dests.clone());
+                    parse_path_list(&transcript_dest, "TRANSCRIPT_BACKUP_DIRS", default_tr_dests);
                 out.insert(
                     "transcript_replays".into(),
                     backup_transcript_replays(&cfg, &tr_dests)?,
@@ -831,9 +845,15 @@ fn main() -> Result<()> {
             }
             let vd = vault_dir
                 .or_else(|| env_kiroku("VAULT_DIR"))
+                .or_else(|| cfg.backup.vault_dir.clone())
                 .filter(|s| !s.trim().is_empty());
             if let Some(vraw) = vd {
-                match sync_offsite_vault(&cfg, &expand_tilde(&vraw), !no_push, !no_vault_replays) {
+                match sync_offsite_vault(
+                    &cfg,
+                    &expand_tilde(&vraw),
+                    eff_push,
+                    eff_vault_replays,
+                ) {
                     Ok(v) => {
                         out.insert("offsite_vault".into(), v);
                     }

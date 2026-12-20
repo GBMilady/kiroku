@@ -345,7 +345,22 @@ To keep every agent's autobiography fresh automatically across all harnesses (wh
 
 ## Step 8: Optional 3-2-1 Backups
 
-Set up WAL-safe snapshots (and optional external drive + private Git vault mirrors):
+Enable native scheduled WAL-safe snapshots right inside `kiroku daemon` (zero `cron`, zero macOS `launchd` / BTM popups, zero Windows Task Scheduler) by adding `[backup]` to `<data_dir>/config.toml`:
+
+```toml
+[backup]
+enabled = true
+interval_hours = 6
+dest = ["~/.local/share/kiroku/backups", "/Volumes/MyExternalDrive/kiroku-backups"]
+keep_daily = 14
+keep_weekly = 4
+include_slim = true
+# include_transcripts = true
+# transcript_dest = ["/Volumes/MyExternalDrive/kiroku-backups"]
+# vault_dir = "~/.local/share/kiroku/vault"
+```
+
+Or run on demand anytime (uses `[backup]` defaults from `config.toml` when flags are omitted):
 
 ```bash
 kiroku backup \
@@ -356,6 +371,6 @@ kiroku backup \
 kiroku backup-status
 ```
 
-External destinations that are unmounted fail forward cleanly and record `pending_catchup: true` in `sync_state.json`, catching up automatically on the next run when the drive is reattached.
+External destinations that are unmounted fail forward cleanly and record `pending_catchup: true` in `sync_state.json`—and with native `[backup]` enabled, `kiroku daemon` detects when the drive is reattached and catches it up automatically on the next 5-minute check tick.
 
-> **macOS `launchd` tip:** If scheduling `kiroku backup` via a `~/Library/LaunchAgents/*.plist`, set `ProgramArguments` to `["/bin/sh", "-c", "exec \"$@\"", "--", "/path/to/kiroku", "backup", ...]` rather than invoking the `kiroku` binary directly. Because `/bin/sh` is an Apple-signed system binary, macOS Background Task Management will not pop repeated "Background Items Added" notifications every time `kiroku` is upgraded.
+> **macOS `launchd` tip:** Native `[backup]` in `config.toml` eliminates the need for a LaunchAgent altogether. If you still prefer scheduling `kiroku backup` via a `~/Library/LaunchAgents/*.plist`, set `ProgramArguments` to `["/bin/sh", "-c", "exec \"$@\"", "--", "/path/to/kiroku", "backup", ...]` rather than invoking the `kiroku` binary directly so macOS Background Task Management will not pop repeated "Background Items Added" notifications every time `kiroku` is upgraded.

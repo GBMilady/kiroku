@@ -59,7 +59,7 @@ pub fn run_watcher_tick(store: &ChronicleStore, config: &ChronicleConfig) -> usi
     count
 }
 
-/// Spawn the platform-independent background maintenance loops (`[watcher]`, `[updates]`, `[sleep]`).
+/// Spawn the platform-independent background maintenance loops (`[watcher]`, `[updates]`, `[sleep]`, `[backup]`).
 /// Shared identically by both Unix and native Windows daemons.
 fn spawn_background_workers(
     store: Arc<ChronicleStore>,
@@ -116,7 +116,7 @@ fn spawn_background_workers(
     // 3. Native in-daemon autonomous first-person sleep consolidation (zero shell scripts / zero OS cron glue!)
     if config.sleep.enabled && !config.sleep.agents.is_empty() {
         let st_sleep = Arc::clone(&store);
-        let cfg_sleep = config;
+        let cfg_sleep = config.clone();
         thread::spawn(move || {
             let interval_secs = cfg_sleep.sleep.interval_hours.max(1) * 3600;
             // Short startup grace period so interactive boot/watcher settle first
@@ -129,6 +129,23 @@ fn spawn_background_workers(
                         None,
                         false,
                     );
+                }
+                let check_step = interval_secs.min(300);
+                sleep_interruptible(check_step, shutdown);
+            }
+        });
+    }
+
+    // 4. Native in-daemon 3-2-1 backup scheduler (zero cron / zero launchd / zero Windows Task Scheduler!)
+    if config.backup.enabled {
+        let cfg_backup = config;
+        thread::spawn(move || {
+            let interval_secs = cfg_backup.backup.interval_hours.max(1) * 3600;
+            // Startup grace period so interactive boot, cache warmup, watcher, and sleep settle first
+            sleep_interruptible(45, shutdown);
+            while !shutdown.load(Ordering::SeqCst) {
+                if crate::backup::backup_schedule_due(&cfg_backup) {
+                    let _ = crate::backup::run_scheduled_backup(&cfg_backup);
                 }
                 let check_step = interval_secs.min(300);
                 sleep_interruptible(check_step, shutdown);

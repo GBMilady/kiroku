@@ -360,6 +360,21 @@ timeout_secs = 300
 # agenda = ""                  # optional sleep/dream-time focus instructions for Pass 2
 # allow_unrestricted_tools = false
 
+[backup]
+# Optional native 3-2-1 WAL-safe backup scheduler inside `kiroku daemon` (zero cron / launchd / Task Scheduler).
+# Unmounted external drives fail forward cleanly and catch up automatically when reattached.
+enabled = false
+interval_hours = 6
+# dest = ["~/.local/share/kiroku/backups", "/Volumes/MyExternalDrive/kiroku-backups"]
+# keep_daily = 14
+# keep_weekly = 4
+# include_slim = false
+# include_transcripts = false
+# transcript_dest = ["/Volumes/MyExternalDrive/kiroku-backups"]
+# vault_dir = "~/.local/share/kiroku/vault"
+# vault_push = true
+# vault_replays = true
+
 [updates]
 # Passive cached release check against GitHub Releases (never blocks MCP boot; disable with check_enabled = false or KIROKU_NO_UPDATE_CHECK=1)
 check_enabled = true
@@ -936,6 +951,10 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
             "sleep_agents": config.sleep.agents.iter().map(|a| a.agent_id.clone()).collect::<Vec<_>>(),
             "sleep_agents_paused": sleep_agents_paused,
             "sleep_last_state": read_sleep_state(config),
+            "backup_enabled": config.backup.enabled,
+            "backup_interval_hours": config.backup.interval_hours,
+            "backup_dest_count": crate::backup::configured_backup_dests(config).len(),
+            "backup_last_run_at": crate::backup::last_backup_run_at(config),
             "http": {
                 "enabled": config.http.enabled,
                 "bind": config.http.bind,

@@ -13841,3 +13841,80 @@ fn test_int8_vector_cache_accuracy_memory_savings_and_auto_threshold() {
         );
     }
 }
+
+#[test]
+fn native_backup_scheduler_config_due_and_catchup() {
+    let td = tempfile::TempDir::new().unwrap();
+    let data_dir = td.path().join("data");
+    let dest_a = td.path().join("dest_a");
+    let dest_b = td.path().join("dest_b");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::write(
+        data_dir.join("config.toml"),
+        format!(
+            "[backup]\nenabled = true\ninterval_hours = 6\ndest = [\"{}\", \"{}\"]\nkeep_daily = 7\nkeep_weekly = 2\ninclude_slim = true\n",
+            dest_a.display().to_string().replace('\\', "\\\\"),
+            dest_b.display().to_string().replace('\\', "\\\\"),
+        ),
+    )
+    .unwrap();
+
+    let cfg = ChronicleConfig::from_env(Some(data_dir.clone()), Some("neon"));
+    assert!(cfg.backup.enabled);
+    assert_eq!(cfg.backup.interval_hours, 6);
+    assert_eq!(cfg.backup.keep_daily, 7);
+    assert_eq!(cfg.backup.keep_weekly, 2);
+    assert!(cfg.backup.include_slim);
+    assert_eq!(kiroku::backup::configured_backup_dests(&cfg).len(), 2);
+
+    // Seed a real DB so backup_chronicle has a source chronicle.db
+    let store = ChronicleStore::open(ChronicleConfig::for_test(data_dir.clone())).unwrap();
+    store
+        .record_episode(
+            "Native backup test",
+            "Verifying in-daemon scheduled backup persistence and catch-up.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    drop(store);
+
+    // Never run before -> immediately due
+    assert!(kiroku::backup::backup_schedule_due(&cfg));
+
+    let res = kiroku::backup::run_scheduled_backup(&cfg).unwrap();
+    assert_eq!(res["scheduler_status"], "ok");
+    assert!(dest_a.join("chronicle").exists());
+    assert!(dest_b.join("chronicle").exists());
+
+    // Immediately after a successful scheduled run -> NOT due again for 6h
+    assert!(!kiroku::backup::backup_schedule_due(&cfg));
+
+    // backup_status_report and doctor both surface scheduler metadata
+    let status = kiroku::backup::backup_status_report(&cfg);
+    assert_eq!(status["scheduler"]["enabled"], true);
+    assert_eq!(status["scheduler"]["interval_hours"], 6);
+    assert_eq!(status["scheduler"]["due_now"], false);
+    assert_eq!(status["scheduler"]["last_status"], "ok");
+    assert!(status["scheduler"]["last_run_at"].as_str().is_some());
+
+    let doc = kiroku::setup::run_doctor(&cfg).unwrap();
+    assert_eq!(doc["daemon"]["backup_enabled"], true);
+    assert_eq!(doc["daemon"]["backup_interval_hours"], 6);
+    assert_eq!(doc["daemon"]["backup_dest_count"], 2);
+    assert!(doc["daemon"]["backup_last_run_at"].as_str().is_some());
+
+    // Simulate an external drive reattach catch-up: mark dest_b pending_catchup=true -> immediately due!
+    let state_fp = data_dir.join("backups").join("sync_state.json");
+    let mut st: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&state_fp).unwrap()).unwrap();
+    let key_b = dest_b.to_string_lossy().to_string();
+    st["chronicle"][&key_b]["pending_catchup"] = json!(true);
+    fs::write(&state_fp, serde_json::to_string_pretty(&st).unwrap()).unwrap();
+    assert!(
+        kiroku::backup::backup_schedule_due(&cfg),
+        "reattached destination with pending_catchup=true must trigger immediate catch-up"
+    );
+}

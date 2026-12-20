@@ -227,6 +227,8 @@ pub struct FileConfig {
     #[serde(default)]
     pub sleep: SleepSection,
     #[serde(default)]
+    pub backup: BackupSection,
+    #[serde(default)]
     pub updates: UpdatesSection,
     #[serde(default)]
     pub paths: PathsSection,
@@ -516,6 +518,74 @@ impl Default for SleepSection {
             idle_mins: default_sleep_idle_mins(),
             timeout_secs: default_sleep_timeout_secs(),
             agents: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupSection {
+    /// Run native 3-2-1 WAL-safe backups inside the shared daemon (zero cron / launchd / Task Scheduler).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Hours between scheduled backups (default 6h, min 1h).
+    #[serde(default = "default_backup_interval_hours")]
+    pub interval_hours: u64,
+    /// Backup destination directories (supports `~`; empty defaults to `<data_dir>/backups`).
+    #[serde(default)]
+    pub dest: Vec<String>,
+    /// Daily snapshots to retain per destination (default 14).
+    #[serde(default = "default_backup_keep_daily")]
+    pub keep_daily: usize,
+    /// Weekly snapshots to retain per destination (default 4).
+    #[serde(default = "default_backup_keep_weekly")]
+    pub keep_weekly: usize,
+    /// Also write a slimmed `chronicle-slim.db.gz` snapshot without raw transcripts/embeddings.
+    #[serde(default)]
+    pub include_slim: bool,
+    /// Mirror raw session transcript replays alongside database snapshots.
+    #[serde(default)]
+    pub include_transcripts: bool,
+    /// Optional separate destinations for transcript replays (defaults to `dest` when empty).
+    #[serde(default)]
+    pub transcript_dest: Vec<String>,
+    /// Optional private Git vault directory for offsite markdown + slim DB + redacted replay sync.
+    #[serde(default)]
+    pub vault_dir: Option<String>,
+    /// Push to remote after committing in `vault_dir` (default true).
+    #[serde(default = "default_backup_true")]
+    pub vault_push: bool,
+    /// Include redacted transcript replays in `vault_dir` (default true).
+    #[serde(default = "default_backup_true")]
+    pub vault_replays: bool,
+}
+
+fn default_backup_true() -> bool {
+    true
+}
+fn default_backup_interval_hours() -> u64 {
+    6
+}
+fn default_backup_keep_daily() -> usize {
+    14
+}
+fn default_backup_keep_weekly() -> usize {
+    4
+}
+
+impl Default for BackupSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_hours: default_backup_interval_hours(),
+            dest: Vec::new(),
+            keep_daily: default_backup_keep_daily(),
+            keep_weekly: default_backup_keep_weekly(),
+            include_slim: false,
+            include_transcripts: false,
+            transcript_dest: Vec::new(),
+            vault_dir: None,
+            vault_push: true,
+            vault_replays: true,
         }
     }
 }
@@ -1230,6 +1300,7 @@ pub struct ChronicleConfig {
     pub brief_budget_bytes: usize,
     pub watcher: WatcherSection,
     pub sleep: SleepSection,
+    pub backup: BackupSection,
     pub updates: UpdatesSection,
     /// Optional HMAC-SHA256 secret key (from `KIROKU_INTEGRITY_KEY`, `KIROKU_INTEGRITY_KEY_FILE`, or `[integrity] key_file`).
     pub integrity_key: Option<Vec<u8>>,
@@ -1551,6 +1622,15 @@ impl ChronicleConfig {
         reranker.max_doc_chars = reranker.max_doc_chars.max(64);
         reranker.timeout_secs = reranker.timeout_secs.max(1);
 
+        let mut backup = file_cfg.backup.clone();
+        if let Some(v) = env_kiroku("BACKUP_ENABLED") {
+            backup.enabled =
+                v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes");
+        }
+        backup.interval_hours = backup.interval_hours.max(1);
+        backup.keep_daily = backup.keep_daily.max(1);
+        backup.keep_weekly = backup.keep_weekly.max(1);
+
         Self {
             data_dir: resolved_data,
             t3_userdata_dir,
@@ -1595,6 +1675,7 @@ impl ChronicleConfig {
             brief_budget_bytes,
             watcher,
             sleep,
+            backup,
             updates,
             integrity_key,
             integrity_key_error,
@@ -1651,6 +1732,7 @@ impl ChronicleConfig {
                 embed_new_turns: false,
             },
             sleep: SleepSection::default(),
+            backup: BackupSection::default(),
             updates: UpdatesSection {
                 check_enabled: false,
                 check_interval_hours: 24,
