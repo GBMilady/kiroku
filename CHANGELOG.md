@@ -42,6 +42,11 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 ### Documentation
 - Aligned `README.md`, `BOOTSTRAP.md`, `skills/kiroku/SKILL.md`, and `SECURITY.md` with `v1.3.5` hardening (`KirokuHMAC-SHA256`, private socket dirs, ONNX SHA-256 verification, expanded secret redaction), Hermes sleep & `hermes_sources` isolation, long-lived `claude setup-token` (`CLAUDE_CODE_OAUTH_TOKEN`), and the new `tool_policy` / two-pass / `dream_on_idle` sleep model.
 
+### Upgrade Notes (`v1.3.5` → `v1.4.0`)
+- **Existing `bge-small` stores:** New installs default to `balanced` (`Xenova/bge-base-en-v1.5`), while existing v1.3.x stores with `BAAI/bge-small-en-v1.5` stay seamlessly on `fast` (zero forced re-embed or download on bare `kiroku init`). Opt in to `balanced` or `multilingual` anytime via `kiroku init --embed-model <preset>` followed by `kiroku embed-missing --rechunk`.
+- **`allow_unrestricted_tools = true` on `claude` / `hermes`:** Previously a no-op on those two harnesses; in `v1.4.0` it promotes to `tool_policy = "autonomous"` (two-pass with Pass 2 full tools). Set `tool_policy = "kiroku_only"` on any `[[sleep.agents]]` entry you want to keep strictly single-pass Kiroku-only. (`grok`, `opencode`, `pi`, and `agy` stay in `kiroku_only` unless `tool_policy = "autonomous"` is set explicitly.)
+- **Switching embedder via `kiroku init --embed-model`:** Atomically rewrites `config.toml` (`0600`) to update `[embedder]` and clears stale model pins/thresholds/prefixes; inline comments in `config.toml` are not preserved across a `--embed-model` rewrite.
+
 ---
 
 ## [1.3.5] — 2026-12-18

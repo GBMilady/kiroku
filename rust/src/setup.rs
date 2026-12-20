@@ -861,7 +861,15 @@ fn update_existing_config_embedder(
             .and_then(toml::Value::as_str)
             .unwrap_or("")
             .to_string();
-        let model_changed = !prev_model.eq_ignore_ascii_case(model);
+        fn canon<'a>(backend: &str, m: &'a str) -> &'a str {
+            if backend.eq_ignore_ascii_case("onnx") {
+                lookup_onnx_model(m).map(|s| s.model_id).unwrap_or(m)
+            } else {
+                m
+            }
+        }
+        let model_changed =
+            !canon(&prev_backend, &prev_model).eq_ignore_ascii_case(canon(backend, model));
         let backend_changed = !prev_backend.eq_ignore_ascii_case(backend);
 
         t.insert("backend".into(), toml::Value::String(backend.to_string()));
@@ -878,8 +886,8 @@ fn update_existing_config_embedder(
         } else if backend_changed {
             t.remove("http_url");
         }
-        if model_changed {
-            // Clear stale model-specific pins, cosine thresholds, and prefixes from the prior model.
+        if model_changed || backend_changed {
+            // Clear stale model-specific pins, cosine thresholds, and prefixes from the prior backend/model.
             t.remove("model_sha256");
             t.remove("min_similarity");
             t.remove("query_prefix");
@@ -894,9 +902,21 @@ fn update_existing_config_embedder(
     }
     let rendered = toml::to_string_pretty(&table)?;
     let tmp = cfg_path.with_extension(format!("toml.tmp.{}", std::process::id()));
-    fs::write(&tmp, rendered)?;
     #[cfg(unix)]
-    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(rendered.as_bytes())?;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    fs::write(&tmp, rendered)?;
     fs::rename(&tmp, cfg_path)?;
     Ok(true)
 }
@@ -1005,23 +1025,36 @@ pub fn run_init_full(config: &ChronicleConfig, opts: InitOptions<'_>) -> Result<
                 .as_deref()
                 .is_some_and(|b| b == "http" || b == "openai"))
     {
+        let was_http = existing_backend
+            .as_deref()
+            .is_some_and(|b| b == "http" || b == "openai");
         let url = opts
             .embed_http_url
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .or(existing_http_url)
+            .or_else(|| if was_http { existing_http_url } else { None })
             .unwrap_or("http://127.0.0.1:11434/v1/embeddings")
             .to_string();
         let model = match raw_choice {
             Some(c) if !c.eq_ignore_ascii_case("http") && !c.eq_ignore_ascii_case("openai") => {
                 c.to_string()
             }
-            _ => existing_model.unwrap_or("bge-m3").to_string(),
+            _ => if was_http { existing_model } else { None }
+                .unwrap_or("bge-m3")
+                .to_string(),
         };
+        let same_http_model = was_http
+            && raw_choice.is_none_or(|c| {
+                c.eq_ignore_ascii_case("http")
+                    || c.eq_ignore_ascii_case("openai")
+                    || existing_model.is_some_and(|em| em.eq_ignore_ascii_case(c))
+            });
         SelectedBackend::Http {
             model,
             url,
-            dims: opts.embed_dims.or(existing_dims),
+            dims: opts
+                .embed_dims
+                .or_else(|| if same_http_model { existing_dims } else { None }),
         }
     } else {
         let legacy_onnx_present = config
@@ -1071,9 +1104,18 @@ pub fn run_init_full(config: &ChronicleConfig, opts: InitOptions<'_>) -> Result<
                 spec.supported_mrl_dims
             ));
         }
+        let same_existing_onnx = existing_backend.as_deref().is_none_or(|b| b == "onnx")
+            && existing_model
+                .and_then(lookup_onnx_model)
+                .is_some_and(|ex| ex.model_id.eq_ignore_ascii_case(spec.model_id));
+        let valid_existing_dims = if same_existing_onnx {
+            existing_dims.filter(|d| spec.supported_mrl_dims.contains(d))
+        } else {
+            None
+        };
         let persisted_dims = match opts.embed_dims {
             Some(d) => Some(d),
-            None if raw_choice.is_none() && existing_dims.is_some() => existing_dims,
+            None if valid_existing_dims.is_some() => valid_existing_dims,
             None if spec.default_dims != spec.native_dims => Some(spec.default_dims),
             None => None,
         };
@@ -1264,15 +1306,9 @@ pub fn run_init_full(config: &ChronicleConfig, opts: InitOptions<'_>) -> Result<
         Connection::open(effective_cfg.db_path())
             .ok()
             .map(|c| {
-                let d = effective_cfg
-                    .embedding_dims
-                    .unwrap_or_else(|| resolve_onnx_spec(&effective_cfg).default_dims)
-                    as i64;
-                ChronicleStore::count_missing_embeddings_for_dims_conn(
-                    &c,
-                    &effective_cfg.embedding_model,
-                    d,
-                )
+                let spec = resolve_onnx_spec(&effective_cfg);
+                let d = spec.resolve_dims(effective_cfg.embedding_dims) as i64;
+                ChronicleStore::count_missing_embeddings_for_dims_conn(&c, spec.model_id, d)
             })
             .unwrap_or(0)
     } else {
@@ -1429,6 +1465,7 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
                     + raw_cnt;
                 let cache = crate::storage::MaintenanceCache {
                     model: m.clone(),
+                    dims: expected_dims.max(0) as usize,
                     chunk_chars,
                     schema_version,
                     rechunk_pending,
@@ -3437,9 +3474,11 @@ pub fn prepare_grok_sleep_sandbox(
             "GROK_CLAUDE_HOOKS_ENABLED".to_string(),
             "GROK_CONFIG".to_string(),
             "GROK_CONFIG_PATH".to_string(),
+            "GROK_MANAGED_CONFIG_URL".to_string(),
+            "GROK_MANAGED_MCPS_ENABLED".to_string(),
+            "GROK_AUTO_PERMISSION_MODE".to_string(),
+            "GROK_SANDBOX_AUTO_ALLOW_BASH".to_string(),
             "GROK_MCP_CONFIG".to_string(),
-            "GROK_SYSTEM_PROMPT".to_string(),
-            "GROK_TOOLS".to_string(),
         ],
         leader_socket: Some(leader_socket),
         config_path,
@@ -5075,7 +5114,7 @@ pub fn emit_docker_sleep_host_helper(
                  \x20   mkdir -p -m 700 \"$GROK_TMP/home\" \"$GROK_TMP/grok_home\" \"$GROK_TMP/work\"\n\
                  \x20   [ -f \"$HOME/.grok/auth.json\" ] && ln -s \"$HOME/.grok/auth.json\" \"$GROK_TMP/grok_home/auth.json\" || true\n\
                  \x20   printf '%s' {toml_sh} > \"$GROK_TMP/grok_home/config.toml\" && chmod 600 \"$GROK_TMP/grok_home/config.toml\"\n\
-                 \x20   (cd \"$GROK_TMP/work\" && HOME=\"$GROK_TMP/home\" GROK_HOME=\"$GROK_TMP/grok_home\" {cmd_line}) || true\n\
+                 \x20   (cd \"$GROK_TMP/work\" && env -u GROK_CLAUDE_HOOKS_ENABLED -u GROK_CONFIG -u GROK_CONFIG_PATH -u GROK_MANAGED_CONFIG_URL -u GROK_MANAGED_MCPS_ENABLED -u GROK_AUTO_PERMISSION_MODE -u GROK_SANDBOX_AUTO_ALLOW_BASH -u GROK_MCP_CONFIG HOME=\"$GROK_TMP/home\" GROK_HOME=\"$GROK_TMP/grok_home\" {cmd_line}) || true\n\
                  \x20   rm -rf \"$GROK_TMP\""
             )
         } else if h_norm == "opencode" && policy == SleepToolPolicy::KirokuOnly {
@@ -5110,7 +5149,7 @@ pub fn emit_docker_sleep_host_helper(
                  \x20   [ -f \"$HOME/.pi/agent/auth.json\" ] && ln -s \"$HOME/.pi/agent/auth.json\" \"$PI_TMP/pi_agent/auth.json\" || true\n\
                  \x20   [ -f \"$HOME/.pi/agent/models.json\" ] && ln -s \"$HOME/.pi/agent/models.json\" \"$PI_TMP/pi_agent/models.json\" || true\n\
                  \x20   printf '%s' {json_sh} > \"$PI_TMP/pi_agent/mcp.json\" && chmod 600 \"$PI_TMP/pi_agent/mcp.json\"\n\
-                 \x20   (cd \"$PI_TMP/work\" && HOME=\"$PI_TMP/home\" PI_CODING_AGENT_DIR=\"$PI_TMP/pi_agent\" {cmd_line}) || true\n\
+                 \x20   (cd \"$PI_TMP/work\" && env -u PI_CONFIG_DIR -u PI_MCP_CONFIG -u PI_SETTINGS_PATH HOME=\"$PI_TMP/home\" PI_CODING_AGENT_DIR=\"$PI_TMP/pi_agent\" {cmd_line}) || true\n\
                  \x20   rm -rf \"$PI_TMP\""
             )
         } else if (h_norm == "agy" || h_norm == "antigravity")
@@ -5150,8 +5189,8 @@ pub fn emit_docker_sleep_host_helper(
                  \x20     New-Item -ItemType Directory -Force -Path $grokHome,$fakeHome,$workDir | Out-Null\n\
                  \x20     $srcAuth = Join-Path (Join-Path $env:USERPROFILE '.grok') 'auth.json'; if (Test-Path $srcAuth) {{ Copy-Item $srcAuth (Join-Path $grokHome 'auth.json') -Force }}\n\
                  \x20     [System.IO.File]::WriteAllText((Join-Path $grokHome 'config.toml'), {toml_ps}, [System.Text.UTF8Encoding]::new($false))\n\
-                 \x20     $prevHome = $env:HOME; $prevUp = $env:USERPROFILE; $prevGh = $env:GROK_HOME\n\
-                 \x20     try {{ $env:HOME = $fakeHome; $env:USERPROFILE = $fakeHome; $env:GROK_HOME = $grokHome; Push-Location $workDir; {cmd_line} }} finally {{ Pop-Location; $env:HOME = $prevHome; $env:USERPROFILE = $prevUp; $env:GROK_HOME = $prevGh }}\n\
+                 \x20     $prevHome = $env:HOME; $prevUp = $env:USERPROFILE; $prevGh = $env:GROK_HOME; $savedGrok = @{{}}; foreach ($k in @('GROK_CLAUDE_HOOKS_ENABLED','GROK_CONFIG','GROK_CONFIG_PATH','GROK_MANAGED_CONFIG_URL','GROK_MANAGED_MCPS_ENABLED','GROK_AUTO_PERMISSION_MODE','GROK_SANDBOX_AUTO_ALLOW_BASH','GROK_MCP_CONFIG')) {{ $savedGrok[$k] = [Environment]::GetEnvironmentVariable($k,'Process'); Remove-Item -Path ('Env:' + $k) -ErrorAction SilentlyContinue }}\n\
+                 \x20     try {{ $env:HOME = $fakeHome; $env:USERPROFILE = $fakeHome; $env:GROK_HOME = $grokHome; Push-Location $workDir; {cmd_line} }} finally {{ Pop-Location; $env:HOME = $prevHome; $env:USERPROFILE = $prevUp; $env:GROK_HOME = $prevGh; foreach ($k in $savedGrok.Keys) {{ if ($null -ne $savedGrok[$k]) {{ Set-Item -Path ('Env:' + $k) -Value $savedGrok[$k] }} else {{ Remove-Item -Path ('Env:' + $k) -ErrorAction SilentlyContinue }} }} }}\n\
                  \x20   }} finally {{ Remove-Item -Recurse -Force $grokTmp -ErrorAction SilentlyContinue }}"
             )
         } else if h_norm == "opencode" && policy == SleepToolPolicy::KirokuOnly {
@@ -5170,8 +5209,8 @@ pub fn emit_docker_sleep_host_helper(
                  \x20     New-Item -ItemType Directory -Force -Path $ocCfgDir,$ocDataDir,$fakeHome,$workDir,(Join-Path $ocTmp 'state'),(Join-Path $ocTmp 'cache') | Out-Null\n\
                  \x20     [System.IO.File]::WriteAllText((Join-Path $ocCfgDir 'opencode.jsonc'), {json_ps}, [System.Text.UTF8Encoding]::new($false))\n\
                  \x20     $srcAuth = Join-Path (Join-Path (Join-Path (Join-Path $env:USERPROFILE '.local') 'share') 'opencode') 'auth.json'; if (Test-Path $srcAuth) {{ Copy-Item $srcAuth (Join-Path $ocDataDir 'auth.json') -Force }}\n\
-                 \x20     $prevHome = $env:HOME; $prevUp = $env:USERPROFILE; $prevXc = $env:XDG_CONFIG_HOME; $prevXd = $env:XDG_DATA_HOME; $prevXs = $env:XDG_STATE_HOME; $prevXk = $env:XDG_CACHE_HOME\n\
-                 \x20     try {{ $env:HOME = $fakeHome; $env:USERPROFILE = $fakeHome; $env:XDG_CONFIG_HOME = Join-Path $ocTmp 'config'; $env:XDG_DATA_HOME = Join-Path $ocTmp 'share'; $env:XDG_STATE_HOME = Join-Path $ocTmp 'state'; $env:XDG_CACHE_HOME = Join-Path $ocTmp 'cache'; Push-Location $workDir; {cmd_line} }} finally {{ Pop-Location; $env:HOME = $prevHome; $env:USERPROFILE = $prevUp; $env:XDG_CONFIG_HOME = $prevXc; $env:XDG_DATA_HOME = $prevXd; $env:XDG_STATE_HOME = $prevXs; $env:XDG_CACHE_HOME = $prevXk }}\n\
+                 \x20     $prevHome = $env:HOME; $prevUp = $env:USERPROFILE; $prevXc = $env:XDG_CONFIG_HOME; $prevXd = $env:XDG_DATA_HOME; $prevXs = $env:XDG_STATE_HOME; $prevXk = $env:XDG_CACHE_HOME; $prevOcDis = $env:OPENCODE_DISABLE_PROJECT_CONFIG; $savedOc = @{{}}; foreach ($k in @('OPENCODE_CONFIG','OPENCODE_CONFIG_CONTENT','OPENCODE_CONFIG_DIR')) {{ $savedOc[$k] = [Environment]::GetEnvironmentVariable($k,'Process'); Remove-Item -Path ('Env:' + $k) -ErrorAction SilentlyContinue }}\n\
+                 \x20     try {{ $env:HOME = $fakeHome; $env:USERPROFILE = $fakeHome; $env:XDG_CONFIG_HOME = Join-Path $ocTmp 'config'; $env:XDG_DATA_HOME = Join-Path $ocTmp 'share'; $env:XDG_STATE_HOME = Join-Path $ocTmp 'state'; $env:XDG_CACHE_HOME = Join-Path $ocTmp 'cache'; $env:OPENCODE_DISABLE_PROJECT_CONFIG = '1'; Push-Location $workDir; {cmd_line} }} finally {{ Pop-Location; $env:HOME = $prevHome; $env:USERPROFILE = $prevUp; $env:XDG_CONFIG_HOME = $prevXc; $env:XDG_DATA_HOME = $prevXd; $env:XDG_STATE_HOME = $prevXs; $env:XDG_CACHE_HOME = $prevXk; $env:OPENCODE_DISABLE_PROJECT_CONFIG = $prevOcDis; foreach ($k in $savedOc.Keys) {{ if ($null -ne $savedOc[$k]) {{ Set-Item -Path ('Env:' + $k) -Value $savedOc[$k] }} else {{ Remove-Item -Path ('Env:' + $k) -ErrorAction SilentlyContinue }} }} }}\n\
                  \x20   }} finally {{ Remove-Item -Recurse -Force $ocTmp -ErrorAction SilentlyContinue }}"
             )
         } else if h_norm == "pi" && policy == SleepToolPolicy::KirokuOnly {
@@ -5190,8 +5229,8 @@ pub fn emit_docker_sleep_host_helper(
                  \x20     New-Item -ItemType Directory -Force -Path $piAgent,$fakeHome,$workDir | Out-Null\n\
                  \x20     foreach ($f in @('auth.json','models.json')) {{ $src = Join-Path (Join-Path (Join-Path $env:USERPROFILE '.pi') 'agent') $f; if (Test-Path $src) {{ Copy-Item $src (Join-Path $piAgent $f) -Force }} }}\n\
                  \x20     [System.IO.File]::WriteAllText((Join-Path $piAgent 'mcp.json'), {json_ps}, [System.Text.UTF8Encoding]::new($false))\n\
-                 \x20     $prevHome = $env:HOME; $prevUp = $env:USERPROFILE; $prevPi = $env:PI_CODING_AGENT_DIR\n\
-                 \x20     try {{ $env:HOME = $fakeHome; $env:USERPROFILE = $fakeHome; $env:PI_CODING_AGENT_DIR = $piAgent; Push-Location $workDir; {cmd_line} }} finally {{ Pop-Location; $env:HOME = $prevHome; $env:USERPROFILE = $prevUp; $env:PI_CODING_AGENT_DIR = $prevPi }}\n\
+                 \x20     $prevHome = $env:HOME; $prevUp = $env:USERPROFILE; $prevPi = $env:PI_CODING_AGENT_DIR; $savedPi = @{{}}; foreach ($k in @('PI_CONFIG_DIR','PI_MCP_CONFIG','PI_SETTINGS_PATH')) {{ $savedPi[$k] = [Environment]::GetEnvironmentVariable($k,'Process'); Remove-Item -Path ('Env:' + $k) -ErrorAction SilentlyContinue }}\n\
+                 \x20     try {{ $env:HOME = $fakeHome; $env:USERPROFILE = $fakeHome; $env:PI_CODING_AGENT_DIR = $piAgent; Push-Location $workDir; {cmd_line} }} finally {{ Pop-Location; $env:HOME = $prevHome; $env:USERPROFILE = $prevUp; $env:PI_CODING_AGENT_DIR = $prevPi; foreach ($k in $savedPi.Keys) {{ if ($null -ne $savedPi[$k]) {{ Set-Item -Path ('Env:' + $k) -Value $savedPi[$k] }} else {{ Remove-Item -Path ('Env:' + $k) -ErrorAction SilentlyContinue }} }} }}\n\
                  \x20   }} finally {{ Remove-Item -Recurse -Force $piTmp -ErrorAction SilentlyContinue }}"
             )
         } else if (h_norm == "agy" || h_norm == "antigravity")

@@ -655,6 +655,8 @@ pub struct EmbedMissingReport {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MaintenanceCache {
     pub model: String,
+    #[serde(default)]
+    pub dims: usize,
     pub chunk_chars: usize,
     pub schema_version: i64,
     pub rechunk_pending: i64,
@@ -4466,7 +4468,9 @@ impl ChronicleStore {
             return 0;
         }
         conn.query_row(
-            "SELECT COUNT(*) FROM embeddings WHERE model = ?1 AND chunk_ix = 0 AND dims != ?2",
+            "SELECT COUNT(*) FROM embeddings \
+             WHERE item_type IN ('episodes', 'chapters', 'facts', 'raw_index') \
+               AND model = ?1 AND chunk_ix = 0 AND dims != ?2",
             params![model_name, expected_dims],
             |r| r.get(0),
         )
@@ -4533,6 +4537,7 @@ impl ChronicleStore {
         db_path: &std::path::Path,
         data_dir: &std::path::Path,
         model_name: &str,
+        expected_dims: usize,
         chunk_chars: usize,
     ) -> Option<MaintenanceCache> {
         let conn = Connection::open_with_flags(
@@ -4555,6 +4560,7 @@ impl ChronicleStore {
             && prev.as_ref().is_some_and(|c| {
                 c.rechunk_clean
                     && c.model == model_name
+                    && (expected_dims == 0 || c.dims == expected_dims)
                     && c.chunk_chars == chunk_chars
                     && c.schema_version == schema_version
             });
@@ -4563,7 +4569,8 @@ impl ChronicleStore {
         } else {
             Self::count_rechunk_pending_conn(&conn, model_name, chunk_chars)
         };
-        let missing_embeddings = Self::count_missing_embeddings_conn(&conn, model_name);
+        let missing_embeddings =
+            Self::count_missing_embeddings_for_dims_conn(&conn, model_name, expected_dims as i64);
         let rechunk_clean = skip_rechunk_scan
             || (schema_version >= 3
                 && total_items > 0
@@ -4571,6 +4578,7 @@ impl ChronicleStore {
                 && missing_embeddings == 0);
         let cache = MaintenanceCache {
             model: model_name.to_string(),
+            dims: expected_dims,
             chunk_chars,
             schema_version,
             rechunk_pending,
@@ -4591,21 +4599,24 @@ impl ChronicleStore {
             &self.config.db_path(),
             &self.config.data_dir,
             emb.model_name(),
+            emb.dims(),
             chunk_chars,
         )
     }
 
-    /// Refresh `.maintenance_cache.json` off the hot path if missing, model/chunk_chars changed,
+    /// Refresh `.maintenance_cache.json` off the hot path if missing, model/dims/chunk_chars changed,
     /// or older than `MAINTENANCE_CACHE_TTL_SECS`. Called by the background watcher tick.
     pub fn refresh_maintenance_cache_if_stale(&self) {
         let Some(emb) = self.embedder.as_ref() else {
             return;
         };
         let model = emb.model_name();
+        let expected_dims = emb.dims();
         let (chunk_chars, _) = chunk_params(&self.config);
         let now = Utc::now().timestamp();
         let fresh = Self::read_maintenance_cache(&self.config.data_dir).is_some_and(|c| {
             c.model == model
+                && (expected_dims == 0 || c.dims == expected_dims)
                 && c.chunk_chars == chunk_chars
                 && now.saturating_sub(c.checked_at_epoch) < MAINTENANCE_CACHE_TTL_SECS
         });
@@ -4616,7 +4627,12 @@ impl ChronicleStore {
 
     /// Spawn at most one detached read-only WAL thread to refresh `.maintenance_cache.json`
     /// without blocking `kiroku_boot` or holding `self.conn` (serves non-watcher / standalone users).
-    fn spawn_maintenance_cache_refresh(&self, model_name: &str, chunk_chars: usize) {
+    fn spawn_maintenance_cache_refresh(
+        &self,
+        model_name: &str,
+        expected_dims: usize,
+        chunk_chars: usize,
+    ) {
         if MAINTENANCE_REFRESH_IN_FLIGHT
             .compare_exchange(
                 false,
@@ -4646,6 +4662,7 @@ impl ChronicleStore {
                     &db_path,
                     &data_dir,
                     &model,
+                    expected_dims,
                     chunk_chars,
                 );
             });
@@ -4669,10 +4686,14 @@ impl ChronicleStore {
         let mut nudges = Vec::new();
         if let Some(emb) = &self.embedder {
             let model = emb.model_name();
+            let expected_dims = emb.dims();
             let (chunk_chars, _) = chunk_params(&self.config);
             let now = Utc::now().timestamp();
-            let cached = Self::read_maintenance_cache(&self.config.data_dir)
-                .filter(|c| c.model == model && c.chunk_chars == chunk_chars);
+            let cached = Self::read_maintenance_cache(&self.config.data_dir).filter(|c| {
+                c.model == model
+                    && (expected_dims == 0 || c.dims == expected_dims)
+                    && c.chunk_chars == chunk_chars
+            });
             let cache_fresh = cached.as_ref().is_some_and(|c| {
                 let age_ok = now.saturating_sub(c.checked_at_epoch) < MAINTENANCE_CACHE_TTL_SECS;
                 if total_items <= MAINTENANCE_SYNC_MAX_ITEMS {
@@ -4695,9 +4716,11 @@ impl ChronicleStore {
                 } else {
                     0
                 };
-                let missing_n = Self::count_missing_embeddings_conn(conn, model);
+                let missing_n =
+                    Self::count_missing_embeddings_for_dims_conn(conn, model, expected_dims as i64);
                 let fresh_cache = MaintenanceCache {
                     model: model.to_string(),
+                    dims: expected_dims,
                     chunk_chars,
                     schema_version,
                     rechunk_pending: rechunk_n,
@@ -4714,7 +4737,7 @@ impl ChronicleStore {
             } else {
                 // Large store: ZERO O(N) scans on boot! Use cached values if present and trigger
                 // a single detached read-only WAL refresh for the next boot.
-                self.spawn_maintenance_cache_refresh(model, chunk_chars);
+                self.spawn_maintenance_cache_refresh(model, expected_dims, chunk_chars);
                 match cached {
                     Some(c) => (c.rechunk_pending, c.missing_embeddings),
                     None => (0, 0),

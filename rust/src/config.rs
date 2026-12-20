@@ -1383,15 +1383,24 @@ impl ChronicleConfig {
             .or(file_cfg.defaults.timezone.clone())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(detect_local_timezone);
+        let backend = env_kiroku("EMBEDDER")
+            .or(file_cfg.embedder.backend.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "onnx".to_string());
         let raw_model = env_kiroku("EMBED_MODEL")
             .or(file_cfg.embedder.model.clone())
             .filter(|s| !s.trim().is_empty());
         let model = match raw_model {
             Some(m) => {
-                // Allow shorthand preset names ("balanced", "fast", "multilingual", "heavy") in config/env
-                crate::embedder::lookup_onnx_model(&m)
-                    .map(|spec| spec.model_id.to_string())
-                    .unwrap_or(m)
+                // Only expand ONNX shorthand presets ("balanced", "fast", "multilingual", "heavy")
+                // when using the ONNX backend; preserve verbatim HTTP/Ollama names like "bge-m3".
+                if backend.eq_ignore_ascii_case("onnx") {
+                    crate::embedder::lookup_onnx_model(&m)
+                        .map(|spec| spec.model_id.to_string())
+                        .unwrap_or(m)
+                } else {
+                    m
+                }
             }
             None => {
                 // Seamless upgrade guard: if an existing store already has the legacy v1.3
@@ -1411,10 +1420,6 @@ impl ChronicleConfig {
                 }
             }
         };
-        let backend = env_kiroku("EMBEDDER")
-            .or(file_cfg.embedder.backend.clone())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "onnx".to_string());
         let http_url = env_kiroku("EMBED_HTTP_URL").or(file_cfg.embedder.http_url.clone());
         let http_api_key = env_kiroku("EMBED_HTTP_KEY").or(file_cfg.embedder.http_api_key.clone());
         let embedding_dims = env_kiroku("EMBED_DIMS")

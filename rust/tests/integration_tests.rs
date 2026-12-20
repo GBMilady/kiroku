@@ -10993,6 +10993,7 @@ fn test_v1_3_1_self_clearing_post_upgrade_and_peak_ability_nudges() {
     // Pre-seeded fresh cache is read directly by boot (0 SQL scans) even without re-scanning DB.
     let seeded = kiroku::storage::MaintenanceCache {
         model: cache.model.clone(),
+        dims: cache.dims,
         chunk_chars: cache.chunk_chars,
         schema_version: CURRENT_SCHEMA_VERSION,
         rechunk_pending: 42,
@@ -14299,6 +14300,51 @@ min_similarity = 0.62
     assert!(!cfg_after.contains("model_sha256"));
     assert!(!cfg_after.contains("min_similarity"));
     assert!(!cfg_after.contains("http_url"));
+
+    // P1-7: Switching from an ONNX config (e.g., multilingual 256D) to HTTP MUST NOT inherit
+    // the old ONNX model name, MRL dims, or min_similarity!
+    fs::write(
+        init_dir.join("config.toml"),
+        r#"[embedder]
+backend = "onnx"
+model = "Snowflake/snowflake-arctic-embed-m-v2.0"
+dims = 256
+min_similarity = 0.32
+query_prefix = "query: "
+"#,
+    )
+    .unwrap();
+    let res_to_http = run_init_full(
+        &cfg_init,
+        InitOptions {
+            embed_model: Some("http"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(res_to_http["embed_backend"], "http");
+    assert_eq!(res_to_http["embed_model"], "bge-m3");
+    assert!(
+        res_to_http["embed_dims"].is_null(),
+        "switching ONNX->HTTP must not inherit ONNX dims: {res_to_http}"
+    );
+    let cfg_http_after = fs::read_to_string(init_dir.join("config.toml")).unwrap();
+    assert!(
+        !cfg_http_after.contains("snowflake-arctic"),
+        "ONNX model leaked into HTTP config:\n{cfg_http_after}"
+    );
+    assert!(
+        !cfg_http_after.contains("dims = 256"),
+        "ONNX dims leaked into HTTP config:\n{cfg_http_after}"
+    );
+    assert!(
+        !cfg_http_after.contains("min_similarity"),
+        "stale ONNX min_similarity leaked into HTTP config:\n{cfg_http_after}"
+    );
+    assert!(
+        !cfg_http_after.contains("query_prefix"),
+        "stale ONNX query_prefix leaked into HTTP config:\n{cfg_http_after}"
+    );
 
     // P1-5: Changing vector dims for the SAME model marks stored rows missing & re-embeds them cleanly!
     let td_dims = tempfile::tempdir().unwrap();
