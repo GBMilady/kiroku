@@ -76,11 +76,11 @@ fn spawn_background_workers(
             if shutdown.load(Ordering::SeqCst) {
                 return;
             }
-            let _ = st_warm.purge_duplicate_t3_raw_turns(&cfg_warm.t3_userdata_dir);
+            st_warm.warmup_search_caches();
             if shutdown.load(Ordering::SeqCst) {
                 return;
             }
-            st_warm.warmup_search_caches();
+            let _ = st_warm.purge_duplicate_t3_raw_turns(&cfg_warm.t3_userdata_dir);
         });
     }
 

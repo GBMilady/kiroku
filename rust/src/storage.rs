@@ -3716,6 +3716,9 @@ impl ChronicleStore {
                     let mut del_emb = tx.prepare(
                         "DELETE FROM embeddings WHERE item_type = 'raw_index' AND item_id IN (SELECT id FROM raw_index WHERE conversation_id = ?1)",
                     )?;
+                    let mut del_fts = tx.prepare(
+                        "DELETE FROM raw_index_fts WHERE id IN (SELECT id FROM raw_index WHERE conversation_id = ?1)",
+                    )?;
                     let mut del_raw =
                         tx.prepare("DELETE FROM raw_index WHERE conversation_id = ?1")?;
                     for (cid, witnesses) in &to_delete {
@@ -3754,6 +3757,7 @@ impl ChronicleStore {
                             crate::integrity::xor_bytes_in_place(&mut xor_delta, &elem);
                         }
                         del_emb.execute(params![cid])?;
+                        del_fts.execute(params![cid])?;
                         let n = del_raw.execute(params![cid])?;
                         if n > 0 {
                             total_rows += n;
@@ -3762,9 +3766,6 @@ impl ChronicleStore {
                     }
                 }
                 if total_rows > 0 {
-                    tx.execute_batch(
-                        "DELETE FROM raw_index_fts; INSERT INTO raw_index_fts(id, thread_title, content, local_date, role) SELECT id, thread_title, content, local_date, role FROM raw_index;",
-                    )?;
                     crate::integrity::seal_raw_index_delta(
                         &tx,
                         self.integrity_key(),
