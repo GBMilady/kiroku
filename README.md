@@ -106,8 +106,8 @@ grok=Grok | neon=Neon | opus=Opus
 #### 1. Install `kiroku`
 
 Download a prebuilt archive from **GitHub Releases** (macOS Apple Silicon & Intel, Linux x86_64 & ARM64, Windows x86_64)—each target ships in two flavors:
-- **Full Bundle (`kiroku-<version>-<target>-full.{tar.gz,zip}`, ~70 MB) — Recommended for first-time installs:** Includes the binary, ONNX Runtime, and `bge-small-en-v1.5` weights so `kiroku init` finishes in one step with zero extra downloads (works completely offline).
-- **Light (`kiroku-<version>-<target>.{tar.gz,zip}`, ~5 MB) — Recommended for upgrades & custom embedders:** Just the binary—ideal when upgrading an existing install (reuses your existing `<data_dir>` weights), using Ollama / `llama-server`, or running FTS-only (`--skip-model`). *(Running `kiroku init` on a light binary still auto-downloads ONNX assets on demand.)*
+- **Full Bundle (`kiroku-<version>-<target>-full.{tar.gz,zip}`, ~135 MB) — Recommended for first-time installs:** Includes the binary, ONNX Runtime, and `BAAI/bge-base-en-v1.5` int8 (`balanced`) weights so `kiroku init` finishes in one step with zero extra downloads (works completely offline).
+- **Light (`kiroku-<version>-<target>.{tar.gz,zip}`, ~5 MB) — Recommended for upgrades & custom embedders:** Just the binary—ideal when upgrading an existing install (reuses your existing `<data_dir>` weights), selecting `multilingual` / `heavy` / `fast` presets, using Ollama / `llama-server`, or running FTS-only (`--skip-model`). *(Running `kiroku init` on a light binary auto-downloads & SHA-256-verifies your chosen ONNX preset on demand.)*
 
 Or build from source with Rust 1.92+:
 
@@ -120,14 +120,24 @@ cp target/release/kiroku ~/.local/bin/kiroku
 #### 2. Initialize & Verify
 
 ```bash
-# Downloads local BGE-small-en-v1.5 (~67 MB) + ONNX Runtime (~24 MB), creates config.toml,
-# and enables the recommended 120s incremental background watcher by default
+# Optional (read-only): probe RAM/UMA headroom, active local LLMs, disk, and HTTP endpoints
+kiroku init --recommend
+
+# Default (`balanced` = BAAI/bge-base-en-v1.5 int8, ~110 MB, ~275–420 MB daemon RSS, ~8.5 ms query)
+# + ONNX Runtime (~24 MB), creates config.toml, and enables the 120s incremental background watcher
 kiroku init
+
+# Or choose a hardware/language-matched preset:
+# kiroku init --embed-model multilingual                             # Japanese/CJK/multilingual (Arctic v2 @ MRL 256D)
+# kiroku init --embed-model fast                                     # Constrained/headless (bge-small, 67 MB, 384D)
+# kiroku init --embed-model heavy                                    # >=32 GB free-RAM workstation (bge-m3, 1024D)
+# kiroku init --embed-model http --embed-http-url http://127.0.0.1:11434/v1/embeddings
+
 kiroku doctor
 ```
 
 > [!NOTE]
-> **Built-in ONNX is strongly recommended (and bundled in `-full`):** Hybrid semantic + FTS5 recall is what lets agents find paraphrased or conceptual memories, not just exact keyword matches. If you already run Ollama or `llama-server`, you can point `[embedder]` at it instead. Only use `kiroku init --skip-model` (FTS-only) as a temporary fallback on constrained machines—running `kiroku init` later upgrades cleanly to local ONNX and embeds existing rows automatically.
+> **Built-in ONNX is strongly recommended (and `balanced` is bundled in `-full`):** Hybrid semantic + FTS5 recall is what lets agents find paraphrased or conceptual memories, not just exact keyword matches. All 4 built-in ONNX presets (`balanced`, `fast`, `multilingual`, `heavy`) are ungated MIT/Apache-2.0 models with built-in SHA-256 verification; existing v1.3 stores on `bge-small-en-v1.5` keep working automatically on upgrade. If you already run Ollama or `llama-server`, pass `--embed-model http` instead. Only use `kiroku init --skip-model` (FTS-only) as a temporary fallback on strictly constrained machines.
 
 #### 3. Wire Up Your Harnesses
 
@@ -307,7 +317,7 @@ Because Kiroku keys memory by **agent identity** rather than orchestrator, every
 - **`[user]`**: case-insensitive `aliases = ["user", "<your_name>"]` matched by `kiroku_read("user", "profile")` and `kiroku_boot` user-fact counts (auto-populated from your non-generic OS username on `kiroku init` / `kiroku setup`, or pass `--user-aliases "user,name,handle"`)
 - **`[aliases]`**: custom/local model or version-split lineage mappings (`kiroku alias set <key> <lineage>`; exact model strings beat unified family defaults)
 - **`[workspace_aliases]`**: optional multi-persona routing by workspace (`kiroku alias set --workspace <workspace[:lineage]> <persona>`)
-- **`[embedder]`**: built-in `onnx` (`BAAI/bge-small-en-v1.5`, optional `model_sha256` / `ort_sha256` pins), OpenAI-compatible `http` (Ollama / `llama-server` / LiteLLM with auto-detected `dims`), or `none` (FTS-only); overlapping chunked embeddings (`chunk_chars`, `chunk_overlap_chars`; `kiroku embed-missing --rechunk` to expand migrated v2 long items), configurable `query_prefix` / `doc_prefix`, and model-aware `min_similarity`
+- **`[embedder]`**: built-in SHA-256-verified MIT/Apache-2.0 `onnx` catalog (`balanced` = `BAAI/bge-base-en-v1.5` int8 default, `fast` = `BAAI/bge-small-en-v1.5`, `multilingual` = `Snowflake/snowflake-arctic-embed-m-v2.0` @ MRL 256D, `heavy` = `BAAI/bge-m3`; select via `kiroku init --recommend` / `--embed-model <preset>` and optional `--embed-dims`, plus optional `model_sha256` / `ort_sha256` pins & `KIROKU_EMBED_THREADS`), OpenAI-compatible `http` (Ollama / `llama-server` / LiteLLM with auto-detected `dims`), or `none` (FTS-only); overlapping chunked embeddings (`chunk_chars`, `chunk_overlap_chars`; `kiroku embed-missing --rechunk` to migrate or expand long items), configurable `query_prefix` / `doc_prefix`, and empirically calibrated model-aware `min_similarity` (`0.58` `bge-base-en`, `0.62` `bge-small-en`, `0.32` `arctic-v2`, `0.38` `embeddinggemma`, `0.30` `bge-m3`/others)
 - **`[reranker]`**: optional opt-in HTTP cross-encoder reranking stage (`enabled = false` default, Cohere/Jina/`llama-server` and TEI shapes, CJK-aware query windowing, automatic RRF fallback)
 - **`[boot]`**: inline brief soft budget (`brief_budget_bytes = 8192` default, clamped `2048..49152`; override per harness via `KIROKU_BRIEF_BUDGET` — `8192` for Antigravity & Codex's measured `10 KiB` cliff, `16384` for Claude Code / OpenCode / Grok Build / Cursor / Pi, and up to `49152` on high-cap harnesses like Hermes Agent; `>= 12288` scales to `6/4/4/16`, `>= 32768` scales to `8/6/6/24`)
 - **`[search]`**: optional mild recency weighting (`pinned` and `self_model` episodes are exempt from decay) and `vector_cache_quant` (`"auto"` | `"f32"` | `"int8"`, env `KIROKU_VECTOR_CACHE_QUANT`: keeps exact `f32` in SQLite and automatically switches in-RAM slabs to 4×-compact symmetric `int8` at `>= 50,000` chunks/scope)
