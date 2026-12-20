@@ -13298,3 +13298,131 @@ fn test_hermetic_pi_sleep_lockdown() {
     assert!(ps.contains("--no-builtin-tools"));
     assert!(ps.contains("builtin:mcp"));
 }
+
+#[test]
+fn test_sleep_filter_handles_nonzero_opening_step_index_and_preserves_midchat_quotes() {
+    use kiroku::extractor::sleep_meta_conversation_ids;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = ChronicleConfig::for_test(tmp.path().join("data"));
+    cfg.embedding_backend = "hash".into();
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+
+    let old_ts = (chrono::Utc::now() - chrono::Duration::hours(2))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+
+    let mk_turn = |cid: &str, step: i64, role: &str, content: &str| RawTurn {
+        id: format!("{cid}:{step}"),
+        conversation_id: cid.into(),
+        step_index: step,
+        role: role.into(),
+        occurred_at: old_ts.clone(),
+        local_date: "2026-12-20".into(),
+        workspace: "kiroku".into(),
+        thread_title: "OpenCode v2 sleep test".into(),
+        author_agent: "qwen".into(),
+        model_name: "qwen4/qwen4-cyber".into(),
+        thread_kind: "direct".into(),
+        is_subagent: false,
+        char_count: content.chars().count(),
+        content: content.into(),
+    };
+
+    // 1. OpenCode v2 sleep session where opening user turn lands at step_index = 5 (Pass 1 & Pass 2)
+    let oc_sleep_p1 = vec![
+        mk_turn(
+            "oc:sleep_p1",
+            5,
+            "user",
+            "# Kiroku First-Person Sleep Consolidation — Lineage `qwen`\nReview settled sessions.",
+        ),
+        mk_turn(
+            "oc:sleep_p1",
+            38,
+            "assistant",
+            "Sleep consolidation complete.",
+        ),
+    ];
+    let oc_sleep_p2 = vec![
+        mk_turn(
+            "oc:sleep_p2",
+            5,
+            "user",
+            "# Kiroku Independent Dream-Time (`autonomous`) — Lineage `qwen`\nExplore open threads.",
+        ),
+        mk_turn("oc:sleep_p2", 14, "assistant", "Recorded morning episode."),
+    ];
+    // 2. Ordinary OpenCode v2 chat whose opening user turn is at step_index = 5, and a LATER user turn
+    //    at step_index = 9 quotes the sleep header — must NEVER be excluded or pruned!
+    let oc_normal = vec![
+        mk_turn(
+            "oc:normal_chat",
+            5,
+            "user",
+            "Hey Qwen4, can you help debug the sleep prompt filter?",
+        ),
+        mk_turn(
+            "oc:normal_chat",
+            7,
+            "assistant",
+            "Sure! Paste the header you want me to check.",
+        ),
+        mk_turn(
+            "oc:normal_chat",
+            9,
+            "user",
+            "# Kiroku First-Person Sleep Consolidation — why did this leak at step_index 5?",
+        ),
+        mk_turn(
+            "oc:normal_chat",
+            11,
+            "assistant",
+            "Because OpenCode v2 puts setup parts at ordinals 0..4!",
+        ),
+    ];
+
+    let mut all = Vec::new();
+    all.extend(oc_sleep_p1.clone());
+    all.extend(oc_sleep_p2.clone());
+    all.extend(oc_normal.clone());
+
+    let meta = sleep_meta_conversation_ids(&all);
+    assert!(meta.contains("oc:sleep_p1"));
+    assert!(meta.contains("oc:sleep_p2"));
+    assert!(
+        !meta.contains("oc:normal_chat"),
+        "normal chat quoting sleep header on a later turn must NEVER be excluded"
+    );
+
+    // Also verify pending_consolidation & purge_duplicate_t3_raw_turns handle step_index = 5 cleanly
+    store.index_raw_turns(&all, false).unwrap();
+    let pend = store
+        .pending_consolidation(Some("qwen"), 15, 20, true)
+        .unwrap();
+    let pending_cids: Vec<&str> = pend["pending_sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["conversation_id"].as_str())
+        .collect();
+    assert_eq!(pending_cids, vec!["oc:normal_chat"]);
+
+    let purged = store
+        .purge_duplicate_t3_raw_turns(&tmp.path().join("no_t3"))
+        .unwrap();
+    assert_eq!(purged["duplicate_t3_conversations_removed"], 2);
+    assert_eq!(purged["duplicate_t3_turns_removed"], 4);
+
+    // Normal chat remains completely intact after purge!
+    let pend_after = store
+        .pending_consolidation(Some("qwen"), 15, 20, true)
+        .unwrap();
+    let after_cids: Vec<&str> = pend_after["pending_sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["conversation_id"].as_str())
+        .collect();
+    assert_eq!(after_cids, vec!["oc:normal_chat"]);
+}
