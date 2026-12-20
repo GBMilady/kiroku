@@ -1,5 +1,7 @@
 //! Local embedding backends:
-//! - `OnnxBgeEmbedder`: native zero-cloud ONNX `bge-small-en-v1.5` (`ort` + `tokenizers`) with graceful FTS-only degradation
+//! - `OnnxEmbedder` (alias `OnnxBgeEmbedder`): native zero-cloud ONNX embedder (`ort` + `tokenizers`)
+//!   supporting Kiroku's curated MIT/Apache-2.0 model catalog (`fast`, `balanced`, `multilingual`, `heavy`)
+//!   with pinned SHA-256 verification, MRL truncation, length-sorted micro-batches, and graceful FTS-only degradation
 //! - `HttpOpenAiEmbedder`: optional local OpenAI-compatible HTTP endpoint (`llama-server`, Ollama, LM Studio)
 //! - `HashEmbedder`: deterministic zero-dependency SHA-256 n-gram embedder (for unit tests)
 //!
@@ -26,6 +28,11 @@ use crate::config::ChronicleConfig;
 
 /// Retrieval instruction the English BGE v1.5 models expect on queries (never on documents).
 pub const BGE_EN_QUERY_PREFIX: &str = "Represent this sentence for searching relevant passages: ";
+/// Query prefix expected by Snowflake Arctic Embed v2.0 models (never on documents).
+pub const ARCTIC_QUERY_PREFIX: &str = "query: ";
+/// Retrieval prefixes expected by Google EmbeddingGemma models (via HTTP / BYO ONNX).
+pub const EMBEDDINGGEMMA_QUERY_PREFIX: &str = "task: search result | query: ";
+pub const EMBEDDINGGEMMA_DOC_PREFIX: &str = "title: none | text: ";
 /// Default chunk window for every backend. It fits the built-in 512-token ONNX model, and larger
 /// windows dilute matches on long-context HTTP models too (bge-m3 needle cosine: 0.588 at 600
 /// chars, 0.565 at 1500, 0.522 at 4000).
@@ -72,26 +79,57 @@ pub fn embed_error_kind(err: &anyhow::Error) -> Option<EmbedErrorKind> {
     err.downcast_ref::<EmbedError>().map(|e| e.kind)
 }
 
-/// Built-in query prefix for a model name when `[embedder] query_prefix` is unset: only the
-/// English BGE models (`bge-{small,base,large}-en`, v1 and v1.5) get the BGE instruction.
-/// `bge-m3` and every other model get none.
+/// Built-in query prefix for a model name when `[embedder] query_prefix` is unset.
+/// - English BGE (`bge-{small,base,large}-en*`): BGE retrieval instruction
+/// - Snowflake Arctic Embed (`snowflake-arctic-embed*`): `"query: "`
+/// - EmbeddingGemma (`embeddinggemma*`): `"task: search result | query: "`
+/// - `bge-m3`, `nomic-embed-text`, and every other model: `None` (set explicitly in config if desired).
 pub fn default_query_prefix(model_name: &str) -> Option<&'static str> {
     let m = model_name.to_ascii_lowercase();
-    ["bge-small-en", "bge-base-en", "bge-large-en"]
+    if ["bge-small-en", "bge-base-en", "bge-large-en"]
         .iter()
         .any(|p| m.contains(p))
-        .then_some(BGE_EN_QUERY_PREFIX)
+    {
+        Some(BGE_EN_QUERY_PREFIX)
+    } else if m.contains("snowflake-arctic-embed") || m == "multilingual" {
+        Some(ARCTIC_QUERY_PREFIX)
+    } else if m.contains("embeddinggemma") {
+        Some(EMBEDDINGGEMMA_QUERY_PREFIX)
+    } else {
+        None
+    }
+}
+
+/// Built-in document prefix for a model name when `[embedder] doc_prefix` is unset.
+pub fn default_doc_prefix(model_name: &str) -> Option<&'static str> {
+    let m = model_name.to_ascii_lowercase();
+    if m.contains("embeddinggemma") {
+        Some(EMBEDDINGGEMMA_DOC_PREFIX)
+    } else {
+        None
+    }
 }
 
 /// Built-in semantic-search cosine floor for a model when `[embedder] min_similarity` is unset.
-/// Cosine scales are model-specific: English BGE (`bge-{small,base,large}-en*`) scores relevant
-/// text high, so it keeps 0.62; the `hash-*` test embedder uses 0.05; every other model gets 0.30
-/// (bge-m3 scores correct matches around 0.43-0.59).
+/// Cosine scales are model-specific (empirically calibrated on real multi-lineage Kiroku workloads):
+/// - `hash-*`: `0.05`
+/// - `bge-small-en*` / `bge-large-en*`: `0.62`
+/// - `bge-base-en*`: `0.58` (wider pos/neg separation than `bge-small`)
+/// - `snowflake-arctic-embed*`: `0.32` (preserves both English & CJK cross-lingual hits)
+/// - `embeddinggemma*`: `0.38`
+/// - `bge-m3` and every other model: `0.30`
 pub fn default_min_similarity(model_name: &str) -> f32 {
-    if model_name.starts_with("hash-") {
+    let m = model_name.to_ascii_lowercase();
+    if m.starts_with("hash-") {
         0.05
-    } else if default_query_prefix(model_name).is_some() {
+    } else if m.contains("bge-base-en") || m == "balanced" {
+        0.58
+    } else if m.contains("bge-small-en") || m.contains("bge-large-en") || m == "fast" {
         0.62
+    } else if m.contains("snowflake-arctic-embed") || m == "multilingual" {
+        0.32
+    } else if m.contains("embeddinggemma") {
+        0.38
     } else {
         0.30
     }
@@ -115,13 +153,15 @@ pub struct EmbedPrefixes {
 }
 
 impl EmbedPrefixes {
-    /// Explicit values win (an explicit `""` disables); otherwise `default_query_prefix` and no doc prefix.
+    /// Explicit values win (an explicit `""` disables); otherwise model defaults apply.
     pub fn resolve(model_name: &str, query: Option<&str>, doc: Option<&str>) -> Self {
         Self {
             query: query
                 .map(str::to_string)
                 .unwrap_or_else(|| default_query_prefix(model_name).unwrap_or("").to_string()),
-            doc: doc.map(str::to_string).unwrap_or_default(),
+            doc: doc
+                .map(str::to_string)
+                .unwrap_or_else(|| default_doc_prefix(model_name).unwrap_or("").to_string()),
         }
     }
 
@@ -262,28 +302,381 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Built-in pinned SHA-256 digests for default `Qdrant/bge-small-en-v1.5-onnx-Q` model files
+/// Pooling strategy applied to an ONNX transformer's output hidden states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolingMode {
+    /// Use token 0 (`[CLS]` / `<s>`) hidden state.
+    Cls,
+    /// Attention-mask weighted mean across all non-pad tokens.
+    Mean,
+    /// Attention-mask weighted mean followed by LayerNorm before MRL slicing & L2 normalization.
+    MeanLayerNorm,
+}
+
+/// One supply-chain-pinned asset belonging to a built-in ONNX embedding preset.
+#[derive(Debug, Clone, Copy)]
+pub struct OnnxModelFile {
+    /// Relative path inside the HuggingFace repository (`resolve/main/<remote_path>`).
+    pub remote_path: &'static str,
+    /// Flat filename saved under `<data_dir>/models/<dir_slug>/<local_name>`.
+    pub local_name: &'static str,
+    /// Pinned lowercase hex SHA-256 digest.
+    pub sha256: &'static str,
+}
+
+/// Built-in, ungated, MIT/Apache-2.0 ONNX embedding model specification.
+#[derive(Debug, Clone, Copy)]
+pub struct OnnxModelSpec {
+    /// Short preset tier name (`fast`, `balanced`, `multilingual`, `heavy`).
+    pub preset: &'static str,
+    /// Canonical model ID stored in SQLite `embeddings.model` & `config.toml`.
+    pub model_id: &'static str,
+    /// HuggingFace repository hosting the ungated quantized ONNX export.
+    pub hf_repo: &'static str,
+    /// Subdirectory under `<data_dir>/models/` (and `-full` release archives).
+    pub dir_slug: &'static str,
+    /// Local ONNX model filename inside `dir_slug`.
+    pub onnx_local_name: &'static str,
+    /// Upstream license identifier (all built-in presets are MIT or Apache-2.0).
+    pub license: &'static str,
+    /// Native output hidden dimension of the transformer.
+    pub native_dims: usize,
+    /// Recommended default output dimension (may use Matryoshka truncation, e.g. 256D for Arctic v2).
+    pub default_dims: usize,
+    /// Valid Matryoshka truncation dimensions (including `native_dims`).
+    pub supported_mrl_dims: &'static [usize],
+    /// Pooling strategy before optional MRL slicing & L2 normalization.
+    pub pooling: PoolingMode,
+    /// Tokenizer padding token ID (`0` for BERT `[PAD]`, `1` for XLM-R/Arctic `<pad>`).
+    pub pad_id: u32,
+    /// Tokenizer padding token string.
+    pub pad_token: &'static str,
+    /// Maximum context tokens supported by the underlying transformer.
+    pub model_max_pos: usize,
+    /// Default micro-batch size for CPU ONNX inference (balances speed vs attention scratchpad RSS).
+    pub micro_batch_size: usize,
+    /// Empirically calibrated default cosine threshold.
+    pub min_similarity: f32,
+    /// Approximate on-disk download size in MB.
+    pub approx_disk_mb: u32,
+    /// Approximate daemon peak RSS in MB at `t=2`, `max_length=512`.
+    pub approx_daemon_rss_mb: u32,
+    /// One-line human summary for hardware-probe recommendations.
+    pub summary: &'static str,
+    /// All pinned files downloaded by `kiroku init`.
+    pub files: &'static [OnnxModelFile],
+}
+
+impl OnnxModelSpec {
+    pub fn hf_file_url(&self, remote_path: &str) -> String {
+        format!(
+            "https://huggingface.co/{}/resolve/main/{remote_path}",
+            self.hf_repo
+        )
+    }
+
+    pub fn file_sha256(&self, local_name: &str) -> Option<&'static str> {
+        self.files
+            .iter()
+            .find(|f| f.local_name == local_name)
+            .map(|f| f.sha256)
+    }
+
+    pub fn onnx_sha256(&self) -> &'static str {
+        self.file_sha256(self.onnx_local_name).unwrap_or("")
+    }
+
+    pub fn tokenizer_sha256(&self) -> &'static str {
+        self.file_sha256("tokenizer.json").unwrap_or("")
+    }
+
+    /// Resolve effective output dims (clamped to `1..=native_dims`, preferring `default_dims` when unset).
+    pub fn resolve_dims(&self, configured: Option<usize>) -> usize {
+        match configured {
+            Some(d) if d > 0 && d <= self.native_dims => d,
+            _ => self.default_dims,
+        }
+    }
+
+    /// Effective token truncation cap tied to `chunk_chars` to prevent O(L^2) CPU attention RSS spikes.
+    pub fn effective_max_length(&self, chunk_chars: usize) -> usize {
+        let needed = if chunk_chars <= DEFAULT_CHUNK_CHARS {
+            512
+        } else {
+            chunk_chars.div_ceil(2).max(512)
+        };
+        needed.min(self.model_max_pos)
+    }
+}
+
+const FAST_BGE_SMALL_FILES: &[OnnxModelFile] = &[
+    OnnxModelFile {
+        remote_path: "model_optimized.onnx",
+        local_name: "model_optimized.onnx",
+        sha256: "51f1bd0addd6e859e42c2c8021a5e5461385bb676a649f4b269aa445449f2431",
+    },
+    OnnxModelFile {
+        remote_path: "tokenizer.json",
+        local_name: "tokenizer.json",
+        sha256: "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66",
+    },
+    OnnxModelFile {
+        remote_path: "config.json",
+        local_name: "config.json",
+        sha256: "13582bcf2effc85b7bf3d3f5532e686bc1c9ce86bb009d10f0ec33cbe92299dd",
+    },
+    OnnxModelFile {
+        remote_path: "special_tokens_map.json",
+        local_name: "special_tokens_map.json",
+        sha256: "5d5b662e421ea9fac075174bb0688ee0d9431699900b90662acd44b2a350503a",
+    },
+    OnnxModelFile {
+        remote_path: "tokenizer_config.json",
+        local_name: "tokenizer_config.json",
+        sha256: "0b29c7bfc889e53b36d9dd3e686dd4300f6525110eaa98c76a5dafceb2029f53",
+    },
+];
+
+const BALANCED_BGE_BASE_FILES: &[OnnxModelFile] = &[
+    OnnxModelFile {
+        remote_path: "onnx/model_int8.onnx",
+        local_name: "model_int8.onnx",
+        sha256: "b83dfe249580ff1c2d0dcebe61ee565b1f6dcd5c2469632773d4508b9efd0889",
+    },
+    OnnxModelFile {
+        remote_path: "tokenizer.json",
+        local_name: "tokenizer.json",
+        sha256: "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66",
+    },
+    OnnxModelFile {
+        remote_path: "config.json",
+        local_name: "config.json",
+        sha256: "d83c21fa7366994560727112ef0a31d8a2ec1c280c2a3e66326fdb877f64c91e",
+    },
+    OnnxModelFile {
+        remote_path: "special_tokens_map.json",
+        local_name: "special_tokens_map.json",
+        sha256: "b6d346be366a7d1d48332dbc9fdf3bf8960b5d879522b7799ddba59e76237ee3",
+    },
+    OnnxModelFile {
+        remote_path: "tokenizer_config.json",
+        local_name: "tokenizer_config.json",
+        sha256: "9261e7d79b44c8195c1cada2b453e55b00aeb81e907a6664974b4d7776172ab3",
+    },
+];
+
+const MULTILINGUAL_ARCTIC_V2_FILES: &[OnnxModelFile] = &[
+    OnnxModelFile {
+        remote_path: "onnx/model_int8.onnx",
+        local_name: "model_int8.onnx",
+        sha256: "03d923bb1850ebdccb068e2f3abd8aa43fe81c50d07d037ef103fe3d0fb78e3b",
+    },
+    OnnxModelFile {
+        remote_path: "tokenizer.json",
+        local_name: "tokenizer.json",
+        sha256: "f1cc44ad7faaeec47241864835473fd5403f2da94673f3f764a77ebcb0a803ec",
+    },
+    OnnxModelFile {
+        remote_path: "config.json",
+        local_name: "config.json",
+        sha256: "2e0b386e7a826903b06c301f8d4dde2ac6279f7ccd3ea11f3911019a1ee0bc05",
+    },
+    OnnxModelFile {
+        remote_path: "special_tokens_map.json",
+        local_name: "special_tokens_map.json",
+        sha256: "8c785abebea9ae3257b61681b4e6fd8365ceafde980c21970d001e834cf10835",
+    },
+    OnnxModelFile {
+        remote_path: "tokenizer_config.json",
+        local_name: "tokenizer_config.json",
+        sha256: "6f00514620aff01ba8b7291b2394e98daca5be264cb743805232d9ae27494b2a",
+    },
+];
+
+const HEAVY_BGE_M3_FILES: &[OnnxModelFile] = &[
+    OnnxModelFile {
+        remote_path: "onnx/model_int8.onnx",
+        local_name: "model_int8.onnx",
+        sha256: "a206e10e995aa2a833924bcd725ba5dd6c3425cd34bac3cf2b5677cd2a1c51d6",
+    },
+    OnnxModelFile {
+        remote_path: "tokenizer.json",
+        local_name: "tokenizer.json",
+        sha256: "6710678b12670bc442b99edc952c4d996ae309a7020c1fa0096dd245c2faf790",
+    },
+    OnnxModelFile {
+        remote_path: "config.json",
+        local_name: "config.json",
+        sha256: "734a79bf12d388c1467a4e3ab625f45de7f6906cffcfb93a1eca1787504bed95",
+    },
+    OnnxModelFile {
+        remote_path: "special_tokens_map.json",
+        local_name: "special_tokens_map.json",
+        sha256: "8c785abebea9ae3257b61681b4e6fd8365ceafde980c21970d001e834cf10835",
+    },
+    OnnxModelFile {
+        remote_path: "tokenizer_config.json",
+        local_name: "tokenizer_config.json",
+        sha256: "7e4c1cc848840aeccdd763458c18dd525eb0f795c992e00ebe9c28554e7db2d4",
+    },
+];
+
+/// Curated catalog of ungated, MIT/Apache-2.0 local ONNX embedding tiers.
+pub const ONNX_CATALOG: &[OnnxModelSpec] = &[
+    OnnxModelSpec {
+        preset: "balanced",
+        model_id: "BAAI/bge-base-en-v1.5",
+        hf_repo: "Xenova/bge-base-en-v1.5",
+        dir_slug: "bge-base-en-v1.5-onnx-int8",
+        onnx_local_name: "model_int8.onnx",
+        license: "MIT",
+        native_dims: 768,
+        default_dims: 768,
+        supported_mrl_dims: &[768],
+        pooling: PoolingMode::Cls,
+        pad_id: 0,
+        pad_token: "[PAD]",
+        model_max_pos: 512,
+        micro_batch_size: 4,
+        min_similarity: 0.58,
+        approx_disk_mb: 110,
+        approx_daemon_rss_mb: 420,
+        summary: "Default English tier: #1 EN/fuzzy recall, lower RAM & faster queries than bge-small",
+        files: BALANCED_BGE_BASE_FILES,
+    },
+    OnnxModelSpec {
+        preset: "fast",
+        model_id: "BAAI/bge-small-en-v1.5",
+        hf_repo: "Qdrant/bge-small-en-v1.5-onnx-Q",
+        dir_slug: "bge-small-en-v1.5-onnx-Q",
+        onnx_local_name: "model_optimized.onnx",
+        license: "MIT",
+        native_dims: 384,
+        default_dims: 384,
+        supported_mrl_dims: &[384],
+        pooling: PoolingMode::Cls,
+        pad_id: 0,
+        pad_token: "[PAD]",
+        model_max_pos: 512,
+        micro_batch_size: 8,
+        min_similarity: 0.62,
+        approx_disk_mb: 67,
+        approx_daemon_rss_mb: 450,
+        summary: "Smallest disk download (67 MB, 384D) & legacy v1.3 fallback for constrained/headless machines",
+        files: FAST_BGE_SMALL_FILES,
+    },
+    OnnxModelSpec {
+        preset: "multilingual",
+        model_id: "Snowflake/snowflake-arctic-embed-m-v2.0",
+        hf_repo: "Snowflake/snowflake-arctic-embed-m-v2.0",
+        dir_slug: "snowflake-arctic-embed-m-v2.0-onnx-int8",
+        onnx_local_name: "model_int8.onnx",
+        license: "Apache-2.0",
+        native_dims: 768,
+        default_dims: 256,
+        supported_mrl_dims: &[256, 768],
+        pooling: PoolingMode::Cls,
+        pad_id: 1,
+        pad_token: "<pad>",
+        model_max_pos: 8192,
+        micro_batch_size: 4,
+        min_similarity: 0.32,
+        approx_disk_mb: 328,
+        approx_daemon_rss_mb: 1025,
+        summary: "Multilingual/CJK tier: MRL 256D default (tiny 6.5 MB/25K int8 slab), strong EN+JA cross-lingual",
+        files: MULTILINGUAL_ARCTIC_V2_FILES,
+    },
+    OnnxModelSpec {
+        preset: "heavy",
+        model_id: "BAAI/bge-m3",
+        hf_repo: "Xenova/bge-m3",
+        dir_slug: "bge-m3-onnx-int8",
+        onnx_local_name: "model_int8.onnx",
+        license: "MIT",
+        native_dims: 1024,
+        default_dims: 1024,
+        supported_mrl_dims: &[1024],
+        pooling: PoolingMode::Cls,
+        pad_id: 1,
+        pad_token: "<pad>",
+        model_max_pos: 8192,
+        micro_batch_size: 2,
+        min_similarity: 0.30,
+        approx_disk_mb: 586,
+        approx_daemon_rss_mb: 2800,
+        summary: "Heavyweight 100+ language 1024D tier for >=32 GB free-RAM workstations (prefer HTTP/GPU when available)",
+        files: HEAVY_BGE_M3_FILES,
+    },
+];
+
+/// Default ONNX catalog preset (`balanced` = `BAAI/bge-base-en-v1.5`).
+pub fn default_onnx_spec() -> &'static OnnxModelSpec {
+    &ONNX_CATALOG[0]
+}
+
+/// Legacy v1.3 ONNX catalog preset (`fast` = `BAAI/bge-small-en-v1.5`).
+pub fn legacy_fast_onnx_spec() -> &'static OnnxModelSpec {
+    &ONNX_CATALOG[1]
+}
+
+/// Look up a built-in ONNX model spec by preset alias, canonical model ID, HF repo, or dir slug.
+pub fn lookup_onnx_model(name: &str) -> Option<&'static OnnxModelSpec> {
+    let q = name.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return None;
+    }
+    match q.as_str() {
+        "balanced" | "base" | "bge-base" | "bge-base-en" | "bge-base-en-v1.5" => {
+            return Some(&ONNX_CATALOG[0]);
+        }
+        "fast" | "light" | "small" | "bge-small" | "bge-small-en" | "bge-small-en-v1.5" => {
+            return Some(&ONNX_CATALOG[1]);
+        }
+        "multilingual" | "multi" | "arctic" | "arctic-m-v2" | "snowflake-arctic-embed-m-v2.0" => {
+            return Some(&ONNX_CATALOG[2]);
+        }
+        "heavy" | "m3" | "bge-m3" => {
+            return Some(&ONNX_CATALOG[3]);
+        }
+        _ => {}
+    }
+    ONNX_CATALOG.iter().find(|s| {
+        s.preset.eq_ignore_ascii_case(&q)
+            || s.model_id.eq_ignore_ascii_case(&q)
+            || s.hf_repo.eq_ignore_ascii_case(&q)
+            || s.dir_slug.eq_ignore_ascii_case(&q)
+    })
+}
+
+/// Resolve the active ONNX model spec for `config` (honoring legacy `bge-small-en-v1.5-onnx-Q`
+/// fallback when `config.models_dir()` resolves to that legacy directory).
+pub fn resolve_onnx_spec(config: &ChronicleConfig) -> &'static OnnxModelSpec {
+    let mdir = config.models_dir();
+    if let Some(dir_name) = mdir.file_name().and_then(|s| s.to_str())
+        && let Some(by_dir) = ONNX_CATALOG
+            .iter()
+            .find(|s| s.dir_slug.eq_ignore_ascii_case(dir_name))
+    {
+        return by_dir;
+    }
+    lookup_onnx_model(&config.embedding_model).unwrap_or_else(default_onnx_spec)
+}
+
+/// Recommended intra-op thread count for explicit bulk CLI backfill (`embed-missing`, `backfill-prepare`).
+pub fn bulk_embed_threads() -> usize {
+    let ncpu = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    (ncpu / 2).clamp(2, 4)
+}
+
+/// Built-in pinned SHA-256 digests for legacy `Qdrant/bge-small-en-v1.5-onnx-Q` model files
 /// and official Microsoft ONNX Runtime `v1.20.1` archives & shared libraries.
 pub const DEFAULT_BGE_MODEL_SHA256: &str =
     "51f1bd0addd6e859e42c2c8021a5e5461385bb676a649f4b269aa445449f2431";
 
 pub fn default_bge_file_sha256(filename: &str) -> Option<&'static str> {
-    match filename {
-        "model_optimized.onnx" => {
-            Some("51f1bd0addd6e859e42c2c8021a5e5461385bb676a649f4b269aa445449f2431")
-        }
-        "tokenizer.json" => {
-            Some("d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66")
-        }
-        "config.json" => Some("13582bcf2effc85b7bf3d3f5532e686bc1c9ce86bb009d10f0ec33cbe92299dd"),
-        "special_tokens_map.json" => {
-            Some("5d5b662e421ea9fac075174bb0688ee0d9431699900b90662acd44b2a350503a")
-        }
-        "tokenizer_config.json" => {
-            Some("0b29c7bfc889e53b36d9dd3e686dd4300f6525110eaa98c76a5dafceb2029f53")
-        }
-        _ => None,
-    }
+    legacy_fast_onnx_spec().file_sha256(filename)
 }
 
 /// Official SHA-256 of the downloaded ONNX Runtime `v1.20.1` release archive per platform slug.
@@ -324,38 +717,56 @@ pub fn current_platform_ort_slug() -> Option<&'static str> {
     }
 }
 
+/// Locate the ONNX model file inside `model_dir` for the active spec (falling back across
+/// known filenames `model_int8.onnx` / `model_optimized.onnx` / `model.onnx` for custom installs).
+pub fn resolve_onnx_model_path(model_dir: &Path, spec: Option<&OnnxModelSpec>) -> PathBuf {
+    if let Some(s) = spec {
+        let p = model_dir.join(s.onnx_local_name);
+        if p.is_file() {
+            return p;
+        }
+    }
+    for cand in ["model_int8.onnx", "model_optimized.onnx", "model.onnx"] {
+        let p = model_dir.join(cand);
+        if p.is_file() {
+            return p;
+        }
+    }
+    model_dir.join(spec.map_or("model_int8.onnx", |s| s.onnx_local_name))
+}
+
 /// Verify pinned checksums of the ONNX model, tokenizer, and ONNX Runtime library before `dlopen`/load.
 /// Enforces explicit `[embedder] model_sha256` / `ort_sha256` when configured; otherwise enforces
-/// Kiroku's built-in SHA-256 pins for the default BGE-small model (`model_optimized.onnx` +
-/// `tokenizer.json`) and ORT `v1.20.1` library unless `KIROKU_ALLOW_UNVERIFIED_ONNX=1` is set.
+/// Kiroku's built-in SHA-256 pins for any catalog ONNX preset (`balanced`, `fast`, `multilingual`,
+/// `heavy`) and ORT `v1.20.1` library unless `KIROKU_ALLOW_UNVERIFIED_ONNX=1` is set.
 pub fn verify_onnx_checksums(config: &ChronicleConfig) -> Result<()> {
     let model_dir = config.models_dir();
-    let uses_default_bge_dir = model_dir
+    let matched_spec = model_dir
         .file_name()
         .and_then(|s| s.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("bge-small-en-v1.5-onnx-Q"));
-    let is_default_bge = uses_default_bge_dir
-        || config
-            .embedding_model
-            .eq_ignore_ascii_case(crate::config::DEFAULT_EMBEDDING_MODEL);
+        .and_then(|n| {
+            ONNX_CATALOG
+                .iter()
+                .find(|s| s.dir_slug.eq_ignore_ascii_case(n))
+        })
+        .or_else(|| lookup_onnx_model(&config.embedding_model));
 
-    let default_model_pin = if !config.allow_unverified_onnx && is_default_bge {
-        Some(DEFAULT_BGE_MODEL_SHA256)
-    } else {
-        None
-    };
-    // Verify tokenizer.json when using the default BGE directory without an explicit custom model pin.
     let explicit_model_pin = config
         .embedding_model_sha256
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let default_tokenizer_pin =
-        if !config.allow_unverified_onnx && is_default_bge && explicit_model_pin.is_none() {
-            default_bge_file_sha256("tokenizer.json")
-        } else {
-            None
-        };
+
+    let default_model_pin = if !config.allow_unverified_onnx {
+        matched_spec.map(|s| s.onnx_sha256())
+    } else {
+        None
+    };
+    let default_tokenizer_pin = if !config.allow_unverified_onnx && explicit_model_pin.is_none() {
+        matched_spec.map(|s| s.tokenizer_sha256())
+    } else {
+        None
+    };
     let default_ort_pin = if !config.allow_unverified_onnx {
         current_platform_ort_slug().and_then(default_ort_lib_sha256)
     } else {
@@ -370,12 +781,9 @@ pub fn verify_onnx_checksums(config: &ChronicleConfig) -> Result<()> {
         .filter(|s| !s.is_empty())
         .or(default_ort_pin);
 
+    let model_path = resolve_onnx_model_path(&model_dir, matched_spec);
     let checks = [
-        (
-            "model_sha256",
-            model_expected,
-            model_dir.join("model_optimized.onnx"),
-        ),
+        ("model_sha256", model_expected, model_path),
         (
             "tokenizer_sha256",
             default_tokenizer_pin,
@@ -790,29 +1198,73 @@ impl Embedder for HttpOpenAiEmbedder {
     }
 }
 
-/// Native ONNX BGE-small-en-v1.5 embedder with lazy session load & CLS pooling.
-pub struct OnnxBgeEmbedder {
+/// Native ONNX embedder supporting Kiroku's curated model catalog (`fast`, `balanced`,
+/// `multilingual`, `heavy`) with lazy session load, dynamic input binding (`token_type_ids`
+/// omitted for XLM-R/Arctic), pooling + MRL truncation, length-sorted micro-batching, and
+/// RAM-guarded sequence truncation.
+pub struct OnnxEmbedder {
     model_name: String,
     model_dir: PathBuf,
+    onnx_filename: String,
     dylib_path: PathBuf,
     dims: usize,
+    pooling: PoolingMode,
+    pad_id: u32,
+    pad_token: String,
+    max_length: usize,
+    micro_batch_size: usize,
+    intra_threads: usize,
     prefixes: EmbedPrefixes,
     inner: OnceLock<Result<Mutex<OnnxInner>, String>>,
 }
 
+/// Backwards-compatible alias for [`OnnxEmbedder`].
+pub type OnnxBgeEmbedder = OnnxEmbedder;
+
 struct OnnxInner {
     session: Session,
     tokenizer: Tokenizer,
+    has_token_type_ids: bool,
 }
 
-impl OnnxBgeEmbedder {
+impl OnnxEmbedder {
     pub fn new(model_name: String, model_dir: PathBuf, dylib_path: PathBuf) -> Self {
-        let prefixes = EmbedPrefixes::resolve(&model_name, None, None);
-        Self {
+        let spec = lookup_onnx_model(&model_name).unwrap_or_else(legacy_fast_onnx_spec);
+        Self::from_spec(
             model_name,
             model_dir,
             dylib_path,
-            dims: 384,
+            spec,
+            None,
+            DEFAULT_CHUNK_CHARS,
+            2,
+        )
+    }
+
+    pub fn from_spec(
+        model_name: String,
+        model_dir: PathBuf,
+        dylib_path: PathBuf,
+        spec: &'static OnnxModelSpec,
+        configured_dims: Option<usize>,
+        chunk_chars: usize,
+        intra_threads: usize,
+    ) -> Self {
+        let prefixes = EmbedPrefixes::resolve(&model_name, None, None);
+        let dims = spec.resolve_dims(configured_dims);
+        let max_length = spec.effective_max_length(chunk_chars);
+        Self {
+            model_name,
+            model_dir,
+            onnx_filename: spec.onnx_local_name.to_string(),
+            dylib_path,
+            dims,
+            pooling: spec.pooling,
+            pad_id: spec.pad_id,
+            pad_token: spec.pad_token.to_string(),
+            max_length,
+            micro_batch_size: spec.micro_batch_size.max(1),
+            intra_threads: intra_threads.clamp(1, 16),
             prefixes,
             inner: OnceLock::new(),
         }
@@ -823,17 +1275,32 @@ impl OnnxBgeEmbedder {
         self
     }
 
-    pub fn assets_present(model_dir: &PathBuf, dylib_path: &PathBuf) -> bool {
-        model_dir.join("model_optimized.onnx").is_file()
-            && model_dir.join("tokenizer.json").is_file()
-            && dylib_path.is_file()
+    pub fn assets_present_for_spec(
+        model_dir: &Path,
+        dylib_path: &Path,
+        spec: Option<&OnnxModelSpec>,
+    ) -> bool {
+        let onnx_path = resolve_onnx_model_path(model_dir, spec);
+        onnx_path.is_file() && model_dir.join("tokenizer.json").is_file() && dylib_path.is_file()
+    }
+
+    pub fn assets_present(model_dir: &Path, dylib_path: &Path) -> bool {
+        Self::assets_present_for_spec(model_dir, dylib_path, None)
     }
 
     fn get_or_init(&self) -> Result<&Mutex<OnnxInner>> {
         let res = self.inner.get_or_init(|| {
-            Self::init_inner(&self.model_dir, &self.dylib_path)
-                .map(Mutex::new)
-                .map_err(|e| format!("{e:#}"))
+            Self::init_inner(
+                &self.model_dir,
+                &self.onnx_filename,
+                &self.dylib_path,
+                self.pad_id,
+                &self.pad_token,
+                self.max_length,
+                self.intra_threads,
+            )
+            .map(Mutex::new)
+            .map_err(|e| format!("{e:#}"))
         });
         match res {
             Ok(m) => Ok(m),
@@ -841,7 +1308,15 @@ impl OnnxBgeEmbedder {
         }
     }
 
-    fn init_inner(model_dir: &PathBuf, dylib_path: &PathBuf) -> Result<OnnxInner> {
+    fn init_inner(
+        model_dir: &Path,
+        onnx_filename: &str,
+        dylib_path: &Path,
+        pad_id: u32,
+        pad_token: &str,
+        max_length: usize,
+        intra_threads: usize,
+    ) -> Result<OnnxInner> {
         static ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
         let ort_res = ORT_ENV.get_or_init(|| {
             if !dylib_path.exists() {
@@ -861,7 +1336,10 @@ impl OnnxBgeEmbedder {
             Err(msg) => return Err(anyhow!("{msg}")),
         };
 
-        let onnx_path = model_dir.join("model_optimized.onnx");
+        let mut onnx_path = model_dir.join(onnx_filename);
+        if !onnx_path.exists() {
+            onnx_path = resolve_onnx_model_path(model_dir, None);
+        }
         let tok_path = model_dir.join("tokenizer.json");
         if !onnx_path.exists() {
             return Err(anyhow!(
@@ -878,7 +1356,7 @@ impl OnnxBgeEmbedder {
 
         let session = Session::builder(env)
             .map_err(|e| anyhow!("Session::builder: {e}"))?
-            .with_intra_threads(2)
+            .with_intra_threads(intra_threads)
             .map_err(|e| anyhow!("with_intra_threads: {e}"))?
             .with_inter_threads(1)
             .map_err(|e| anyhow!("with_inter_threads: {e}"))?
@@ -887,18 +1365,105 @@ impl OnnxBgeEmbedder {
             .commit_from_file(&onnx_path)
             .map_err(|e| anyhow!("load ONNX model {}: {e}", onnx_path.display()))?;
 
+        let has_token_type_ids = session
+            .inputs()
+            .iter()
+            .any(|inp| inp.name() == "token_type_ids");
+
         let mut tokenizer = Tokenizer::from_file(&tok_path)
             .map_err(|e| anyhow!("load tokenizer {}: {e}", tok_path.display()))?;
         let _ = tokenizer.with_truncation(Some(TruncationParams {
-            max_length: 512,
+            max_length,
             ..Default::default()
         }));
         tokenizer.with_padding(Some(PaddingParams {
             strategy: PaddingStrategy::BatchLongest,
+            pad_id,
+            pad_token: pad_token.to_string(),
             ..Default::default()
         }));
 
-        Ok(OnnxInner { session, tokenizer })
+        Ok(OnnxInner {
+            session,
+            tokenizer,
+            has_token_type_ids,
+        })
+    }
+
+    fn pool_and_normalize(
+        &self,
+        out_data: &[f32],
+        out_shape: &[i64],
+        attention_mask: &[i64],
+        batch_size: usize,
+        seq_len: usize,
+    ) -> Vec<Vec<f32>> {
+        let hidden = if out_shape.len() == 3 {
+            out_shape[2] as usize
+        } else if out_shape.len() == 2 {
+            out_shape[1] as usize
+        } else {
+            self.dims
+        };
+        let is_2d = out_shape.len() == 2;
+        let out_dims = self.dims.min(hidden);
+        let mut batch_vecs = Vec::with_capacity(batch_size);
+
+        for b in 0..batch_size {
+            let mut raw = vec![0.0f32; hidden];
+            if is_2d {
+                let base = b * hidden;
+                raw.copy_from_slice(&out_data[base..base + hidden]);
+            } else {
+                let stride = seq_len * hidden;
+                let base = b * stride;
+                match self.pooling {
+                    PoolingMode::Cls => {
+                        raw.copy_from_slice(&out_data[base..base + hidden]);
+                    }
+                    PoolingMode::Mean | PoolingMode::MeanLayerNorm => {
+                        let mask_base = b * seq_len;
+                        let mut count = 0.0f32;
+                        for t in 0..seq_len {
+                            if attention_mask[mask_base + t] != 0 {
+                                let tok_slice =
+                                    &out_data[base + t * hidden..base + (t + 1) * hidden];
+                                for (dst, &val) in raw.iter_mut().zip(tok_slice) {
+                                    *dst += val;
+                                }
+                                count += 1.0;
+                            }
+                        }
+                        if count > 0.0 {
+                            let inv = 1.0 / count;
+                            for x in &mut raw {
+                                *x *= inv;
+                            }
+                        }
+                        if self.pooling == PoolingMode::MeanLayerNorm && !raw.is_empty() {
+                            let n = raw.len() as f32;
+                            let mean = raw.iter().sum::<f32>() / n;
+                            let var = raw.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / n;
+                            let inv_std = 1.0 / (var + 1e-12).sqrt();
+                            for x in &mut raw {
+                                *x = (*x - mean) * inv_std;
+                            }
+                        }
+                    }
+                }
+            }
+            // Optional Matryoshka truncation BEFORE L2 normalization
+            raw.truncate(out_dims);
+            let norm: f32 = raw.iter().map(|x| x * x).sum::<f32>().sqrt();
+            if norm > 0.0 {
+                let inv = 1.0 / norm;
+                for x in &mut raw {
+                    *x *= inv;
+                }
+            }
+            batch_vecs.push(raw);
+        }
+        batch_vecs
     }
 
     fn embed_raw(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
@@ -911,8 +1476,13 @@ impl OnnxBgeEmbedder {
             .map_err(|e| embed_err(EmbedErrorKind::Fatal, format!("{e:#}")))?
             .lock()
             .map_err(|_| embed_err(EmbedErrorKind::Fatal, "ONNX embedder lock poisoned".into()))?;
-        let OnnxInner { session, tokenizer } = &mut *guard;
+        let OnnxInner {
+            session,
+            tokenizer,
+            has_token_type_ids,
+        } = &mut *guard;
 
+        let max_chars = (self.max_length * 8).max(4000);
         let prepared: Vec<String> = texts
             .iter()
             .map(|t| {
@@ -920,16 +1490,34 @@ impl OnnxBgeEmbedder {
                 if s.is_empty() {
                     " ".to_string()
                 } else {
-                    s.chars().take(4000).collect()
+                    s.chars().take(max_chars).collect()
                 }
             })
             .collect();
 
-        let mut all_vecs = Vec::with_capacity(prepared.len());
-        // Micro-batch at 8 to keep ONNX Runtime CPU arena RSS small (~4x lower peak RAM)
-        // and avoid padding short turns out to 512 tokens due to distant long turns.
-        for chunk in prepared.chunks(8) {
-            let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
+        // Sort by text length across multi-batch calls to eliminate padding waste (+30-58%
+        // backfill speedup with zero quality change), restoring caller order on return.
+        let bs = self.micro_batch_size;
+        let sort_order: Option<Vec<usize>> = if prepared.len() > bs {
+            let mut idx: Vec<usize> = (0..prepared.len()).collect();
+            idx.sort_by_key(|&i| prepared[i].len());
+            Some(idx)
+        } else {
+            None
+        };
+
+        let mut ordered_vecs = Vec::with_capacity(prepared.len());
+        let total = prepared.len();
+        let mut offset = 0usize;
+        while offset < total {
+            let end = (offset + bs).min(total);
+            let refs: Vec<&str> = match &sort_order {
+                Some(ord) => ord[offset..end]
+                    .iter()
+                    .map(|&i| prepared[i].as_str())
+                    .collect(),
+                None => prepared[offset..end].iter().map(String::as_str).collect(),
+            };
             let encodings = tokenizer
                 .encode_batch(refs, true)
                 .map_err(|e| anyhow!("tokenize batch failed: {e}"))?;
@@ -937,14 +1525,19 @@ impl OnnxBgeEmbedder {
             let seq_len = encodings.first().map(|e| e.len()).unwrap_or(0);
             if seq_len == 0 {
                 for _ in 0..batch_size {
-                    all_vecs.push(vec![0.0f32; self.dims]);
+                    ordered_vecs.push(vec![0.0f32; self.dims]);
                 }
+                offset = end;
                 continue;
             }
 
             let mut input_ids = Vec::with_capacity(batch_size * seq_len);
             let mut attention_mask = Vec::with_capacity(batch_size * seq_len);
-            let mut token_type_ids = Vec::with_capacity(batch_size * seq_len);
+            let mut token_type_ids = if *has_token_type_ids {
+                Vec::with_capacity(batch_size * seq_len)
+            } else {
+                Vec::new()
+            };
             for enc in &encodings {
                 for &id in enc.get_ids() {
                     input_ids.push(id as i64);
@@ -952,50 +1545,55 @@ impl OnnxBgeEmbedder {
                 for &m in enc.get_attention_mask() {
                     attention_mask.push(m as i64);
                 }
-                for &t in enc.get_type_ids() {
-                    token_type_ids.push(t as i64);
+                if *has_token_type_ids {
+                    for &t in enc.get_type_ids() {
+                        token_type_ids.push(t as i64);
+                    }
                 }
             }
 
             let shape = vec![batch_size, seq_len];
             let t_ids = Tensor::from_array((shape.clone(), input_ids))?;
-            let t_mask = Tensor::from_array((shape.clone(), attention_mask))?;
-            let t_type = Tensor::from_array((shape, token_type_ids))?;
+            let t_mask = Tensor::from_array((shape.clone(), attention_mask.clone()))?;
 
-            let outputs = session.run(ort::inputs![
-                "input_ids" => t_ids,
-                "attention_mask" => t_mask,
-                "token_type_ids" => t_type,
-            ])?;
+            let outputs = if *has_token_type_ids {
+                let t_type = Tensor::from_array((shape, token_type_ids))?;
+                session.run(ort::inputs![
+                    "input_ids" => t_ids,
+                    "attention_mask" => t_mask,
+                    "token_type_ids" => t_type,
+                ])?
+            } else {
+                session.run(ort::inputs![
+                    "input_ids" => t_ids,
+                    "attention_mask" => t_mask,
+                ])?
+            };
 
             let (out_shape, out_data) = outputs[0].try_extract_tensor::<f32>()?;
-            let hidden = if out_shape.len() == 3 {
-                out_shape[2] as usize
-            } else {
-                self.dims
-            };
-            let stride = seq_len * hidden;
-            for b in 0..batch_size {
-                let base = b * stride;
-                let cls_slice = &out_data[base..base + hidden];
-                let norm: f32 = cls_slice.iter().map(|x| x * x).sum::<f32>().sqrt();
-                let mut v = Vec::with_capacity(hidden);
-                if norm > 0.0 {
-                    let inv = 1.0 / norm;
-                    for &x in cls_slice {
-                        v.push(x * inv);
-                    }
-                } else {
-                    v.extend_from_slice(cls_slice);
-                }
-                all_vecs.push(v);
-            }
+            ordered_vecs.extend(self.pool_and_normalize(
+                out_data,
+                out_shape,
+                &attention_mask,
+                batch_size,
+                seq_len,
+            ));
+            offset = end;
         }
-        Ok(all_vecs)
+
+        if let Some(ord) = sort_order {
+            let mut restored = vec![Vec::new(); total];
+            for (pos, orig_idx) in ord.into_iter().enumerate() {
+                restored[orig_idx] = std::mem::take(&mut ordered_vecs[pos]);
+            }
+            Ok(restored)
+        } else {
+            Ok(ordered_vecs)
+        }
     }
 }
 
-impl Embedder for OnnxBgeEmbedder {
+impl Embedder for OnnxEmbedder {
     fn model_name(&self) -> &str {
         &self.model_name
     }
@@ -1043,7 +1641,8 @@ pub fn create_embedder(config: &ChronicleConfig) -> Option<Box<dyn Embedder>> {
         _ => {
             let mdir = config.models_dir();
             let dylib = config.ort_dylib_path();
-            if !OnnxBgeEmbedder::assets_present(&mdir, &dylib) {
+            let spec = resolve_onnx_spec(config);
+            if !OnnxEmbedder::assets_present_for_spec(&mdir, &dylib, Some(spec)) {
                 return None;
             }
             if let Err(e) = verify_onnx_checksums(config) {
@@ -1052,9 +1651,35 @@ pub fn create_embedder(config: &ChronicleConfig) -> Option<Box<dyn Embedder>> {
                 );
                 return None;
             }
+            let (chunk_chars, _) = chunk_params(config);
+            let threads = config.embedding_intra_threads.unwrap_or(2);
+            // If legacy bge-small dir is in use while config still holds the new default model name,
+            // tag stored vectors under the actual loaded model_id so dimensions & model names stay consistent.
+            let effective_model = if mdir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(spec.dir_slug))
+            {
+                spec.model_id.to_string()
+            } else {
+                config.embedding_model.clone()
+            };
+            let prefixes = EmbedPrefixes::resolve(
+                &effective_model,
+                config.embedding_query_prefix.as_deref(),
+                config.embedding_doc_prefix.as_deref(),
+            );
             Some(Box::new(
-                OnnxBgeEmbedder::new(config.embedding_model.clone(), mdir, dylib)
-                    .with_prefixes(EmbedPrefixes::from_config(config)),
+                OnnxEmbedder::from_spec(
+                    effective_model,
+                    mdir,
+                    dylib,
+                    spec,
+                    config.embedding_dims,
+                    chunk_chars,
+                    threads,
+                )
+                .with_prefixes(prefixes),
             ))
         }
     }

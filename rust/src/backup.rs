@@ -422,8 +422,16 @@ fn prune_snapshots(chron_root: &Path, keep_daily: usize, keep_weekly: usize) -> 
 fn mirror_runtime_assets(config: &ChronicleConfig, dest_root: &Path) -> Result<usize> {
     let mut copied = 0usize;
     let assets_root = dest_root.join("runtime-assets");
+    let model_dir = config.models_dir();
+    let model_sub = format!(
+        "models/{}",
+        model_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("bge-base-en-v1.5-onnx-int8")
+    );
     for (src_dir, sub_name) in [
-        (config.models_dir(), "models/bge-small-en-v1.5-onnx-Q"),
+        (model_dir, model_sub.as_str()),
         (config.data_dir.join("lib"), "lib"),
     ] {
         if !src_dir.is_dir() {

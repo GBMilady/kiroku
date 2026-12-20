@@ -23,21 +23,374 @@ use crate::config::{
 };
 use crate::daemon::check_daemon_alive;
 use crate::embedder::{
-    Embedder, OnnxBgeEmbedder, default_bge_file_sha256, default_ort_archive_sha256,
-    default_ort_lib_sha256, min_similarity, sha256_file, verify_onnx_checksums,
+    Embedder, ONNX_CATALOG, OnnxEmbedder, OnnxModelSpec, default_onnx_spec,
+    default_ort_archive_sha256, default_ort_lib_sha256, lookup_onnx_model, min_similarity,
+    resolve_onnx_model_path, resolve_onnx_spec, sha256_file, verify_onnx_checksums,
 };
 use crate::extractor::{extract_all_harnesses, write_lineage_digests};
 use crate::storage::ChronicleStore;
 
-const HF_BGE_BASE: &str = "https://huggingface.co/Qdrant/bge-small-en-v1.5-onnx-Q/resolve/main";
-const BGE_FILES: &[&str] = &[
-    "model_optimized.onnx",
-    "tokenizer.json",
-    "config.json",
-    "special_tokens_map.json",
-    "tokenizer_config.json",
-];
 const ORT_VERSION: &str = "1.20.1";
+
+/// Options for [`run_init_full`] (`kiroku init`).
+#[derive(Debug, Clone, Default)]
+pub struct InitOptions<'a> {
+    pub skip_model: bool,
+    pub force_config: bool,
+    pub watcher_enabled: bool,
+    pub watcher_interval_secs: u64,
+    pub user_aliases: Option<&'a [String]>,
+    /// Preset or model ID: `"balanced"` (default), `"fast"`, `"multilingual"`, `"heavy"`,
+    /// `"http"`, `"none"`, or a canonical model ID (e.g. `"BAAI/bge-base-en-v1.5"`).
+    pub embed_model: Option<&'a str>,
+    /// Optional explicit vector dimension (e.g. Matryoshka `256` or `768` for `multilingual`).
+    pub embed_dims: Option<usize>,
+    /// Optional OpenAI-compatible HTTP endpoint URL when `embed_model == Some("http")`.
+    pub embed_http_url: Option<&'a str>,
+}
+
+/// Read-only hardware & local inference environment snapshot for model tier selection.
+#[derive(Debug, Clone, Default)]
+pub struct HardwareSnapshot {
+    pub os: String,
+    pub arch: String,
+    pub logical_cores: usize,
+    pub simd: Vec<String>,
+    pub total_ram_mb: Option<u64>,
+    pub available_ram_mb: Option<u64>,
+    pub wired_ram_mb: Option<u64>,
+    pub disk_free_mb: Option<u64>,
+    pub gpu_hint: Option<String>,
+    pub local_llm_processes: Vec<String>,
+    pub local_http_endpoints: Vec<Value>,
+}
+
+fn detect_simd_features() -> Vec<String> {
+    let mut out = Vec::new();
+    #[cfg(target_arch = "aarch64")]
+    {
+        out.push("NEON".to_string());
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            out.push("AVX-512".to_string());
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            out.push("AVX2".to_string());
+        }
+        if std::arch::is_x86_feature_detected!("sse4.2") {
+            out.push("SSE4.2".to_string());
+        }
+    }
+    out
+}
+
+fn probe_ram_mb() -> (Option<u64>, Option<u64>, Option<u64>) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::Command;
+        let total = Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
+            .map(|b| b / (1024 * 1024));
+
+        let mut available = None;
+        let mut wired = None;
+        if let Ok(out) = Command::new("vm_stat").output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut page_size: u64 = 16384;
+            let mut free_p: u64 = 0;
+            let mut inactive_p: u64 = 0;
+            let mut spec_p: u64 = 0;
+            let mut purge_p: u64 = 0;
+            let mut wired_p: u64 = 0;
+            for line in text.lines() {
+                if let Some(rest) = line.split("page size of ").nth(1)
+                    && let Some(num) = rest.split_whitespace().next()
+                    && let Ok(ps) = num.parse::<u64>()
+                {
+                    page_size = ps;
+                    continue;
+                }
+                let parse_val = |l: &str| -> u64 {
+                    l.split(':')
+                        .nth(1)
+                        .map(|s| s.trim().trim_end_matches('.'))
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0)
+                };
+                if line.starts_with("Pages free:") {
+                    free_p = parse_val(line);
+                } else if line.starts_with("Pages inactive:") {
+                    inactive_p = parse_val(line);
+                } else if line.starts_with("Pages speculative:") {
+                    spec_p = parse_val(line);
+                } else if line.starts_with("Pages purgeable:") {
+                    purge_p = parse_val(line);
+                } else if line.starts_with("Pages wired down:") {
+                    wired_p = parse_val(line);
+                }
+            }
+            let avail_bytes = (free_p + inactive_p + spec_p + purge_p).saturating_mul(page_size);
+            let wired_bytes = wired_p.saturating_mul(page_size);
+            available = Some(avail_bytes / (1024 * 1024));
+            wired = Some(wired_bytes / (1024 * 1024));
+        }
+        (total, available, wired)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut total = None;
+        let mut avail = None;
+        if let Ok(raw) = fs::read_to_string("/proc/meminfo") {
+            for line in raw.lines() {
+                let kb = |l: &str| -> Option<u64> {
+                    l.split_whitespace()
+                        .nth(1)
+                        .and_then(|s| s.parse::<u64>().ok())
+                };
+                if line.starts_with("MemTotal:") {
+                    total = kb(line).map(|k| k / 1024);
+                } else if line.starts_with("MemAvailable:") {
+                    avail = kb(line).map(|k| k / 1024);
+                }
+            }
+        }
+        (total, avail, None)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        (None, None, None)
+    }
+}
+
+fn probe_disk_free_mb(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let mut cur = path;
+        while !cur.exists() {
+            cur = cur.parent()?;
+        }
+        let cpath = CString::new(cur.as_os_str().as_bytes()).ok()?;
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut st) };
+        if rc != 0 {
+            return None;
+        }
+        let avail = (st.f_bavail as u128).saturating_mul(st.f_frsize as u128);
+        Some((avail / (1024 * 1024)) as u64)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+fn probe_gpu_hint() -> Option<String> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        Some("Apple Silicon Unified Memory (Metal)".to_string())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if Path::new("/dev/nvidia0").exists() {
+            return Some("NVIDIA CUDA GPU (/dev/nvidia0)".to_string());
+        }
+        if Path::new("/dev/kfd").exists() {
+            return Some("AMD ROCm GPU (/dev/kfd)".to_string());
+        }
+        None
+    }
+    #[cfg(not(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "linux")))]
+    {
+        None
+    }
+}
+
+fn probe_local_llm_processes() -> Vec<String> {
+    #[cfg(unix)]
+    {
+        use std::process::Command;
+        let Ok(out) = Command::new("ps").args(["-A", "-o", "comm="]).output() else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+        let mut found = Vec::new();
+        for needle in ["llama-server", "ollama", "vllm", "lmstudio", "mlx_lm"] {
+            if text.contains(needle) && !found.iter().any(|x| x == needle) {
+                found.push(needle.to_string());
+            }
+        }
+        found
+    }
+    #[cfg(not(unix))]
+    {
+        Vec::new()
+    }
+}
+
+fn probe_local_http_endpoints() -> Vec<Value> {
+    use std::net::{SocketAddr, TcpStream};
+    let candidates = [
+        ("ollama", 11434u16, "http://127.0.0.1:11434/v1/embeddings"),
+        (
+            "llama-server",
+            8080u16,
+            "http://127.0.0.1:8080/v1/embeddings",
+        ),
+        ("lm-studio", 1234u16, "http://127.0.0.1:1234/v1/embeddings"),
+    ];
+    let mut found = Vec::new();
+    for (name, port, url) in candidates {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(80)).is_ok() {
+            found.push(json!({
+                "service": name,
+                "port": port,
+                "embeddings_url": url,
+            }));
+        }
+    }
+    found
+}
+
+/// Deterministic, pure tier recommendation derived from a [`HardwareSnapshot`].
+pub fn recommend_from_hardware(snap: &HardwareSnapshot) -> Value {
+    let total_mb = snap.total_ram_mb;
+    let avail_mb = snap.available_ram_mb;
+    let disk_mb = snap.disk_free_mb;
+    let llm_active = !snap.local_llm_processes.is_empty();
+    let has_http = !snap.local_http_endpoints.is_empty();
+
+    let constrained_ram = total_mb.is_some_and(|t| t < 4096) || avail_mb.is_some_and(|a| a < 1536);
+    let constrained_disk = disk_mb.is_some_and(|d| d < 1024);
+    let tight_uma = llm_active && avail_mb.is_some_and(|a| a < 8192);
+    let ample_multilingual_ram = avail_mb
+        .map_or(total_mb.is_none_or(|t| t >= 12288), |a| a >= 2048)
+        && disk_mb.is_none_or(|d| d >= 1536);
+    let ample_heavy_ram = avail_mb.is_some_and(|a| a >= 24576)
+        && total_mb.is_some_and(|t| t >= 32768)
+        && !llm_active
+        && disk_mb.is_none_or(|d| d >= 2048);
+
+    let (rec_en, rec_multi, rationale) = if constrained_ram || constrained_disk {
+        (
+            "fast",
+            if has_http { "http" } else { "fast" },
+            "Tight RAM or disk headroom detected (<4 GB RAM, <1.5 GB free RAM, or <1 GB free disk): pick `fast` (67 MB disk, 384D) to stay lightweight.",
+        )
+    } else if tight_uma {
+        (
+            "balanced",
+            if ample_multilingual_ram {
+                "multilingual"
+            } else {
+                "balanced"
+            },
+            "Active local LLM detected with tight remaining RAM/UMA headroom: `balanced` (bge-base int8, ~275-420 MB daemon RSS, 8.5 ms query) beats bge-small in both quality and RAM without crowding your LLM; choose `multilingual` (Arctic v2 @ MRL 256D, ~1.0 GB peak, 6.5 MB/25K int8 slab) for CJK/multilingual stores.",
+        )
+    } else if ample_heavy_ram {
+        (
+            "balanced",
+            "multilingual",
+            "Ample free RAM (>=24 GB available) & disk: `balanced` (bge-base int8, #1 EN/fuzzy, 8.5 ms) for English-primary stores or `multilingual` (Arctic v2 @ MRL 256D, 9.6 ms, tiny 256D slab) for Japanese/multilingual stores. (`heavy` / bge-m3 1024D is also feasible on this workstation, though GPU HTTP is faster for 568M+ models.)",
+        )
+    } else {
+        (
+            "balanced",
+            if ample_multilingual_ram {
+                "multilingual"
+            } else {
+                "balanced"
+            },
+            "Standard desktop/laptop headroom: `balanced` (bge-base int8, 110 MB disk, ~275-420 MB RSS, 8.5 ms query) is the recommended English default; pick `multilingual` (Arctic v2 @ MRL 256D, 328 MB disk, ~1.0 GB peak RSS) if you store or query Japanese/CJK/multilingual content.",
+        )
+    };
+
+    let catalog: Vec<Value> = ONNX_CATALOG
+        .iter()
+        .map(|s| {
+            json!({
+                "preset": s.preset,
+                "model_id": s.model_id,
+                "hf_repo": s.hf_repo,
+                "license": s.license,
+                "dims": s.default_dims,
+                "native_dims": s.native_dims,
+                "mrl_dims": s.supported_mrl_dims,
+                "min_similarity": ((s.min_similarity as f64) * 100.0).round() / 100.0,
+                "approx_disk_mb": s.approx_disk_mb,
+                "approx_daemon_rss_mb": s.approx_daemon_rss_mb,
+                "summary": s.summary,
+                "init_command": format!("kiroku init --embed-model {}", s.preset),
+            })
+        })
+        .collect();
+
+    json!({
+        "hardware": {
+            "os": snap.os,
+            "arch": snap.arch,
+            "logical_cores": snap.logical_cores,
+            "simd": snap.simd,
+            "total_ram_mb": snap.total_ram_mb,
+            "available_ram_mb": snap.available_ram_mb,
+            "wired_ram_mb": snap.wired_ram_mb,
+            "disk_free_mb": snap.disk_free_mb,
+            "gpu_hint": snap.gpu_hint,
+            "local_llm_processes": snap.local_llm_processes,
+            "local_http_endpoints": snap.local_http_endpoints,
+        },
+        "recommendation": {
+            "english_primary": rec_en,
+            "multilingual_or_cjk": rec_multi,
+            "heavy_feasible": ample_heavy_ram,
+            "http_available": has_http,
+            "rationale": rationale,
+            "suggested_command": format!("kiroku init --embed-model {rec_en}"),
+            "multilingual_command": format!("kiroku init --embed-model {rec_multi}"),
+        },
+        "catalog": catalog,
+    })
+}
+
+/// Fast read-only hardware/environment probe for `kiroku doctor` and `kiroku init --recommend`.
+pub fn run_hardware_probe(config: &ChronicleConfig) -> Value {
+    let (total_ram_mb, available_ram_mb, wired_ram_mb) = probe_ram_mb();
+    let snap = HardwareSnapshot {
+        os: env::consts::OS.to_string(),
+        arch: env::consts::ARCH.to_string(),
+        logical_cores: std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1),
+        simd: detect_simd_features(),
+        total_ram_mb,
+        available_ram_mb,
+        wired_ram_mb,
+        disk_free_mb: probe_disk_free_mb(&config.data_dir),
+        gpu_hint: probe_gpu_hint(),
+        local_llm_processes: probe_local_llm_processes(),
+        local_http_endpoints: probe_local_http_endpoints(),
+    };
+    recommend_from_hardware(&snap)
+}
 
 fn download_file_atomic(url: &str, dst: &Path, expected_sha256: Option<&str>) -> Result<u64> {
     if let Some(parent) = dst.parent() {
@@ -229,6 +582,34 @@ pub fn write_default_config_toml_with_options(
     embed_new_turns: bool,
     user_aliases: Option<&[String]>,
 ) -> Result<bool> {
+    let default_spec = default_onnx_spec();
+    write_config_toml_full(
+        config,
+        force,
+        watcher_enabled,
+        watcher_interval_secs,
+        embed_new_turns,
+        user_aliases,
+        if embed_new_turns { "onnx" } else { "none" },
+        default_spec.model_id,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_config_toml_full(
+    config: &ChronicleConfig,
+    force: bool,
+    watcher_enabled: bool,
+    watcher_interval_secs: u64,
+    embed_new_turns: bool,
+    user_aliases: Option<&[String]>,
+    embed_backend: &str,
+    embed_model: &str,
+    embed_dims: Option<usize>,
+    embed_http_url: Option<&str>,
+) -> Result<bool> {
     let cfg_path = config.config_toml_path();
     if cfg_path.exists() && !force {
         return Ok(false);
@@ -242,7 +623,6 @@ pub fn write_default_config_toml_with_options(
     let default_ag = &config.default_agent_id;
     let tz = detect_local_timezone();
     let interval = watcher_interval_secs.max(10);
-    let backend = if embed_new_turns { "onnx" } else { "none" };
     let http_enabled = cfg!(windows);
     let effective_user_aliases = match user_aliases {
         Some(raw) => crate::config::normalize_user_aliases(raw),
@@ -255,6 +635,15 @@ pub fn write_default_config_toml_with_options(
             .collect(),
     )
     .to_string();
+    let http_url_line = match embed_http_url {
+        Some(u) if !u.trim().is_empty() => format!("http_url = {:?}", u.trim()),
+        _ => "# http_url = \"http://127.0.0.1:11434/v1/embeddings\"".to_string(),
+    };
+    let dims_line = match embed_dims {
+        Some(d) => format!("dims = {d}"),
+        None => "# dims = 768  (MRL truncation override for ONNX, or auto-detected for HTTP)"
+            .to_string(),
+    };
     let tmpl = format!(
         r#"# Kiroku (記録) local configuration
 # Environment variables (KIROKU_*) override values here.
@@ -284,13 +673,13 @@ aliases = {user_aliases_toml}
 # Tip: manage via `kiroku alias set --workspace <workspace[:lineage]> <persona>`.
 
 [embedder]
-# "onnx" (built-in local BGE-small-en-v1.5) | "http" (Ollama / llama-server) | "none" (FTS-only)
-backend = "{backend}"
-model = "BAAI/bge-small-en-v1.5"
+# "onnx" (built-in local ONNX catalog: balanced | fast | multilingual | heavy) | "http" (Ollama / llama-server) | "none" (FTS-only)
+backend = "{embed_backend}"
+model = "{embed_model}"
 # Optional OpenAI-compatible local endpoint when backend = "http":
-# http_url = "http://127.0.0.1:11434/v1/embeddings"
-# dims = 768  (http: detected from the first response when unset)
-# Query/document prefixes (unset: BGE instruction for bge-*-en models only; "" disables):
+{http_url_line}
+{dims_line}
+# Query/document prefixes (unset: model-specific defaults apply; "" disables):
 # query_prefix = "search_query: "
 # doc_prefix = "search_document: "
 # Long items are split into overlapping chunks (characters, not tokens; CJK ~1 token/char):
@@ -299,8 +688,8 @@ model = "BAAI/bge-small-en-v1.5"
 # Optional pinned SHA-256 of the ONNX model / runtime library (mismatch => FTS-only mode):
 # model_sha256 = "..."
 # ort_sha256 = "..."
-# Semantic-search cosine floor (model-specific; default 0.62 bge-*-en, 0.05 hash, 0.30 others):
-# min_similarity = 0.30
+# Semantic-search cosine floor (model-specific; default 0.58 bge-base-en, 0.62 bge-small-en, 0.32 arctic-v2, 0.30 others):
+# min_similarity = 0.32
 
 [search]
 # Optional mild recency boost (0.0 disables; e.g. 0.08 adds a gentle boost for recent memories;
@@ -444,6 +833,45 @@ pub fn run_init_with_watcher(
     )
 }
 
+/// Update `[embedder]` keys in an existing `config.toml` when the user explicitly switches
+/// models via `kiroku init --embed-model <preset>` without wiping unrelated settings.
+fn update_existing_config_embedder(
+    cfg_path: &Path,
+    backend: &str,
+    model: &str,
+    dims: Option<usize>,
+    http_url: Option<&str>,
+    embed_new_turns: bool,
+) -> Result<bool> {
+    let raw = fs::read_to_string(cfg_path)?;
+    let mut table: toml::Table =
+        toml::from_str(&raw).with_context(|| format!("parse existing {}", cfg_path.display()))?;
+    let emb = table
+        .entry("embedder")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    if let Some(t) = emb.as_table_mut() {
+        t.insert("backend".into(), toml::Value::String(backend.to_string()));
+        t.insert("model".into(), toml::Value::String(model.to_string()));
+        if let Some(d) = dims {
+            t.insert("dims".into(), toml::Value::Integer(d as i64));
+        } else {
+            t.remove("dims");
+        }
+        if let Some(u) = http_url.filter(|s| !s.trim().is_empty()) {
+            t.insert("http_url".into(), toml::Value::String(u.trim().to_string()));
+        }
+    }
+    if let Some(w) = table.get_mut("watcher").and_then(toml::Value::as_table_mut) {
+        w.insert(
+            "embed_new_turns".into(),
+            toml::Value::Boolean(embed_new_turns),
+        );
+    }
+    let rendered = toml::to_string_pretty(&table)?;
+    fs::write(cfg_path, rendered)?;
+    Ok(true)
+}
+
 pub fn run_init_with_options(
     config: &ChronicleConfig,
     skip_model: bool,
@@ -452,6 +880,24 @@ pub fn run_init_with_options(
     watcher_interval_secs: u64,
     user_aliases: Option<&[String]>,
 ) -> Result<Value> {
+    run_init_full(
+        config,
+        InitOptions {
+            skip_model,
+            force_config,
+            watcher_enabled,
+            watcher_interval_secs,
+            user_aliases,
+            embed_model: None,
+            embed_dims: None,
+            embed_http_url: None,
+        },
+    )
+}
+
+/// Full-featured bootstrap supporting curated ONNX presets (`balanced`, `fast`, `multilingual`,
+/// `heavy`), MRL `--embed-dims`, `http`, or `none`/`--skip-model`.
+pub fn run_init_full(config: &ChronicleConfig, opts: InitOptions<'_>) -> Result<Value> {
     fs::create_dir_all(&config.data_dir)?;
     fs::create_dir_all(config.markdown_dir())?;
     fs::create_dir_all(config.extracted_dir())?;
@@ -467,132 +913,247 @@ pub fn run_init_with_options(
         }
     }
 
+    // Resolve requested embedder mode & spec
+    let raw_choice = opts.embed_model.map(str::trim).filter(|s| !s.is_empty());
+    let explicit_embed_switch =
+        raw_choice.is_some() || opts.embed_dims.is_some() || opts.embed_http_url.is_some();
+
+    enum SelectedBackend {
+        None,
+        Http {
+            model: String,
+            url: String,
+            dims: Option<usize>,
+        },
+        Onnx {
+            spec: &'static OnnxModelSpec,
+            dims: Option<usize>,
+        },
+    }
+
+    let selected = if opts.skip_model
+        || raw_choice
+            .is_some_and(|c| c.eq_ignore_ascii_case("none") || c.eq_ignore_ascii_case("disabled"))
+    {
+        SelectedBackend::None
+    } else if raw_choice
+        .is_some_and(|c| c.eq_ignore_ascii_case("http") || c.eq_ignore_ascii_case("openai"))
+        || opts.embed_http_url.is_some()
+    {
+        let url = opts
+            .embed_http_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("http://127.0.0.1:11434/v1/embeddings")
+            .to_string();
+        let model = match raw_choice {
+            Some(c) if !c.eq_ignore_ascii_case("http") && !c.eq_ignore_ascii_case("openai") => {
+                c.to_string()
+            }
+            _ => "bge-m3".to_string(),
+        };
+        SelectedBackend::Http {
+            model,
+            url,
+            dims: opts.embed_dims,
+        }
+    } else {
+        let spec = match raw_choice {
+            Some(name) => lookup_onnx_model(name).ok_or_else(|| {
+                anyhow!(
+                    "Unknown --embed-model {name:?}. Supported presets: balanced (BAAI/bge-base-en-v1.5), fast (BAAI/bge-small-en-v1.5), multilingual (Snowflake/snowflake-arctic-embed-m-v2.0), heavy (BAAI/bge-m3), http, none"
+                )
+            })?,
+            None => default_onnx_spec(),
+        };
+        if let Some(d) = opts.embed_dims
+            && (d == 0 || d > spec.native_dims)
+        {
+            return Err(anyhow!(
+                "--embed-dims {d} is out of range for preset '{}' ({}, native dims = {}; supported MRL dims: {:?})",
+                spec.preset,
+                spec.model_id,
+                spec.native_dims,
+                spec.supported_mrl_dims
+            ));
+        }
+        let persisted_dims = match opts.embed_dims {
+            Some(d) => Some(d),
+            None if spec.default_dims != spec.native_dims => Some(spec.default_dims),
+            None => None,
+        };
+        SelectedBackend::Onnx {
+            spec,
+            dims: persisted_dims,
+        }
+    };
+
     let mut downloaded_model_files = Vec::new();
     let mut ort_status = "skipped".to_string();
     let mut ort_warning: Option<String> = None;
-    let mut effective_embed = !skip_model;
+    let mut effective_backend = "none";
+    let mut effective_model = default_onnx_spec().model_id.to_string();
+    let mut effective_dims: Option<usize> = None;
+    let mut effective_http_url: Option<String> = None;
+    let mut selected_preset = "none".to_string();
+    let mut effective_embed = false;
 
-    if !skip_model {
-        let exe_dir = env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(Path::to_path_buf));
-        let bundled_mdir = exe_dir
-            .as_ref()
-            .map(|d| d.join("models").join("bge-small-en-v1.5-onnx-Q"));
-        let mdir = config
-            .data_dir
-            .join("models")
-            .join("bge-small-en-v1.5-onnx-Q");
-        fs::create_dir_all(&mdir)?;
-        for fname in BGE_FILES {
-            let dst = mdir.join(fname);
-            let expected_sha = if config.allow_unverified_onnx {
-                None
-            } else {
-                default_bge_file_sha256(fname)
-            };
-            if dst.is_file() {
-                if let Some(exp) = expected_sha {
-                    let actual = sha256_file(&dst)?;
-                    if !actual.eq_ignore_ascii_case(exp) {
-                        return Err(anyhow!(
-                            "Existing model file {} failed SHA-256 verification (expected {exp}, got {actual}; remove it to re-download or set KIROKU_ALLOW_UNVERIFIED_ONNX=1)",
-                            dst.display()
-                        ));
-                    }
-                }
-            } else if let Some(src) = bundled_mdir
-                .as_ref()
-                .map(|d| d.join(fname))
-                .filter(|p| p.is_file())
-            {
-                if let Some(exp) = expected_sha {
-                    let actual = sha256_file(&src)?;
-                    if !actual.eq_ignore_ascii_case(exp) {
-                        return Err(anyhow!(
-                            "Bundled model file {} failed SHA-256 verification (expected {exp}, got {actual})",
-                            src.display()
-                        ));
-                    }
-                }
-                let sz = fs::copy(&src, &dst)?;
-                downloaded_model_files
-                    .push(json!({"file": fname, "bytes": sz, "source": "bundled"}));
-            } else {
-                let url = format!("{HF_BGE_BASE}/{fname}");
-                eprintln!("Downloading {fname}...");
-                let sz = download_file_atomic(&url, &dst, expected_sha)?;
-                downloaded_model_files.push(json!({"file": fname, "bytes": sz}));
-            }
+    match selected {
+        SelectedBackend::None => {}
+        SelectedBackend::Http { model, url, dims } => {
+            effective_backend = "http";
+            effective_model = model;
+            effective_dims = dims;
+            effective_http_url = Some(url);
+            selected_preset = "http".to_string();
+            effective_embed = true;
         }
-        let lib_name = ort_library_filename();
-        let data_lib_dir = config.data_dir.join("lib");
-        let data_dylib = data_lib_dir.join(lib_name);
-        if !data_dylib.is_file()
-            && let Some(bundled_lib) = exe_dir
+        SelectedBackend::Onnx { spec, dims } => {
+            effective_backend = "onnx";
+            effective_model = spec.model_id.to_string();
+            effective_dims = dims;
+            selected_preset = spec.preset.to_string();
+            effective_embed = true;
+
+            let exe_dir = env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_path_buf));
+            let bundled_mdir = exe_dir
                 .as_ref()
-                .map(|d| d.join("lib").join(lib_name))
-                .filter(|p| p.is_file())
-        {
-            fs::create_dir_all(&data_lib_dir)?;
-            fs::copy(&bundled_lib, &data_dylib)?;
-            #[cfg(unix)]
-            let _ = fs::set_permissions(&data_dylib, fs::Permissions::from_mode(0o755));
-            if let Some(prov_src) = exe_dir
-                .as_ref()
-                .map(|d| d.join("lib").join("onnxruntime_providers_shared.dll"))
-                .filter(|p| p.is_file())
-            {
-                let _ = fs::copy(
-                    &prov_src,
-                    data_lib_dir.join("onnxruntime_providers_shared.dll"),
-                );
+                .map(|d| d.join("models").join(spec.dir_slug));
+            let mdir = config.data_dir.join("models").join(spec.dir_slug);
+            fs::create_dir_all(&mdir)?;
+
+            for fspec in spec.files {
+                let dst = mdir.join(fspec.local_name);
+                let expected_sha = if config.allow_unverified_onnx {
+                    None
+                } else {
+                    Some(fspec.sha256)
+                };
+                if dst.is_file() {
+                    if let Some(exp) = expected_sha {
+                        let actual = sha256_file(&dst)?;
+                        if !actual.eq_ignore_ascii_case(exp) {
+                            return Err(anyhow!(
+                                "Existing model file {} failed SHA-256 verification (expected {exp}, got {actual}; remove it to re-download or set KIROKU_ALLOW_UNVERIFIED_ONNX=1)",
+                                dst.display()
+                            ));
+                        }
+                    }
+                } else if let Some(src) = bundled_mdir
+                    .as_ref()
+                    .map(|d| d.join(fspec.local_name))
+                    .filter(|p| p.is_file())
+                {
+                    if let Some(exp) = expected_sha {
+                        let actual = sha256_file(&src)?;
+                        if !actual.eq_ignore_ascii_case(exp) {
+                            return Err(anyhow!(
+                                "Bundled model file {} failed SHA-256 verification (expected {exp}, got {actual})",
+                                src.display()
+                            ));
+                        }
+                    }
+                    let sz = fs::copy(&src, &dst)?;
+                    downloaded_model_files.push(json!({
+                        "file": fspec.local_name,
+                        "bytes": sz,
+                        "source": "bundled",
+                    }));
+                } else {
+                    let url = spec.hf_file_url(fspec.remote_path);
+                    eprintln!("Downloading {} ({})...", fspec.local_name, spec.model_id);
+                    let sz = download_file_atomic(&url, &dst, expected_sha)?;
+                    downloaded_model_files.push(json!({"file": fspec.local_name, "bytes": sz}));
+                }
             }
-            ort_status = format!("copied_from_bundle ({})", data_dylib.display());
-        } else {
-            let dylib = config.ort_dylib_path();
-            if dylib.is_file() {
-                ort_status = format!("present ({})", dylib.display());
-            } else if platform_ort_release_url().is_none() {
-                // Graceful fallback on platforms without bundled ORT auto-download
-                ort_status = format!(
-                    "manual_or_fts_only (no prebuilt auto-download for {}/{}; set ORT_DYLIB_PATH or use [embedder] backend=\"http\" / \"none\")",
-                    env::consts::OS,
-                    env::consts::ARCH
-                );
-                ort_warning = Some(ort_status.clone());
-                effective_embed = false;
+
+            let lib_name = ort_library_filename();
+            let data_lib_dir = config.data_dir.join("lib");
+            let data_dylib = data_lib_dir.join(lib_name);
+            if !data_dylib.is_file()
+                && let Some(bundled_lib) = exe_dir
+                    .as_ref()
+                    .map(|d| d.join("lib").join(lib_name))
+                    .filter(|p| p.is_file())
+            {
+                fs::create_dir_all(&data_lib_dir)?;
+                fs::copy(&bundled_lib, &data_dylib)?;
+                #[cfg(unix)]
+                let _ = fs::set_permissions(&data_dylib, fs::Permissions::from_mode(0o755));
+                if let Some(prov_src) = exe_dir
+                    .as_ref()
+                    .map(|d| d.join("lib").join("onnxruntime_providers_shared.dll"))
+                    .filter(|p| p.is_file())
+                {
+                    let _ = fs::copy(
+                        &prov_src,
+                        data_lib_dir.join("onnxruntime_providers_shared.dll"),
+                    );
+                }
+                ort_status = format!("copied_from_bundle ({})", data_dylib.display());
             } else {
-                eprintln!(
-                    "Downloading ONNX Runtime v{ORT_VERSION} for {}/{}...",
-                    env::consts::OS,
-                    env::consts::ARCH
-                );
-                let p = download_ort_library(&data_lib_dir, config.allow_unverified_onnx)?;
-                ort_status = format!("downloaded ({})", p.display());
+                let dylib = config.ort_dylib_path();
+                if dylib.is_file() {
+                    ort_status = format!("present ({})", dylib.display());
+                } else if platform_ort_release_url().is_none() {
+                    ort_status = format!(
+                        "manual_or_fts_only (no prebuilt auto-download for {}/{}; set ORT_DYLIB_PATH or use [embedder] backend=\"http\" / \"none\")",
+                        env::consts::OS,
+                        env::consts::ARCH
+                    );
+                    ort_warning = Some(ort_status.clone());
+                    effective_embed = false;
+                    effective_backend = "none";
+                } else {
+                    eprintln!(
+                        "Downloading ONNX Runtime v{ORT_VERSION} for {}/{}...",
+                        env::consts::OS,
+                        env::consts::ARCH
+                    );
+                    let p = download_ort_library(&data_lib_dir, config.allow_unverified_onnx)?;
+                    ort_status = format!("downloaded ({})", p.display());
+                }
             }
         }
     }
 
-    let cfg_created = write_default_config_toml_with_options(
+    let cfg_created = write_config_toml_full(
         config,
-        force_config,
-        watcher_enabled,
-        watcher_interval_secs,
+        opts.force_config,
+        opts.watcher_enabled,
+        opts.watcher_interval_secs,
         effective_embed,
-        user_aliases,
+        opts.user_aliases,
+        effective_backend,
+        &effective_model,
+        effective_dims,
+        effective_http_url.as_deref(),
     )?;
 
-    if !cfg_created && let Some(raw_aliases) = user_aliases {
+    if !cfg_created && let Some(raw_aliases) = opts.user_aliases {
         let _ = run_set_user_aliases(config, raw_aliases)?;
     }
 
-    // If upgrading an existing `--skip-model` install (`backend = "none"`) by running `kiroku init`
-    // later without `--skip-model`, flip config.toml back to `backend = "onnx"` and `embed_new_turns = true`.
+    // If upgrading an existing `--skip-model` install OR explicitly switching `--embed-model`,
+    // update `[embedder]` in existing config.toml without clobbering user aliases/sleep/paths.
     let mut cfg_upgraded_to_onnx = false;
-    if !cfg_created && effective_embed {
+    let mut cfg_embedder_updated = false;
+    if !cfg_created {
         let cfg_path = config.config_toml_path();
-        if let Ok(existing) = fs::read_to_string(&cfg_path)
+        if explicit_embed_switch {
+            cfg_embedder_updated = update_existing_config_embedder(
+                &cfg_path,
+                effective_backend,
+                &effective_model,
+                effective_dims,
+                effective_http_url.as_deref(),
+                effective_embed,
+            )?;
+            cfg_upgraded_to_onnx = effective_backend == "onnx";
+        } else if effective_embed
+            && let Ok(existing) = fs::read_to_string(&cfg_path)
             && (existing.contains("backend = \"none\"") || existing.contains("backend = 'none'"))
         {
             let updated = existing
@@ -625,11 +1186,16 @@ pub fn run_init_with_options(
         let _ = fs::set_permissions(effective_cfg.db_path(), fs::Permissions::from_mode(0o600));
     }
 
-    // If a daemon was already running (e.g. `docker compose up` followed by `kiroku init`),
-    // stop it cleanly so the next MCP call / container restart reloads with the newly downloaded ONNX model!
+    // Stop any older daemon so the next MCP call reloads with the newly configured embedder!
     let daemon_reloaded =
         crate::daemon::stop_daemon_if_running(&effective_cfg.socket_path, &effective_cfg.data_dir)
             .unwrap_or(false);
+
+    let mode_desc = match effective_cfg.embedding_backend.as_str() {
+        "http" | "openai" => "hybrid_http",
+        "onnx" if onnx_ready => "hybrid_onnx",
+        _ => "fts_only (run `kiroku init` without --skip-model for hybrid semantic search)",
+    };
 
     Ok(json!({
         "initialized": true,
@@ -638,18 +1204,27 @@ pub fn run_init_with_options(
         "config_toml": effective_cfg.config_toml_path().to_string_lossy(),
         "config_created": cfg_created,
         "config_upgraded_to_onnx": cfg_upgraded_to_onnx,
+        "config_embedder_updated": cfg_embedder_updated,
         "user_aliases": effective_cfg.user_aliases,
+        "embed_preset": selected_preset,
+        "embed_backend": effective_cfg.embedding_backend,
+        "embed_model": effective_cfg.embedding_model,
+        "embed_dims": effective_cfg.embedding_dims,
         "onnx_ready": onnx_ready,
         "embedded_existing_rows": embedded_existing,
         "daemon_stopped_for_reload": daemon_reloaded,
         "warning": ort_warning,
-        "mode": if !onnx_ready { "fts_only (run `kiroku init` without --skip-model for hybrid semantic search)" } else { "hybrid_onnx" },
+        "mode": mode_desc,
         "downloaded_model_files": downloaded_model_files,
         "ort_library": ort_status,
         "next_steps": [
-            "Run `kiroku doctor` to verify installation",
+            "Run `kiroku doctor` to verify installation & hardware headroom",
             "Run `kiroku install-mcp` to generate or apply MCP configs for your coding harnesses",
-            "Optional: run `kiroku backfill-prepare` to let your agents ingest their past session history"
+            if cfg_embedder_updated {
+                "Run `kiroku embed-missing --rechunk` to embed existing items under the new model"
+            } else {
+                "Optional: run `kiroku backfill-prepare` to let your agents ingest their past session history"
+            }
         ]
     }))
 }
@@ -758,13 +1333,15 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
 
     let model_dir = config.models_dir();
     let dylib = config.ort_dylib_path();
-    let onnx_ready = OnnxBgeEmbedder::assets_present(&model_dir, &dylib);
-    let model_file = model_dir.join("model_optimized.onnx");
+    let onnx_spec = resolve_onnx_spec(config);
+    let onnx_ready = OnnxEmbedder::assets_present_for_spec(&model_dir, &dylib, Some(onnx_spec));
+    let model_file = resolve_onnx_model_path(&model_dir, Some(onnx_spec));
     let model_sha256 = model_file
         .is_file()
         .then(|| sha256_file(&model_file).ok())
         .flatten();
     let ort_sha256 = dylib.is_file().then(|| sha256_file(&dylib).ok()).flatten();
+    let hardware_report = run_hardware_probe(config);
 
     let sock = &config.socket_path;
     let daemon_alive = check_daemon_alive(sock);
@@ -908,24 +1485,36 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
         "embedder": {
             "backend": config.embedding_backend,
             "model": config.embedding_model,
+            "preset": onnx_spec.preset,
+            "dims": if config.embedding_backend == "onnx" {
+                Some(onnx_spec.resolve_dims(config.embedding_dims))
+            } else {
+                config.embedding_dims
+            },
             "onnx_ready": onnx_ready,
             "model_dir": model_dir.to_string_lossy(),
+            "model_file": model_file.to_string_lossy(),
             "ort_library": dylib.to_string_lossy(),
             "model_sha256": model_sha256,
             "model_sha256_pinned": config.embedding_model_sha256,
             "ort_sha256": ort_sha256,
             "ort_sha256_pinned": config.ort_sha256,
             "http_url": config.embedding_http_url,
-            "min_similarity": min_similarity(
+            "min_similarity": ((min_similarity(
                 config,
                 if config.embedding_backend == "hash" {
                     "hash-"
                 } else {
                     &config.embedding_model
                 },
-            ),
+            ) as f64)
+                * 100.0)
+                .round()
+                / 100.0,
             "min_similarity_configured": config.embedding_min_similarity,
         },
+        "hardware": hardware_report["hardware"],
+        "embedder_recommendation": hardware_report["recommendation"],
         "reranker": {
             "enabled": rr.enabled,
             "backend": rr.backend,

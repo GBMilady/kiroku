@@ -13918,3 +13918,239 @@ fn native_backup_scheduler_config_due_and_catchup() {
         "reattached destination with pending_catchup=true must trigger immediate catch-up"
     );
 }
+
+#[test]
+fn test_onnx_model_catalog_pins_mrl_and_defaults() {
+    use kiroku::embedder::{
+        ARCTIC_QUERY_PREFIX, BGE_EN_QUERY_PREFIX, EMBEDDINGGEMMA_DOC_PREFIX,
+        EMBEDDINGGEMMA_QUERY_PREFIX, ONNX_CATALOG, default_doc_prefix, default_min_similarity,
+        default_query_prefix, lookup_onnx_model,
+    };
+
+    assert_eq!(ONNX_CATALOG.len(), 4);
+    for spec in ONNX_CATALOG {
+        assert!(
+            matches!(spec.license, "MIT" | "Apache-2.0"),
+            "catalog preset {} must be MIT or Apache-2.0",
+            spec.preset
+        );
+        assert_eq!(spec.files.len(), 5);
+        for f in spec.files {
+            assert_eq!(
+                f.sha256.len(),
+                64,
+                "preset {} file {} sha256 must be 64 hex chars",
+                spec.preset,
+                f.local_name
+            );
+            assert!(
+                f.sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "preset {} file {} sha256 must be lowercase hex",
+                spec.preset,
+                f.local_name
+            );
+        }
+        assert!(spec.file_sha256(spec.onnx_local_name).is_some());
+        assert!(spec.file_sha256("tokenizer.json").is_some());
+    }
+
+    // Alias lookup across all presets
+    assert_eq!(
+        lookup_onnx_model("balanced").unwrap().model_id,
+        "BAAI/bge-base-en-v1.5"
+    );
+    assert_eq!(
+        lookup_onnx_model("fast").unwrap().model_id,
+        "BAAI/bge-small-en-v1.5"
+    );
+    assert_eq!(
+        lookup_onnx_model("light").unwrap().model_id,
+        "BAAI/bge-small-en-v1.5"
+    );
+    let arctic = lookup_onnx_model("multilingual").unwrap();
+    assert_eq!(arctic.model_id, "Snowflake/snowflake-arctic-embed-m-v2.0");
+    assert_eq!(arctic.default_dims, 256);
+    assert_eq!(arctic.native_dims, 768);
+    assert_eq!(arctic.pad_id, 1);
+    assert_eq!(arctic.resolve_dims(None), 256);
+    assert_eq!(arctic.resolve_dims(Some(768)), 768);
+    assert_eq!(arctic.resolve_dims(Some(9999)), 256);
+    // RAM guard: default chunk_chars=1500 caps max_length at 512 even on 8192-pos models
+    assert_eq!(arctic.effective_max_length(1500), 512);
+    assert_eq!(arctic.effective_max_length(4000), 2000);
+    assert_eq!(lookup_onnx_model("heavy").unwrap().model_id, "BAAI/bge-m3");
+
+    // Calibrated prefixes & min_similarity
+    assert_eq!(
+        default_query_prefix("BAAI/bge-base-en-v1.5"),
+        Some(BGE_EN_QUERY_PREFIX)
+    );
+    assert_eq!(
+        default_query_prefix("Snowflake/snowflake-arctic-embed-m-v2.0"),
+        Some(ARCTIC_QUERY_PREFIX)
+    );
+    assert_eq!(
+        default_query_prefix("google/embeddinggemma-300m"),
+        Some(EMBEDDINGGEMMA_QUERY_PREFIX)
+    );
+    assert_eq!(
+        default_doc_prefix("google/embeddinggemma-300m"),
+        Some(EMBEDDINGGEMMA_DOC_PREFIX)
+    );
+    assert_eq!(default_min_similarity("BAAI/bge-base-en-v1.5"), 0.58);
+    assert_eq!(default_min_similarity("BAAI/bge-small-en-v1.5"), 0.62);
+    assert_eq!(
+        default_min_similarity("Snowflake/snowflake-arctic-embed-m-v2.0"),
+        0.32
+    );
+    assert_eq!(default_min_similarity("google/embeddinggemma-300m"), 0.38);
+}
+
+#[test]
+fn test_hardware_probe_recommendations_and_legacy_upgrade_guard() {
+    use kiroku::setup::{HardwareSnapshot, InitOptions, recommend_from_hardware, run_init_full};
+
+    // 1. Constrained 2 GB VPS -> fast
+    let vps = HardwareSnapshot {
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        logical_cores: 2,
+        simd: vec!["AVX2".into()],
+        total_ram_mb: Some(2048),
+        available_ram_mb: Some(900),
+        wired_ram_mb: None,
+        disk_free_mb: Some(5000),
+        gpu_hint: None,
+        local_llm_processes: vec![],
+        local_http_endpoints: vec![],
+    };
+    let r_vps = recommend_from_hardware(&vps);
+    assert_eq!(r_vps["recommendation"]["english_primary"], "fast");
+    assert_eq!(r_vps["recommendation"]["heavy_feasible"], false);
+
+    // 2. 36 GB M3 Pro running live llama-server (27 GB wired, ~4 GB available) -> balanced + multilingual
+    let m3_tight = HardwareSnapshot {
+        os: "macos".into(),
+        arch: "aarch64".into(),
+        logical_cores: 12,
+        simd: vec!["NEON".into()],
+        total_ram_mb: Some(36864),
+        available_ram_mb: Some(4200),
+        wired_ram_mb: Some(27800),
+        disk_free_mb: Some(42000),
+        gpu_hint: Some("Apple Silicon Unified Memory (Metal)".into()),
+        local_llm_processes: vec!["llama-server".into()],
+        local_http_endpoints: vec![json!({"service": "llama-server", "port": 8080})],
+    };
+    let r_m3 = recommend_from_hardware(&m3_tight);
+    assert_eq!(r_m3["recommendation"]["english_primary"], "balanced");
+    assert_eq!(
+        r_m3["recommendation"]["multilingual_or_cjk"],
+        "multilingual"
+    );
+    assert_eq!(r_m3["recommendation"]["http_available"], true);
+    assert_eq!(r_m3["recommendation"]["heavy_feasible"], false);
+
+    // 3. 64 GB free workstation -> balanced / multilingual, heavy_feasible=true
+    let ws64 = HardwareSnapshot {
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        logical_cores: 16,
+        simd: vec!["AVX-512".into(), "AVX2".into()],
+        total_ram_mb: Some(65536),
+        available_ram_mb: Some(48000),
+        wired_ram_mb: None,
+        disk_free_mb: Some(200_000),
+        gpu_hint: None,
+        local_llm_processes: vec![],
+        local_http_endpoints: vec![],
+    };
+    let r_ws = recommend_from_hardware(&ws64);
+    assert_eq!(r_ws["recommendation"]["english_primary"], "balanced");
+    assert_eq!(
+        r_ws["recommendation"]["multilingual_or_cjk"],
+        "multilingual"
+    );
+    assert_eq!(r_ws["recommendation"]["heavy_feasible"], true);
+
+    // 4. Legacy v1.3 upgrade guard: existing bge-small dir without config.toml keeps bge-small
+    let td = tempfile::tempdir().unwrap();
+    let legacy_dir = td.path().join("models").join("bge-small-en-v1.5-onnx-Q");
+    fs::create_dir_all(&legacy_dir).unwrap();
+    fs::write(legacy_dir.join("model_optimized.onnx"), b"stub").unwrap();
+    let cfg_legacy = ChronicleConfig::from_env(Some(td.path().to_path_buf()), Some("neon"));
+    assert_eq!(cfg_legacy.embedding_model, "BAAI/bge-small-en-v1.5");
+    assert_eq!(cfg_legacy.models_dir(), legacy_dir);
+
+    // 5. run_init_full: http preset, invalid preset rejection, invalid MRL dims rejection, and config preservation
+    let td2 = tempfile::tempdir().unwrap();
+    let cfg_http = ChronicleConfig::for_test(td2.path().to_path_buf());
+    let init_none = run_init_full(
+        &cfg_http,
+        InitOptions {
+            skip_model: true,
+            force_config: false,
+            watcher_enabled: true,
+            watcher_interval_secs: 120,
+            user_aliases: Some(&["user".into(), "senpai".into()]),
+            embed_model: None,
+            embed_dims: None,
+            embed_http_url: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(init_none["embed_backend"], "none");
+
+    // Switching existing config to http updates [embedder] without clobbering [user] aliases
+    let init_http = run_init_full(
+        &cfg_http,
+        InitOptions {
+            skip_model: false,
+            force_config: false,
+            watcher_enabled: true,
+            watcher_interval_secs: 120,
+            user_aliases: None,
+            embed_model: Some("http"),
+            embed_dims: Some(256),
+            embed_http_url: Some("http://127.0.0.1:11434/v1/embeddings"),
+        },
+    )
+    .unwrap();
+    assert_eq!(init_http["embed_backend"], "http");
+    assert_eq!(init_http["embed_dims"], 256);
+    assert_eq!(init_http["config_embedder_updated"], true);
+    let reloaded = ChronicleConfig::from_env(Some(td2.path().to_path_buf()), None);
+    assert_eq!(reloaded.embedding_backend, "http");
+    assert_eq!(
+        reloaded.embedding_http_url.as_deref(),
+        Some("http://127.0.0.1:11434/v1/embeddings")
+    );
+    assert_eq!(reloaded.embedding_dims, Some(256));
+    assert!(reloaded.user_aliases.iter().any(|a| a == "senpai"));
+
+    // Unknown preset fails clearly
+    assert!(
+        run_init_full(
+            &cfg_http,
+            InitOptions {
+                embed_model: Some("nonexistent-model-xyz"),
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    // Out-of-range MRL dims fails clearly
+    assert!(
+        run_init_full(
+            &cfg_http,
+            InitOptions {
+                embed_model: Some("multilingual"),
+                embed_dims: Some(2048),
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+}

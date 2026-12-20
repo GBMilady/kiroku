@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use sha2::{Digest, Sha256};
 
-pub const DEFAULT_EMBEDDING_MODEL: &str = "BAAI/bge-small-en-v1.5";
+pub const DEFAULT_EMBEDDING_MODEL: &str = "BAAI/bge-base-en-v1.5";
+pub const LEGACY_DEFAULT_EMBEDDING_MODEL: &str = "BAAI/bge-small-en-v1.5";
 pub const DEFAULT_AGENT_ID: &str = "default";
 pub const GROUP_SCOPE: &str = "group";
 pub const USER_SCOPE: &str = "user";
@@ -1279,6 +1280,7 @@ pub struct ChronicleConfig {
     pub embedding_http_url: Option<String>,
     pub embedding_http_api_key: Option<String>,
     pub embedding_dims: Option<usize>,
+    pub embedding_intra_threads: Option<usize>,
     pub embedding_query_prefix: Option<String>,
     pub embedding_doc_prefix: Option<String>,
     pub embedding_chunk_chars: Option<usize>,
@@ -1381,16 +1383,47 @@ impl ChronicleConfig {
             .or(file_cfg.defaults.timezone.clone())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(detect_local_timezone);
-        let model = env_kiroku("EMBED_MODEL")
+        let raw_model = env_kiroku("EMBED_MODEL")
             .or(file_cfg.embedder.model.clone())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_EMBEDDING_MODEL.to_string());
+            .filter(|s| !s.trim().is_empty());
+        let model = match raw_model {
+            Some(m) => {
+                // Allow shorthand preset names ("balanced", "fast", "multilingual", "heavy") in config/env
+                crate::embedder::lookup_onnx_model(&m)
+                    .map(|spec| spec.model_id.to_string())
+                    .unwrap_or(m)
+            }
+            None => {
+                // Seamless upgrade guard: if an existing store already has the legacy v1.3
+                // bge-small model on disk (and not bge-base), keep using bge-small automatically.
+                let legacy_onnx = resolved_data
+                    .join("models")
+                    .join("bge-small-en-v1.5-onnx-Q")
+                    .join("model_optimized.onnx");
+                let balanced_onnx = resolved_data
+                    .join("models")
+                    .join("bge-base-en-v1.5-onnx-int8")
+                    .join("model_int8.onnx");
+                if legacy_onnx.is_file() && !balanced_onnx.is_file() {
+                    LEGACY_DEFAULT_EMBEDDING_MODEL.to_string()
+                } else {
+                    DEFAULT_EMBEDDING_MODEL.to_string()
+                }
+            }
+        };
         let backend = env_kiroku("EMBEDDER")
             .or(file_cfg.embedder.backend.clone())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "onnx".to_string());
         let http_url = env_kiroku("EMBED_HTTP_URL").or(file_cfg.embedder.http_url.clone());
         let http_api_key = env_kiroku("EMBED_HTTP_KEY").or(file_cfg.embedder.http_api_key.clone());
+        let embedding_dims = env_kiroku("EMBED_DIMS")
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&d| d > 0)
+            .or(file_cfg.embedder.dims);
+        let embedding_intra_threads = env_kiroku("EMBED_THREADS")
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0);
         let query_prefix =
             env_kiroku_allow_empty("EMBED_QUERY_PREFIX").or(file_cfg.embedder.query_prefix.clone());
         let doc_prefix =
@@ -1652,7 +1685,8 @@ impl ChronicleConfig {
             embedding_backend: backend,
             embedding_http_url: http_url,
             embedding_http_api_key: http_api_key,
-            embedding_dims: file_cfg.embedder.dims,
+            embedding_dims,
+            embedding_intra_threads,
             embedding_query_prefix: query_prefix,
             embedding_doc_prefix: doc_prefix,
             embedding_chunk_chars: file_cfg.embedder.chunk_chars,
@@ -1709,6 +1743,7 @@ impl ChronicleConfig {
             embedding_http_url: None,
             embedding_http_api_key: None,
             embedding_dims: None,
+            embedding_intra_threads: None,
             embedding_query_prefix: None,
             embedding_doc_prefix: None,
             embedding_chunk_chars: None,
@@ -1833,19 +1868,39 @@ impl ChronicleConfig {
     }
 
     pub fn models_dir(&self) -> PathBuf {
-        let local = self
-            .data_dir
-            .join("models")
-            .join("bge-small-en-v1.5-onnx-Q");
-        if local.join("model_optimized.onnx").exists() {
+        let spec = crate::embedder::lookup_onnx_model(&self.embedding_model)
+            .unwrap_or_else(crate::embedder::default_onnx_spec);
+        let local = self.data_dir.join("models").join(spec.dir_slug);
+        if local.join(spec.onnx_local_name).exists() {
             return local;
         }
         if let Ok(exe) = env::current_exe()
             && let Some(parent) = exe.parent()
         {
-            let bundled = parent.join("models").join("bge-small-en-v1.5-onnx-Q");
-            if bundled.join("model_optimized.onnx").exists() {
+            let bundled = parent.join("models").join(spec.dir_slug);
+            if bundled.join(spec.onnx_local_name).exists() {
                 return bundled;
+            }
+        }
+        // Backwards-compatibility fallback: if using the default model name and a legacy
+        // `bge-small-en-v1.5-onnx-Q` directory is present locally, resolve it cleanly.
+        let legacy = crate::embedder::legacy_fast_onnx_spec();
+        if spec.dir_slug != legacy.dir_slug
+            && self
+                .embedding_model
+                .eq_ignore_ascii_case(DEFAULT_EMBEDDING_MODEL)
+        {
+            let legacy_local = self.data_dir.join("models").join(legacy.dir_slug);
+            if legacy_local.join(legacy.onnx_local_name).exists() {
+                return legacy_local;
+            }
+            if let Ok(exe) = env::current_exe()
+                && let Some(parent) = exe.parent()
+            {
+                let legacy_bundled = parent.join("models").join(legacy.dir_slug);
+                if legacy_bundled.join(legacy.onnx_local_name).exists() {
+                    return legacy_bundled;
+                }
             }
         }
         local

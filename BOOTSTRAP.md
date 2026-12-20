@@ -13,8 +13,14 @@ Before changing any files on the user's machine, ask these five short questions:
    - **Multi-Lineage Mode (Recommended — Core Design):** Each agent keeps their own voice-isolated `self_core` and attributed first-person episodes (grouped by model lineage by default, or split by version/workspace) while sharing neutral `group_core` and cross-agent history. **Even if the user currently only uses one model, recommend starting in Multi-Lineage Mode** (using that agent's real identity like `opus` or `neon` instead of a generic `default`): Kiroku's core purpose—voice isolation, sibling handoff awareness, distinct temperaments, and per-agent reflection—is built around multiple agents, and starting in Multi-Lineage Mode costs zero extra setup while making it effortless to welcome a second model or persona later without untangling merged history.
    - **Single-Agent Mode (Optional):** Works cleanly if the user explicitly wants one merged identity (`default`) across every model they run—just make sure they know Kiroku's richest features are designed for multi-agent continuity so they can opt in deliberately (or switch later).
 3. **Harnesses to connect:** Which coding harnesses or orchestrators do they use? (e.g., **T3 Code**, **Herdr**, Claude Code, Antigravity, Codex, OpenCode, **Hermes Agent** (note any split-use profiles!), Pi / Oh My Pi (`omp`), **Grok Build** IDE/CLI (formerly Cursor)). Also ask if any local harness should be *excluded* from background transcript ingestion (`[paths]`).
-4. **Embeddings, watcher cadence & history backfill:**
-   - **Built-in local ONNX (`BAAI/bge-small-en-v1.5` — Default & Strongly Recommended):** Pre-bundled right inside the `-full` release archive for instant, zero-download offline setup (or auto-downloaded once and SHA-256 verified by `kiroku init` on Light/source installs). Alternatively, point `[embedder]` at an existing local OpenAI-compatible HTTP endpoint (Ollama / `llama-server`). Avoid FTS-only (`--skip-model`) unless the machine is strictly constrained—hybrid semantic + FTS5 recall is core to finding paraphrased/conceptual memories, not just exact keywords.
+4. **Hardware-aware embedding tier, watcher cadence & history backfill:**
+   - **Inspect hardware before choosing an embedding model:** Once the `kiroku` binary is installed (Step 1), run the read-only probe `kiroku init --recommend` (zero writes!) to measure total & available/non-wired RAM (including live local LLM contention from `llama-server` / Ollama on Apple Silicon UMA), CPU SIMD, free disk space, and reachable local HTTP embedding endpoints. Ask whether their store will be **English-primary** or **multilingual / Japanese / CJK**, then present a crisp tailored pick from Kiroku's SHA-256-verified MIT/Apache-2.0 ONNX catalog (all single-file int8 ONNX):
+     - **`balanced` (`BAAI/bge-base-en-v1.5`, MIT — Default & Recommended for English-primary machines):** Pre-bundled in `-full` (~110 MB weights, ~275–420 MB daemon RSS, ~8.5 ms query — lower RAM, faster queries, and stronger fuzzy recall than legacy `bge-small`!).
+     - **`multilingual` (`Snowflake/snowflake-arctic-embed-m-v2.0` @ MRL 256D, Apache-2.0 — Recommended for Japanese/CJK/multilingual stores with >=2 GB free RAM):** ~328 MB download, ~1.0 GB peak RSS, ~9.6 ms query, tiny 256D vector slab (6.5 MB per 25K chunks in `int8` cache; pass `--embed-dims 768` to disable MRL truncation).
+     - **`fast` (`BAAI/bge-small-en-v1.5`, MIT — Safe fallback for constrained/headless machines):** Smallest download (67 MB, 384D) and backwards-compatible default for upgraded v1.3 stores.
+     - **`heavy` (`BAAI/bge-m3`, MIT — Opt-in for >=32 GB free-RAM workstations):** 586 MB download, 1024D, 100+ languages (~2.0–3.5 GB RSS; slower CPU backfill — prefer `http` GPU serving when available).
+     - **`http` (Ollama / `llama-server` / Metal / CUDA):** Best option if the user already runs a GPU-accelerated local embedding server (also the recommended path for `embeddinggemma:300m` or `bge-m3` + optional `[reranker]`).
+     - Avoid FTS-only (`--skip-model` / `--embed-model none`) unless the machine is strictly constrained—hybrid semantic + FTS5 recall is core to finding paraphrased/conceptual memories, not just exact keywords.
    - Keep the **recommended background transcript watcher enabled** (default `120s` poll interval, configurable down to `10s`; powers live `raw_index` recall and autonomous sleep consolidation across all harnesses), or customize its interval?
    - **Historical backpropagation (Recommended — Core Feature):** Encourage ingesting and backpropagating their existing local transcripts right away so every agent wakes up on Day 1 owning the real history you've already built together instead of starting from a blank slate! *(Only skip if they have no prior local transcripts or explicitly want to start fresh.)*
 5. **Unattended sleep consolidation (Optional — Step 7):** Would they like interactive `[REFLECTION DUE]` cues only for now, or native unattended `[sleep]` consolidation (and if so, pure `"kiroku_only"` memory consolidation, `"read_only"` epistemic verification, or `"autonomous"` dream-time)?
@@ -26,7 +32,7 @@ Before changing any files on the user's machine, ask these five short questions:
 Choose the path matching the user's platform:
 
 ### Option A — Prebuilt Release Binary (macOS / Linux / Windows)
-Download the matching archive from GitHub Releases—**Full Bundle** (`-full`, `~70 MB`, **recommended for first-time installs**; pre-bundled with ONNX Runtime + `bge-small-en-v1.5` weights for instant, zero-network setup) or **Light** (`~5 MB`, recommended for upgrades, Ollama/`llama-server`, or FTS-only)—verify `SHA256SUMS.txt`, and place `kiroku` on `PATH` (for example `~/.local/bin/kiroku` on macOS/Linux; if using `-full`, run `kiroku init` from the extracted folder once so it copies the bundled `lib/` and `models/` into `<data_dir>`):
+Download the matching archive from GitHub Releases—**Full Bundle** (`-full`, `~135 MB`, **recommended for first-time installs**; pre-bundled with ONNX Runtime + `bge-base-en-v1.5` int8 weights for instant, zero-network setup) or **Light** (`~5 MB`, recommended for upgrades, `multilingual`/`heavy` downloads, Ollama/`llama-server`, or FTS-only)—verify `SHA256SUMS.txt`, and place `kiroku` on `PATH` (for example `~/.local/bin/kiroku` on macOS/Linux; if using `-full`, run `kiroku init` from the extracted folder once so it copies the bundled `lib/` and `models/` into `<data_dir>`):
 
 ```bash
 mkdir -p ~/.local/bin
@@ -44,7 +50,7 @@ mkdir -p ~/.local/bin
 cp target/release/kiroku ~/.local/bin/kiroku
 ```
 
-*(Note on upgrading in place: copy to `kiroku.new` and atomically `mv -f kiroku.new kiroku` so macOS code-signature caching never kills a running process; run `kiroku verify` (or `kiroku init`) once to stop any older daemon—including the native Windows loopback `[http]` daemon—and migrate cleanly, or `kiroku verify --reseal --force-rebuild-chain --reason "initial keyed seal"` if enabling `KIROKU_INTEGRITY_KEY` on a pre-v2 store; close open `--standalone` sessions on Windows before replacing `kiroku.exe`; and restart long-lived harness sessions so every MCP shim picks up the new binary. Note that `kiroku init` SHA-256 verifies Microsoft ONNX Runtime `v1.20.1` + `bge-small-en-v1.5` on both download and load—if you use a custom/system ORT binary, pin `[embedder] ort_sha256` or set `KIROKU_ALLOW_UNVERIFIED_ONNX=1`. See [EPISTEMIC_INTEGRITY.md](EPISTEMIC_INTEGRITY.md) for the full integrity architecture and recovery guide.)*
+*(Note on upgrading in place: copy to `kiroku.new` and atomically `mv -f kiroku.new kiroku` so macOS code-signature caching never kills a running process; run `kiroku verify` (or `kiroku init`) once to stop any older daemon—including the native Windows loopback `[http]` daemon—and migrate cleanly, or `kiroku verify --reseal --force-rebuild-chain --reason "initial keyed seal"` if enabling `KIROKU_INTEGRITY_KEY` on a pre-v2 store; close open `--standalone` sessions on Windows before replacing `kiroku.exe`; and restart long-lived harness sessions so every MCP shim picks up the new binary. Note that `kiroku init` SHA-256 verifies Microsoft ONNX Runtime `v1.20.1` + every built-in ONNX preset (`balanced`, `fast`, `multilingual`, `heavy`) on both download and load—if you use a custom/system ORT binary, pin `[embedder] ort_sha256` or set `KIROKU_ALLOW_UNVERIFIED_ONNX=1`. Existing stores with legacy `bge-small-en-v1.5` keep working automatically on upgrade without re-embedding unless you explicitly run `kiroku init --embed-model <new-preset>` + `kiroku embed-missing --rechunk`. See [EPISTEMIC_INTEGRITY.md](EPISTEMIC_INTEGRITY.md) for the full integrity architecture and recovery guide.)*
 
 ### Option C — Docker (Not Recommended for Normal Desktop Setups)
 
@@ -60,21 +66,36 @@ All subsequent `kiroku` commands in this guide can be run via `docker exec -i ki
 
 ---
 
-## Step 2: Initialize Storage, Config & Embeddings
+## Step 2: Hardware Probe, Storage & Embeddings
 
 Pick one shared `KIROKU_DATA_DIR` (defaults to `$XDG_DATA_HOME/kiroku` or `~/.local/share/kiroku` on macOS/Linux, `%LOCALAPPDATA%\kiroku` on Windows; set `KIROKU_DATA_DIR` consistently across every harness!).
 
+First, run the read-only hardware probe so you can present a tailored embedding tier recommendation (accounting for total & available/non-wired RAM, active local LLMs like `llama-server` / Ollama, free disk, and language profile):
+
 ```bash
-# Default (Recommended): installs bundled ONNX assets from `-full` (or downloads once on Light/source)
-# and enables the recommended 120s background watcher
+kiroku init --recommend
+```
+
+Then initialize Kiroku with the user's chosen tier:
+
+```bash
+# Default (`balanced` = BAAI/bge-base-en-v1.5 int8): installs bundled ONNX assets from `-full`
+# (or downloads once & SHA-256 verifies on Light/source) and enables the 120s background watcher
 kiroku init
 
-# Optional (`kiroku setup` is an alias for `kiroku init`): customize `[user] aliases`, watcher interval (minimum 10s), disable watcher, or (discouraged fallback) FTS-only:
-# kiroku init --user-aliases "user,yourname,nickname"
-# kiroku init --watcher-interval 60
+# Choose a specific tier (`kiroku setup` is an alias for `kiroku init`):
+# kiroku init --embed-model balanced                                 # English-primary default (110 MB, ~275-420 MB RSS)
+# kiroku init --embed-model multilingual                             # Japanese/CJK/multilingual (Arctic v2 @ MRL 256D, 328 MB, ~1.0 GB peak)
+# kiroku init --embed-model multilingual --embed-dims 768            # Optional full 768D Arctic v2
+# kiroku init --embed-model fast                                     # Constrained/headless fallback (bge-small, 67 MB, 384D)
+# kiroku init --embed-model heavy                                    # >=32 GB free-RAM workstation (bge-m3, 586 MB, 1024D)
+# kiroku init --embed-model http --embed-http-url http://127.0.0.1:11434/v1/embeddings
+# kiroku init --user-aliases "user,yourname,nickname" --watcher-interval 60
 # kiroku init --no-watcher
 # kiroku init --skip-model
 ```
+
+*(Switching tiers on an existing store later: run `kiroku init --embed-model <preset>` followed by `kiroku embed-missing --rechunk` — bulk CLI embedding automatically uses `min(4, ncpu/2)` threads + length-sorted micro-batches while interactive MCP search keeps `2` threads.)*
 
 Verify the installation:
 
@@ -82,7 +103,7 @@ Verify the installation:
 kiroku doctor
 ```
 
-Confirm `"ok": true`, `"database.integrity_check": "ok"`, `"daemon.watcher_enabled": true`, and inspect `"warnings"`.
+Confirm `"ok": true`, `"database.integrity_check": "ok"`, `"daemon.watcher_enabled": true`, check `"hardware"` / `"embedder"`, and inspect `"warnings"`.
 
 ### Optional `<data_dir>/config.toml` Customization
 `kiroku init` writes `<data_dir>/config.toml` automatically; for lineage aliases and defaults, prefer the CLI (`kiroku alias set`, `kiroku alias set --workspace`, `kiroku alias default`) rather than hand-editing TOML:
