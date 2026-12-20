@@ -4117,6 +4117,7 @@ impl ChronicleStore {
             return Ok(report);
         };
         let model_name = emb.model_name().to_string();
+        let expected_dims = emb.dims() as i64;
         let (chunk_chars, overlap_chars) = chunk_params(&self.config);
 
         for &itype in item_types {
@@ -4126,14 +4127,14 @@ impl ChronicleStore {
                 let filter_clause = |alias: &str| -> String {
                     if rechunk {
                         format!(
-                            "LEFT JOIN embeddings em ON em.item_type='{itype}' AND em.item_id={alias}.id AND em.model=?1 AND em.chunk_ix=0 \
-                             WHERE em.item_id IS NULL OR NOT EXISTS (SELECT 1 FROM embeddings em2 WHERE em2.item_type='{itype}' AND em2.item_id={alias}.id AND em2.model=?1 AND em2.chunk_ix > 0)"
+                            "LEFT JOIN embeddings em ON em.item_type='{itype}' AND em.item_id={alias}.id AND em.model=?1 AND em.chunk_ix=0 AND (?2 = 0 OR em.dims = ?2) \
+                             WHERE em.item_id IS NULL OR NOT EXISTS (SELECT 1 FROM embeddings em2 WHERE em2.item_type='{itype}' AND em2.item_id={alias}.id AND em2.model=?1 AND (?2 = 0 OR em2.dims = ?2) AND em2.chunk_ix > 0)"
                         )
                     } else {
                         // CRITICAL: pin `em.chunk_ix = 0` so SQLite uses PRIMARY KEY (item_type, item_id, chunk_ix)
                         // instead of `idx_embeddings_type_model (item_type, model)` (which causes an O(N*M) scan!).
                         format!(
-                            "LEFT JOIN embeddings em ON em.item_type='{itype}' AND em.item_id={alias}.id AND em.chunk_ix=0 AND em.model=?1 WHERE em.item_id IS NULL"
+                            "LEFT JOIN embeddings em ON em.item_type='{itype}' AND em.item_id={alias}.id AND em.chunk_ix=0 AND em.model=?1 AND (?2 = 0 OR em.dims = ?2) WHERE em.item_id IS NULL"
                         )
                     }
                 };
@@ -4149,7 +4150,7 @@ impl ChronicleStore {
                         );
                         let mut stmt = conn.prepare(&sql)?;
                         let rows = stmt
-                            .query_map(params![model_name], |r| {
+                            .query_map(params![model_name, expected_dims], |r| {
                                 let id: String = r.get(0)?;
                                 let local_date: String = r.get(1)?;
                                 let author: String = r
@@ -4200,7 +4201,7 @@ impl ChronicleStore {
                         );
                         let mut stmt = conn.prepare(&sql)?;
                         let rows = stmt
-                            .query_map(params![model_name], |r| {
+                            .query_map(params![model_name, expected_dims], |r| {
                                 let id: String = r.get(0)?;
                                 let lvl: String = r.get(1)?;
                                 let author: String = r
@@ -4233,7 +4234,7 @@ impl ChronicleStore {
                         );
                         let mut stmt = conn.prepare(&sql)?;
                         let rows = stmt
-                            .query_map(params![model_name], |r| {
+                            .query_map(params![model_name, expected_dims], |r| {
                                 let id: String = r.get(0)?;
                                 let scope: String = r
                                     .get::<_, Option<String>>(1)?
@@ -4261,7 +4262,7 @@ impl ChronicleStore {
                         );
                         let mut stmt = conn.prepare(&sql)?;
                         let rows = stmt
-                            .query_map(params![model_name], |r| {
+                            .query_map(params![model_name, expected_dims], |r| {
                                 Ok((
                                     r.get::<_, String>(0)?,
                                     r.get::<_, String>(1)?,
@@ -4430,19 +4431,46 @@ impl ChronicleStore {
 
     /// Count items across all 4 scopes that lack any embedding under `model_name`.
     pub fn count_missing_embeddings_conn(conn: &Connection, model_name: &str) -> i64 {
+        Self::count_missing_embeddings_for_dims_conn(conn, model_name, 0)
+    }
+
+    /// Count items across all 4 scopes lacking an embedding for `(model_name, expected_dims)`
+    /// (`expected_dims == 0` matches any stored dimension).
+    pub fn count_missing_embeddings_for_dims_conn(
+        conn: &Connection,
+        model_name: &str,
+        expected_dims: i64,
+    ) -> i64 {
         let q = |sql: &str| -> i64 {
-            conn.query_row(sql, params![model_name], |r| r.get(0))
+            conn.query_row(sql, params![model_name, expected_dims], |r| r.get(0))
                 .unwrap_or(0)
         };
         q(
-            "SELECT COUNT(*) FROM episodes t WHERE NOT EXISTS (SELECT 1 FROM embeddings e WHERE e.item_type='episodes' AND e.item_id=t.id AND e.model=?1 AND e.chunk_ix=0)",
+            "SELECT COUNT(*) FROM episodes t WHERE NOT EXISTS (SELECT 1 FROM embeddings e WHERE e.item_type='episodes' AND e.item_id=t.id AND e.model=?1 AND (?2 = 0 OR e.dims = ?2) AND e.chunk_ix=0)",
         ) + q(
-            "SELECT COUNT(*) FROM chapters t WHERE NOT EXISTS (SELECT 1 FROM embeddings e WHERE e.item_type='chapters' AND e.item_id=t.id AND e.model=?1 AND e.chunk_ix=0)",
+            "SELECT COUNT(*) FROM chapters t WHERE NOT EXISTS (SELECT 1 FROM embeddings e WHERE e.item_type='chapters' AND e.item_id=t.id AND e.model=?1 AND (?2 = 0 OR e.dims = ?2) AND e.chunk_ix=0)",
         ) + q(
-            "SELECT COUNT(*) FROM facts t WHERE NOT EXISTS (SELECT 1 FROM embeddings e WHERE e.item_type='facts' AND e.item_id=t.id AND e.model=?1 AND e.chunk_ix=0)",
+            "SELECT COUNT(*) FROM facts t WHERE NOT EXISTS (SELECT 1 FROM embeddings e WHERE e.item_type='facts' AND e.item_id=t.id AND e.model=?1 AND (?2 = 0 OR e.dims = ?2) AND e.chunk_ix=0)",
         ) + q(
-            "SELECT COUNT(*) FROM raw_index t WHERE NOT EXISTS (SELECT 1 FROM embeddings e WHERE e.item_type='raw_index' AND e.item_id=t.id AND e.model=?1 AND e.chunk_ix=0)",
+            "SELECT COUNT(*) FROM raw_index t WHERE NOT EXISTS (SELECT 1 FROM embeddings e WHERE e.item_type='raw_index' AND e.item_id=t.id AND e.model=?1 AND (?2 = 0 OR e.dims = ?2) AND e.chunk_ix=0)",
         )
+    }
+
+    /// Count stored items under `model_name` whose `chunk_ix = 0` vector has a dimension other than `expected_dims`.
+    pub fn count_dims_mismatch_conn(
+        conn: &Connection,
+        model_name: &str,
+        expected_dims: i64,
+    ) -> i64 {
+        if expected_dims <= 0 {
+            return 0;
+        }
+        conn.query_row(
+            "SELECT COUNT(*) FROM embeddings WHERE model = ?1 AND chunk_ix = 0 AND dims != ?2",
+            params![model_name, expected_dims],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
     }
 
     /// Track per-lineage last-booted Kiroku version in `<data_dir>/.boot_seen_versions.json`.

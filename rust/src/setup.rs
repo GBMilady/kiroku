@@ -833,8 +833,9 @@ pub fn run_init_with_watcher(
     )
 }
 
-/// Update `[embedder]` keys in an existing `config.toml` when the user explicitly switches
-/// models via `kiroku init --embed-model <preset>` without wiping unrelated settings.
+/// Update `[embedder]` keys in an existing `config.toml` atomically (`0600` tmp+rename)
+/// without wiping unrelated user settings. When switching to a different model or backend,
+/// clears stale model-specific pins/thresholds/prefixes so old settings never poison the new tier.
 fn update_existing_config_embedder(
     cfg_path: &Path,
     backend: &str,
@@ -850,6 +851,19 @@ fn update_existing_config_embedder(
         .entry("embedder")
         .or_insert_with(|| toml::Value::Table(toml::Table::new()));
     if let Some(t) = emb.as_table_mut() {
+        let prev_model = t
+            .get("model")
+            .and_then(toml::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let prev_backend = t
+            .get("backend")
+            .and_then(toml::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let model_changed = !prev_model.eq_ignore_ascii_case(model);
+        let backend_changed = !prev_backend.eq_ignore_ascii_case(backend);
+
         t.insert("backend".into(), toml::Value::String(backend.to_string()));
         t.insert("model".into(), toml::Value::String(model.to_string()));
         if let Some(d) = dims {
@@ -857,8 +871,19 @@ fn update_existing_config_embedder(
         } else {
             t.remove("dims");
         }
-        if let Some(u) = http_url.filter(|s| !s.trim().is_empty()) {
-            t.insert("http_url".into(), toml::Value::String(u.trim().to_string()));
+        if backend.eq_ignore_ascii_case("http") || backend.eq_ignore_ascii_case("openai") {
+            if let Some(u) = http_url.filter(|s| !s.trim().is_empty()) {
+                t.insert("http_url".into(), toml::Value::String(u.trim().to_string()));
+            }
+        } else if backend_changed {
+            t.remove("http_url");
+        }
+        if model_changed {
+            // Clear stale model-specific pins, cosine thresholds, and prefixes from the prior model.
+            t.remove("model_sha256");
+            t.remove("min_similarity");
+            t.remove("query_prefix");
+            t.remove("doc_prefix");
         }
     }
     if let Some(w) = table.get_mut("watcher").and_then(toml::Value::as_table_mut) {
@@ -868,7 +893,11 @@ fn update_existing_config_embedder(
         );
     }
     let rendered = toml::to_string_pretty(&table)?;
-    fs::write(cfg_path, rendered)?;
+    let tmp = cfg_path.with_extension(format!("toml.tmp.{}", std::process::id()));
+    fs::write(&tmp, rendered)?;
+    #[cfg(unix)]
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    fs::rename(&tmp, cfg_path)?;
     Ok(true)
 }
 
@@ -913,10 +942,42 @@ pub fn run_init_full(config: &ChronicleConfig, opts: InitOptions<'_>) -> Result<
         }
     }
 
+    // Inspect existing config.toml (unless --force-config) so bare `kiroku init` re-runs and
+    // `--embed-dims` overrides honor an already-configured model (including legacy v1.3 bge-small).
+    let cfg_path = config.config_toml_path();
+    let existing_file_cfg: Option<crate::config::FileConfig> =
+        if cfg_path.is_file() && !opts.force_config {
+            fs::read_to_string(&cfg_path)
+                .ok()
+                .and_then(|raw| toml::from_str::<crate::config::FileConfig>(&raw).ok())
+        } else {
+            None
+        };
+    let existing_backend = existing_file_cfg
+        .as_ref()
+        .and_then(|c| c.embedder.backend.as_deref())
+        .map(|s| s.trim().to_ascii_lowercase());
+    let existing_model = existing_file_cfg
+        .as_ref()
+        .and_then(|c| c.embedder.model.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let existing_dims = existing_file_cfg.as_ref().and_then(|c| c.embedder.dims);
+    let existing_http_url = existing_file_cfg
+        .as_ref()
+        .and_then(|c| c.embedder.http_url.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     // Resolve requested embedder mode & spec
     let raw_choice = opts.embed_model.map(str::trim).filter(|s| !s.is_empty());
     let explicit_embed_switch =
         raw_choice.is_some() || opts.embed_dims.is_some() || opts.embed_http_url.is_some();
+    let upgrading_from_none = existing_backend
+        .as_deref()
+        .is_some_and(|b| b == "none" || b == "disabled")
+        && !opts.skip_model
+        && raw_choice.is_none();
 
     enum SelectedBackend {
         None,
@@ -939,46 +1000,80 @@ pub fn run_init_full(config: &ChronicleConfig, opts: InitOptions<'_>) -> Result<
     } else if raw_choice
         .is_some_and(|c| c.eq_ignore_ascii_case("http") || c.eq_ignore_ascii_case("openai"))
         || opts.embed_http_url.is_some()
+        || (raw_choice.is_none()
+            && existing_backend
+                .as_deref()
+                .is_some_and(|b| b == "http" || b == "openai"))
     {
         let url = opts
             .embed_http_url
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .or(existing_http_url)
             .unwrap_or("http://127.0.0.1:11434/v1/embeddings")
             .to_string();
         let model = match raw_choice {
             Some(c) if !c.eq_ignore_ascii_case("http") && !c.eq_ignore_ascii_case("openai") => {
                 c.to_string()
             }
-            _ => "bge-m3".to_string(),
+            _ => existing_model.unwrap_or("bge-m3").to_string(),
         };
         SelectedBackend::Http {
             model,
             url,
-            dims: opts.embed_dims,
+            dims: opts.embed_dims.or(existing_dims),
         }
     } else {
+        let legacy_onnx_present = config
+            .data_dir
+            .join("models")
+            .join(crate::embedder::legacy_fast_onnx_spec().dir_slug)
+            .join(crate::embedder::legacy_fast_onnx_spec().onnx_local_name)
+            .is_file();
         let spec = match raw_choice {
             Some(name) => lookup_onnx_model(name).ok_or_else(|| {
                 anyhow!(
                     "Unknown --embed-model {name:?}. Supported presets: balanced (BAAI/bge-base-en-v1.5), fast (BAAI/bge-small-en-v1.5), multilingual (Snowflake/snowflake-arctic-embed-m-v2.0), heavy (BAAI/bge-m3), http, none"
                 )
             })?,
-            None => default_onnx_spec(),
+            None if upgrading_from_none => {
+                if legacy_onnx_present {
+                    crate::embedder::legacy_fast_onnx_spec()
+                } else {
+                    default_onnx_spec()
+                }
+            }
+            None if existing_file_cfg.is_some() => existing_model
+                .and_then(lookup_onnx_model)
+                .or_else(|| {
+                    if legacy_onnx_present {
+                        Some(crate::embedder::legacy_fast_onnx_spec())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(default_onnx_spec),
+            None => {
+                if legacy_onnx_present {
+                    crate::embedder::legacy_fast_onnx_spec()
+                } else {
+                    default_onnx_spec()
+                }
+            }
         };
         if let Some(d) = opts.embed_dims
-            && (d == 0 || d > spec.native_dims)
+            && !spec.supported_mrl_dims.contains(&d)
         {
             return Err(anyhow!(
-                "--embed-dims {d} is out of range for preset '{}' ({}, native dims = {}; supported MRL dims: {:?})",
+                "--embed-dims {d} is not supported for preset '{}' ({}; supported dims: {:?})",
                 spec.preset,
                 spec.model_id,
-                spec.native_dims,
                 spec.supported_mrl_dims
             ));
         }
         let persisted_dims = match opts.embed_dims {
             Some(d) => Some(d),
+            None if raw_choice.is_none() && existing_dims.is_some() => existing_dims,
             None if spec.default_dims != spec.native_dims => Some(spec.default_dims),
             None => None,
         };
@@ -1136,42 +1231,54 @@ pub fn run_init_full(config: &ChronicleConfig, opts: InitOptions<'_>) -> Result<
         let _ = run_set_user_aliases(config, raw_aliases)?;
     }
 
-    // If upgrading an existing `--skip-model` install OR explicitly switching `--embed-model`,
-    // update `[embedder]` in existing config.toml without clobbering user aliases/sleep/paths.
+    // If upgrading an existing `--skip-model` install OR explicitly switching `--embed-model`/`--embed-dims`,
+    // update `[embedder]` atomically in existing config.toml so disk and config stay 100% consistent.
     let mut cfg_upgraded_to_onnx = false;
     let mut cfg_embedder_updated = false;
-    if !cfg_created {
-        let cfg_path = config.config_toml_path();
-        if explicit_embed_switch {
-            cfg_embedder_updated = update_existing_config_embedder(
-                &cfg_path,
-                effective_backend,
-                &effective_model,
-                effective_dims,
-                effective_http_url.as_deref(),
-                effective_embed,
-            )?;
-            cfg_upgraded_to_onnx = effective_backend == "onnx";
-        } else if effective_embed
-            && let Ok(existing) = fs::read_to_string(&cfg_path)
-            && (existing.contains("backend = \"none\"") || existing.contains("backend = 'none'"))
-        {
-            let updated = existing
-                .replace("backend = \"none\"", "backend = \"onnx\"")
-                .replace("backend = 'none'", "backend = \"onnx\"")
-                .replace("embed_new_turns = false", "embed_new_turns = true");
-            if updated != existing && fs::write(&cfg_path, updated).is_ok() {
-                cfg_upgraded_to_onnx = true;
-            }
-        }
+    if !cfg_created && (explicit_embed_switch || (upgrading_from_none && effective_embed)) {
+        cfg_embedder_updated = update_existing_config_embedder(
+            &cfg_path,
+            effective_backend,
+            &effective_model,
+            effective_dims,
+            effective_http_url.as_deref(),
+            effective_embed,
+        )?;
+        cfg_upgraded_to_onnx = effective_backend == "onnx";
     }
 
-    // Reload config from disk (reflecting newly written or upgraded config.toml) and verify schema + ONNX readiness
+    // Reload config from disk (reflecting newly written or upgraded config.toml) and stop any older
+    // daemon BEFORE opening the store / loading ONNX so we never hold two ONNX sessions in RAM.
     let effective_cfg = ChronicleConfig::from_env(Some(config.data_dir.clone()), None);
+    let daemon_reloaded =
+        crate::daemon::stop_daemon_if_running(&effective_cfg.socket_path, &effective_cfg.data_dir)
+            .unwrap_or(false);
+
     let store = ChronicleStore::open(effective_cfg.clone())?;
     let degraded = store.is_degraded_fts_only();
     let onnx_ready = !degraded && effective_cfg.embedding_backend == "onnx";
-    let embedded_existing = if onnx_ready {
+    // Auto-embed inline during `init` only for small stores (<= 256 missing items) so switching
+    // models on a large multi-thousand-turn store finishes instantly and directs the user to
+    // `kiroku embed-missing --rechunk` (which runs with bulk threads).
+    let missing_for_init = if onnx_ready {
+        Connection::open(effective_cfg.db_path())
+            .ok()
+            .map(|c| {
+                let d = effective_cfg
+                    .embedding_dims
+                    .unwrap_or_else(|| resolve_onnx_spec(&effective_cfg).default_dims)
+                    as i64;
+                ChronicleStore::count_missing_embeddings_for_dims_conn(
+                    &c,
+                    &effective_cfg.embedding_model,
+                    d,
+                )
+            })
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let embedded_existing = if onnx_ready && missing_for_init > 0 && missing_for_init <= 256 {
         store
             .embed_missing(crate::storage::VALID_SCOPES, 32)
             .unwrap_or(0)
@@ -1185,11 +1292,6 @@ pub fn run_init_full(config: &ChronicleConfig, opts: InitOptions<'_>) -> Result<
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(effective_cfg.db_path(), fs::Permissions::from_mode(0o600));
     }
-
-    // Stop any older daemon so the next MCP call reloads with the newly configured embedder!
-    let daemon_reloaded =
-        crate::daemon::stop_daemon_if_running(&effective_cfg.socket_path, &effective_cfg.data_dir)
-            .unwrap_or(false);
 
     let mode_desc = match effective_cfg.embedding_backend.as_str() {
         "http" | "openai" => "hybrid_http",
@@ -1231,7 +1333,7 @@ pub fn run_init_full(config: &ChronicleConfig, opts: InitOptions<'_>) -> Result<
 
 /// Concise capability rundown for the current binary release (surfaced in `kiroku doctor`
 /// and once per lineage in `[UPGRADED: ...]` on the first `kiroku_boot` after an upgrade).
-pub const RELEASE_HIGHLIGHTS: &str = "Security hardening (least-privilege sleep, mutual HMAC /health, bounded HTTP & HTTPS guard, framed boot data, SHA-256 ONNX/ORT pins, private socket dir, rusqlite/zip updates) + two-stage boot";
+pub const RELEASE_HIGHLIGHTS: &str = "Curated SHA-256-pinned ONNX catalog (bge-base default, Arctic v2 MRL 256D multilingual) & hardware probe + 4x-compact int8 RAM vector cache & boot/search perf + native in-daemon 3-2-1 backup scheduler + 6/9 hermetic sleep lockdown & tool_policy tiers";
 
 /// Fast (~50 ms) health check across SQLite integrity, FTS/embedding coverage, ONNX assets,
 /// live daemon state, socket permissions, and backup freshness.
@@ -1243,6 +1345,7 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
     let mut counts = json!({});
     let mut missing_embeddings = json!({});
     let mut rechunk_pending: i64 = 0;
+    let mut dims_mismatch_count: i64 = 0;
     let mut epistemic_integrity: Option<Value> = None;
     let mut epistemic_integrity_err: Option<String> = None;
 
@@ -1306,9 +1409,20 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
                 _ => Some(config.embedding_model.clone()),
             };
             if let Some(ref m) = active_model {
+                let expected_dims: i64 =
+                    match config.embedding_backend.trim().to_lowercase().as_str() {
+                        "onnx" => {
+                            resolve_onnx_spec(config).resolve_dims(config.embedding_dims) as i64
+                        }
+                        "hash" => config.embedding_dims.unwrap_or(128) as i64,
+                        _ => config.embedding_dims.unwrap_or(0) as i64,
+                    };
                 let (chunk_chars, _) = crate::embedder::chunk_params(config);
                 rechunk_pending = ChronicleStore::count_rechunk_pending_conn(&conn, m, chunk_chars);
-                let missing_total = ChronicleStore::count_missing_embeddings_conn(&conn, m);
+                let missing_total =
+                    ChronicleStore::count_missing_embeddings_for_dims_conn(&conn, m, expected_dims);
+                dims_mismatch_count =
+                    ChronicleStore::count_dims_mismatch_conn(&conn, m, expected_dims);
                 let total_items = ep_all
                     + q("SELECT COUNT(*) FROM chapters")
                     + q("SELECT COUNT(*) FROM facts")
@@ -1386,6 +1500,12 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
     if rechunk_pending > 0 {
         warnings.push(format!(
             "{rechunk_pending} long item(s) still use pre-v3 single-chunk vectors — run `kiroku embed-missing --rechunk` for full-turn semantic recall."
+        ));
+    }
+    if dims_mismatch_count > 0 {
+        warnings.push(format!(
+            "{dims_mismatch_count} item(s) have stored embeddings with mismatched vector dims for model '{}' — run `kiroku embed-missing` to re-embed them at the active dimension.",
+            config.embedding_model
         ));
     }
     let sleep_agents_paused = paused_sleep_agents(config);
@@ -2936,11 +3056,13 @@ pub fn sleep_harness_supports_read_only(harness: &str) -> bool {
 
 /// Resolve the effective `SleepToolPolicy` for a `[[sleep.agents]]` entry:
 /// - Explicit `tool_policy` (`"kiroku_only"` | `"read_only"` | `"autonomous"`) always wins.
-/// - When `tool_policy` is omitted on a mechanically scoped harness (`claude`, `hermes`, `grok`,
-///   `opencode`, `pi`, `agy`) and `allow_unrestricted_tools = true`, unlocks `Autonomous` so users
-///   opting in on those harnesses are no longer kept locked to Kiroku MCP.
-/// - Otherwise defaults to `KirokuOnly` (preserving `v1.3.5` behavior on un-scopable harnesses where
-///   `allow_unrestricted_tools = true` unblocks pure consolidation without surprise Pass 2 writes).
+/// - When `tool_policy` is omitted on `claude` or `hermes` (mechanically scoped since v1.3.5) and
+///   `allow_unrestricted_tools = true`, unlocks `Autonomous` so users opting in on those harnesses
+///   are no longer kept locked to Kiroku MCP.
+/// - On harnesses that required `allow_unrestricted_tools = true` in v1.3.5 just to run pure
+///   consolidation (`grok`, `opencode`, `pi`, `agy`, `codex`, `omp`, `cursor`), omitting
+///   `tool_policy` keeps `KirokuOnly` so upgrading never triggers a surprise two-pass `Autonomous`
+///   dream-time run (set `tool_policy = "autonomous"` explicitly to opt in).
 pub fn resolve_sleep_tool_policy(entry: &SleepAgentConfig) -> Result<SleepToolPolicy> {
     if let Some(raw) = entry
         .tool_policy
@@ -2950,7 +3072,12 @@ pub fn resolve_sleep_tool_policy(entry: &SleepAgentConfig) -> Result<SleepToolPo
     {
         return SleepToolPolicy::parse_str(raw);
     }
-    if entry.allow_unrestricted_tools && sleep_harness_is_mechanically_scoped(&entry.harness) {
+    if entry.allow_unrestricted_tools
+        && matches!(
+            entry.harness.trim().to_lowercase().as_str(),
+            "claude" | "hermes"
+        )
+    {
         return Ok(SleepToolPolicy::Autonomous);
     }
     Ok(SleepToolPolicy::KirokuOnly)
@@ -3008,6 +3135,7 @@ pub struct HermeticSleepSandbox {
     _tempdir: tempfile::TempDir,
     pub work_dir: PathBuf,
     pub env_overrides: Vec<(String, String)>,
+    pub env_removes: Vec<String>,
     pub leader_socket: Option<PathBuf>,
     pub config_path: PathBuf,
 }
@@ -3305,6 +3433,14 @@ pub fn prepare_grok_sleep_sandbox(
         _tempdir: td,
         work_dir,
         env_overrides,
+        env_removes: vec![
+            "GROK_CLAUDE_HOOKS_ENABLED".to_string(),
+            "GROK_CONFIG".to_string(),
+            "GROK_CONFIG_PATH".to_string(),
+            "GROK_MCP_CONFIG".to_string(),
+            "GROK_SYSTEM_PROMPT".to_string(),
+            "GROK_TOOLS".to_string(),
+        ],
         leader_socket: Some(leader_socket),
         config_path,
     })
@@ -3393,6 +3529,10 @@ pub fn prepare_opencode_sleep_sandbox(
             "XDG_CACHE_HOME".to_string(),
             xdg_cache.to_string_lossy().into_owned(),
         ),
+        (
+            "OPENCODE_DISABLE_PROJECT_CONFIG".to_string(),
+            "1".to_string(),
+        ),
     ];
     #[cfg(windows)]
     env_overrides.push((
@@ -3404,6 +3544,11 @@ pub fn prepare_opencode_sleep_sandbox(
         _tempdir: td,
         work_dir,
         env_overrides,
+        env_removes: vec![
+            "OPENCODE_CONFIG".to_string(),
+            "OPENCODE_CONFIG_CONTENT".to_string(),
+            "OPENCODE_CONFIG_DIR".to_string(),
+        ],
         leader_socket: None,
         config_path,
     })
@@ -3490,6 +3635,11 @@ pub fn prepare_pi_sleep_sandbox(
         _tempdir: td,
         work_dir,
         env_overrides,
+        env_removes: vec![
+            "PI_CONFIG_DIR".to_string(),
+            "PI_MCP_CONFIG".to_string(),
+            "PI_SETTINGS_PATH".to_string(),
+        ],
         leader_socket: None,
         config_path,
     })
@@ -3585,6 +3735,7 @@ pub fn prepare_agy_sleep_sandbox(
         _tempdir: td,
         work_dir,
         env_overrides: Vec::new(),
+        env_removes: Vec::new(),
         leader_socket: None,
         config_path,
     })
@@ -3995,10 +4146,12 @@ fn try_acquire_sleep_lock(data_dir: &Path) -> Result<Option<File>> {
     Ok(Some(file))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_with_timeout(
     program: &str,
     args: &[String],
     envs: &[(&str, &str)],
+    env_removes: &[String],
     work_dir: &Path,
     private_sandbox: bool,
     log_path: &Path,
@@ -4021,6 +4174,9 @@ fn spawn_with_timeout(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::from(log_out))
         .stderr(std::process::Stdio::from(log_err));
+    for k in env_removes {
+        cmd.env_remove(k);
+    }
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -4428,6 +4584,10 @@ pub fn run_sleep_consolidation(
                     p1_envs.push((k.as_str(), v.as_str()));
                 }
             }
+            let p1_env_removes: &[String] = p1_hermetic
+                .as_ref()
+                .map(|sb| sb.env_removes.as_slice())
+                .unwrap_or(&[]);
             let p1_work_dir = p1_hermetic
                 .as_ref()
                 .map(|sb| sb.work_dir.as_path())
@@ -4436,6 +4596,7 @@ pub fn run_sleep_consolidation(
                 &p1_prog,
                 &p1_args,
                 &p1_envs,
+                p1_env_removes,
                 p1_work_dir,
                 true,
                 &p1_log,
@@ -4449,6 +4610,7 @@ pub fn run_sleep_consolidation(
                             &p2_prog,
                             &p2_args,
                             &envs,
+                            &[],
                             &activity_workdir,
                             activity_is_sandbox,
                             &p2_log,
@@ -4663,6 +4825,10 @@ pub fn run_sleep_consolidation(
                     run_envs.push((k.as_str(), v.as_str()));
                 }
             }
+            let run_env_removes: &[String] = hermetic_sb
+                .as_ref()
+                .map(|sb| sb.env_removes.as_slice())
+                .unwrap_or(&[]);
             let effective_run_dir = hermetic_sb
                 .as_ref()
                 .map(|sb| sb.work_dir.as_path())
@@ -4671,6 +4837,7 @@ pub fn run_sleep_consolidation(
                 &program,
                 &args,
                 &run_envs,
+                run_env_removes,
                 effective_run_dir,
                 run_is_sandbox,
                 &log_path,
@@ -4925,7 +5092,7 @@ pub fn emit_docker_sleep_host_helper(
                  \x20   mkdir -p -m 700 \"$OC_TMP/home\" \"$OC_TMP/config/opencode\" \"$OC_TMP/share/opencode\" \"$OC_TMP/state\" \"$OC_TMP/cache\" \"$OC_TMP/work\"\n\
                  \x20   printf '%s' {json_sh} > \"$OC_TMP/config/opencode/opencode.jsonc\" && chmod 600 \"$OC_TMP/config/opencode/opencode.jsonc\"\n\
                  \x20   [ -f \"$HOME/.local/share/opencode/auth.json\" ] && ln -s \"$HOME/.local/share/opencode/auth.json\" \"$OC_TMP/share/opencode/auth.json\" || true\n\
-                 \x20   (cd \"$OC_TMP/work\" && HOME=\"$OC_TMP/home\" XDG_CONFIG_HOME=\"$OC_TMP/config\" XDG_DATA_HOME=\"$OC_TMP/share\" XDG_STATE_HOME=\"$OC_TMP/state\" XDG_CACHE_HOME=\"$OC_TMP/cache\" {cmd_line}) || true\n\
+                 \x20   (cd \"$OC_TMP/work\" && env -u OPENCODE_CONFIG -u OPENCODE_CONFIG_CONTENT -u OPENCODE_CONFIG_DIR OPENCODE_DISABLE_PROJECT_CONFIG=1 HOME=\"$OC_TMP/home\" XDG_CONFIG_HOME=\"$OC_TMP/config\" XDG_DATA_HOME=\"$OC_TMP/share\" XDG_STATE_HOME=\"$OC_TMP/state\" XDG_CACHE_HOME=\"$OC_TMP/cache\" {cmd_line}) || true\n\
                  \x20   rm -rf \"$OC_TMP\""
             )
         } else if h_norm == "pi" && policy == SleepToolPolicy::KirokuOnly {

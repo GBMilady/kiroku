@@ -693,8 +693,10 @@ pub fn backup_chronicle(
                 prev.insert("last_attempt_at".into(), json!(created_at));
                 prev.insert("last_status".into(), json!("error"));
                 prev.insert("last_error".into(), json!(e.to_string()));
-                prev.insert("pending_catchup".into(), json!(true));
-                prev.insert("pending_stamp".into(), json!(stamp));
+                // Only `skipped_unmounted` sets `pending_catchup = true` for fast reattach catch-up;
+                // write errors on a mounted volume (e.g. disk full / EACCES) back off until `interval_hours`
+                // instead of storming healthy destinations every 5 minutes.
+                prev.insert("pending_catchup".into(), json!(false));
                 let last_synced = prev
                     .get("last_synced_stamp")
                     .cloned()
@@ -1013,7 +1015,7 @@ pub fn backup_transcript_replays(
                 prev.insert("last_attempt_at".into(), json!(created_at));
                 prev.insert("last_status".into(), json!("error"));
                 prev.insert("last_error".into(), json!(e.to_string()));
-                prev.insert("pending_catchup".into(), json!(true));
+                prev.insert("pending_catchup".into(), json!(false));
                 let last_ok = prev.get("last_success_at").cloned().unwrap_or(Value::Null);
                 state["transcript_replays"]
                     .as_object_mut()
@@ -1557,14 +1559,20 @@ pub fn last_backup_run_at(config: &ChronicleConfig) -> Option<String> {
 pub fn backup_schedule_due(config: &ChronicleConfig) -> bool {
     let state = load_sync_state(config);
     let dests = configured_backup_dests(config);
+    let is_unmounted_catchup = |entry: &Value| -> bool {
+        let pending = entry
+            .get("pending_catchup")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let status = entry.get("last_status").and_then(Value::as_str);
+        // Only fast-track catch-up after an unmounted skip (never after a mounted write error).
+        pending && status != Some("error")
+    };
     if let Some(ch_map) = state.get("chronicle").and_then(Value::as_object) {
         for d in &dests {
             let key = d.to_string_lossy();
             if let Some(entry) = ch_map.get(key.as_ref())
-                && entry
-                    .get("pending_catchup")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
+                && is_unmounted_catchup(entry)
                 && is_mount_available(d)
             {
                 return true;
@@ -1577,10 +1585,7 @@ pub fn backup_schedule_due(config: &ChronicleConfig) -> bool {
         for d in configured_transcript_dests(config, &dests) {
             let key = d.to_string_lossy();
             if let Some(entry) = tr_map.get(key.as_ref())
-                && entry
-                    .get("pending_catchup")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
+                && is_unmounted_catchup(entry)
                 && is_mount_available(&d)
             {
                 return true;
@@ -1599,13 +1604,13 @@ pub fn backup_schedule_due(config: &ChronicleConfig) -> bool {
 }
 
 #[cfg(unix)]
-struct BackupRunLock {
+pub struct BackupRunLock {
     _file: File,
 }
 
 #[cfg(unix)]
 impl BackupRunLock {
-    fn try_acquire(data_dir: &Path) -> Result<Option<Self>> {
+    pub fn try_acquire(data_dir: &Path) -> Result<Option<Self>> {
         use std::os::unix::io::AsRawFd;
         fs::create_dir_all(data_dir)?;
         let lock_path = data_dir.join(".backup.lock");
@@ -1634,11 +1639,11 @@ static BACKUP_IN_PROGRESS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(not(unix))]
-struct BackupRunLock;
+pub struct BackupRunLock;
 
 #[cfg(not(unix))]
 impl BackupRunLock {
-    fn try_acquire(_data_dir: &Path) -> Result<Option<Self>> {
+    pub fn try_acquire(_data_dir: &Path) -> Result<Option<Self>> {
         use std::sync::atomic::Ordering;
         if BACKUP_IN_PROGRESS
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)

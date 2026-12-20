@@ -7,8 +7,8 @@ use clap::{Parser, Subcommand};
 use serde_json::json;
 
 use kiroku::backup::{
-    backup_chronicle, backup_status_report, backup_transcript_replays, restore_chronicle,
-    sync_offsite_vault,
+    BackupRunLock, backup_chronicle, backup_status_report, backup_transcript_replays,
+    restore_chronicle, sync_offsite_vault,
 };
 use kiroku::brief::{render_boot_brief, render_boot_stage2};
 use kiroku::config::{ChronicleConfig, env_kiroku, expand_tilde};
@@ -854,6 +854,16 @@ fn main() -> Result<()> {
             no_push,
             no_vault_replays,
         } => {
+            let Some(_backup_lock) = BackupRunLock::try_acquire(&cfg.data_dir)? else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "skipped": true,
+                        "reason": "backup_already_running",
+                    }))?
+                );
+                return Ok(());
+            };
             let default_dests = kiroku::backup::configured_backup_dests(&cfg);
             let dests = parse_path_list(&dest, "BACKUP_DIRS", default_dests);
             let eff_keep_daily = keep_daily.unwrap_or(cfg.backup.keep_daily).max(1);

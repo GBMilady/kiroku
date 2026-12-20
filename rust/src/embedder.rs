@@ -390,10 +390,11 @@ impl OnnxModelSpec {
         self.file_sha256("tokenizer.json").unwrap_or("")
     }
 
-    /// Resolve effective output dims (clamped to `1..=native_dims`, preferring `default_dims` when unset).
+    /// Resolve effective output dims: honors `configured` only when it is in `supported_mrl_dims`,
+    /// otherwise falls back to `default_dims` (preventing silent non-MRL truncation).
     pub fn resolve_dims(&self, configured: Option<usize>) -> usize {
         match configured {
-            Some(d) if d > 0 && d <= self.native_dims => d,
+            Some(d) if self.supported_mrl_dims.contains(&d) => d,
             _ => self.default_dims,
         }
     }

@@ -14141,7 +14141,7 @@ fn test_hardware_probe_recommendations_and_legacy_upgrade_guard() {
         )
         .is_err()
     );
-    // Out-of-range MRL dims fails clearly
+    // Out-of-range or unsupported MRL dims fails clearly
     assert!(
         run_init_full(
             &cfg_http,
@@ -14152,5 +14152,223 @@ fn test_hardware_probe_recommendations_and_legacy_upgrade_guard() {
             }
         )
         .is_err()
+    );
+    assert!(
+        run_init_full(
+            &cfg_http,
+            InitOptions {
+                embed_model: Some("balanced"),
+                embed_dims: Some(256),
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn test_v1_4_0_release_gate_p1_regressions() {
+    use kiroku::backup::backup_schedule_due;
+    use kiroku::config::SleepAgentConfig;
+    use kiroku::setup::{
+        InitOptions, prepare_grok_sleep_sandbox, prepare_opencode_sleep_sandbox,
+        prepare_pi_sleep_sandbox, resolve_sleep_tool_policy, run_doctor, run_init_full,
+    };
+
+    // P1-1: v1.3.5 `allow_unrestricted_tools = true` without explicit `tool_policy` must NOT
+    // silently promote grok/opencode/pi/agy to two-pass `Autonomous` (only claude/hermes).
+    for h in ["grok", "opencode", "pi", "agy", "antigravity"] {
+        let entry = SleepAgentConfig {
+            agent_id: "test".into(),
+            harness: h.into(),
+            allow_unrestricted_tools: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_sleep_tool_policy(&entry).unwrap(),
+            kiroku::config::SleepToolPolicy::KirokuOnly,
+            "{h} with legacy allow_unrestricted_tools=true must stay KirokuOnly unless tool_policy is explicit"
+        );
+    }
+
+    // P1-2: Hermetic sleep sandboxes scrub inherited config env vars and disable OpenCode project config.
+    let td_sb = tempfile::tempdir().unwrap();
+    let oc_sb =
+        prepare_opencode_sleep_sandbox(td_sb.path(), "/usr/local/bin/kiroku", "/tmp/k", "savant")
+            .unwrap();
+    assert!(
+        oc_sb
+            .env_overrides
+            .iter()
+            .any(|(k, v)| k == "OPENCODE_DISABLE_PROJECT_CONFIG" && v == "1")
+    );
+    for var in [
+        "OPENCODE_CONFIG",
+        "OPENCODE_CONFIG_CONTENT",
+        "OPENCODE_CONFIG_DIR",
+    ] {
+        assert!(
+            oc_sb.env_removes.iter().any(|k| k == var),
+            "opencode sandbox must scrub {var}"
+        );
+    }
+    let grok_sb =
+        prepare_grok_sleep_sandbox(td_sb.path(), "/usr/local/bin/kiroku", "/tmp/k", "grok")
+            .unwrap();
+    assert!(
+        grok_sb
+            .env_removes
+            .iter()
+            .any(|k| k == "GROK_CLAUDE_HOOKS_ENABLED")
+    );
+    let pi_sb = prepare_pi_sleep_sandbox(td_sb.path(), "/usr/local/bin/kiroku", "/tmp/k", "sonnet")
+        .unwrap();
+    assert!(pi_sb.env_removes.iter().any(|k| k == "PI_CONFIG_DIR"));
+
+    // P1-3: A failed backup on a mounted destination must NOT trigger 5-min pending_catchup storm.
+    let td_bk = tempfile::tempdir().unwrap();
+    let bk_data = td_bk.path().join("data");
+    let dest_ok = td_bk.path().join("dest_ok");
+    fs::create_dir_all(&bk_data).unwrap();
+    fs::create_dir_all(&dest_ok).unwrap();
+    let mut bk_cfg = ChronicleConfig::for_test(bk_data.clone());
+    bk_cfg.backup.enabled = true;
+    bk_cfg.backup.interval_hours = 6;
+    bk_cfg.backup.dest = vec![dest_ok.to_string_lossy().into_owned()];
+    fs::create_dir_all(bk_data.join("backups")).unwrap();
+    let now_iso = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    fs::write(
+        bk_data.join("backups").join("sync_state.json"),
+        serde_json::to_string_pretty(&json!({
+            "scheduler": { "last_run_at": now_iso, "last_status": "error" },
+            "chronicle": {
+                dest_ok.to_string_lossy().to_string(): {
+                    "last_attempt_at": now_iso,
+                    "last_status": "error",
+                    "pending_catchup": true,
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !backup_schedule_due(&bk_cfg),
+        "mounted destination with last_status=error must back off until interval_hours, not storm every 5m"
+    );
+
+    // P1-4: Bare `kiroku init` on an existing config.toml preserves existing http / legacy model
+    // and clears stale model_sha256/min_similarity when switching models.
+    let td_init = tempfile::tempdir().unwrap();
+    let init_dir = td_init.path().join("data");
+    fs::create_dir_all(&init_dir).unwrap();
+    fs::write(
+        init_dir.join("config.toml"),
+        r#"[embedder]
+backend = "http"
+model = "custom-http-embed"
+http_url = "http://127.0.0.1:11434/v1/embeddings"
+model_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+min_similarity = 0.62
+"#,
+    )
+    .unwrap();
+    let cfg_init = ChronicleConfig::from_env(Some(init_dir.clone()), None);
+    let res_rerun = run_init_full(
+        &cfg_init,
+        InitOptions {
+            watcher_enabled: false,
+            watcher_interval_secs: 120,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(res_rerun["embed_backend"], "http");
+    assert_eq!(res_rerun["embed_model"], "custom-http-embed");
+
+    // Switching to another model clears stale model_sha256 & min_similarity
+    let _ = run_init_full(
+        &cfg_init,
+        InitOptions {
+            embed_model: Some("none"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let cfg_after = fs::read_to_string(init_dir.join("config.toml")).unwrap();
+    assert!(!cfg_after.contains("model_sha256"));
+    assert!(!cfg_after.contains("min_similarity"));
+    assert!(!cfg_after.contains("http_url"));
+
+    // P1-5: Changing vector dims for the SAME model marks stored rows missing & re-embeds them cleanly!
+    let td_dims = tempfile::tempdir().unwrap();
+    let d_dir = td_dims.path().join("data");
+    let mut cfg_256 = ChronicleConfig::for_test(d_dir.clone());
+    cfg_256.embedding_backend = "hash".into();
+    cfg_256.embedding_dims = Some(64);
+    let store_64 = ChronicleStore::open(cfg_256).unwrap();
+    store_64
+        .record_episode(
+            "MRL dims switch test",
+            "Verifying embed-missing re-embeds items when vector dims change for the same model.",
+            RecordEpisodeOpts {
+                occurred_at: Some("2026-12-20T12:00:00Z"),
+                author_agent: Some("neon"),
+                visibility: "group",
+                category: "engineering",
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    drop(store_64);
+
+    // Manually tamper stored row's dims to 32 while keeping the SAME model name (`hash-64`)
+    // to simulate switching MRL dims (e.g., arctic-m-v2 256D -> 768D) under the same model ID.
+    let conn = rusqlite::Connection::open(d_dir.join("kiroku.db")).unwrap();
+    conn.execute(
+        "UPDATE embeddings SET dims = 32, vector = zeroblob(128) WHERE item_type = 'episodes'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut cfg_64 = ChronicleConfig::for_test(d_dir.clone());
+    cfg_64.embedding_backend = "hash".into();
+    cfg_64.embedding_dims = Some(64);
+    let doc = run_doctor(&cfg_64).unwrap();
+    assert!(
+        doc["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("mismatched vector dims")),
+        "doctor must warn on dims mismatch: {:?}",
+        doc["warnings"]
+    );
+    let store_fix = ChronicleStore::open(cfg_64).unwrap();
+    let rep = store_fix
+        .embed_missing_report_with_options(&["episodes"], 16, false)
+        .unwrap();
+    assert_eq!(
+        rep.embedded, 1,
+        "embed-missing must re-embed items whose stored dims != active dims for the same model"
+    );
+    let hits = store_fix
+        .search(
+            "MRL dims switch test",
+            SearchOpts {
+                caller_agent: Some("neon"),
+                scopes: Some(vec!["episodes".into()]),
+                mode: "semantic",
+                limit: 3,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        hits.len(),
+        1,
+        "semantic search must recover immediately after dims re-embed"
     );
 }
