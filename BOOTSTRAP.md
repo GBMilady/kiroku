@@ -357,3 +357,5 @@ kiroku backup-status
 ```
 
 External destinations that are unmounted fail forward cleanly and record `pending_catchup: true` in `sync_state.json`, catching up automatically on the next run when the drive is reattached.
+
+> **macOS `launchd` tip:** If scheduling `kiroku backup` via a `~/Library/LaunchAgents/*.plist`, set `ProgramArguments` to `["/bin/sh", "-c", "exec \"$@\"", "--", "/path/to/kiroku", "backup", ...]` rather than invoking the `kiroku` binary directly. Because `/bin/sh` is an Apple-signed system binary, macOS Background Task Management will not pop repeated "Background Items Added" notifications every time `kiroku` is upgraded.
