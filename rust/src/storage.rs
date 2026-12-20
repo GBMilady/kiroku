@@ -18,8 +18,8 @@ use uuid::Uuid;
 use crate::config::{ChronicleConfig, GROUP_SCOPE, USER_SCOPE, normalize_agent_id};
 use crate::embedder::{
     EmbedErrorKind, Embedder, MIN_CHUNK_CHARS, chunk_params, chunk_text, create_embedder,
-    decode_vector_into, embed_documents_isolated, embed_error_kind, embed_item_chunks,
-    encode_vector, min_similarity,
+    decode_vector_into, decode_vector_into_i8, embed_documents_isolated, embed_error_kind,
+    embed_item_chunks, encode_vector, min_similarity, quantize_f32_to_i8,
 };
 use crate::models::{
     AgentProfile, Chapter, CoreSection, EPISODE_CATEGORIES, Episode, Fact, RAW_THREAD_KINDS,
@@ -674,13 +674,55 @@ const MAINTENANCE_CACHE_TTL_SECS: i64 = 900;
 static MAINTENANCE_REFRESH_IN_FLIGHT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// In-RAM vector storage for a cached scope slab (SQLite `embeddings.vector` always stays exact `f32`).
+enum SlabVectors {
+    /// Lossless contiguous `N * dims` f32 buffer.
+    F32(Vec<f32>),
+    /// Per-vector symmetric `i8` buffer (`N * dims` bytes — 4× smaller RAM & bandwidth) + per-row `f32` scale.
+    Int8 { data: Vec<i8>, scales: Vec<f32> },
+}
+
+impl SlabVectors {
+    fn new(use_int8: bool, expected_rows: usize, dims: usize) -> Self {
+        if use_int8 {
+            Self::Int8 {
+                data: Vec::with_capacity(expected_rows.saturating_mul(dims)),
+                scales: Vec::with_capacity(expected_rows),
+            }
+        } else {
+            Self::F32(Vec::with_capacity(expected_rows.saturating_mul(dims)))
+        }
+    }
+
+    fn decode_push(&mut self, blob: &[u8], dims: usize) -> bool {
+        match self {
+            Self::F32(v) => decode_vector_into(blob, dims, v),
+            Self::Int8 { data, scales } => decode_vector_into_i8(blob, dims, data, scales),
+        }
+    }
+
+    fn mode_name(&self) -> &'static str {
+        match self {
+            Self::F32(_) => "f32",
+            Self::Int8 { .. } => "int8",
+        }
+    }
+
+    fn vector_bytes(&self) -> usize {
+        match self {
+            Self::F32(v) => v.len() * std::mem::size_of::<f32>(),
+            Self::Int8 { data, scales } => data.len() + scales.len() * std::mem::size_of::<f32>(),
+        }
+    }
+}
+
 struct CachedScopeSlab {
     db_stamp: (i64, u64),
     sig: CacheSig,
     dims: usize,
     ids: Vec<String>,
-    /// Flat contiguous N * dims f32 buffer for cache-friendly SIMD dot products.
-    vectors: Vec<f32>,
+    /// Flat contiguous N * dims buffer (`f32` or 4×-compact `int8`) for cache-friendly SIMD dot products.
+    vectors: SlabVectors,
     meta: Vec<ScopeMeta>,
 }
 
@@ -855,7 +897,19 @@ impl ChronicleStore {
                     max_updated: mx,
                     state_extra,
                 };
-                match Self::load_scope_slab(&conn, scope, &model_name, dims, db_stamp, sig) {
+                let use_int8 = crate::config::resolve_vector_cache_int8(
+                    &self.config.vector_cache_quant,
+                    cnt.max(0) as usize,
+                );
+                match Self::load_scope_slab(
+                    &conn,
+                    scope,
+                    &model_name,
+                    dims,
+                    db_stamp,
+                    sig,
+                    use_int8,
+                ) {
                     Ok(slab) => Some(slab),
                     Err(_) => None,
                 }
@@ -5873,9 +5927,13 @@ impl ChronicleStore {
                 _ => true,
             };
             if needs_reload {
+                let use_int8 = crate::config::resolve_vector_cache_int8(
+                    &self.config.vector_cache_quant,
+                    sig.count.max(0) as usize,
+                );
                 let slab = {
                     let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
-                    Self::load_scope_slab(&conn, scope, model_name, dims, db_stamp, sig)?
+                    Self::load_scope_slab(&conn, scope, model_name, dims, db_stamp, sig, use_int8)?
                 };
                 cache.insert(scope.to_string(), slab);
             }
@@ -5887,6 +5945,10 @@ impl ChronicleStore {
         };
 
         let min_sim = min_similarity(&self.config, model_name);
+        let q_quant: Option<(Vec<i8>, f32)> = match &slab.vectors {
+            SlabVectors::Int8 { .. } => Some(quantize_f32_to_i8(q_vec)),
+            SlabVectors::F32(_) => None,
+        };
 
         // Tight auto-vectorized SIMD dot product loop with inline zero-alloc filter!
         let mut scored: Vec<(usize, f32)> = Vec::new();
@@ -6010,32 +6072,67 @@ impl ChronicleStore {
             };
 
             let base = i * dims;
-            let row_slice = &slab.vectors[base..base + dims];
-            // 8-lane unrolled accumulators so LLVM emits packed AArch64 NEON fmla instructions
-            let mut s0 = 0.0f32;
-            let mut s1 = 0.0f32;
-            let mut s2 = 0.0f32;
-            let mut s3 = 0.0f32;
-            let mut s4 = 0.0f32;
-            let mut s5 = 0.0f32;
-            let mut s6 = 0.0f32;
-            let mut s7 = 0.0f32;
-            let chunks = dims / 8;
-            for c in 0..chunks {
-                let k = c * 8;
-                s0 += row_slice[k] * q_vec[k];
-                s1 += row_slice[k + 1] * q_vec[k + 1];
-                s2 += row_slice[k + 2] * q_vec[k + 2];
-                s3 += row_slice[k + 3] * q_vec[k + 3];
-                s4 += row_slice[k + 4] * q_vec[k + 4];
-                s5 += row_slice[k + 5] * q_vec[k + 5];
-                s6 += row_slice[k + 6] * q_vec[k + 6];
-                s7 += row_slice[k + 7] * q_vec[k + 7];
-            }
-            let mut dot = (s0 + s1) + (s2 + s3) + (s4 + s5) + (s6 + s7);
-            for k in (chunks * 8)..dims {
-                dot += row_slice[k] * q_vec[k];
-            }
+            let dot = match &slab.vectors {
+                SlabVectors::F32(vecs) => {
+                    let row_slice = &vecs[base..base + dims];
+                    // 8-lane unrolled accumulators so LLVM emits packed AArch64 NEON fmla instructions
+                    let mut s0 = 0.0f32;
+                    let mut s1 = 0.0f32;
+                    let mut s2 = 0.0f32;
+                    let mut s3 = 0.0f32;
+                    let mut s4 = 0.0f32;
+                    let mut s5 = 0.0f32;
+                    let mut s6 = 0.0f32;
+                    let mut s7 = 0.0f32;
+                    let chunks = dims / 8;
+                    for c in 0..chunks {
+                        let k = c * 8;
+                        s0 += row_slice[k] * q_vec[k];
+                        s1 += row_slice[k + 1] * q_vec[k + 1];
+                        s2 += row_slice[k + 2] * q_vec[k + 2];
+                        s3 += row_slice[k + 3] * q_vec[k + 3];
+                        s4 += row_slice[k + 4] * q_vec[k + 4];
+                        s5 += row_slice[k + 5] * q_vec[k + 5];
+                        s6 += row_slice[k + 6] * q_vec[k + 6];
+                        s7 += row_slice[k + 7] * q_vec[k + 7];
+                    }
+                    let mut d = (s0 + s1) + (s2 + s3) + (s4 + s5) + (s6 + s7);
+                    for k in (chunks * 8)..dims {
+                        d += row_slice[k] * q_vec[k];
+                    }
+                    d
+                }
+                SlabVectors::Int8 { data, scales } => {
+                    let (q_i8, q_scale) = q_quant.as_ref().expect("query quantized for Int8 slab");
+                    let row_slice = &data[base..base + dims];
+                    // 8-lane unrolled i32 integer MAC (4x lower DRAM bandwidth; max |sum| << i32::MAX)
+                    let mut s0 = 0i32;
+                    let mut s1 = 0i32;
+                    let mut s2 = 0i32;
+                    let mut s3 = 0i32;
+                    let mut s4 = 0i32;
+                    let mut s5 = 0i32;
+                    let mut s6 = 0i32;
+                    let mut s7 = 0i32;
+                    let chunks = dims / 8;
+                    for c in 0..chunks {
+                        let k = c * 8;
+                        s0 += (row_slice[k] as i32) * (q_i8[k] as i32);
+                        s1 += (row_slice[k + 1] as i32) * (q_i8[k + 1] as i32);
+                        s2 += (row_slice[k + 2] as i32) * (q_i8[k + 2] as i32);
+                        s3 += (row_slice[k + 3] as i32) * (q_i8[k + 3] as i32);
+                        s4 += (row_slice[k + 4] as i32) * (q_i8[k + 4] as i32);
+                        s5 += (row_slice[k + 5] as i32) * (q_i8[k + 5] as i32);
+                        s6 += (row_slice[k + 6] as i32) * (q_i8[k + 6] as i32);
+                        s7 += (row_slice[k + 7] as i32) * (q_i8[k + 7] as i32);
+                    }
+                    let mut acc = (s0 + s1) + (s2 + s3) + (s4 + s5) + (s6 + s7);
+                    for k in (chunks * 8)..dims {
+                        acc += (row_slice[k] as i32) * (q_i8[k] as i32);
+                    }
+                    (acc as f32) * scales[i] * (*q_scale)
+                }
+            };
             let sim = dot * weight;
             if sim >= min_sim {
                 // Chunks of one item are adjacent slab rows (loaded ORDER BY item_id, chunk_ix):
@@ -6063,6 +6160,29 @@ impl ChronicleStore {
             .collect())
     }
 
+    /// Inspect active in-RAM vector cache slabs (`mode`, `rows`, `vector_bytes`) for diagnostics/tests.
+    pub fn vector_cache_stats(&self) -> Value {
+        let mut scopes = serde_json::Map::new();
+        if let Ok(guard) = self.vec_cache.lock() {
+            for (k, slab) in guard.iter() {
+                scopes.insert(
+                    k.clone(),
+                    json!({
+                        "mode": slab.vectors.mode_name(),
+                        "rows": slab.ids.len(),
+                        "dims": slab.dims,
+                        "vector_bytes": slab.vectors.vector_bytes(),
+                    }),
+                );
+            }
+        }
+        json!({
+            "configured_quant": self.config.vector_cache_quant,
+            "auto_int8_threshold": crate::config::AUTO_INT8_VECTOR_THRESHOLD,
+            "scopes": scopes,
+        })
+    }
+
     fn load_scope_slab(
         conn: &Connection,
         scope: &str,
@@ -6070,10 +6190,12 @@ impl ChronicleStore {
         dims: usize,
         db_stamp: (i64, u64),
         sig: CacheSig,
+        use_int8: bool,
     ) -> Result<CachedScopeSlab> {
-        let mut ids = Vec::new();
-        let mut vectors = Vec::new();
-        let mut meta = Vec::new();
+        let expected = sig.count.max(0) as usize;
+        let mut ids = Vec::with_capacity(expected);
+        let mut vectors = SlabVectors::new(use_int8, expected, dims);
+        let mut meta = Vec::with_capacity(expected);
 
         match scope {
             "episodes" => {
@@ -6087,7 +6209,7 @@ impl ChronicleStore {
                         continue;
                     }
                     let blob: Vec<u8> = r.get(2)?;
-                    if !decode_vector_into(&blob, dims, &mut vectors) {
+                    if !vectors.decode_push(&blob, dims) {
                         continue;
                     }
                     ids.push(r.get::<_, String>(0)?);
@@ -6117,7 +6239,7 @@ impl ChronicleStore {
                         continue;
                     }
                     let blob: Vec<u8> = r.get(2)?;
-                    if !decode_vector_into(&blob, dims, &mut vectors) {
+                    if !vectors.decode_push(&blob, dims) {
                         continue;
                     }
                     ids.push(r.get::<_, String>(0)?);
@@ -6142,7 +6264,7 @@ impl ChronicleStore {
                         continue;
                     }
                     let blob: Vec<u8> = r.get(2)?;
-                    if !decode_vector_into(&blob, dims, &mut vectors) {
+                    if !vectors.decode_push(&blob, dims) {
                         continue;
                     }
                     ids.push(r.get::<_, String>(0)?);
@@ -6170,7 +6292,7 @@ impl ChronicleStore {
                         continue;
                     }
                     let blob: Vec<u8> = r.get(2)?;
-                    if !decode_vector_into(&blob, dims, &mut vectors) {
+                    if !vectors.decode_push(&blob, dims) {
                         continue;
                     }
                     let cc: i64 = r.get(5)?;

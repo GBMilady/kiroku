@@ -307,6 +307,10 @@ model = "BAAI/bge-small-en-v1.5"
 # pinned and self_model episodes are always exempt from age decay).
 recency_weight = 0.0
 recency_half_life_days = 45.0
+# In-RAM vector cache precision ("auto" | "f32" | "int8"; SQLite always stores exact f32).
+# "auto" uses lossless f32 below 50,000 chunks/scope and switches automatically to 4x-compact
+# symmetric int8 at >= 50,000 chunks (override via KIROKU_VECTOR_CACHE_QUANT).
+vector_cache_quant = "auto"
 
 # [reranker]
 # Optional HTTP cross-encoder reranking stage (off by default).
@@ -954,6 +958,10 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
             "update_available": false,
             "checked_at": null,
         })),
+        "search": {
+            "vector_cache_quant": config.vector_cache_quant,
+            "auto_int8_threshold": crate::config::AUTO_INT8_VECTOR_THRESHOLD,
+        },
         "backups": backup_status_report(config),
         "transcript_sources": {
             "antigravity": {

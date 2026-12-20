@@ -596,6 +596,19 @@ pub struct EmbedderSection {
     pub min_similarity: Option<f32>,
 }
 
+/// Chunk count threshold at which `[search] vector_cache_quant = "auto"` automatically switches
+/// a scope's in-RAM scan slab from lossless `f32` to 4×-compact symmetric `int8` (SQLite stays `f32`).
+pub const AUTO_INT8_VECTOR_THRESHOLD: usize = 50_000;
+
+/// Resolve whether an in-RAM vector cache slab of `chunk_count` rows should use symmetric `int8`.
+pub fn resolve_vector_cache_int8(mode: &str, chunk_count: usize) -> bool {
+    match mode.trim().to_lowercase().as_str() {
+        "int8" | "i8" => true,
+        "f32" | "float32" | "off" => false,
+        _ => chunk_count >= AUTO_INT8_VECTOR_THRESHOLD,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchSection {
     /// Mild recency boost weight (0.0 disables). Pinned & self_model episodes are exempt from decay.
@@ -604,6 +617,11 @@ pub struct SearchSection {
     /// Half-life in days for mild recency boost.
     #[serde(default = "default_recency_half_life")]
     pub recency_half_life_days: f64,
+    /// In-RAM vector cache storage format: `"auto"` (default: `f32` below 50,000 chunks per scope,
+    /// automatic 4×-compact symmetric `int8` at >= 50,000 chunks), `"f32"`, or `"int8"`.
+    /// SQLite `embeddings.vector` always remains exact `f32`. Env override: `KIROKU_VECTOR_CACHE_QUANT`.
+    #[serde(default = "default_vector_cache_quant")]
+    pub vector_cache_quant: String,
 }
 
 fn default_recency_weight() -> f64 {
@@ -612,12 +630,16 @@ fn default_recency_weight() -> f64 {
 fn default_recency_half_life() -> f64 {
     45.0
 }
+fn default_vector_cache_quant() -> String {
+    "auto".to_string()
+}
 
 impl Default for SearchSection {
     fn default() -> Self {
         Self {
             recency_weight: default_recency_weight(),
             recency_half_life_days: default_recency_half_life(),
+            vector_cache_quant: default_vector_cache_quant(),
         }
     }
 }
@@ -1204,6 +1226,7 @@ pub struct ChronicleConfig {
     pub socket_path: PathBuf,
     pub recency_weight: f64,
     pub recency_half_life_days: f64,
+    pub vector_cache_quant: String,
     pub brief_budget_bytes: usize,
     pub watcher: WatcherSection,
     pub sleep: SleepSection,
@@ -1565,6 +1588,10 @@ impl ChronicleConfig {
             socket_path,
             recency_weight: file_cfg.search.recency_weight,
             recency_half_life_days: file_cfg.search.recency_half_life_days,
+            vector_cache_quant: env_kiroku("VECTOR_CACHE_QUANT")
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(file_cfg.search.vector_cache_quant),
             brief_budget_bytes,
             watcher,
             sleep,
@@ -1616,6 +1643,7 @@ impl ChronicleConfig {
             socket_path: sock,
             recency_weight: 0.0,
             recency_half_life_days: 45.0,
+            vector_cache_quant: default_vector_cache_quant(),
             brief_budget_bytes: DEFAULT_BRIEF_BUDGET_BYTES,
             watcher: WatcherSection {
                 enabled: false,

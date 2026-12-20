@@ -432,6 +432,65 @@ pub fn decode_vector_into(blob: &[u8], dims: usize, dst: &mut Vec<f32>) -> bool 
     true
 }
 
+/// Symmetric per-vector int8 quantization of a little-endian `f32` vector blob directly into
+/// a contiguous `i8` slab + per-row `f32` dequant scale (`max_abs / 127.0`), with zero temporary
+/// heap allocation. Keeps SQLite ground-truth `f32` untouched while cutting RAM & DRAM bandwidth 4x.
+pub fn decode_vector_into_i8(
+    blob: &[u8],
+    dims: usize,
+    dst: &mut Vec<i8>,
+    scales: &mut Vec<f32>,
+) -> bool {
+    if blob.len() != dims * 4 {
+        return false;
+    }
+    let mut max_abs = 0.0f32;
+    for chunk in blob.chunks_exact(4) {
+        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        if !v.is_finite() {
+            return false;
+        }
+        let a = v.abs();
+        if a > max_abs {
+            max_abs = a;
+        }
+    }
+    let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 1.0 };
+    let inv = 1.0 / scale;
+    dst.reserve(dims);
+    for chunk in blob.chunks_exact(4) {
+        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        dst.push((v * inv).round().clamp(-127.0, 127.0) as i8);
+    }
+    scales.push(scale);
+    true
+}
+
+/// Quantize a query `f32` slice into symmetric `i8` + dequant scale for integer SIMD dot products.
+pub fn quantize_f32_to_i8(vec: &[f32]) -> (Vec<i8>, f32) {
+    let mut max_abs = 0.0f32;
+    for &v in vec {
+        if v.is_finite() {
+            let a = v.abs();
+            if a > max_abs {
+                max_abs = a;
+            }
+        }
+    }
+    let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 1.0 };
+    let inv = 1.0 / scale;
+    let mut out = Vec::with_capacity(vec.len());
+    for &v in vec {
+        let q = if v.is_finite() {
+            (v * inv).round().clamp(-127.0, 127.0) as i8
+        } else {
+            0
+        };
+        out.push(q);
+    }
+    (out, scale)
+}
+
 /// Deterministic SHA-256 hashed n-gram embedder (zero external assets, for tests/fallback).
 pub struct HashEmbedder {
     model: String,

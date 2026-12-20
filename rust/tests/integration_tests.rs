@@ -13527,3 +13527,130 @@ fn test_perf_boot_integrity_cache_invalidation_and_query_plans() {
         "active_sessions_24h must range-seek idx_raw_occurred, got plan: {active_plan:?}"
     );
 }
+
+#[test]
+fn test_int8_vector_cache_accuracy_memory_savings_and_auto_threshold() {
+    use kiroku::config::{AUTO_INT8_VECTOR_THRESHOLD, resolve_vector_cache_int8};
+
+    // 1. Threshold resolution rules
+    assert!(!resolve_vector_cache_int8("auto", 0));
+    assert!(!resolve_vector_cache_int8(
+        "auto",
+        AUTO_INT8_VECTOR_THRESHOLD - 1
+    ));
+    assert!(resolve_vector_cache_int8(
+        "auto",
+        AUTO_INT8_VECTOR_THRESHOLD
+    ));
+    assert!(resolve_vector_cache_int8("int8", 10));
+    assert!(!resolve_vector_cache_int8("f32", 1_000_000));
+
+    // 2. Accuracy & 4x RAM reduction on identical semantic search queries (`f32` vs `int8`)
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+
+    let mut cfg_f32 = ChronicleConfig::for_test(data_dir.clone());
+    cfg_f32.embedding_backend = "hash".into();
+    cfg_f32.vector_cache_quant = "f32".into();
+    let store_f32 = ChronicleStore::open(cfg_f32).unwrap();
+
+    let samples = [
+        (
+            "Apple Silicon Metal SIMD Optimization",
+            "Packed NEON fmla and symmetric int8 quantization cut DRAM bandwidth fourfold on M3 Pro.",
+        ),
+        (
+            "SQLite WAL Checkpoint & Index Tuning",
+            "Using unary plus on GROUP BY lets SQLite range-seek idx_raw_occurred in sub-millisecond time.",
+        ),
+        (
+            "Hermes Multi-Profile Isolation",
+            "Each Hermes profile maps cleanly to its own context budget and read-only state.db namespace.",
+        ),
+        (
+            "DFlash2 Speculative Decoding Roofline",
+            "Achieved 97.5 tok/s decode and 468 tok/s prefill at 1M Q8_0 context on unified memory.",
+        ),
+        (
+            "Cryptographic Epistemic Integrity Chain",
+            "Per-agent SHA-256 and HMAC-SHA256 hash chains seal every write with pre-image snapshots.",
+        ),
+    ];
+    for (i, (title, body)) in samples.iter().enumerate() {
+        store_f32
+            .record_episode(
+                title,
+                body,
+                RecordEpisodeOpts {
+                    occurred_at: Some(&format!("2026-12-20T12:0{i}:00Z")),
+                    author_agent: Some("neon"),
+                    category: "engineering",
+                    embed: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+
+    let query = "symmetric int8 quantization DRAM bandwidth Metal NEON";
+    let hits_f32 = store_f32
+        .search(
+            query,
+            SearchOpts {
+                caller_agent: Some("neon"),
+                scopes: Some(vec!["episodes".into()]),
+                mode: "semantic",
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let stats_f32 = store_f32.vector_cache_stats();
+    assert_eq!(stats_f32["scopes"]["episodes"]["mode"], "f32");
+    let bytes_f32 = stats_f32["scopes"]["episodes"]["vector_bytes"]
+        .as_u64()
+        .unwrap();
+
+    // Open same DB with `vector_cache_quant = "int8"` (SQLite stays untouched exact f32!)
+    let mut cfg_i8 = ChronicleConfig::for_test(data_dir);
+    cfg_i8.embedding_backend = "hash".into();
+    cfg_i8.vector_cache_quant = "int8".into();
+    let store_i8 = ChronicleStore::open(cfg_i8).unwrap();
+    let hits_i8 = store_i8
+        .search(
+            query,
+            SearchOpts {
+                caller_agent: Some("neon"),
+                scopes: Some(vec!["episodes".into()]),
+                mode: "semantic",
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let stats_i8 = store_i8.vector_cache_stats();
+    assert_eq!(stats_i8["scopes"]["episodes"]["mode"], "int8");
+    let bytes_i8 = stats_i8["scopes"]["episodes"]["vector_bytes"]
+        .as_u64()
+        .unwrap();
+
+    // 4x compact (plus tiny 4B scale per row -> strictly < 30% of f32 bytes)
+    assert!(
+        bytes_i8 * 3 < bytes_f32,
+        "int8 slab ({bytes_i8}B) must be >3x smaller than f32 slab ({bytes_f32}B)"
+    );
+
+    assert!(!hits_f32.is_empty());
+    assert_eq!(hits_f32.len(), hits_i8.len());
+    // Top-1 hit and full ranking order must match, with cosine delta < 0.01!
+    assert_eq!(hits_f32[0].item_id, hits_i8[0].item_id);
+    for (hf, hi) in hits_f32.iter().zip(hits_i8.iter()) {
+        assert_eq!(hf.item_id, hi.item_id);
+        assert!(
+            (hf.score - hi.score).abs() < 0.01,
+            "int8 score {} drifted too far from f32 score {}",
+            hi.score,
+            hf.score
+        );
+    }
+}
