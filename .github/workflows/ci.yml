@@ -45,6 +45,24 @@ jobs:
         working-directory: rust
         run: cargo build --release --locked
 
+      - name: Real ONNX session smoke test (Linux)
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          set -euo pipefail
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          BIN="rust/target/release/kiroku"
+          "$BIN" --data-dir "$SMOKE_DIR" init --embed-model fast --no-watcher
+          printf '{"role":"user","content":"ONNX session smoke test verifies real vector embedding end to end"}\n' > "$SMOKE_DIR/smoke.jsonl"
+          "$BIN" --data-dir "$SMOKE_DIR" import "$SMOKE_DIR/smoke.jsonl" --author smoke --embed
+          "$BIN" --data-dir "$SMOKE_DIR" search "ONNX session smoke test" --mode semantic --limit 1 | python3 -c '
+          import json, sys
+          hits = json.load(sys.stdin)
+          assert isinstance(hits, list) and len(hits) >= 1, f"expected >=1 semantic hit, got: {hits!r}"
+          assert hits[0].get("vec_similarity") is not None, f"missing vec_similarity: {hits[0]!r}"
+          print("ONNX smoke OK:", hits[0].get("item_id"), "vec_sim=", hits[0]["vec_similarity"])
+          '
+
   docker:
     name: Docker Build
     runs-on: ubuntu-24.04

@@ -4305,15 +4305,17 @@ impl ChronicleStore {
                             .collect()
                     }
                     "raw_index" => {
-                        let order_clause = if max_items_per_scope.is_some() {
-                            " ORDER BY r.occurred_at DESC"
-                        } else {
-                            ""
+                        let tail_clause = match max_items_per_scope {
+                            Some(lim) if !rechunk => {
+                                format!(" ORDER BY r.occurred_at DESC LIMIT {lim}")
+                            }
+                            Some(_) => " ORDER BY r.occurred_at DESC".to_string(),
+                            None => String::new(),
                         };
                         let sql = format!(
                             "SELECT r.id, r.local_date || ' | ' || r.thread_title || ' (' || r.role || ')\n', r.content, (em.item_id IS NOT NULL) FROM raw_index r {}{}",
                             filter_clause("r"),
-                            order_clause
+                            tail_clause
                         );
                         let mut stmt = conn.prepare(&sql)?;
                         let rows = stmt

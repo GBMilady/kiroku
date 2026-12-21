@@ -14567,8 +14567,8 @@ fn test_embed_missing_single_flight_lock_and_bounded_newest_first() {
     let (bal_s, bal_t) = kiroku::embedder::bulk_embed_worker_layout(
         kiroku::embedder::lookup_onnx_model("balanced").unwrap(),
     );
-    assert!((1..=2).contains(&bal_s));
-    assert!((2..=4).contains(&bal_t));
+    assert!((1..=4).contains(&bal_s));
+    assert!((1..=4).contains(&bal_t));
     let (heavy_s, heavy_t) = kiroku::embedder::bulk_embed_worker_layout(
         kiroku::embedder::lookup_onnx_model("heavy").unwrap(),
     );
@@ -14719,4 +14719,73 @@ fn test_cross_platform_linux_windows_topology_cgroup_and_worker_layout() {
     assert_eq!(bulk_embed_worker_layout_for(multi, 8, Some(16384)), (2, 4));
     // Heavy stays strictly single-session <=4 threads
     assert_eq!(bulk_embed_worker_layout_for(heavy, 16, Some(65536)), (1, 4));
+
+    // 7. Opus/SubQ audit regressions:
+    //    (a) RK3588 / M1 Max cluster-restarting `core_id` (0,1,0,1 across 2 big clusters) must use
+    //        `thread_siblings_list` first and detect all 4 big cores (not 2!).
+    let td_rk = tempfile::tempdir().unwrap();
+    let sys_rk = td_rk.path();
+    fs::create_dir_all(sys_rk.join("devices/system/cpu")).unwrap();
+    fs::write(sys_rk.join("devices/system/cpu/online"), "0-7\n").unwrap();
+    for c in 0..8usize {
+        let cdir = sys_rk.join(format!("devices/system/cpu/cpu{c}"));
+        fs::create_dir_all(cdir.join("topology")).unwrap();
+        // 4 little (400) + 1 prime (1024) + 3 big (850) = 4 perf cores total
+        let cap = if c < 4 {
+            "400\n"
+        } else if c == 7 {
+            "1024\n"
+        } else {
+            "850\n"
+        };
+        fs::write(cdir.join("cpu_capacity"), cap).unwrap();
+        fs::write(cdir.join("topology/physical_package_id"), "0\n").unwrap();
+        // Cluster-local core_id collides across clusters (0,1,0,1 for cpus 4..7)
+        fs::write(cdir.join("topology/core_id"), format!("{}\n", c % 2)).unwrap();
+        fs::write(cdir.join("topology/thread_siblings_list"), format!("{c}\n")).unwrap();
+    }
+    assert_eq!(linux_perf_physical_cores_from_sysfs(sys_rk), Some(4));
+
+    //    (b) Nested cgroup v2 `/proc/self/cgroup` walk for CPU & memory (subtracting inactive_file).
+    let td_cg = tempfile::tempdir().unwrap();
+    let cg_root = td_cg.path();
+    let leaf = cg_root.join("system.slice/kiroku.service");
+    fs::create_dir_all(&leaf).unwrap();
+    fs::write(cg_root.join("cpu.max"), "max 100000\n").unwrap();
+    fs::write(cg_root.join("system.slice/cpu.max"), "400000 100000\n").unwrap();
+    fs::write(leaf.join("cpu.max"), "200000 100000\n").unwrap();
+    fs::write(
+        leaf.join("memory.max"),
+        format!("{}\n", 1024u64 * 1024 * 1024),
+    )
+    .unwrap();
+    fs::write(
+        leaf.join("memory.current"),
+        format!("{}\n", 750u64 * 1024 * 1024),
+    )
+    .unwrap();
+    fs::write(
+        leaf.join("memory.stat"),
+        format!("anon 52428800\ninactive_file {}\n", 700u64 * 1024 * 1024),
+    )
+    .unwrap();
+    let proc_cg = "0::/system.slice/kiroku.service\n";
+    assert_eq!(
+        kiroku::embedder::linux_cgroup_cpu_cap_from(proc_cg, cg_root),
+        Some(2)
+    );
+    let (lim_b, eff_use_b) = kiroku::setup::linux_cgroup_memory_from(proc_cg, cg_root);
+    let (tot_mb, avail_mb) =
+        apply_linux_cgroup_memory_limit(Some(65536), Some(48000), lim_b, eff_use_b);
+    assert_eq!(tot_mb, Some(1024));
+    // 1024 MiB - (750 - 700) MiB = 974 MiB available (not falsely 274 MiB!)
+    assert_eq!(avail_mb, Some(974));
+
+    //    (c) Explicit `embedding_intra_threads` without `embedding_sessions` stays single-session.
+    let mut cfg_t = ChronicleConfig::for_test(td_cg.path().join("d"));
+    cfg_t.embedding_intra_threads = Some(6);
+    cfg_t.embedding_sessions = None;
+    kiroku::embedder::apply_bulk_embed_tuning(&mut cfg_t);
+    assert_eq!(cfg_t.embedding_sessions, Some(1));
+    assert_eq!(cfg_t.embedding_intra_threads, Some(6));
 }

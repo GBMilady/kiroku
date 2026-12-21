@@ -1430,9 +1430,8 @@ impl ChronicleConfig {
         let embedding_intra_threads = env_kiroku("EMBED_THREADS")
             .and_then(|s| s.trim().parse::<usize>().ok())
             .filter(|&n| n > 0);
-        let embedding_sessions = env_kiroku("EMBED_SESSIONS")
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .filter(|&n| n > 0);
+        // Keep daemon/MCP strictly single-session; bulk CLI reads KIROKU_EMBED_SESSIONS in apply_bulk_embed_tuning.
+        let embedding_sessions = None;
         let query_prefix =
             env_kiroku_allow_empty("EMBED_QUERY_PREFIX").or(file_cfg.embedder.query_prefix.clone());
         let doc_prefix =

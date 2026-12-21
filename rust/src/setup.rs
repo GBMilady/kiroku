@@ -114,6 +114,126 @@ pub fn apply_linux_cgroup_memory_limit(
     (total, avail)
 }
 
+/// Parse `/proc/self/cgroup` and walk from the process's cgroup leaf up to `cgroup_root` to find
+/// the tightest cgroup v2 (`memory.max` + `memory.current` minus reclaimable `inactive_file` from
+/// `memory.stat`) or cgroup v1 (`memory.limit_in_bytes` + `memory.usage_in_bytes` minus `inactive_file`).
+pub fn linux_cgroup_memory_from(
+    proc_self_cgroup: &str,
+    cgroup_root: &Path,
+) -> (Option<u64>, Option<u64>) {
+    let parse_inactive_file = |stat_path: PathBuf| -> u64 {
+        fs::read_to_string(stat_path)
+            .ok()
+            .and_then(|raw| {
+                raw.lines().find_map(|line| {
+                    let mut parts = line.split_whitespace();
+                    let k = parts.next()?;
+                    if k == "inactive_file" || k == "total_inactive_file" {
+                        parts.next()?.parse::<u64>().ok()
+                    } else {
+                        None
+                    }
+                })
+            })
+            .unwrap_or(0)
+    };
+
+    let mut rel_v2: Option<&str> = None;
+    let mut rel_v1_mem: Option<&str> = None;
+    for line in proc_self_cgroup.lines() {
+        let mut parts = line.splitn(3, ':');
+        let hierarchy = parts.next().unwrap_or("");
+        let controllers = parts.next().unwrap_or("");
+        let path = parts.next().unwrap_or("").trim();
+        if hierarchy == "0" && controllers.is_empty() {
+            rel_v2 = Some(path);
+        } else if controllers.split(',').any(|c| c == "memory") {
+            rel_v1_mem = Some(path);
+        }
+    }
+
+    let mut best_lim: Option<u64> = None;
+    let mut best_eff_use: Option<u64> = None;
+
+    let mut consider = |lim: u64, usage: Option<u64>, inactive_file: u64| {
+        if lim == 0 || lim >= (1u64 << 50) {
+            return;
+        }
+        let eff_use = usage.map(|u| u.saturating_sub(inactive_file));
+        let replace = match best_lim {
+            None => true,
+            Some(prev) => lim < prev,
+        };
+        if replace {
+            best_lim = Some(lim);
+            best_eff_use = eff_use;
+        }
+    };
+
+    // Walk cgroup v2 leaf -> root
+    let v2_rel = rel_v2.unwrap_or("/").trim_start_matches('/');
+    let mut cur = if v2_rel.is_empty() {
+        cgroup_root.to_path_buf()
+    } else {
+        cgroup_root.join(v2_rel)
+    };
+    loop {
+        if let Ok(raw) = fs::read_to_string(cur.join("memory.max"))
+            && let Ok(lim) = raw.trim().parse::<u64>()
+        {
+            let usage = fs::read_to_string(cur.join("memory.current"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            let inactive_file = parse_inactive_file(cur.join("memory.stat"));
+            consider(lim, usage, inactive_file);
+        }
+        if cur == cgroup_root {
+            break;
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if !parent.starts_with(cgroup_root) {
+            break;
+        }
+        cur = parent.to_path_buf();
+    }
+
+    // Also check cgroup v1 memory controller when present
+    let v1_base = cgroup_root.join("memory");
+    if v1_base.is_dir() {
+        let v1_rel = rel_v1_mem.unwrap_or("/").trim_start_matches('/');
+        let mut c1 = if v1_rel.is_empty() {
+            v1_base.clone()
+        } else {
+            v1_base.join(v1_rel)
+        };
+        loop {
+            if let Ok(raw) = fs::read_to_string(c1.join("memory.limit_in_bytes"))
+                && let Ok(lim) = raw.trim().parse::<u64>()
+            {
+                let usage = fs::read_to_string(c1.join("memory.usage_in_bytes"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok());
+                let inactive_file = parse_inactive_file(c1.join("memory.stat"));
+                consider(lim, usage, inactive_file);
+            }
+            if c1 == v1_base {
+                break;
+            }
+            let Some(parent) = c1.parent() else {
+                break;
+            };
+            if !parent.starts_with(&v1_base) {
+                break;
+            }
+            c1 = parent.to_path_buf();
+        }
+    }
+
+    (best_lim, best_eff_use)
+}
+
 /// Fast read-only probe returning available RAM in MiB on macOS, Linux (cgroup-aware), and Windows.
 pub fn probe_available_ram_mb() -> Option<u64> {
     probe_ram_mb().1
@@ -200,24 +320,10 @@ fn probe_ram_mb() -> (Option<u64>, Option<u64>, Option<u64>) {
                 }
             }
         }
-        // Respect Docker / Kubernetes cgroup v2 (`memory.max` + `memory.current`) or v1 limits.
-        let cg_v2_lim = fs::read_to_string("/sys/fs/cgroup/memory.max")
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok());
-        let cg_v2_cur = fs::read_to_string("/sys/fs/cgroup/memory.current")
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok());
-        let (cg_lim, cg_cur) = if cg_v2_lim.is_some() {
-            (cg_v2_lim, cg_v2_cur)
-        } else {
-            let v1_lim = fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
-                .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok());
-            let v1_cur = fs::read_to_string("/sys/fs/cgroup/memory/memory.usage_in_bytes")
-                .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok());
-            (v1_lim, v1_cur)
-        };
+        // Respect Docker / Kubernetes / systemd nested cgroup v2 & v1 memory limits (subtracting
+        // reclaimable `inactive_file` page cache so clean file caches don't look like OOM).
+        let proc_cg = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+        let (cg_lim, cg_cur) = linux_cgroup_memory_from(&proc_cg, Path::new("/sys/fs/cgroup"));
         let (total, avail) = apply_linux_cgroup_memory_limit(total, avail, cg_lim, cg_cur);
         (total, avail, None)
     }

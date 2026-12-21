@@ -1260,7 +1260,7 @@ mod platform {
     use std::thread;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-    use anyhow::{Context, Result, anyhow};
+    use anyhow::{Context, Result};
     use serde_json::Value;
 
     use crate::config::ChronicleConfig;
@@ -1279,9 +1279,9 @@ mod platform {
 
     #[cfg(windows)]
     fn is_lock_contention(err: &std::io::Error) -> bool {
-        // ERROR_SHARING_VIOLATION (32) / ERROR_LOCK_VIOLATION (33)
+        // ERROR_SHARING_VIOLATION (32) / ERROR_LOCK_VIOLATION (33) only — do NOT mask real
+        // ACL/read-only PermissionDenied errors as lock contention.
         matches!(err.raw_os_error(), Some(32) | Some(33))
-            || err.kind() == std::io::ErrorKind::PermissionDenied
     }
 
     impl FileLock {

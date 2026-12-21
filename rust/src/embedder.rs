@@ -780,8 +780,10 @@ pub fn linux_perf_physical_cores_from_sysfs(sys_root: &Path) -> Option<usize> {
             let min_c = caps.iter().map(|&(_, v)| v).min().unwrap_or(0);
             let max_c = caps.iter().map(|&(_, v)| v).max().unwrap_or(0);
             if max_c > min_c {
+                // Keep all performance/big cores within 75% of max capacity (e.g. 1+3+4 prime+big
+                // SoCs keep all 4 big+prime cores while excluding little/E-cores at ~35-50%).
                 caps.into_iter()
-                    .filter(|&(_, v)| v == max_c)
+                    .filter(|&(_, v)| v.saturating_mul(100) >= max_c.saturating_mul(75))
                     .map(|(c, _)| c)
                     .collect()
             } else {
@@ -821,23 +823,25 @@ pub fn linux_perf_physical_cores_from_sysfs(sys_root: &Path) -> Option<usize> {
     };
 
     // Step 2: deduplicate SMT / Hyper-Threading siblings into physical cores.
+    // Prefer `thread_siblings_list` first because ARM64 device-tree `core_id` restarts at 0 per
+    // cluster (e.g. RK3588, Asahi M1 Max), whereas `thread_siblings_list` uses unique global CPU IDs.
     let mut physical_keys: std::collections::HashSet<(i64, i64)> = std::collections::HashSet::new();
     for &c in &candidates {
         let topo = cpu_root.join(format!("cpu{c}")).join("topology");
-        let core_id = std::fs::read_to_string(topo.join("core_id"))
-            .ok()
-            .and_then(|s| s.trim().parse::<i64>().ok());
-        let pkg_id = std::fs::read_to_string(topo.join("physical_package_id"))
-            .ok()
-            .and_then(|s| s.trim().parse::<i64>().ok())
-            .unwrap_or(0);
-        if let Some(cid) = core_id {
-            physical_keys.insert((pkg_id, cid));
-        } else if let Some(min_sib) = std::fs::read_to_string(topo.join("thread_siblings_list"))
+        if let Some(min_sib) = std::fs::read_to_string(topo.join("thread_siblings_list"))
             .ok()
             .and_then(|s| parse_cpulist(&s).into_iter().next())
         {
             physical_keys.insert((-1, min_sib as i64));
+        } else if let Some(cid) = std::fs::read_to_string(topo.join("core_id"))
+            .ok()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+        {
+            let pkg_id = std::fs::read_to_string(topo.join("physical_package_id"))
+                .ok()
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .unwrap_or(0);
+            physical_keys.insert((pkg_id, cid));
         } else {
             physical_keys.insert((-2, c as i64));
         }
@@ -905,20 +909,92 @@ fn windows_perf_physical_cores() -> Option<usize> {
     parse_windows_processor_core_records(&buf)
 }
 
+/// Parse `/proc/self/cgroup` and walk from the process's actual cgroup directory up to
+/// `cgroup_root` to find the tightest cgroup v2 (`cpu.max`) or v1 (`cpu.cfs_quota_us`) CPU cap.
+/// Works identically for root cgroups, `--cgroupns=host` containers, and nested systemd slices.
+pub fn linux_cgroup_cpu_cap_from(proc_self_cgroup: &str, cgroup_root: &Path) -> Option<usize> {
+    let mut tightest: Option<usize> = None;
+    let mut rel_v2: Option<&str> = None;
+    let mut rel_v1_cpu: Option<&str> = None;
+    for line in proc_self_cgroup.lines() {
+        let mut parts = line.splitn(3, ':');
+        let hierarchy = parts.next().unwrap_or("");
+        let controllers = parts.next().unwrap_or("");
+        let path = parts.next().unwrap_or("").trim();
+        if hierarchy == "0" && controllers.is_empty() {
+            rel_v2 = Some(path);
+        } else if controllers
+            .split(',')
+            .any(|c| c == "cpu" || c == "cpu,cpuacct")
+        {
+            rel_v1_cpu = Some(path);
+        }
+    }
+
+    // Walk cgroup v2 path from leaf up to cgroup_root so parent slice caps are also honored.
+    let v2_rel = rel_v2.unwrap_or("/").trim_start_matches('/');
+    let mut cur = if v2_rel.is_empty() {
+        cgroup_root.to_path_buf()
+    } else {
+        cgroup_root.join(v2_rel)
+    };
+    loop {
+        if let Ok(raw) = std::fs::read_to_string(cur.join("cpu.max"))
+            && let Some(cap) = parse_cgroup_cpu_quota_v2(&raw)
+        {
+            tightest = Some(tightest.map_or(cap, |t| t.min(cap)));
+        }
+        if cur == cgroup_root {
+            break;
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if !parent.starts_with(cgroup_root) {
+            break;
+        }
+        cur = parent.to_path_buf();
+    }
+
+    // Also check cgroup v1 `cpu` (or `cpu,cpuacct`) controller path when present.
+    let v1_rel = rel_v1_cpu.unwrap_or("/").trim_start_matches('/');
+    for sub in ["cpu", "cpu,cpuacct"] {
+        let base = cgroup_root.join(sub);
+        if !base.is_dir() {
+            continue;
+        }
+        let mut c1 = if v1_rel.is_empty() {
+            base.clone()
+        } else {
+            base.join(v1_rel)
+        };
+        loop {
+            if let (Ok(q), Ok(p)) = (
+                std::fs::read_to_string(c1.join("cpu.cfs_quota_us")),
+                std::fs::read_to_string(c1.join("cpu.cfs_period_us")),
+            ) && let Some(cap) = parse_cgroup_cpu_quota_v1(&q, &p)
+            {
+                tightest = Some(tightest.map_or(cap, |t| t.min(cap)));
+            }
+            if c1 == base {
+                break;
+            }
+            let Some(parent) = c1.parent() else {
+                break;
+            };
+            if !parent.starts_with(&base) {
+                break;
+            }
+            c1 = parent.to_path_buf();
+        }
+    }
+    tightest
+}
+
 #[cfg(target_os = "linux")]
 fn linux_cgroup_cpu_cap() -> Option<usize> {
-    if let Ok(raw) = std::fs::read_to_string("/sys/fs/cgroup/cpu.max")
-        && let Some(cap) = parse_cgroup_cpu_quota_v2(&raw)
-    {
-        return Some(cap);
-    }
-    if let (Ok(q), Ok(p)) = (
-        std::fs::read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"),
-        std::fs::read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_period_us"),
-    ) {
-        return parse_cgroup_cpu_quota_v1(&q, &p);
-    }
-    None
+    let proc_cg = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    linux_cgroup_cpu_cap_from(&proc_cg, Path::new("/sys/fs/cgroup"))
 }
 
 /// Detect physical performance CPU core count across macOS, Linux, and Windows:
@@ -958,7 +1034,7 @@ pub fn perf_core_count() -> usize {
         if let Some(phys_p) = linux_perf_physical_cores_from_sysfs(Path::new("/sys")) {
             return phys_p.min(cap).clamp(1, 32);
         }
-        return (cap / 2).clamp(1, 16).min(cap);
+        (cap / 2).clamp(1, 16).min(cap)
     }
 
     #[cfg(windows)]
@@ -968,10 +1044,13 @@ pub fn perf_core_count() -> usize {
         }
     }
 
-    if avail <= 2 {
-        avail
-    } else {
-        (avail / 2).clamp(2, 16)
+    #[cfg(not(target_os = "linux"))]
+    {
+        if avail <= 2 {
+            avail
+        } else {
+            (avail / 2).clamp(2, 16)
+        }
     }
 }
 
@@ -1036,14 +1115,32 @@ pub fn bulk_embed_worker_layout(spec: &OnnxModelSpec) -> (usize, usize) {
 }
 
 /// Populate bulk CLI ONNX worker settings on `config` unless overridden by `KIROKU_EMBED_SESSIONS` / `KIROKU_EMBED_THREADS`.
+/// Reading `KIROKU_EMBED_SESSIONS` here (rather than globally in `from_env`) guarantees the
+/// long-lived daemon/MCP server always stays single-session, and setting only `KIROKU_EMBED_THREADS`
+/// stays single-session instead of multiplying threads across multiple sessions.
 pub fn apply_bulk_embed_tuning(config: &mut ChronicleConfig) {
     let spec = resolve_onnx_spec(config);
     let (default_sessions, default_threads) = bulk_embed_worker_layout(spec);
+    if config.embedding_sessions.is_none()
+        && let Ok(raw) = std::env::var("KIROKU_EMBED_SESSIONS")
+        && let Ok(n) = raw.trim().parse::<usize>()
+        && n > 0
+    {
+        config.embedding_sessions = Some(n.clamp(1, 4));
+    }
     if config.embedding_sessions.is_none() {
-        config.embedding_sessions = Some(default_sessions);
+        // If user explicitly pinned KIROKU_EMBED_THREADS without KIROKU_EMBED_SESSIONS,
+        // keep 1 session so `KIROKU_EMBED_THREADS=8` means 8 threads total, not 2x8=16.
+        config.embedding_sessions = Some(if config.embedding_intra_threads.is_some() {
+            1
+        } else {
+            default_sessions
+        });
+    } else if let Some(s) = config.embedding_sessions {
+        config.embedding_sessions = Some(s.clamp(1, 4));
     }
     if config.embedding_intra_threads.is_none() {
-        let s = config.embedding_sessions.unwrap_or(1).max(1);
+        let s = config.embedding_sessions.unwrap_or(1).clamp(1, 4);
         let threads = if s == default_sessions {
             default_threads
         } else {
@@ -1521,6 +1618,20 @@ impl HttpOpenAiEmbedder {
     }
 
     fn embed_raw(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        // Bound tokenization + encoding memory on huge multi-chunk calls (e.g. 128 x 90 KB docs)
+        // by processing at most 128 chunks per window while preserving full token-sort efficiency.
+        const MAX_EMBED_WINDOW: usize = 128;
+        if texts.len() > MAX_EMBED_WINDOW {
+            let mut out = Vec::with_capacity(texts.len());
+            for win in texts.chunks(MAX_EMBED_WINDOW) {
+                out.extend(self.embed_raw_window(win)?);
+            }
+            return Ok(out);
+        }
+        self.embed_raw_window(texts)
+    }
+
+    fn embed_raw_window(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         let mut out = Vec::with_capacity(texts.len());
         for chunk in texts.chunks(HTTP_MAX_BATCH) {
             let resp = self.post_batch(chunk)?;
@@ -1748,7 +1859,7 @@ impl OnnxEmbedder {
         for idx in 0..num_sessions {
             let session = Session::builder(env)
                 .map_err(|e| anyhow!("Session::builder: {e}"))?
-                .with_optimization_level(GraphOptimizationLevel::Level3)
+                .with_optimization_level(GraphOptimizationLevel::All)
                 .map_err(|e| anyhow!("with_optimization_level: {e}"))?
                 .with_intra_threads(intra_threads)
                 .map_err(|e| anyhow!("with_intra_threads: {e}"))?
@@ -1927,6 +2038,20 @@ impl OnnxEmbedder {
     }
 
     fn embed_raw(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        // Bound tokenization + encoding memory on huge multi-chunk calls (e.g. 128 x 90 KB docs)
+        // by processing at most 128 chunks per window while preserving full token-sort efficiency.
+        const MAX_EMBED_WINDOW: usize = 128;
+        if texts.len() > MAX_EMBED_WINDOW {
+            let mut out = Vec::with_capacity(texts.len());
+            for win in texts.chunks(MAX_EMBED_WINDOW) {
+                out.extend(self.embed_raw_window(win)?);
+            }
+            return Ok(out);
+        }
+        self.embed_raw_window(texts)
+    }
+
+    fn embed_raw_window(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
