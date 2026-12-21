@@ -14018,6 +14018,7 @@ fn test_hardware_probe_recommendations_and_legacy_upgrade_guard() {
         os: "linux".into(),
         arch: "x86_64".into(),
         logical_cores: 2,
+        perf_cores: 1,
         simd: vec!["AVX2".into()],
         total_ram_mb: Some(2048),
         available_ram_mb: Some(900),
@@ -14030,12 +14031,14 @@ fn test_hardware_probe_recommendations_and_legacy_upgrade_guard() {
     let r_vps = recommend_from_hardware(&vps);
     assert_eq!(r_vps["recommendation"]["english_primary"], "fast");
     assert_eq!(r_vps["recommendation"]["heavy_feasible"], false);
+    assert_eq!(r_vps["hardware"]["bulk_embed_layout"]["sessions"], 1);
 
     // 2. 36 GB M3 Pro running live llama-server (27 GB wired, ~4 GB available) -> balanced + multilingual
     let m3_tight = HardwareSnapshot {
         os: "macos".into(),
         arch: "aarch64".into(),
         logical_cores: 12,
+        perf_cores: 6,
         simd: vec!["NEON".into()],
         total_ram_mb: Some(36864),
         available_ram_mb: Some(4200),
@@ -14053,13 +14056,19 @@ fn test_hardware_probe_recommendations_and_legacy_upgrade_guard() {
     );
     assert_eq!(r_m3["recommendation"]["http_available"], true);
     assert_eq!(r_m3["recommendation"]["heavy_feasible"], false);
+    assert_eq!(r_m3["hardware"]["bulk_embed_layout"]["sessions"], 2);
+    assert_eq!(
+        r_m3["hardware"]["bulk_embed_layout"]["threads_per_session"],
+        3
+    );
 
     // 3. 64 GB free workstation -> balanced / multilingual, heavy_feasible=true
     let ws64 = HardwareSnapshot {
         os: "linux".into(),
         arch: "x86_64".into(),
-        logical_cores: 16,
-        simd: vec!["AVX-512".into(), "AVX2".into()],
+        logical_cores: 32,
+        perf_cores: 16,
+        simd: vec!["AVX-512-VNNI".into(), "AVX-512".into(), "AVX2".into()],
         total_ram_mb: Some(65536),
         available_ram_mb: Some(48000),
         wired_ram_mb: None,
@@ -14075,6 +14084,11 @@ fn test_hardware_probe_recommendations_and_legacy_upgrade_guard() {
         "multilingual"
     );
     assert_eq!(r_ws["recommendation"]["heavy_feasible"], true);
+    assert_eq!(r_ws["hardware"]["bulk_embed_layout"]["sessions"], 4);
+    assert_eq!(
+        r_ws["hardware"]["bulk_embed_layout"]["threads_per_session"],
+        4
+    );
 
     // 4. Legacy v1.3 upgrade guard: existing bge-small dir without config.toml keeps bge-small
     let td = tempfile::tempdir().unwrap();
@@ -14559,5 +14573,150 @@ fn test_embed_missing_single_flight_lock_and_bounded_newest_first() {
         kiroku::embedder::lookup_onnx_model("heavy").unwrap(),
     );
     assert_eq!(heavy_s, 1);
-    assert!((2..=4).contains(&heavy_t));
+    assert!((1..=4).contains(&heavy_t));
+}
+
+#[test]
+fn test_cross_platform_linux_windows_topology_cgroup_and_worker_layout() {
+    use kiroku::embedder::{
+        bulk_embed_worker_layout_for, linux_perf_physical_cores_from_sysfs, lookup_onnx_model,
+        parse_cgroup_cpu_quota_v1, parse_cgroup_cpu_quota_v2, parse_cpulist,
+        parse_windows_processor_core_records,
+    };
+    use kiroku::setup::apply_linux_cgroup_memory_limit;
+
+    // 1. Linux cpulist + cgroup v2/v1 CPU & memory quota parsing
+    assert_eq!(parse_cpulist("0-3,8,10-11"), vec![0, 1, 2, 3, 8, 10, 11]);
+    assert_eq!(parse_cpulist(" 4, 2, 2 "), vec![2, 4]);
+    assert_eq!(parse_cgroup_cpu_quota_v2("max 100000"), None);
+    assert_eq!(parse_cgroup_cpu_quota_v2("200000 100000"), Some(2));
+    assert_eq!(parse_cgroup_cpu_quota_v2("50000 100000"), Some(1));
+    assert_eq!(parse_cgroup_cpu_quota_v1("-1", "100000"), None);
+    assert_eq!(parse_cgroup_cpu_quota_v1("400000", "100000"), Some(4));
+
+    let (cg_tot, cg_avail) = apply_linux_cgroup_memory_limit(
+        Some(65536),
+        Some(48000),
+        Some(2 * 1024 * 1024 * 1024),
+        Some(512 * 1024 * 1024),
+    );
+    assert_eq!(cg_tot, Some(2048));
+    assert_eq!(cg_avail, Some(1536));
+    // Unlimited sentinel (~8 EiB) must leave host values untouched
+    assert_eq!(
+        apply_linux_cgroup_memory_limit(
+            Some(65536),
+            Some(48000),
+            Some(9223372036854771712),
+            Some(1024)
+        ),
+        (Some(65536), Some(48000))
+    );
+
+    // 2. Simulated Linux Intel 14700K hybrid sysfs: 8 P-cores (16 SMT CPUs 0-15) + 12 E-cores (16-27)
+    let td_intel = tempfile::tempdir().unwrap();
+    let sys_i = td_intel.path();
+    fs::create_dir_all(sys_i.join("devices/cpu_core")).unwrap();
+    fs::write(sys_i.join("devices/cpu_core/cpus"), "0-15\n").unwrap();
+    fs::create_dir_all(sys_i.join("devices/system/cpu")).unwrap();
+    fs::write(sys_i.join("devices/system/cpu/online"), "0-27\n").unwrap();
+    for c in 0..16usize {
+        let topo = sys_i.join(format!("devices/system/cpu/cpu{c}/topology"));
+        fs::create_dir_all(&topo).unwrap();
+        fs::write(topo.join("physical_package_id"), "0\n").unwrap();
+        // Pairs (0,1), (2,3), ..., (14,15) share core_id 0..7
+        fs::write(topo.join("core_id"), format!("{}\n", c / 2)).unwrap();
+    }
+    for c in 16..28usize {
+        let topo = sys_i.join(format!("devices/system/cpu/cpu{c}/topology"));
+        fs::create_dir_all(&topo).unwrap();
+        fs::write(topo.join("physical_package_id"), "0\n").unwrap();
+        fs::write(topo.join("core_id"), format!("{}\n", 100 + c)).unwrap();
+    }
+    assert_eq!(linux_perf_physical_cores_from_sysfs(sys_i), Some(8));
+
+    // 3. Simulated Linux ARM64 big.LITTLE sysfs: 4 big (cap=1024) + 4 little (cap=400)
+    let td_arm = tempfile::tempdir().unwrap();
+    let sys_a = td_arm.path();
+    fs::create_dir_all(sys_a.join("devices/system/cpu")).unwrap();
+    fs::write(sys_a.join("devices/system/cpu/online"), "0-7\n").unwrap();
+    for c in 0..8usize {
+        let cdir = sys_a.join(format!("devices/system/cpu/cpu{c}"));
+        fs::create_dir_all(cdir.join("topology")).unwrap();
+        fs::write(
+            cdir.join("cpu_capacity"),
+            if c < 4 { "400\n" } else { "1024\n" },
+        )
+        .unwrap();
+        fs::write(cdir.join("topology/core_id"), format!("{c}\n")).unwrap();
+    }
+    assert_eq!(linux_perf_physical_cores_from_sysfs(sys_a), Some(4));
+
+    // 4. Simulated Linux homogeneous AMD Ryzen 6-core / 12-thread SMT via thread_siblings_list
+    let td_amd = tempfile::tempdir().unwrap();
+    let sys_r = td_amd.path();
+    fs::create_dir_all(sys_r.join("devices/system/cpu")).unwrap();
+    fs::write(sys_r.join("devices/system/cpu/online"), "0-11\n").unwrap();
+    for c in 0..12usize {
+        let topo = sys_r.join(format!("devices/system/cpu/cpu{c}/topology"));
+        fs::create_dir_all(&topo).unwrap();
+        let sib = c % 6;
+        fs::write(
+            topo.join("thread_siblings_list"),
+            format!("{sib},{}\n", sib + 6),
+        )
+        .unwrap();
+    }
+    assert_eq!(linux_perf_physical_cores_from_sysfs(sys_r), Some(6));
+
+    // 5. Simulated Windows GetLogicalProcessorInformationEx(RelationProcessorCore) buffer:
+    //    6 P-cores (EfficiencyClass=1) + 8 E-cores (EfficiencyClass=0) -> 6 physical P-cores!
+    let mut win_buf = Vec::new();
+    let mut push_rec = |rel: u32, eff_class: u8| {
+        let mut rec = vec![0u8; 48];
+        rec[0..4].copy_from_slice(&rel.to_le_bytes());
+        rec[4..8].copy_from_slice(&(48u32).to_le_bytes());
+        rec[8] = 1; // SMT Flags
+        rec[9] = eff_class;
+        win_buf.extend_from_slice(&rec);
+    };
+    for _ in 0..6 {
+        push_rec(0, 1);
+    }
+    for _ in 0..8 {
+        push_rec(0, 0);
+    }
+    assert_eq!(parse_windows_processor_core_records(&win_buf), Some(6));
+
+    // Homogeneous Windows AMD Ryzen (8 physical cores, all EfficiencyClass=0) -> 8
+    let mut win_homog = Vec::new();
+    for _ in 0..8 {
+        let mut rec = vec![0u8; 48];
+        rec[4..8].copy_from_slice(&(48u32).to_le_bytes());
+        win_homog.extend_from_slice(&rec);
+    }
+    assert_eq!(parse_windows_processor_core_records(&win_homog), Some(8));
+
+    // 6. RAM- & P-core-aware worker layout invariants across all tiers
+    let bal = lookup_onnx_model("balanced").unwrap();
+    let multi = lookup_onnx_model("multilingual").unwrap();
+    let heavy = lookup_onnx_model("heavy").unwrap();
+    // 1-vCPU container -> (1, 1) (zero oversubscription)
+    assert_eq!(bulk_embed_worker_layout_for(bal, 1, Some(1024)), (1, 1));
+    // Tight 1 GB RAM container even on 8 cores -> single-session safe
+    assert_eq!(bulk_embed_worker_layout_for(bal, 8, Some(1024)), (1, 4));
+    // 4-core laptop -> (2, 2)
+    assert_eq!(bulk_embed_worker_layout_for(bal, 4, Some(8192)), (2, 2));
+    // 6-P-core M3 Pro / Ryzen 5 -> (2, 3)
+    assert_eq!(bulk_embed_worker_layout_for(bal, 6, Some(14000)), (2, 3));
+    // 8-P-core Intel i7/i9 / Ryzen 7 -> (2, 4)
+    assert_eq!(bulk_embed_worker_layout_for(bal, 8, Some(16384)), (2, 4));
+    // 16-core Ryzen 9 / Xeon workstation -> (4, 4)
+    assert_eq!(bulk_embed_worker_layout_for(bal, 16, Some(32768)), (4, 4));
+    // Multilingual scales to (2, 4) only on >=8 P-cores & >=12 GB free RAM; stays (1, 4) otherwise
+    assert_eq!(bulk_embed_worker_layout_for(multi, 6, Some(14000)), (1, 4));
+    assert_eq!(bulk_embed_worker_layout_for(multi, 8, Some(8000)), (1, 4));
+    assert_eq!(bulk_embed_worker_layout_for(multi, 8, Some(16384)), (2, 4));
+    // Heavy stays strictly single-session <=4 threads
+    assert_eq!(bulk_embed_worker_layout_for(heavy, 16, Some(65536)), (1, 4));
 }

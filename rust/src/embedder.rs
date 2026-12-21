@@ -18,6 +18,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use ort::environment::Environment;
 use ort::session::Session;
+use ort::session::builder::GraphOptimizationLevel;
 use ort::value::TensorRef;
 use regex::Regex;
 use serde_json::{Value, json};
@@ -663,44 +664,375 @@ pub fn resolve_onnx_spec(config: &ChronicleConfig) -> &'static OnnxModelSpec {
     lookup_onnx_model(&config.embedding_model).unwrap_or_else(default_onnx_spec)
 }
 
-/// Detect performance CPU core count (`hw.perflevel0.logicalcpu` on macOS Apple Silicon,
-/// otherwise half of logical CPUs clamped to `[2, 8]`) for bulk CLI backfill scaling.
-pub fn perf_core_count() -> usize {
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(out) = std::process::Command::new("sysctl")
-            .args(["-n", "hw.perflevel0.logicalcpu"])
-            .output()
-            && out.status.success()
-            && let Ok(n) = String::from_utf8_lossy(&out.stdout).trim().parse::<usize>()
-            && n > 0
-        {
-            return n.clamp(2, 16);
+/// Parse a Linux sysfs CPU list (e.g. `"0-3,8-11"` or `"0"`) into sorted unique CPU indices.
+pub fn parse_cpulist(spec: &str) -> Vec<usize> {
+    let mut cpus = Vec::new();
+    for part in spec.trim().split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = p.split_once('-') {
+            if let (Ok(start), Ok(end)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) {
+                if start <= end && end.saturating_sub(start) <= 4096 {
+                    cpus.extend(start..=end);
+                }
+            }
+        } else if let Ok(cpu) = p.parse::<usize>() {
+            cpus.push(cpu);
         }
     }
-    let ncpu = std::thread::available_parallelism()
+    cpus.sort_unstable();
+    cpus.dedup();
+    cpus
+}
+
+/// Parse Linux cgroup v2 `cpu.max` (`"<quota_us> <period_us>"`, or `"max <period_us>"`) into an
+/// integer core cap (minimum 1 when limited, `None` when unlimited).
+pub fn parse_cgroup_cpu_quota_v2(raw: &str) -> Option<usize> {
+    let mut parts = raw.split_whitespace();
+    let quota_s = parts.next()?;
+    let period_s = parts.next()?;
+    if quota_s == "max" {
+        return None;
+    }
+    let quota: u64 = quota_s.parse().ok()?;
+    let period: u64 = period_s.parse().ok()?;
+    if quota == 0 || period == 0 {
+        return None;
+    }
+    Some(((quota / period) as usize).max(1))
+}
+
+/// Parse Linux cgroup v1 `cpu.cfs_quota_us` and `cpu.cfs_period_us` into an integer core cap.
+pub fn parse_cgroup_cpu_quota_v1(quota_raw: &str, period_raw: &str) -> Option<usize> {
+    let quota: i64 = quota_raw.trim().parse().ok()?;
+    let period: i64 = period_raw.trim().parse().ok()?;
+    if quota <= 0 || period <= 0 {
+        return None;
+    }
+    Some(((quota / period) as usize).max(1))
+}
+
+/// Detect physical performance cores from a Linux `/sys` tree (testable on any host OS):
+/// 1. Prefers hybrid P-core mask `<sys>/devices/cpu_core/cpus` (Intel 12th+ gen / Core Ultra).
+/// 2. Else checks `<sys>/devices/system/cpu/cpu<N>/cpu_capacity` (ARM64 big.LITTLE / Asahi).
+/// 3. Else checks `<sys>/devices/system/cpu/cpu<N>/cpufreq/cpuinfo_max_freq` (older hybrid kernels).
+/// 4. Deduplicates SMT / Hyper-Threading siblings via `topology/core_id` + `physical_package_id`
+///    (or `topology/thread_siblings_list`) so ORT never schedules onto E-cores or SMT siblings.
+pub fn linux_perf_physical_cores_from_sysfs(sys_root: &Path) -> Option<usize> {
+    let cpu_root = sys_root.join("devices").join("system").join("cpu");
+    let mut online: Vec<usize> = std::fs::read_to_string(cpu_root.join("online"))
+        .ok()
+        .map(|s| parse_cpulist(&s))
+        .unwrap_or_default();
+    if online.is_empty() {
+        if let Ok(entries) = std::fs::read_dir(&cpu_root) {
+            for ent in entries.flatten() {
+                let name = ent.file_name();
+                let s = name.to_string_lossy();
+                if let Some(rest) = s.strip_prefix("cpu")
+                    && !rest.is_empty()
+                    && rest.bytes().all(|b| b.is_ascii_digit())
+                    && let Ok(idx) = rest.parse::<usize>()
+                {
+                    online.push(idx);
+                }
+            }
+        }
+        online.sort_unstable();
+        online.dedup();
+    }
+    if online.is_empty() {
+        return None;
+    }
+
+    // Step 1: isolate hybrid performance-core logical CPUs when present.
+    let hybrid_p_cpus =
+        std::fs::read_to_string(sys_root.join("devices").join("cpu_core").join("cpus"))
+            .ok()
+            .map(|s| parse_cpulist(&s))
+            .unwrap_or_default();
+
+    let candidates: Vec<usize> = if !hybrid_p_cpus.is_empty() {
+        let online_set: std::collections::HashSet<usize> = online.iter().copied().collect();
+        let filtered: Vec<usize> = hybrid_p_cpus
+            .into_iter()
+            .filter(|c| online_set.contains(c))
+            .collect();
+        if filtered.is_empty() {
+            online
+        } else {
+            filtered
+        }
+    } else {
+        // ARM64 big.LITTLE / Apple Asahi `cpu_capacity`
+        let caps: Vec<(usize, u64)> = online
+            .iter()
+            .filter_map(|&c| {
+                let raw =
+                    std::fs::read_to_string(cpu_root.join(format!("cpu{c}")).join("cpu_capacity"))
+                        .ok()?;
+                Some((c, raw.trim().parse::<u64>().ok()?))
+            })
+            .collect();
+        if caps.len() == online.len() && !caps.is_empty() {
+            let min_c = caps.iter().map(|&(_, v)| v).min().unwrap_or(0);
+            let max_c = caps.iter().map(|&(_, v)| v).max().unwrap_or(0);
+            if max_c > min_c {
+                caps.into_iter()
+                    .filter(|&(_, v)| v == max_c)
+                    .map(|(c, _)| c)
+                    .collect()
+            } else {
+                online
+            }
+        } else {
+            // Fallback for older hybrid kernels exposing heterogeneous `cpuinfo_max_freq`
+            let freqs: Vec<(usize, u64)> = online
+                .iter()
+                .filter_map(|&c| {
+                    let raw = std::fs::read_to_string(
+                        cpu_root
+                            .join(format!("cpu{c}"))
+                            .join("cpufreq")
+                            .join("cpuinfo_max_freq"),
+                    )
+                    .ok()?;
+                    Some((c, raw.trim().parse::<u64>().ok()?))
+                })
+                .collect();
+            if freqs.len() == online.len() && !freqs.is_empty() {
+                let min_f = freqs.iter().map(|&(_, v)| v).min().unwrap_or(0);
+                let max_f = freqs.iter().map(|&(_, v)| v).max().unwrap_or(0);
+                if min_f > 0 && max_f.saturating_mul(100) >= min_f.saturating_mul(115) {
+                    freqs
+                        .into_iter()
+                        .filter(|&(_, v)| v.saturating_mul(100) >= max_f.saturating_mul(95))
+                        .map(|(c, _)| c)
+                        .collect()
+                } else {
+                    online
+                }
+            } else {
+                online
+            }
+        }
+    };
+
+    // Step 2: deduplicate SMT / Hyper-Threading siblings into physical cores.
+    let mut physical_keys: std::collections::HashSet<(i64, i64)> = std::collections::HashSet::new();
+    for &c in &candidates {
+        let topo = cpu_root.join(format!("cpu{c}")).join("topology");
+        let core_id = std::fs::read_to_string(topo.join("core_id"))
+            .ok()
+            .and_then(|s| s.trim().parse::<i64>().ok());
+        let pkg_id = std::fs::read_to_string(topo.join("physical_package_id"))
+            .ok()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(0);
+        if let Some(cid) = core_id {
+            physical_keys.insert((pkg_id, cid));
+        } else if let Some(min_sib) = std::fs::read_to_string(topo.join("thread_siblings_list"))
+            .ok()
+            .and_then(|s| parse_cpulist(&s).into_iter().next())
+        {
+            physical_keys.insert((-1, min_sib as i64));
+        } else {
+            physical_keys.insert((-2, c as i64));
+        }
+    }
+    (!physical_keys.is_empty()).then_some(physical_keys.len())
+}
+
+/// Parse a raw `GetLogicalProcessorInformationEx(RelationProcessorCore, ...)` byte buffer into
+/// the count of physical cores at the highest `EfficiencyClass` (P-cores on Intel hybrid / ARM64
+/// big.LITTLE, or all physical cores excluding SMT on homogeneous AMD/Intel/Snapdragon CPUs).
+pub fn parse_windows_processor_core_records(buf: &[u8]) -> Option<usize> {
+    let mut offset = 0usize;
+    let mut classes = Vec::new();
+    while offset + 8 <= buf.len() {
+        let relationship = u32::from_le_bytes(buf[offset..offset + 4].try_into().ok()?);
+        let size = u32::from_le_bytes(buf[offset + 4..offset + 8].try_into().ok()?) as usize;
+        if size < 8 || offset.saturating_add(size) > buf.len() {
+            break;
+        }
+        // RelationProcessorCore == 0; PROCESSOR_RELATIONSHIP begins at offset + 8:
+        // byte 0 = Flags, byte 1 = EfficiencyClass.
+        if relationship == 0 && size >= 10 {
+            classes.push(buf[offset + 9]);
+        }
+        offset += size;
+    }
+    let max_eff = *classes.iter().max()?;
+    let count = classes.iter().filter(|&&c| c == max_eff).count();
+    (count > 0).then_some(count)
+}
+
+#[cfg(windows)]
+fn windows_perf_physical_cores() -> Option<usize> {
+    const RELATION_PROCESSOR_CORE: u32 = 0;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLogicalProcessorInformationEx(
+            relationship_type: u32,
+            buffer: *mut u8,
+            returned_length: *mut u32,
+        ) -> i32;
+        fn GetLastError() -> u32;
+    }
+    let mut len: u32 = 0;
+    let ok = unsafe {
+        GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut len)
+    };
+    if ok != 0 || len == 0 {
+        return None;
+    }
+    if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
+        return None;
+    }
+    let cap = (len as usize).min(1024 * 1024);
+    let mut buf = vec![0u8; cap];
+    let mut out_len = cap as u32;
+    let ok2 = unsafe {
+        GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, buf.as_mut_ptr(), &mut out_len)
+    };
+    if ok2 == 0 {
+        return None;
+    }
+    buf.truncate((out_len as usize).min(buf.len()));
+    parse_windows_processor_core_records(&buf)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_cgroup_cpu_cap() -> Option<usize> {
+    if let Ok(raw) = std::fs::read_to_string("/sys/fs/cgroup/cpu.max")
+        && let Some(cap) = parse_cgroup_cpu_quota_v2(&raw)
+    {
+        return Some(cap);
+    }
+    if let (Ok(q), Ok(p)) = (
+        std::fs::read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"),
+        std::fs::read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_period_us"),
+    ) {
+        return parse_cgroup_cpu_quota_v1(&q, &p);
+    }
+    None
+}
+
+/// Detect physical performance CPU core count across macOS, Linux, and Windows:
+/// - **macOS:** `sysctl hw.perflevel0.logicalcpu` (Apple Silicon P-cores) or `hw.physicalcpu` (Intel).
+/// - **Linux:** sysfs hybrid `cpu_core/cpus` / `cpu_capacity` / `cpuinfo_max_freq` + SMT dedup,
+///   clamped by process affinity (`available_parallelism`) and cgroup v2/v1 CPU quota.
+/// - **Windows:** Win32 `GetLogicalProcessorInformationEx(RelationProcessorCore)` highest
+///   `EfficiencyClass` (P-cores on hybrid Intel/ARM64, physical cores excluding SMT on AMD/Xeon),
+///   clamped by process affinity (`available_parallelism`).
+pub fn perf_core_count() -> usize {
+    let avail = std::thread::available_parallelism()
         .map(|n| n.get())
-        .unwrap_or(4);
-    (ncpu / 2).clamp(2, 8)
+        .unwrap_or(4)
+        .max(1);
+
+    #[cfg(target_os = "macos")]
+    {
+        for key in ["hw.perflevel0.logicalcpu", "hw.physicalcpu"] {
+            if let Ok(out) = std::process::Command::new("sysctl")
+                .args(["-n", key])
+                .output()
+                && out.status.success()
+                && let Ok(n) = String::from_utf8_lossy(&out.stdout).trim().parse::<usize>()
+                && n > 0
+            {
+                return n.min(avail).clamp(1, 32);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut cap = avail;
+        if let Some(cg) = linux_cgroup_cpu_cap() {
+            cap = cap.min(cg);
+        }
+        if let Some(phys_p) = linux_perf_physical_cores_from_sysfs(Path::new("/sys")) {
+            return phys_p.min(cap).clamp(1, 32);
+        }
+        return (cap / 2).clamp(1, 16).min(cap);
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(phys_p) = windows_perf_physical_cores() {
+            return phys_p.min(avail).clamp(1, 32);
+        }
+    }
+
+    if avail <= 2 {
+        avail
+    } else {
+        (avail / 2).clamp(2, 16)
+    }
 }
 
 /// Recommended intra-op thread count for explicit bulk CLI backfill (`embed-missing`, `backfill-prepare`).
 pub fn bulk_embed_threads() -> usize {
-    perf_core_count().clamp(2, 8)
+    perf_core_count().clamp(1, 8)
 }
 
-/// Recommended `(sessions, intra_threads_per_session)` layout for explicit bulk CLI backfill.
-/// Lightweight/balanced presets (`<= 500 MB` RSS) run 2 data-parallel ORT sessions across P-cores
-/// to avoid single-session GEMM barrier Amdahl loss; heavier presets stay at 1 session to cap RAM.
-pub fn bulk_embed_worker_layout(spec: &OnnxModelSpec) -> (usize, usize) {
-    let p_cores = perf_core_count();
-    if spec.approx_daemon_rss_mb <= 500 && p_cores >= 4 {
-        let sessions = 2;
-        let threads = (p_cores / sessions).clamp(2, 4);
-        (sessions, threads)
+/// Deterministic, RAM- and P-core-aware `(sessions, intra_threads_per_session)` layout for bulk CLI
+/// backfill (cross-platform: macOS Apple Silicon, Linux x86_64/ARM64/Docker, Windows hybrid/SMT).
+///
+/// Key invariants (empirically verified on hybrid silicon):
+/// - `sessions * threads_per_session <= p_cores` so ORT never spills onto slow E-cores or SMT siblings.
+/// - Single-session ORT caps at `4` threads (beyond 4 threads on 1 session hits GEMM barrier Amdahl wall).
+/// - Low-RAM hosts/containers (`< 1.5 GB` available) stay single-session to avoid OOM.
+pub fn bulk_embed_worker_layout_for(
+    spec: &OnnxModelSpec,
+    p_cores: usize,
+    avail_ram_mb: Option<u64>,
+) -> (usize, usize) {
+    let p_cores = p_cores.max(1);
+    let tight_ram = avail_ram_mb.is_some_and(|a| a < 1536);
+    if tight_ram || p_cores < 4 {
+        return (1, p_cores.clamp(1, 4));
+    }
+
+    if spec.approx_daemon_rss_mb <= 500 {
+        let can_2 = avail_ram_mb.is_none_or(|a| a >= 2048);
+        let can_3 = avail_ram_mb.is_none_or(|a| a >= 4096);
+        let can_4 = avail_ram_mb.is_none_or(|a| a >= 6144);
+        if p_cores >= 16 && can_4 {
+            (4, 4)
+        } else if p_cores >= 12 && can_3 {
+            (3, 4)
+        } else if p_cores >= 8 && can_2 {
+            (2, 4)
+        } else if p_cores >= 6 && can_2 {
+            (2, 3)
+        } else if can_2 {
+            (2, 2)
+        } else {
+            (1, p_cores.clamp(1, 4))
+        }
+    } else if spec.approx_daemon_rss_mb <= 1200
+        && p_cores >= 8
+        && avail_ram_mb.is_some_and(|a| a >= 12288)
+    {
+        // High-RAM workstations (e.g. >= 12 GB free, >= 8 P-cores) can safely run 2 Arctic sessions.
+        (2, 4)
     } else {
         (1, p_cores.clamp(2, 4))
     }
+}
+
+/// Recommended `(sessions, intra_threads_per_session)` layout for this machine's live P-cores & RAM.
+pub fn bulk_embed_worker_layout(spec: &OnnxModelSpec) -> (usize, usize) {
+    bulk_embed_worker_layout_for(
+        spec,
+        perf_core_count(),
+        crate::setup::probe_available_ram_mb(),
+    )
 }
 
 /// Populate bulk CLI ONNX worker settings on `config` unless overridden by `KIROKU_EMBED_SESSIONS` / `KIROKU_EMBED_THREADS`.
@@ -715,7 +1047,7 @@ pub fn apply_bulk_embed_tuning(config: &mut ChronicleConfig) {
         let threads = if s == default_sessions {
             default_threads
         } else {
-            (perf_core_count() / s).clamp(1, 8)
+            (perf_core_count() / s).clamp(1, 4)
         };
         config.embedding_intra_threads = Some(threads);
     }
@@ -1416,6 +1748,8 @@ impl OnnxEmbedder {
         for idx in 0..num_sessions {
             let session = Session::builder(env)
                 .map_err(|e| anyhow!("Session::builder: {e}"))?
+                .with_optimization_level(GraphOptimizationLevel::Level3)
+                .map_err(|e| anyhow!("with_optimization_level: {e}"))?
                 .with_intra_threads(intra_threads)
                 .map_err(|e| anyhow!("with_intra_threads: {e}"))?
                 .with_inter_threads(1)

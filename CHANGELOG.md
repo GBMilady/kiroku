@@ -8,11 +8,12 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 ## [Unreleased]
 
 ### Performance
-- **+60% faster CPU ONNX bulk backfill (`1.60×` on Apple Silicon; `embedder.rs`, `storage.rs`, `config.rs`, `main.rs`):**
+- **Cross-platform CPU ONNX bulk backfill optimization (`+60%` / `1.60×` on Apple Silicon; full Linux & Windows hybrid/SMT/cgroup parity; `embedder.rs`, `storage.rs`, `config.rs`, `setup.rs`, `main.rs`):**
   - Tokenizes unpadded batches first and sorts by **exact token length** (plus global length-sort across unbounded `embed-missing` passes), eliminating byte-vs-token and cross-batch padding waste.
   - Adds **dynamic token-budget micro-batching** (`token_budget = micro_batch_size * 256`, packing short conversational turns up to `bs = 32` to amortize weight reads while capping long-chunk activation RAM).
-  - Reuses per-worker input buffers with zero-copy `ort::value::TensorRef::from_array_view` (eliminating per-batch `attention_mask` clones and allocations).
-  - Detects Apple Silicon P-cores (`hw.perflevel0.logicalcpu`) and runs a **data-parallel multi-session ONNX pool** (`2` sessions × `3` threads on 6 P-core hosts for lightweight/balanced presets without spilling onto E-cores; `KIROKU_EMBED_SESSIONS` / `KIROKU_EMBED_THREADS` overrides) with LPT longest-first work-stealing during bulk CLI backfill while keeping interactive daemon/MCP at `1` session × `2` threads.
+  - Reuses per-worker input buffers with zero-copy `ort::value::TensorRef::from_array_view` and explicit `GraphOptimizationLevel::Level3` across all platforms.
+  - Detects physical Performance cores across all three OSes without spilling onto slow E-cores or SMT siblings: **macOS** (`sysctl hw.perflevel0.logicalcpu` / `hw.physicalcpu`), **Linux** (sysfs `cpu_core/cpus` Intel hybrid, ARM64 `cpu_capacity`, `cpuinfo_max_freq`, SMT dedup via `core_id`/`thread_siblings_list`, plus cgroup v2/v1 CPU & memory limits for Docker/Kubernetes), and **Windows** (zero-dep Win32 `GetLogicalProcessorInformationEx(RelationProcessorCore)` highest `EfficiencyClass` + native `GlobalMemoryStatusEx`, `GetDiskFreeSpaceExW`, GPU/LLM probe, and `AVX-512-VNNI` SIMD detection).
+  - Runs a **RAM- and P-core-aware data-parallel ONNX session pool** (`(1, 1..4)` on low-RAM/containers, `(2, 3)` on 6 P-cores, `(2, 4)` on 8 P-cores, up to `(4, 4)` on 16+ P-core workstations; `KIROKU_EMBED_SESSIONS` / `KIROKU_EMBED_THREADS` overrides) with LPT longest-first work-stealing during bulk CLI backfill while keeping interactive daemon/MCP at `1` session × `2` threads.
 
 ### Fixed
 - **Single-flight `.embed_missing.lock` & bounded watcher embedding (`storage.rs`, `daemon.rs`, `main.rs`, `backup.rs`):**

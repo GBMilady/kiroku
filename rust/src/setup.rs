@@ -23,9 +23,10 @@ use crate::config::{
 };
 use crate::daemon::check_daemon_alive;
 use crate::embedder::{
-    Embedder, ONNX_CATALOG, OnnxEmbedder, OnnxModelSpec, default_onnx_spec,
-    default_ort_archive_sha256, default_ort_lib_sha256, lookup_onnx_model, min_similarity,
-    resolve_onnx_model_path, resolve_onnx_spec, sha256_file, verify_onnx_checksums,
+    Embedder, ONNX_CATALOG, OnnxEmbedder, OnnxModelSpec, bulk_embed_worker_layout_for,
+    default_onnx_spec, default_ort_archive_sha256, default_ort_lib_sha256, lookup_onnx_model,
+    min_similarity, perf_core_count, resolve_onnx_model_path, resolve_onnx_spec, sha256_file,
+    verify_onnx_checksums,
 };
 use crate::extractor::{extract_all_harnesses, write_lineage_digests};
 use crate::storage::ChronicleStore;
@@ -55,6 +56,7 @@ pub struct HardwareSnapshot {
     pub os: String,
     pub arch: String,
     pub logical_cores: usize,
+    pub perf_cores: usize,
     pub simd: Vec<String>,
     pub total_ram_mb: Option<u64>,
     pub available_ram_mb: Option<u64>,
@@ -73,6 +75,9 @@ fn detect_simd_features() -> Vec<String> {
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
+        if std::arch::is_x86_feature_detected!("avx512vnni") {
+            out.push("AVX-512-VNNI".to_string());
+        }
         if std::arch::is_x86_feature_detected!("avx512f") {
             out.push("AVX-512".to_string());
         }
@@ -84,6 +89,34 @@ fn detect_simd_features() -> Vec<String> {
         }
     }
     out
+}
+
+/// Clamp host `(total_mb, avail_mb)` by a Linux cgroup memory limit & current usage (when capped).
+pub fn apply_linux_cgroup_memory_limit(
+    host_total_mb: Option<u64>,
+    host_avail_mb: Option<u64>,
+    limit_bytes: Option<u64>,
+    usage_bytes: Option<u64>,
+) -> (Option<u64>, Option<u64>) {
+    // Ignore sentinel "unlimited" values (e.g. cgroup v1 9223372036854771712 / >= 1 PiB).
+    let Some(lim_b) = limit_bytes.filter(|&b| b > 0 && b < (1u64 << 50)) else {
+        return (host_total_mb, host_avail_mb);
+    };
+    let lim_mb = lim_b / (1024 * 1024);
+    let total = Some(host_total_mb.map_or(lim_mb, |h| h.min(lim_mb)));
+    let cg_avail_mb = usage_bytes.map(|u| lim_b.saturating_sub(u) / (1024 * 1024));
+    let avail = match (host_avail_mb, cg_avail_mb) {
+        (Some(h), Some(c)) => Some(h.min(c)),
+        (None, Some(c)) => Some(c),
+        (Some(h), None) => Some(h.min(lim_mb)),
+        (None, None) => Some(lim_mb),
+    };
+    (total, avail)
+}
+
+/// Fast read-only probe returning available RAM in MiB on macOS, Linux (cgroup-aware), and Windows.
+pub fn probe_available_ram_mb() -> Option<u64> {
+    probe_ram_mb().1
 }
 
 fn probe_ram_mb() -> (Option<u64>, Option<u64>, Option<u64>) {
@@ -167,9 +200,67 @@ fn probe_ram_mb() -> (Option<u64>, Option<u64>, Option<u64>) {
                 }
             }
         }
+        // Respect Docker / Kubernetes cgroup v2 (`memory.max` + `memory.current`) or v1 limits.
+        let cg_v2_lim = fs::read_to_string("/sys/fs/cgroup/memory.max")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        let cg_v2_cur = fs::read_to_string("/sys/fs/cgroup/memory.current")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        let (cg_lim, cg_cur) = if cg_v2_lim.is_some() {
+            (cg_v2_lim, cg_v2_cur)
+        } else {
+            let v1_lim = fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            let v1_cur = fs::read_to_string("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            (v1_lim, v1_cur)
+        };
+        let (total, avail) = apply_linux_cgroup_memory_limit(total, avail, cg_lim, cg_cur);
         (total, avail, None)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+        let mut st = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        if unsafe { GlobalMemoryStatusEx(&mut st) } != 0 && st.ull_total_phys > 0 {
+            (
+                Some(st.ull_total_phys / (1024 * 1024)),
+                Some(st.ull_avail_phys / (1024 * 1024)),
+                None,
+            )
+        } else {
+            (None, None, None)
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         (None, None, None)
     }
@@ -193,7 +284,38 @@ fn probe_disk_free_mb(path: &Path) -> Option<u64> {
         let avail = (st.f_bavail as u128).saturating_mul(st.f_frsize as u128);
         Some((avail / (1024 * 1024)) as u64)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetDiskFreeSpaceExW(
+                lp_directory_name: *const u16,
+                lp_free_bytes_available_to_caller: *mut u64,
+                lp_total_number_of_bytes: *mut u64,
+                lp_total_number_of_free_bytes: *mut u64,
+            ) -> i32;
+        }
+        let mut cur = path;
+        while !cur.exists() {
+            cur = cur.parent()?;
+        }
+        let wide: Vec<u16> = cur
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut avail: u64 = 0;
+        let mut total: u64 = 0;
+        let mut free: u64 = 0;
+        let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) };
+        if ok != 0 {
+            Some(avail / (1024 * 1024))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
         None
@@ -215,7 +337,23 @@ fn probe_gpu_hint() -> Option<String> {
         }
         None
     }
-    #[cfg(not(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        let sys_root = env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        let sys32 = Path::new(&sys_root).join("System32");
+        if sys32.join("nvcuda.dll").exists() {
+            return Some("NVIDIA CUDA GPU (nvcuda.dll)".to_string());
+        }
+        if sys32.join("amdhip64.dll").exists() {
+            return Some("AMD ROCm/HIP GPU (amdhip64.dll)".to_string());
+        }
+        None
+    }
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        target_os = "linux",
+        windows
+    )))]
     {
         None
     }
@@ -240,7 +378,28 @@ fn probe_local_llm_processes() -> Vec<String> {
         }
         found
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::process::Command;
+        let Ok(out) = Command::new("tasklist")
+            .args(["/FO", "CSV", "/NH"])
+            .output()
+        else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+        let mut found = Vec::new();
+        for needle in ["llama-server", "ollama", "vllm", "lmstudio"] {
+            if text.contains(needle) && !found.iter().any(|x| x == needle) {
+                found.push(needle.to_string());
+            }
+        }
+        found
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         Vec::new()
     }
@@ -344,11 +503,27 @@ pub fn recommend_from_hardware(snap: &HardwareSnapshot) -> Value {
         })
         .collect();
 
+    let eff_perf_cores = if snap.perf_cores > 0 {
+        snap.perf_cores
+    } else {
+        snap.logical_cores.max(1)
+    };
+    let (bulk_sessions, bulk_threads) = bulk_embed_worker_layout_for(
+        lookup_onnx_model(rec_en).unwrap_or_else(default_onnx_spec),
+        eff_perf_cores,
+        snap.available_ram_mb,
+    );
+
     json!({
         "hardware": {
             "os": snap.os,
             "arch": snap.arch,
             "logical_cores": snap.logical_cores,
+            "perf_cores": eff_perf_cores,
+            "bulk_embed_layout": {
+                "sessions": bulk_sessions,
+                "threads_per_session": bulk_threads,
+            },
             "simd": snap.simd,
             "total_ram_mb": snap.total_ram_mb,
             "available_ram_mb": snap.available_ram_mb,
@@ -380,6 +555,7 @@ pub fn run_hardware_probe(config: &ChronicleConfig) -> Value {
         logical_cores: std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1),
+        perf_cores: perf_core_count(),
         simd: detect_simd_features(),
         total_ram_mb,
         available_ram_mb,
