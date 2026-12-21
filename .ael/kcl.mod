@@ -9,4 +9,4 @@ packs = { path = ".gen/packs" }
 
 [ael]
 # Repository-relative globs excluded from source indexing.
-ignore = []
+ignore = ["desktop/kiroku-desktop/frontend/app.js"]

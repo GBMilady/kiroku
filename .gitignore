@@ -19,6 +19,8 @@ dist/
 build/
 target/
 rust/target/
+desktop/target/
+desktop/kiroku-desktop/gen/
 bin/
 .remember/
 

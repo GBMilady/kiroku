@@ -382,6 +382,14 @@ ael.Component("release_gate") {
     ]
 }
 
+ael.Component("desktop_prototype") {
+    title = "Kiroku Desktop Prototype (Tauri v2)"
+    statement = "Read-only Tauri v2 desktop prototype (RFC #18) inspecting chronicle.db via SQLITE_OPEN_READ_ONLY and redacted config.toml snapshots with zero localhost HTTP listener and zero GUI coupling into the headless kiroku binary."
+    uses = [
+        ael.Use(ref.component("storage")) {purpose = "Reads chronicle.db in SQLITE_OPEN_READ_ONLY mode without opening a write handle", via = [ref.interface("sqlite_schema")]}
+    ]
+}
+
 # States
 
 ael.State(ref.component("storage"), "chronicle_db") {
@@ -604,6 +612,13 @@ ael.Operation(ref.component("release_gate"), "run_blackbox_e2e") {
     effects = ael.EffectSpec {has = ["io", "blocking"]}
 }
 
+ael.Operation(ref.component("desktop_prototype"), "open_readonly") {
+    title = "Open chronicle database in read-only mode"
+    statement = "Opens chronicle.db with SQLITE_OPEN_READ_ONLY via the versioned SQLite WAL format so the desktop prototype cannot mutate memory rows, ledger seals, or schema state."
+    interface = ref.interface("sqlite_schema")
+    effects = ael.EffectSpec {has = ["io"]}
+}
+
 # Flows
 
 ael.Flow("two_stage_boot_flow") {
@@ -716,6 +731,14 @@ impl.Bind(ref.component("hermes_plugin")) {
 
 impl.Bind(ref.component("release_gate")) {
     owns = [impl.glob("scripts/e2e_release_gate.py", "Black-box cross-platform E2E release verification gate")]
+}
+
+impl.Bind(ref.component("desktop_prototype")) {
+    owns = [
+        impl.glob("desktop/desktop-data/src/lib.rs", "Read-only SQLite WAL reader, causal graph queries, and redacted config.toml loader")
+        impl.glob("desktop/kiroku-desktop/src/main.rs", "Tauri v2 IPC command surface exposing read-only chronicle queries")
+        impl.glob("desktop/kiroku-desktop/build.rs", "Compile-time version and dev git metadata generator")
+    ]
 }
 
 # Measure & Invariant bindings
@@ -877,4 +900,9 @@ impl.Bind(ref.component("backup").operation("restore_chronicle")) {
 impl.Bind(ref.component("release_gate").operation("run_blackbox_e2e")) {
     code = [impl.symbol("run_blackbox_e2e", file="scripts/e2e_release_gate.py")]
     unverified = [impl.Gap {reason = "e2e_release_gate.py is itself the black-box verification harness run in CI/release gating rather than tested by a separate unit test suite."}]
+}
+
+impl.Bind(ref.component("desktop_prototype").operation("open_readonly")) {
+    code = [impl.symbol("DesktopStore::conn", file="desktop/desktop-data/src/lib.rs")]
+    unverified = [impl.Gap {reason = "Read-only Tauri v2 prototype from RFC #18; automated unit tests will land when the prototype is promoted to full desktop v1."}]
 }

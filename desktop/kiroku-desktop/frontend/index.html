@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>KIROKU // DESKTOP PROTOTYPE [3D + BLOOM]</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Tactical Command Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-kanji">記録</span>
+        <span class="brand-name">KIROKU</span>
+      </div>
+
+      <div class="search-wrap">
+        <span class="search-icon">⌕</span>
+        <input id="search-input" type="text" placeholder="Search chronicle, episodes, raw turns, tags..." autocomplete="off" spellcheck="false" />
+        <kbd class="kbd-hint">/</kbd>
+      </div>
+
+      <div class="top-actions">
+        <button id="btn-cmdk" class="icon-btn" title="Command Palette (⌘K)" aria-label="Command Palette">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square">
+            <polyline points="4 17 10 11 4 5"></polyline>
+            <line x1="12" y1="19" x2="20" y2="19"></line>
+          </svg>
+        </button>
+        <button id="btn-tray" class="icon-btn" title="Daemon Workers &amp; Quick Actions" aria-label="Daemon Menu">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square">
+            <rect x="3" y="4" width="18" height="6"></rect>
+            <rect x="3" y="14" width="18" height="6"></rect>
+            <line x1="7" y1="7" x2="7.01" y2="7"></line>
+            <line x1="7" y1="17" x2="7.01" y2="17"></line>
+          </svg>
+        </button>
+        <button id="btn-theme" class="icon-btn" title="Toggle Dark / Light Theme" aria-label="Toggle Theme">
+          <svg id="icon-theme-svg" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square">
+            <circle cx="12" cy="12" r="5"></circle>
+            <line x1="12" y1="2" x2="12" y2="4"></line>
+            <line x1="12" y1="20" x2="12" y2="22"></line>
+            <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line>
+            <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line>
+            <line x1="2" y1="12" x2="4" y2="12"></line>
+            <line x1="20" y1="12" x2="22" y2="12"></line>
+            <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line>
+            <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line>
+          </svg>
+        </button>
+        <button id="refresh-btn" class="icon-btn" title="Refresh Snapshot" aria-label="Refresh">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square">
+            <polyline points="23 4 23 10 17 10"></polyline>
+            <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Hero Telemetry Band with LIVE 3D WIREFRAME TOPOLOGICAL TERRAIN -->
+    <section class="hero-band" id="hero-band">
+      <canvas id="hero-wave" class="hero-wave" aria-hidden="true"></canvas>
+      <div class="hero-left">
+        <div class="hero-eyebrow">
+          <span class="reticle">◈</span>
+          <span id="hero-eyebrow-text">EPISTEMIC AUTOBIOGRAPHICAL MEMORY ENGINE</span>
+        </div>
+        <h1 class="hero-title"><span id="hero-heading">CHRONICLE</span><span class="cursor-bar">_</span></h1>
+        <p class="hero-sub" id="hero-subtitle">Episodes, chapters, and raw transcripts across every lineage.</p>
+      </div>
+
+      <!-- 30-Day Live Activity Sparkline -->
+      <div class="hero-spark hud-frame" id="spark-card">
+        <div class="hud-corner tl"></div><div class="hud-corner tr"></div>
+        <div class="hud-corner bl"></div><div class="hud-corner br"></div>
+        <div class="spark-head">
+          <span class="pane-title">30D PULSE</span>
+          <span class="mono-bright" id="spark-hover">LIVE</span>
+        </div>
+        <div class="spark-bars" id="spark-bars"></div>
+      </div>
+
+      <!-- Seal Telemetry Card -->
+      <div class="hero-card hud-frame">
+        <div class="hud-corner tl"></div><div class="hud-corner tr"></div>
+        <div class="hud-corner bl"></div><div class="hud-corner br"></div>
+        <div class="hero-card-row">
+          <span class="inv-pill" id="chain-badge">CHAIN OK · SHA256</span>
+          <span class="mono-dim" id="db-meta">SQLITE RO · -- MB</span>
+        </div>
+        <div class="scan-track"><div class="scan-fill" id="scan-fill"></div><div class="scan-laser"></div></div>
+        <div class="hero-card-meta">
+          <span>Head <strong id="chain-head">#--------</strong></span>
+          <span class="dot-sep">·</span>
+          <span id="scopes-meta">-- scopes</span>
+          <span class="dot-sep">·</span>
+          <span id="latest-date">--</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- KPI Strip -->
+    <section class="kpi-strip">
+      <div class="kpi-cell kpi-cyan">
+        <div class="kpi-label"><span class="sq sq-cyan"></span>EPISODES</div>
+        <div class="kpi-val" id="kpi-episodes">--</div>
+      </div>
+      <div class="kpi-cell kpi-amber">
+        <div class="kpi-label"><span class="sq sq-amber"></span>CHAPTERS</div>
+        <div class="kpi-val" id="kpi-chapters">--</div>
+      </div>
+      <div class="kpi-cell kpi-emerald">
+        <div class="kpi-label"><span class="sq sq-emerald"></span>ACTIVE FACTS</div>
+        <div class="kpi-val" id="kpi-facts">--</div>
+      </div>
+      <div class="kpi-cell kpi-mag">
+        <div class="kpi-label"><span class="sq sq-mag"></span>RAW TURNS</div>
+        <div class="kpi-val" id="kpi-raw">--</div>
+      </div>
+      <div class="kpi-cell kpi-lime">
+        <div class="kpi-label"><span class="sq sq-lime"></span>CAUSAL LINKS</div>
+        <div class="kpi-val" id="kpi-links">--</div>
+      </div>
+      <div class="kpi-cell kpi-white">
+        <div class="kpi-label"><span class="sq sq-white"></span>CORE SECTIONS</div>
+        <div class="kpi-val" id="kpi-core">--</div>
+      </div>
+    </section>
+
+    <!-- Diagonal Hatch Lineage Proportion Bar -->
+    <div class="hatch-bar-wrap">
+      <div class="hatch-bar" id="lineage-hatch-bar"></div>
+    </div>
+
+    <!-- Main Dynamic View Area -->
+    <main class="workspace" id="workspace">
+      <div class="scan-wipe" id="scan-wipe"></div>
+
+      <!-- VIEW 1: CHRONICLE + RAW TRANSCRIPTS -->
+      <section class="view active" id="view-chronicle">
+        <div class="split-2col">
+          <div class="pane pane-left">
+            <div class="pane-head">
+              <span class="pane-title">LINEAGE DISTRIBUTION</span>
+              <span class="mono-bright" id="filter-status">ALL LINEAGES</span>
+            </div>
+            <div class="lineage-bars" id="lineage-bars"></div>
+
+            <div class="pane-head pane-head-sticky">
+              <div class="subtab-strip">
+                <button class="subtab active" id="subtab-episodes">EPISODES</button>
+                <button class="subtab" id="subtab-raw">RAW TRANSCRIPTS</button>
+              </div>
+              <span class="mono-dim" id="feed-count">0 items</span>
+            </div>
+            <div class="episode-list" id="episode-list"></div>
+          </div>
+
+          <div class="pane pane-right" id="reader-pane">
+            <div class="pane-head">
+              <span class="pane-title" id="reader-kicker-title">EPISODE READER</span>
+              <div class="reader-actions">
+                <button class="mini-btn" id="btn-open-graph" title="Inspect causal graph (g)">◈ GRAPH [G]</button>
+                <button class="mini-btn" id="btn-copy-id" title="Copy episode ID">COPY ID</button>
+              </div>
+            </div>
+            <div class="reader-body" id="reader-body">
+              <div class="empty-state">Select an episode from the feed to inspect its full sealed narrative.</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 2: 3D ORBITABLE CAUSAL CONSTELLATION + 2D TACTICAL SVG GRAPH -->
+      <section class="view" id="view-graph">
+        <div class="graph-layout">
+          <aside class="graph-sidebar">
+            <div class="pane-head">
+              <span class="pane-title">TOP CAUSAL HUBS</span>
+              <span class="mono-dim" id="hub-count">12 hubs</span>
+            </div>
+            <div class="hub-list" id="hub-list"></div>
+
+            <div class="pane-head">
+              <span class="pane-title">SELECTED NODE</span>
+              <span class="mono-bright" id="graph-hop-badge">HOP 0</span>
+            </div>
+            <div class="node-detail" id="graph-node-detail">
+              <div class="empty-state">Drag to orbit in 3D · Scroll to zoom · Click any glowing node to inspect · Double-click to re-center.</div>
+            </div>
+          </aside>
+
+          <div class="graph-stage">
+            <div class="graph-toolbar">
+              <span class="mono-bright" id="graph-meta">CENTER: --</span>
+              <div class="graph-legend">
+                <div class="seg-toggle" role="group" aria-label="Graph dimension">
+                  <button class="seg-btn" id="btn-dim-2d">2D</button>
+                  <button class="seg-btn active" id="btn-dim-3d">3D</button>
+                </div>
+                <button class="mini-btn" id="btn-graph-scope" title="Toggle Global Constellation vs 2-Hop Focus">◉ GLOBAL</button>
+                <button class="mini-btn" id="btn-issue12-mode" title="Toggle epistemic status and evidence genealogy badges">▪ EVIDENCE: OFF</button>
+                <span class="leg-item"><i class="leg-line leg-caused"></i>caused_by</span>
+                <span class="leg-item"><i class="leg-line leg-linked"></i>linked_to</span>
+                <button class="mini-btn" id="btn-zoom-in">+</button>
+                <button class="mini-btn" id="btn-zoom-out">−</button>
+                <button class="mini-btn" id="btn-zoom-reset">RESET</button>
+              </div>
+            </div>
+            <canvas id="causal-3d" class="causal-3d"></canvas>
+            <svg id="causal-svg" class="causal-svg hidden"></svg>
+            <div class="graph-3d-hint" id="graph-3d-hint">DRAG TO ORBIT · SCROLL TO ZOOM · CLICK NODE · DOUBLE-CLICK TO RE-CENTER</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 3: MEMORY & CORE -->
+      <section class="view" id="view-memory">
+        <div class="split-2col">
+          <div class="pane pane-left">
+            <div class="pane-head">
+              <span class="pane-title">TIER 1 CORE MEMORY</span>
+              <span class="mono-dim">VOICE-ISOLATED</span>
+            </div>
+            <div class="scope-tabs" id="core-scope-tabs"></div>
+            <div class="core-sections" id="core-sections"></div>
+          </div>
+
+          <div class="pane pane-right">
+            <div class="pane-head">
+              <span class="pane-title">BI-TEMPORAL FACT LEDGER</span>
+              <label class="toggle-inline">
+                <input type="checkbox" id="toggle-retired-facts" checked />
+                <span>SHOW SUPERSEDED</span>
+              </label>
+            </div>
+            <div class="fact-list" id="fact-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 4: OPS, INTEGRITY & VISUAL MCP WIZARD -->
+      <section class="view" id="view-ops">
+        <div class="split-2col">
+          <div class="pane pane-left">
+            <div class="pane-head">
+              <span class="pane-title">KIROKU-CHAIN-V2 CRYPTOGRAPHIC SEAL HEADS</span>
+              <span class="mono-bright" id="ops-schema">SCHEMA v--</span>
+            </div>
+            <div class="ops-table" id="integrity-table"></div>
+
+            <div class="pane-head">
+              <span class="pane-title">DAEMON &amp; REFLECTION TELEMETRY</span>
+              <span class="mono-bright" id="ops-daemon">DAEMON: --</span>
+            </div>
+            <div class="telemetry-box" id="telemetry-box"></div>
+          </div>
+
+          <div class="pane pane-right">
+            <div class="pane-head">
+              <span class="pane-title">VISUAL MCP SETUP WIZARD // ONE-CLICK HARNESS WIRING</span>
+              <span class="mono-dim">PREVIEW · NO DISK WRITES</span>
+            </div>
+            <div class="wizard-bar">
+              <div class="wizard-ctrl">
+                <label class="meta-k">TARGET LINEAGE (KIROKU_AGENT_ID)</label>
+                <select id="wiz-agent" class="tact-select">
+                  <option value="neon">neon (Neon-chan)</option>
+                  <option value="opus">opus (Opus)</option>
+                  <option value="mythos">mythos (Mythos-chan)</option>
+                  <option value="grok">grok (Grok)</option>
+                  <option value="savant">savant (SubQ Savant)</option>
+                  <option value="astra">astra (Sol / Astra)</option>
+                  <option value="default">default</option>
+                </select>
+              </div>
+              <div class="wizard-ctrl">
+                <label class="meta-k">BOOT BRIEF BUDGET (<span id="wiz-budget-val">8,192 B</span>)</label>
+                <input id="wiz-budget" type="range" min="2048" max="49152" step="1024" value="8192" />
+              </div>
+              <button class="inv-btn" id="btn-cli-path">INSTALL `kiroku` CLI TO PATH (DEMO)</button>
+            </div>
+            <div class="harness-grid" id="harness-grid"></div>
+            <div class="pane-head">
+              <span class="pane-title">GENERATED APPLY PREVIEW</span>
+              <span class="mono-bright" id="wiz-preview-target">SELECT A HARNESS ABOVE</span>
+            </div>
+            <pre class="code-preview" id="wiz-code-preview">// Click any detected harness card to preview its exact MCP config & auto-allow rules.</pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 5: GUI SETTINGS MENU -->
+      <section class="view" id="view-settings">
+        <div class="settings-layout">
+          <aside class="settings-nav">
+            <div class="pane-head">
+              <span class="pane-title">CONFIG.TOML GUI</span>
+              <span class="inv-pill-sm">DEMO RO</span>
+            </div>
+            <button class="set-nav-btn active" data-sec="general">01 // General &amp; Lineages</button>
+            <button class="set-nav-btn" data-sec="watcher">02 // Watcher &amp; Embedder</button>
+            <button class="set-nav-btn" data-sec="sleep">03 // Sleep Consolidation</button>
+            <button class="set-nav-btn" data-sec="backup">04 // 3-2-1 Backups &amp; Drives</button>
+            <button class="set-nav-btn" data-sec="security">05 // Security &amp; Integrity</button>
+
+            <div class="settings-nav-foot">
+              <div class="meta-k">LIVE CONFIG SOURCE</div>
+              <div class="mono-dim cfg-path-wrap" id="cfg-path-label">--</div>
+              <div class="cfg-badge-note">Secrets (key_file, .http_token, API keys) are strictly redacted in Rust before reaching the UI.</div>
+            </div>
+          </aside>
+
+          <div class="settings-main" id="settings-main"></div>
+
+          <aside class="settings-diff">
+            <div class="pane-head">
+              <span class="pane-title">STAGED TOML DIFF PREVIEW</span>
+              <button class="mini-btn" id="btn-reset-cfg">RESET</button>
+            </div>
+            <div class="diff-body" id="settings-diff-body"></div>
+            <div class="diff-foot">
+              <button class="inv-btn full-w" id="btn-apply-cfg">SAVE ATOMICALLY (LOCKED IN DEMO)</button>
+            </div>
+          </aside>
+        </div>
+      </section>
+    </main>
+
+    <!-- Bottom Anchored Tactical Bar -->
+    <footer class="bottombar">
+      <div class="bottom-left">
+        <span class="pulse-dot"></span>
+        <span class="mono-strong" id="footer-daemon">DAEMON ONLINE</span>
+        <span class="dot-sep">·</span>
+        <span class="mono-dim" id="footer-pid">PID --</span>
+      </div>
+
+      <nav class="bottom-nav">
+        <button class="nav-tab active" data-view="chronicle"><span class="tab-num">01</span> Chronicle</button>
+        <button class="nav-tab" data-view="graph"><span class="tab-num">02</span> Graph</button>
+        <button class="nav-tab" data-view="memory"><span class="tab-num">03</span> Memory</button>
+        <button class="nav-tab" data-view="ops"><span class="tab-num">04</span> Ops &amp; MCP</button>
+        <button class="nav-tab" data-view="settings"><span class="tab-num">05</span> Settings</button>
+      </nav>
+
+      <div class="bottom-right">
+        <div class="build-stack">
+          <span class="build-top" id="footer-build-top">KIROKU</span>
+          <span class="build-sub" id="footer-build-sub"></span>
+        </div>
+        <span class="sep">|</span>
+        <span class="rss-pill" id="footer-rss">RAM -- MB</span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- ⌘K TACTICAL COMMAND PALETTE -->
+  <div class="modal-backdrop hidden" id="cmdk-backdrop">
+    <div class="cmdk-modal hud-frame">
+      <div class="hud-corner tl"></div><div class="hud-corner tr"></div>
+      <div class="hud-corner bl"></div><div class="hud-corner br"></div>
+      <div class="cmdk-input-row">
+        <span class="reticle">›</span>
+        <input id="cmdk-input" type="text" placeholder="Jump to view, filter lineage, launch 3D graph, toggle theme..." autocomplete="off" spellcheck="false" />
+        <kbd class="kbd-hint">ESC</kbd>
+      </div>
+      <div class="cmdk-list" id="cmdk-list"></div>
+    </div>
+  </div>
+
+  <!-- NATIVE MENU-BAR / SYSTEM TRAY POPOVER -->
+  <div class="tray-popover hud-frame hidden" id="tray-popover">
+    <div class="hud-corner tl"></div><div class="hud-corner tr"></div>
+    <div class="hud-corner bl"></div><div class="hud-corner br"></div>
+    <div class="tray-head">
+      <span class="mono-strong">KIROKU DAEMON</span>
+      <span class="inv-pill-sm" id="tray-status-pill">ONLINE</span>
+    </div>
+    <div class="tray-grid" id="tray-grid"></div>
+    <div class="tray-actions">
+      <button class="mini-btn full-w" id="tray-act-verify">◈ VERIFY CHAIN INTEGRITY</button>
+      <button class="mini-btn full-w" id="tray-act-backup">↻ RUN BACKUP NOW</button>
+      <button class="mini-btn full-w" id="tray-act-watcher">⏸ PAUSE WATCHER</button>
+    </div>
+  </div>
+
+  <div class="toast hidden" id="toast"></div>
+
+  <script src="./app.js"></script>
+</body>
+</html>

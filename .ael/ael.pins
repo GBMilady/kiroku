@@ -160,6 +160,14 @@
         }
       }
     },
+    "operation.desktop_prototype::open_readonly": {
+      "signatures": {
+        "desktop::desktop-data::src::lib::DesktopStore::conn": {
+          "file": "desktop/desktop-data/src/lib.rs",
+          "signature_hash": "bfde48cef1f2e3dda1f237ded6e37aa9e212282614c619470443ea7f014c6f56"
+        }
+      }
+    },
     "operation.embedder::rerank": {
       "signatures": {
         "rust::src::reranker::rerank": {
