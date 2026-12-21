@@ -23,6 +23,7 @@ cargo build --release --locked
 ```
 
 - All tests use temp directories, and nothing reads the real `~/.claude`, `~/.codex`, `~/.hermes` or `<data_dir>`.
+- Includes dedicated suites for Schema v4 Research Rigor & 4-condition A/B/C/D retrospective ablation (`cargo test --locked --test rigor_tests`) and reflection overflow watermark guards (`cargo test --locked --test reflection_overflow_tests`).
 - HTTP embedders and rerankers are tested against small `std::net::TcpListener` mock servers bound to `127.0.0.1:0`. These reproduce real server behaviour, including responses in shuffled `index` order, wrong vector counts and dimensions, `5xx` retries, and llama.cpp's `input (N tokens) is too large to process` errors.
 - Harness extractors are tested against fixture files and fixture SQLite databases built in the test, matching each harness's real schema.
 

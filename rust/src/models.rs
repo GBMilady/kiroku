@@ -14,9 +14,72 @@ pub const EPISODE_CATEGORIES: &[&str] = &[
     "group_event",
 ];
 
+pub const EPISTEMIC_STATUSES: &[&str] = &["confirmed", "inferred", "speculation", "refuted"];
+pub const INVESTIGATION_STATUSES: &[&str] = &["active", "parked", "closed", "reopened"];
+pub const EVIDENCE_BASES: &[&str] = &["observed_directly", "derived", "reproduced"];
+pub const EVIDENCE_REL_TYPES: &[&str] = &[
+    "derived_from",
+    "independently_reproduced",
+    "contradicts",
+    "supersedes",
+];
+
 pub const RAW_THREAD_KINDS: &[&str] = &["direct", "delegated", "subagent"];
 
 pub const DISCREET_COURTESY_NOTE: &str = "Author later wished this had been recorded private — please treat with discretion and avoid bringing it up or rubbing it in unless genuinely relevant.";
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct EvidenceLink {
+    pub rel: String,
+    pub target_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EpistemicTransition {
+    pub id: i64,
+    pub item_type: String,
+    pub item_id: String,
+    pub actor_agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_epistemic_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_epistemic_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_investigation_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_investigation_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rival_refutation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconsider_if: Option<String>,
+    pub reason: String,
+    pub transitioned_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RigorCue {
+    pub id: String,
+    pub agent_id: String,
+    #[serde(default)]
+    pub created_by: String,
+    pub cue_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_item_id: Option<String>,
+    pub summary: String,
+    pub status: String,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_by: Option<String>,
+    pub resolution_note: String,
+}
 
 pub fn perspective_for(author_agent: &str, caller_agent: &str) -> &'static str {
     if author_agent == GROUP_SCOPE {
@@ -80,6 +143,20 @@ pub struct Episode {
     pub significance: String,
     pub mood: Option<String>,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epistemic_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub investigation_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_basis: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rival_refutation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconsider_if: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_links: Vec<EvidenceLink>,
 }
 
 impl Episode {
@@ -151,6 +228,20 @@ pub struct Fact {
     pub superseded_by: Option<String>,
     pub source_episode_id: Option<String>,
     pub notes: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epistemic_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub investigation_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_basis: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rival_refutation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconsider_if: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_links: Vec<EvidenceLink>,
 }
 
 impl Fact {

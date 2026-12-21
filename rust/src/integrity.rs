@@ -539,6 +539,225 @@ pub fn digest_core_memory(
     ]))
 }
 
+/// Optional Research Rigor & Evidence Genealogy fields sealed conditionally via `v2+rigor1`.
+/// When `is_empty()` is true, `digest_episode_with_rigor` / `digest_fact_with_rigor` emit
+/// bit-identical `episode:v2` / `fact:v2` digests so existing stores require zero reseals.
+#[derive(Debug, Default, Clone)]
+pub struct RigorSealFields<'a> {
+    pub epistemic_status: Option<&'a str>,
+    pub investigation_status: Option<&'a str>,
+    pub evidence_basis: Option<&'a str>,
+    pub evidence_ref: Option<&'a str>,
+    pub rival_refutation: Option<&'a str>,
+    pub reconsider_if: Option<&'a str>,
+    /// Canonical sorted `(rel_type, target_id)` outgoing evidence links from `causal_links`.
+    pub evidence_links: Vec<(String, String)>,
+}
+
+impl RigorSealFields<'_> {
+    pub fn is_empty(&self) -> bool {
+        self.epistemic_status.is_none()
+            && self.investigation_status.is_none()
+            && self.evidence_basis.is_none()
+            && self.evidence_ref.is_none()
+            && self.rival_refutation.is_none()
+            && self.reconsider_if.is_none()
+            && self.evidence_links.is_empty()
+    }
+}
+
+fn push_rigor_fields(buf: &mut Vec<u8>, rigor: &RigorSealFields<'_>) {
+    push_opt_field(buf, rigor.epistemic_status);
+    push_opt_field(buf, rigor.investigation_status);
+    push_opt_field(buf, rigor.evidence_basis);
+    push_opt_field(buf, rigor.evidence_ref);
+    push_opt_field(buf, rigor.rival_refutation);
+    push_opt_field(buf, rigor.reconsider_if);
+    let mut links = rigor.evidence_links.clone();
+    links.sort();
+    links.dedup();
+    push_field(buf, &links.len().to_string());
+    for (rel, tid) in &links {
+        push_field(buf, rel);
+        push_field(buf, tid);
+    }
+}
+
+fn attach_rigor_snapshot(snap: &mut Value, rigor: &RigorSealFields<'_>) {
+    if rigor.is_empty() {
+        return;
+    }
+    if let Some(obj) = snap.as_object_mut() {
+        obj.insert("epistemic_status".into(), json!(rigor.epistemic_status));
+        obj.insert(
+            "investigation_status".into(),
+            json!(rigor.investigation_status),
+        );
+        obj.insert("evidence_basis".into(), json!(rigor.evidence_basis));
+        obj.insert("evidence_ref".into(), json!(rigor.evidence_ref));
+        obj.insert("rival_refutation".into(), json!(rigor.rival_refutation));
+        obj.insert("reconsider_if".into(), json!(rigor.reconsider_if));
+        let mut links = rigor.evidence_links.clone();
+        links.sort();
+        links.dedup();
+        let links_val: Vec<Value> = links
+            .into_iter()
+            .map(|(rel, target_id)| json!({ "rel": rel, "target_id": target_id }))
+            .collect();
+        obj.insert("evidence_links".into(), Value::Array(links_val));
+    }
+}
+
+fn parse_snapshot_rigor<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+) -> Option<RigorSealFields<'a>> {
+    let opt_s = |k: &str| -> Option<Option<&'a str>> {
+        match obj.get(k) {
+            None | Some(Value::Null) => Some(None),
+            Some(Value::String(s)) => Some(Some(s.as_str())),
+            _ => None,
+        }
+    };
+    let evidence_links = match obj.get("evidence_links") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let item_obj = item.as_object()?;
+                let rel = item_obj.get("rel")?.as_str()?;
+                let tid = item_obj.get("target_id")?.as_str()?;
+                out.push((rel.to_string(), tid.to_string()));
+            }
+            out.sort();
+            out.dedup();
+            out
+        }
+        _ => return None,
+    };
+    Some(RigorSealFields {
+        epistemic_status: opt_s("epistemic_status")?,
+        investigation_status: opt_s("investigation_status")?,
+        evidence_basis: opt_s("evidence_basis")?,
+        evidence_ref: opt_s("evidence_ref")?,
+        rival_refutation: opt_s("rival_refutation")?,
+        reconsider_if: opt_s("reconsider_if")?,
+        evidence_links,
+    })
+}
+
+fn load_item_evidence_links(
+    conn: &Connection,
+    src_type: &str,
+    src_id: &str,
+) -> Result<Vec<(String, String)>> {
+    if !table_exists(conn, "causal_links") {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT rel_type, target_id FROM causal_links
+         WHERE src_type = ?1 AND src_id = ?2
+           AND rel_type IN ('derived_from', 'independently_reproduced', 'contradicts', 'supersedes')
+         ORDER BY rel_type ASC, target_id ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![src_type, src_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+type EvidenceLinksMap = HashMap<(String, String), Vec<(String, String)>>;
+
+fn table_exists(conn: &Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1",
+        params![table],
+        |_| Ok(true),
+    )
+    .optional()
+    .unwrap_or(None)
+    .unwrap_or(false)
+}
+
+/// If an episode was initially recorded with `visibility = "private"` and later promoted one-way
+/// to `visibility = "group"`, returns `Some((promoted_seq, promoted_at))` for the first
+/// `integrity_ledger` entry where its sealed snapshot visibility became `"group"`.
+/// Returns `None` if the episode was always `"group"` (or has never been promoted).
+pub fn episode_promotion_ledger_seq(
+    conn: &Connection,
+    episode_id: &str,
+) -> Result<Option<(i64, String)>> {
+    if !table_exists(conn, "integrity_ledger") {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT seq, recorded_at, snapshot_gz
+         FROM integrity_ledger
+         WHERE item_type = 'episode' AND item_id = ?1
+         ORDER BY seq ASC",
+    )?;
+    let mut saw_private = false;
+    for row in stmt.query_map(params![episode_id], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<Vec<u8>>>(2)?,
+        ))
+    })? {
+        let (seq, recorded_at, snap_opt) = row?;
+        let Some(blob) = snap_opt else {
+            continue;
+        };
+        let Ok(snap) = decompress_snapshot(&blob) else {
+            continue;
+        };
+        match snap.get("visibility").and_then(Value::as_str) {
+            Some("private") => saw_private = true,
+            Some("group") if saw_private => return Ok(Some((seq, recorded_at))),
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
+fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool> {
+    let sql = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    for r in rows {
+        if r? == col {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn load_all_evidence_links(conn: &Connection) -> Result<EvidenceLinksMap> {
+    let mut map: HashMap<(String, String), Vec<(String, String)>> = HashMap::new();
+    if !table_exists(conn, "causal_links") {
+        return Ok(map);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT src_type, src_id, rel_type, target_id FROM causal_links
+         WHERE src_type IN ('episode', 'fact')
+           AND rel_type IN ('derived_from', 'independently_reproduced', 'contradicts', 'supersedes')
+         ORDER BY src_type ASC, src_id ASC, rel_type ASC, target_id ASC",
+    )?;
+    for row in stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })? {
+        let (st, sid, rel, tid) = row?;
+        map.entry((st, sid)).or_default().push((rel, tid));
+    }
+    Ok(map)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn digest_episode(
     id: &str,
@@ -560,8 +779,102 @@ pub fn digest_episode(
     mood: Option<&str>,
     created_at: &str,
 ) -> String {
-    let mut buf = Vec::with_capacity(title.len() + narrative.len() + 256);
-    push_field(&mut buf, "episode:v2");
+    digest_episode_with_rigor(
+        id,
+        occurred_at,
+        local_date,
+        title,
+        narrative,
+        author_agent,
+        visibility,
+        category,
+        reconstructed,
+        archived,
+        pinned,
+        thread_id,
+        tags_json,
+        people_json,
+        projects_json,
+        significance,
+        mood,
+        created_at,
+        &RigorSealFields::default(),
+    )
+}
+
+/// Unified canonical episode digest combining base `episode:v2`, optional Issue #12 rigor fields
+/// (`episode:v2+rigor1`), and optional v1.4.3 privacy fields (`discreet`, `discreet_challenged_by`,
+/// `discreet_challenge_reason`).
+///
+/// Format invariants (all length-prefixed, unambiguous, zero-reseal compatible):
+/// - Tag is `"episode:v2+rigor1"` iff `!rigor.is_empty()`, otherwise `"episode:v2"`.
+/// - Base 18 fields follow the tag.
+/// - When `!rigor.is_empty()`, the rigor block (`push_rigor_fields`) follows the base fields.
+/// - When `discreet != 0`, `"discreet:1"` follows.
+/// - When `discreet_challenged_by` is `Some(cb)`, `"discreet_challenge"`, `cb`, and
+///   `discreet_challenge_reason.unwrap_or("")` follow.
+///
+/// Bit-for-bit identical to:
+/// - legacy `digest_episode` when `rigor.is_empty() && discreet == 0 && challenged_by.is_none()`
+/// - v1.4.3 `digest_episode_with_privacy` when `rigor.is_empty()`
+/// - Issue #12 `digest_episode_with_rigor` when `discreet == 0 && challenged_by.is_none()`
+/// Unified canonical episode digest combining base `episode:v2`, optional Issue #12 rigor fields
+/// (`episode:v2+rigor1`), and optional v1.4.3/v1.4.4 privacy fields (`discreet`, `discreet_reason`,
+/// `discreet_challenged_by`, `discreet_challenge_reason`, `promoted_from_private_amend_id`).
+///
+/// Format invariants (all length-prefixed, unambiguous, zero-reseal compatible):
+/// - Tag is `"episode:v2+rigor1"` iff `!rigor.is_empty()`, otherwise `"episode:v2"`.
+/// - Base 18 fields follow the tag.
+/// - When `!rigor.is_empty()`, the rigor block (`push_rigor_fields`) follows the base fields.
+/// - When `discreet != 0`, `"discreet:1"` follows.
+/// - When `discreet_challenged_by.is_some() || discreet_challenge_reason.is_some()`,
+///   `"discreet_challenge"`, `discreet_challenged_by.unwrap_or("")`, and
+///   `discreet_challenge_reason.unwrap_or("")` follow.
+/// - When `discreet_reason` is `Some(dr)`, `"discreet_reason"` and `dr` follow.
+/// - When `promoted_from_private_amend_id` is `Some(pid)`, `"promoted_from_private_amend_id"` and
+///   `pid.to_string()` follow.
+///
+/// Bit-for-bit identical to:
+/// - legacy `digest_episode` when `rigor.is_empty()` and all privacy fields are default/unset
+/// - v1.4.3 `digest_episode_with_privacy` when `rigor.is_empty()` and v1.4.4 fields are unset
+/// - v1.4.4 `digest_episode_full` when `rigor.is_empty()`
+/// - Issue #12 `digest_episode_with_rigor` when all privacy fields are default/unset
+#[allow(clippy::too_many_arguments)]
+pub fn digest_episode_with_privacy_and_rigor(
+    id: &str,
+    occurred_at: &str,
+    local_date: &str,
+    title: &str,
+    narrative: &str,
+    author_agent: &str,
+    visibility: &str,
+    category: &str,
+    reconstructed: i64,
+    archived: i64,
+    pinned: i64,
+    discreet: i64,
+    discreet_reason: Option<&str>,
+    discreet_challenged_by: Option<&str>,
+    discreet_challenge_reason: Option<&str>,
+    promoted_from_private_amend_id: Option<i64>,
+    thread_id: Option<&str>,
+    tags_json: &str,
+    people_json: &str,
+    projects_json: &str,
+    significance: &str,
+    mood: Option<&str>,
+    created_at: &str,
+    rigor: &RigorSealFields<'_>,
+) -> String {
+    let mut buf = Vec::with_capacity(title.len() + narrative.len() + 400);
+    push_field(
+        &mut buf,
+        if rigor.is_empty() {
+            "episode:v2"
+        } else {
+            "episode:v2+rigor1"
+        },
+    );
     push_field(&mut buf, id);
     push_field(&mut buf, occurred_at);
     push_field(&mut buf, local_date);
@@ -580,7 +893,76 @@ pub fn digest_episode(
     push_field(&mut buf, significance);
     push_opt_field(&mut buf, mood);
     push_field(&mut buf, created_at);
+    if !rigor.is_empty() {
+        push_rigor_fields(&mut buf, rigor);
+    }
+    if discreet != 0 {
+        push_field(&mut buf, "discreet:1");
+    }
+    if discreet_challenged_by.is_some() || discreet_challenge_reason.is_some() {
+        push_field(&mut buf, "discreet_challenge");
+        push_field(&mut buf, discreet_challenged_by.unwrap_or(""));
+        push_field(&mut buf, discreet_challenge_reason.unwrap_or(""));
+    }
+    if let Some(dr) = discreet_reason {
+        push_field(&mut buf, "discreet_reason");
+        push_field(&mut buf, dr);
+    }
+    if let Some(pid) = promoted_from_private_amend_id {
+        push_field(&mut buf, "promoted_from_private_amend_id");
+        push_field(&mut buf, &pid.to_string());
+    }
     sha256_hex(&buf)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn digest_episode_with_rigor(
+    id: &str,
+    occurred_at: &str,
+    local_date: &str,
+    title: &str,
+    narrative: &str,
+    author_agent: &str,
+    visibility: &str,
+    category: &str,
+    reconstructed: i64,
+    archived: i64,
+    pinned: i64,
+    thread_id: Option<&str>,
+    tags_json: &str,
+    people_json: &str,
+    projects_json: &str,
+    significance: &str,
+    mood: Option<&str>,
+    created_at: &str,
+    rigor: &RigorSealFields<'_>,
+) -> String {
+    digest_episode_with_privacy_and_rigor(
+        id,
+        occurred_at,
+        local_date,
+        title,
+        narrative,
+        author_agent,
+        visibility,
+        category,
+        reconstructed,
+        archived,
+        pinned,
+        0,
+        None,
+        None,
+        None,
+        None,
+        thread_id,
+        tags_json,
+        people_json,
+        projects_json,
+        significance,
+        mood,
+        created_at,
+        rigor,
+    )
 }
 
 /// Canonical episode digest supporting the optional `discreet` courtesy flag.
@@ -608,50 +990,32 @@ pub fn digest_episode_with_discreet(
     mood: Option<&str>,
     created_at: &str,
 ) -> String {
-    if discreet == 0 {
-        return digest_episode(
-            id,
-            occurred_at,
-            local_date,
-            title,
-            narrative,
-            author_agent,
-            visibility,
-            category,
-            reconstructed,
-            archived,
-            pinned,
-            thread_id,
-            tags_json,
-            people_json,
-            projects_json,
-            significance,
-            mood,
-            created_at,
-        );
-    }
-    let mut buf = Vec::with_capacity(title.len() + narrative.len() + 272);
-    push_field(&mut buf, "episode:v2");
-    push_field(&mut buf, id);
-    push_field(&mut buf, occurred_at);
-    push_field(&mut buf, local_date);
-    push_field(&mut buf, title);
-    push_field(&mut buf, narrative);
-    push_field(&mut buf, author_agent);
-    push_field(&mut buf, visibility);
-    push_field(&mut buf, category);
-    push_field(&mut buf, &reconstructed.to_string());
-    push_field(&mut buf, &archived.to_string());
-    push_field(&mut buf, &pinned.to_string());
-    push_opt_field(&mut buf, thread_id);
-    push_field(&mut buf, tags_json);
-    push_field(&mut buf, people_json);
-    push_field(&mut buf, projects_json);
-    push_field(&mut buf, significance);
-    push_opt_field(&mut buf, mood);
-    push_field(&mut buf, created_at);
-    push_field(&mut buf, "discreet:1");
-    sha256_hex(&buf)
+    digest_episode_with_privacy_and_rigor(
+        id,
+        occurred_at,
+        local_date,
+        title,
+        narrative,
+        author_agent,
+        visibility,
+        category,
+        reconstructed,
+        archived,
+        pinned,
+        discreet,
+        None,
+        None,
+        None,
+        None,
+        thread_id,
+        tags_json,
+        people_json,
+        projects_json,
+        significance,
+        mood,
+        created_at,
+        &RigorSealFields::default(),
+    )
 }
 
 /// Canonical episode digest supporting `discreet`, `discreet_reason`, optional sibling
@@ -735,70 +1099,32 @@ pub fn digest_episode_full(
     mood: Option<&str>,
     created_at: &str,
 ) -> String {
-    if discreet_reason.is_none()
-        && discreet_challenged_by.is_none()
-        && discreet_challenge_reason.is_none()
-        && promoted_from_private_amend_id.is_none()
-    {
-        return digest_episode_with_discreet(
-            id,
-            occurred_at,
-            local_date,
-            title,
-            narrative,
-            author_agent,
-            visibility,
-            category,
-            reconstructed,
-            archived,
-            pinned,
-            discreet,
-            thread_id,
-            tags_json,
-            people_json,
-            projects_json,
-            significance,
-            mood,
-            created_at,
-        );
-    }
-    let mut buf = Vec::with_capacity(title.len() + narrative.len() + 360);
-    push_field(&mut buf, "episode:v2");
-    push_field(&mut buf, id);
-    push_field(&mut buf, occurred_at);
-    push_field(&mut buf, local_date);
-    push_field(&mut buf, title);
-    push_field(&mut buf, narrative);
-    push_field(&mut buf, author_agent);
-    push_field(&mut buf, visibility);
-    push_field(&mut buf, category);
-    push_field(&mut buf, &reconstructed.to_string());
-    push_field(&mut buf, &archived.to_string());
-    push_field(&mut buf, &pinned.to_string());
-    push_opt_field(&mut buf, thread_id);
-    push_field(&mut buf, tags_json);
-    push_field(&mut buf, people_json);
-    push_field(&mut buf, projects_json);
-    push_field(&mut buf, significance);
-    push_opt_field(&mut buf, mood);
-    push_field(&mut buf, created_at);
-    if discreet != 0 {
-        push_field(&mut buf, "discreet:1");
-    }
-    if discreet_challenged_by.is_some() || discreet_challenge_reason.is_some() {
-        push_field(&mut buf, "discreet_challenge");
-        push_field(&mut buf, discreet_challenged_by.unwrap_or(""));
-        push_field(&mut buf, discreet_challenge_reason.unwrap_or(""));
-    }
-    if let Some(dr) = discreet_reason {
-        push_field(&mut buf, "discreet_reason");
-        push_field(&mut buf, dr);
-    }
-    if let Some(pid) = promoted_from_private_amend_id {
-        push_field(&mut buf, "promoted_from_private_amend_id");
-        push_field(&mut buf, &pid.to_string());
-    }
-    sha256_hex(&buf)
+    digest_episode_with_privacy_and_rigor(
+        id,
+        occurred_at,
+        local_date,
+        title,
+        narrative,
+        author_agent,
+        visibility,
+        category,
+        reconstructed,
+        archived,
+        pinned,
+        discreet,
+        discreet_reason,
+        discreet_challenged_by,
+        discreet_challenge_reason,
+        promoted_from_private_amend_id,
+        thread_id,
+        tags_json,
+        people_json,
+        projects_json,
+        significance,
+        mood,
+        created_at,
+        &RigorSealFields::default(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -850,9 +1176,51 @@ pub fn digest_fact(
     source_episode_id: Option<&str>,
     notes: &str,
 ) -> String {
+    digest_fact_with_rigor(
+        id,
+        subject,
+        predicate,
+        object,
+        scope,
+        author_agent,
+        confidence,
+        valid_from,
+        valid_to,
+        recorded_at,
+        superseded_by,
+        source_episode_id,
+        notes,
+        &RigorSealFields::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn digest_fact_with_rigor(
+    id: &str,
+    subject: &str,
+    predicate: &str,
+    object: &str,
+    scope: &str,
+    author_agent: &str,
+    confidence: f64,
+    valid_from: &str,
+    valid_to: Option<&str>,
+    recorded_at: &str,
+    superseded_by: Option<&str>,
+    source_episode_id: Option<&str>,
+    notes: &str,
+    rigor: &RigorSealFields<'_>,
+) -> String {
     let conf_bits = format!("{:016x}", confidence.to_bits());
-    let mut buf = Vec::with_capacity(subject.len() + predicate.len() + object.len() + 256);
-    push_field(&mut buf, "fact:v2");
+    let mut buf = Vec::with_capacity(subject.len() + predicate.len() + object.len() + 320);
+    push_field(
+        &mut buf,
+        if rigor.is_empty() {
+            "fact:v2"
+        } else {
+            "fact:v2+rigor1"
+        },
+    );
     push_field(&mut buf, id);
     push_field(&mut buf, subject);
     push_field(&mut buf, predicate);
@@ -866,6 +1234,9 @@ pub fn digest_fact(
     push_opt_field(&mut buf, superseded_by);
     push_opt_field(&mut buf, source_episode_id);
     push_field(&mut buf, notes);
+    if !rigor.is_empty() {
+        push_rigor_fields(&mut buf, rigor);
+    }
     sha256_hex(&buf)
 }
 
@@ -920,6 +1291,42 @@ pub fn digest_amendment(
     ]))
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn digest_epistemic_transition(
+    id: i64,
+    scope: &str,
+    item_type: &str,
+    item_id: &str,
+    actor_agent: &str,
+    from_epistemic_status: Option<&str>,
+    to_epistemic_status: Option<&str>,
+    from_investigation_status: Option<&str>,
+    to_investigation_status: Option<&str>,
+    evidence_ref: Option<&str>,
+    rival_refutation: Option<&str>,
+    reconsider_if: Option<&str>,
+    reason: &str,
+    transitioned_at: &str,
+) -> String {
+    let mut buf = Vec::with_capacity(256);
+    push_field(&mut buf, "epistemic_transition:v1");
+    push_field(&mut buf, &id.to_string());
+    push_field(&mut buf, scope);
+    push_field(&mut buf, item_type);
+    push_field(&mut buf, item_id);
+    push_field(&mut buf, actor_agent);
+    push_opt_field(&mut buf, from_epistemic_status);
+    push_opt_field(&mut buf, to_epistemic_status);
+    push_opt_field(&mut buf, from_investigation_status);
+    push_opt_field(&mut buf, to_investigation_status);
+    push_opt_field(&mut buf, evidence_ref);
+    push_opt_field(&mut buf, rival_refutation);
+    push_opt_field(&mut buf, reconsider_if);
+    push_field(&mut buf, reason);
+    push_field(&mut buf, transitioned_at);
+    sha256_hex(&buf)
+}
+
 /// Strictly type-checked canonical digest from a decompressed `snapshot_gz` JSON object.
 /// Rejects wrong-typed or missing fields (never falls back via `unwrap_or`), preventing forged
 /// display fields from passing snapshot verification.
@@ -956,7 +1363,8 @@ fn digest_snapshot_json(v: &Value) -> Option<String> {
                     Some(v) => v.as_str().map(Some),
                 }
             };
-            Some(digest_episode_full(
+            let rigor = parse_snapshot_rigor(obj)?;
+            Some(digest_episode_with_privacy_and_rigor(
                 req_s("id")?,
                 req_s("occurred_at")?,
                 req_s("local_date")?,
@@ -980,6 +1388,7 @@ fn digest_snapshot_json(v: &Value) -> Option<String> {
                 req_s("significance")?,
                 req_opt_s("mood")?,
                 req_s("created_at")?,
+                &rigor,
             ))
         }
         "chapter" => Some(digest_chapter(
@@ -1009,7 +1418,8 @@ fn digest_snapshot_json(v: &Value) -> Option<String> {
                 }
                 None => obj.get("confidence")?.as_f64()?,
             };
-            Some(digest_fact(
+            let rigor = parse_snapshot_rigor(obj)?;
+            Some(digest_fact_with_rigor(
                 req_s("id")?,
                 req_s("subject")?,
                 req_s("predicate")?,
@@ -1023,6 +1433,7 @@ fn digest_snapshot_json(v: &Value) -> Option<String> {
                 req_opt_s("superseded_by")?,
                 req_opt_s("source_episode_id")?,
                 req_s("notes")?,
+                &rigor,
             ))
         }
         "agent" => Some(digest_agent(
@@ -1045,6 +1456,22 @@ fn digest_snapshot_json(v: &Value) -> Option<String> {
             req_i("previous_pinned")?,
             req_s("reason")?,
             req_s("amended_at")?,
+        )),
+        "epistemic_transition" => Some(digest_epistemic_transition(
+            req_i("id")?,
+            req_s("scope")?,
+            req_s("target_item_type")?,
+            req_s("item_id")?,
+            req_s("actor_agent")?,
+            req_opt_s("from_epistemic_status")?,
+            req_opt_s("to_epistemic_status")?,
+            req_opt_s("from_investigation_status")?,
+            req_opt_s("to_investigation_status")?,
+            req_opt_s("evidence_ref")?,
+            req_opt_s("rival_refutation")?,
+            req_opt_s("reconsider_if")?,
+            req_s("reason")?,
+            req_s("transitioned_at")?,
         )),
         _ => None,
     }
@@ -1182,6 +1609,13 @@ fn compute_snapshot_diff(before: &Value, after: &Value, field_window: usize) -> 
             "significance",
             "mood",
             "created_at",
+            "epistemic_status",
+            "investigation_status",
+            "evidence_basis",
+            "evidence_ref",
+            "rival_refutation",
+            "reconsider_if",
+            "evidence_links",
         ],
         "chapter" => &[
             "title",
@@ -1209,6 +1643,13 @@ fn compute_snapshot_diff(before: &Value, after: &Value, field_window: usize) -> 
             "source_episode_id",
             "notes",
             "recorded_at",
+            "epistemic_status",
+            "investigation_status",
+            "evidence_basis",
+            "evidence_ref",
+            "rival_refutation",
+            "reconsider_if",
+            "evidence_links",
         ],
         "agent" => &[
             "display_name",
@@ -1229,9 +1670,30 @@ fn compute_snapshot_diff(before: &Value, after: &Value, field_window: usize) -> 
             "reason",
             "amended_at",
         ],
+        "epistemic_transition" => &[
+            "scope",
+            "target_item_type",
+            "item_id",
+            "actor_agent",
+            "from_epistemic_status",
+            "to_epistemic_status",
+            "from_investigation_status",
+            "to_investigation_status",
+            "evidence_ref",
+            "rival_refutation",
+            "reconsider_if",
+            "reason",
+            "transitioned_at",
+        ],
         _ => &[],
     };
-    let ts_fields = ["updated_at", "recorded_at", "created_at", "amended_at"];
+    let ts_fields = [
+        "updated_at",
+        "recorded_at",
+        "created_at",
+        "amended_at",
+        "transitioned_at",
+    ];
 
     let mut changed: Vec<Value> = Vec::new();
     let mut summary_parts: Vec<String> = Vec::new();
@@ -1321,6 +1783,16 @@ fn extract_tombstone(snap: &Value, max_excerpt: usize) -> Value {
             "reason": s("reason"),
             "previous_title": s("previous_title"),
             "excerpt": clip_str(s("previous_body"), max_excerpt),
+        }),
+        "epistemic_transition" => json!({
+            "target_item_type": s("target_item_type"),
+            "item_id": s("item_id"),
+            "actor_agent": s("actor_agent"),
+            "from_epistemic_status": snap.get("from_epistemic_status"),
+            "to_epistemic_status": snap.get("to_epistemic_status"),
+            "from_investigation_status": snap.get("from_investigation_status"),
+            "to_investigation_status": snap.get("to_investigation_status"),
+            "reason": clip_str(s("reason"), max_excerpt),
         }),
         _ => json!({}),
     }
@@ -2372,38 +2844,73 @@ fn inspect_episode_privacy_columns(conn: &Connection) -> EpisodePrivacyCols {
     cols
 }
 
-fn episode_select_expr(conn: &Connection) -> String {
+fn episode_select_sql(conn: &Connection, has_rigor: bool, tail: &str) -> String {
     let c = inspect_episode_privacy_columns(conn);
     let e_discreet = if c.has_discreet {
-        "COALESCE(discreet, 0)"
+        "COALESCE(discreet, 0) AS discreet"
     } else {
-        "0"
+        "0 AS discreet"
     };
     let e_cb = if c.has_challenged_by {
         "discreet_challenged_by"
     } else {
-        "NULL"
+        "NULL AS discreet_challenged_by"
     };
     let e_cr = if c.has_challenge_reason {
         "discreet_challenge_reason"
     } else {
-        "NULL"
+        "NULL AS discreet_challenge_reason"
     };
     let e_dr = if c.has_discreet_reason {
         "discreet_reason"
     } else {
-        "NULL"
+        "NULL AS discreet_reason"
     };
     let e_promo = if c.has_promoted_amend_id {
         "promoted_from_private_amend_id"
     } else {
-        "NULL"
+        "NULL AS promoted_from_private_amend_id"
+    };
+    let rigor_cols = if has_rigor {
+        "epistemic_status, investigation_status, evidence_basis, evidence_ref, rival_refutation, reconsider_if"
+    } else {
+        "NULL AS epistemic_status, NULL AS investigation_status, NULL AS evidence_basis, NULL AS evidence_ref, NULL AS rival_refutation, NULL AS reconsider_if"
     };
     format!(
-        "SELECT id, occurred_at, local_date, title, narrative, author_agent, visibility, category, \
-         reconstructed, archived, pinned, thread_id, tags_json, people_json, projects_json, \
-         significance, mood, created_at, {e_discreet}, {e_cb}, {e_cr}, {e_dr}, {e_promo} FROM episodes"
+        "SELECT id, occurred_at, local_date, title, narrative, author_agent, visibility, category,
+                reconstructed, archived, pinned, thread_id, tags_json, people_json, projects_json,
+                significance, mood, created_at,
+                {e_discreet}, {e_cb}, {e_cr}, {e_dr}, {e_promo},
+                {rigor_cols}
+         FROM episodes {tail}"
     )
+}
+
+fn attach_privacy_snapshot(
+    snap: &mut Value,
+    discreet: i64,
+    discreet_reason: Option<&str>,
+    discreet_challenged_by: Option<&str>,
+    discreet_challenge_reason: Option<&str>,
+    promoted_from_private_amend_id: Option<i64>,
+) {
+    if let Some(obj) = snap.as_object_mut() {
+        if discreet != 0 {
+            obj.insert("discreet".into(), json!(discreet));
+        }
+        if let Some(dr) = discreet_reason {
+            obj.insert("discreet_reason".into(), json!(dr));
+        }
+        if let Some(cb) = discreet_challenged_by {
+            obj.insert("discreet_challenged_by".into(), json!(cb));
+        }
+        if let Some(cr) = discreet_challenge_reason {
+            obj.insert("discreet_challenge_reason".into(), json!(cr));
+        }
+        if let Some(pid) = promoted_from_private_amend_id {
+            obj.insert("promoted_from_private_amend_id".into(), json!(pid));
+        }
+    }
 }
 
 pub fn seal_episode_by_id(
@@ -2413,33 +2920,51 @@ pub fn seal_episode_by_id(
     action: &str,
     recorded_at: &str,
 ) -> Result<()> {
-    let sql = format!("{} WHERE id = ?1", episode_select_expr(conn));
+    let has_rigor = table_has_column(conn, "episodes", "epistemic_status")?;
+    let ev_links = load_item_evidence_links(conn, "episode", episode_id)?;
+    let sql = episode_select_sql(conn, has_rigor, "WHERE id = ?1");
     let row = conn
         .query_row(&sql, params![episode_id], |r| {
-            let id: String = r.get(0)?;
-            let occurred_at: String = r.get(1)?;
-            let local_date: String = r.get(2)?;
-            let title: String = r.get(3)?;
-            let narrative: String = r.get(4)?;
-            let author: String = r.get(5)?;
-            let visibility: String = r.get(6)?;
-            let category: String = r.get(7)?;
-            let reconstructed: i64 = r.get(8)?;
-            let archived: i64 = r.get(9)?;
-            let pinned: i64 = r.get(10)?;
-            let thread_id: Option<String> = r.get(11)?;
-            let tags_json: String = r.get(12)?;
-            let people_json: String = r.get(13)?;
-            let projects_json: String = r.get(14)?;
-            let significance: String = r.get(15)?;
-            let mood: Option<String> = r.get(16)?;
-            let created_at: String = r.get(17)?;
-            let discreet: i64 = r.get(18)?;
-            let discreet_challenged_by: Option<String> = r.get(19)?;
-            let discreet_challenge_reason: Option<String> = r.get(20)?;
-            let discreet_reason: Option<String> = r.get(21)?;
-            let promoted_from_private_amend_id: Option<i64> = r.get(22)?;
-            let digest = digest_episode_full(
+            let id: String = r.get("id")?;
+            let occurred_at: String = r.get("occurred_at")?;
+            let local_date: String = r.get("local_date")?;
+            let title: String = r.get("title")?;
+            let narrative: String = r.get("narrative")?;
+            let author: String = r.get("author_agent")?;
+            let visibility: String = r.get("visibility")?;
+            let category: String = r.get("category")?;
+            let reconstructed: i64 = r.get("reconstructed")?;
+            let archived: i64 = r.get("archived")?;
+            let pinned: i64 = r.get("pinned")?;
+            let thread_id: Option<String> = r.get("thread_id")?;
+            let tags_json: String = r.get("tags_json")?;
+            let people_json: String = r.get("people_json")?;
+            let projects_json: String = r.get("projects_json")?;
+            let significance: String = r.get("significance")?;
+            let mood: Option<String> = r.get("mood")?;
+            let created_at: String = r.get("created_at")?;
+            let discreet: i64 = r.get("discreet")?;
+            let discreet_reason: Option<String> = r.get("discreet_reason")?;
+            let discreet_challenged_by: Option<String> = r.get("discreet_challenged_by")?;
+            let discreet_challenge_reason: Option<String> = r.get("discreet_challenge_reason")?;
+            let promoted_from_private_amend_id: Option<i64> =
+                r.get("promoted_from_private_amend_id")?;
+            let epistemic_status: Option<String> = r.get("epistemic_status")?;
+            let investigation_status: Option<String> = r.get("investigation_status")?;
+            let evidence_basis: Option<String> = r.get("evidence_basis")?;
+            let evidence_ref: Option<String> = r.get("evidence_ref")?;
+            let rival_refutation: Option<String> = r.get("rival_refutation")?;
+            let reconsider_if: Option<String> = r.get("reconsider_if")?;
+            let rigor = RigorSealFields {
+                epistemic_status: epistemic_status.as_deref(),
+                investigation_status: investigation_status.as_deref(),
+                evidence_basis: evidence_basis.as_deref(),
+                evidence_ref: evidence_ref.as_deref(),
+                rival_refutation: rival_refutation.as_deref(),
+                reconsider_if: reconsider_if.as_deref(),
+                evidence_links: ev_links.clone(),
+            };
+            let digest = digest_episode_with_privacy_and_rigor(
                 &id,
                 &occurred_at,
                 &local_date,
@@ -2463,6 +2988,7 @@ pub fn seal_episode_by_id(
                 &significance,
                 mood.as_deref(),
                 &created_at,
+                &rigor,
             );
             let mut snap = json!({
                 "item_type": "episode",
@@ -2485,23 +3011,15 @@ pub fn seal_episode_by_id(
                 "mood": mood,
                 "created_at": created_at,
             });
-            if let Some(obj) = snap.as_object_mut() {
-                if discreet != 0 {
-                    obj.insert("discreet".into(), json!(discreet));
-                }
-                if let Some(ref dr) = discreet_reason {
-                    obj.insert("discreet_reason".into(), json!(dr));
-                }
-                if let Some(ref cb) = discreet_challenged_by {
-                    obj.insert("discreet_challenged_by".into(), json!(cb));
-                }
-                if let Some(ref cr) = discreet_challenge_reason {
-                    obj.insert("discreet_challenge_reason".into(), json!(cr));
-                }
-                if let Some(pid) = promoted_from_private_amend_id {
-                    obj.insert("promoted_from_private_amend_id".into(), json!(pid));
-                }
-            }
+            attach_privacy_snapshot(
+                &mut snap,
+                discreet,
+                discreet_reason.as_deref(),
+                discreet_challenged_by.as_deref(),
+                discreet_challenge_reason.as_deref(),
+                promoted_from_private_amend_id,
+            );
+            attach_rigor_snapshot(&mut snap, &rigor);
             Ok((author, digest, snap))
         })
         .optional()?;
@@ -2605,10 +3123,12 @@ pub fn seal_fact_by_id(
     action: &str,
     recorded_at: &str,
 ) -> Result<()> {
+    let ev_links = load_item_evidence_links(conn, "fact", fact_id)?;
     let row = conn
         .query_row(
             "SELECT id, subject, predicate, object, scope, author_agent, confidence,
-                    valid_from, valid_to, recorded_at, superseded_by, source_episode_id, notes
+                    valid_from, valid_to, recorded_at, superseded_by, source_episode_id, notes,
+                    epistemic_status, investigation_status, evidence_basis, evidence_ref, rival_refutation, reconsider_if
              FROM facts WHERE id = ?1",
             params![fact_id],
             |r| {
@@ -2625,7 +3145,22 @@ pub fn seal_fact_by_id(
                 let superseded_by: Option<String> = r.get(10)?;
                 let source_episode_id: Option<String> = r.get(11)?;
                 let notes: String = r.get(12)?;
-                let digest = digest_fact(
+                let epistemic_status: Option<String> = r.get(13)?;
+                let investigation_status: Option<String> = r.get(14)?;
+                let evidence_basis: Option<String> = r.get(15)?;
+                let evidence_ref: Option<String> = r.get(16)?;
+                let rival_refutation: Option<String> = r.get(17)?;
+                let reconsider_if: Option<String> = r.get(18)?;
+                let rigor = RigorSealFields {
+                    epistemic_status: epistemic_status.as_deref(),
+                    investigation_status: investigation_status.as_deref(),
+                    evidence_basis: evidence_basis.as_deref(),
+                    evidence_ref: evidence_ref.as_deref(),
+                    rival_refutation: rival_refutation.as_deref(),
+                    reconsider_if: reconsider_if.as_deref(),
+                    evidence_links: ev_links.clone(),
+                };
+                let digest = digest_fact_with_rigor(
                     &id,
                     &subject,
                     &predicate,
@@ -2639,8 +3174,9 @@ pub fn seal_fact_by_id(
                     superseded_by.as_deref(),
                     source_episode_id.as_deref(),
                     &notes,
+                    &rigor,
                 );
-                let snap = json!({
+                let mut snap = json!({
                     "item_type": "fact",
                     "id": id,
                     "subject": subject,
@@ -2657,6 +3193,7 @@ pub fn seal_fact_by_id(
                     "source_episode_id": source_episode_id,
                     "notes": notes,
                 });
+                attach_rigor_snapshot(&mut snap, &rigor);
                 Ok((scope, digest, snap))
             },
         )
@@ -2799,6 +3336,91 @@ pub fn seal_amendment_by_id(
             &author,
             "amendment",
             &aid,
+            action,
+            &digest,
+            recorded_at,
+            Some(&snap),
+            "",
+        )?;
+    }
+    Ok(())
+}
+
+pub fn seal_epistemic_transition_by_id(
+    conn: &Connection,
+    key: Option<&[u8]>,
+    transition_id: i64,
+    action: &str,
+    recorded_at: &str,
+) -> Result<()> {
+    let row = conn
+        .query_row(
+            "SELECT id, scope, item_type, item_id, actor_agent,
+                    from_epistemic_status, to_epistemic_status,
+                    from_investigation_status, to_investigation_status,
+                    evidence_ref, rival_refutation, reconsider_if, reason, transitioned_at
+             FROM epistemic_transitions WHERE id = ?1",
+            params![transition_id],
+            |r| {
+                let id: i64 = r.get(0)?;
+                let scope: String = r.get(1)?;
+                let target_type: String = r.get(2)?;
+                let item_id: String = r.get(3)?;
+                let actor: String = r.get(4)?;
+                let from_ep: Option<String> = r.get(5)?;
+                let to_ep: Option<String> = r.get(6)?;
+                let from_inv: Option<String> = r.get(7)?;
+                let to_inv: Option<String> = r.get(8)?;
+                let ev_ref: Option<String> = r.get(9)?;
+                let rival: Option<String> = r.get(10)?;
+                let recon: Option<String> = r.get(11)?;
+                let reason: String = r.get(12)?;
+                let ts: String = r.get(13)?;
+                let digest = digest_epistemic_transition(
+                    id,
+                    &scope,
+                    &target_type,
+                    &item_id,
+                    &actor,
+                    from_ep.as_deref(),
+                    to_ep.as_deref(),
+                    from_inv.as_deref(),
+                    to_inv.as_deref(),
+                    ev_ref.as_deref(),
+                    rival.as_deref(),
+                    recon.as_deref(),
+                    &reason,
+                    &ts,
+                );
+                let snap = json!({
+                    "item_type": "epistemic_transition",
+                    "id": id,
+                    "scope": scope,
+                    "target_item_type": target_type,
+                    "item_id": item_id,
+                    "actor_agent": actor,
+                    "from_epistemic_status": from_ep,
+                    "to_epistemic_status": to_ep,
+                    "from_investigation_status": from_inv,
+                    "to_investigation_status": to_inv,
+                    "evidence_ref": ev_ref,
+                    "rival_refutation": rival,
+                    "reconsider_if": recon,
+                    "reason": reason,
+                    "transitioned_at": ts,
+                });
+                Ok((scope, digest, snap))
+            },
+        )
+        .optional()?;
+    if let Some((scope, digest, snap)) = row {
+        let tid = transition_id.to_string();
+        append_ledger_entry_with_snapshot(
+            conn,
+            key,
+            &scope,
+            "epistemic_transition",
+            &tid,
             action,
             &digest,
             recorded_at,
@@ -3017,6 +3639,13 @@ fn snapshot_live_semantic_items(
 ) -> Result<Vec<LiveSemanticRow>> {
     let mut items: Vec<LiveSemanticRow> = Vec::new();
     let allow = |s: &str| scopes_filter.map(|set| set.contains(s)).unwrap_or(true);
+    let episodes_has_rigor = table_has_column(conn, "episodes", "epistemic_status")?;
+    let facts_has_rigor = table_has_column(conn, "facts", "epistemic_status")?;
+    let all_ev_links = if episodes_has_rigor || facts_has_rigor {
+        load_all_evidence_links(conn)?
+    } else {
+        HashMap::new()
+    };
 
     // 1. core_memory
     {
@@ -3057,33 +3686,53 @@ fn snapshot_live_semantic_items(
 
     // 2. episodes
     {
-        let ep_sql = format!("{} ORDER BY occurred_at, id", episode_select_expr(conn));
+        let ep_sql = episode_select_sql(conn, episodes_has_rigor, "ORDER BY occurred_at, id");
         let mut stmt = conn.prepare(&ep_sql)?;
         let rows = stmt.query_map([], |r| {
-            let id: String = r.get(0)?;
-            let occurred_at: String = r.get(1)?;
-            let local_date: String = r.get(2)?;
-            let title: String = r.get(3)?;
-            let narrative: String = r.get(4)?;
-            let author: String = r.get(5)?;
-            let visibility: String = r.get(6)?;
-            let category: String = r.get(7)?;
-            let reconstructed: i64 = r.get(8)?;
-            let archived: i64 = r.get(9)?;
-            let pinned: i64 = r.get(10)?;
-            let thread_id: Option<String> = r.get(11)?;
-            let tags_json: String = r.get(12)?;
-            let people_json: String = r.get(13)?;
-            let projects_json: String = r.get(14)?;
-            let significance: String = r.get(15)?;
-            let mood: Option<String> = r.get(16)?;
-            let created_at: String = r.get(17)?;
-            let discreet: i64 = r.get(18)?;
-            let discreet_challenged_by: Option<String> = r.get(19)?;
-            let discreet_challenge_reason: Option<String> = r.get(20)?;
-            let discreet_reason: Option<String> = r.get(21)?;
-            let promoted_from_private_amend_id: Option<i64> = r.get(22)?;
-            let d = digest_episode_full(
+            let id: String = r.get("id")?;
+            let occurred_at: String = r.get("occurred_at")?;
+            let local_date: String = r.get("local_date")?;
+            let title: String = r.get("title")?;
+            let narrative: String = r.get("narrative")?;
+            let author: String = r.get("author_agent")?;
+            let visibility: String = r.get("visibility")?;
+            let category: String = r.get("category")?;
+            let reconstructed: i64 = r.get("reconstructed")?;
+            let archived: i64 = r.get("archived")?;
+            let pinned: i64 = r.get("pinned")?;
+            let thread_id: Option<String> = r.get("thread_id")?;
+            let tags_json: String = r.get("tags_json")?;
+            let people_json: String = r.get("people_json")?;
+            let projects_json: String = r.get("projects_json")?;
+            let significance: String = r.get("significance")?;
+            let mood: Option<String> = r.get("mood")?;
+            let created_at: String = r.get("created_at")?;
+            let discreet: i64 = r.get("discreet")?;
+            let discreet_reason: Option<String> = r.get("discreet_reason")?;
+            let discreet_challenged_by: Option<String> = r.get("discreet_challenged_by")?;
+            let discreet_challenge_reason: Option<String> = r.get("discreet_challenge_reason")?;
+            let promoted_from_private_amend_id: Option<i64> =
+                r.get("promoted_from_private_amend_id")?;
+            let epistemic_status: Option<String> = r.get("epistemic_status")?;
+            let investigation_status: Option<String> = r.get("investigation_status")?;
+            let evidence_basis: Option<String> = r.get("evidence_basis")?;
+            let evidence_ref: Option<String> = r.get("evidence_ref")?;
+            let rival_refutation: Option<String> = r.get("rival_refutation")?;
+            let reconsider_if: Option<String> = r.get("reconsider_if")?;
+            let ev_links = all_ev_links
+                .get(&("episode".to_string(), id.clone()))
+                .cloned()
+                .unwrap_or_default();
+            let rigor = RigorSealFields {
+                epistemic_status: epistemic_status.as_deref(),
+                investigation_status: investigation_status.as_deref(),
+                evidence_basis: evidence_basis.as_deref(),
+                evidence_ref: evidence_ref.as_deref(),
+                rival_refutation: rival_refutation.as_deref(),
+                reconsider_if: reconsider_if.as_deref(),
+                evidence_links: ev_links,
+            };
+            let d = digest_episode_with_privacy_and_rigor(
                 &id,
                 &occurred_at,
                 &local_date,
@@ -3107,6 +3756,7 @@ fn snapshot_live_semantic_items(
                 &significance,
                 mood.as_deref(),
                 &created_at,
+                &rigor,
             );
             let mut snap = json!({
                 "item_type": "episode",
@@ -3129,23 +3779,15 @@ fn snapshot_live_semantic_items(
                 "mood": mood,
                 "created_at": created_at,
             });
-            if let Some(obj) = snap.as_object_mut() {
-                if discreet != 0 {
-                    obj.insert("discreet".into(), json!(discreet));
-                }
-                if let Some(ref dr) = discreet_reason {
-                    obj.insert("discreet_reason".into(), json!(dr));
-                }
-                if let Some(ref cb) = discreet_challenged_by {
-                    obj.insert("discreet_challenged_by".into(), json!(cb));
-                }
-                if let Some(ref cr) = discreet_challenge_reason {
-                    obj.insert("discreet_challenge_reason".into(), json!(cr));
-                }
-                if let Some(pid) = promoted_from_private_amend_id {
-                    obj.insert("promoted_from_private_amend_id".into(), json!(pid));
-                }
-            }
+            attach_privacy_snapshot(
+                &mut snap,
+                discreet,
+                discreet_reason.as_deref(),
+                discreet_challenged_by.as_deref(),
+                discreet_challenge_reason.as_deref(),
+                promoted_from_private_amend_id,
+            );
+            attach_rigor_snapshot(&mut snap, &rigor);
             Ok((author, id, d, snap))
         })?;
         for r in rows {
@@ -3229,11 +3871,18 @@ fn snapshot_live_semantic_items(
 
     // 4. facts
     {
-        let mut stmt = conn.prepare(
+        let fact_sql = if facts_has_rigor {
             "SELECT id, subject, predicate, object, scope, author_agent, confidence,
-                    valid_from, valid_to, recorded_at, superseded_by, source_episode_id, notes
-             FROM facts ORDER BY recorded_at, id",
-        )?;
+                    valid_from, valid_to, recorded_at, superseded_by, source_episode_id, notes,
+                    epistemic_status, investigation_status, evidence_basis, evidence_ref, rival_refutation, reconsider_if
+             FROM facts ORDER BY recorded_at, id"
+        } else {
+            "SELECT id, subject, predicate, object, scope, author_agent, confidence,
+                    valid_from, valid_to, recorded_at, superseded_by, source_episode_id, notes,
+                    NULL, NULL, NULL, NULL, NULL, NULL
+             FROM facts ORDER BY recorded_at, id"
+        };
+        let mut stmt = conn.prepare(fact_sql)?;
         let rows = stmt.query_map([], |r| {
             let id: String = r.get(0)?;
             let subject: String = r.get(1)?;
@@ -3248,7 +3897,26 @@ fn snapshot_live_semantic_items(
             let superseded_by: Option<String> = r.get(10)?;
             let source_episode_id: Option<String> = r.get(11)?;
             let notes: String = r.get(12)?;
-            let d = digest_fact(
+            let epistemic_status: Option<String> = r.get(13)?;
+            let investigation_status: Option<String> = r.get(14)?;
+            let evidence_basis: Option<String> = r.get(15)?;
+            let evidence_ref: Option<String> = r.get(16)?;
+            let rival_refutation: Option<String> = r.get(17)?;
+            let reconsider_if: Option<String> = r.get(18)?;
+            let ev_links = all_ev_links
+                .get(&("fact".to_string(), id.clone()))
+                .cloned()
+                .unwrap_or_default();
+            let rigor = RigorSealFields {
+                epistemic_status: epistemic_status.as_deref(),
+                investigation_status: investigation_status.as_deref(),
+                evidence_basis: evidence_basis.as_deref(),
+                evidence_ref: evidence_ref.as_deref(),
+                rival_refutation: rival_refutation.as_deref(),
+                reconsider_if: reconsider_if.as_deref(),
+                evidence_links: ev_links,
+            };
+            let d = digest_fact_with_rigor(
                 &id,
                 &subject,
                 &predicate,
@@ -3262,8 +3930,9 @@ fn snapshot_live_semantic_items(
                 superseded_by.as_deref(),
                 source_episode_id.as_deref(),
                 &notes,
+                &rigor,
             );
-            let snap = json!({
+            let mut snap = json!({
                 "item_type": "fact",
                 "id": id,
                 "subject": subject,
@@ -3280,6 +3949,7 @@ fn snapshot_live_semantic_items(
                 "source_episode_id": source_episode_id,
                 "notes": notes,
             });
+            attach_rigor_snapshot(&mut snap, &rigor);
             Ok((scope, id, d, snap))
         })?;
         for r in rows {
@@ -3396,6 +4066,88 @@ fn snapshot_live_semantic_items(
                 items.push(LiveSemanticRow {
                     scope: author,
                     item_type: "amendment".into(),
+                    item_id: id,
+                    digest: d,
+                    snapshot: snap,
+                });
+            }
+        }
+    }
+
+    // 7. epistemic_transitions (Schema v4)
+    let has_trans_table: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='epistemic_transitions'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()
+        .unwrap_or(None)
+        .unwrap_or(false);
+    if has_trans_table {
+        let mut stmt = conn.prepare(
+            "SELECT id, scope, item_type, item_id, actor_agent,
+                    from_epistemic_status, to_epistemic_status,
+                    from_investigation_status, to_investigation_status,
+                    evidence_ref, rival_refutation, reconsider_if, reason, transitioned_at
+             FROM epistemic_transitions ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let id: i64 = r.get(0)?;
+            let scope: String = r.get(1)?;
+            let target_type: String = r.get(2)?;
+            let item_id: String = r.get(3)?;
+            let actor: String = r.get(4)?;
+            let from_ep: Option<String> = r.get(5)?;
+            let to_ep: Option<String> = r.get(6)?;
+            let from_inv: Option<String> = r.get(7)?;
+            let to_inv: Option<String> = r.get(8)?;
+            let ev_ref: Option<String> = r.get(9)?;
+            let rival: Option<String> = r.get(10)?;
+            let recon: Option<String> = r.get(11)?;
+            let reason: String = r.get(12)?;
+            let ts: String = r.get(13)?;
+            let d = digest_epistemic_transition(
+                id,
+                &scope,
+                &target_type,
+                &item_id,
+                &actor,
+                from_ep.as_deref(),
+                to_ep.as_deref(),
+                from_inv.as_deref(),
+                to_inv.as_deref(),
+                ev_ref.as_deref(),
+                rival.as_deref(),
+                recon.as_deref(),
+                &reason,
+                &ts,
+            );
+            let snap = json!({
+                "item_type": "epistemic_transition",
+                "id": id,
+                "scope": scope,
+                "target_item_type": target_type,
+                "item_id": item_id,
+                "actor_agent": actor,
+                "from_epistemic_status": from_ep,
+                "to_epistemic_status": to_ep,
+                "from_investigation_status": from_inv,
+                "to_investigation_status": to_inv,
+                "evidence_ref": ev_ref,
+                "rival_refutation": rival,
+                "reconsider_if": recon,
+                "reason": reason,
+                "transitioned_at": ts,
+            });
+            Ok((scope, id.to_string(), d, snap))
+        })?;
+        for r in rows {
+            let (scope, id, d, snap) = r?;
+            if allow(&scope) {
+                items.push(LiveSemanticRow {
+                    scope,
+                    item_type: "epistemic_transition".into(),
                     item_id: id,
                     digest: d,
                     snapshot: snap,
@@ -4263,6 +5015,44 @@ fn verify_integrity_inner(
         }
     }
 
+    // 3b. Option C orphan sweep: detect any evidence edge in `causal_links` not owned by a live
+    // sealed episode or fact (e.g. direct SQLite INSERT with wrong-case `src_type='Episode'` or ghost `src_id`).
+    let check_orphan_edges = scopes_filter
+        .map(|set| set.contains("group"))
+        .unwrap_or(true);
+    if check_orphan_edges && table_exists(conn, "causal_links") {
+        let mut stmt = conn.prepare(
+            "SELECT src_type, src_id, rel_type, target_id
+             FROM causal_links
+             WHERE rel_type IN ('derived_from', 'independently_reproduced', 'contradicts', 'supersedes')
+               AND NOT (
+                   (src_type = 'episode' AND EXISTS (SELECT 1 FROM episodes e WHERE e.id = causal_links.src_id))
+                   OR (src_type = 'fact' AND EXISTS (SELECT 1 FROM facts f WHERE f.id = causal_links.src_id))
+               )
+             ORDER BY src_type ASC, src_id ASC, rel_type ASC, target_id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        for r in rows {
+            let (src_type, src_id, rel_type, target_id) = r?;
+            anomalies.push(json!({
+                "kind": "unsealed_row_inserted",
+                "scope": "group",
+                "item_type": "evidence_link",
+                "item_id": format!("{src_type}:{src_id}->{rel_type}:{target_id}"),
+                "detail": format!(
+                    "Unowned evidence edge `{src_type}:{src_id} -[{rel_type}]-> {target_id}` in causal_links is not covered by any sealed episode or fact digest (possible direct SQLite INSERT or orphan edge)"
+                ),
+            }));
+        }
+    }
+
     // 4. Optional verbatim raw_index verification
     if include_raw {
         let mut stmt = conn.prepare(
@@ -4468,6 +5258,8 @@ fn redacted_item_label(item_type: &str) -> &'static str {
         "core_memory" => "<private-core-redacted>",
         "fact" => "<private-fact-redacted>",
         "amendment" => "<private-amendment-redacted>",
+        "epistemic_transition" => "<private-transition-redacted>",
+        "evidence_link" => "<private-evidence-link-redacted>",
         _ => "<private-item-redacted>",
     }
 }
@@ -5223,36 +6015,54 @@ pub fn verify_single_item(
             }
         }
         "episode" => {
-            let ep_sql = format!("{} WHERE id = ?1", episode_select_expr(conn));
+            let has_rigor = table_has_column(conn, "episodes", "epistemic_status")?;
+            let ev_links = load_item_evidence_links(conn, "episode", item_id)?;
+            let ep_sql = episode_select_sql(conn, has_rigor, "WHERE id = ?1");
             conn.query_row(&ep_sql, params![item_id], |r| {
-                let cb: Option<String> = r.get(19)?;
-                let cr: Option<String> = r.get(20)?;
-                let dr: Option<String> = r.get(21)?;
-                let promo: Option<i64> = r.get(22)?;
-                Ok(digest_episode_full(
-                    &r.get::<_, String>(0)?,
-                    &r.get::<_, String>(1)?,
-                    &r.get::<_, String>(2)?,
-                    &r.get::<_, String>(3)?,
-                    &r.get::<_, String>(4)?,
-                    &r.get::<_, String>(5)?,
-                    &r.get::<_, String>(6)?,
-                    &r.get::<_, String>(7)?,
-                    r.get::<_, i64>(8)?,
-                    r.get::<_, i64>(9)?,
-                    r.get::<_, i64>(10)?,
-                    r.get::<_, i64>(18)?,
+                let dr: Option<String> = r.get("discreet_reason")?;
+                let cb: Option<String> = r.get("discreet_challenged_by")?;
+                let cr: Option<String> = r.get("discreet_challenge_reason")?;
+                let promo: Option<i64> = r.get("promoted_from_private_amend_id")?;
+                let ep_st: Option<String> = r.get("epistemic_status")?;
+                let inv_st: Option<String> = r.get("investigation_status")?;
+                let ev_bas: Option<String> = r.get("evidence_basis")?;
+                let ev_ref: Option<String> = r.get("evidence_ref")?;
+                let rival: Option<String> = r.get("rival_refutation")?;
+                let recon: Option<String> = r.get("reconsider_if")?;
+                let rigor = RigorSealFields {
+                    epistemic_status: ep_st.as_deref(),
+                    investigation_status: inv_st.as_deref(),
+                    evidence_basis: ev_bas.as_deref(),
+                    evidence_ref: ev_ref.as_deref(),
+                    rival_refutation: rival.as_deref(),
+                    reconsider_if: recon.as_deref(),
+                    evidence_links: ev_links.clone(),
+                };
+                Ok(digest_episode_with_privacy_and_rigor(
+                    &r.get::<_, String>("id")?,
+                    &r.get::<_, String>("occurred_at")?,
+                    &r.get::<_, String>("local_date")?,
+                    &r.get::<_, String>("title")?,
+                    &r.get::<_, String>("narrative")?,
+                    &r.get::<_, String>("author_agent")?,
+                    &r.get::<_, String>("visibility")?,
+                    &r.get::<_, String>("category")?,
+                    r.get::<_, i64>("reconstructed")?,
+                    r.get::<_, i64>("archived")?,
+                    r.get::<_, i64>("pinned")?,
+                    r.get::<_, i64>("discreet")?,
                     dr.as_deref(),
                     cb.as_deref(),
                     cr.as_deref(),
                     promo,
-                    r.get::<_, Option<String>>(11)?.as_deref(),
-                    &r.get::<_, String>(12)?,
-                    &r.get::<_, String>(13)?,
-                    &r.get::<_, String>(14)?,
-                    &r.get::<_, String>(15)?,
-                    r.get::<_, Option<String>>(16)?.as_deref(),
-                    &r.get::<_, String>(17)?,
+                    r.get::<_, Option<String>>("thread_id")?.as_deref(),
+                    &r.get::<_, String>("tags_json")?,
+                    &r.get::<_, String>("people_json")?,
+                    &r.get::<_, String>("projects_json")?,
+                    &r.get::<_, String>("significance")?,
+                    r.get::<_, Option<String>>("mood")?.as_deref(),
+                    &r.get::<_, String>("created_at")?,
+                    &rigor,
                 ))
             })
             .optional()?
@@ -5281,14 +6091,31 @@ pub fn verify_single_item(
                 },
             )
             .optional()?,
-        "fact" => conn
-            .query_row(
+        "fact" => {
+            let ev_links = load_item_evidence_links(conn, "fact", item_id)?;
+            conn.query_row(
                 "SELECT id, subject, predicate, object, scope, author_agent, confidence,
-                        valid_from, valid_to, recorded_at, superseded_by, source_episode_id, notes
+                        valid_from, valid_to, recorded_at, superseded_by, source_episode_id, notes,
+                        epistemic_status, investigation_status, evidence_basis, evidence_ref, rival_refutation, reconsider_if
                  FROM facts WHERE id = ?1",
                 params![item_id],
                 |r| {
-                    Ok(digest_fact(
+                    let ep_st: Option<String> = r.get(13)?;
+                    let inv_st: Option<String> = r.get(14)?;
+                    let ev_bas: Option<String> = r.get(15)?;
+                    let ev_ref: Option<String> = r.get(16)?;
+                    let rival: Option<String> = r.get(17)?;
+                    let recon: Option<String> = r.get(18)?;
+                    let rigor = RigorSealFields {
+                        epistemic_status: ep_st.as_deref(),
+                        investigation_status: inv_st.as_deref(),
+                        evidence_basis: ev_bas.as_deref(),
+                        evidence_ref: ev_ref.as_deref(),
+                        rival_refutation: rival.as_deref(),
+                        reconsider_if: recon.as_deref(),
+                        evidence_links: ev_links.clone(),
+                    };
+                    Ok(digest_fact_with_rigor(
                         &r.get::<_, String>(0)?,
                         &r.get::<_, String>(1)?,
                         &r.get::<_, String>(2)?,
@@ -5302,10 +6129,12 @@ pub fn verify_single_item(
                         r.get::<_, Option<String>>(10)?.as_deref(),
                         r.get::<_, Option<String>>(11)?.as_deref(),
                         &r.get::<_, String>(12)?,
+                        &rigor,
                     ))
                 },
             )
-            .optional()?,
+            .optional()?
+        }
         "agent" => conn
             .query_row(
                 "SELECT agent_id, display_name, model_family, harness, voice_summary, created_at, updated_at
@@ -5343,6 +6172,39 @@ pub fn verify_single_item(
                             r.get::<_, i64>(7)?,
                             &r.get::<_, String>(8)?,
                             &r.get::<_, String>(9)?,
+                        ))
+                    },
+                )
+                .optional()?
+            } else {
+                None
+            }
+        }
+        "epistemic_transition" => {
+            if let Ok(tid) = item_id.parse::<i64>() {
+                conn.query_row(
+                    "SELECT id, scope, item_type, item_id, actor_agent,
+                            from_epistemic_status, to_epistemic_status,
+                            from_investigation_status, to_investigation_status,
+                            evidence_ref, rival_refutation, reconsider_if, reason, transitioned_at
+                     FROM epistemic_transitions WHERE id = ?1",
+                    params![tid],
+                    |r| {
+                        Ok(digest_epistemic_transition(
+                            r.get::<_, i64>(0)?,
+                            &r.get::<_, String>(1)?,
+                            &r.get::<_, String>(2)?,
+                            &r.get::<_, String>(3)?,
+                            &r.get::<_, String>(4)?,
+                            r.get::<_, Option<String>>(5)?.as_deref(),
+                            r.get::<_, Option<String>>(6)?.as_deref(),
+                            r.get::<_, Option<String>>(7)?.as_deref(),
+                            r.get::<_, Option<String>>(8)?.as_deref(),
+                            r.get::<_, Option<String>>(9)?.as_deref(),
+                            r.get::<_, Option<String>>(10)?.as_deref(),
+                            r.get::<_, Option<String>>(11)?.as_deref(),
+                            &r.get::<_, String>(12)?,
+                            &r.get::<_, String>(13)?,
                         ))
                     },
                 )

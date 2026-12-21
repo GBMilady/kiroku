@@ -9319,7 +9319,7 @@ fn test_embeddings_v3_migration_from_single_vector_table() {
     let store = ChronicleStore::open(cfg.clone()).unwrap();
     let st = store.schema_status().unwrap();
     assert_eq!(st["schema_version"], CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 3);
+    assert!(CURRENT_SCHEMA_VERSION >= 3);
     assert_eq!(st["pre_migration_backups"].as_array().unwrap().len(), 1);
     {
         let conn = rusqlite::Connection::open(cfg.db_path()).unwrap();

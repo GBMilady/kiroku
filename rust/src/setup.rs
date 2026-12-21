@@ -996,6 +996,22 @@ vector_cache_quant = "auto"
 # max_doc_chars = 1500
 # timeout_secs = 20
 
+# [rigor]
+# Optional opt-in Research Rigor Layer & Taste-Driven Sleep Discovery (off by default).
+# Everyday autobiographical memory stays 100% zero-friction when mode = "off".
+# mode = "off"                             # "off" | "advisory" | "strict"
+# categories = ["engineering", "research"] # relational / creative / self_model / group_event stay hands-off
+# projects = []                            # empty = all projects matching categories
+# fact_scope = "non_user_group"            # "non_user_group" | "projects_only" | "off"
+# prior_art_on_write = true
+# prior_art_top_k = 3
+# prior_art_min_similarity = 0.55          # unset => model-aware min_similarity
+# gate_pinned_unverified = true
+# gate_core_speculation = true
+# sleep_drift_audit = true
+# sleep_eureka_sweep = true
+# eureka_wake_sleep = false                # hitchhike on due sleep cycles only (0 idle LLM tokens)
+
 [boot]
 # Soft byte budget for inline `kiroku_boot(format="brief")` output (2048..49152).
 # Default 8192 stays safely below Antigravity & Codex's measured 10 KiB inline MCP cliff;
@@ -1939,6 +1955,35 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
         ));
     }
 
+    let mut rigor_diag = json!({
+        "mode": config.rigor.normalized_mode(),
+        "categories": config.rigor.categories,
+        "projects": config.rigor.projects,
+        "fact_scope": config.rigor.fact_scope,
+    });
+    if config.rigor.is_enabled()
+        && db_exists
+        && schema_version >= 4
+        && let Ok(conn) =
+            Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    {
+        if let Ok(ent) = crate::rigor::compute_tag_entropy(&conn, config, None) {
+            if ent["collapsed"].as_bool().unwrap_or(false)
+                && let Some(adv) = ent["advisory"].as_str()
+            {
+                warnings.push(adv.to_string());
+            }
+            if let Some(obj) = rigor_diag.as_object_mut() {
+                obj.insert("tag_entropy".into(), ent);
+            }
+        }
+        if let Ok(oc) = crate::rigor::open_rigor_cue_summary(&conn, &config.default_agent_id)
+            && let Some(obj) = rigor_diag.as_object_mut()
+        {
+            obj.insert("open_cues".into(), oc);
+        }
+    }
+
     Ok(json!({
         "ok": warnings.is_empty(),
         "version": env!("CARGO_PKG_VERSION"),
@@ -1960,6 +2005,7 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
             "rechunk_pending": rechunk_pending,
         },
         "epistemic_integrity": epistemic_integrity,
+        "rigor": rigor_diag,
         "embedder": {
             "backend": config.embedding_backend,
             "model": config.embedding_model,
@@ -4977,6 +5023,10 @@ pub fn read_sleep_state(config: &ChronicleConfig) -> Value {
         .unwrap_or_else(|| json!({"last_run_at": null, "results": []}))
 }
 
+/// Upper bound on harness runs per lineage per sleep cycle. Each pass reviews at most the
+/// sessions it was shown (12), so 3 passes work off up to 36 settled sessions per cycle.
+const SLEEP_MAX_PASSES_PER_AGENT: usize = 3;
+
 /// True when `interval_hours` has elapsed since `.sleep_state.json`'s `last_run_at` (or never run).
 pub fn sleep_interval_elapsed(config: &ChronicleConfig) -> bool {
     let st = read_sleep_state(config);
@@ -6415,6 +6465,7 @@ pub fn run_sleep_consolidation(
             ("KIROKU_DATA_DIR", data_dir_str.as_str()),
             ("KIROKU_AGENT_ID", ag.as_str()),
         ];
+        let mut pass_ok = false;
 
         if use_two_pass {
             let p1_prompt = ChronicleStore::render_reflection_prompt(&pend);
@@ -6519,6 +6570,7 @@ pub fn run_sleep_consolidation(
                     "status": "would_run",
                     "program": p1_prog,
                     "pending_sessions": sess_cnt,
+                    "pending_sessions_remaining": pend["pending_sessions_remaining"],
                     "unconsolidated_episodes": ep_cnt,
                     "prompt_chars": p1_prompt.chars().count(),
                     "pass2_prompt_chars": p2_prompt.chars().count(),
@@ -6575,6 +6627,7 @@ pub fn run_sleep_consolidation(
             match p1_outcome {
                 Ok((p1_status, p1_code)) => {
                     if p1_status == "ok" {
+                        pass_ok = true;
                         match spawn_with_timeout(
                             &p2_prog,
                             &p2_args,
@@ -6815,6 +6868,7 @@ pub fn run_sleep_consolidation(
             drop(hermetic_sb);
             match run_outcome {
                 Ok((status, exit_code)) => {
+                    pass_ok = !dream_only && status == "ok";
                     results.push(json!({
                         "agent_id": ag,
                         "harness": entry.harness,
@@ -6825,6 +6879,7 @@ pub fn run_sleep_consolidation(
                         "status": status,
                         "exit_code": exit_code,
                         "pending_sessions": sess_cnt,
+                        "pending_sessions_remaining": pend["pending_sessions_remaining"],
                         "unconsolidated_episodes": ep_cnt,
                         "log_file": log_path.to_string_lossy(),
                     }));
@@ -6842,6 +6897,121 @@ pub fn run_sleep_consolidation(
                     }));
                 }
             }
+        }
+
+        // Overflow drain: one harness run reviews only the sessions it was shown, and the
+        // watermark now stops there. While settled sessions remain and the previous pass really
+        // advanced the watermark, run another bounded hermetic `kiroku_only` pass so a busy
+        // lineage's backlog is worked off this cycle instead of 12 sessions per interval.
+        let mut prev = pend.clone();
+        let mut pass = 2usize;
+        while pass_ok
+            && !dream_only
+            && pass <= SLEEP_MAX_PASSES_PER_AGENT
+            && prev["pending_sessions_remaining"].as_u64().unwrap_or(0) > 0
+        {
+            let next = store.pending_consolidation(Some(&ag), config.sleep.idle_mins, 12, false)?;
+            let next_cnt = next["pending_sessions_count"].as_u64().unwrap_or(0);
+            if next_cnt == 0 || next["watermark"] == prev["watermark"] {
+                // Nothing left, or the sleeper never called mark_reviewed: retry next cycle.
+                break;
+            }
+            let next_prompt = ChronicleStore::render_reflection_prompt(&next);
+            let drain_policy = if has_activity_policy && !use_two_pass {
+                policy
+            } else {
+                SleepToolPolicy::KirokuOnly
+            };
+            let drain_hermetic = match prepare_hermetic_sleep_sandbox(
+                &entry.harness,
+                drain_policy,
+                &bin,
+                &data_dir_str,
+                &ag,
+            ) {
+                Ok(sb) => sb,
+                Err(_) => break,
+            };
+            let drain_grok_sock = drain_hermetic
+                .as_ref()
+                .and_then(|sb| sb.leader_socket.as_ref())
+                .map(|p| p.to_string_lossy().into_owned());
+            let Ok((program_n, args_n)) = build_harness_sleep_command(
+                &entry.harness,
+                entry.model.as_deref(),
+                entry.profile.as_deref(),
+                config.sleep.timeout_secs,
+                Some(&claude_mcp_cfg),
+                drain_grok_sock.as_deref(),
+                drain_policy,
+                false,
+                None,
+                &next_prompt,
+            ) else {
+                break;
+            };
+            let log_path_n = if targets.len() > 1 {
+                logs_dir.join(format!("sleep-{ag}-{idx}-{stamp}-p{pass}.log"))
+            } else {
+                logs_dir.join(format!("sleep-{ag}-{stamp}-p{pass}.log"))
+            };
+            let mut drain_envs: Vec<(&str, &str)> = envs.to_vec();
+            if let Some(ref sb) = drain_hermetic {
+                for (k, v) in &sb.env_overrides {
+                    drain_envs.push((k.as_str(), v.as_str()));
+                }
+            }
+            let drain_env_removes: &[String] = drain_hermetic
+                .as_ref()
+                .map(|sb| sb.env_removes.as_slice())
+                .unwrap_or(&[]);
+            let drain_work_dir = drain_hermetic
+                .as_ref()
+                .map(|sb| sb.work_dir.as_path())
+                .unwrap_or(sandbox_dir.as_path());
+            let drain_outcome = spawn_with_timeout(
+                &program_n,
+                &args_n,
+                &drain_envs,
+                drain_env_removes,
+                drain_work_dir,
+                true,
+                &log_path_n,
+                config.sleep.timeout_secs,
+            );
+            drop(drain_hermetic);
+            match drain_outcome {
+                Ok((status, exit_code)) => {
+                    pass_ok = status == "ok";
+                    results.push(json!({
+                        "agent_id": ag,
+                        "harness": entry.harness,
+                        "model": entry.model,
+                        "tool_policy": drain_policy.as_str(),
+                        "status": status,
+                        "exit_code": exit_code,
+                        "pass": pass,
+                        "pending_sessions": next_cnt,
+                        "pending_sessions_remaining": next["pending_sessions_remaining"],
+                        "log_file": log_path_n.to_string_lossy(),
+                    }));
+                }
+                Err(e) => {
+                    pass_ok = false;
+                    results.push(json!({
+                        "agent_id": ag,
+                        "harness": entry.harness,
+                        "model": entry.model,
+                        "tool_policy": drain_policy.as_str(),
+                        "status": "spawn_error",
+                        "pass": pass,
+                        "error": e.to_string(),
+                        "log_file": log_path_n.to_string_lossy(),
+                    }));
+                }
+            }
+            prev = next;
+            pass += 1;
         }
         let progress = json!({
             "status": "running",
