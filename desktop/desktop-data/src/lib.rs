@@ -264,6 +264,16 @@ pub struct RawTurnRow {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentIdentity {
+    pub agent_id: String,
+    pub display_name: Option<String>,
+    pub harness: Option<String>,
+    pub profile: Option<String>,
+    pub avatar_data_uri: Option<String>,
+    pub avatar_source: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SleepAgentPreview {
     pub agent_id: String,
     pub harness: String,
@@ -1837,6 +1847,221 @@ impl DesktopStore {
         map
     }
 
+    pub fn agent_identities(&self) -> Result<Vec<AgentIdentity>> {
+        let conn = self.conn()?;
+        let data_dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+        let cfg_path = data_dir.join("config.toml");
+        let cfg_val: toml::Value = if cfg_path.exists() {
+            let raw = std::fs::read_to_string(&cfg_path).unwrap_or_default();
+            toml::from_str(&raw).unwrap_or(toml::Value::Table(toml::map::Map::new()))
+        } else {
+            toml::Value::Table(toml::map::Map::new())
+        };
+
+        let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+        let expand_path = |p: &str| -> PathBuf {
+            if let Some(rest) = p.strip_prefix("~/") {
+                home.join(rest)
+            } else {
+                PathBuf::from(p)
+            }
+        };
+
+        // 1. Collect all known lineages from DB + config
+        let mut agent_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for sql in [
+            "SELECT DISTINCT author_agent FROM episodes WHERE author_agent != ''",
+            "SELECT DISTINCT scope FROM core_memory WHERE scope != ''",
+            "SELECT DISTINCT scope FROM integrity_heads WHERE scope != ''",
+            "SELECT DISTINCT author_agent FROM raw_index WHERE author_agent != ''",
+        ] {
+            if let Ok(mut stmt) = conn.prepare(sql)
+                && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+            {
+                for id in rows.flatten() {
+                    let norm = id.trim().to_ascii_lowercase();
+                    if !norm.is_empty() {
+                        agent_ids.insert(norm);
+                    }
+                }
+            }
+        }
+
+        // 2. Config overrides: [[sleep.agents]] harness/profile + optional [avatars] map
+        let mut harness_map: HashMap<String, String> = HashMap::new();
+        let mut profile_map: HashMap<String, String> = HashMap::new();
+        if let Some(agents) = cfg_val
+            .get("sleep")
+            .and_then(|v| v.as_table())
+            .and_then(|t| t.get("agents"))
+            .and_then(|v| v.as_array())
+        {
+            for item in agents {
+                let Some(tbl) = item.as_table() else { continue };
+                let Some(aid) = tbl.get("agent_id").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let norm = aid.trim().to_ascii_lowercase();
+                if norm.is_empty() {
+                    continue;
+                }
+                agent_ids.insert(norm.clone());
+                if let Some(h) = tbl.get("harness").and_then(|v| v.as_str()) {
+                    let hn = normalize_harness(h);
+                    if !hn.is_empty() {
+                        harness_map.insert(norm.clone(), hn);
+                    }
+                }
+                if let Some(p) = tbl.get("profile").and_then(|v| v.as_str()) {
+                    let pn = p.trim();
+                    if !pn.is_empty() {
+                        profile_map.insert(norm.clone(), pn.to_string());
+                    }
+                }
+            }
+        }
+
+        let mut config_avatars: HashMap<String, PathBuf> = HashMap::new();
+        if let Some(tbl) = cfg_val.get("avatars").and_then(|v| v.as_table()) {
+            for (k, v) in tbl {
+                if let Some(p) = v.as_str() {
+                    let norm = k.trim().to_ascii_lowercase();
+                    if !norm.is_empty() {
+                        agent_ids.insert(norm.clone());
+                        config_avatars.insert(norm, expand_path(p.trim()));
+                    }
+                }
+            }
+        }
+
+        // 3. Infer dominant harness & Hermes profile from raw_index for lineages without explicit config
+        let mut raw_harness_counts: HashMap<String, HashMap<String, i64>> = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT author_agent, conversation_id, model_name
+             FROM raw_index
+             WHERE author_agent != ''
+             ORDER BY occurred_at DESC
+             LIMIT 2500",
+        ) && let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) {
+            for (ag, cid, model) in rows.flatten() {
+                let norm = ag.trim().to_ascii_lowercase();
+                if norm.is_empty() {
+                    continue;
+                }
+                if let Some(rest) = cid.strip_prefix("hermes:") {
+                    if let Some(prof) = rest.split(':').next()
+                        && !prof.is_empty()
+                        && prof != "default"
+                    {
+                        profile_map
+                            .entry(norm.clone())
+                            .or_insert_with(|| prof.to_string());
+                    }
+                    *raw_harness_counts
+                        .entry(norm)
+                        .or_default()
+                        .entry("hermes".to_string())
+                        .or_insert(0) += 1;
+                    continue;
+                }
+                if let Some(h) = infer_harness_from_raw(&cid, &model) {
+                    *raw_harness_counts
+                        .entry(norm)
+                        .or_default()
+                        .entry(h.to_string())
+                        .or_insert(0) += 1;
+                }
+            }
+        }
+
+        for (ag, counts) in raw_harness_counts {
+            if !harness_map.contains_key(&ag)
+                && let Some((best_h, _)) = counts.into_iter().max_by_key(|(_, c)| *c)
+            {
+                harness_map.insert(ag, best_h);
+            }
+        }
+
+        // 4. Resolve avatar PFP + display name + default harness for every lineage
+        let hermes_root = home.join(".hermes");
+        let kiroku_avatars_dir = data_dir.join("avatars");
+        let mut out = Vec::with_capacity(agent_ids.len());
+
+        for aid in agent_ids {
+            let mut harness = harness_map
+                .get(&aid)
+                .cloned()
+                .or_else(|| default_harness_for_agent(&aid).map(str::to_string));
+            let profile = profile_map.get(&aid).cloned();
+
+            let mut avatar_data_uri: Option<String> = None;
+            let mut avatar_source: Option<String> = None;
+            let mut display_name: Option<String> = None;
+
+            // Priority 1: explicit [avatars] config path
+            if let Some(p) = config_avatars.get(&aid)
+                && let Some(uri) = read_avatar_data_uri(p)
+            {
+                avatar_data_uri = Some(uri);
+                avatar_source = Some("config".to_string());
+            }
+
+            // Priority 2: <data_dir>/avatars/<agent_id>.{png,jpg,jpeg,webp,svg}
+            if avatar_data_uri.is_none()
+                && let Some(uri) = find_avatar_in_dir(&kiroku_avatars_dir, &aid)
+            {
+                avatar_data_uri = Some(uri);
+                avatar_source = Some("kiroku_avatars".to_string());
+            }
+
+            // Priority 3: Hermes profile avatar (~/.hermes/profiles/<profile|agent_id>/assets/avatar.*)
+            let hermes_prof_candidate = profile.as_deref().unwrap_or(&aid);
+            let hermes_prof_dir = hermes_root.join("profiles").join(hermes_prof_candidate);
+            if hermes_prof_dir.is_dir() {
+                if display_name.is_none() {
+                    display_name = read_hermes_profile_title(&hermes_prof_dir);
+                }
+                if avatar_data_uri.is_none()
+                    && let Some(uri) =
+                        find_avatar_in_dir(&hermes_prof_dir.join("assets"), "avatar")
+                {
+                    avatar_data_uri = Some(uri);
+                    avatar_source = Some("hermes_profile".to_string());
+                    if harness.is_none() {
+                        harness = Some("hermes".to_string());
+                    }
+                }
+            }
+
+            // Priority 4: Hermes root default avatar for agent_id == "hermes"
+            if avatar_data_uri.is_none()
+                && aid == "hermes"
+                && let Some(uri) = find_avatar_in_dir(&hermes_root.join("assets"), "avatar")
+            {
+                avatar_data_uri = Some(uri);
+                avatar_source = Some("hermes_default".to_string());
+                harness = Some("hermes".to_string());
+            }
+
+            out.push(AgentIdentity {
+                agent_id: aid,
+                display_name,
+                harness,
+                profile,
+                avatar_data_uri,
+                avatar_source,
+            });
+        }
+
+        Ok(out)
+    }
+
     fn lookup_node(&self, conn: &Connection, id: &str, hop: u8, has_rigor: bool) -> GraphNode {
         let ep_sql = if has_rigor {
             "SELECT title, author_agent, local_date, category, narrative,
@@ -1956,6 +2181,159 @@ fn has_column(conn: &Connection, table: &str, col: &str) -> bool {
         return false;
     };
     rows.flatten().any(|name| name == col)
+}
+
+fn normalize_harness(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "agy" | "antigravity" | "t3" | "t3code" => "agy".to_string(),
+        "claude" | "claude-code" | "claude_code" => "claude".to_string(),
+        "codex" => "codex".to_string(),
+        "opencode" | "open-code" => "opencode".to_string(),
+        "grok" => "grok".to_string(),
+        "hermes" | "hermes-agent" => "hermes".to_string(),
+        "cursor" => "cursor".to_string(),
+        "omp" | "pi" => "omp".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn infer_harness_from_raw(cid: &str, model: &str) -> Option<&'static str> {
+    if cid.starts_with("cc:") {
+        return Some("claude");
+    }
+    if cid.starts_with("cx:") {
+        return Some("codex");
+    }
+    if cid.starts_with("gk:") {
+        return Some("grok");
+    }
+    if cid.starts_with("oc:") || cid.starts_with("opencode:") {
+        return Some("opencode");
+    }
+    if cid.starts_with("ag:") || cid.starts_with("agy:") {
+        return Some("agy");
+    }
+    if cid.starts_with("cu:") || cid.starts_with("cursor:") {
+        return Some("cursor");
+    }
+    if cid.starts_with("omp:") || cid.starts_with("pi:") {
+        return Some("omp");
+    }
+    let ml = model.to_ascii_lowercase();
+    if ml.contains("gemini") || ml.contains("neon") {
+        return Some("agy");
+    }
+    if ml.contains("claude") || ml.contains("opus") || ml.contains("sonnet") || ml.contains("haiku") || ml.contains("fable") {
+        return Some("claude");
+    }
+    if ml.contains("gpt-") || ml.contains("codex") || ml.contains("o3") || ml.contains("o4") {
+        return Some("codex");
+    }
+    if ml.contains("grok") {
+        return Some("grok");
+    }
+    if ml.contains("qwen") || ml.contains("savant") {
+        return Some("opencode");
+    }
+    None
+}
+
+fn default_harness_for_agent(agent_id: &str) -> Option<&'static str> {
+    match agent_id {
+        "neon" | "gemini" => Some("agy"),
+        "opus" | "mythos" | "sonnet" | "haiku" | "claude" => Some("claude"),
+        "astra" | "sol" | "codex" => Some("codex"),
+        "grok" => Some("grok"),
+        "savant" | "qwen" | "opencode" => Some("opencode"),
+        "hermes" | "leona" | "nell" | "hackbot" => Some("hermes"),
+        "cursor" => Some("cursor"),
+        "omp" | "pi" => Some("omp"),
+        "user" => Some("user"),
+        "group" => Some("group"),
+        "raw_index" => Some("raw_index"),
+        _ => None,
+    }
+}
+
+fn find_avatar_in_dir(dir: &Path, stem: &str) -> Option<String> {
+    if !dir.is_dir() {
+        return None;
+    }
+    for ext in ["png", "webp", "jpg", "jpeg", "svg"] {
+        let p = dir.join(format!("{stem}.{ext}"));
+        if let Some(uri) = read_avatar_data_uri(&p) {
+            return Some(uri);
+        }
+    }
+    None
+}
+
+fn read_avatar_data_uri(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 1_048_576 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let mime = detect_image_mime(&bytes)?;
+    let b64 = encode_base64(&bytes);
+    Some(format!("data:{mime};base64,{b64}"))
+}
+
+fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let trimmed = text.trim_start();
+        if trimmed.starts_with("<svg") || (trimmed.starts_with("<?xml") && trimmed.contains("<svg")) {
+            return Some("image/svg+xml");
+        }
+    }
+    None
+}
+
+fn read_hermes_profile_title(prof_dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(prof_dir.join("profile.yaml")).ok()?;
+    for line in raw.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("title:") {
+            let clean = rest.trim().trim_matches('"').trim_matches('\'').trim();
+            if !clean.is_empty() {
+                return Some(clean.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 fn has_table(conn: &Connection, table: &str) -> bool {
@@ -2376,6 +2754,58 @@ eureka_wake_sleep = true
         assert_eq!(cfg.rigor_fact_scope, "projects_only");
         assert_eq!(cfg.rigor_prior_art_top_k, 5);
         assert!(cfg.rigor_eureka_wake_sleep);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_agent_identities_avatar_and_harness_resolution() {
+        assert_eq!(encode_base64(b"hi!"), "aGkh");
+        assert_eq!(
+            detect_image_mime(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00]),
+            Some("image/png")
+        );
+        assert_eq!(detect_image_mime(b"<svg viewBox=\"0 0 1 1\"></svg>"), Some("image/svg+xml"));
+        assert_eq!(detect_image_mime(b"not an image"), None);
+        assert_eq!(normalize_harness("antigravity"), "agy");
+        assert_eq!(infer_harness_from_raw("cx:abc", ""), Some("codex"));
+        assert_eq!(infer_harness_from_raw("t3:thread:1", "claude-opus-4-6"), Some("claude"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "kiroku_desktop_avatars_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("avatars")).unwrap();
+        let db = dir.join("chronicle.db");
+        init_base_v3(&db);
+
+        std::fs::write(
+            dir.join("config.toml"),
+            r#"
+[[sleep.agents]]
+agent_id = "neon"
+harness = "agy"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("avatars/neon.png"),
+            [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02],
+        )
+        .unwrap();
+
+        let store = DesktopStore::new(db);
+        let ids = store.agent_identities().unwrap();
+        let neon = ids.iter().find(|i| i.agent_id == "neon").expect("neon identity");
+        assert_eq!(neon.harness.as_deref(), Some("agy"));
+        assert_eq!(neon.avatar_source.as_deref(), Some("kiroku_avatars"));
+        assert!(
+            neon.avatar_data_uri
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("data:image/png;base64,")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

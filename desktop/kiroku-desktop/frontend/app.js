@@ -96,6 +96,7 @@
     facts: [],
     ops: null,
     rigorSnap: null,
+    agentIdentities: {},
     selectedHarnessSlug: null,
     wizardAgent: 'neon',
     configOriginal: null,
@@ -118,6 +119,136 @@
     if (className) node.className = className;
     if (text !== undefined && text !== null) node.textContent = String(text);
     return node;
+  }
+
+  // ---- AGENT PFP & CORE HARNESS VECTOR ICONS ----
+  const HARNESS_SVG_PATHS = {
+    // Antigravity: geometric delta-frame + orbital ring
+    agy: '<polygon points="12 3 21 19 3 19" fill="none" stroke="currentColor" stroke-width="1.9"/><line x1="8" y1="14" x2="16" y2="14" stroke="currentColor" stroke-width="1.7"/><circle cx="12" cy="10" r="1.6" fill="currentColor"/>',
+    // Claude: precision 8-ray sunburst reticle
+    claude: '<line x1="12" y1="2.5" x2="12" y2="21.5" stroke="currentColor" stroke-width="2"/><line x1="2.5" y1="12" x2="21.5" y2="12" stroke="currentColor" stroke-width="2"/><line x1="5.2" y1="5.2" x2="18.8" y2="18.8" stroke="currentColor" stroke-width="1.8"/><line x1="18.8" y1="5.2" x2="5.2" y2="18.8" stroke="currentColor" stroke-width="1.8"/><rect x="10" y="10" width="4" height="4" fill="currentColor"/>',
+    // Codex: nested tactical hex + chevron core
+    codex: '<polygon points="12 2.5 20.5 7.2 20.5 16.8 12 21.5 3.5 16.8 3.5 7.2" fill="none" stroke="currentColor" stroke-width="1.9"/><polyline points="9 9.5 6.5 12 9 14.5" fill="none" stroke="currentColor" stroke-width="1.8"/><polyline points="15 9.5 17.5 12 15 14.5" fill="none" stroke="currentColor" stroke-width="1.8"/><line x1="13" y1="8.5" x2="11" y2="15.5" stroke="currentColor" stroke-width="1.6"/>',
+    // OpenCode: split open-bracket monolith
+    opencode: '<polyline points="9 4 4 4 4 20 9 20" fill="none" stroke="currentColor" stroke-width="2.1"/><polyline points="15 4 20 4 20 20 15 20" fill="none" stroke="currentColor" stroke-width="2.1"/><rect x="9.5" y="9.5" width="5" height="5" fill="currentColor"/>',
+    // Grok: slashed singularity ring
+    grok: '<circle cx="12" cy="12" r="7.5" fill="none" stroke="currentColor" stroke-width="2"/><line x1="4.5" y1="19.5" x2="19.5" y2="4.5" stroke="currentColor" stroke-width="2.3"/>',
+    // Hermes: winged caduceus / twin-wing crest
+    hermes: '<line x1="12" y1="3" x2="12" y2="21" stroke="currentColor" stroke-width="1.9"/><polyline points="3 7 8 10 12 7 16 10 21 7" fill="none" stroke="currentColor" stroke-width="1.9"/><polyline points="5 12 9 14 12 12 15 14 19 12" fill="none" stroke="currentColor" stroke-width="1.7"/>',
+    // Cursor: sharp tactical pointer wedge
+    cursor: '<polygon points="5 3 20 11 13 13 11 20 5 3" fill="none" stroke="currentColor" stroke-width="2"/><line x1="13" y1="13" x2="19.5" y2="19.5" stroke="currentColor" stroke-width="2"/>',
+    // Pi / OMP: geometric pi glyph
+    omp: '<line x1="4" y1="6" x2="20" y2="6" stroke="currentColor" stroke-width="2.2"/><line x1="8.5" y1="6" x2="8.5" y2="19" stroke="currentColor" stroke-width="2.1"/><path d="M15.5 6 V16.5 L18.5 18.5" fill="none" stroke="currentColor" stroke-width="2.1"/>',
+    // User operator diamond-silhouette
+    user: '<rect x="8.5" y="4" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M4.5 20 L6.5 14.5 L17.5 14.5 L19.5 20" fill="none" stroke="currentColor" stroke-width="1.9"/>',
+    // Group shared mesh triad
+    group: '<polygon points="12 4 20 18 4 18" fill="none" stroke="currentColor" stroke-width="1.7"/><rect x="10.2" y="2.5" width="3.6" height="3.6" fill="currentColor"/><rect x="2.5" y="16" width="3.6" height="3.6" fill="currentColor"/><rect x="17.9" y="16" width="3.6" height="3.6" fill="currentColor"/>',
+    // Raw index transcript stack
+    raw_index: '<rect x="4" y="4" width="16" height="4" fill="none" stroke="currentColor" stroke-width="1.7"/><rect x="4" y="10" width="16" height="4" fill="none" stroke="currentColor" stroke-width="1.7"/><rect x="4" y="16" width="16" height="4" fill="none" stroke="currentColor" stroke-width="1.7"/>',
+  };
+
+  function normalizeHarnessSlug(h) {
+    const s = (h || '').toLowerCase();
+    if (s === 'antigravity' || s === 'agy' || s === 't3') return 'agy';
+    if (s === 'claude' || s === 'claude-code') return 'claude';
+    if (s === 'codex') return 'codex';
+    if (s === 'opencode') return 'opencode';
+    if (s === 'grok') return 'grok';
+    if (s === 'hermes') return 'hermes';
+    if (s === 'cursor') return 'cursor';
+    if (s === 'omp' || s === 'pi') return 'omp';
+    if (s === 'user' || s === 'group' || s === 'raw_index') return s;
+    return '';
+  }
+
+  function makeHarnessSvg(harnessSlug, cls = 'agent-avatar-svg') {
+    const key = normalizeHarnessSlug(harnessSlug);
+    const body = HARNESS_SVG_PATHS[key];
+    if (!body) return null;
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('class', cls);
+    svg.setAttribute('aria-hidden', 'true');
+    svg.innerHTML = body;
+    return svg;
+  }
+
+  function agentIdentityFor(agentId) {
+    const k = (agentId || '').toLowerCase();
+    return state.agentIdentities[k] || null;
+  }
+
+  function makeAgentAvatar(agentId, opts = {}) {
+    const size = opts.size || 24;
+    const showCornerHarness = !!opts.cornerBadge;
+    const k = (agentId || '').toLowerCase();
+    const ident = agentIdentityFor(k);
+    const col = opts.color || colorFor(k);
+    const harness = normalizeHarnessSlug(opts.harness || (ident && ident.harness) || '');
+
+    const box = el('span', 'agent-avatar');
+    box.style.width = `${size}px`;
+    box.style.height = `${size}px`;
+    box.style.setProperty('--av-color', col);
+
+    const tipParts = [k.toUpperCase()];
+    if (ident && ident.display_name) tipParts[0] = `${ident.display_name} (${k})`;
+    if (harness) tipParts.push(`harness:${harness}`);
+    if (ident && ident.avatar_source) tipParts.push(`pfp:${ident.avatar_source}`);
+    box.title = tipParts.join(' · ');
+
+    if (ident && ident.avatar_data_uri) {
+      box.classList.add('has-photo');
+      const img = document.createElement('img');
+      img.className = 'agent-avatar-img';
+      img.src = ident.avatar_data_uri;
+      img.alt = k;
+      img.decoding = 'async';
+      box.appendChild(img);
+      if (showCornerHarness && harness && size >= 28) {
+        const cornerSvg = makeHarnessSvg(harness, '');
+        if (cornerSvg) {
+          const corner = el('span', 'agent-avatar-corner');
+          corner.title = `Core harness: ${harness}`;
+          corner.appendChild(cornerSvg);
+          box.appendChild(corner);
+        }
+      }
+      return box;
+    }
+
+    const svg = makeHarnessSvg(harness);
+    if (svg) {
+      box.appendChild(svg);
+      return box;
+    }
+
+    const mono = el('span', 'agent-avatar-mono', (k || '?').slice(0, 2));
+    mono.style.fontSize = `${Math.max(8, Math.round(size * 0.42))}px`;
+    box.appendChild(mono);
+    return box;
+  }
+
+  function makeHarnessBadge(harnessSlug, size = 20) {
+    const h = normalizeHarnessSlug(harnessSlug);
+    const colMap = {
+      agy: colorFor('neon'),
+      claude: colorFor('opus'),
+      codex: colorFor('astra'),
+      opencode: colorFor('savant'),
+      grok: colorFor('grok'),
+      hermes: colorFor('leona'),
+      cursor: '#60a5fa',
+      omp: '#fbbf24',
+    };
+    const box = el('span', 'agent-avatar');
+    box.style.width = `${size}px`;
+    box.style.height = `${size}px`;
+    box.style.setProperty('--av-color', colMap[h] || 'var(--cyan)');
+    const svg = makeHarnessSvg(h);
+    if (svg) box.appendChild(svg);
+    else box.appendChild(el('span', 'agent-avatar-mono', (h || '?').slice(0, 2)));
+    return box;
   }
 
   function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); }
@@ -843,16 +974,20 @@
 
   // ---- OVERVIEW + 30-DAY SPARKLINE ----
   async function loadOverview() {
-    const [ov, ops, buildLabel, cfg, rigorSnap] = await Promise.all([
+    const [ov, ops, buildLabel, cfg, rigorSnap, identities] = await Promise.all([
       invoke('get_overview'),
       invoke('get_ops_snapshot'),
       invoke('get_build_label'),
       invoke('get_config_redacted'),
       invoke('get_rigor_snapshot'),
+      invoke('get_agent_identities'),
     ]);
     state.overview = ov;
     state.ops = ops;
     state.rigorSnap = rigorSnap;
+    const idMap = {};
+    (identities || []).forEach((it) => { idMap[(it.agent_id || '').toLowerCase()] = it; });
+    state.agentIdentities = idMap;
     const statusSel = $('ep-status-filter');
     if (statusSel) {
       statusSel.classList.toggle('hidden', !(ov.rigor_tagged_count > 0));
@@ -933,8 +1068,11 @@
     const maxEp = Math.max(1, ...lineages.map((l) => l.episodes));
     lineages.forEach((l) => {
       const row = el('div', 'lbar-row' + (state.selectedAuthor === l.agent_id ? ' selected' : ''));
+      const identWrap = el('span', 'lbar-ident');
+      identWrap.appendChild(makeAgentAvatar(l.agent_id, { size: 20 }));
       const name = el('span', 'lbar-name', l.agent_id);
       name.style.color = colorFor(l.agent_id);
+      identWrap.appendChild(name);
       const track = el('div', 'lbar-track');
       const fill = el('div', 'lbar-fill');
       fill.style.width = '0%';
@@ -942,7 +1080,7 @@
       fill.style.boxShadow = `0 0 10px ${colorFor(l.agent_id)}66`;
       track.appendChild(fill);
       requestAnimationFrame(() => { fill.style.width = `${Math.max(3, (l.episodes / maxEp) * 100)}%`; });
-      row.append(name, track, el('span', 'lbar-count', fmtNum(l.episodes)), el('span', 'lbar-pct', `${Math.round(l.pct)}%`));
+      row.append(identWrap, track, el('span', 'lbar-count', fmtNum(l.episodes)), el('span', 'lbar-pct', `${Math.round(l.pct)}%`));
       row.addEventListener('click', () => toggleAuthorFilter(l.agent_id));
       host.appendChild(row);
     });
@@ -972,8 +1110,10 @@
       rows.forEach((rt) => {
         const row = el('div', 'ep-row' + (state.selectedRaw && state.selectedRaw.id === rt.id ? ' active' : ''));
         row.style.borderLeftColor = colorFor(rt.author_agent);
-        const badge = el('div', 'ep-badge', rt.role.slice(0, 3));
-        badge.style.background = rt.role === 'user' ? '#3ee8a8' : colorFor(rt.author_agent);
+        const av = makeAgentAvatar(rt.role === 'user' ? 'user' : rt.author_agent, {
+          size: 34,
+          color: rt.role === 'user' ? '#3ee8a8' : colorFor(rt.author_agent),
+        });
         const mid = el('div');
         mid.appendChild(el('div', 'ep-title', rt.thread_title || rt.conversation_id.slice(0, 24)));
         const meta = el('div', 'ep-meta');
@@ -981,7 +1121,7 @@
         mid.appendChild(meta);
         const right = el('div', 'ep-right');
         right.appendChild(el('span', 'tag-chip', `${rt.char_count}c`));
-        row.append(badge, mid, right);
+        row.append(av, mid, right);
         row.addEventListener('click', () => selectRawTurn(rt));
         list.appendChild(row);
       });
@@ -1005,8 +1145,7 @@
     rows.forEach((ep) => {
       const row = el('div', 'ep-row' + (state.selectedEpisode && state.selectedEpisode.id === ep.id ? ' active' : ''));
       row.style.borderLeftColor = colorFor(ep.author_agent);
-      const badge = el('div', 'ep-badge', ep.author_agent.slice(0, 3));
-      badge.style.background = colorFor(ep.author_agent);
+      const av = makeAgentAvatar(ep.author_agent, { size: 34 });
       const mid = el('div');
       mid.appendChild(el('div', 'ep-title', ep.title));
       const meta = el('div', 'ep-meta');
@@ -1023,7 +1162,7 @@
       const right = el('div', 'ep-right');
       if (ep.link_count > 0) right.appendChild(el('span', 'link-pill', `◈ ${ep.link_count}`));
       if (ep.pinned) right.appendChild(el('span', 'pin-pill', 'PIN'));
-      row.append(badge, mid, right);
+      row.append(av, mid, right);
       row.addEventListener('click', () => selectEpisode(ep));
       list.appendChild(row);
     });
@@ -1038,6 +1177,7 @@
     clear(body);
     const header = el('div', 'reader-header');
     const kicker = el('div', 'reader-kicker');
+    kicker.appendChild(makeAgentAvatar(rt.role === 'user' ? 'user' : rt.author_agent, { size: 28, cornerBadge: true }));
     const chip = el('span', 'lineage-chip', rt.author_agent);
     chip.style.background = colorFor(rt.author_agent);
     kicker.append(chip, el('span', 'mono-bright', rt.role.toUpperCase()), el('span', 'dot-sep', '·'), el('span', 'mono-dim', rt.local_date));
@@ -1061,6 +1201,7 @@
     clear(body);
     const header = el('div', 'reader-header');
     const kicker = el('div', 'reader-kicker');
+    kicker.appendChild(makeAgentAvatar(ep.author_agent, { size: 30, cornerBadge: true }));
     const lchip = el('span', 'lineage-chip', ep.author_agent);
     lchip.style.background = colorFor(ep.author_agent);
     kicker.append(
@@ -1255,9 +1396,12 @@
     state.hubs.forEach((h) => {
       const item = el('div', 'hub-item' + (state.graph && state.graph.center_id === h.id ? ' active' : ''));
       const top = el('div', 'hub-top');
+      const authWrap = el('span', 'lbar-ident');
+      authWrap.appendChild(makeAgentAvatar(h.author_agent, { size: 18 }));
       const auth = el('span', '', h.author_agent.toUpperCase());
       auth.style.color = colorFor(h.author_agent);
-      top.append(auth, el('span', '', `${h.degree} LINKS · ${h.date}`));
+      authWrap.appendChild(auth);
+      top.append(authWrap, el('span', '', `${h.degree} LINKS · ${h.date}`));
       item.append(top, el('div', 'hub-title', h.title));
       item.addEventListener('click', () => loadGraph(h.id, true));
       host.appendChild(item);
@@ -1275,6 +1419,7 @@
     topRow.style.gap = '6px';
     topRow.style.flexWrap = 'wrap';
     topRow.style.marginBottom = '6px';
+    topRow.appendChild(makeAgentAvatar(n.author_agent, { size: 24, cornerBadge: false }));
     const chip = el('span', 'lineage-chip', n.author_agent);
     chip.style.background = colorFor(n.author_agent);
     topRow.appendChild(chip);
@@ -1552,7 +1697,8 @@
     const host = $('core-scope-tabs');
     clear(host);
     scopes.forEach((sc) => {
-      const btn = el('button', 'scope-tab' + (sc === state.selectedScope ? ' active' : ''), sc);
+      const btn = el('button', 'scope-tab' + (sc === state.selectedScope ? ' active' : ''));
+      btn.append(makeAgentAvatar(sc, { size: 17 }), el('span', '', sc));
       btn.addEventListener('click', () => { state.selectedScope = sc; renderCoreTabs(scopes); renderCoreSections(); });
       host.appendChild(btn);
     });
@@ -1620,12 +1766,15 @@
     clear(tbl);
     ops.integrity_heads.forEach((h) => {
       const row = el('div', 'seal-row');
+      const scCell = el('span', 'seal-scope-cell');
+      scCell.appendChild(makeAgentAvatar(h.scope, { size: 18 }));
       const sc = el('span', 'mono-strong', h.scope.toUpperCase());
       sc.style.color = colorFor(h.scope);
+      scCell.appendChild(sc);
       const hashEl = el('span', 'seal-hash', h.head_hash);
       hashEl.title = h.head_hash;
       row.append(
-        sc,
+        scCell,
         el('span', 'mono-dim', `#${h.head_seq}`),
         hashEl,
         el('span', 'link-pill', h.algo.toUpperCase()),
@@ -1724,6 +1873,7 @@
 
         const head = el('div', 'dream-agent-head');
         const idBox = el('div', 'dream-agent-id');
+        idBox.appendChild(makeAgentAvatar(sa.agent_id, { size: 34, harness: sa.harness, cornerBadge: true }));
         const agName = el('span', 'mono-strong', sa.agent_id.toUpperCase());
         agName.style.color = colorFor(sa.agent_id);
         idBox.append(agName, el('span', 'tag-chip', sa.harness), el('span', 'mono-dim', sa.model));
@@ -1846,9 +1996,12 @@
             + (c.status !== 'open' ? ' cue-resolved' : ''));
           const chead = el('div', 'cue-head');
           const kindLabel = c.cue_kind.replace(/_/g, ' ').toUpperCase();
+          const leftWrap = el('span', 'lbar-ident');
+          leftWrap.appendChild(makeAgentAvatar(c.agent_id, { size: 18 }));
           const left = el('span', 'mono-strong', `${kindLabel} · ${c.agent_id.toUpperCase()}`);
           left.style.color = colorFor(c.agent_id);
-          chead.append(left, el('span', c.status === 'open' ? 'inv-pill-sm' : 'mono-dim', c.status.toUpperCase()));
+          leftWrap.appendChild(left);
+          chead.append(leftWrap, el('span', c.status === 'open' ? 'inv-pill-sm' : 'mono-dim', c.status.toUpperCase()));
           card.append(chead, el('div', 'cue-summary', c.summary));
           clist.appendChild(card);
         });
@@ -1938,7 +2091,9 @@
       const badges = el('div'); badges.style.display = 'flex'; badges.style.gap = '5px';
       if (h.mcp_wired) badges.appendChild(el('span', 'wired-pill', 'WIRED ✓'));
       badges.appendChild(el('span', h.detected ? 'inv-pill-sm' : 'mono-dim', h.detected ? 'FOUND' : 'ABSENT'));
-      top.append(el('span', 'mono-strong', h.name), badges);
+      const nameWrap = el('span', 'harness-ident');
+      nameWrap.append(makeHarnessBadge(h.slug, 20), el('span', 'mono-strong', h.name));
+      top.append(nameWrap, badges);
       const hp = el('div', 'mono-dim harness-path', h.config_path);
       hp.title = h.config_path;
       card.append(top, hp);
@@ -2026,7 +2181,9 @@
       clear(valWrap);
       const cur = options.find((o) => o.value === val) || options[0];
       if (!cur) return;
-      if (cur.color) {
+      if (cur.agentId) {
+        valWrap.appendChild(makeAgentAvatar(cur.agentId, { size: 18 }));
+      } else if (cur.color) {
         const dot = el('span', 'cselect-dot');
         dot.style.background = cur.color;
         dot.style.boxShadow = `0 0 8px ${cur.color}`;
@@ -2077,7 +2234,9 @@
         btn.type = 'button';
         btn.setAttribute('role', 'option');
         const left = el('span', 'cselect-opt-left');
-        if (opt.color) {
+        if (opt.agentId) {
+          left.appendChild(makeAgentAvatar(opt.agentId, { size: 18 }));
+        } else if (opt.color) {
           const dot = el('span', 'cselect-dot');
           dot.style.background = opt.color;
           dot.style.boxShadow = `0 0 8px ${opt.color}`;
@@ -2160,7 +2319,14 @@
       const k = (id || '').toLowerCase();
       if (!k || k === 'group' || k === 'user' || k === 'raw_index' || seen.has(k)) return;
       seen.add(k);
-      opts.push({ value: k, label: k, sub: knownSubs[k] || '', color: k === 'default' ? '#8a98b0' : colorFor(k) });
+      const ident = agentIdentityFor(k);
+      opts.push({
+        value: k,
+        label: k,
+        sub: (ident && ident.display_name) || knownSubs[k] || '',
+        color: k === 'default' ? '#8a98b0' : colorFor(k),
+        agentId: k === 'default' ? null : k,
+      });
     };
     if (state.overview && Array.isArray(state.overview.lineages)) {
       state.overview.lineages.forEach((l) => pushAgent(l.agent_id));

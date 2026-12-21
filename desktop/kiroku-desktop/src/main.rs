@@ -1,8 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use kiroku_desktop_data::{
-    CausalGraph, CoreSectionRow, DesktopStore, EpisodeRow, FactRow, HubNode, ItemEvidenceDetails,
-    OpsSnapshot, OverviewStats, RawTurnRow, RedactedConfigSnapshot, RigorSnapshot,
+    AgentIdentity, CausalGraph, CoreSectionRow, DesktopStore, EpisodeRow, FactRow, HubNode,
+    ItemEvidenceDetails, OpsSnapshot, OverviewStats, RawTurnRow, RedactedConfigSnapshot,
+    RigorSnapshot,
 };
 use tauri::State;
 
@@ -112,6 +113,11 @@ fn get_item_evidence(
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+fn get_agent_identities(state: State<'_, AppState>) -> Result<Vec<AgentIdentity>, String> {
+    state.store.agent_identities().map_err(|e| e.to_string())
+}
+
 #[derive(serde::Serialize)]
 struct BuildInfo {
     title: &'static str,
@@ -143,6 +149,7 @@ fn main() {
             get_config_redacted,
             get_rigor_snapshot,
             get_item_evidence,
+            get_agent_identities,
             get_build_label,
         ])
         .run(tauri::generate_context!())
