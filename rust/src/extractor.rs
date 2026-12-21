@@ -1222,16 +1222,19 @@ fn extract_hermes_db(
         eligible: bool,
     }
     // Load every session (not just eligible ones) so compression chains can be walked to their root
-    // even when an ancestor is archived/hidden or from a source that is not allowlisted.
+    // even when an ancestor is archived or from a source that is not allowlisted.
+    // Note: Hermes marks persistent rooms like `Bot Chat` (`source = 'local'`) with `hidden = 1,
+    // archived = 0` solely to keep them out of the CLI sidebar — never treat `hidden` as deleted!
+    // Unwanted internal sources (`bot_room`, `cron`, `photon`, `tool`, `kiroku_sleep`, ...) are
+    // already filtered by `source_allowed(&source)`.
     let s_sql = format!(
-        "SELECT id, COALESCE(source, ''), {}, {}, COALESCE(model, ''), {}, {}, {}, {}, {} FROM sessions",
+        "SELECT id, COALESCE(source, ''), {}, {}, COALESCE(model, ''), {}, {}, {}, {} FROM sessions",
         opt_col("sessions", "parent_session_id"),
         opt_col("sessions", "title"),
         opt_col("sessions", "git_repo_root"),
         opt_col("sessions", "cwd"),
         opt_col("sessions", "started_at"),
         opt_col("sessions", "archived"),
-        opt_col("sessions", "hidden"),
     );
     let mut sessions: HashMap<String, HermesSession> = HashMap::new();
     if let Ok(mut stmt) = conn.prepare(&s_sql)
@@ -1245,15 +1248,14 @@ fn extract_hermes_db(
                 r.get::<_, Option<String>>(5).unwrap_or(None),
                 r.get::<_, Option<String>>(6).unwrap_or(None),
                 r.get::<_, rusqlite::types::Value>(7)?,
-                r.get::<_, Option<i64>>(8).unwrap_or(None).unwrap_or(0) != 0
-                    || r.get::<_, Option<i64>>(9).unwrap_or(None).unwrap_or(0) != 0,
+                r.get::<_, Option<i64>>(8).unwrap_or(None).unwrap_or(0) != 0,
             ))
         })
     {
-        for (sid, source, parent, title, model, repo_root, cwd, started, archived_or_hidden) in
+        for (sid, source, parent, title, model, repo_root, cwd, started, is_archived) in
             rows.flatten()
         {
-            let eligible = !archived_or_hidden && source_allowed(&source);
+            let eligible = !is_archived && source_allowed(&source);
             let ws_path = repo_root
                 .filter(|s| !s.trim().is_empty())
                 .or(cwd)
@@ -1303,25 +1305,40 @@ fn extract_hermes_db(
             .and_then(|d| d.and_hms_opt(0, 0, 0))
             .map(|d| d.and_utc().timestamp() as f64)
     });
+    // Match Hermes's `TranscriptView.DISPLAY` semantics: preserve real auto-compressed historical
+    // turns (`active = 0, compacted = 1`) alongside live tail turns (`active = 1, compacted = 0`),
+    // while still excluding rolled-back/edited inactive rows (`active = 0, compacted = 0`) and
+    // synthetic compressor summary rows (`_compressed_summary = 1` or non-empty text).
+    let has_active = col("messages", "active");
+    let has_compacted = col("messages", "compacted");
+    let has_compressed_summary = col("messages", "_compressed_summary");
+    let has_msg_uid = col("messages", "message_uid");
     let mut m_where: Vec<String> = vec![
         "role IN ('user', 'assistant')".to_string(),
         "content IS NOT NULL".to_string(),
     ];
-    if col("messages", "active") {
+    if has_active && has_compacted {
+        m_where.push("(COALESCE(active, 1) != 0 OR COALESCE(compacted, 0) != 0)".to_string());
+    } else if has_active {
         m_where.push("COALESCE(active, 1) != 0".to_string());
     }
-    if col("messages", "compacted") {
-        m_where.push("COALESCE(compacted, 0) = 0".to_string());
+    if has_compressed_summary {
+        m_where.push(
+            "(_compressed_summary IS NULL OR _compressed_summary = 0 OR _compressed_summary = '')"
+                .to_string(),
+        );
     }
     if let Some(since) = since_secs {
         m_where.push(format!("(timestamp IS NULL OR timestamp >= {since})"));
     }
+    let uid_select = if has_msg_uid { "message_uid" } else { "NULL" };
     let m_sql = format!(
-        "SELECT rowid, session_id, role, content, timestamp FROM messages WHERE {} ORDER BY session_id ASC, rowid ASC",
+        "SELECT rowid, session_id, role, content, timestamp, {uid_select} FROM messages WHERE {} ORDER BY session_id ASC, rowid ASC",
         m_where.join(" AND ")
     );
     let mut msgs_by_sess: HashMap<String, Vec<(i64, String, String, rusqlite::types::Value)>> =
         HashMap::new();
+    let mut seen_uids_by_sess: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
     if let Ok(mut stmt) = conn.prepare(&m_sql)
         && let Ok(rows) = stmt.query_map([], |r| {
             Ok((
@@ -1330,11 +1347,18 @@ fn extract_hermes_db(
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3).unwrap_or_default(),
                 r.get::<_, rusqlite::types::Value>(4)?,
+                r.get::<_, Option<String>>(5).unwrap_or(None),
             ))
         })
     {
-        for (rowid, sid, role, content, ts) in rows.flatten() {
+        for (rowid, sid, role, content, ts, msg_uid) in rows.flatten() {
             if sessions.get(&sid).is_some_and(|s| s.eligible) {
+                if let Some(uid) = msg_uid.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+                    let seen = seen_uids_by_sess.entry(sid.clone()).or_default();
+                    if !seen.insert(uid.to_string()) {
+                        continue;
+                    }
+                }
                 msgs_by_sess
                     .entry(sid)
                     .or_default()

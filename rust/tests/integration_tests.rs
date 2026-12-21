@@ -14932,3 +14932,85 @@ mcp_servers:
     assert_eq!(seeded["brief_budget"], 24576);
     assert_eq!(seeded["data_dir"], data_dir.to_string_lossy().as_ref());
 }
+
+#[test]
+fn test_hermes_hidden_bot_chat_and_compacted_history_extraction() {
+    let td = tempfile::tempdir().unwrap();
+    let data_dir = td.path().join("data");
+    let hermes_home = td.path().join(".hermes");
+    let leona_dir = hermes_home.join("profiles").join("leona");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&leona_dir).unwrap();
+    let state_db = leona_dir.join("state.db");
+
+    {
+        let conn = rusqlite::Connection::open(&state_db).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY, source TEXT NOT NULL, model TEXT, parent_session_id TEXT,
+                started_at REAL, title TEXT, cwd TEXT, git_repo_root TEXT,
+                archived INTEGER DEFAULT 0, hidden INTEGER DEFAULT 0
+            );
+            CREATE TABLE messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL,
+                content TEXT, timestamp REAL NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1, compacted INTEGER NOT NULL DEFAULT 0,
+                _compressed_summary INTEGER NOT NULL DEFAULT 0, message_uid TEXT
+            );
+            INSERT INTO sessions (id, source, model, started_at, title, archived, hidden) VALUES
+                ('local-botchat', 'local', 'anthropic/claude-opus-4.6', 1795450000, 'Bot Chat', 0, 1),
+                ('room-hidden', 'bot_room', 'anthropic/claude-opus-4.6', 1795450000, 'Hidden Room', 0, 1),
+                ('local-archived', 'local', 'anthropic/claude-opus-4.6', 1795450000, 'Old Archived', 1, 0);
+            INSERT INTO messages (session_id, role, content, timestamp, active, compacted, _compressed_summary, message_uid) VALUES
+                -- Compacted historical turns (TranscriptView.DISPLAY must include!)
+                ('local-botchat', 'user', 'First historical message before compression', 1795450100, 0, 1, 0, 'uid-1'),
+                ('local-botchat', 'assistant', 'First historical reply before compression', 1795450200, 0, 1, 0, 'uid-2'),
+                -- Rolled-back / edited row (active=0, compacted=0 -> must stay excluded)
+                ('local-botchat', 'assistant', 'Rolled-back abandoned draft', 1795450250, 0, 0, 0, 'uid-rollback'),
+                -- Synthetic compression summary row (_compressed_summary=1 -> must stay excluded)
+                ('local-botchat', 'user', '[Context compressed summary blob]', 1795450300, 1, 0, 1, 'uid-summary'),
+                -- Carried tail duplicate of uid-2 across compression -> must deduplicate!
+                ('local-botchat', 'assistant', 'First historical reply before compression', 1795450200, 1, 0, 0, 'uid-2'),
+                -- Live tail turns (active=1, compacted=0)
+                ('local-botchat', 'user', 'Latest message after compression', 1795450400, 1, 0, 0, 'uid-3'),
+                ('local-botchat', 'assistant', 'Latest reply after compression', 1795450500, 1, 0, 0, 'uid-4'),
+                -- Non-allowlisted source even if hidden=1 -> excluded
+                ('room-hidden', 'user', 'Bot room chatter excluded by default', 1795450600, 1, 0, 0, 'uid-r1'),
+                -- Archived session -> excluded
+                ('local-archived', 'user', 'Archived session excluded', 1795450700, 1, 0, 0, 'uid-a1');
+            "#,
+        )
+        .unwrap();
+    }
+
+    let mut cfg = ChronicleConfig::for_test(data_dir);
+    cfg.hermes_home = hermes_home;
+    cfg.hermes_profiles = vec!["leona".to_string()];
+
+    let turns = extract_hermes_transcripts(&cfg, false, None, None);
+    assert_eq!(
+        turns.len(),
+        4,
+        "expected 2 compacted + 2 live turns: {turns:#?}"
+    );
+    assert!(
+        turns
+            .iter()
+            .all(|t| t.conversation_id == "hermes:leona:local-botchat")
+    );
+    assert!(turns.iter().all(|t| t.thread_title == "Bot Chat"));
+    let contents: Vec<&str> = turns.iter().map(|t| t.content.as_str()).collect();
+    assert_eq!(
+        contents,
+        vec![
+            "First historical message before compression",
+            "First historical reply before compression",
+            "Latest message after compression",
+            "Latest reply after compression",
+        ]
+    );
+    // All IDs must be strictly unique
+    let ids: std::collections::HashSet<&str> = turns.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids.len(), 4);
+}
