@@ -14346,6 +14346,35 @@ query_prefix = "query: "
         "stale ONNX query_prefix leaked into HTTP config:\n{cfg_http_after}"
     );
 
+    // P2-a: Updating URL on legacy `backend = "openai"` (same model) preserves tuned `min_similarity`.
+    fs::write(
+        init_dir.join("config.toml"),
+        r#"[embedder]
+backend = "openai"
+model = "bge-m3"
+http_url = "http://127.0.0.1:11434/v1/embeddings"
+min_similarity = 0.44
+"#,
+    )
+    .unwrap();
+    let _ = run_init_full(
+        &cfg_init,
+        InitOptions {
+            embed_http_url: Some("http://127.0.0.1:8080/v1/embeddings"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let cfg_openai_after = fs::read_to_string(init_dir.join("config.toml")).unwrap();
+    assert!(
+        cfg_openai_after.contains("min_similarity = 0.44"),
+        "updating http_url on backend='openai' must preserve min_similarity:\n{cfg_openai_after}"
+    );
+    assert!(
+        cfg_openai_after.contains("http://127.0.0.1:8080/v1/embeddings"),
+        "http_url should update:\n{cfg_openai_after}"
+    );
+
     // P1-5: Changing vector dims for the SAME model marks stored rows missing & re-embeds them cleanly!
     let td_dims = tempfile::tempdir().unwrap();
     let d_dir = td_dims.path().join("data");

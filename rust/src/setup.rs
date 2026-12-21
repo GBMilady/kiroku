@@ -861,16 +861,28 @@ fn update_existing_config_embedder(
             .and_then(toml::Value::as_str)
             .unwrap_or("")
             .to_string();
-        fn canon<'a>(backend: &str, m: &'a str) -> &'a str {
-            if backend.eq_ignore_ascii_case("onnx") {
+        fn norm_backend(b: &str) -> &str {
+            let trimmed = b.trim();
+            if trimmed.is_empty() {
+                "onnx"
+            } else if trimmed.eq_ignore_ascii_case("openai") {
+                "http"
+            } else {
+                trimmed
+            }
+        }
+        let prev_backend_norm = norm_backend(&prev_backend);
+        let new_backend_norm = norm_backend(backend);
+        fn canon<'a>(backend_norm: &str, m: &'a str) -> &'a str {
+            if backend_norm.eq_ignore_ascii_case("onnx") {
                 lookup_onnx_model(m).map(|s| s.model_id).unwrap_or(m)
             } else {
                 m
             }
         }
-        let model_changed =
-            !canon(&prev_backend, &prev_model).eq_ignore_ascii_case(canon(backend, model));
-        let backend_changed = !prev_backend.eq_ignore_ascii_case(backend);
+        let model_changed = !canon(prev_backend_norm, &prev_model)
+            .eq_ignore_ascii_case(canon(new_backend_norm, model));
+        let backend_changed = !prev_backend_norm.eq_ignore_ascii_case(new_backend_norm);
 
         t.insert("backend".into(), toml::Value::String(backend.to_string()));
         t.insert("model".into(), toml::Value::String(model.to_string()));
