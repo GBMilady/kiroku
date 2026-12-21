@@ -1,0 +1,417 @@
+{
+  "entities": {
+    "invariant.brief_hard_inline_ceiling": {
+      "verifier_symbols": {
+        "rust::src::brief::tests::test_select_anchors_priority_and_chronological_order": {
+          "file": "rust/src/brief.rs",
+          "signature_hash": "e4fe78987ac667cf3d2df4348aaa6c1f2fbd34502c22a7c24a67ac4a34542ab1",
+          "body_hash": "9f16711b8c373890c45df3cf29140b81734a27af4e3451da3d6d49a85ab3ff4f"
+        },
+        "rust::tests::integration_tests::test_two_stage_boot_hard_ceiling_ram_cache_active_sessions_and_core_advisory": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "badf01dd12a35b3b68b4f5fe11e131969b035219ff6d5a6874aa33775de2dd55",
+          "body_hash": "13661fa781d1a5ce112af8d551ea8c94e999e495a1e4d3ba23e92509adf50f57"
+        }
+      }
+    },
+    "invariant.fail_closed_lineage_privacy": {
+      "verifier_symbols": {
+        "rust::tests::integration_tests::test_fact_set_sibling_predicate_echo_and_privacy_isolation": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "90f8e7a548b1a257b4fcf5bb6e89455c8367e2e9437fa5c034d9e4ffb31f3401",
+          "body_hash": "2fe15266b832bd8c11d8ab25928b89cbbb92a390284a078dbf3e2327d28d1af6"
+        },
+        "rust::tests::integration_tests::test_final_v1_1_raw_tail_hiding_and_cross_lineage_full_redaction": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "1b414ae22bced29d7b54189613db0c447f9cf2f95ba3cab16dd8b932d1ec6b12",
+          "body_hash": "4f572ed801cb2afd54fe0b08d2d3ffa00748e05964921327569fea0da59394b4"
+        },
+        "rust::tests::integration_tests::test_multilineage_isolation_pins_causal_graph_and_anti_drift": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "d87dc764840e17d638990240f85b5486cd7eb9e5c6556dc09fff4b220c9f6b3b",
+          "body_hash": "3197090661786b2650c8d2dece59fca34a97e02f1553d0760e2cab3afde5cf57"
+        },
+        "rust::tests::integration_tests::test_reranker_disabled_by_default_and_never_sees_private_items": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "b2cb6e1d48ae42be0c5cb5729153edfd38f5614249492032aeacd62a05749e50",
+          "body_hash": "16fc0cd53705b924904e4713b16151cc9e1d99e763aa2bb35ca2552a5ed00125"
+        },
+        "rust::tests::integration_tests::test_user_boot_slot_fallback_and_read_profile_privacy": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "91b335f8f9ff66786b4a4d5a401e16075a041d6d369022ba7adb4cec0173d940",
+          "body_hash": "ef950316b7dce201f1b1f5c57c830dd1457616843ab97116fc6ca1c677cbe567"
+        }
+      }
+    },
+    "invariant.tamper_evident_chain_and_anchor": {
+      "verifier_symbols": {
+        "rust::tests::integration_tests::test_audit2_p0_p1_anchor_trust_root_downgrade_agent_restore_and_budget": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "91cd86e3fce287e674f70fda4deff9dc48eb362dddbd7c85b95196bd21708e3e",
+          "body_hash": "b64bbcbc86cc8f31c7e749f5ffb70a894a3dba41f6ea2fe904110ea919fc0da1"
+        },
+        "rust::tests::integration_tests::test_audit_p0_p1_hmac_downgrade_laundering_null_mvcc_budget_and_rebuild": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "ae14c745d57802b6046c039537403a7aaacaab9d09ee5eaa5e2938e83f543b19",
+          "body_hash": "119310b4844fd228643e4531c6c0d1a17cc7db92197e1bbab9cf3456c9df497e"
+        },
+        "rust::tests::integration_tests::test_epistemic_integrity_hash_chain_hmac_tamper_and_v1_migration": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "e23e69715a1e4c70a2a95abc3108a6f0b4faecfdd8e6c24157fe4f6fe0080d98",
+          "body_hash": "1251ff5382e6f8e64d6c1fd1cba414fe3430742736d12ad332ac03f03a9d0578"
+        },
+        "rust::tests::integration_tests::test_forensic_snapshots_lying_reseal_suppression_and_3stage_recovery": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "51ae66c2cbc640508a7c518d80b35fb3c13c2ed67281cb4b0efa6e35fe1d2707",
+          "body_hash": "f42f57e40c4aedce9651cae22c1405a19fb75c5e6b2d08fbb38dad9c0082cb55"
+        },
+        "rust::tests::integration_tests::test_mythos_opus_p0_p1_raw_chain_seq_mac_decoy_and_cross_lineage": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "9f5346a304ce208ad927af21c698b7c5372ff27e72855f468c2c06e9c006228e",
+          "body_hash": "4ab68e4928eb03d73b9f57a450ea3fb52128c0b598734155b952fd1aeb177003"
+        }
+      }
+    },
+    "invariant.transactional_consolidation_atomicity": {
+      "verifier_symbols": {
+        "rust::tests::integration_tests::test_transactional_consolidate_rollback_on_duplicate_episode_id": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "8ac6c823085da0f5b0b753a56fa8f35cf0f82ea454b1318e77410ad6d5f64b48",
+          "body_hash": "dbef08ff913b7b223bfdb2df4cc324f79a09bd15b8cbaad126909c09706af9c6"
+        }
+      }
+    },
+    "measure.stage1_brief_bytes": {
+      "verifier_symbols": {
+        "rust::src::brief::tests::test_soft_anchor_cap_header_and_recent_not_suppressed": {
+          "file": "rust/src/brief.rs",
+          "signature_hash": "4d4c109b3e594d16b0c6d6971e13fb63c6eec0b2811fa76bb4b5c2a0b995f1b0",
+          "body_hash": "410cb669730ede13600d9cc3c2dcb0bdd830de71a272f49c5b96bb2f7822afaa"
+        },
+        "rust::tests::integration_tests::test_two_stage_boot_hard_ceiling_ram_cache_active_sessions_and_core_advisory": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "badf01dd12a35b3b68b4f5fe11e131969b035219ff6d5a6874aa33775de2dd55",
+          "body_hash": "13661fa781d1a5ce112af8d551ea8c94e999e495a1e4d3ba23e92509adf50f57"
+        }
+      }
+    },
+    "operation.backup::backup_chronicle": {
+      "signatures": {
+        "rust::src::backup::backup_chronicle": {
+          "file": "rust/src/backup.rs",
+          "signature_hash": "f2637846e568c5faf9802f8576efcdfa78870dec6f23e80b296e344b03e93059"
+        }
+      },
+      "verifier_symbols": {
+        "rust::tests::integration_tests::test_backup_fail_forward_and_verified_restore": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "8106e14587f8b38ff59c8deba07359bf473632862692ac3987df1f7cb38b7f0d",
+          "body_hash": "f2181aaa5de621190fdba68d5ac341a800840ec206f935f2564378ecf6187e20"
+        }
+      }
+    },
+    "operation.backup::restore_chronicle": {
+      "signatures": {
+        "rust::src::backup::restore_chronicle": {
+          "file": "rust/src/backup.rs",
+          "signature_hash": "2feb4564f7b076cf2c869260a87eb8cea464b376e026e0fe56ef975caba21aa9"
+        }
+      },
+      "verifier_symbols": {
+        "rust::tests::integration_tests::test_backup_fail_forward_and_verified_restore": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "8106e14587f8b38ff59c8deba07359bf473632862692ac3987df1f7cb38b7f0d",
+          "body_hash": "f2181aaa5de621190fdba68d5ac341a800840ec206f935f2564378ecf6187e20"
+        }
+      }
+    },
+    "operation.brief::render_boot_two_stage": {
+      "signatures": {
+        "rust::src::brief::render_boot_two_stage": {
+          "file": "rust/src/brief.rs",
+          "signature_hash": "b5e1e6ed0de1986a4c55f211216181d89837347dc1fc5a9d60efc5aff4cd7754"
+        }
+      },
+      "verifier_symbols": {
+        "rust::src::brief::tests::test_soft_anchor_cap_header_and_recent_not_suppressed": {
+          "file": "rust/src/brief.rs",
+          "signature_hash": "4d4c109b3e594d16b0c6d6971e13fb63c6eec0b2811fa76bb4b5c2a0b995f1b0",
+          "body_hash": "410cb669730ede13600d9cc3c2dcb0bdd830de71a272f49c5b96bb2f7822afaa"
+        },
+        "rust::tests::integration_tests::test_two_stage_boot_hard_ceiling_ram_cache_active_sessions_and_core_advisory": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "badf01dd12a35b3b68b4f5fe11e131969b035219ff6d5a6874aa33775de2dd55",
+          "body_hash": "13661fa781d1a5ce112af8d551ea8c94e999e495a1e4d3ba23e92509adf50f57"
+        }
+      }
+    },
+    "operation.daemon::run_watcher_tick": {
+      "signatures": {
+        "rust::src::daemon::run_watcher_tick": {
+          "file": "rust/src/daemon.rs",
+          "signature_hash": "97b038686b847fb6b15718ebefbbe25e25311ae99248af94bdbaff8371dee4d7"
+        }
+      },
+      "verifier_symbols": {
+        "rust::tests::integration_tests::test_watcher_stale_embedding_refresh_and_autonomous_sleep_consolidation": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "5b9d330165c1b68146d605bff37d9fa98763bd2c37ee2de57609809d48c8f753",
+          "body_hash": "a2b7e2a961ea19f3c3dc55d4ad1246c0a0dd7af2fe971f571266041672c0ecb0"
+        }
+      }
+    },
+    "operation.embedder::rerank": {
+      "signatures": {
+        "rust::src::reranker::rerank": {
+          "file": "rust/src/reranker.rs",
+          "signature_hash": "bbd5d83ecfa37a754f7a0d77b3e57d302b70ad6d227987d432410597558c31b4"
+        }
+      },
+      "verifier_symbols": {
+        "rust::tests::integration_tests::test_reranker_disabled_by_default_and_never_sees_private_items": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "b2cb6e1d48ae42be0c5cb5729153edfd38f5614249492032aeacd62a05749e50",
+          "body_hash": "16fc0cd53705b924904e4713b16151cc9e1d99e763aa2bb35ca2552a5ed00125"
+        },
+        "rust::tests::integration_tests::test_reranker_error_or_timeout_falls_back_to_rrf_order": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "430fa01993392d23dcf5e68574fbd6bfcc7d47cb87340624f1299d81fecc2130",
+          "body_hash": "b0ec3406751e798e5be19ab6551492e27643a7b7badbee9dd58420014404ee6b"
+        },
+        "rust::tests::integration_tests::test_reranker_reorders_with_cohere_and_tei_shapes_and_negative_logits": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "eb0d1429155c5f911ff1841a63d3c3b16e3d1315a9b05573099514058d3c5ad9",
+          "body_hash": "20d8d6323ce2cf68021024dc87a2bbf478d1c95b1c7ec235fe48ce04c0406f92"
+        },
+        "rust::tests::integration_tests::test_reranker_retries_too_large_input_with_halved_documents": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "aca0e55fed0538d4e31510867a4dd7dfc30bef00cb41018923144b0214a8be78",
+          "body_hash": "df9603d188439be96cafa2d7dd0b7338f1c2810737cefd0304463f8fc0c09a95"
+        }
+      }
+    },
+    "operation.extractor::extract_all_harnesses": {
+      "signatures": {
+        "rust::src::extractor::extract_all_harnesses": {
+          "file": "rust/src/extractor.rs",
+          "signature_hash": "d3f17b47a284a38753d7b913873e5c25846cd765082b60c0dfb7be7e6bfe1558"
+        }
+      },
+      "verifier_symbols": {
+        "rust::tests::integration_tests::test_codex_rollout_input_output_text_turn_context_model_and_injected_context": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "57fcb6bc5827099c7dc9d2a3ed1ac418d942ab0d45540a91d1468cf5f0471771",
+          "body_hash": "973ebe1449c92d1d1d7cf15e30b106854dc09f3558136a6f9e98952dd52dae60"
+        },
+        "rust::tests::integration_tests::test_hermes_hidden_bot_chat_and_compacted_history_extraction": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "843072c8160bb252970f6bb3a12863c0a5dd039508dc609884ac9af36650f2ac",
+          "body_hash": "82abd74adc04578fe281ab52c91c156c0454b668be39a5d5c1769a7ef1ff8766"
+        },
+        "rust::tests::integration_tests::test_hermes_state_db_extraction_sources_subagents_and_incremental": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "0aa582a9ce035d8f3eb040f6d1319e9e01f5b4cbdd752b98123ab51eeac16cf0",
+          "body_hash": "dbf2627788ea5b990c2202c49903a409d21b5470c51059f06383ab9e4a9ff26d"
+        },
+        "rust::tests::integration_tests::test_pi_omp_t3_statev2_extra_dirs_and_native_sleep_dry_run": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "c665df90b2c7cf81e92438f60e07e7a218e17f9944d8f01b625e120b9a7deae7",
+          "body_hash": "b7dfd61c1ef4e13bdd473638d2e9c1f0554e975b7a8c489f85f4525b407af16e"
+        }
+      }
+    },
+    "operation.integrity::acknowledge_integrity": {
+      "signatures": {
+        "rust::src::integrity::acknowledge_integrity": {
+          "file": "rust/src/integrity.rs",
+          "signature_hash": "80ea84a1316cc5692333f1666e2c985d3224545dd1af526bfb889dad2a7aca63"
+        }
+      },
+      "verifier_symbols": {
+        "rust::tests::integration_tests::test_forensic_snapshots_lying_reseal_suppression_and_3stage_recovery": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "51ae66c2cbc640508a7c518d80b35fb3c13c2ed67281cb4b0efa6e35fe1d2707",
+          "body_hash": "f42f57e40c4aedce9651cae22c1405a19fb75c5e6b2d08fbb38dad9c0082cb55"
+        }
+      }
+    },
+    "operation.integrity::seal_episode": {
+      "signatures": {
+        "rust::src::integrity::seal_episode_by_id": {
+          "file": "rust/src/integrity.rs",
+          "signature_hash": "5b6ff8869d6174234bc87e3e32ab28ebf0becb41be8817ad4a8a79c9321f9428"
+        }
+      },
+      "verifier_symbols": {
+        "rust::tests::integration_tests::test_epistemic_integrity_hash_chain_hmac_tamper_and_v1_migration": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "e23e69715a1e4c70a2a95abc3108a6f0b4faecfdd8e6c24157fe4f6fe0080d98",
+          "body_hash": "1251ff5382e6f8e64d6c1fd1cba414fe3430742736d12ad332ac03f03a9d0578"
+        }
+      }
+    },
+    "operation.integrity::verify_integrity": {
+      "signatures": {
+        "rust::src::integrity::verify_integrity": {
+          "file": "rust/src/integrity.rs",
+          "signature_hash": "82eb0d45a93054a81823515f861a8d3e17c80dd88ca3d2942674bb66e4252853"
+        }
+      },
+      "verifier_symbols": {
+        "rust::tests::integration_tests::test_audit_p0_p1_hmac_downgrade_laundering_null_mvcc_budget_and_rebuild": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "ae14c745d57802b6046c039537403a7aaacaab9d09ee5eaa5e2938e83f543b19",
+          "body_hash": "119310b4844fd228643e4531c6c0d1a17cc7db92197e1bbab9cf3456c9df497e"
+        },
+        "rust::tests::integration_tests::test_epistemic_integrity_hash_chain_hmac_tamper_and_v1_migration": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "e23e69715a1e4c70a2a95abc3108a6f0b4faecfdd8e6c24157fe4f6fe0080d98",
+          "body_hash": "1251ff5382e6f8e64d6c1fd1cba414fe3430742736d12ad332ac03f03a9d0578"
+        }
+      }
+    },
+    "operation.mcp_server::handle_http_connection": {
+      "signatures": {
+        "rust::src::http_mcp::handle_http_connection": {
+          "file": "rust/src/http_mcp.rs",
+          "signature_hash": "518edb1f36481ece19e01f96a7bfb2741f313db7fa049226d3a1ce4926608beb"
+        }
+      },
+      "verifier_symbols": {
+        "rust::tests::integration_tests::test_ghsa_q9hq_2r25_5h2x_security_hardening": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "1d60d1c1d8c796b35c4bf87f7bbf99bdf65f30e22c61ca79f351ab5e07d2977c",
+          "body_hash": "7c905e2f9b5054c40b26e320ea2dd44276fe4f23bbf676ce52fe65ec12032dc7"
+        },
+        "rust::tests::integration_tests::test_streamable_http_mcp_transport_auth_security_and_bridge": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "96b13e87a44cd7efb3e18b7fa2fa8931350956286209fa6f1c6c7dde32d45955",
+          "body_hash": "ca42e47df38e6335590ca0ade213db768ae120bb26576cbc651d6024b8f7a723"
+        }
+      }
+    },
+    "operation.mcp_server::handle_jsonrpc_message": {
+      "signatures": {
+        "rust::src::mcp::handle_jsonrpc_message": {
+          "file": "rust/src/mcp.rs",
+          "signature_hash": "de0f4c80c93bd6b219778765702049c2ce77b9b68ba2258f41329b92dfcc5080"
+        }
+      },
+      "verifier_symbols": {
+        "rust::tests::integration_tests::test_bitemporal_facts_raw_neighbor_cap_and_mcp_jsonrpc": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "0788d9a7cd568af093b58b55cda51c24a55f81d82fce4317afa8afa5a44b45a2",
+          "body_hash": "ab4b76f2f90c61d717dbdf0ad7333cd9ec517dd66081786b72f5f1cb41ac036a"
+        },
+        "rust::tests::integration_tests::test_input_validation_and_output_parity": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "b2a377ad49d5245a644eeb674ca45a33eb40f61a447534c6fb9024ca6b6277a4",
+          "body_hash": "37ab874e3d12218bc9f88c840c95527cb8142beec83c652bff66a306c566f8fc"
+        }
+      }
+    },
+    "operation.release_gate::run_blackbox_e2e": {
+      "signatures": {
+        "scripts::e2e_release_gate::run_blackbox_e2e": {
+          "file": "scripts/e2e_release_gate.py",
+          "signature_hash": "f67706db7070838d541d83b93affde7612494b713a2b88c4f2796ab6c93ded1b"
+        }
+      }
+    },
+    "operation.storage::boot": {
+      "signatures": {
+        "rust::src::storage::ChronicleStore::boot": {
+          "file": "rust/src/storage.rs",
+          "signature_hash": "896798efdd5f1cfe82d413c9bfa5adf8a0095a728419a2a864edc3a263344ee1"
+        }
+      },
+      "verifier_symbols": {
+        "rust::tests::integration_tests::test_two_stage_boot_hard_ceiling_ram_cache_active_sessions_and_core_advisory": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "badf01dd12a35b3b68b4f5fe11e131969b035219ff6d5a6874aa33775de2dd55",
+          "body_hash": "13661fa781d1a5ce112af8d551ea8c94e999e495a1e4d3ba23e92509adf50f57"
+        },
+        "rust::tests::integration_tests::test_user_boot_slot_fallback_and_read_profile_privacy": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "91b335f8f9ff66786b4a4d5a401e16075a041d6d369022ba7adb4cec0173d940",
+          "body_hash": "ef950316b7dce201f1b1f5c57c830dd1457616843ab97116fc6ca1c677cbe567"
+        }
+      }
+    },
+    "operation.storage::consolidate_chapter": {
+      "signatures": {
+        "rust::src::storage::ChronicleStore::consolidate_chapter": {
+          "file": "rust/src/storage.rs",
+          "signature_hash": "d29fad11ebb6a60f512e670973b01ac433780a2fcffdf9e319e9bd562eb5e7b6"
+        }
+      },
+      "verifier_symbols": {
+        "rust::tests::integration_tests::test_transactional_consolidate_rollback_on_duplicate_episode_id": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "8ac6c823085da0f5b0b753a56fa8f35cf0f82ea454b1318e77410ad6d5f64b48",
+          "body_hash": "dbef08ff913b7b223bfdb2df4cc324f79a09bd15b8cbaad126909c09706af9c6"
+        }
+      }
+    },
+    "operation.storage::fact_set": {
+      "signatures": {
+        "rust::src::storage::ChronicleStore::fact_set": {
+          "file": "rust/src/storage.rs",
+          "signature_hash": "5bf1f57f48a1dc91711841eb45be35428b748309da833377bf7a2fe96676c3e9"
+        }
+      },
+      "verifier_symbols": {
+        "rust::tests::integration_tests::test_bitemporal_facts_raw_neighbor_cap_and_mcp_jsonrpc": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "0788d9a7cd568af093b58b55cda51c24a55f81d82fce4317afa8afa5a44b45a2",
+          "body_hash": "ab4b76f2f90c61d717dbdf0ad7333cd9ec517dd66081786b72f5f1cb41ac036a"
+        },
+        "rust::tests::integration_tests::test_fact_set_vector_collision_hint_privacy_and_no_embedder_fallback": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "9733255713d1022981902a513424ea31d11600d48532672268d4d58c624d03c3",
+          "body_hash": "3ccb49596d62b9e5d9f015a8438aee516a1bc9b16cfc48dd56ce97811053e723"
+        }
+      }
+    },
+    "operation.storage::record_episode": {
+      "signatures": {
+        "rust::src::storage::ChronicleStore::record_episode": {
+          "file": "rust/src/storage.rs",
+          "signature_hash": "c80df7659e94eb0cb2ca51dcb09fe6f1b6c775c10be15207cc9228b3cb144fdd"
+        }
+      },
+      "verifier_symbols": {
+        "rust::tests::integration_tests::test_multilineage_isolation_pins_causal_graph_and_anti_drift": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "d87dc764840e17d638990240f85b5486cd7eb9e5c6556dc09fff4b220c9f6b3b",
+          "body_hash": "3197090661786b2650c8d2dece59fca34a97e02f1553d0760e2cab3afde5cf57"
+        }
+      }
+    },
+    "operation.storage::search": {
+      "signatures": {
+        "rust::src::storage::ChronicleStore::search": {
+          "file": "rust/src/storage.rs",
+          "signature_hash": "a6d58d167f189e79f09e93a5e5f4b369c246bb3b8ba37dcac2b6ca1b489384bc"
+        }
+      },
+      "verifier_symbols": {
+        "rust::tests::integration_tests::test_chunk_text_windows_and_semantic_search_beyond_first_chunk": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "c4903171c6307c857ccea48f61c2872dc763388a3705199d6033c65120a27cb6",
+          "body_hash": "332302011ac8fecc90c6894a16e0fdc5836596990c377c8b8e9ac253f298ddc2"
+        },
+        "rust::tests::integration_tests::test_kiroku_v1_degraded_fts_2hop_causal_previous_pinned_and_setup": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "67604b6d94ebf973222a0fdc468edd5cd4e748ba6e8c1c5d9b9b9a5091ee8948",
+          "body_hash": "732aec6b54f82a6687cff549adb69bb80541e6a29ee6dbf5b2dee343cf070587"
+        },
+        "rust::tests::integration_tests::test_onnx_checksum_pin_mismatch_degrades_to_fts_only": {
+          "file": "rust/tests/integration_tests.rs",
+          "signature_hash": "32132c721fab1afad571674ea49250eef7ff130d7ec4c68f11eac2f26fe8dc63",
+          "body_hash": "0d3e875253b07f897ded042d72262df3866b8f7617cc309376defc4c0ec939a2"
+        }
+      }
+    }
+  }
+}
