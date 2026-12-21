@@ -5,7 +5,7 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ---
 
-## [Unreleased]
+## [1.4.1] — 2026-12-20
 
 ### Performance
 - **Cross-platform CPU ONNX bulk backfill optimization (`+60%` / `1.60×` on Apple Silicon; full Linux & Windows hybrid/SMT/cgroup parity; `embedder.rs`, `storage.rs`, `config.rs`, `setup.rs`, `main.rs`):**

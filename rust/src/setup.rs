@@ -1663,7 +1663,7 @@ pub fn run_init_full(config: &ChronicleConfig, opts: InitOptions<'_>) -> Result<
 
 /// Concise capability rundown for the current binary release (surfaced in `kiroku doctor`
 /// and once per lineage in `[UPGRADED: ...]` on the first `kiroku_boot` after an upgrade).
-pub const RELEASE_HIGHLIGHTS: &str = "Curated SHA-256-pinned ONNX catalog (bge-base default, Arctic v2 MRL 256D multilingual) & hardware probe + 4x-compact int8 RAM vector cache & boot/search perf + native in-daemon 3-2-1 backup scheduler + 6/9 hermetic sleep lockdown & tool_policy tiers";
+pub const RELEASE_HIGHLIGHTS: &str = "Cross-platform +60% CPU ONNX backfill (P-core/SMT/nested-cgroup & Win32 hardware probes, dynamic token-budget batching, multi-session pool, 128-chunk RSS cap) + single-flight .embed_missing.lock & bounded SQL LIMIT watcher + cross-process Windows BackupRunLock";
 
 /// Fast (~50 ms) health check across SQLite integrity, FTS/embedding coverage, ONNX assets,
 /// live daemon state, socket permissions, and backup freshness.
