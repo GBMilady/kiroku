@@ -93,6 +93,7 @@
     facts: [],
     ops: null,
     selectedHarnessSlug: null,
+    wizardAgent: 'neon',
     configOriginal: null,
     configDraft: null,
     settingsSection: 'general',
@@ -756,6 +757,7 @@
 
   // ---- VIEW SWITCHER WITH LASER SCAN-WIPE ----
   function switchView(viewName) {
+    closeActiveDropdown();
     state.view = viewName;
     const meta = VIEW_META[viewName];
     $('hero-heading').textContent = meta.title;
@@ -1457,7 +1459,7 @@
   function updateWizardPreview() {
     if (!state.ops) return;
     const h = state.ops.harnesses.find((x) => x.slug === state.selectedHarnessSlug);
-    const ag = $('wiz-agent').value;
+    const ag = state.wizardAgent || 'neon';
     const budget = Number($('wiz-budget').value);
     $('wiz-budget-val').textContent = `${fmtNum(budget)} B`;
     if (!h) return;
@@ -1504,6 +1506,160 @@
     renderSettingsDiff();
   }
 
+  // ---- CUSTOM ZERO-RADIUS TACTICAL DROPDOWN (NO NATIVE OS POPUP!) ----
+  let activeDropdownCloser = null;
+  function closeActiveDropdown() {
+    if (activeDropdownCloser) {
+      const fn = activeDropdownCloser;
+      activeDropdownCloser = null;
+      fn();
+    }
+  }
+
+  function makeSelect(options, currentVal, onChange) {
+    let val = currentVal;
+    const wrap = el('div', 'cselect');
+    const trigger = el('button', 'cselect-trigger');
+    trigger.type = 'button';
+    trigger.setAttribute('aria-haspopup', 'listbox');
+    trigger.setAttribute('aria-expanded', 'false');
+
+    const valWrap = el('span', 'cselect-val');
+    const caret = el('span', 'cselect-caret');
+    caret.innerHTML = '<svg viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square"><polyline points="2 4 6 8 10 4"/></svg>';
+    trigger.append(valWrap, caret);
+    wrap.appendChild(trigger);
+
+    const renderTrigger = () => {
+      clear(valWrap);
+      const cur = options.find((o) => o.value === val) || options[0];
+      if (!cur) return;
+      if (cur.color) {
+        const dot = el('span', 'cselect-dot');
+        dot.style.background = cur.color;
+        dot.style.boxShadow = `0 0 8px ${cur.color}`;
+        valWrap.appendChild(dot);
+      }
+      valWrap.appendChild(el('span', '', cur.label));
+      if (cur.sub) valWrap.appendChild(el('span', 'cselect-sub', cur.sub));
+    };
+    renderTrigger();
+
+    let menu = null;
+    let focusIdx = Math.max(0, options.findIndex((o) => o.value === val));
+
+    const close = () => {
+      if (menu) { menu.remove(); menu = null; }
+      wrap.classList.remove('open');
+      trigger.setAttribute('aria-expanded', 'false');
+      if (activeDropdownCloser === close) activeDropdownCloser = null;
+    };
+
+    const choose = (nextVal) => {
+      val = nextVal;
+      renderTrigger();
+      close();
+      onChange(nextVal);
+      trigger.focus();
+    };
+
+    const open = () => {
+      if (menu) { close(); return; }
+      closeActiveDropdown();
+      wrap.classList.add('open');
+      trigger.setAttribute('aria-expanded', 'true');
+      focusIdx = Math.max(0, options.findIndex((o) => o.value === val));
+
+      menu = el('div', 'cselect-menu');
+      menu.setAttribute('role', 'listbox');
+      const r = trigger.getBoundingClientRect();
+      menu.style.minWidth = `${Math.max(160, Math.round(r.width))}px`;
+      menu.style.left = `${Math.round(r.left)}px`;
+      const estH = Math.min(272, options.length * 36 + 4);
+      const openUp = r.bottom + estH + 12 > window.innerHeight && r.top > estH + 12;
+      menu.style.top = openUp ? `${Math.round(r.top - estH - 4)}px` : `${Math.round(r.bottom + 3)}px`;
+
+      const optEls = options.map((opt, idx) => {
+        const btn = el('button', 'cselect-opt' + (opt.value === val ? ' active' : '') + (idx === focusIdx ? ' focused' : ''));
+        btn.type = 'button';
+        btn.setAttribute('role', 'option');
+        const left = el('span', 'cselect-opt-left');
+        if (opt.color) {
+          const dot = el('span', 'cselect-dot');
+          dot.style.background = opt.color;
+          dot.style.boxShadow = `0 0 8px ${opt.color}`;
+          left.appendChild(dot);
+        }
+        left.appendChild(el('span', '', opt.label));
+        if (opt.sub) left.appendChild(el('span', 'cselect-sub', opt.sub));
+        const chk = el('span', 'cselect-check', '▪');
+        btn.append(left, chk);
+        btn.addEventListener('mouseenter', () => {
+          focusIdx = idx;
+          optEls.forEach((b, i) => b.classList.toggle('focused', i === focusIdx));
+        });
+        btn.addEventListener('click', (e) => { e.stopPropagation(); choose(opt.value); });
+        menu.appendChild(btn);
+        return btn;
+      });
+      document.body.appendChild(menu);
+      activeDropdownCloser = close;
+    };
+
+    trigger.addEventListener('click', (e) => { e.stopPropagation(); open(); });
+    trigger.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (!menu) { open(); return; }
+        focusIdx = (focusIdx + (e.key === 'ArrowDown' ? 1 : -1) + options.length) % options.length;
+        Array.from(menu.children).forEach((b, i) => b.classList.toggle('focused', i === focusIdx));
+        if (menu.children[focusIdx]) menu.children[focusIdx].scrollIntoView({ block: 'nearest' });
+      } else if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        if (!menu) open();
+        else if (options[focusIdx]) choose(options[focusIdx].value);
+      } else if (e.key === 'Escape' && menu) {
+        e.preventDefault();
+        close();
+      }
+    });
+
+    return wrap;
+  }
+
+  function mountWizardAgentSelect() {
+    const mount = $('wiz-agent');
+    if (!mount) return;
+    clear(mount);
+    const knownSubs = {
+      neon: 'Neon-chan',
+      opus: 'Opus',
+      mythos: 'Mythos-chan',
+      grok: 'Grok',
+      savant: 'SubQ Savant',
+      astra: 'Sol / Astra',
+      qwen: 'Qwen',
+      leona: 'Leona',
+      default: 'Fallback',
+    };
+    const seen = new Set();
+    const opts = [];
+    const pushAgent = (id) => {
+      const k = (id || '').toLowerCase();
+      if (!k || k === 'group' || k === 'user' || k === 'raw_index' || seen.has(k)) return;
+      seen.add(k);
+      opts.push({ value: k, label: k, sub: knownSubs[k] || '', color: k === 'default' ? '#8a98b0' : colorFor(k) });
+    };
+    if (state.overview && Array.isArray(state.overview.lineages)) {
+      state.overview.lineages.forEach((l) => pushAgent(l.agent_id));
+    }
+    ['neon', 'opus', 'mythos', 'grok', 'savant', 'astra', 'default'].forEach(pushAgent);
+    mount.appendChild(makeSelect(opts, state.wizardAgent, (nextVal) => {
+      state.wizardAgent = nextVal;
+      updateWizardPreview();
+    }));
+  }
+
   function makeStepper(val, { min = 0, max = 999999, step = 1, unit = '' }, onChange) {
     const wrap = el('div', 'tact-stepper');
     const dec = el('button', 'step-btn', '−'); dec.type = 'button';
@@ -1543,6 +1699,7 @@
   }
 
   function renderSettingsPanel() {
+    closeActiveDropdown();
     const d = state.configDraft;
     if (!d) return;
     const host = $('settings-main');
@@ -1585,9 +1742,15 @@
 
       const g2 = el('div', 'cfg-group');
       g2.appendChild(el('div', 'cfg-group-title', 'EMBEDDER & VECTOR CACHE'));
-      const selQ = el('select', 'tact-select');
-      ['auto', 'f32', 'int8'].forEach((opt) => { const o = el('option', '', opt); o.value = opt; o.selected = d.vector_cache_quant === opt; selQ.appendChild(o); });
-      selQ.addEventListener('change', (e) => { d.vector_cache_quant = e.target.value; renderSettingsDiff(); });
+      const selQ = makeSelect(
+        [
+          { value: 'auto', label: 'AUTO', sub: 'int8 > 50k' },
+          { value: 'f32', label: 'F32', sub: 'Full precision' },
+          { value: 'int8', label: 'INT8', sub: '4× compact' },
+        ],
+        d.vector_cache_quant,
+        (nextVal) => { d.vector_cache_quant = nextVal; renderSettingsDiff(); }
+      );
       g2.appendChild(makeRow('In-RAM Vector Cache Quantization', '`auto` switches to 4×-compact int8 above 50,000 chunks.', selQ));
       g2.appendChild(makeRow('Active Embedding Model', `${d.embedder_backend.toUpperCase()} backend`, el('span', 'tag-chip', d.embedder_model)));
       g2.appendChild(makeRow('Cross-Encoder Reranker (`[reranker]`)', d.reranker_url || 'No HTTP reranker URL configured', makeToggle(d.reranker_enabled, (v) => { d.reranker_enabled = v; })));
@@ -1742,8 +1905,10 @@
   }
 
   function toggleTheme() {
+    closeActiveDropdown();
     state.theme = state.theme === 'dark' ? 'light' : 'dark';
     document.documentElement.setAttribute('data-theme', state.theme);
+    mountWizardAgentSelect();
     if (state.overview) {
       renderLineageBars(state.overview.lineages);
       renderHatchBar(state.overview.lineages);
@@ -1800,6 +1965,7 @@
     $('tray-popover').classList.toggle('hidden');
   });
   document.addEventListener('click', (e) => {
+    closeActiveDropdown();
     const pop = $('tray-popover');
     if (!pop.classList.contains('hidden') && !pop.contains(e.target) && e.target !== $('btn-tray')) {
       pop.classList.add('hidden');
@@ -1821,7 +1987,6 @@
     else if (e.key === 'Enter') { const first = $('cmdk-list').firstChild; if (first) first.click(); }
   });
 
-  $('wiz-agent').addEventListener('change', updateWizardPreview);
   $('wiz-budget').addEventListener('input', updateWizardPreview);
   $('btn-cli-path').addEventListener('click', () => showToast('DEMO: WOULD SYMLINK /usr/local/bin/kiroku → Kiroku.app/Contents/MacOS/kiroku'));
   $('btn-reset-cfg').addEventListener('click', () => {
@@ -1851,7 +2016,7 @@
     }
     const inInput = document.activeElement && ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName);
     if (e.key === '/' && !inInput) { e.preventDefault(); $('search-input').focus(); $('search-input').select(); return; }
-    if (e.key === 'Escape') { closeCmdk(); $('tray-popover').classList.add('hidden'); if (inInput) document.activeElement.blur(); return; }
+    if (e.key === 'Escape') { closeActiveDropdown(); closeCmdk(); $('tray-popover').classList.add('hidden'); if (inInput) document.activeElement.blur(); return; }
     if (inInput) return;
     if (e.key === '1') switchView('chronicle');
     else if (e.key === '2') switchView('graph');
@@ -1871,6 +2036,7 @@
   });
 
   window.addEventListener('resize', () => {
+    closeActiveDropdown();
     if (state.view === 'graph' && !state.graph3dMode && state.graph) renderCausalGraph2D();
   });
 
@@ -1878,6 +2044,7 @@
     wireGraphControls();
     tickAnimations();
     await loadOverview();
+    mountWizardAgentSelect();
     await loadFeed();
     state.bootElapsedMs = Math.round(performance.now() - state.t0);
   })();
