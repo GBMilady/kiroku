@@ -186,6 +186,7 @@ CREATE TABLE IF NOT EXISTS episodes (
     reconstructed INTEGER NOT NULL DEFAULT 0,
     archived INTEGER NOT NULL DEFAULT 0,
     pinned INTEGER NOT NULL DEFAULT 0,
+    discreet INTEGER NOT NULL DEFAULT 0,
     thread_id TEXT,
     tags_json TEXT NOT NULL DEFAULT '[]',
     people_json TEXT NOT NULL DEFAULT '[]',
@@ -1488,6 +1489,7 @@ impl ChronicleStore {
             ("reconstructed", "INTEGER NOT NULL DEFAULT 0"),
             ("archived", "INTEGER NOT NULL DEFAULT 0"),
             ("pinned", "INTEGER NOT NULL DEFAULT 0"),
+            ("discreet", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             if !ep_cols.contains(col) {
                 conn.execute(&format!("ALTER TABLE episodes ADD COLUMN {col} {ddl}"), [])?;
@@ -2385,6 +2387,7 @@ impl ChronicleStore {
             reconstructed: r.get::<_, i64>("reconstructed")? != 0,
             archived: r.get::<_, i64>("archived")? != 0,
             pinned: r.get::<_, i64>("pinned").unwrap_or(0) != 0,
+            discreet: r.get::<_, i64>("discreet").unwrap_or(0) != 0,
             thread_id: r.get("thread_id")?,
             tags: serde_json::from_str(&tags_s).unwrap_or_default(),
             people: serde_json::from_str(&people_s).unwrap_or_default(),
@@ -2415,6 +2418,7 @@ impl ChronicleStore {
             format!("reconstructed: {}", ep.reconstructed),
             format!("archived: {}", ep.archived),
             format!("pinned: {}", ep.pinned),
+            format!("discreet: {}", ep.discreet),
             format!("occurred_at: {}", ep.occurred_at),
             format!("local_date: {}", ep.local_date),
             format!("thread_id: {}", ep.thread_id.as_deref().unwrap_or("")),
@@ -2521,6 +2525,7 @@ impl ChronicleStore {
             reconstructed: opts.reconstructed,
             archived: false,
             pinned: opts.pinned,
+            discreet: false,
             thread_id: opts
                 .thread_id
                 .map(|s| s.trim().to_string())
@@ -4878,6 +4883,19 @@ impl ChronicleStore {
                 ),
             }));
         }
+
+        let harness_outdated = crate::setup::harness_sync_outdated_count(&self.config);
+        if harness_outdated > 0 {
+            nudges.push(json!({
+                "kind": "harness_sync_outdated",
+                "tag": "HARNESS SYNC",
+                "outdated_count": harness_outdated,
+                "message": format!(
+                    "{harness_outdated} installed harness file(s) behind v{} — run 'kiroku sync-harnesses --apply' (customized skills are preserved)",
+                    env!("CARGO_PKG_VERSION")
+                ),
+            }));
+        }
         nudges
     }
 
@@ -5018,7 +5036,7 @@ impl ChronicleStore {
         )?;
 
         let mut other_stmt = conn.prepare(
-            "SELECT * FROM episodes WHERE author_agent != ?1 AND visibility = 'group' AND archived = 0 ORDER BY occurred_at DESC, id DESC LIMIT ?2",
+            "SELECT * FROM episodes WHERE author_agent != ?1 AND visibility = 'group' AND archived = 0 AND COALESCE(discreet, 0) = 0 ORDER BY occurred_at DESC, id DESC LIMIT ?2",
         )?;
         let mut other_eps: Vec<Episode> = other_stmt
             .query_map(params![caller, recent_group_episodes as i64], |r| {
@@ -6490,6 +6508,13 @@ impl ChronicleStore {
                 md.insert("mood".into(), json!(ep.mood));
                 md.insert("thread_id".into(), json!(ep.thread_id));
                 md.insert("pinned".into(), json!(ep.pinned));
+                md.insert("discreet".into(), json!(ep.discreet));
+                if ep.discreet && ep.author_agent != caller {
+                    md.insert(
+                        "discretion_note".into(),
+                        json!(crate::models::DISCREET_COURTESY_NOTE),
+                    );
+                }
                 Ok(Some(SearchHit {
                     item_type: "episode".into(),
                     item_id: ep.id,
@@ -6792,6 +6817,16 @@ impl ChronicleStore {
                     "linked_facts": linked_facts,
                     "amendment_history": amend_hist,
                 });
+                if ep.discreet
+                    && perspective_for(&ep.author_agent, &caller) == "other"
+                    && let Some(obj) = res.as_object_mut()
+                {
+                    obj.insert("discreet".into(), Value::Bool(true));
+                    obj.insert(
+                        "discretion_note".into(),
+                        Value::String(crate::models::DISCREET_COURTESY_NOTE.to_string()),
+                    );
+                }
                 if let Some(w) = int_warn
                     && let Some(obj) = res.as_object_mut()
                 {
@@ -7377,10 +7412,36 @@ impl ChronicleStore {
     }
 
     pub fn amend_item(&self, item_type: &str, item_id: &str, opts: AmendOpts<'_>) -> Result<Value> {
+        self.amend_item_with_privacy(item_type, item_id, opts, None, None)
+    }
+
+    pub fn amend_item_with_privacy(
+        &self,
+        item_type: &str,
+        item_id: &str,
+        opts: AmendOpts<'_>,
+        visibility: Option<&str>,
+        discreet: Option<bool>,
+    ) -> Result<Value> {
         let kind = item_type.trim().to_lowercase();
         if kind != "episode" && kind != "chapter" {
             return Err(anyhow!("item_type must be 'episode' or 'chapter'"));
         }
+        if kind == "chapter" && (visibility.is_some() || discreet.is_some()) {
+            return Err(anyhow!(
+                "visibility and discreet amendments only apply to episodes"
+            ));
+        }
+        let normalized_vis = match visibility.map(|v| v.trim().to_ascii_lowercase()) {
+            None => None,
+            Some(v) if v.is_empty() => None,
+            Some(v) if v == "group" || v == "private" => Some(v),
+            Some(other) => {
+                return Err(anyhow!(
+                    "visibility must be 'group' or 'private' (got '{other}')"
+                ));
+            }
+        };
         if opts.title.is_none()
             && opts.body.is_none()
             && opts.tags.is_none()
@@ -7388,9 +7449,11 @@ impl ChronicleStore {
             && opts.caused_by.is_none()
             && opts.linked_to.is_none()
             && opts.archive.is_none()
+            && normalized_vis.is_none()
+            && discreet.is_none()
         {
             return Err(anyhow!(
-                "At least one of title, body, tags, pinned, caused_by, linked_to, or archive must be provided"
+                "At least one of title, body, tags, pinned, caused_by, linked_to, archive, visibility, or discreet must be provided"
             ));
         }
         if let Some(t) = opts.title {
@@ -7463,10 +7526,39 @@ impl ChronicleStore {
                 if let Some(p) = opts.pinned {
                     ep.pinned = p;
                 }
+                let mut privacy_notes: Vec<String> = Vec::new();
+                if let Some(ref target_vis) = normalized_vis {
+                    if target_vis == "private" && ep.visibility == "group" {
+                        return Err(anyhow!(
+                            "Cannot retract an already-group episode to visibility='private' (shared history is append-only; use discreet=true to flag that you wish this had been private and ask siblings to treat it with discretion)"
+                        ));
+                    }
+                    if target_vis == "group" && ep.visibility == "private" {
+                        ep.visibility = "group".to_string();
+                        privacy_notes.push("visibility: private -> group".to_string());
+                    }
+                }
+                if let Some(d) = discreet {
+                    if d && ep.visibility == "private" {
+                        return Err(anyhow!(
+                            "Episode is already visibility='private' (strictly self-only); discreet=true is for visibility='group' episodes"
+                        ));
+                    }
+                    if ep.discreet != d {
+                        ep.discreet = d;
+                        privacy_notes.push(format!("discreet: {d}"));
+                    }
+                }
+                let effective_reason = if opts.reason.trim().is_empty() && !privacy_notes.is_empty()
+                {
+                    privacy_notes.join("; ")
+                } else {
+                    opts.reason.trim().to_string()
+                };
 
                 tx.execute(
                     "INSERT INTO amendment_history(item_type, item_id, author_agent, previous_title, previous_body, previous_tags_json, previous_pinned, reason, amended_at) VALUES ('episode', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    params![ep.id, caller, prev_title, prev_body, prev_tags_json, prev_pinned, opts.reason.trim(), now],
+                    params![ep.id, caller, prev_title, prev_body, prev_tags_json, prev_pinned, effective_reason, now],
                 )?;
                 let amend_id = tx.last_insert_rowid();
                 crate::integrity::seal_amendment_by_id(
@@ -7477,13 +7569,15 @@ impl ChronicleStore {
                     &now,
                 )?;
                 tx.execute(
-                    "UPDATE episodes SET title = ?1, narrative = ?2, tags_json = ?3, archived = ?4, pinned = ?5 WHERE id = ?6",
+                    "UPDATE episodes SET title = ?1, narrative = ?2, tags_json = ?3, archived = ?4, pinned = ?5, visibility = ?6, discreet = ?7 WHERE id = ?8",
                     params![
                         ep.title,
                         ep.narrative,
                         serde_json::to_string(&ep.tags)?,
                         if ep.archived { 1i64 } else { 0i64 },
                         if ep.pinned { 1i64 } else { 0i64 },
+                        ep.visibility,
+                        if ep.discreet { 1i64 } else { 0i64 },
                         ep.id,
                     ],
                 )?;

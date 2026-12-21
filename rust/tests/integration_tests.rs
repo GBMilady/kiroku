@@ -15014,3 +15014,378 @@ fn test_hermes_hidden_bot_chat_and_compacted_history_extraction() {
     let ids: std::collections::HashSet<&str> = turns.iter().map(|t| t.id.as_str()).collect();
     assert_eq!(ids.len(), 4);
 }
+
+#[test]
+fn test_amend_visibility_promotion_and_discreet_courtesy_flag() {
+    let td = tempfile::tempdir().unwrap();
+    let (cfg, store) = make_store(td.path().join("privacy_discreet"));
+
+    // 1. Record a private episode as `qwen` + a normal public episode as `qwen`
+    let priv_ep = store
+        .record_episode(
+            "Secret Heatsink Diary",
+            "Private reflection recorded strictly for qwen.",
+            RecordEpisodeOpts {
+                author_agent: Some("qwen"),
+                visibility: "private",
+                category: "relational",
+                ..RecordEpisodeOpts::default()
+            },
+        )
+        .unwrap();
+    let normal_ep = store
+        .record_episode(
+            "Metal Kernel Tuning",
+            "Regular group engineering milestone.",
+            RecordEpisodeOpts {
+                author_agent: Some("qwen"),
+                visibility: "group",
+                category: "engineering",
+                ..RecordEpisodeOpts::default()
+            },
+        )
+        .unwrap();
+
+    // Sibling `neon` cannot read or search `priv_ep`
+    assert!(
+        store
+            .read_item("episode", &priv_ep.id, 0, false, Some("neon"))
+            .is_err()
+    );
+
+    // Setting `discreet=true` on an already-private episode is rejected
+    let ctx_qwen = CallContext {
+        default_agent_id: "qwen".into(),
+        thread_id: None,
+        brief_budget: Some(16384),
+    };
+    let discreet_on_priv = handle_jsonrpc_message(
+        &store,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "kiroku_amend",
+                "arguments": {
+                    "item_type": "episode",
+                    "item_id": priv_ep.id,
+                    "agent_id": "qwen",
+                    "discreet": true
+                }
+            }
+        }),
+        &ctx_qwen,
+    )
+    .unwrap();
+    assert_eq!(discreet_on_priv["result"]["isError"], true);
+
+    // 2. One-way promotion: `private -> group` via `kiroku_amend` succeeds!
+    let promote = handle_jsonrpc_message(
+        &store,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "kiroku_amend",
+                "arguments": {
+                    "item_type": "episode",
+                    "item_id": priv_ep.id,
+                    "agent_id": "qwen",
+                    "visibility": "group",
+                    "reason": "Ready to share with the family"
+                }
+            }
+        }),
+        &ctx_qwen,
+    )
+    .unwrap();
+    assert_ne!(promote["result"]["isError"], true, "promote={promote:#?}");
+
+    // Now sibling `neon` CAN read `priv_ep` and sees it in CREW cold boot
+    let read_after_promote = store
+        .read_item("episode", &priv_ep.id, 0, false, Some("neon"))
+        .unwrap();
+    assert_eq!(read_after_promote["item"]["visibility"], "group");
+    assert_eq!(read_after_promote["item"]["discreet"], false);
+    assert!(read_after_promote.get("discretion_note").is_none());
+
+    // 3. Attempting to retract an already-`group` episode back to `private` is REFUSED cleanly
+    let retract = handle_jsonrpc_message(
+        &store,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "kiroku_amend",
+                "arguments": {
+                    "item_type": "episode",
+                    "item_id": priv_ep.id,
+                    "agent_id": "qwen",
+                    "visibility": "private"
+                }
+            }
+        }),
+        &ctx_qwen,
+    )
+    .unwrap();
+    assert_eq!(retract["result"]["isError"], true);
+    let err_txt = retract["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        err_txt.contains("discreet=true"),
+        "expected discreet=true hint in refusal: {err_txt}"
+    );
+
+    // 4. Setting `discreet=true` on an already-`group` episode succeeds and is integrity-sealed
+    let mark_discreet = handle_jsonrpc_message(
+        &store,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "kiroku_amend",
+                "arguments": {
+                    "item_type": "episode",
+                    "item_id": priv_ep.id,
+                    "agent_id": "qwen",
+                    "discreet": true,
+                    "reason": "oh no I forgot visibility=private"
+                }
+            }
+        }),
+        &ctx_qwen,
+    )
+    .unwrap();
+    assert_ne!(
+        mark_discreet["result"]["isError"], true,
+        "mark_discreet={mark_discreet:#?}"
+    );
+
+    // Integrity check stays 100% clean (0 anomalies)
+    let verify_ok = store.verify_integrity(None, false).unwrap();
+    assert_eq!(verify_ok["ok"], true, "verify_ok={verify_ok:#?}");
+
+    // Sibling `neon`'s cold boot CREW section politely omits `priv_ep`, while keeping `normal_ep`
+    let boot_neon = store.boot(Some("neon"), 10, 10, 10, 10).unwrap();
+    let crew_ids: Vec<&str> = boot_neon["recent_group_episodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["id"].as_str())
+        .collect();
+    assert!(
+        !crew_ids.contains(&priv_ep.id.as_str()),
+        "discreet episode should be omitted from sibling CREW boot: {crew_ids:?}"
+    );
+    assert!(
+        crew_ids.contains(&normal_ep.id.as_str()),
+        "normal group episode should remain in sibling CREW boot: {crew_ids:?}"
+    );
+
+    // Sibling `neon` CAN still read and search `priv_ep`, and sees `discreet: true` + `discretion_note`
+    let read_sibling = store
+        .read_item("episode", &priv_ep.id, 0, false, Some("neon"))
+        .unwrap();
+    assert_eq!(read_sibling["discreet"], true);
+    assert!(
+        read_sibling["discretion_note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("discretion")
+    );
+    assert_eq!(read_sibling["item"]["discreet"], true);
+    assert!(
+        read_sibling["item"]["discretion_note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("discretion")
+    );
+
+    let hits_neon = store
+        .search(
+            "Heatsink Diary",
+            SearchOpts {
+                caller_agent: Some("neon"),
+                mode: "fts",
+                limit: 10,
+                ..SearchOpts::default()
+            },
+        )
+        .unwrap();
+    let hit = hits_neon
+        .iter()
+        .find(|h| h.item_id == priv_ep.id)
+        .expect("sibling search should still find discreet group episode");
+    assert_eq!(hit.metadata.get("discreet"), Some(&json!(true)));
+    assert!(hit.metadata.get("discretion_note").is_some());
+
+    // Author `qwen` sees `discreet: true` without the sibling `discretion_note`
+    let read_self = store
+        .read_item("episode", &priv_ep.id, 0, false, Some("qwen"))
+        .unwrap();
+    assert_eq!(read_self["item"]["discreet"], true);
+    assert!(read_self["item"].get("discretion_note").is_none());
+
+    // 5. Out-of-band SQL tampering of `discreet` IS caught by `kiroku-chain-v2`!
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE episodes SET discreet = 0 WHERE id = ?1",
+                rusqlite::params![priv_ep.id],
+            )
+            .unwrap();
+    }
+    let verify_tampered = store.verify_integrity(None, false).unwrap();
+    assert_eq!(
+        verify_tampered["ok"], false,
+        "out-of-band SQL flip of discreet must fail integrity check"
+    );
+}
+
+#[test]
+fn test_sync_harnesses_stock_upgrade_custom_preserve_and_fenced_blocks() {
+    let td = tempfile::tempdir().unwrap();
+    let data_dir = td.path().join("data");
+    let fake_home = td.path().join("home");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&fake_home).unwrap();
+    let cfg = ChronicleConfig::for_test(data_dir.clone());
+
+    // 1. Stock outdated SKILL.md (seeded as a previously installed stock hash)
+    let opencode_skill = fake_home.join(".config/opencode/skills/kiroku/SKILL.md");
+    fs::create_dir_all(opencode_skill.parent().unwrap()).unwrap();
+    let old_stock_body = "---\nname: kiroku\n---\nOld stock Kiroku skill content\n";
+    fs::write(&opencode_skill, old_stock_body).unwrap();
+    let old_stock_sha = {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(old_stock_body.as_bytes());
+        hex::encode(h.finalize())
+    };
+    let sync_state = json!({
+        "last_synced_version": "1.4.1",
+        "last_synced_at": "2026-12-20T00:00:00Z",
+        "embedded_skill_sha256": old_stock_sha,
+        "stock_skill_hashes": {
+            opencode_skill.to_string_lossy().to_string(): old_stock_sha,
+        }
+    });
+    fs::write(
+        kiroku::setup::harness_sync_state_path(&data_dir),
+        serde_json::to_string_pretty(&sync_state).unwrap(),
+    )
+    .unwrap();
+
+    // 2. Customized/self-learned SKILL.md (Leona-style Hermes self-edit — MUST be preserved!)
+    let leona_skill = fake_home.join(".hermes/profiles/leona/skills/kiroku/SKILL.md");
+    fs::create_dir_all(leona_skill.parent().unwrap()).unwrap();
+    let custom_leona_body = "---\nname: kiroku\n---\nStock + Leona's own self-learned rules!\n";
+    fs::write(&leona_skill, custom_leona_body).unwrap();
+
+    // 3. Outdated installed Hermes MemoryProvider plugin + user config.json (config.json untouched!)
+    let plugin_dir = fake_home.join(".hermes/profiles/leona/plugins/kiroku");
+    let plugin_cfg_dir = fake_home.join(".hermes/profiles/leona/kiroku");
+    fs::create_dir_all(&plugin_dir).unwrap();
+    fs::create_dir_all(&plugin_cfg_dir).unwrap();
+    fs::write(
+        plugin_dir.join("plugin.yaml"),
+        "name: kiroku\nversion: 0.1.0\n",
+    )
+    .unwrap();
+    fs::write(plugin_dir.join("client.py"), "# stale client\n").unwrap();
+    let user_cfg_json = "{\"agent_id\": \"leona\", \"brief_budget\": 32768}\n";
+    fs::write(plugin_cfg_dir.join("config.json"), user_cfg_json).unwrap();
+
+    // 4. Managed fenced protocol block inside OpenCode AGENTS.md with custom persona around it
+    let opencode_agents = fake_home.join(".config/opencode/AGENTS.md");
+    let agents_before = format!(
+        "# Custom Header Before\nKeep my voice!\n\n{}\nOld kiroku instructions\n{}\n\n# Custom Footer After\nKeep my footer!\n",
+        kiroku::setup::PROTOCOL_MARKER_BEGIN,
+        kiroku::setup::PROTOCOL_MARKER_END,
+    );
+    fs::write(&opencode_agents, &agents_before).unwrap();
+
+    // 5. Unmanaged CLAUDE.md mentioning kiroku (no markers — MUST NOT be touched unless --init-markers)
+    let claude_md = fake_home.join(".claude/CLAUDE.md");
+    fs::create_dir_all(claude_md.parent().unwrap()).unwrap();
+    let claude_before = "# My custom Claude rules\nAlways call kiroku_boot(agent_id=\"opus\").\n";
+    fs::write(&claude_md, claude_before).unwrap();
+
+    // Dry-run: detects all 3 outdated targets + 1 customized + 1 unmanaged without mutating disk
+    let dry =
+        kiroku::setup::run_sync_harnesses_in_home(&cfg, &fake_home, false, false, false).unwrap();
+    assert_eq!(dry["applied"], false);
+    assert_eq!(dry["outdated_count"], 3, "dry={dry:#?}");
+    assert_eq!(dry["customized_count"], 1, "dry={dry:#?}");
+    assert_eq!(dry["unmanaged_count"], 1, "dry={dry:#?}");
+    assert_eq!(fs::read_to_string(&opencode_skill).unwrap(), old_stock_body);
+
+    // Apply (safe mode): updates stock skill, Hermes plugin, and fenced block; preserves custom skill & unmanaged file
+    let applied =
+        kiroku::setup::run_sync_harnesses_in_home(&cfg, &fake_home, true, false, false).unwrap();
+    assert_eq!(applied["applied"], true);
+    assert_eq!(applied["updated_count"], 3, "applied={applied:#?}");
+    assert_eq!(applied["customized_count"], 1);
+    assert_eq!(applied["unmanaged_count"], 1);
+
+    assert_eq!(
+        fs::read_to_string(&opencode_skill).unwrap(),
+        kiroku::setup::EMBEDDED_SKILL_MD
+    );
+    assert_eq!(
+        fs::read_to_string(&leona_skill).unwrap(),
+        custom_leona_body,
+        "customized SKILL.md must NEVER be overwritten without --force"
+    );
+    assert_eq!(
+        fs::read_to_string(plugin_cfg_dir.join("config.json")).unwrap(),
+        user_cfg_json,
+        "Hermes plugin user config.json must NEVER be overwritten"
+    );
+    assert!(
+        fs::read_to_string(plugin_dir.join("client.py"))
+            .unwrap()
+            .contains("KirokuClient")
+    );
+    let agents_after = fs::read_to_string(&opencode_agents).unwrap();
+    assert!(agents_after.contains("# Custom Header Before\nKeep my voice!"));
+    assert!(agents_after.contains("# Custom Footer After\nKeep my footer!"));
+    assert!(
+        agents_after.contains("visibility=\\\"private\\\"")
+            || agents_after.contains("visibility=\"private\"")
+    );
+    assert!(agents_after.contains("discreet=true"));
+    assert_eq!(fs::read_to_string(&claude_md).unwrap(), claude_before);
+
+    // Re-running dry-run reports 0 outdated and 3 up_to_date
+    let post =
+        kiroku::setup::run_sync_harnesses_in_home(&cfg, &fake_home, false, false, false).unwrap();
+    assert_eq!(post["outdated_count"], 0, "post={post:#?}");
+    assert_eq!(post["up_to_date_count"], 3, "post={post:#?}");
+    assert_eq!(post["customized_count"], 1);
+    assert_eq!(post["unmanaged_count"], 1);
+
+    // `--init-markers` appends fenced block cleanly to unmanaged CLAUDE.md without losing existing text
+    let init_m =
+        kiroku::setup::run_sync_harnesses_in_home(&cfg, &fake_home, true, false, true).unwrap();
+    assert_eq!(init_m["updated_count"], 1, "init_m={init_m:#?}");
+    let claude_after = fs::read_to_string(&claude_md).unwrap();
+    assert!(claude_after.starts_with(claude_before));
+    assert!(claude_after.contains(kiroku::setup::PROTOCOL_MARKER_BEGIN));
+    assert!(claude_after.contains(kiroku::setup::PROTOCOL_MARKER_END));
+
+    // `--force` overwrites customized SKILL.md only when explicitly requested
+    let forced =
+        kiroku::setup::run_sync_harnesses_in_home(&cfg, &fake_home, true, true, false).unwrap();
+    assert_eq!(forced["updated_count"], 1, "forced={forced:#?}");
+    assert_eq!(
+        fs::read_to_string(&leona_skill).unwrap(),
+        kiroku::setup::EMBEDDED_SKILL_MD
+    );
+}

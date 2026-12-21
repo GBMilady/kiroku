@@ -788,6 +788,15 @@ pub struct UpdatesSection {
     /// GitHub repository slug (`owner/repo`) checked for releases.
     #[serde(default = "default_update_repo")]
     pub repo: String,
+    /// Automatically refresh installed stock `SKILL.md`, Hermes `MemoryProvider` plugins, and
+    /// fenced `<!-- kiroku:protocol:begin -->...<!-- kiroku:protocol:end -->` instruction blocks
+    /// on daemon startup without touching customized skill files or surrounding persona rules.
+    #[serde(default = "default_auto_sync_harnesses")]
+    pub auto_sync_harnesses: bool,
+}
+
+fn default_auto_sync_harnesses() -> bool {
+    true
 }
 
 fn default_update_check_enabled() -> bool {
@@ -808,6 +817,7 @@ impl Default for UpdatesSection {
             check_enabled: default_update_check_enabled(),
             check_interval_hours: default_update_check_interval_hours(),
             repo: default_update_repo(),
+            auto_sync_harnesses: default_auto_sync_harnesses(),
         }
     }
 }
@@ -1782,6 +1792,7 @@ impl ChronicleConfig {
                 check_enabled: false,
                 check_interval_hours: 24,
                 repo: default_update_repo(),
+                auto_sync_harnesses: false,
             },
             integrity_key: None,
             integrity_key_error: None,

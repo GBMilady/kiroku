@@ -191,7 +191,7 @@ pub fn list_tools_json() -> Value {
             },
             {
                 "name": "kiroku_amend",
-                "description": "Amend title/body/tags, pin/unpin (pinned=True|False for episodes), update causal links (caused_by, linked_to), or soft-archive (archive=True) your own episode or chapter while preserving an immutable prior-version log in amendment_history. Automatically re-indexes FTS5, updates the local embedding, and re-syncs the Markdown mirror.",
+                "description": "Amend title/body/tags, pin/unpin (pinned=True|False for episodes), promote a private episode one-way to visibility='group', set the discreet=True|False courtesy flag on an already-group episode you wish had been recorded private (keeps history honest while omitting it from siblings' unsolicited CREW boot cards and attaching a discretion_note on read/search), update causal links (caused_by, linked_to), or soft-archive (archive=True) your own episode or chapter while preserving an immutable prior-version log in amendment_history. Note: visibility='private' cannot retroactively hide an already-group episode (use discreet=True instead). Automatically re-indexes FTS5, updates the local embedding, and re-syncs the Markdown mirror.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -201,6 +201,8 @@ pub fn list_tools_json() -> Value {
                         "body": { "type": ["string", "null"] },
                         "tags": { "type": ["array", "null"], "items": { "type": "string" } },
                         "pinned": { "type": ["boolean", "null"] },
+                        "visibility": { "type": ["string", "null"], "enum": ["group", "private", null] },
+                        "discreet": { "type": ["boolean", "null"] },
                         "caused_by": { "type": ["array", "null"], "items": { "type": "string" } },
                         "linked_to": { "type": ["array", "null"], "items": { "type": "string" } },
                         "archive": { "type": ["boolean", "null"] },
@@ -956,7 +958,13 @@ pub fn call_tool(
                 embed: true,
             };
             store
-                .amend_item(item_type, item_id, opts)
+                .amend_item_with_privacy(
+                    item_type,
+                    item_id,
+                    opts,
+                    str_present(args, "visibility"),
+                    args.get("discreet").and_then(Value::as_bool),
+                )
                 .map(|v| serde_json::to_string(&v).unwrap_or_default())
         }
         "kiroku_agents" | "chronicle_agents" => {

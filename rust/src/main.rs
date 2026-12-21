@@ -182,6 +182,19 @@ enum Commands {
         apply: bool,
     },
 
+    /// Sync embedded `SKILL.md`, Hermes `MemoryProvider` plugins, and fenced `<!-- kiroku:protocol:begin -->` instruction blocks across installed harnesses (preserves customized skills unless `--force`)
+    SyncHarnesses {
+        /// Apply safe non-destructive updates to outdated stock skills, Hermes plugins, and fenced protocol blocks (default: dry-run)
+        #[arg(long)]
+        apply: bool,
+        /// Also overwrite customized `SKILL.md` files (e.g. self-modified Hermes skills) when `--apply` is set
+        #[arg(long)]
+        force: bool,
+        /// Append a fenced `<!-- kiroku:protocol:begin -->...<!-- kiroku:protocol:end -->` block to existing harness instruction files that do not have markers yet (only with `--apply`)
+        #[arg(long)]
+        init_markers: bool,
+    },
+
     /// Print or rotate the `0600` Bearer authentication token for `kiroku daemon --http`
     HttpToken {
         /// Generate and atomically write a brand-new 256-bit Bearer token (restart daemon to apply)
@@ -586,6 +599,14 @@ fn main() -> Result<()> {
                 budget,
                 apply,
             )?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::SyncHarnesses {
+            apply,
+            force,
+            init_markers,
+        } => {
+            let res = kiroku::setup::run_sync_harnesses(&cfg, apply, force, init_markers)?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
         Commands::HttpToken { rotate } => {

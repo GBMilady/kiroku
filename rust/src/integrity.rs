@@ -418,6 +418,77 @@ pub fn digest_episode(
     sha256_hex(&buf)
 }
 
+/// Canonical episode digest supporting the optional `discreet` courtesy flag.
+/// Bit-for-bit identical to [`digest_episode`] whenever `discreet == 0` so existing
+/// `kiroku-chain-v2` sealed stores require zero reseal on upgrade.
+#[allow(clippy::too_many_arguments)]
+pub fn digest_episode_with_discreet(
+    id: &str,
+    occurred_at: &str,
+    local_date: &str,
+    title: &str,
+    narrative: &str,
+    author_agent: &str,
+    visibility: &str,
+    category: &str,
+    reconstructed: i64,
+    archived: i64,
+    pinned: i64,
+    discreet: i64,
+    thread_id: Option<&str>,
+    tags_json: &str,
+    people_json: &str,
+    projects_json: &str,
+    significance: &str,
+    mood: Option<&str>,
+    created_at: &str,
+) -> String {
+    if discreet == 0 {
+        return digest_episode(
+            id,
+            occurred_at,
+            local_date,
+            title,
+            narrative,
+            author_agent,
+            visibility,
+            category,
+            reconstructed,
+            archived,
+            pinned,
+            thread_id,
+            tags_json,
+            people_json,
+            projects_json,
+            significance,
+            mood,
+            created_at,
+        );
+    }
+    let mut buf = Vec::with_capacity(title.len() + narrative.len() + 272);
+    push_field(&mut buf, "episode:v2");
+    push_field(&mut buf, id);
+    push_field(&mut buf, occurred_at);
+    push_field(&mut buf, local_date);
+    push_field(&mut buf, title);
+    push_field(&mut buf, narrative);
+    push_field(&mut buf, author_agent);
+    push_field(&mut buf, visibility);
+    push_field(&mut buf, category);
+    push_field(&mut buf, &reconstructed.to_string());
+    push_field(&mut buf, &archived.to_string());
+    push_field(&mut buf, &pinned.to_string());
+    push_opt_field(&mut buf, thread_id);
+    push_field(&mut buf, tags_json);
+    push_field(&mut buf, people_json);
+    push_field(&mut buf, projects_json);
+    push_field(&mut buf, significance);
+    push_opt_field(&mut buf, mood);
+    push_field(&mut buf, created_at);
+    push_field(&mut buf, "discreet:1");
+    sha256_hex(&buf)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn digest_chapter(
     id: &str,
@@ -560,7 +631,7 @@ fn digest_snapshot_json(v: &Value) -> Option<String> {
             req_i("version")?,
             req_s("updated_at")?,
         )),
-        "episode" => Some(digest_episode(
+        "episode" => Some(digest_episode_with_discreet(
             req_s("id")?,
             req_s("occurred_at")?,
             req_s("local_date")?,
@@ -572,6 +643,7 @@ fn digest_snapshot_json(v: &Value) -> Option<String> {
             req_i("reconstructed")?,
             req_i("archived")?,
             req_i("pinned")?,
+            obj.get("discreet").and_then(Value::as_i64).unwrap_or(0),
             req_opt_s("thread_id")?,
             req_s("tags_json")?,
             req_s("people_json")?,
@@ -766,6 +838,7 @@ fn compute_snapshot_diff(before: &Value, after: &Value, field_window: usize) -> 
             "reconstructed",
             "archived",
             "pinned",
+            "discreet",
             "thread_id",
             "occurred_at",
             "local_date",
@@ -1941,7 +2014,7 @@ pub fn seal_episode_by_id(
         .query_row(
             "SELECT id, occurred_at, local_date, title, narrative, author_agent, visibility, category,
                     reconstructed, archived, pinned, thread_id, tags_json, people_json, projects_json,
-                    significance, mood, created_at
+                    significance, mood, created_at, COALESCE(discreet, 0)
              FROM episodes WHERE id = ?1",
             params![episode_id],
             |r| {
@@ -1963,7 +2036,8 @@ pub fn seal_episode_by_id(
                 let significance: String = r.get(15)?;
                 let mood: Option<String> = r.get(16)?;
                 let created_at: String = r.get(17)?;
-                let digest = digest_episode(
+                let discreet: i64 = r.get(18)?;
+                let digest = digest_episode_with_discreet(
                     &id,
                     &occurred_at,
                     &local_date,
@@ -1975,6 +2049,7 @@ pub fn seal_episode_by_id(
                     reconstructed,
                     archived,
                     pinned,
+                    discreet,
                     thread_id.as_deref(),
                     &tags_json,
                     &people_json,
@@ -1983,7 +2058,7 @@ pub fn seal_episode_by_id(
                     mood.as_deref(),
                     &created_at,
                 );
-                let snap = json!({
+                let mut snap = json!({
                     "item_type": "episode",
                     "id": id,
                     "occurred_at": occurred_at,
@@ -2004,6 +2079,11 @@ pub fn seal_episode_by_id(
                     "mood": mood,
                     "created_at": created_at,
                 });
+                if discreet != 0
+                    && let Some(obj) = snap.as_object_mut()
+                {
+                    obj.insert("discreet".into(), json!(discreet));
+                }
                 Ok((author, digest, snap))
             },
         )
@@ -2563,7 +2643,7 @@ fn snapshot_live_semantic_items(
         let mut stmt = conn.prepare(
             "SELECT id, occurred_at, local_date, title, narrative, author_agent, visibility, category,
                     reconstructed, archived, pinned, thread_id, tags_json, people_json, projects_json,
-                    significance, mood, created_at
+                    significance, mood, created_at, COALESCE(discreet, 0)
              FROM episodes ORDER BY occurred_at, id",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -2585,7 +2665,8 @@ fn snapshot_live_semantic_items(
             let significance: String = r.get(15)?;
             let mood: Option<String> = r.get(16)?;
             let created_at: String = r.get(17)?;
-            let d = digest_episode(
+            let discreet: i64 = r.get(18)?;
+            let d = digest_episode_with_discreet(
                 &id,
                 &occurred_at,
                 &local_date,
@@ -2597,6 +2678,7 @@ fn snapshot_live_semantic_items(
                 reconstructed,
                 archived,
                 pinned,
+                discreet,
                 thread_id.as_deref(),
                 &tags_json,
                 &people_json,
@@ -2605,7 +2687,7 @@ fn snapshot_live_semantic_items(
                 mood.as_deref(),
                 &created_at,
             );
-            let snap = json!({
+            let mut snap = json!({
                 "item_type": "episode",
                 "id": id,
                 "occurred_at": occurred_at,
@@ -2626,6 +2708,11 @@ fn snapshot_live_semantic_items(
                 "mood": mood,
                 "created_at": created_at,
             });
+            if discreet != 0
+                && let Some(obj) = snap.as_object_mut()
+            {
+                obj.insert("discreet".into(), json!(discreet));
+            }
             Ok((author, id, d, snap))
         })?;
         for r in rows {
@@ -4706,11 +4793,11 @@ pub fn verify_single_item(
             .query_row(
                 "SELECT id, occurred_at, local_date, title, narrative, author_agent, visibility, category,
                         reconstructed, archived, pinned, thread_id, tags_json, people_json, projects_json,
-                        significance, mood, created_at
+                        significance, mood, created_at, COALESCE(discreet, 0)
                  FROM episodes WHERE id = ?1",
                 params![item_id],
                 |r| {
-                    Ok(digest_episode(
+                    Ok(digest_episode_with_discreet(
                         &r.get::<_, String>(0)?,
                         &r.get::<_, String>(1)?,
                         &r.get::<_, String>(2)?,
@@ -4722,6 +4809,7 @@ pub fn verify_single_item(
                         r.get::<_, i64>(8)?,
                         r.get::<_, i64>(9)?,
                         r.get::<_, i64>(10)?,
+                        r.get::<_, i64>(18)?,
                         r.get::<_, Option<String>>(11)?.as_deref(),
                         &r.get::<_, String>(12)?,
                         &r.get::<_, String>(13)?,

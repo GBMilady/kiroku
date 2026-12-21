@@ -8,6 +8,7 @@ COPY rust/Cargo.toml rust/Cargo.lock ./rust/
 COPY rust/src ./rust/src
 COPY rust/tests ./rust/tests
 COPY plugins ./plugins
+COPY skills ./skills
 COPY README.md ./README.md
 
 RUN cd rust && cargo build --release --locked
