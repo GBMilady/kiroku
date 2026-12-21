@@ -5,6 +5,25 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ---
 
+## [1.4.2] — 2026-12-21
+
+### Added
+- **Native Hermes Agent `MemoryProvider` plugin & one-command installer (`plugins/hermes/kiroku/`, `setup.rs`, `main.rs`, `Dockerfile`):**
+  - Ships a zero-dependency (100% Python stdlib) Hermes `MemoryProvider` plugin embedded directly in the `kiroku` binary (`plugin.yaml`, `config_schema.py`, `client.py`, `__init__.py`, `README.md`) so **Kiroku (記録)** appears natively in Hermes Desktop's **Agents → \<profile\> → Memory & Context → Memory provider** dropdown alongside Built-in and Hindsight.
+  - Speaks Kiroku's local Unix-socket daemon protocol (`DaemonEnvelope` over `AF_UNIX`, sub-10ms round-trips sharing Kiroku's warm ONNX + vector slab, auto-spawning the daemon if needed) with mutually authenticated `KirokuHMAC-SHA256` Streamable HTTP and stdio fallbacks.
+  - Provides automatic Tier 1 `kiroku_boot` injection in `system_prompt_block()`, background per-turn hybrid FTS5+ONNX `prefetch()` with `RecallStatus("Kiroku", count, "📓")`, all 11 Kiroku tools natively exposed (`handle_tool_call`), and full compliance with Hermes's `#140058` multi-profile multiplexing contract.
+  - Adds `kiroku install-hermes-plugin [--profile <name> | --all-profiles] [--agent-id <id>] [--budget <bytes>] --apply` with Kiroku's split-use multi-profile safety guard, installing `<profile>/plugins/kiroku/` and seeding `0600` `<profile>/kiroku/config.json` without overriding `memory.provider` in `config.yaml` until selected.
+
+### Fixed
+- **Hermes `install-mcp --harness hermes --apply` silent no-op (`setup.rs`):**
+  - Replaced invoking interactive `hermes mcp add` over closed non-TTY stdin (where Hermes's `_choose_tools()` hit `EOFError`, cancelled, and exited `0` without touching `config.yaml` while Kiroku reported `"applied": true`) with a direct, atomic `0600`, comment-preserving YAML upsert (`upsert_hermes_mcp_server_yaml`) that preserves sibling `mcp_servers:` entries, ignores commented `# mcp_servers:` lines, handles `mcp_servers: {}` / absent sections, and updates existing `kiroku:` blocks idempotently.
+- **Hermes extractor dropping `hidden = 1` rooms (`Bot Chat`) and auto-compressed history (`extractor.rs`):**
+  - Separated `archived` from `hidden` when filtering Hermes `sessions`: Kiroku now skips only `archived != 0` sessions while preserving persistent UI-hidden rooms (`hidden = 1, archived = 0`, e.g. `Bot Chat`) whose `source` passes `hermes_sources` (non-allowlisted sources like `bot_room`, `cron`, `photon`, `tool`, `telegram`, and `kiroku_sleep` stay excluded).
+  - Updated the Hermes `messages` filter to match Hermes's `TranscriptView.DISPLAY` semantics (`(COALESCE(active, 1) != 0 OR COALESCE(compacted, 0) != 0)`), preserving auto-compressed historical turns (`active = 0, compacted = 1`) alongside live tail turns (`active = 1, compacted = 0`) while keeping rolled-back/edited inactive drafts (`active = 0, compacted = 0`) excluded.
+  - Added filtering for synthetic compressor summary rows (`_compressed_summary = 1` or non-empty text) and per-session `message_uid` deduplication for carried-tail clones across compression boundaries.
+
+---
+
 ## [1.4.1] — 2026-12-20
 
 ### Performance

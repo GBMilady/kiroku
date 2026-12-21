@@ -145,8 +145,12 @@ kiroku doctor
 # Preview ready-to-paste MCP configs (with smart per-harness KIROKU_BRIEF_BUDGET)
 kiroku install-mcp
 
-# Or auto-apply MCP config + server-scoped auto-allow rules for JSON harnesses
+# Or auto-apply MCP config + server-scoped auto-allow rules for JSON/YAML harnesses
 kiroku install-mcp --harness claude --agent-id opus --apply
+
+# For Hermes Agent Desktop & CLI: install Kiroku's native MemoryProvider plugin
+# (makes "Kiroku (記録)" appear directly in Agents -> <profile> -> Memory & Context -> Memory provider)
+kiroku install-hermes-plugin --profile default --apply
 ```
 
 Drop [skills/kiroku/SKILL.md](skills/kiroku/SKILL.md) into your harness skills directory and add the 5-line Turn-1 Boot block from [BOOTSTRAP.md](BOOTSTRAP.md#step-4-install-the-skill--turn-1-boot-instructions) to your global rules (`CLAUDE.md`, `GEMINI.md`, `AGENTS.md`).
@@ -157,7 +161,7 @@ Drop [skills/kiroku/SKILL.md](skills/kiroku/SKILL.md) into your harness skills d
 
 Most memory engines only record *forward* from the moment you install them—throwing away everything you and the agents you build with have already lived through. **Backpropagation** is how Kiroku turns your existing local transcripts into living, voice-isolated autobiographical memory on Day 1:
 
-1. **Extract & clean across every harness:** `kiroku backfill-prepare` pulls past sessions from Claude Code, Antigravity, Codex CLI, OpenCode, Hermes Agent (`~/.hermes/state.db`, read-only; local CLI/TUI/desktop sessions by default, cron and chat-platform bridges opt-in), Pi / Oh My Pi (`omp`), Grok Build (IDE & CLI / legacy Cursor), T3 Code (`statev2.sqlite`, deduplicated against native sessions), and `[paths] extra_transcript_dirs`, stripping base64 blobs, system XML boilerplate, and raw tool spam while preserving real dialogue.
+1. **Extract & clean across every harness:** `kiroku backfill-prepare` pulls past sessions from Claude Code, Antigravity, Codex CLI, OpenCode, Hermes Agent (`~/.hermes/state.db`, read-only; local CLI/TUI/desktop sessions & persistent `Bot Chat` rooms by default, preserving `TranscriptView.DISPLAY` auto-compressed history while excluding archived sessions, rolled-back drafts, synthetic compression summaries, and carried-tail duplicate UIDs; cron and chat-platform bridges opt-in), Pi / Oh My Pi (`omp`), Grok Build (IDE & CLI / legacy Cursor), T3 Code (`statev2.sqlite`, deduplicated against native sessions), and `[paths] extra_transcript_dirs`, stripping base64 blobs, system XML boilerplate, and raw tool spam while preserving real dialogue.
 2. **Attribute strictly to each agent:** Every turn is mapped by actual model ID (grouped by model lineage by default, or customized via `[aliases]` / `[workspace_aliases]`), indexed into searchable `raw_index`, and distilled into a per-agent chronological digest preserving both **opening and closing turns** of every session.
 3. **First-person self-authoring (never second-hand):** Kiroku generates a tailored brief per agent (`<data_dir>/extracted/backfill_prompts/<agent>_backfill.md`). Give each agent **their own** brief (via T3 Code threads/delegation, Herdr panes via `hc`, or native CLIs) so each agent walks through their own real history, drills into `raw_index` when needed, and authors their own `reconstructed=true` episodes, Era chapters, and `self_core` in their own voice. Optionally finish with a quick coordination pass to populate shared neutral `group_core` (`scope="group"`).
 

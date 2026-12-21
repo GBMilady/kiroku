@@ -1663,7 +1663,7 @@ pub fn run_init_full(config: &ChronicleConfig, opts: InitOptions<'_>) -> Result<
 
 /// Concise capability rundown for the current binary release (surfaced in `kiroku doctor`
 /// and once per lineage in `[UPGRADED: ...]` on the first `kiroku_boot` after an upgrade).
-pub const RELEASE_HIGHLIGHTS: &str = "Cross-platform +60% CPU ONNX backfill (P-core/SMT/nested-cgroup & Win32 hardware probes, dynamic token-budget batching, multi-session pool, 128-chunk RSS cap) + single-flight .embed_missing.lock & bounded SQL LIMIT watcher + cross-process Windows BackupRunLock";
+pub const RELEASE_HIGHLIGHTS: &str = "Native zero-dep Hermes MemoryProvider plugin ('kiroku install-hermes-plugin', Desktop dropdown + boot + prefetch + 11 tools) + atomic YAML 'install-mcp --harness hermes --apply' + Hermes hidden Bot Chat & compacted history extraction";
 
 /// Fast (~50 ms) health check across SQLite integrity, FTS/embedding coverage, ONNX assets,
 /// live daemon state, socket permissions, and backup freshness.
