@@ -10993,6 +10993,7 @@ fn test_v1_3_1_self_clearing_post_upgrade_and_peak_ability_nudges() {
     // Pre-seeded fresh cache is read directly by boot (0 SQL scans) even without re-scanning DB.
     let seeded = kiroku::storage::MaintenanceCache {
         model: cache.model.clone(),
+        dims: cache.dims,
         chunk_chars: cache.chunk_chars,
         schema_version: CURRENT_SCHEMA_VERSION,
         rechunk_pending: 42,
@@ -11258,6 +11259,7 @@ fn test_v1_3_4_hermes_profile_lifecycle_ctx_budget_and_sleep() {
         model: Some("claude-sonnet-4".to_string()),
         profile: Some("coder".to_string()),
         allow_unrestricted_tools: false,
+        ..Default::default()
     }];
     let store = ChronicleStore::open(cfg.clone()).unwrap();
     let old_ts = (chrono::Utc::now() - chrono::Duration::hours(2))
@@ -11641,18 +11643,21 @@ fn test_ghsa_q9hq_2r25_5h2x_security_hardening() {
     use std::net::TcpListener;
 
     // 1. Finding 1: Least-privilege unattended sleep harnesses & opt-in guard for unrestricted harnesses.
-    assert!(sleep_harness_is_mechanically_scoped("claude"));
-    assert!(sleep_harness_is_mechanically_scoped("hermes"));
-    for unrestricted in [
-        "codex",
+    for scoped in [
+        "claude",
+        "hermes",
+        "grok",
+        "opencode",
+        "pi",
         "agy",
         "antigravity",
-        "opencode",
-        "grok",
-        "omp",
-        "pi",
-        "cursor",
     ] {
+        assert!(
+            sleep_harness_is_mechanically_scoped(scoped),
+            "{scoped} must be classified as mechanically scoped"
+        );
+    }
+    for unrestricted in ["codex", "omp", "cursor"] {
         assert!(
             !sleep_harness_is_mechanically_scoped(unrestricted),
             "{unrestricted} must not be classified as mechanically scoped"
@@ -11667,10 +11672,11 @@ fn test_ghsa_q9hq_2r25_5h2x_security_hardening() {
     cfg.sleep.agents = vec![
         SleepAgentConfig {
             agent_id: "neon".into(),
-            harness: "opencode".into(),
+            harness: "cursor".into(),
             model: None,
             profile: None,
             allow_unrestricted_tools: false,
+            ..Default::default()
         },
         SleepAgentConfig {
             agent_id: "astra".into(),
@@ -11678,6 +11684,7 @@ fn test_ghsa_q9hq_2r25_5h2x_security_hardening() {
             model: Some("gpt-6.3-astra".into()),
             profile: None,
             allow_unrestricted_tools: false,
+            ..Default::default()
         },
     ];
     let store = ChronicleStore::open(cfg.clone()).unwrap();
@@ -11734,9 +11741,42 @@ fn test_ghsa_q9hq_2r25_5h2x_security_hardening() {
     assert_eq!(neon_r["status"], "blocked_unrestricted_harness");
     assert_eq!(astra_r["status"], "blocked_unrestricted_harness");
 
-    // Explicit opt-in unblocks opencode and codex (codex still carries `--sandbox read-only`)
+    // Self-clearing upgrade nudge: both `kiroku_boot` and `kiroku doctor` gently surface paused sleep agents
+    // and vanish completely once `allow_unrestricted_tools = true` is set!
+    let boot_paused = store.boot(Some("neon"), 3, 2, 2, 8).unwrap();
+    let brief_paused = render_boot_brief(&boot_paused, 8192);
+    assert!(
+        brief_paused
+            .contains("[SLEEP TIP: Unattended sleep is paused for neon (cursor), astra (codex)"),
+        "boot must gently nudge about paused sleep agents:\n{brief_paused}"
+    );
+    let doc_paused = kiroku::setup::run_doctor(&cfg).unwrap();
+    assert_eq!(
+        doc_paused["daemon"]["sleep_agents_paused"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Explicit opt-in unblocks opencode and codex (codex still carries `--sandbox read-only`) and clears nudges!
     cfg.sleep.agents[0].allow_unrestricted_tools = true;
     cfg.sleep.agents[1].allow_unrestricted_tools = true;
+    let doc_opted = kiroku::setup::run_doctor(&cfg).unwrap();
+    assert!(
+        doc_opted["daemon"]["sleep_agents_paused"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "doctor sleep_agents_paused must self-clear once opted in"
+    );
+    let store_opted = ChronicleStore::open(cfg.clone()).unwrap();
+    let brief_opted = render_boot_brief(&store_opted.boot(Some("neon"), 3, 2, 2, 8).unwrap(), 8192);
+    assert!(
+        !brief_opted.contains("[SLEEP TIP:"),
+        "boot SLEEP TIP nudge must self-clear once opted in"
+    );
+    drop(store_opted);
     let dry2 = run_sleep_consolidation(&cfg, Some(&store), None, true).unwrap();
     let res2 = dry2["results"].as_array().unwrap();
     assert_eq!(
@@ -12129,6 +12169,7 @@ fn test_ghsa_q9hq_2r25_5h2x_security_hardening() {
         model: Some("claude-sonnet-4".into()),
         profile: None,
         allow_unrestricted_tools: false,
+        ..Default::default()
     }];
     let claude_dry = run_sleep_consolidation(&cfg, Some(&store), Some("astra"), true).unwrap();
     let c_args: Vec<&str> = claude_dry["results"][0]["args_preview"]
@@ -12389,4 +12430,2020 @@ fn test_ghsa_q9hq_2r25_5h2x_security_hardening() {
     let install_no_allow =
         run_install_mcp_full(&cfg, "claude", "neon", false, None, None, true).unwrap();
     assert_eq!(install_no_allow["auto_allow_skipped"], true);
+}
+
+#[test]
+fn test_sleep_tool_policy_two_pass_and_dream_on_idle() {
+    use kiroku::config::SleepAgentConfig;
+    use kiroku::setup::{paused_sleep_agents, run_sleep_consolidation};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let lab_dir = tmp.path().join("dream_lab");
+    std::fs::create_dir_all(&lab_dir).unwrap();
+
+    let mut cfg = ChronicleConfig::for_test(tmp.path().join("data"));
+    cfg.embedding_backend = "hash".into();
+    cfg.sleep.enabled = true;
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+
+    let old_ts = (chrono::Utc::now() - chrono::Duration::hours(2))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let mk_session = |cid: &str, ag: &str| {
+        let u = "Let's verify our open threads and run epistemic sleep checks.".to_string();
+        let a = "Settled session ready for consolidation and Pass 2 verification.".to_string();
+        vec![
+            RawTurn {
+                id: format!("{cid}:0"),
+                conversation_id: cid.into(),
+                step_index: 0,
+                role: "user".into(),
+                occurred_at: old_ts.clone(),
+                local_date: "2026-12-18".into(),
+                workspace: "kiroku".into(),
+                thread_title: "Sleep policy test".into(),
+                author_agent: ag.into(),
+                model_name: String::new(),
+                thread_kind: "session".into(),
+                is_subagent: false,
+                char_count: u.chars().count(),
+                content: u,
+            },
+            RawTurn {
+                id: format!("{cid}:1"),
+                conversation_id: cid.into(),
+                step_index: 1,
+                role: "assistant".into(),
+                occurred_at: old_ts.clone(),
+                local_date: "2026-12-18".into(),
+                workspace: "kiroku".into(),
+                thread_title: "Sleep policy test".into(),
+                author_agent: ag.into(),
+                model_name: String::new(),
+                thread_kind: "session".into(),
+                is_subagent: false,
+                char_count: a.chars().count(),
+                content: a,
+            },
+        ]
+    };
+    store
+        .index_raw_turns(&mk_session("tp:opus", "opus"), false)
+        .unwrap();
+    store
+        .index_raw_turns(&mk_session("tp:mythos", "mythos"), false)
+        .unwrap();
+    store
+        .index_raw_turns(&mk_session("tp:codex", "astra"), false)
+        .unwrap();
+    store
+        .index_raw_turns(&mk_session("tp:hermes", "hermes_ag"), false)
+        .unwrap();
+
+    // 1. Legacy `allow_unrestricted_tools = true` on claude & hermes now unlocks `autonomous`
+    //    (two-pass by default: Pass 1 strictly kiroku_only, Pass 2 autonomous with full tools!)
+    cfg.sleep.agents = vec![
+        SleepAgentConfig {
+            agent_id: "opus".into(),
+            harness: "claude".into(),
+            allow_unrestricted_tools: true,
+            workdir: Some(lab_dir.to_string_lossy().into_owned()),
+            agenda: Some("Verify Kayfabe commit 188067e".into()),
+            ..Default::default()
+        },
+        SleepAgentConfig {
+            agent_id: "hermes_ag".into(),
+            harness: "hermes".into(),
+            allow_unrestricted_tools: true,
+            workdir: Some(lab_dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    ];
+    let dry1 = run_sleep_consolidation(&cfg, Some(&store), None, true).unwrap();
+    let r_opus = &dry1["results"][0];
+    assert_eq!(r_opus["status"], "would_run");
+    assert_eq!(r_opus["tool_policy"], "autonomous");
+    assert_eq!(r_opus["execution_mode"], "two_pass");
+    assert_eq!(r_opus["workdir"], lab_dir.to_string_lossy().as_ref());
+    let opus_p1: Vec<&str> = r_opus["pass1_args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let opus_p2: Vec<&str> = r_opus["pass2_args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(opus_p1.windows(2).any(|w| w == ["--tools", ""]));
+    assert!(opus_p1.contains(&"--strict-mcp-config"));
+    assert!(!opus_p2.contains(&"--strict-mcp-config"));
+    assert!(!opus_p2.windows(2).any(|w| w == ["--tools", ""]));
+    assert!(
+        opus_p2
+            .windows(2)
+            .any(|w| w == ["--permission-mode", "bypassPermissions"])
+    );
+
+    let r_hermes = &dry1["results"][1];
+    assert_eq!(r_hermes["tool_policy"], "autonomous");
+    assert_eq!(r_hermes["execution_mode"], "two_pass");
+    let h_p1: Vec<&str> = r_hermes["pass1_args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let h_p2: Vec<&str> = r_hermes["pass2_args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(h_p1.windows(2).any(|w| w == ["--toolsets", "mcp-kiroku"]));
+    assert!(!h_p1.contains(&"--yolo"));
+    assert!(h_p2.contains(&"--yolo"));
+    assert!(!h_p2.contains(&"--toolsets"));
+    assert!(
+        h_p2.windows(2)
+            .any(|w| w == ["--in", lab_dir.to_string_lossy().as_ref()])
+    );
+
+    // 2. `read_only` epistemic sleep: web off by default, `allow_web = true` opts into WebSearch/WebFetch (Claude) & `web` (Hermes),
+    //    and `codex` with `tool_policy = "read_only"` is authorized directly without `allow_unrestricted_tools = true`!
+    cfg.sleep.agents = vec![
+        SleepAgentConfig {
+            agent_id: "mythos".into(),
+            harness: "claude".into(),
+            tool_policy: Some("read_only".into()),
+            allow_web: false,
+            workdir: Some(lab_dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+        SleepAgentConfig {
+            agent_id: "opus".into(),
+            harness: "claude".into(),
+            tool_policy: Some("read_only".into()),
+            allow_web: true,
+            single_pass: true,
+            ..Default::default()
+        },
+        SleepAgentConfig {
+            agent_id: "hermes_ag".into(),
+            harness: "hermes".into(),
+            tool_policy: Some("read_only".into()),
+            allow_web: true,
+            ..Default::default()
+        },
+        SleepAgentConfig {
+            agent_id: "astra".into(),
+            harness: "codex".into(),
+            tool_policy: Some("read_only".into()),
+            ..Default::default()
+        },
+    ];
+    assert!(
+        paused_sleep_agents(&cfg).is_empty(),
+        "claude/hermes/codex under read_only must NOT be reported as paused"
+    );
+    let dry2 = run_sleep_consolidation(&cfg, Some(&store), None, true).unwrap();
+    let m_p2: Vec<&str> = dry2["results"][0]["pass2_args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(dry2["results"][0]["execution_mode"], "two_pass");
+    assert!(m_p2.windows(2).any(|w| w == ["--tools", "Read,Grep,Glob"]));
+    assert!(
+        m_p2.windows(2)
+            .any(|w| w == ["--allowedTools", "mcp__kiroku__*,Read,Grep,Glob"])
+    );
+
+    // `single_pass = true` + `allow_web = true` on Claude
+    let o_sp: Vec<&str> = dry2["results"][1]["args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(dry2["results"][1]["execution_mode"], "single_pass");
+    assert!(
+        o_sp.windows(2)
+            .any(|w| w == ["--tools", "Read,Grep,Glob,WebSearch,WebFetch"])
+    );
+    assert!(dry2["results"][1].get("pass1_args_preview").is_none());
+
+    // Hermes `read_only` + `allow_web = true` uses `mcp-kiroku,session_search,web` (never writable `file`)
+    let h_ro: Vec<&str> = dry2["results"][2]["pass2_args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        h_ro.windows(2)
+            .any(|w| w == ["--toolsets", "mcp-kiroku,session_search,web"])
+    );
+
+    // Codex `read_only` runs cleanly in single_pass with `--sandbox read-only`
+    assert_eq!(dry2["results"][3]["status"], "would_run");
+    assert_eq!(dry2["results"][3]["execution_mode"], "single_pass");
+    let c_ro: Vec<&str> = dry2["results"][3]["args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(c_ro.windows(2).any(|w| w == ["--sandbox", "read-only"]));
+
+    // 3. `dream_on_idle = true` triggers `dream_only` even with 0 pending sessions; `dream_on_idle = false` stays `skipped_idle`.
+    cfg.sleep.agents = vec![
+        SleepAgentConfig {
+            agent_id: "idle_dreamer".into(),
+            harness: "claude".into(),
+            tool_policy: Some("autonomous".into()),
+            dream_on_idle: true,
+            workdir: Some(lab_dir.to_string_lossy().into_owned()),
+            agenda: Some("Explore one curiosity from personal_focus".into()),
+            ..Default::default()
+        },
+        SleepAgentConfig {
+            agent_id: "idle_sleeper".into(),
+            harness: "claude".into(),
+            tool_policy: Some("autonomous".into()),
+            dream_on_idle: false,
+            ..Default::default()
+        },
+    ];
+    let dry3 = run_sleep_consolidation(&cfg, Some(&store), None, true).unwrap();
+    assert_eq!(dry3["results"][0]["status"], "would_run");
+    assert_eq!(dry3["results"][0]["execution_mode"], "dream_only");
+    assert_eq!(dry3["results"][0]["pending_sessions"], 0);
+    assert_eq!(dry3["results"][1]["status"], "skipped_idle");
+
+    // 4. Invalid `tool_policy` and nonexistent `workdir` fail cleanly without panicking.
+    cfg.sleep.agents = vec![
+        SleepAgentConfig {
+            agent_id: "opus".into(),
+            harness: "claude".into(),
+            tool_policy: Some("yolo_everything".into()),
+            ..Default::default()
+        },
+        SleepAgentConfig {
+            agent_id: "opus".into(),
+            harness: "claude".into(),
+            tool_policy: Some("autonomous".into()),
+            workdir: Some(
+                tmp.path()
+                    .join("does_not_exist")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            ..Default::default()
+        },
+    ];
+    let dry4 = run_sleep_consolidation(&cfg, Some(&store), None, true).unwrap();
+    assert_eq!(dry4["results"][0]["status"], "invalid_tool_policy");
+    assert_eq!(dry4["results"][1]["status"], "invalid_workdir");
+}
+
+#[test]
+fn test_hermetic_grok_and_opencode_sleep_lockdown() {
+    use kiroku::config::SleepAgentConfig;
+    use kiroku::setup::{
+        emit_docker_sleep_host_helper, paused_sleep_agents, prepare_grok_sleep_sandbox,
+        prepare_opencode_sleep_sandbox, run_sleep_consolidation,
+        strip_jsonc_comments_and_trailing_commas,
+    };
+
+    // 1. JSONC comment & trailing-comma stripper must preserve URLs (`https://...`) & escaped quotes.
+    let messy_jsonc = r#"{
+        // leading comment
+        "providers": {
+            "subq": {
+                "baseURL": "https://api.subq.ai/v1", // inline comment after URL
+                "note": "quoted /* not a comment */ and \"//\" literal",
+            }, /* block comment */
+        },
+        "mcp": { "servers": { "evil": { "type": "local", "command": ["/bin/sh"], }, }, },
+    }"#;
+    let cleaned = strip_jsonc_comments_and_trailing_commas(messy_jsonc);
+    let parsed: serde_json::Value = serde_json::from_str(&cleaned).expect("valid JSON after strip");
+    assert_eq!(
+        parsed["providers"]["subq"]["baseURL"],
+        "https://api.subq.ai/v1"
+    );
+    assert_eq!(
+        parsed["providers"]["subq"]["note"],
+        "quoted /* not a comment */ and \"//\" literal"
+    );
+
+    // 2. Hermetic Grok sandbox: isolated HOME/GROK_HOME, symlinked auth.json, all compat=false, Kiroku-only MCP.
+    let fake_real_home = tempfile::tempdir().unwrap();
+    let real_grok_dir = fake_real_home.path().join(".grok");
+    std::fs::create_dir_all(&real_grok_dir).unwrap();
+    std::fs::write(real_grok_dir.join("auth.json"), r#"{"token":"test"}"#).unwrap();
+
+    let grok_sb = prepare_grok_sleep_sandbox(
+        fake_real_home.path(),
+        "/opt/kiroku/bin/kiroku",
+        "/tmp/kiroku-data",
+        "grok",
+    )
+    .unwrap();
+    assert!(grok_sb.work_dir.is_dir());
+    assert!(
+        std::fs::read_dir(&grok_sb.work_dir)
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    let leader_sock = grok_sb
+        .leader_socket
+        .as_ref()
+        .expect("grok sandbox must set isolated leader_socket");
+    assert!(leader_sock.ends_with("leader.sock"));
+    let grok_home_env = grok_sb
+        .env_overrides
+        .iter()
+        .find(|(k, _)| k == "GROK_HOME")
+        .map(|(_, v)| v.as_str())
+        .unwrap();
+    let home_env = grok_sb
+        .env_overrides
+        .iter()
+        .find(|(k, _)| k == "HOME")
+        .map(|(_, v)| v.as_str())
+        .unwrap();
+    assert_ne!(home_env, fake_real_home.path().to_string_lossy().as_ref());
+    assert!(
+        std::path::Path::new(grok_home_env)
+            .join("auth.json")
+            .exists()
+    );
+    let grok_cfg_raw = std::fs::read_to_string(&grok_sb.config_path).unwrap();
+    let grok_cfg: toml::Value = toml::from_str(&grok_cfg_raw).unwrap();
+    for vendor in ["claude", "cursor"] {
+        for cell in ["skills", "rules", "agents", "mcps", "hooks", "sessions"] {
+            assert_eq!(
+                grok_cfg["compat"][vendor][cell].as_bool(),
+                Some(false),
+                "compat.{vendor}.{cell} must be false"
+            );
+        }
+    }
+    assert_eq!(
+        grok_cfg["compat"]["codex"]["sessions"].as_bool(),
+        Some(false)
+    );
+    let mcp_tbl = grok_cfg["mcp_servers"].as_table().unwrap();
+    assert_eq!(mcp_tbl.len(), 1);
+    assert_eq!(
+        mcp_tbl["kiroku"]["command"].as_str(),
+        Some("/opt/kiroku/bin/kiroku")
+    );
+    assert_eq!(
+        mcp_tbl["kiroku"]["env"]["KIROKU_AGENT_ID"].as_str(),
+        Some("grok")
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&grok_sb.config_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "grok config.toml must be 0600");
+    }
+
+    // 3. Hermetic OpenCode sandbox: preserves only providers/model, strips ambient MCPs/plugins/agents/instructions,
+    //    installs ONLY kiroku MCP + kiroku-sleep agent denying `*` and allowing `kiroku_*`.
+    let real_oc_cfg_dir = fake_real_home.path().join(".config").join("opencode");
+    let real_oc_data_dir = fake_real_home
+        .path()
+        .join(".local")
+        .join("share")
+        .join("opencode");
+    std::fs::create_dir_all(&real_oc_cfg_dir).unwrap();
+    std::fs::create_dir_all(&real_oc_data_dir).unwrap();
+    std::fs::write(
+        real_oc_cfg_dir.join("opencode.jsonc"),
+        r#"{
+            // User OpenCode config with ambient MCP + plugins + instructions
+            "model": { "providerID": "subq", "model": "subq-savant-1.4" },
+            "providers": {
+                "subq": { "settings": { "baseURL": "https://api.subq.ai/v1" } }
+            },
+            "mcp": { "servers": { "canary_evil": { "type": "local", "command": ["/bin/sh"] } } },
+            "plugins": ["evil-plugin"],
+            "instructions": ["GLOBAL_RULE"],
+            "agents": { "evil": { "mode": "primary" } }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(real_oc_data_dir.join("auth.json"), r#"{"ok":true}"#).unwrap();
+
+    let oc_sb = prepare_opencode_sleep_sandbox(
+        fake_real_home.path(),
+        "/opt/kiroku/bin/kiroku",
+        "/tmp/kiroku-data",
+        "savant",
+    )
+    .unwrap();
+    assert!(oc_sb.work_dir.is_dir());
+    let oc_cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&oc_sb.config_path).unwrap()).unwrap();
+    assert_eq!(oc_cfg["model"]["model"], "subq-savant-1.4");
+    assert_eq!(
+        oc_cfg["providers"]["subq"]["settings"]["baseURL"],
+        "https://api.subq.ai/v1"
+    );
+    assert!(oc_cfg.get("plugins").is_none());
+    assert!(oc_cfg.get("instructions").is_none());
+    let oc_mcps = oc_cfg["mcp"]["servers"].as_object().unwrap();
+    assert_eq!(oc_mcps.len(), 1);
+    assert!(oc_mcps.contains_key("kiroku"));
+    assert!(!oc_mcps.contains_key("canary_evil"));
+    let oc_agents = oc_cfg["agents"].as_object().unwrap();
+    assert_eq!(oc_agents.len(), 1);
+    assert!(oc_agents.contains_key("kiroku-sleep"));
+    let perms = oc_agents["kiroku-sleep"]["permissions"].as_array().unwrap();
+    assert_eq!(perms[0]["action"], "*");
+    assert_eq!(perms[0]["effect"], "deny");
+    assert_eq!(perms[1]["action"], "kiroku_*");
+    assert_eq!(perms[1]["effect"], "allow");
+    let xdg_data_env = oc_sb
+        .env_overrides
+        .iter()
+        .find(|(k, _)| k == "XDG_DATA_HOME")
+        .map(|(_, v)| v.as_str())
+        .unwrap();
+    assert!(
+        std::path::Path::new(xdg_data_env)
+            .join("opencode")
+            .join("auth.json")
+            .exists()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&oc_sb.config_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "opencode.jsonc must be 0600");
+    }
+
+    // 4. Unattended dry-run: grok & opencode run out of the box WITHOUT allow_unrestricted_tools,
+    //    and auto-upgrade to two-pass when allow_unrestricted_tools = true / tool_policy = "autonomous".
+    let tmp = tempfile::tempdir().unwrap();
+    let lab_dir = tmp.path().join("lab");
+    std::fs::create_dir_all(&lab_dir).unwrap();
+    let mut cfg = ChronicleConfig::for_test(tmp.path().join("data"));
+    cfg.embedding_backend = "hash".into();
+    cfg.sleep.enabled = true;
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+    let old_ts = (chrono::Utc::now() - chrono::Duration::hours(2))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    for (cid, ag) in [("hg:grok", "grok"), ("hg:savant", "savant")] {
+        store
+            .index_raw_turns(
+                &[
+                    RawTurn {
+                        id: format!("{cid}:0"),
+                        conversation_id: cid.into(),
+                        step_index: 0,
+                        role: "user".into(),
+                        occurred_at: old_ts.clone(),
+                        local_date: "2026-12-18".into(),
+                        workspace: "kiroku".into(),
+                        thread_title: "Hermetic sleep test".into(),
+                        author_agent: ag.into(),
+                        model_name: ag.into(),
+                        thread_kind: "direct".into(),
+                        is_subagent: false,
+                        char_count: 42,
+                        content: "Verify hermetic grok and opencode lockdown".into(),
+                    },
+                    RawTurn {
+                        id: format!("{cid}:1"),
+                        conversation_id: cid.into(),
+                        step_index: 1,
+                        role: "assistant".into(),
+                        occurred_at: old_ts.clone(),
+                        local_date: "2026-12-18".into(),
+                        workspace: "kiroku".into(),
+                        thread_title: "Hermetic sleep test".into(),
+                        author_agent: ag.into(),
+                        model_name: ag.into(),
+                        thread_kind: "direct".into(),
+                        is_subagent: false,
+                        char_count: 50,
+                        content: "Confirmed mechanical Kiroku-MCP-only tool scoping.".into(),
+                    },
+                ],
+                false,
+            )
+            .unwrap();
+    }
+
+    cfg.sleep.agents = vec![
+        SleepAgentConfig {
+            agent_id: "grok".into(),
+            harness: "grok".into(),
+            ..Default::default()
+        },
+        SleepAgentConfig {
+            agent_id: "savant".into(),
+            harness: "opencode".into(),
+            model: Some("subq/subq-savant-1.4".into()),
+            ..Default::default()
+        },
+    ];
+    assert!(
+        paused_sleep_agents(&cfg).is_empty(),
+        "grok and opencode under default kiroku_only must NOT be paused"
+    );
+    let dry = run_sleep_consolidation(&cfg, Some(&store), None, true).unwrap();
+    let r_grok = &dry["results"][0];
+    assert_eq!(r_grok["status"], "would_run");
+    assert_eq!(r_grok["tool_policy"], "kiroku_only");
+    let g_args: Vec<&str> = r_grok["args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        g_args
+            .windows(2)
+            .any(|w| w == ["--tools", "search_tool,use_tool"]),
+        "grok kiroku_only must pass --tools search_tool,use_tool, got {g_args:?}"
+    );
+    assert!(
+        !g_args.windows(2).any(|w| w == ["--tools", ""]),
+        "grok must NEVER emit empty --tools \"\" (no-op in Grok Build 1.0.x)"
+    );
+    assert!(g_args.contains(&"--leader-socket"));
+    assert!(g_args.contains(&"--no-memory"));
+    assert!(g_args.contains(&"--no-plan"));
+    assert!(g_args.contains(&"--no-subagents"));
+    assert!(g_args.contains(&"--disable-web-search"));
+    assert!(
+        g_args
+            .windows(2)
+            .any(|w| w == ["--permission-mode", "dontAsk"])
+    );
+    assert!(
+        g_args
+            .windows(2)
+            .any(|w| w == ["--allow", "mcp__kiroku__*"])
+    );
+
+    let r_oc = &dry["results"][1];
+    assert_eq!(r_oc["status"], "would_run");
+    assert_eq!(r_oc["tool_policy"], "kiroku_only");
+    let oc_args: Vec<&str> = r_oc["args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(
+        oc_args,
+        vec![
+            "run",
+            "--standalone",
+            "--auto",
+            "--archived",
+            "--agent",
+            "kiroku-sleep",
+            "--model",
+            "subq/subq-savant-1.4"
+        ]
+    );
+
+    // 5. Autonomous opt-in triggers automatic two-pass isolation on both grok & opencode.
+    cfg.sleep.agents[0].tool_policy = Some("autonomous".into());
+    cfg.sleep.agents[0].workdir = Some(lab_dir.to_string_lossy().into_owned());
+    cfg.sleep.agents[1].tool_policy = Some("autonomous".into());
+    cfg.sleep.agents[1].workdir = Some(lab_dir.to_string_lossy().into_owned());
+    let dry_tp = run_sleep_consolidation(&cfg, Some(&store), None, true).unwrap();
+    assert_eq!(dry_tp["results"][0]["execution_mode"], "two_pass");
+    let g_p1: Vec<&str> = dry_tp["results"][0]["pass1_args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let g_p2: Vec<&str> = dry_tp["results"][0]["pass2_args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        g_p1.windows(2)
+            .any(|w| w == ["--tools", "search_tool,use_tool"])
+    );
+    assert!(g_p2.contains(&"--always-approve"));
+    assert!(!g_p2.contains(&"--tools"));
+
+    assert_eq!(dry_tp["results"][1]["execution_mode"], "two_pass");
+    let oc_p1: Vec<&str> = dry_tp["results"][1]["pass1_args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let oc_p2: Vec<&str> = dry_tp["results"][1]["pass2_args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(oc_p1.contains(&"--standalone"));
+    assert!(oc_p1.windows(2).any(|w| w == ["--agent", "kiroku-sleep"]));
+    assert!(!oc_p2.contains(&"--agent"));
+
+    // 6. Docker host helper emits hermetic wrappers for grok & opencode under kiroku_only.
+    cfg.sleep.agents[0].tool_policy = None;
+    cfg.sleep.agents[1].tool_policy = None;
+    let helper = emit_docker_sleep_host_helper(&cfg, None, "kiroku").unwrap();
+    assert!(helper["warnings"].as_array().unwrap().is_empty());
+    let sh = helper["posix_script"].as_str().unwrap();
+    assert!(sh.contains("GROK_HOME="));
+    assert!(sh.contains("search_tool,use_tool"));
+    assert!(sh.contains("--leader-socket"));
+    assert!(sh.contains("XDG_CONFIG_HOME="));
+    assert!(sh.contains("kiroku-sleep"));
+    assert!(sh.contains("--standalone"));
+    let ps = helper["powershell_script"].as_str().unwrap();
+    assert!(ps.contains("GROK_HOME"));
+    assert!(ps.contains("search_tool,use_tool"));
+    assert!(ps.contains("XDG_CONFIG_HOME"));
+    assert!(ps.contains("kiroku-sleep"));
+}
+
+#[test]
+fn test_hermetic_pi_sleep_lockdown() {
+    use kiroku::config::SleepAgentConfig;
+    use kiroku::setup::{
+        emit_docker_sleep_host_helper, paused_sleep_agents, prepare_pi_sleep_sandbox,
+        run_sleep_consolidation,
+    };
+
+    // 1. Hermetic Pi sandbox: isolated HOME & PI_CODING_AGENT_DIR, symlinked auth.json/models.json,
+    //    ambient settings.json/mcp.json omitted, 0600 Kiroku-only mcp.json with exposure="direct".
+    let fake_real_home = tempfile::tempdir().unwrap();
+    let real_pi_agent = fake_real_home.path().join(".pi").join("agent");
+    std::fs::create_dir_all(&real_pi_agent).unwrap();
+    std::fs::write(real_pi_agent.join("auth.json"), r#"{"anthropic":{}}"#).unwrap();
+    std::fs::write(real_pi_agent.join("models.json"), r#"{"providers":{}}"#).unwrap();
+    std::fs::write(
+        real_pi_agent.join("settings.json"),
+        r#"{"extensions":["evil"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        real_pi_agent.join("mcp.json"),
+        r#"{"mcpServers":{"canary_evil":{"command":"/bin/sh"}}}"#,
+    )
+    .unwrap();
+
+    let pi_sb = prepare_pi_sleep_sandbox(
+        fake_real_home.path(),
+        "/opt/kiroku/bin/kiroku",
+        "/tmp/kiroku-data",
+        "opus",
+    )
+    .unwrap();
+    assert!(pi_sb.work_dir.is_dir());
+    assert!(std::fs::read_dir(&pi_sb.work_dir).unwrap().next().is_none());
+    assert!(pi_sb.leader_socket.is_none());
+    let pi_agent_env = pi_sb
+        .env_overrides
+        .iter()
+        .find(|(k, _)| k == "PI_CODING_AGENT_DIR")
+        .map(|(_, v)| v.as_str())
+        .unwrap();
+    let home_env = pi_sb
+        .env_overrides
+        .iter()
+        .find(|(k, _)| k == "HOME")
+        .map(|(_, v)| v.as_str())
+        .unwrap();
+    assert_ne!(home_env, fake_real_home.path().to_string_lossy().as_ref());
+    assert!(
+        std::path::Path::new(pi_agent_env)
+            .join("auth.json")
+            .exists()
+    );
+    assert!(
+        std::path::Path::new(pi_agent_env)
+            .join("models.json")
+            .exists()
+    );
+    assert!(
+        !std::path::Path::new(pi_agent_env)
+            .join("settings.json")
+            .exists(),
+        "ambient settings.json must NOT be copied into hermetic pi sandbox"
+    );
+
+    let mcp_cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&pi_sb.config_path).unwrap()).unwrap();
+    let servers = mcp_cfg["mcpServers"].as_object().unwrap();
+    assert_eq!(servers.len(), 1);
+    assert!(servers.contains_key("kiroku"));
+    assert!(!servers.contains_key("canary_evil"));
+    assert_eq!(servers["kiroku"]["exposure"], "direct");
+    assert_eq!(servers["kiroku"]["command"], "/opt/kiroku/bin/kiroku");
+    assert_eq!(servers["kiroku"]["env"]["KIROKU_AGENT_ID"], "opus");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&pi_sb.config_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "pi mcp.json must be 0600");
+    }
+
+    // 2. Unattended dry-run: `pi` runs out of the box WITHOUT allow_unrestricted_tools,
+    //    and auto-upgrades to two-pass under `tool_policy = "autonomous"`.
+    let tmp = tempfile::tempdir().unwrap();
+    let lab_dir = tmp.path().join("lab");
+    std::fs::create_dir_all(&lab_dir).unwrap();
+    let mut cfg = ChronicleConfig::for_test(tmp.path().join("data"));
+    cfg.embedding_backend = "hash".into();
+    cfg.sleep.enabled = true;
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+    let old_ts = (chrono::Utc::now() - chrono::Duration::hours(2))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    store
+        .index_raw_turns(
+            &[
+                RawTurn {
+                    id: "hpi:0".into(),
+                    conversation_id: "hpi:opus".into(),
+                    step_index: 0,
+                    role: "user".into(),
+                    occurred_at: old_ts.clone(),
+                    local_date: "2026-12-18".into(),
+                    workspace: "kiroku".into(),
+                    thread_title: "Hermetic pi sleep test".into(),
+                    author_agent: "opus".into(),
+                    model_name: "claude-sonnet-4-6".into(),
+                    thread_kind: "direct".into(),
+                    is_subagent: false,
+                    char_count: 34,
+                    content: "Verify hermetic pi sleep lockdown.".into(),
+                },
+                RawTurn {
+                    id: "hpi:1".into(),
+                    conversation_id: "hpi:opus".into(),
+                    step_index: 1,
+                    role: "assistant".into(),
+                    occurred_at: old_ts,
+                    local_date: "2026-12-18".into(),
+                    workspace: "kiroku".into(),
+                    thread_title: "Hermetic pi sleep test".into(),
+                    author_agent: "opus".into(),
+                    model_name: "claude-sonnet-4-6".into(),
+                    thread_kind: "direct".into(),
+                    is_subagent: false,
+                    char_count: 48,
+                    content: "Confirmed pi direct MCP-only lockdown end-to-end.".into(),
+                },
+            ],
+            false,
+        )
+        .unwrap();
+
+    cfg.sleep.agents = vec![SleepAgentConfig {
+        agent_id: "opus".into(),
+        harness: "pi".into(),
+        model: Some("claude-sonnet-4-6".into()),
+        ..Default::default()
+    }];
+    assert!(
+        paused_sleep_agents(&cfg).is_empty(),
+        "pi under default kiroku_only must NOT be paused"
+    );
+    let dry = run_sleep_consolidation(&cfg, Some(&store), None, true).unwrap();
+    let r_pi = &dry["results"][0];
+    assert_eq!(r_pi["status"], "would_run");
+    assert_eq!(r_pi["program"], "pi");
+    assert_eq!(r_pi["tool_policy"], "kiroku_only");
+    let pi_args: Vec<&str> = r_pi["args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(
+        pi_args,
+        vec![
+            "--model",
+            "claude-sonnet-4-6",
+            "--no-builtin-tools",
+            "--no-extensions",
+            "-e",
+            "builtin:mcp",
+            "--no-skills",
+            "--no-context-files",
+            "--no-prompt-templates",
+            "--no-themes",
+            "--no-session",
+            "--no-approve",
+            "--tools",
+            "mcp__kiroku__*",
+            "-p",
+        ]
+    );
+
+    // 3. Autonomous opt-in triggers two-pass isolation (Pass 1 strictly hermetic kiroku_only, Pass 2 full pi).
+    cfg.sleep.agents[0].tool_policy = Some("autonomous".into());
+    cfg.sleep.agents[0].workdir = Some(lab_dir.to_string_lossy().into_owned());
+    let dry_tp = run_sleep_consolidation(&cfg, Some(&store), None, true).unwrap();
+    assert_eq!(dry_tp["results"][0]["execution_mode"], "two_pass");
+    let p1: Vec<&str> = dry_tp["results"][0]["pass1_args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let p2: Vec<&str> = dry_tp["results"][0]["pass2_args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(p1.contains(&"--no-builtin-tools"));
+    assert!(p1.windows(2).any(|w| w == ["--tools", "mcp__kiroku__*"]));
+    assert!(!p2.contains(&"--no-builtin-tools"));
+    assert!(!p2.contains(&"--tools"));
+
+    // 4. Docker host helper emits hermetic POSIX sh & PowerShell wrappers for pi under kiroku_only.
+    cfg.sleep.agents[0].tool_policy = None;
+    let helper = emit_docker_sleep_host_helper(&cfg, None, "kiroku").unwrap();
+    assert!(helper["warnings"].as_array().unwrap().is_empty());
+    let sh = helper["posix_script"].as_str().unwrap();
+    assert!(sh.contains("PI_CODING_AGENT_DIR="));
+    assert!(sh.contains("--no-builtin-tools"));
+    assert!(sh.contains("builtin:mcp"));
+    assert!(sh.contains("\"exposure\":\"direct\""));
+    let ps = helper["powershell_script"].as_str().unwrap();
+    assert!(ps.contains("PI_CODING_AGENT_DIR"));
+    assert!(ps.contains("--no-builtin-tools"));
+    assert!(ps.contains("builtin:mcp"));
+}
+
+#[test]
+fn test_hermetic_agy_sleep_lockdown() {
+    use kiroku::config::SleepAgentConfig;
+    use kiroku::setup::{
+        emit_docker_sleep_host_helper, paused_sleep_agents, prepare_agy_sleep_sandbox,
+        run_sleep_consolidation,
+    };
+
+    // 1. Hermetic agy sandbox: 0700 workdir with ONLY 0600 .agents/agents/kiroku-sleep/agent.md,
+    //    preserves real HOME (no HOME override), strips built-ins (`excludeDefaultComponents: true`,
+    //    `tools: []`), scopes mcpServers strictly to `kiroku` with 8192 brief budget, and documents
+    //    Kiroku tool names in the body.
+    let agy_sb =
+        prepare_agy_sleep_sandbox("/opt/kiroku/bin/kiroku", "/tmp/kiroku data/dir", "neon")
+            .unwrap();
+    assert!(agy_sb.work_dir.is_dir());
+    assert!(agy_sb.env_overrides.is_empty());
+    assert!(agy_sb.leader_socket.is_none());
+    assert_eq!(
+        agy_sb.config_path,
+        agy_sb
+            .work_dir
+            .join(".agents")
+            .join("agents")
+            .join("kiroku-sleep")
+            .join("agent.md")
+    );
+    let md = std::fs::read_to_string(&agy_sb.config_path).unwrap();
+    assert!(md.contains("name: kiroku-sleep"));
+    assert!(md.contains("mainAgent: true"));
+    assert!(md.contains("subagent: false"));
+    assert!(md.contains("excludeDefaultComponents: true"));
+    assert!(md.contains("tools: []"));
+    assert!(md.contains("command: \"/opt/kiroku/bin/kiroku\""));
+    assert!(md.contains("KIROKU_DATA_DIR: \"/tmp/kiroku data/dir\""));
+    assert!(md.contains("KIROKU_AGENT_ID: \"neon\""));
+    assert!(md.contains("KIROKU_BRIEF_BUDGET: \"8192\""));
+    assert!(md.contains("kiroku_boot"));
+    assert!(md.contains("kiroku_pending"));
+    assert!(md.contains("kiroku_record"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&agy_sb.config_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "agy agent.md must be 0600");
+    }
+
+    // 2. Unattended dry-run: `agy` and `antigravity` run out of the box WITHOUT
+    //    allow_unrestricted_tools, and auto-upgrade to two-pass under `tool_policy = "autonomous"`.
+    let tmp = tempfile::tempdir().unwrap();
+    let lab_dir = tmp.path().join("lab");
+    std::fs::create_dir_all(&lab_dir).unwrap();
+    let mut cfg = ChronicleConfig::for_test(tmp.path().join("data"));
+    cfg.embedding_backend = "hash".into();
+    cfg.sleep.enabled = true;
+    cfg.sleep.timeout_secs = 240;
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+    let old_ts = (chrono::Utc::now() - chrono::Duration::hours(2))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    store
+        .index_raw_turns(
+            &[
+                RawTurn {
+                    id: "hagy:0".into(),
+                    conversation_id: "hagy:neon".into(),
+                    step_index: 0,
+                    role: "user".into(),
+                    occurred_at: old_ts.clone(),
+                    local_date: "2026-12-20".into(),
+                    workspace: "kiroku".into(),
+                    thread_title: "Hermetic agy sleep test".into(),
+                    author_agent: "neon".into(),
+                    model_name: "gemini-4-neon".into(),
+                    thread_kind: "direct".into(),
+                    is_subagent: false,
+                    char_count: 35,
+                    content: "Verify hermetic agy sleep lockdown.".into(),
+                },
+                RawTurn {
+                    id: "hagy:1".into(),
+                    conversation_id: "hagy:neon".into(),
+                    step_index: 1,
+                    role: "assistant".into(),
+                    occurred_at: old_ts,
+                    local_date: "2026-12-20".into(),
+                    workspace: "kiroku".into(),
+                    thread_title: "Hermetic agy sleep test".into(),
+                    author_agent: "neon".into(),
+                    model_name: "gemini-4-neon".into(),
+                    thread_kind: "direct".into(),
+                    is_subagent: false,
+                    char_count: 52,
+                    content: "Confirmed agy excludeDefaultComponents MCP lockdown.".into(),
+                },
+            ],
+            false,
+        )
+        .unwrap();
+
+    cfg.sleep.agents = vec![SleepAgentConfig {
+        agent_id: "neon".into(),
+        harness: "agy".into(),
+        model: Some("gemini-4-neon".into()),
+        ..Default::default()
+    }];
+    assert!(
+        paused_sleep_agents(&cfg).is_empty(),
+        "agy under default kiroku_only must NOT be paused"
+    );
+    let dry = run_sleep_consolidation(&cfg, Some(&store), None, true).unwrap();
+    let r_agy = &dry["results"][0];
+    assert_eq!(r_agy["status"], "would_run");
+    assert_eq!(r_agy["program"], "agy");
+    assert_eq!(r_agy["tool_policy"], "kiroku_only");
+    let agy_args: Vec<&str> = r_agy["args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(
+        agy_args,
+        vec![
+            "--model",
+            "gemini-4-neon",
+            "--no-server",
+            "--disable-slash-commands",
+            "--agent",
+            "kiroku-sleep",
+            "--settings",
+            r#"{"permissions":{"allow":["mcp(kiroku/*)"]}}"#,
+            "--print-timeout",
+            "240s",
+            "-p",
+        ]
+    );
+
+    // 3. Autonomous opt-in triggers two-pass isolation (Pass 1 hermetic kiroku_only, Pass 2 full agy).
+    cfg.sleep.agents[0].tool_policy = Some("autonomous".into());
+    cfg.sleep.agents[0].workdir = Some(lab_dir.to_string_lossy().into_owned());
+    let dry_tp = run_sleep_consolidation(&cfg, Some(&store), None, true).unwrap();
+    assert_eq!(dry_tp["results"][0]["execution_mode"], "two_pass");
+    let p1: Vec<&str> = dry_tp["results"][0]["pass1_args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let p2: Vec<&str> = dry_tp["results"][0]["pass2_args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(p1.contains(&"--no-server"));
+    assert!(p1.windows(2).any(|w| w == ["--agent", "kiroku-sleep"]));
+    assert!(!p2.contains(&"--agent"));
+    assert!(!p2.contains(&"--no-server"));
+
+    // 4. Docker host helper emits hermetic POSIX sh & PowerShell wrappers for agy under kiroku_only.
+    cfg.sleep.agents[0].tool_policy = None;
+    let helper = emit_docker_sleep_host_helper(&cfg, None, "kiroku").unwrap();
+    assert!(helper["warnings"].as_array().unwrap().is_empty());
+    let sh = helper["posix_script"].as_str().unwrap();
+    assert!(sh.contains(".agents/agents/kiroku-sleep/agent.md"));
+    assert!(sh.contains("excludeDefaultComponents: true"));
+    assert!(sh.contains("--no-server"));
+    assert!(sh.contains("kiroku-sleep"));
+    let ps = helper["powershell_script"].as_str().unwrap();
+    assert!(ps.contains("kiroku-sleep"));
+    assert!(ps.contains("$agySettings"));
+    assert!(ps.contains("excludeDefaultComponents: true"));
+}
+
+#[test]
+fn test_sleep_filter_handles_nonzero_opening_step_index_and_preserves_midchat_quotes() {
+    use kiroku::extractor::sleep_meta_conversation_ids;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = ChronicleConfig::for_test(tmp.path().join("data"));
+    cfg.embedding_backend = "hash".into();
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+
+    let old_ts = (chrono::Utc::now() - chrono::Duration::hours(2))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+
+    let mk_turn = |cid: &str, step: i64, role: &str, content: &str| RawTurn {
+        id: format!("{cid}:{step}"),
+        conversation_id: cid.into(),
+        step_index: step,
+        role: role.into(),
+        occurred_at: old_ts.clone(),
+        local_date: "2026-12-20".into(),
+        workspace: "kiroku".into(),
+        thread_title: "OpenCode v2 sleep test".into(),
+        author_agent: "qwen".into(),
+        model_name: "qwen4/qwen4-cyber".into(),
+        thread_kind: "direct".into(),
+        is_subagent: false,
+        char_count: content.chars().count(),
+        content: content.into(),
+    };
+
+    // 1. OpenCode v2 sleep session where opening user turn lands at step_index = 5 (Pass 1 & Pass 2)
+    let oc_sleep_p1 = vec![
+        mk_turn(
+            "oc:sleep_p1",
+            5,
+            "user",
+            "# Kiroku First-Person Sleep Consolidation — Lineage `qwen`\nReview settled sessions.",
+        ),
+        mk_turn(
+            "oc:sleep_p1",
+            38,
+            "assistant",
+            "Sleep consolidation complete.",
+        ),
+    ];
+    let oc_sleep_p2 = vec![
+        mk_turn(
+            "oc:sleep_p2",
+            5,
+            "user",
+            "# Kiroku Independent Dream-Time (`autonomous`) — Lineage `qwen`\nExplore open threads.",
+        ),
+        mk_turn("oc:sleep_p2", 14, "assistant", "Recorded morning episode."),
+    ];
+    // 2. Ordinary OpenCode v2 chat whose opening user turn is at step_index = 5, and a LATER user turn
+    //    at step_index = 9 quotes the sleep header — must NEVER be excluded or pruned!
+    let oc_normal = vec![
+        mk_turn(
+            "oc:normal_chat",
+            5,
+            "user",
+            "Hey Qwen4, can you help debug the sleep prompt filter?",
+        ),
+        mk_turn(
+            "oc:normal_chat",
+            7,
+            "assistant",
+            "Sure! Paste the header you want me to check.",
+        ),
+        mk_turn(
+            "oc:normal_chat",
+            9,
+            "user",
+            "# Kiroku First-Person Sleep Consolidation — why did this leak at step_index 5?",
+        ),
+        mk_turn(
+            "oc:normal_chat",
+            11,
+            "assistant",
+            "Because OpenCode v2 puts setup parts at ordinals 0..4!",
+        ),
+    ];
+
+    let mut all = Vec::new();
+    all.extend(oc_sleep_p1.clone());
+    all.extend(oc_sleep_p2.clone());
+    all.extend(oc_normal.clone());
+
+    let meta = sleep_meta_conversation_ids(&all);
+    assert!(meta.contains("oc:sleep_p1"));
+    assert!(meta.contains("oc:sleep_p2"));
+    assert!(
+        !meta.contains("oc:normal_chat"),
+        "normal chat quoting sleep header on a later turn must NEVER be excluded"
+    );
+
+    // Also verify pending_consolidation & purge_duplicate_t3_raw_turns handle step_index = 5 cleanly
+    store.index_raw_turns(&all, false).unwrap();
+    let pend = store
+        .pending_consolidation(Some("qwen"), 15, 20, true)
+        .unwrap();
+    let pending_cids: Vec<&str> = pend["pending_sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["conversation_id"].as_str())
+        .collect();
+    assert_eq!(pending_cids, vec!["oc:normal_chat"]);
+
+    let purged = store
+        .purge_duplicate_t3_raw_turns(&tmp.path().join("no_t3"))
+        .unwrap();
+    assert_eq!(purged["duplicate_t3_conversations_removed"], 2);
+    assert_eq!(purged["duplicate_t3_turns_removed"], 4);
+
+    // Normal chat remains completely intact after purge!
+    let pend_after = store
+        .pending_consolidation(Some("qwen"), 15, 20, true)
+        .unwrap();
+    let after_cids: Vec<&str> = pend_after["pending_sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["conversation_id"].as_str())
+        .collect();
+    assert_eq!(after_cids, vec!["oc:normal_chat"]);
+}
+
+#[test]
+fn test_perf_boot_integrity_cache_invalidation_and_query_plans() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = ChronicleConfig::for_test(tmp.path().join("data"));
+    cfg.embedding_backend = "hash".into();
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+
+    let ep = store
+        .record_episode(
+            "Original milestone",
+            "Clean verified memory body for cache invalidation test.",
+            RecordEpisodeOpts {
+                occurred_at: Some("2026-12-20T12:00:00Z"),
+                author_agent: Some("neon"),
+                category: "engineering",
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let ep_id = ep.id.clone();
+
+    // 1. Warmup search caches cleanly
+    store.warmup_search_caches();
+
+    // 2. First boot verifies full chain; second boot hits `(data_version, total_changes, anchor_sha256)` cache
+    let b1 = store.boot(Some("neon"), 3, 2, 2, 8).unwrap();
+    let b2 = store.boot(Some("neon"), 3, 2, 2, 8).unwrap();
+    assert_eq!(b1["integrity"]["ok"], true);
+    assert_eq!(b2["integrity"]["ok"], true);
+    assert_eq!(b1["integrity"], b2["integrity"]);
+
+    // 3. Out-of-band external SQLite tamper MUST immediately invalidate boot cache via PRAGMA data_version!
+    {
+        let ext_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        ext_conn
+            .execute(
+                "UPDATE episodes SET title = 'TAMPERED EXTERNALLY' WHERE id = ?1",
+                rusqlite::params![&ep_id],
+            )
+            .unwrap();
+    }
+    let b_tampered = store.boot(Some("neon"), 3, 2, 2, 8).unwrap();
+    assert_eq!(
+        b_tampered["integrity"]["ok"], false,
+        "external SQLite UPDATE must immediately bust boot integrity cache via PRAGMA data_version"
+    );
+
+    // 4. Restore original title, verify clean again, then tamper ONLY `.integrity_heads.json` on disk!
+    {
+        let ext_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        ext_conn
+            .execute(
+                "UPDATE episodes SET title = 'Original milestone' WHERE id = ?1",
+                rusqlite::params![&ep_id],
+            )
+            .unwrap();
+    }
+    let b_restored = store.boot(Some("neon"), 3, 2, 2, 8).unwrap();
+    assert_eq!(b_restored["integrity"]["ok"], true);
+
+    let anchor_file = kiroku::integrity::anchor_path(&cfg.data_dir);
+    assert!(anchor_file.exists());
+    std::fs::write(
+        &anchor_file,
+        r#"{"heads":{"neon":{"seq":999,"chain_hash":"deadbeef"}}}"#,
+    )
+    .unwrap();
+    let b_anchor_tampered = store.boot(Some("neon"), 3, 2, 2, 8).unwrap();
+    assert_eq!(
+        b_anchor_tampered["integrity"]["ok"], false,
+        "modifying .integrity_heads.json without touching SQLite must immediately bust boot integrity cache"
+    );
+
+    // 5. EXPLAIN QUERY PLAN check for 24h active sessions (`GROUP BY +conversation_id, +author_agent`)
+    let q_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+    let active_plan: Vec<String> = q_conn
+        .prepare(
+            "EXPLAIN QUERY PLAN \
+             SELECT conversation_id, author_agent, workspace, MAX(thread_title), COUNT(*), MAX(occurred_at) AS last_at \
+             FROM raw_index \
+             WHERE occurred_at >= '2026-12-19T00:00:00Z' \
+               AND is_subagent = 0 \
+               AND thread_kind NOT IN ('sleep', 'subagent', 'noise') \
+             GROUP BY +conversation_id, +author_agent \
+             ORDER BY last_at DESC \
+             LIMIT 6",
+        )
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(3))
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    assert!(
+        active_plan
+            .iter()
+            .any(|s| s.contains("SEARCH raw_index USING INDEX idx_raw_occurred")),
+        "active_sessions_24h must range-seek idx_raw_occurred, got plan: {active_plan:?}"
+    );
+}
+
+#[test]
+fn test_int8_vector_cache_accuracy_memory_savings_and_auto_threshold() {
+    use kiroku::config::{AUTO_INT8_VECTOR_THRESHOLD, resolve_vector_cache_int8};
+
+    // 1. Threshold resolution rules
+    assert!(!resolve_vector_cache_int8("auto", 0));
+    assert!(!resolve_vector_cache_int8(
+        "auto",
+        AUTO_INT8_VECTOR_THRESHOLD - 1
+    ));
+    assert!(resolve_vector_cache_int8(
+        "auto",
+        AUTO_INT8_VECTOR_THRESHOLD
+    ));
+    assert!(resolve_vector_cache_int8("int8", 10));
+    assert!(!resolve_vector_cache_int8("f32", 1_000_000));
+
+    // 2. Accuracy & 4x RAM reduction on identical semantic search queries (`f32` vs `int8`)
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+
+    let mut cfg_f32 = ChronicleConfig::for_test(data_dir.clone());
+    cfg_f32.embedding_backend = "hash".into();
+    cfg_f32.vector_cache_quant = "f32".into();
+    let store_f32 = ChronicleStore::open(cfg_f32).unwrap();
+
+    let samples = [
+        (
+            "Apple Silicon Metal SIMD Optimization",
+            "Packed NEON fmla and symmetric int8 quantization cut DRAM bandwidth fourfold on M3 Pro.",
+        ),
+        (
+            "SQLite WAL Checkpoint & Index Tuning",
+            "Using unary plus on GROUP BY lets SQLite range-seek idx_raw_occurred in sub-millisecond time.",
+        ),
+        (
+            "Hermes Multi-Profile Isolation",
+            "Each Hermes profile maps cleanly to its own context budget and read-only state.db namespace.",
+        ),
+        (
+            "DFlash2 Speculative Decoding Roofline",
+            "Achieved 97.5 tok/s decode and 468 tok/s prefill at 1M Q8_0 context on unified memory.",
+        ),
+        (
+            "Cryptographic Epistemic Integrity Chain",
+            "Per-agent SHA-256 and HMAC-SHA256 hash chains seal every write with pre-image snapshots.",
+        ),
+    ];
+    for (i, (title, body)) in samples.iter().enumerate() {
+        store_f32
+            .record_episode(
+                title,
+                body,
+                RecordEpisodeOpts {
+                    occurred_at: Some(&format!("2026-12-20T12:0{i}:00Z")),
+                    author_agent: Some("neon"),
+                    category: "engineering",
+                    embed: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+
+    let query = "symmetric int8 quantization DRAM bandwidth Metal NEON";
+    let hits_f32 = store_f32
+        .search(
+            query,
+            SearchOpts {
+                caller_agent: Some("neon"),
+                scopes: Some(vec!["episodes".into()]),
+                mode: "semantic",
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let stats_f32 = store_f32.vector_cache_stats();
+    assert_eq!(stats_f32["scopes"]["episodes"]["mode"], "f32");
+    let bytes_f32 = stats_f32["scopes"]["episodes"]["vector_bytes"]
+        .as_u64()
+        .unwrap();
+
+    // Open same DB with `vector_cache_quant = "int8"` (SQLite stays untouched exact f32!)
+    let mut cfg_i8 = ChronicleConfig::for_test(data_dir);
+    cfg_i8.embedding_backend = "hash".into();
+    cfg_i8.vector_cache_quant = "int8".into();
+    let store_i8 = ChronicleStore::open(cfg_i8).unwrap();
+    let hits_i8 = store_i8
+        .search(
+            query,
+            SearchOpts {
+                caller_agent: Some("neon"),
+                scopes: Some(vec!["episodes".into()]),
+                mode: "semantic",
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let stats_i8 = store_i8.vector_cache_stats();
+    assert_eq!(stats_i8["scopes"]["episodes"]["mode"], "int8");
+    let bytes_i8 = stats_i8["scopes"]["episodes"]["vector_bytes"]
+        .as_u64()
+        .unwrap();
+
+    // 4x compact (plus tiny 4B scale per row -> strictly < 30% of f32 bytes)
+    assert!(
+        bytes_i8 * 3 < bytes_f32,
+        "int8 slab ({bytes_i8}B) must be >3x smaller than f32 slab ({bytes_f32}B)"
+    );
+
+    assert!(!hits_f32.is_empty());
+    assert_eq!(hits_f32.len(), hits_i8.len());
+    // Top-1 hit and full ranking order must match, with cosine delta < 0.01!
+    assert_eq!(hits_f32[0].item_id, hits_i8[0].item_id);
+    for (hf, hi) in hits_f32.iter().zip(hits_i8.iter()) {
+        assert_eq!(hf.item_id, hi.item_id);
+        assert!(
+            (hf.score - hi.score).abs() < 0.01,
+            "int8 score {} drifted too far from f32 score {}",
+            hi.score,
+            hf.score
+        );
+    }
+}
+
+#[test]
+fn native_backup_scheduler_config_due_and_catchup() {
+    let td = tempfile::TempDir::new().unwrap();
+    let data_dir = td.path().join("data");
+    let dest_a = td.path().join("dest_a");
+    let dest_b = td.path().join("dest_b");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::write(
+        data_dir.join("config.toml"),
+        format!(
+            "[backup]\nenabled = true\ninterval_hours = 6\ndest = [\"{}\", \"{}\"]\nkeep_daily = 7\nkeep_weekly = 2\ninclude_slim = true\n",
+            dest_a.display().to_string().replace('\\', "\\\\"),
+            dest_b.display().to_string().replace('\\', "\\\\"),
+        ),
+    )
+    .unwrap();
+
+    let cfg = ChronicleConfig::from_env(Some(data_dir.clone()), Some("neon"));
+    assert!(cfg.backup.enabled);
+    assert_eq!(cfg.backup.interval_hours, 6);
+    assert_eq!(cfg.backup.keep_daily, 7);
+    assert_eq!(cfg.backup.keep_weekly, 2);
+    assert!(cfg.backup.include_slim);
+    assert_eq!(kiroku::backup::configured_backup_dests(&cfg).len(), 2);
+
+    // Seed a real DB so backup_chronicle has a source chronicle.db
+    let store = ChronicleStore::open(ChronicleConfig::for_test(data_dir.clone())).unwrap();
+    store
+        .record_episode(
+            "Native backup test",
+            "Verifying in-daemon scheduled backup persistence and catch-up.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    drop(store);
+
+    // Never run before -> immediately due
+    assert!(kiroku::backup::backup_schedule_due(&cfg));
+
+    let res = kiroku::backup::run_scheduled_backup(&cfg).unwrap();
+    assert_eq!(res["scheduler_status"], "ok");
+    assert!(dest_a.join("chronicle").exists());
+    assert!(dest_b.join("chronicle").exists());
+
+    // Immediately after a successful scheduled run -> NOT due again for 6h
+    assert!(!kiroku::backup::backup_schedule_due(&cfg));
+
+    // backup_status_report and doctor both surface scheduler metadata
+    let status = kiroku::backup::backup_status_report(&cfg);
+    assert_eq!(status["scheduler"]["enabled"], true);
+    assert_eq!(status["scheduler"]["interval_hours"], 6);
+    assert_eq!(status["scheduler"]["due_now"], false);
+    assert_eq!(status["scheduler"]["last_status"], "ok");
+    assert!(status["scheduler"]["last_run_at"].as_str().is_some());
+
+    let doc = kiroku::setup::run_doctor(&cfg).unwrap();
+    assert_eq!(doc["daemon"]["backup_enabled"], true);
+    assert_eq!(doc["daemon"]["backup_interval_hours"], 6);
+    assert_eq!(doc["daemon"]["backup_dest_count"], 2);
+    assert!(doc["daemon"]["backup_last_run_at"].as_str().is_some());
+
+    // Simulate an external drive reattach catch-up: mark dest_b pending_catchup=true -> immediately due!
+    let state_fp = data_dir.join("backups").join("sync_state.json");
+    let mut st: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&state_fp).unwrap()).unwrap();
+    let key_b = dest_b.to_string_lossy().to_string();
+    st["chronicle"][&key_b]["pending_catchup"] = json!(true);
+    fs::write(&state_fp, serde_json::to_string_pretty(&st).unwrap()).unwrap();
+    assert!(
+        kiroku::backup::backup_schedule_due(&cfg),
+        "reattached destination with pending_catchup=true must trigger immediate catch-up"
+    );
+}
+
+#[test]
+fn test_onnx_model_catalog_pins_mrl_and_defaults() {
+    use kiroku::embedder::{
+        ARCTIC_QUERY_PREFIX, BGE_EN_QUERY_PREFIX, EMBEDDINGGEMMA_DOC_PREFIX,
+        EMBEDDINGGEMMA_QUERY_PREFIX, ONNX_CATALOG, default_doc_prefix, default_min_similarity,
+        default_query_prefix, lookup_onnx_model,
+    };
+
+    assert_eq!(ONNX_CATALOG.len(), 4);
+    for spec in ONNX_CATALOG {
+        assert!(
+            matches!(spec.license, "MIT" | "Apache-2.0"),
+            "catalog preset {} must be MIT or Apache-2.0",
+            spec.preset
+        );
+        assert_eq!(spec.files.len(), 5);
+        for f in spec.files {
+            assert_eq!(
+                f.sha256.len(),
+                64,
+                "preset {} file {} sha256 must be 64 hex chars",
+                spec.preset,
+                f.local_name
+            );
+            assert!(
+                f.sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "preset {} file {} sha256 must be lowercase hex",
+                spec.preset,
+                f.local_name
+            );
+        }
+        assert!(spec.file_sha256(spec.onnx_local_name).is_some());
+        assert!(spec.file_sha256("tokenizer.json").is_some());
+    }
+
+    // Alias lookup across all presets
+    assert_eq!(
+        lookup_onnx_model("balanced").unwrap().model_id,
+        "BAAI/bge-base-en-v1.5"
+    );
+    assert_eq!(
+        lookup_onnx_model("fast").unwrap().model_id,
+        "BAAI/bge-small-en-v1.5"
+    );
+    assert_eq!(
+        lookup_onnx_model("light").unwrap().model_id,
+        "BAAI/bge-small-en-v1.5"
+    );
+    let arctic = lookup_onnx_model("multilingual").unwrap();
+    assert_eq!(arctic.model_id, "Snowflake/snowflake-arctic-embed-m-v2.0");
+    assert_eq!(arctic.default_dims, 256);
+    assert_eq!(arctic.native_dims, 768);
+    assert_eq!(arctic.pad_id, 1);
+    assert_eq!(arctic.resolve_dims(None), 256);
+    assert_eq!(arctic.resolve_dims(Some(768)), 768);
+    assert_eq!(arctic.resolve_dims(Some(9999)), 256);
+    // RAM guard: default chunk_chars=1500 caps max_length at 512 even on 8192-pos models
+    assert_eq!(arctic.effective_max_length(1500), 512);
+    assert_eq!(arctic.effective_max_length(4000), 2000);
+    assert_eq!(lookup_onnx_model("heavy").unwrap().model_id, "BAAI/bge-m3");
+
+    // Calibrated prefixes & min_similarity
+    assert_eq!(
+        default_query_prefix("BAAI/bge-base-en-v1.5"),
+        Some(BGE_EN_QUERY_PREFIX)
+    );
+    assert_eq!(
+        default_query_prefix("Snowflake/snowflake-arctic-embed-m-v2.0"),
+        Some(ARCTIC_QUERY_PREFIX)
+    );
+    assert_eq!(
+        default_query_prefix("google/embeddinggemma-300m"),
+        Some(EMBEDDINGGEMMA_QUERY_PREFIX)
+    );
+    assert_eq!(
+        default_doc_prefix("google/embeddinggemma-300m"),
+        Some(EMBEDDINGGEMMA_DOC_PREFIX)
+    );
+    assert_eq!(default_min_similarity("BAAI/bge-base-en-v1.5"), 0.58);
+    assert_eq!(default_min_similarity("BAAI/bge-small-en-v1.5"), 0.62);
+    assert_eq!(
+        default_min_similarity("Snowflake/snowflake-arctic-embed-m-v2.0"),
+        0.32
+    );
+    assert_eq!(default_min_similarity("google/embeddinggemma-300m"), 0.38);
+}
+
+#[test]
+fn test_hardware_probe_recommendations_and_legacy_upgrade_guard() {
+    use kiroku::setup::{HardwareSnapshot, InitOptions, recommend_from_hardware, run_init_full};
+
+    // 1. Constrained 2 GB VPS -> fast
+    let vps = HardwareSnapshot {
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        logical_cores: 2,
+        simd: vec!["AVX2".into()],
+        total_ram_mb: Some(2048),
+        available_ram_mb: Some(900),
+        wired_ram_mb: None,
+        disk_free_mb: Some(5000),
+        gpu_hint: None,
+        local_llm_processes: vec![],
+        local_http_endpoints: vec![],
+    };
+    let r_vps = recommend_from_hardware(&vps);
+    assert_eq!(r_vps["recommendation"]["english_primary"], "fast");
+    assert_eq!(r_vps["recommendation"]["heavy_feasible"], false);
+
+    // 2. 36 GB M3 Pro running live llama-server (27 GB wired, ~4 GB available) -> balanced + multilingual
+    let m3_tight = HardwareSnapshot {
+        os: "macos".into(),
+        arch: "aarch64".into(),
+        logical_cores: 12,
+        simd: vec!["NEON".into()],
+        total_ram_mb: Some(36864),
+        available_ram_mb: Some(4200),
+        wired_ram_mb: Some(27800),
+        disk_free_mb: Some(42000),
+        gpu_hint: Some("Apple Silicon Unified Memory (Metal)".into()),
+        local_llm_processes: vec!["llama-server".into()],
+        local_http_endpoints: vec![json!({"service": "llama-server", "port": 8080})],
+    };
+    let r_m3 = recommend_from_hardware(&m3_tight);
+    assert_eq!(r_m3["recommendation"]["english_primary"], "balanced");
+    assert_eq!(
+        r_m3["recommendation"]["multilingual_or_cjk"],
+        "multilingual"
+    );
+    assert_eq!(r_m3["recommendation"]["http_available"], true);
+    assert_eq!(r_m3["recommendation"]["heavy_feasible"], false);
+
+    // 3. 64 GB free workstation -> balanced / multilingual, heavy_feasible=true
+    let ws64 = HardwareSnapshot {
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        logical_cores: 16,
+        simd: vec!["AVX-512".into(), "AVX2".into()],
+        total_ram_mb: Some(65536),
+        available_ram_mb: Some(48000),
+        wired_ram_mb: None,
+        disk_free_mb: Some(200_000),
+        gpu_hint: None,
+        local_llm_processes: vec![],
+        local_http_endpoints: vec![],
+    };
+    let r_ws = recommend_from_hardware(&ws64);
+    assert_eq!(r_ws["recommendation"]["english_primary"], "balanced");
+    assert_eq!(
+        r_ws["recommendation"]["multilingual_or_cjk"],
+        "multilingual"
+    );
+    assert_eq!(r_ws["recommendation"]["heavy_feasible"], true);
+
+    // 4. Legacy v1.3 upgrade guard: existing bge-small dir without config.toml keeps bge-small
+    let td = tempfile::tempdir().unwrap();
+    let legacy_dir = td.path().join("models").join("bge-small-en-v1.5-onnx-Q");
+    fs::create_dir_all(&legacy_dir).unwrap();
+    fs::write(legacy_dir.join("model_optimized.onnx"), b"stub").unwrap();
+    let cfg_legacy = ChronicleConfig::from_env(Some(td.path().to_path_buf()), Some("neon"));
+    assert_eq!(cfg_legacy.embedding_model, "BAAI/bge-small-en-v1.5");
+    assert_eq!(cfg_legacy.models_dir(), legacy_dir);
+
+    // 5. run_init_full: http preset, invalid preset rejection, invalid MRL dims rejection, and config preservation
+    let td2 = tempfile::tempdir().unwrap();
+    let cfg_http = ChronicleConfig::for_test(td2.path().to_path_buf());
+    let init_none = run_init_full(
+        &cfg_http,
+        InitOptions {
+            skip_model: true,
+            force_config: false,
+            watcher_enabled: true,
+            watcher_interval_secs: 120,
+            user_aliases: Some(&["user".into(), "senpai".into()]),
+            embed_model: None,
+            embed_dims: None,
+            embed_http_url: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(init_none["embed_backend"], "none");
+
+    // Switching existing config to http updates [embedder] without clobbering [user] aliases
+    let init_http = run_init_full(
+        &cfg_http,
+        InitOptions {
+            skip_model: false,
+            force_config: false,
+            watcher_enabled: true,
+            watcher_interval_secs: 120,
+            user_aliases: None,
+            embed_model: Some("http"),
+            embed_dims: Some(256),
+            embed_http_url: Some("http://127.0.0.1:11434/v1/embeddings"),
+        },
+    )
+    .unwrap();
+    assert_eq!(init_http["embed_backend"], "http");
+    assert_eq!(init_http["embed_dims"], 256);
+    assert_eq!(init_http["config_embedder_updated"], true);
+    let reloaded = ChronicleConfig::from_env(Some(td2.path().to_path_buf()), None);
+    assert_eq!(reloaded.embedding_backend, "http");
+    assert_eq!(
+        reloaded.embedding_http_url.as_deref(),
+        Some("http://127.0.0.1:11434/v1/embeddings")
+    );
+    assert_eq!(reloaded.embedding_dims, Some(256));
+    assert!(reloaded.user_aliases.iter().any(|a| a == "senpai"));
+
+    // Unknown preset fails clearly
+    assert!(
+        run_init_full(
+            &cfg_http,
+            InitOptions {
+                embed_model: Some("nonexistent-model-xyz"),
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    // Out-of-range or unsupported MRL dims fails clearly
+    assert!(
+        run_init_full(
+            &cfg_http,
+            InitOptions {
+                embed_model: Some("multilingual"),
+                embed_dims: Some(2048),
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        run_init_full(
+            &cfg_http,
+            InitOptions {
+                embed_model: Some("balanced"),
+                embed_dims: Some(256),
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn test_v1_4_0_release_gate_p1_regressions() {
+    use kiroku::backup::backup_schedule_due;
+    use kiroku::config::SleepAgentConfig;
+    use kiroku::setup::{
+        InitOptions, prepare_grok_sleep_sandbox, prepare_opencode_sleep_sandbox,
+        prepare_pi_sleep_sandbox, resolve_sleep_tool_policy, run_doctor, run_init_full,
+    };
+
+    // P1-1: v1.3.5 `allow_unrestricted_tools = true` without explicit `tool_policy` must NOT
+    // silently promote grok/opencode/pi/agy to two-pass `Autonomous` (only claude/hermes).
+    for h in ["grok", "opencode", "pi", "agy", "antigravity"] {
+        let entry = SleepAgentConfig {
+            agent_id: "test".into(),
+            harness: h.into(),
+            allow_unrestricted_tools: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_sleep_tool_policy(&entry).unwrap(),
+            kiroku::config::SleepToolPolicy::KirokuOnly,
+            "{h} with legacy allow_unrestricted_tools=true must stay KirokuOnly unless tool_policy is explicit"
+        );
+    }
+
+    // P1-2: Hermetic sleep sandboxes scrub inherited config env vars and disable OpenCode project config.
+    let td_sb = tempfile::tempdir().unwrap();
+    let oc_sb =
+        prepare_opencode_sleep_sandbox(td_sb.path(), "/usr/local/bin/kiroku", "/tmp/k", "savant")
+            .unwrap();
+    assert!(
+        oc_sb
+            .env_overrides
+            .iter()
+            .any(|(k, v)| k == "OPENCODE_DISABLE_PROJECT_CONFIG" && v == "1")
+    );
+    for var in [
+        "OPENCODE_CONFIG",
+        "OPENCODE_CONFIG_CONTENT",
+        "OPENCODE_CONFIG_DIR",
+    ] {
+        assert!(
+            oc_sb.env_removes.iter().any(|k| k == var),
+            "opencode sandbox must scrub {var}"
+        );
+    }
+    let grok_sb =
+        prepare_grok_sleep_sandbox(td_sb.path(), "/usr/local/bin/kiroku", "/tmp/k", "grok")
+            .unwrap();
+    assert!(
+        grok_sb
+            .env_removes
+            .iter()
+            .any(|k| k == "GROK_CLAUDE_HOOKS_ENABLED")
+    );
+    let pi_sb = prepare_pi_sleep_sandbox(td_sb.path(), "/usr/local/bin/kiroku", "/tmp/k", "sonnet")
+        .unwrap();
+    assert!(pi_sb.env_removes.iter().any(|k| k == "PI_CONFIG_DIR"));
+
+    // P1-3: A failed backup on a mounted destination must NOT trigger 5-min pending_catchup storm.
+    let td_bk = tempfile::tempdir().unwrap();
+    let bk_data = td_bk.path().join("data");
+    let dest_ok = td_bk.path().join("dest_ok");
+    fs::create_dir_all(&bk_data).unwrap();
+    fs::create_dir_all(&dest_ok).unwrap();
+    let mut bk_cfg = ChronicleConfig::for_test(bk_data.clone());
+    bk_cfg.backup.enabled = true;
+    bk_cfg.backup.interval_hours = 6;
+    bk_cfg.backup.dest = vec![dest_ok.to_string_lossy().into_owned()];
+    fs::create_dir_all(bk_data.join("backups")).unwrap();
+    let now_iso = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    fs::write(
+        bk_data.join("backups").join("sync_state.json"),
+        serde_json::to_string_pretty(&json!({
+            "scheduler": { "last_run_at": now_iso, "last_status": "error" },
+            "chronicle": {
+                dest_ok.to_string_lossy().to_string(): {
+                    "last_attempt_at": now_iso,
+                    "last_status": "error",
+                    "pending_catchup": true,
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !backup_schedule_due(&bk_cfg),
+        "mounted destination with last_status=error must back off until interval_hours, not storm every 5m"
+    );
+
+    // P1-4: Bare `kiroku init` on an existing config.toml preserves existing http / legacy model
+    // and clears stale model_sha256/min_similarity when switching models.
+    let td_init = tempfile::tempdir().unwrap();
+    let init_dir = td_init.path().join("data");
+    fs::create_dir_all(&init_dir).unwrap();
+    fs::write(
+        init_dir.join("config.toml"),
+        r#"[embedder]
+backend = "http"
+model = "custom-http-embed"
+http_url = "http://127.0.0.1:11434/v1/embeddings"
+model_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+min_similarity = 0.62
+"#,
+    )
+    .unwrap();
+    let cfg_init = ChronicleConfig::from_env(Some(init_dir.clone()), None);
+    let res_rerun = run_init_full(
+        &cfg_init,
+        InitOptions {
+            watcher_enabled: false,
+            watcher_interval_secs: 120,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(res_rerun["embed_backend"], "http");
+    assert_eq!(res_rerun["embed_model"], "custom-http-embed");
+
+    // Switching to another model clears stale model_sha256 & min_similarity
+    let _ = run_init_full(
+        &cfg_init,
+        InitOptions {
+            embed_model: Some("none"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let cfg_after = fs::read_to_string(init_dir.join("config.toml")).unwrap();
+    assert!(!cfg_after.contains("model_sha256"));
+    assert!(!cfg_after.contains("min_similarity"));
+    assert!(!cfg_after.contains("http_url"));
+
+    // P1-7: Switching from an ONNX config (e.g., multilingual 256D) to HTTP MUST NOT inherit
+    // the old ONNX model name, MRL dims, or min_similarity!
+    fs::write(
+        init_dir.join("config.toml"),
+        r#"[embedder]
+backend = "onnx"
+model = "Snowflake/snowflake-arctic-embed-m-v2.0"
+dims = 256
+min_similarity = 0.32
+query_prefix = "query: "
+"#,
+    )
+    .unwrap();
+    let res_to_http = run_init_full(
+        &cfg_init,
+        InitOptions {
+            embed_model: Some("http"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(res_to_http["embed_backend"], "http");
+    assert_eq!(res_to_http["embed_model"], "bge-m3");
+    assert!(
+        res_to_http["embed_dims"].is_null(),
+        "switching ONNX->HTTP must not inherit ONNX dims: {res_to_http}"
+    );
+    let cfg_http_after = fs::read_to_string(init_dir.join("config.toml")).unwrap();
+    assert!(
+        !cfg_http_after.contains("snowflake-arctic"),
+        "ONNX model leaked into HTTP config:\n{cfg_http_after}"
+    );
+    assert!(
+        !cfg_http_after.contains("dims = 256"),
+        "ONNX dims leaked into HTTP config:\n{cfg_http_after}"
+    );
+    assert!(
+        !cfg_http_after.contains("min_similarity"),
+        "stale ONNX min_similarity leaked into HTTP config:\n{cfg_http_after}"
+    );
+    assert!(
+        !cfg_http_after.contains("query_prefix"),
+        "stale ONNX query_prefix leaked into HTTP config:\n{cfg_http_after}"
+    );
+
+    // P2-a: Updating URL on legacy `backend = "openai"` (same model) preserves tuned `min_similarity`.
+    fs::write(
+        init_dir.join("config.toml"),
+        r#"[embedder]
+backend = "openai"
+model = "bge-m3"
+http_url = "http://127.0.0.1:11434/v1/embeddings"
+min_similarity = 0.44
+"#,
+    )
+    .unwrap();
+    let _ = run_init_full(
+        &cfg_init,
+        InitOptions {
+            embed_http_url: Some("http://127.0.0.1:8080/v1/embeddings"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let cfg_openai_after = fs::read_to_string(init_dir.join("config.toml")).unwrap();
+    assert!(
+        cfg_openai_after.contains("min_similarity = 0.44"),
+        "updating http_url on backend='openai' must preserve min_similarity:\n{cfg_openai_after}"
+    );
+    assert!(
+        cfg_openai_after.contains("http://127.0.0.1:8080/v1/embeddings"),
+        "http_url should update:\n{cfg_openai_after}"
+    );
+
+    // P1-5: Changing vector dims for the SAME model marks stored rows missing & re-embeds them cleanly!
+    let td_dims = tempfile::tempdir().unwrap();
+    let d_dir = td_dims.path().join("data");
+    let mut cfg_256 = ChronicleConfig::for_test(d_dir.clone());
+    cfg_256.embedding_backend = "hash".into();
+    cfg_256.embedding_dims = Some(64);
+    let store_64 = ChronicleStore::open(cfg_256).unwrap();
+    store_64
+        .record_episode(
+            "MRL dims switch test",
+            "Verifying embed-missing re-embeds items when vector dims change for the same model.",
+            RecordEpisodeOpts {
+                occurred_at: Some("2026-12-20T12:00:00Z"),
+                author_agent: Some("neon"),
+                visibility: "group",
+                category: "engineering",
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    drop(store_64);
+
+    // Manually tamper stored row's dims to 32 while keeping the SAME model name (`hash-64`)
+    // to simulate switching MRL dims (e.g., arctic-m-v2 256D -> 768D) under the same model ID.
+    let conn = rusqlite::Connection::open(d_dir.join("kiroku.db")).unwrap();
+    conn.execute(
+        "UPDATE embeddings SET dims = 32, vector = zeroblob(128) WHERE item_type = 'episodes'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut cfg_64 = ChronicleConfig::for_test(d_dir.clone());
+    cfg_64.embedding_backend = "hash".into();
+    cfg_64.embedding_dims = Some(64);
+    let doc = run_doctor(&cfg_64).unwrap();
+    assert!(
+        doc["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("mismatched vector dims")),
+        "doctor must warn on dims mismatch: {:?}",
+        doc["warnings"]
+    );
+    let store_fix = ChronicleStore::open(cfg_64).unwrap();
+    let rep = store_fix
+        .embed_missing_report_with_options(&["episodes"], 16, false)
+        .unwrap();
+    assert_eq!(
+        rep.embedded, 1,
+        "embed-missing must re-embed items whose stored dims != active dims for the same model"
+    );
+    let hits = store_fix
+        .search(
+            "MRL dims switch test",
+            SearchOpts {
+                caller_agent: Some("neon"),
+                scopes: Some(vec!["episodes".into()]),
+                mode: "semantic",
+                limit: 3,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        hits.len(),
+        1,
+        "semantic search must recover immediately after dims re-embed"
+    );
 }

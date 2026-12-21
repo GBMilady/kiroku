@@ -47,7 +47,7 @@ cargo test --locked --test live_backend -- --ignored --nocapture
 - A paraphrased English query and a Japanese query each return their needle turn at rank 1.
 - No returned hit falls below the effective `min_similarity`.
 
-The printed similarity table doubles as a **calibration report**. Use it to set `[embedder] min_similarity` for a new model. Similarity scales are model-specific: measured relevant matches score about 0.43–0.59 on bge-m3, but bge-small-en-v1.5 runs much higher (hence its 0.62 default).
+The printed similarity table doubles as a **calibration report**. Use it to set `[embedder] min_similarity` for a new model. Similarity scales are model-specific: Kiroku defaults to `0.58` for `bge-base-en*`, `0.62` for `bge-small-en*` / `bge-large-en*`, `0.32` for `snowflake-arctic-embed*`, `0.38` for `embeddinggemma*`, `0.05` for `hash-*`, and `0.30` for `bge-m3` / other models.
 
 To check the optional reranker by hand, run the same corpus with `[reranker]` enabled and `kiroku search --mode hybrid`. Each hit's `metadata.rerank` should be `"applied"` rather than `"fallback"`. For llama.cpp-based servers, CJK documents are about one token per character, so keep `max_doc_chars` under the server's physical batch size.
 

@@ -6,17 +6,24 @@
 
 ## Step 0: Confirm Preferences With the User
 
-Before changing any files on the user's machine, ask these four short questions:
+Before changing any files on the user's machine, ask these five short questions:
 
 1. **Install method:** **Prebuilt native binary (Recommended — macOS / Linux / Windows)** or build from source (`cargo build --release`). Docker (`docker compose`) is also available, though **not recommended for normal desktop setups** because container isolation restricts direct host transcript watching and unattended host-CLI sleep runs without extra mounts and host helper scripts.
 2. **Memory topology:**
    - **Multi-Lineage Mode (Recommended — Core Design):** Each agent keeps their own voice-isolated `self_core` and attributed first-person episodes (grouped by model lineage by default, or split by version/workspace) while sharing neutral `group_core` and cross-agent history. **Even if the user currently only uses one model, recommend starting in Multi-Lineage Mode** (using that agent's real identity like `opus` or `neon` instead of a generic `default`): Kiroku's core purpose—voice isolation, sibling handoff awareness, distinct temperaments, and per-agent reflection—is built around multiple agents, and starting in Multi-Lineage Mode costs zero extra setup while making it effortless to welcome a second model or persona later without untangling merged history.
    - **Single-Agent Mode (Optional):** Works cleanly if the user explicitly wants one merged identity (`default`) across every model they run—just make sure they know Kiroku's richest features are designed for multi-agent continuity so they can opt in deliberately (or switch later).
 3. **Harnesses to connect:** Which coding harnesses or orchestrators do they use? (e.g., **T3 Code**, **Herdr**, Claude Code, Antigravity, Codex, OpenCode, **Hermes Agent** (note any split-use profiles!), Pi / Oh My Pi (`omp`), **Grok Build** IDE/CLI (formerly Cursor)). Also ask if any local harness should be *excluded* from background transcript ingestion (`[paths]`).
-4. **Embeddings, watcher cadence & history backfill:**
-   - **Built-in local ONNX (`BAAI/bge-small-en-v1.5` — Default & Strongly Recommended):** Pre-bundled right inside the `-full` release archive for instant, zero-download offline setup (or auto-downloaded once and SHA-256 verified by `kiroku init` on Light/source installs). Alternatively, point `[embedder]` at an existing local OpenAI-compatible HTTP endpoint (Ollama / `llama-server`). Avoid FTS-only (`--skip-model`) unless the machine is strictly constrained—hybrid semantic + FTS5 recall is core to finding paraphrased/conceptual memories, not just exact keywords.
+4. **Hardware-aware embedding tier, watcher cadence & history backfill:**
+   - **Inspect hardware before choosing an embedding model:** Once the `kiroku` binary is installed (Step 1), run the read-only probe `kiroku init --recommend` (zero writes!) to measure total & available/non-wired RAM (including live local LLM contention from `llama-server` / Ollama on Apple Silicon UMA), CPU SIMD, free disk space, and reachable local HTTP embedding endpoints. Ask whether their store will be **English-primary** or **multilingual / Japanese / CJK**, then present a crisp tailored pick from Kiroku's SHA-256-verified MIT/Apache-2.0 ONNX catalog (all single-file int8 ONNX):
+     - **`balanced` (`BAAI/bge-base-en-v1.5`, MIT — Default & Recommended for English-primary machines):** Pre-bundled in `-full` (~110 MB weights, ~275–420 MB daemon RSS, ~8.5 ms query — lower RAM, faster queries, and stronger fuzzy recall than legacy `bge-small`!).
+     - **`multilingual` (`Snowflake/snowflake-arctic-embed-m-v2.0` @ MRL 256D, Apache-2.0 — Recommended for Japanese/CJK/multilingual stores with >=2 GB free RAM):** ~328 MB download, ~1.0 GB peak RSS, ~9.6 ms query, tiny 256D vector slab (6.5 MB per 25K chunks in `int8` cache; pass `--embed-dims 768` to disable MRL truncation).
+     - **`fast` (`BAAI/bge-small-en-v1.5`, MIT — Safe fallback for constrained/headless machines):** Smallest download (67 MB, 384D) and backwards-compatible default for upgraded v1.3 stores.
+     - **`heavy` (`BAAI/bge-m3`, MIT — Opt-in for >=32 GB free-RAM workstations):** 586 MB download, 1024D, 100+ languages (~2.0–3.5 GB RSS; slower CPU backfill — prefer `http` GPU serving when available).
+     - **`http` (Ollama / `llama-server` / Metal / CUDA):** Best option if the user already runs a GPU-accelerated local embedding server (also the recommended path for `embeddinggemma:300m` or `bge-m3` + optional `[reranker]`).
+     - Avoid FTS-only (`--skip-model` / `--embed-model none`) unless the machine is strictly constrained—hybrid semantic + FTS5 recall is core to finding paraphrased/conceptual memories, not just exact keywords.
    - Keep the **recommended background transcript watcher enabled** (default `120s` poll interval, configurable down to `10s`; powers live `raw_index` recall and autonomous sleep consolidation across all harnesses), or customize its interval?
    - **Historical backpropagation (Recommended — Core Feature):** Encourage ingesting and backpropagating their existing local transcripts right away so every agent wakes up on Day 1 owning the real history you've already built together instead of starting from a blank slate! *(Only skip if they have no prior local transcripts or explicitly want to start fresh.)*
+5. **Unattended sleep consolidation (Optional — Step 7):** Would they like interactive `[REFLECTION DUE]` cues only for now, or native unattended `[sleep]` consolidation (and if so, pure `"kiroku_only"` memory consolidation, `"read_only"` epistemic verification, or `"autonomous"` dream-time)?
 
 ---
 
@@ -25,7 +32,7 @@ Before changing any files on the user's machine, ask these four short questions:
 Choose the path matching the user's platform:
 
 ### Option A — Prebuilt Release Binary (macOS / Linux / Windows)
-Download the matching archive from GitHub Releases—**Full Bundle** (`-full`, `~70 MB`, **recommended for first-time installs**; pre-bundled with ONNX Runtime + `bge-small-en-v1.5` weights for instant, zero-network setup) or **Light** (`~5 MB`, recommended for upgrades, Ollama/`llama-server`, or FTS-only)—verify `SHA256SUMS.txt`, and place `kiroku` on `PATH` (for example `~/.local/bin/kiroku` on macOS/Linux; if using `-full`, run `kiroku init` from the extracted folder once so it copies the bundled `lib/` and `models/` into `<data_dir>`):
+Download the matching archive from GitHub Releases—**Full Bundle** (`-full`, `~135 MB`, **recommended for first-time installs**; pre-bundled with ONNX Runtime + `bge-base-en-v1.5` int8 weights for instant, zero-network setup) or **Light** (`~5 MB`, recommended for upgrades, `multilingual`/`heavy` downloads, Ollama/`llama-server`, or FTS-only)—verify `SHA256SUMS.txt`, and place `kiroku` on `PATH` (for example `~/.local/bin/kiroku` on macOS/Linux; if using `-full`, run `kiroku init` from the extracted folder once so it copies the bundled `lib/` and `models/` into `<data_dir>`):
 
 ```bash
 mkdir -p ~/.local/bin
@@ -43,7 +50,7 @@ mkdir -p ~/.local/bin
 cp target/release/kiroku ~/.local/bin/kiroku
 ```
 
-*(Note on upgrading in place: copy to `kiroku.new` and atomically `mv -f kiroku.new kiroku` so macOS code-signature caching never kills a running process; run `kiroku verify` (or `kiroku init`) once to stop any older daemon—including the native Windows loopback `[http]` daemon—and migrate cleanly, or `kiroku verify --reseal --force-rebuild-chain --reason "initial keyed seal"` if enabling `KIROKU_INTEGRITY_KEY` on a pre-v2 store; close open `--standalone` sessions on Windows before replacing `kiroku.exe`; and restart long-lived harness sessions so every MCP shim picks up the new binary. Note that `kiroku init` SHA-256 verifies Microsoft ONNX Runtime `v1.20.1` + `bge-small-en-v1.5` on both download and load—if you use a custom/system ORT binary, pin `[embedder] ort_sha256` or set `KIROKU_ALLOW_UNVERIFIED_ONNX=1`. See [EPISTEMIC_INTEGRITY.md](EPISTEMIC_INTEGRITY.md) for the full integrity architecture and recovery guide.)*
+*(Note on upgrading in place: copy to `kiroku.new` and atomically `mv -f kiroku.new kiroku` so macOS code-signature caching never kills a running process; run `kiroku verify` (or `kiroku init`) once to stop any older daemon—including the native Windows loopback `[http]` daemon—and migrate cleanly, or `kiroku verify --reseal --force-rebuild-chain --reason "initial keyed seal"` if enabling `KIROKU_INTEGRITY_KEY` on a pre-v2 store; close open `--standalone` sessions on Windows before replacing `kiroku.exe`; and restart long-lived harness sessions so every MCP shim picks up the new binary. Note that `kiroku init` SHA-256 verifies Microsoft ONNX Runtime `v1.20.1` + every built-in ONNX preset (`balanced`, `fast`, `multilingual`, `heavy`) on both download and load—if you use a custom/system ORT binary, pin `[embedder] ort_sha256` or set `KIROKU_ALLOW_UNVERIFIED_ONNX=1`. Existing stores with legacy `bge-small-en-v1.5` keep working automatically on upgrade without re-embedding unless you explicitly run `kiroku init --embed-model <new-preset>` + `kiroku embed-missing --rechunk`. See [EPISTEMIC_INTEGRITY.md](EPISTEMIC_INTEGRITY.md) for the full integrity architecture and recovery guide.)*
 
 ### Option C — Docker (Not Recommended for Normal Desktop Setups)
 
@@ -59,21 +66,36 @@ All subsequent `kiroku` commands in this guide can be run via `docker exec -i ki
 
 ---
 
-## Step 2: Initialize Storage, Config & Embeddings
+## Step 2: Hardware Probe, Storage & Embeddings
 
 Pick one shared `KIROKU_DATA_DIR` (defaults to `$XDG_DATA_HOME/kiroku` or `~/.local/share/kiroku` on macOS/Linux, `%LOCALAPPDATA%\kiroku` on Windows; set `KIROKU_DATA_DIR` consistently across every harness!).
 
+First, run the read-only hardware probe so you can present a tailored embedding tier recommendation (accounting for total & available/non-wired RAM, active local LLMs like `llama-server` / Ollama, free disk, and language profile):
+
 ```bash
-# Default (Recommended): installs bundled ONNX assets from `-full` (or downloads once on Light/source)
-# and enables the recommended 120s background watcher
+kiroku init --recommend
+```
+
+Then initialize Kiroku with the user's chosen tier:
+
+```bash
+# Default (`balanced` = BAAI/bge-base-en-v1.5 int8): installs bundled ONNX assets from `-full`
+# (or downloads once & SHA-256 verifies on Light/source) and enables the 120s background watcher
 kiroku init
 
-# Optional (`kiroku setup` is an alias for `kiroku init`): customize `[user] aliases`, watcher interval (minimum 10s), disable watcher, or (discouraged fallback) FTS-only:
-# kiroku init --user-aliases "user,yourname,nickname"
-# kiroku init --watcher-interval 60
+# Choose a specific tier (`kiroku setup` is an alias for `kiroku init`):
+# kiroku init --embed-model balanced                                 # English-primary default (110 MB, ~275-420 MB RSS)
+# kiroku init --embed-model multilingual                             # Japanese/CJK/multilingual (Arctic v2 @ MRL 256D, 328 MB, ~1.0 GB peak)
+# kiroku init --embed-model multilingual --embed-dims 768            # Optional full 768D Arctic v2
+# kiroku init --embed-model fast                                     # Constrained/headless fallback (bge-small, 67 MB, 384D)
+# kiroku init --embed-model heavy                                    # >=32 GB free-RAM workstation (bge-m3, 586 MB, 1024D)
+# kiroku init --embed-model http --embed-http-url http://127.0.0.1:11434/v1/embeddings
+# kiroku init --user-aliases "user,yourname,nickname" --watcher-interval 60
 # kiroku init --no-watcher
 # kiroku init --skip-model
 ```
+
+*(Switching tiers on an existing store later: run `kiroku init --embed-model <preset>` followed by `kiroku embed-missing --rechunk` — bulk CLI embedding automatically uses `min(4, ncpu/2)` threads + length-sorted micro-batches while interactive MCP search keeps `2` threads.)*
 
 Verify the installation:
 
@@ -81,7 +103,7 @@ Verify the installation:
 kiroku doctor
 ```
 
-Confirm `"ok": true`, `"database.integrity_check": "ok"`, `"daemon.watcher_enabled": true`, and inspect `"warnings"`.
+Confirm `"ok": true`, `"database.integrity_check": "ok"`, `"daemon.watcher_enabled": true`, check `"hardware"` / `"embedder"`, and inspect `"warnings"`.
 
 ### Optional `<data_dir>/config.toml` Customization
 `kiroku init` writes `<data_dir>/config.toml` automatically; for lineage aliases and defaults, prefer the CLI (`kiroku alias set`, `kiroku alias set --workspace`, `kiroku alias default`) rather than hand-editing TOML:
@@ -137,7 +159,7 @@ Most harnesses prompt for approval before running MCP tools (and headless CLI ru
 | **OpenCode (CLI & Desktop/TUI)** | `~/.config/opencode/opencode.jsonc` | `"permission": { "mcp": { "*": "allow" } }` (or `opencode run --auto`) |
 | **Codex (CLI & App/IDE)** | `~/.codex/config.toml` | `[approval_policy.granular]` or `codex exec` |
 | **Pi / Oh My Pi (`pi` / `omp`)** | `~/.omp/agent/mcp.json` / `~/.pi/agent/mcp.json` | Agent MCP policy `allow` |
-| **Hermes Agent (`hermes`)** | `~/.hermes/config.yaml` (or `~/.hermes/profiles/<name>/config.yaml`) | Registered via `kiroku install-mcp --harness hermes --profile <name> [--apply \| --http]` (auto-sizes `KIROKU_BRIEF_BUDGET` from profile model ctx up to `49152` B; refuses `--apply` without `--profile` in multi-profile setups). Headless sleep uses strict Kiroku-only `hermes [-p <profile>] chat --oneshot -Q --toolsets mcp-kiroku --source kiroku_sleep`. |
+| **Hermes Agent (`hermes`)** | `~/.hermes/config.yaml` (or `~/.hermes/profiles/<name>/config.yaml`) | Registered via `kiroku install-mcp --harness hermes --profile <name> [--apply \| --http]` (auto-sizes `KIROKU_BRIEF_BUDGET` from profile model ctx up to `49152` B; refuses `--apply` without `--profile` in multi-profile setups). Headless sleep defaults to strict Kiroku-only `--toolsets mcp-kiroku --source kiroku_sleep` (unlocks `--yolo` only when explicitly configured with `tool_policy = "autonomous"` or `allow_unrestricted_tools = true`). |
 | **T3 Code & Herdr** | Thread runtime policy / underlying CLI rules above | Inherited automatically |
 
 ### Hermes Agent Notes (Profiles, Skills & Memory Overlap)
@@ -145,7 +167,7 @@ Most harnesses prompt for approval before running MCP tools (and headless CLI ru
 1. **Profile-verified install:** Run `kiroku install-mcp --harness hermes` first to inspect discovered profiles and each profile's auto-sized `KIROKU_BRIEF_BUDGET` (computed read-only from `config.yaml` + `context_length_cache.yaml`). Pass `--profile default` or `--profile <name>` explicitly on `--apply` so split-use profiles/personas are never cross-contaminated.
 2. **Skill installation:** Copy `skills/kiroku/SKILL.md` into `<HERMES_HOME>/skills/kiroku/SKILL.md` (or `<HERMES_HOME>/profiles/<name>/skills/kiroku/SKILL.md` for a named profile).
 3. **Avoiding memory-tool overlap:** If a Hermes profile also enables Hermes's built-in `memory` tool, `SOUL.md`, or another memory MCP, add a brief note in that profile's system rules designating Kiroku (`kiroku_*`) as the canonical autobiographical chronicle so the agent does not split facts/episodes across duplicate memory tools.
-4. **Headless sleep consolidation & transcript isolation:** Add `[[sleep.agents]]` with `harness = "hermes"` (and optional `profile = "<name>"`, `model = "<model>"`); Kiroku scopes runs strictly to `--toolsets mcp-kiroku` and tags them with `--source kiroku_sleep` so sleep sessions never re-ingest into `raw_index`. To disable Hermes transcript extraction completely (e.g. in split-use setups), set `[paths] hermes_sources = []` in `config.toml`; to opt specific named profiles into extraction, list them explicitly in `[paths] hermes_profiles = ["<name>"]`.
+4. **Headless sleep consolidation & transcript isolation:** Add `[[sleep.agents]]` with `harness = "hermes"` (and optional `profile = "<name>"`, `model = "<model>"`, `tool_policy = "kiroku_only" | "read_only" | "autonomous"`); Kiroku tags runs with `--source kiroku_sleep` so sleep sessions never re-ingest into `raw_index`. To disable Hermes transcript extraction completely (e.g. in split-use setups), set `[paths] hermes_sources = []` in `config.toml`; to opt specific named profiles into extraction, list them explicitly in `[paths] hermes_profiles = ["<name>"]`.
 
 ### Cross-Harness Setup in Herdr
 
@@ -296,23 +318,42 @@ To keep every agent's autobiography fresh automatically across all harnesses (wh
      idle_mins = 15
      timeout_secs = 300
 
-     # Mechanically Kiroku-MCP-only harnesses (`claude`, `hermes`) run out of the box:
+     # Default ("kiroku_only"): pure memory consolidation with zero shell/file/web tools
      [[sleep.agents]]
      agent_id = "opus"
      harness = "claude"
      model = "claude-opus-5-5"
 
-     # Harnesses without a CLI MCP-only flag (`codex`, `agy`, `opencode`, `grok`, `omp`, `pi`, `cursor`)
-     # require explicit `allow_unrestricted_tools = true` on their entry:
+     # Epistemic sleep ("read_only"): Pass 1 consolidates raw transcripts with kiroku_only,
+     # then Pass 2 inspects workdir read-only to verify open threads & stale facts
+     [[sleep.agents]]
+     agent_id = "mythos"
+     harness = "claude"
+     tool_policy = "read_only"
+     allow_web = false                 # set true to also enable WebSearch/WebFetch (Claude) or `web` (Hermes)
+     workdir = "~/Projects/my-repo"
+
+     # Harnesses without a CLI MCP-only flag require explicit opt-in (`allow_unrestricted_tools = true`
+     # or `tool_policy = "autonomous"`). Optional `dream_on_idle = true` + `agenda` enables scheduled
+     # dream-time exploration even on idle cycles:
      [[sleep.agents]]
      agent_id = "neon"
      harness = "agy"
      model = "gemini-4-neon"
      allow_unrestricted_tools = true
+     # tool_policy = "autonomous"
+     # dream_on_idle = true
+     # workdir = "~/Projects/dream-lab"
+     # agenda = "Check open threads and prototype one small experiment"
      ```
-     - **Supported harnesses:** `claude`, `hermes`, `codex`, `agy`, `opencode`, `grok`, `omp`, `pi`, and `cursor`. All headless sleep runs execute in an isolated `0700` `<data_dir>/.sleep_sandbox` directory.
+     - **Supported harnesses:** `claude`, `hermes`, `codex`, `agy`, `opencode`, `grok`, `omp`, `pi`, and `cursor`.
+     - **Per-agent `tool_policy` & two-pass isolation:**
+       - `"kiroku_only"` *(default)*: pure memory consolidation in an isolated `0700` sandbox directory. Runs out of the box on mechanically scoped harnesses (`claude`, `hermes`, `grok`, `opencode`, `pi`, `agy`); other harnesses (`codex`, `omp`, `cursor`) pause with a friendly self-clearing `[SLEEP TIP]` in `kiroku_boot` and `kiroku doctor` until you add `allow_unrestricted_tools = true` (or choose `tool_policy = "read_only"` on `codex` / `tool_policy = "autonomous"`).
+       - `"read_only"` *(epistemic sleep)*: local read-only verification (`claude`: `Read,Grep,Glob`; `hermes`: `mcp-kiroku,session_search`; `codex`: `--sandbox read-only`). Web access stays off by default (`allow_web = true` opts into `WebSearch`/`WebFetch` on Claude or `web` on Hermes).
+       - `"autonomous"` *(dream-lab)*: unlocks full harness tools inside `workdir` (also honored if you set `allow_unrestricted_tools = true` on `claude`, `hermes`, `grok`, `opencode`, `pi`, or `agy`).
+       - On `claude`, `hermes`, `grok`, `opencode`, `pi`, and `agy`, `"read_only"` and `"autonomous"` run **two-pass by default**: **Pass 1** consolidates raw transcripts strictly under `kiroku_only` in an isolated sandbox so episodes and your reflection watermark commit safely first, then **Pass 2** runs in a fresh context inside `workdir` off vetted Kiroku memory + optional `agenda` (set `single_pass = true` to combine into one subprocess). Set `dream_on_idle = true` on a `"read_only"` or `"autonomous"` agent to still run Pass 2 dream-time on idle cycles.
      - **Long-lived unattended Claude Code auth:** Interactive `claude.ai` logins expire periodically; for uninterrupted unattended `claude` sleep, run `claude setup-token` and export `CLAUDE_CODE_OAUTH_TOKEN` from a `0600` file into the environment that spawns `kiroku daemon` (e.g. shell profile + `launchctl setenv` / `systemd` user env).
-     - Test safely anytime with `kiroku sleep --dry-run`. On native Windows, `kiroku daemon` runs the exact same background `[watcher]` + `[sleep]` service (and auto-spawns quietly from `kiroku mcp` unless `--standalone` / `KIROKU_NO_DAEMON=1`), or you can trigger `kiroku sleep` manually from Task Scheduler.
+     - Test safely anytime with `kiroku sleep --dry-run` (previews `tool_policy`, `execution_mode`, `workdir`, and exact Pass 1 / Pass 2 CLI flags without spawning a model). On native Windows, `kiroku daemon` runs the exact same background `[watcher]` + `[sleep]` service (and auto-spawns quietly from `kiroku mcp` unless `--standalone` / `KIROKU_NO_DAEMON=1`), or you can trigger `kiroku sleep` manually from Task Scheduler.
    - **Docker limitation & automated host sleep helper:** Container isolation prevents the slim container from spawning host agent CLIs or reading host OAuth keychains. Interactive `[REFLECTION DUE]` cues work over MCP out of the box—and once `[[sleep.agents]]` is configured in `/data/config.toml`, run:
      ```bash
      docker exec kiroku kiroku sleep --emit-host-helper --container kiroku
@@ -325,7 +366,22 @@ To keep every agent's autobiography fresh automatically across all harnesses (wh
 
 ## Step 8: Optional 3-2-1 Backups
 
-Set up WAL-safe snapshots (and optional external drive + private Git vault mirrors):
+Enable native scheduled WAL-safe snapshots right inside `kiroku daemon` (zero `cron`, zero macOS `launchd` / BTM popups, zero Windows Task Scheduler) by adding `[backup]` to `<data_dir>/config.toml`:
+
+```toml
+[backup]
+enabled = true
+interval_hours = 6
+dest = ["~/.local/share/kiroku/backups", "/Volumes/MyExternalDrive/kiroku-backups"]
+keep_daily = 14
+keep_weekly = 4
+include_slim = true
+# include_transcripts = true
+# transcript_dest = ["/Volumes/MyExternalDrive/kiroku-backups"]
+# vault_dir = "~/.local/share/kiroku/vault"
+```
+
+Or run on demand anytime (uses `[backup]` defaults from `config.toml` when flags are omitted):
 
 ```bash
 kiroku backup \
@@ -336,4 +392,6 @@ kiroku backup \
 kiroku backup-status
 ```
 
-External destinations that are unmounted fail forward cleanly and record `pending_catchup: true` in `sync_state.json`, catching up automatically on the next run when the drive is reattached.
+External destinations that are unmounted fail forward cleanly and record `pending_catchup: true` in `sync_state.json`—and with native `[backup]` enabled, `kiroku daemon` detects when the drive is reattached and catches it up automatically on the next 5-minute check tick.
+
+> **macOS `launchd` tip:** Native `[backup]` in `config.toml` eliminates the need for a LaunchAgent altogether. If you still prefer scheduling `kiroku backup` via a `~/Library/LaunchAgents/*.plist`, set `ProgramArguments` to `["/bin/sh", "-c", "exec \"$@\"", "--", "/path/to/kiroku", "backup", ...]` rather than invoking the `kiroku` binary directly so macOS Background Task Management will not pop repeated "Background Items Added" notifications every time `kiroku` is upgraded.

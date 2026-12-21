@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use sha2::{Digest, Sha256};
 
-pub const DEFAULT_EMBEDDING_MODEL: &str = "BAAI/bge-small-en-v1.5";
+pub const DEFAULT_EMBEDDING_MODEL: &str = "BAAI/bge-base-en-v1.5";
+pub const LEGACY_DEFAULT_EMBEDDING_MODEL: &str = "BAAI/bge-small-en-v1.5";
 pub const DEFAULT_AGENT_ID: &str = "default";
 pub const GROUP_SCOPE: &str = "group";
 pub const USER_SCOPE: &str = "user";
@@ -227,6 +228,8 @@ pub struct FileConfig {
     #[serde(default)]
     pub sleep: SleepSection,
     #[serde(default)]
+    pub backup: BackupSection,
+    #[serde(default)]
     pub updates: UpdatesSection,
     #[serde(default)]
     pub paths: PathsSection,
@@ -402,7 +405,41 @@ fn load_integrity_key(
     (None, None)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Per-agent tool capability policy for unattended sleep consolidation & independent dream-time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SleepToolPolicy {
+    /// Pure memory consolidation only — zero shell, filesystem, or web tools.
+    #[default]
+    KirokuOnly,
+    /// Epistemic sleep — local read-only inspection + Kiroku MCP (web off unless `allow_web = true`).
+    ReadOnly,
+    /// Dream-lab independent activity — full harness tools inside `workdir` with optional `agenda`.
+    Autonomous,
+}
+
+impl SleepToolPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::KirokuOnly => "kiroku_only",
+            Self::ReadOnly => "read_only",
+            Self::Autonomous => "autonomous",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> anyhow::Result<Self> {
+        match raw.trim().to_lowercase().as_str() {
+            "kiroku_only" | "kiroku-only" => Ok(Self::KirokuOnly),
+            "read_only" | "read-only" => Ok(Self::ReadOnly),
+            "autonomous" => Ok(Self::Autonomous),
+            other => Err(anyhow::anyhow!(
+                "Invalid sleep tool_policy {other:?}; expected one of: \"kiroku_only\", \"read_only\", \"autonomous\""
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SleepAgentConfig {
     pub agent_id: String,
     /// Harness CLI to invoke: agy | claude | codex | opencode | grok | omp | pi | cursor | hermes
@@ -414,9 +451,35 @@ pub struct SleepAgentConfig {
     #[serde(default)]
     pub profile: Option<String>,
     /// Explicit opt-in required for harnesses whose headless CLI cannot mechanically restrict
-    /// tools to Kiroku MCP / read-only sandbox (agy, opencode, omp, pi, cursor). Default: false.
+    /// tools for the requested `tool_policy` (e.g. `kiroku_only` on codex/omp/cursor).
+    /// On mechanically scoped harnesses (`claude`, `hermes`, `grok`, `opencode`, `pi`, `agy`),
+    /// setting `allow_unrestricted_tools = true` without an explicit `tool_policy` also unlocks
+    /// full tools (`autonomous`) instead of keeping them locked to Kiroku MCP.
     #[serde(default)]
     pub allow_unrestricted_tools: bool,
+    /// Optional tool capability tier: `"kiroku_only"` (default) | `"read_only"` | `"autonomous"`.
+    #[serde(default)]
+    pub tool_policy: Option<String>,
+    /// Allow read-only web lookup (`WebSearch`/`WebFetch` on Claude, `web` toolset on Hermes)
+    /// when `tool_policy = "read_only"`. Default: false.
+    #[serde(default)]
+    pub allow_web: bool,
+    /// Force single-pass execution instead of Pass 1 (`kiroku_only` raw transcript consolidation)
+    /// followed by Pass 2 (`read_only` / `autonomous` independent activity). Default: false.
+    #[serde(default)]
+    pub single_pass: bool,
+    /// When `tool_policy` is `"read_only"` or `"autonomous"`, also run Pass 2 dream-time on idle
+    /// cycles (no new pending sessions/episodes) so the agent can verify open threads or pursue a
+    /// curiosity from `personal_focus` / `agenda` and leave a morning episode. Default: false.
+    #[serde(default)]
+    pub dream_on_idle: bool,
+    /// Optional working directory for Pass 2 (`read_only` / `autonomous`) independent activity
+    /// (supports `~`). Pass 1 raw transcript consolidation ALWAYS runs in `<data_dir>/.sleep_sandbox`.
+    #[serde(default)]
+    pub workdir: Option<String>,
+    /// Optional user-defined sleep/dream-time agenda or focus instructions for Pass 2.
+    #[serde(default)]
+    pub agenda: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -456,6 +519,74 @@ impl Default for SleepSection {
             idle_mins: default_sleep_idle_mins(),
             timeout_secs: default_sleep_timeout_secs(),
             agents: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupSection {
+    /// Run native 3-2-1 WAL-safe backups inside the shared daemon (zero cron / launchd / Task Scheduler).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Hours between scheduled backups (default 6h, min 1h).
+    #[serde(default = "default_backup_interval_hours")]
+    pub interval_hours: u64,
+    /// Backup destination directories (supports `~`; empty defaults to `<data_dir>/backups`).
+    #[serde(default)]
+    pub dest: Vec<String>,
+    /// Daily snapshots to retain per destination (default 14).
+    #[serde(default = "default_backup_keep_daily")]
+    pub keep_daily: usize,
+    /// Weekly snapshots to retain per destination (default 4).
+    #[serde(default = "default_backup_keep_weekly")]
+    pub keep_weekly: usize,
+    /// Also write a slimmed `chronicle-slim.db.gz` snapshot without raw transcripts/embeddings.
+    #[serde(default)]
+    pub include_slim: bool,
+    /// Mirror raw session transcript replays alongside database snapshots.
+    #[serde(default)]
+    pub include_transcripts: bool,
+    /// Optional separate destinations for transcript replays (defaults to `dest` when empty).
+    #[serde(default)]
+    pub transcript_dest: Vec<String>,
+    /// Optional private Git vault directory for offsite markdown + slim DB + redacted replay sync.
+    #[serde(default)]
+    pub vault_dir: Option<String>,
+    /// Push to remote after committing in `vault_dir` (default true).
+    #[serde(default = "default_backup_true")]
+    pub vault_push: bool,
+    /// Include redacted transcript replays in `vault_dir` (default true).
+    #[serde(default = "default_backup_true")]
+    pub vault_replays: bool,
+}
+
+fn default_backup_true() -> bool {
+    true
+}
+fn default_backup_interval_hours() -> u64 {
+    6
+}
+fn default_backup_keep_daily() -> usize {
+    14
+}
+fn default_backup_keep_weekly() -> usize {
+    4
+}
+
+impl Default for BackupSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_hours: default_backup_interval_hours(),
+            dest: Vec::new(),
+            keep_daily: default_backup_keep_daily(),
+            keep_weekly: default_backup_keep_weekly(),
+            include_slim: false,
+            include_transcripts: false,
+            transcript_dest: Vec::new(),
+            vault_dir: None,
+            vault_push: true,
+            vault_replays: true,
         }
     }
 }
@@ -536,6 +667,19 @@ pub struct EmbedderSection {
     pub min_similarity: Option<f32>,
 }
 
+/// Chunk count threshold at which `[search] vector_cache_quant = "auto"` automatically switches
+/// a scope's in-RAM scan slab from lossless `f32` to 4×-compact symmetric `int8` (SQLite stays `f32`).
+pub const AUTO_INT8_VECTOR_THRESHOLD: usize = 50_000;
+
+/// Resolve whether an in-RAM vector cache slab of `chunk_count` rows should use symmetric `int8`.
+pub fn resolve_vector_cache_int8(mode: &str, chunk_count: usize) -> bool {
+    match mode.trim().to_lowercase().as_str() {
+        "int8" | "i8" => true,
+        "f32" | "float32" | "off" => false,
+        _ => chunk_count >= AUTO_INT8_VECTOR_THRESHOLD,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchSection {
     /// Mild recency boost weight (0.0 disables). Pinned & self_model episodes are exempt from decay.
@@ -544,6 +688,11 @@ pub struct SearchSection {
     /// Half-life in days for mild recency boost.
     #[serde(default = "default_recency_half_life")]
     pub recency_half_life_days: f64,
+    /// In-RAM vector cache storage format: `"auto"` (default: `f32` below 50,000 chunks per scope,
+    /// automatic 4×-compact symmetric `int8` at >= 50,000 chunks), `"f32"`, or `"int8"`.
+    /// SQLite `embeddings.vector` always remains exact `f32`. Env override: `KIROKU_VECTOR_CACHE_QUANT`.
+    #[serde(default = "default_vector_cache_quant")]
+    pub vector_cache_quant: String,
 }
 
 fn default_recency_weight() -> f64 {
@@ -552,12 +701,16 @@ fn default_recency_weight() -> f64 {
 fn default_recency_half_life() -> f64 {
     45.0
 }
+fn default_vector_cache_quant() -> String {
+    "auto".to_string()
+}
 
 impl Default for SearchSection {
     fn default() -> Self {
         Self {
             recency_weight: default_recency_weight(),
             recency_half_life_days: default_recency_half_life(),
+            vector_cache_quant: default_vector_cache_quant(),
         }
     }
 }
@@ -1127,6 +1280,7 @@ pub struct ChronicleConfig {
     pub embedding_http_url: Option<String>,
     pub embedding_http_api_key: Option<String>,
     pub embedding_dims: Option<usize>,
+    pub embedding_intra_threads: Option<usize>,
     pub embedding_query_prefix: Option<String>,
     pub embedding_doc_prefix: Option<String>,
     pub embedding_chunk_chars: Option<usize>,
@@ -1144,9 +1298,11 @@ pub struct ChronicleConfig {
     pub socket_path: PathBuf,
     pub recency_weight: f64,
     pub recency_half_life_days: f64,
+    pub vector_cache_quant: String,
     pub brief_budget_bytes: usize,
     pub watcher: WatcherSection,
     pub sleep: SleepSection,
+    pub backup: BackupSection,
     pub updates: UpdatesSection,
     /// Optional HMAC-SHA256 secret key (from `KIROKU_INTEGRITY_KEY`, `KIROKU_INTEGRITY_KEY_FILE`, or `[integrity] key_file`).
     pub integrity_key: Option<Vec<u8>>,
@@ -1227,16 +1383,52 @@ impl ChronicleConfig {
             .or(file_cfg.defaults.timezone.clone())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(detect_local_timezone);
-        let model = env_kiroku("EMBED_MODEL")
-            .or(file_cfg.embedder.model.clone())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_EMBEDDING_MODEL.to_string());
         let backend = env_kiroku("EMBEDDER")
             .or(file_cfg.embedder.backend.clone())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "onnx".to_string());
+        let raw_model = env_kiroku("EMBED_MODEL")
+            .or(file_cfg.embedder.model.clone())
+            .filter(|s| !s.trim().is_empty());
+        let model = match raw_model {
+            Some(m) => {
+                // Only expand ONNX shorthand presets ("balanced", "fast", "multilingual", "heavy")
+                // when using the ONNX backend; preserve verbatim HTTP/Ollama names like "bge-m3".
+                if backend.eq_ignore_ascii_case("onnx") {
+                    crate::embedder::lookup_onnx_model(&m)
+                        .map(|spec| spec.model_id.to_string())
+                        .unwrap_or(m)
+                } else {
+                    m
+                }
+            }
+            None => {
+                // Seamless upgrade guard: if an existing store already has the legacy v1.3
+                // bge-small model on disk (and not bge-base), keep using bge-small automatically.
+                let legacy_onnx = resolved_data
+                    .join("models")
+                    .join("bge-small-en-v1.5-onnx-Q")
+                    .join("model_optimized.onnx");
+                let balanced_onnx = resolved_data
+                    .join("models")
+                    .join("bge-base-en-v1.5-onnx-int8")
+                    .join("model_int8.onnx");
+                if legacy_onnx.is_file() && !balanced_onnx.is_file() {
+                    LEGACY_DEFAULT_EMBEDDING_MODEL.to_string()
+                } else {
+                    DEFAULT_EMBEDDING_MODEL.to_string()
+                }
+            }
+        };
         let http_url = env_kiroku("EMBED_HTTP_URL").or(file_cfg.embedder.http_url.clone());
         let http_api_key = env_kiroku("EMBED_HTTP_KEY").or(file_cfg.embedder.http_api_key.clone());
+        let embedding_dims = env_kiroku("EMBED_DIMS")
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&d| d > 0)
+            .or(file_cfg.embedder.dims);
+        let embedding_intra_threads = env_kiroku("EMBED_THREADS")
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0);
         let query_prefix =
             env_kiroku_allow_empty("EMBED_QUERY_PREFIX").or(file_cfg.embedder.query_prefix.clone());
         let doc_prefix =
@@ -1468,6 +1660,15 @@ impl ChronicleConfig {
         reranker.max_doc_chars = reranker.max_doc_chars.max(64);
         reranker.timeout_secs = reranker.timeout_secs.max(1);
 
+        let mut backup = file_cfg.backup.clone();
+        if let Some(v) = env_kiroku("BACKUP_ENABLED") {
+            backup.enabled =
+                v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes");
+        }
+        backup.interval_hours = backup.interval_hours.max(1);
+        backup.keep_daily = backup.keep_daily.max(1);
+        backup.keep_weekly = backup.keep_weekly.max(1);
+
         Self {
             data_dir: resolved_data,
             t3_userdata_dir,
@@ -1489,7 +1690,8 @@ impl ChronicleConfig {
             embedding_backend: backend,
             embedding_http_url: http_url,
             embedding_http_api_key: http_api_key,
-            embedding_dims: file_cfg.embedder.dims,
+            embedding_dims,
+            embedding_intra_threads,
             embedding_query_prefix: query_prefix,
             embedding_doc_prefix: doc_prefix,
             embedding_chunk_chars: file_cfg.embedder.chunk_chars,
@@ -1505,9 +1707,14 @@ impl ChronicleConfig {
             socket_path,
             recency_weight: file_cfg.search.recency_weight,
             recency_half_life_days: file_cfg.search.recency_half_life_days,
+            vector_cache_quant: env_kiroku("VECTOR_CACHE_QUANT")
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(file_cfg.search.vector_cache_quant),
             brief_budget_bytes,
             watcher,
             sleep,
+            backup,
             updates,
             integrity_key,
             integrity_key_error,
@@ -1541,6 +1748,7 @@ impl ChronicleConfig {
             embedding_http_url: None,
             embedding_http_api_key: None,
             embedding_dims: None,
+            embedding_intra_threads: None,
             embedding_query_prefix: None,
             embedding_doc_prefix: None,
             embedding_chunk_chars: None,
@@ -1556,6 +1764,7 @@ impl ChronicleConfig {
             socket_path: sock,
             recency_weight: 0.0,
             recency_half_life_days: 45.0,
+            vector_cache_quant: default_vector_cache_quant(),
             brief_budget_bytes: DEFAULT_BRIEF_BUDGET_BYTES,
             watcher: WatcherSection {
                 enabled: false,
@@ -1563,6 +1772,7 @@ impl ChronicleConfig {
                 embed_new_turns: false,
             },
             sleep: SleepSection::default(),
+            backup: BackupSection::default(),
             updates: UpdatesSection {
                 check_enabled: false,
                 check_interval_hours: 24,
@@ -1663,19 +1873,39 @@ impl ChronicleConfig {
     }
 
     pub fn models_dir(&self) -> PathBuf {
-        let local = self
-            .data_dir
-            .join("models")
-            .join("bge-small-en-v1.5-onnx-Q");
-        if local.join("model_optimized.onnx").exists() {
+        let spec = crate::embedder::lookup_onnx_model(&self.embedding_model)
+            .unwrap_or_else(crate::embedder::default_onnx_spec);
+        let local = self.data_dir.join("models").join(spec.dir_slug);
+        if local.join(spec.onnx_local_name).exists() {
             return local;
         }
         if let Ok(exe) = env::current_exe()
             && let Some(parent) = exe.parent()
         {
-            let bundled = parent.join("models").join("bge-small-en-v1.5-onnx-Q");
-            if bundled.join("model_optimized.onnx").exists() {
+            let bundled = parent.join("models").join(spec.dir_slug);
+            if bundled.join(spec.onnx_local_name).exists() {
                 return bundled;
+            }
+        }
+        // Backwards-compatibility fallback: if using the default model name and a legacy
+        // `bge-small-en-v1.5-onnx-Q` directory is present locally, resolve it cleanly.
+        let legacy = crate::embedder::legacy_fast_onnx_spec();
+        if spec.dir_slug != legacy.dir_slug
+            && self
+                .embedding_model
+                .eq_ignore_ascii_case(DEFAULT_EMBEDDING_MODEL)
+        {
+            let legacy_local = self.data_dir.join("models").join(legacy.dir_slug);
+            if legacy_local.join(legacy.onnx_local_name).exists() {
+                return legacy_local;
+            }
+            if let Ok(exe) = env::current_exe()
+                && let Some(parent) = exe.parent()
+            {
+                let legacy_bundled = parent.join("models").join(legacy.dir_slug);
+                if legacy_bundled.join(legacy.onnx_local_name).exists() {
+                    return legacy_bundled;
+                }
             }
         }
         local

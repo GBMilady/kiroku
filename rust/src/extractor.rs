@@ -2979,11 +2979,7 @@ pub fn extract_all_harnesses_with_known(
 
     // Exclude Kiroku's own autonomous sleep-consolidation housekeeping runs across all harnesses
     // so sleep sessions never pollute raw_index or trigger self-referential 12h reflection loops.
-    let sleep_meta_cids: std::collections::HashSet<String> = all
-        .iter()
-        .filter(|t| is_sleep_consolidation_opening_turn(&t.role, t.step_index, &t.content))
-        .map(|t| t.conversation_id.clone())
-        .collect();
+    let sleep_meta_cids = sleep_meta_conversation_ids(&all);
     let sleep_excluded = if !sleep_meta_cids.is_empty() {
         let before = all.len();
         all.retain(|t| !sleep_meta_cids.contains(&t.conversation_id));
@@ -3033,13 +3029,9 @@ pub fn extract_all_harnesses_with_known(
     }
 }
 
-/// Identify a Kiroku autonomous sleep-consolidation prompt strictly on the conversation's
-/// opening user turn (`role == "user" && step_index <= 1`), so ordinary chats that merely
-/// quote or discuss `# Kiroku First-Person Sleep Consolidation` mid-conversation are NEVER dropped!
-pub fn is_sleep_consolidation_opening_turn(role: &str, step_index: i64, content: &str) -> bool {
-    if role != "user" || step_index > 1 {
-        return false;
-    }
+/// Returns `true` when `content` begins with a Kiroku autonomous sleep-consolidation or Pass 2
+/// dream-time prompt header (optionally wrapped in `<user_query>` / `<USER_REQUEST>` / `<user_request>`).
+pub fn is_sleep_consolidation_prompt(content: &str) -> bool {
     let trimmed = content
         .trim_start()
         .trim_start_matches("<user_query>")
@@ -3047,4 +3039,47 @@ pub fn is_sleep_consolidation_opening_turn(role: &str, step_index: i64, content:
         .trim_start_matches("<user_request>")
         .trim_start();
     trimmed.starts_with("# Kiroku First-Person Sleep Consolidation")
+        || trimmed.starts_with("# Kiroku Epistemic Sleep")
+        || trimmed.starts_with("# Kiroku Independent Dream-Time")
+}
+
+/// Identify a Kiroku autonomous sleep-consolidation prompt strictly on a conversation's
+/// opening user turn (`role == "user" && step_index <= 1`), so ordinary chats that merely
+/// quote or discuss `# Kiroku First-Person Sleep Consolidation` mid-conversation are NEVER dropped!
+/// For harnesses whose first user message has `step_index > 1` (e.g. OpenCode v2, where internal
+/// setup parts precede ordinal 5), prefer [`sleep_meta_conversation_ids`].
+pub fn is_sleep_consolidation_opening_turn(role: &str, step_index: i64, content: &str) -> bool {
+    if role != "user" || step_index > 1 {
+        return false;
+    }
+    is_sleep_consolidation_prompt(content)
+}
+
+/// Return the set of `conversation_id`s whose **earliest user turn** (`MIN(step_index)` among
+/// `role == "user"`) starts with a Kiroku autonomous sleep prompt header. Works across every
+/// harness—including OpenCode v2 where the opening user message starts at `step_index >= 5`—while
+/// never dropping ordinary chats that merely discuss or quote sleep headers on later turns.
+pub fn sleep_meta_conversation_ids(turns: &[RawTurn]) -> std::collections::HashSet<String> {
+    let mut first_user_step: HashMap<&str, i64> = HashMap::new();
+    for t in turns {
+        if t.role == "user" {
+            first_user_step
+                .entry(t.conversation_id.as_str())
+                .and_modify(|min_s| {
+                    if t.step_index < *min_s {
+                        *min_s = t.step_index;
+                    }
+                })
+                .or_insert(t.step_index);
+        }
+    }
+    turns
+        .iter()
+        .filter(|t| {
+            t.role == "user"
+                && first_user_step.get(t.conversation_id.as_str()) == Some(&t.step_index)
+                && is_sleep_consolidation_prompt(&t.content)
+        })
+        .map(|t| t.conversation_id.clone())
+        .collect()
 }

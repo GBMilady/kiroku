@@ -37,7 +37,10 @@ permissions:
 
 env:
   ORT_VERSION: "1.20.1"
-  HF_BGE_BASE: "https://huggingface.co/Qdrant/bge-small-en-v1.5-onnx-Q/resolve/main"
+  HF_BGE_BASE: "https://huggingface.co/Xenova/bge-base-en-v1.5/resolve/main"
+  BGE_BASE_DIR: "bge-base-en-v1.5-onnx-int8"
+  BGE_BASE_ONNX_SHA256: "b83dfe249580ff1c2d0dcebe61ee565b1f6dcd5c2469632773d4508b9efd0889"
+  BGE_BASE_TOK_SHA256: "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66"
 
 jobs:
   plan:
@@ -289,9 +292,9 @@ jobs:
           cp skills/kiroku/SKILL.md "dist/${STAGE}/skills/kiroku/"
           tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
 
-          # 2. Full offline bundle (~70 MB — includes ONNX Runtime + BGE-small-en-v1.5 weights)
+          # 2. Full offline bundle (~135 MB — includes ONNX Runtime + BGE-base-en-v1.5 int8 weights)
           cp -R "dist/${STAGE}" "dist/${FULL_STAGE}"
-          mkdir -p "dist/${FULL_STAGE}/lib" "dist/${FULL_STAGE}/models/bge-small-en-v1.5-onnx-Q"
+          mkdir -p "dist/${FULL_STAGE}/lib" "dist/${FULL_STAGE}/models/${BGE_BASE_DIR}"
 
           ORT_URL="https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-${{ matrix.ort_slug }}-${ORT_VERSION}.${{ matrix.ort_ext }}"
           mkdir -p /tmp/ort-dl
@@ -302,9 +305,12 @@ jobs:
           cp "$ORT_FOUND" "dist/${FULL_STAGE}/lib/${{ matrix.ort_lib }}"
           chmod +x "dist/${FULL_STAGE}/lib/${{ matrix.ort_lib }}"
 
-          for f in model_optimized.onnx tokenizer.json config.json special_tokens_map.json tokenizer_config.json; do
-            curl -fsSL --retry 3 "${HF_BGE_BASE}/${f}" -o "dist/${FULL_STAGE}/models/bge-small-en-v1.5-onnx-Q/${f}"
+          curl -fsSL --retry 3 "${HF_BGE_BASE}/onnx/model_int8.onnx" -o "dist/${FULL_STAGE}/models/${BGE_BASE_DIR}/model_int8.onnx"
+          for f in tokenizer.json config.json special_tokens_map.json tokenizer_config.json; do
+            curl -fsSL --retry 3 "${HF_BGE_BASE}/${f}" -o "dist/${FULL_STAGE}/models/${BGE_BASE_DIR}/${f}"
           done
+          echo "${BGE_BASE_ONNX_SHA256}  dist/${FULL_STAGE}/models/${BGE_BASE_DIR}/model_int8.onnx" | (sha256sum -c - || shasum -a 256 -c -)
+          echo "${BGE_BASE_TOK_SHA256}  dist/${FULL_STAGE}/models/${BGE_BASE_DIR}/tokenizer.json" | (sha256sum -c - || shasum -a 256 -c -)
 
           tar -C dist -czf "dist/${FULL_STAGE}.tar.gz" "${FULL_STAGE}"
           rm -rf "dist/${STAGE}" "dist/${FULL_STAGE}" /tmp/ort-dl
@@ -326,10 +332,10 @@ jobs:
           Copy-Item skills/kiroku/SKILL.md "dist/$stage/skills/kiroku/"
           Compress-Archive -Path "dist/$stage" -DestinationPath "dist/$stage.zip"
 
-          # 2. Full offline bundle (~70 MB — includes onnxruntime.dll + BGE-small-en-v1.5 weights)
+          # 2. Full offline bundle (~135 MB — includes onnxruntime.dll + BGE-base-en-v1.5 int8 weights)
           Copy-Item -Recurse "dist/$stage" "dist/$fullStage"
           New-Item -ItemType Directory -Force -Path "dist/$fullStage/lib" | Out-Null
-          New-Item -ItemType Directory -Force -Path "dist/$fullStage/models/bge-small-en-v1.5-onnx-Q" | Out-Null
+          New-Item -ItemType Directory -Force -Path "dist/$fullStage/models/$env:BGE_BASE_DIR" | Out-Null
 
           $ortUrl = "https://github.com/microsoft/onnxruntime/releases/download/v$env:ORT_VERSION/onnxruntime-${{ matrix.ort_slug }}-$env:ORT_VERSION.${{ matrix.ort_ext }}"
           New-Item -ItemType Directory -Force -Path "$env:TEMP/ort-dl" | Out-Null
@@ -341,9 +347,14 @@ jobs:
           $provDll = Get-ChildItem -Path "$env:TEMP/ort-dl/extracted" -Recurse -Filter "onnxruntime_providers_shared.dll" | Select-Object -First 1
           if ($provDll) { Copy-Item $provDll.FullName "dist/$fullStage/lib/onnxruntime_providers_shared.dll" }
 
-          foreach ($f in @("model_optimized.onnx", "tokenizer.json", "config.json", "special_tokens_map.json", "tokenizer_config.json")) {
-            Invoke-WebRequest -Uri "$env:HF_BGE_BASE/$f" -OutFile "dist/$fullStage/models/bge-small-en-v1.5-onnx-Q/$f"
+          Invoke-WebRequest -Uri "$env:HF_BGE_BASE/onnx/model_int8.onnx" -OutFile "dist/$fullStage/models/$env:BGE_BASE_DIR/model_int8.onnx"
+          foreach ($f in @("tokenizer.json", "config.json", "special_tokens_map.json", "tokenizer_config.json")) {
+            Invoke-WebRequest -Uri "$env:HF_BGE_BASE/$f" -OutFile "dist/$fullStage/models/$env:BGE_BASE_DIR/$f"
           }
+          $onnxHash = (Get-FileHash "dist/$fullStage/models/$env:BGE_BASE_DIR/model_int8.onnx" -Algorithm SHA256).Hash.ToLower()
+          if ($onnxHash -ne $env:BGE_BASE_ONNX_SHA256) { throw "model_int8.onnx SHA-256 mismatch: $onnxHash" }
+          $tokHash = (Get-FileHash "dist/$fullStage/models/$env:BGE_BASE_DIR/tokenizer.json" -Algorithm SHA256).Hash.ToLower()
+          if ($tokHash -ne $env:BGE_BASE_TOK_SHA256) { throw "tokenizer.json SHA-256 mismatch: $tokHash" }
 
           Compress-Archive -Path "dist/$fullStage" -DestinationPath "dist/$fullStage.zip"
           Remove-Item -Recurse -Force "dist/$stage", "dist/$fullStage", "$env:TEMP/ort-dl"

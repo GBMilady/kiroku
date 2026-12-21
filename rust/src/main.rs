@@ -7,12 +7,13 @@ use clap::{Parser, Subcommand};
 use serde_json::json;
 
 use kiroku::backup::{
-    backup_chronicle, backup_status_report, backup_transcript_replays, restore_chronicle,
-    sync_offsite_vault,
+    BackupRunLock, backup_chronicle, backup_status_report, backup_transcript_replays,
+    restore_chronicle, sync_offsite_vault,
 };
 use kiroku::brief::{render_boot_brief, render_boot_stage2};
 use kiroku::config::{ChronicleConfig, env_kiroku, expand_tilde};
 use kiroku::daemon::{run_daemon, run_mcp_stdio};
+use kiroku::embedder::bulk_embed_threads;
 use kiroku::extractor::{
     extract_all_harnesses_with_known, extract_antigravity_transcripts, import_generic_transcript,
 };
@@ -21,10 +22,10 @@ use kiroku::http_mcp::{
     run_mcp_http_bridge_with_options,
 };
 use kiroku::setup::{
-    check_for_updates, emit_docker_sleep_host_helper, run_alias_list, run_alias_remove,
-    run_alias_set, run_backfill_prepare_with_options, run_doctor, run_init_with_options,
-    run_install_mcp_full, run_install_mcp_http_with_options, run_set_default_agent,
-    run_sleep_consolidation,
+    InitOptions, check_for_updates, emit_docker_sleep_host_helper, run_alias_list,
+    run_alias_remove, run_alias_set, run_backfill_prepare_with_options, run_doctor,
+    run_hardware_probe, run_init_full, run_install_mcp_full, run_install_mcp_http_with_options,
+    run_set_default_agent, run_sleep_consolidation,
 };
 use kiroku::storage::{ChronicleStore, SearchOpts, VALID_SCOPES};
 
@@ -79,6 +80,18 @@ enum Commands {
         /// Skip downloading the ONNX model/runtime (starts immediately in FTS-only mode)
         #[arg(long)]
         skip_model: bool,
+        /// Select embedding preset or model: balanced (default, BAAI/bge-base-en-v1.5) | fast (bge-small) | multilingual (Snowflake/snowflake-arctic-embed-m-v2.0 @ 256D) | heavy (BAAI/bge-m3) | http | none
+        #[arg(long)]
+        embed_model: Option<String>,
+        /// Optional Matryoshka/output vector dimension override (e.g. 256 or 768 for multilingual)
+        #[arg(long)]
+        embed_dims: Option<usize>,
+        /// Optional OpenAI-compatible local HTTP endpoint when `--embed-model http` is selected
+        #[arg(long)]
+        embed_http_url: Option<String>,
+        /// Read-only hardware & local LLM probe: print tailored embedding tier recommendation + catalog without modifying disk
+        #[arg(long)]
+        recommend: bool,
         /// Overwrite existing config.toml if present
         #[arg(long)]
         force_config: bool,
@@ -311,10 +324,10 @@ enum Commands {
     Backup {
         #[arg(long)]
         dest: Vec<String>,
-        #[arg(long, default_value_t = 14)]
-        keep_daily: usize,
-        #[arg(long, default_value_t = 4)]
-        keep_weekly: usize,
+        #[arg(long)]
+        keep_daily: Option<usize>,
+        #[arg(long)]
+        keep_weekly: Option<usize>,
         #[arg(long)]
         include_slim: bool,
         #[arg(long)]
@@ -424,24 +437,38 @@ fn main() -> Result<()> {
     match cli.command {
         Commands::Init {
             skip_model,
+            embed_model,
+            embed_dims,
+            embed_http_url,
+            recommend,
             force_config,
             no_watcher,
             watcher_interval,
             user_aliases,
         } => {
+            if recommend {
+                let res = run_hardware_probe(&cfg);
+                println!("{}", serde_json::to_string_pretty(&res)?);
+                return Ok(());
+            }
             let parsed_aliases: Option<Vec<String>> = user_aliases.map(|csv| {
                 csv.split(',')
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect()
             });
-            let res = run_init_with_options(
+            let res = run_init_full(
                 &cfg,
-                skip_model,
-                force_config,
-                !no_watcher,
-                watcher_interval,
-                parsed_aliases.as_deref(),
+                InitOptions {
+                    skip_model,
+                    force_config,
+                    watcher_enabled: !no_watcher,
+                    watcher_interval_secs: watcher_interval,
+                    user_aliases: parsed_aliases.as_deref(),
+                    embed_model: embed_model.as_deref(),
+                    embed_dims,
+                    embed_http_url: embed_http_url.as_deref(),
+                },
             )?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
@@ -575,8 +602,12 @@ fn main() -> Result<()> {
             no_index,
             embed,
         } => {
+            let mut bulk_cfg = cfg;
+            if embed && bulk_cfg.embedding_intra_threads.is_none() {
+                bulk_cfg.embedding_intra_threads = Some(bulk_embed_threads());
+            }
             let res = run_backfill_prepare_with_options(
-                &cfg,
+                &bulk_cfg,
                 &mode,
                 target_agent.as_deref(),
                 !no_index,
@@ -590,14 +621,18 @@ fn main() -> Result<()> {
             author,
             embed,
         } => {
-            let author_id = cfg.resolve_agent(author.as_deref());
+            let mut bulk_cfg = cfg;
+            if embed && bulk_cfg.embedding_intra_threads.is_none() {
+                bulk_cfg.embedding_intra_threads = Some(bulk_embed_threads());
+            }
+            let author_id = bulk_cfg.resolve_agent(author.as_deref());
             let turns = import_generic_transcript(
                 &expand_tilde(&path),
                 &author_id,
-                &cfg.timezone_name,
+                &bulk_cfg.timezone_name,
                 "imp",
             )?;
-            let store = ChronicleStore::open(cfg)?;
+            let store = ChronicleStore::open(bulk_cfg)?;
             let idx = store.index_raw_turns(&turns, embed)?;
             println!(
                 "{}",
@@ -791,7 +826,11 @@ fn main() -> Result<()> {
                 turns
             };
             if index {
-                let store = ChronicleStore::open(cfg.clone())?;
+                let mut bulk_cfg = cfg.clone();
+                if embed && bulk_cfg.embedding_intra_threads.is_none() {
+                    bulk_cfg.embedding_intra_threads = Some(bulk_embed_threads());
+                }
+                let store = ChronicleStore::open(bulk_cfg)?;
                 let idx_res = store.index_raw_turns(&turns, embed)?;
                 out.insert("raw_index".into(), idx_res);
                 if all_harnesses {
@@ -815,15 +854,39 @@ fn main() -> Result<()> {
             no_push,
             no_vault_replays,
         } => {
-            let dests = parse_path_list(&dest, "BACKUP_DIRS", vec![cfg.data_dir.join("backups")]);
+            let Some(_backup_lock) = BackupRunLock::try_acquire(&cfg.data_dir)? else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "skipped": true,
+                        "reason": "backup_already_running",
+                    }))?
+                );
+                return Ok(());
+            };
+            let default_dests = kiroku::backup::configured_backup_dests(&cfg);
+            let dests = parse_path_list(&dest, "BACKUP_DIRS", default_dests);
+            let eff_keep_daily = keep_daily.unwrap_or(cfg.backup.keep_daily).max(1);
+            let eff_keep_weekly = keep_weekly.unwrap_or(cfg.backup.keep_weekly).max(1);
+            let eff_include_slim = include_slim || cfg.backup.include_slim;
+            let eff_include_transcripts = include_transcripts || cfg.backup.include_transcripts;
+            let eff_push = !no_push && cfg.backup.vault_push;
+            let eff_vault_replays = !no_vault_replays && cfg.backup.vault_replays;
             let mut out = serde_json::Map::new();
             out.insert(
                 "chronicle".into(),
-                backup_chronicle(&cfg, &dests, keep_daily, keep_weekly, include_slim)?,
+                backup_chronicle(
+                    &cfg,
+                    &dests,
+                    eff_keep_daily,
+                    eff_keep_weekly,
+                    eff_include_slim,
+                )?,
             );
-            if include_transcripts {
+            if eff_include_transcripts {
+                let default_tr_dests = kiroku::backup::configured_transcript_dests(&cfg, &dests);
                 let tr_dests =
-                    parse_path_list(&transcript_dest, "TRANSCRIPT_BACKUP_DIRS", dests.clone());
+                    parse_path_list(&transcript_dest, "TRANSCRIPT_BACKUP_DIRS", default_tr_dests);
                 out.insert(
                     "transcript_replays".into(),
                     backup_transcript_replays(&cfg, &tr_dests)?,
@@ -831,9 +894,10 @@ fn main() -> Result<()> {
             }
             let vd = vault_dir
                 .or_else(|| env_kiroku("VAULT_DIR"))
+                .or_else(|| cfg.backup.vault_dir.clone())
                 .filter(|s| !s.trim().is_empty());
             if let Some(vraw) = vd {
-                match sync_offsite_vault(&cfg, &expand_tilde(&vraw), !no_push, !no_vault_replays) {
+                match sync_offsite_vault(&cfg, &expand_tilde(&vraw), eff_push, eff_vault_replays) {
                     Ok(v) => {
                         out.insert("offsite_vault".into(), v);
                     }
@@ -893,7 +957,11 @@ fn main() -> Result<()> {
             batch_size,
             rechunk,
         } => {
-            let store = ChronicleStore::open(cfg)?;
+            let mut bulk_cfg = cfg;
+            if bulk_cfg.embedding_intra_threads.is_none() {
+                bulk_cfg.embedding_intra_threads = Some(bulk_embed_threads());
+            }
+            let store = ChronicleStore::open(bulk_cfg)?;
             let sc_refs: Vec<&str> = match &scopes {
                 Some(v) => v.iter().map(String::as_str).collect(),
                 None => VALID_SCOPES.to_vec(),

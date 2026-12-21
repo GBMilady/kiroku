@@ -422,8 +422,16 @@ fn prune_snapshots(chron_root: &Path, keep_daily: usize, keep_weekly: usize) -> 
 fn mirror_runtime_assets(config: &ChronicleConfig, dest_root: &Path) -> Result<usize> {
     let mut copied = 0usize;
     let assets_root = dest_root.join("runtime-assets");
+    let model_dir = config.models_dir();
+    let model_sub = format!(
+        "models/{}",
+        model_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("bge-base-en-v1.5-onnx-int8")
+    );
     for (src_dir, sub_name) in [
-        (config.models_dir(), "models/bge-small-en-v1.5-onnx-Q"),
+        (model_dir, model_sub.as_str()),
         (config.data_dir.join("lib"), "lib"),
     ] {
         if !src_dir.is_dir() {
@@ -685,8 +693,10 @@ pub fn backup_chronicle(
                 prev.insert("last_attempt_at".into(), json!(created_at));
                 prev.insert("last_status".into(), json!("error"));
                 prev.insert("last_error".into(), json!(e.to_string()));
-                prev.insert("pending_catchup".into(), json!(true));
-                prev.insert("pending_stamp".into(), json!(stamp));
+                // Only `skipped_unmounted` sets `pending_catchup = true` for fast reattach catch-up;
+                // write errors on a mounted volume (e.g. disk full / EACCES) back off until `interval_hours`
+                // instead of storming healthy destinations every 5 minutes.
+                prev.insert("pending_catchup".into(), json!(false));
                 let last_synced = prev
                     .get("last_synced_stamp")
                     .cloned()
@@ -1005,7 +1015,7 @@ pub fn backup_transcript_replays(
                 prev.insert("last_attempt_at".into(), json!(created_at));
                 prev.insert("last_status".into(), json!("error"));
                 prev.insert("last_error".into(), json!(e.to_string()));
-                prev.insert("pending_catchup".into(), json!(true));
+                prev.insert("pending_catchup".into(), json!(false));
                 let last_ok = prev.get("last_success_at").cloned().unwrap_or(Value::Null);
                 state["transcript_replays"]
                     .as_object_mut()
@@ -1457,5 +1467,312 @@ pub fn backup_status_report(config: &ChronicleConfig) -> Value {
             }
         }
     }
+    let existing_sched = state.get("scheduler").cloned().unwrap_or_else(|| json!({}));
+    let dests = configured_backup_dests(config);
+    if let Some(obj) = state.as_object_mut() {
+        obj.insert(
+            "scheduler".into(),
+            json!({
+                "enabled": config.backup.enabled,
+                "interval_hours": config.backup.interval_hours.max(1),
+                "due_now": config.backup.enabled && backup_schedule_due(config),
+                "dest_count": dests.len(),
+                "include_slim": config.backup.include_slim,
+                "include_transcripts": config.backup.include_transcripts,
+                "vault_configured": config
+                    .backup
+                    .vault_dir
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()),
+                "last_run_at": existing_sched.get("last_run_at").cloned().unwrap_or(Value::Null),
+                "last_status": existing_sched.get("last_status").cloned().unwrap_or(Value::Null),
+                "trigger": existing_sched.get("trigger").cloned().unwrap_or(Value::Null),
+            }),
+        );
+    }
     state
+}
+
+/// Resolve backup destinations from `[backup]` config (defaulting to `<data_dir>/backups`).
+pub fn configured_backup_dests(config: &ChronicleConfig) -> Vec<PathBuf> {
+    let dests: Vec<PathBuf> = config
+        .backup
+        .dest
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(crate::config::expand_tilde)
+        .collect();
+    if dests.is_empty() {
+        vec![config.data_dir.join("backups")]
+    } else {
+        dests
+    }
+}
+
+/// Resolve transcript replay backup destinations from `[backup]` config (falling back to `dests`).
+pub fn configured_transcript_dests(config: &ChronicleConfig, fallback: &[PathBuf]) -> Vec<PathBuf> {
+    let dests: Vec<PathBuf> = config
+        .backup
+        .transcript_dest
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(crate::config::expand_tilde)
+        .collect();
+    if dests.is_empty() {
+        fallback.to_vec()
+    } else {
+        dests
+    }
+}
+
+/// Return the persisted `scheduler.last_run_at` (or latest `chronicle.*.last_success_at`) timestamp, if any.
+pub fn last_backup_run_at(config: &ChronicleConfig) -> Option<String> {
+    let state = load_sync_state(config);
+    if let Some(ts) = state
+        .get("scheduler")
+        .and_then(|s| s.get("last_run_at"))
+        .and_then(Value::as_str)
+        && !ts.trim().is_empty()
+    {
+        return Some(ts.to_string());
+    }
+    state
+        .get("chronicle")
+        .and_then(Value::as_object)
+        .and_then(|map| {
+            map.values()
+                .filter_map(|v| v.get("last_success_at").and_then(Value::as_str))
+                .filter(|s| !s.trim().is_empty())
+                .max()
+                .map(str::to_string)
+        })
+}
+
+/// Check whether a scheduled in-daemon backup is due right now:
+/// - Immediately due if any configured external destination has `pending_catchup == true`
+///   and its volume is now mounted (automatic reattach catch-up!).
+/// - Otherwise due when `interval_hours` has elapsed since `scheduler.last_run_at`
+///   (falling back to the latest `chronicle.*.last_success_at` so migrating from cron/launchd
+///   never triggers a redundant immediate duplicate backup).
+pub fn backup_schedule_due(config: &ChronicleConfig) -> bool {
+    let state = load_sync_state(config);
+    let dests = configured_backup_dests(config);
+    let is_unmounted_catchup = |entry: &Value| -> bool {
+        let pending = entry
+            .get("pending_catchup")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let status = entry.get("last_status").and_then(Value::as_str);
+        // Only fast-track catch-up after an unmounted skip (never after a mounted write error).
+        pending && status != Some("error")
+    };
+    if let Some(ch_map) = state.get("chronicle").and_then(Value::as_object) {
+        for d in &dests {
+            let key = d.to_string_lossy();
+            if let Some(entry) = ch_map.get(key.as_ref())
+                && is_unmounted_catchup(entry)
+                && is_mount_available(d)
+            {
+                return true;
+            }
+        }
+    }
+    if config.backup.include_transcripts
+        && let Some(tr_map) = state.get("transcript_replays").and_then(Value::as_object)
+    {
+        for d in configured_transcript_dests(config, &dests) {
+            let key = d.to_string_lossy();
+            if let Some(entry) = tr_map.get(key.as_ref())
+                && is_unmounted_catchup(entry)
+                && is_mount_available(&d)
+            {
+                return true;
+            }
+        }
+    }
+
+    let Some(last_s) = last_backup_run_at(config) else {
+        return true;
+    };
+    let Ok(last_dt) = chrono::DateTime::parse_from_rfc3339(&last_s) else {
+        return true;
+    };
+    let elapsed_secs = (Utc::now() - last_dt.with_timezone(&Utc)).num_seconds();
+    elapsed_secs >= (config.backup.interval_hours.max(1) as i64) * 3600
+}
+
+#[cfg(unix)]
+pub struct BackupRunLock {
+    _file: File,
+}
+
+#[cfg(unix)]
+impl BackupRunLock {
+    pub fn try_acquire(data_dir: &Path) -> Result<Option<Self>> {
+        use std::os::unix::io::AsRawFd;
+        fs::create_dir_all(data_dir)?;
+        let lock_path = data_dir.join(".backup.lock");
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                || err.kind() == io::ErrorKind::WouldBlock
+            {
+                return Ok(None);
+            }
+            return Err(anyhow!("flock failed on {}: {err}", lock_path.display()));
+        }
+        Ok(Some(Self { _file: file }))
+    }
+}
+
+#[cfg(not(unix))]
+static BACKUP_IN_PROGRESS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(not(unix))]
+pub struct BackupRunLock;
+
+#[cfg(not(unix))]
+impl BackupRunLock {
+    pub fn try_acquire(_data_dir: &Path) -> Result<Option<Self>> {
+        use std::sync::atomic::Ordering;
+        if BACKUP_IN_PROGRESS
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            Ok(Some(Self))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for BackupRunLock {
+    fn drop(&mut self) {
+        BACKUP_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Run a full configured 3-2-1 backup cycle inside the daemon (single-flight locked, fail-forward).
+pub fn run_scheduled_backup(config: &ChronicleConfig) -> Result<Value> {
+    let Some(_lock) = BackupRunLock::try_acquire(&config.data_dir)? else {
+        return Ok(json!({
+            "skipped": true,
+            "reason": "backup_already_running",
+        }));
+    };
+
+    let dests = configured_backup_dests(config);
+    let mut out = Map::new();
+    let mut had_error = false;
+    let mut had_partial = false;
+
+    match backup_chronicle(
+        config,
+        &dests,
+        config.backup.keep_daily.max(1),
+        config.backup.keep_weekly.max(1),
+        config.backup.include_slim,
+    ) {
+        Ok(v) => {
+            if let Some(arr) = v.get("destinations").and_then(Value::as_array) {
+                for item in arr {
+                    match item.get("status").and_then(Value::as_str) {
+                        Some("ok") => {}
+                        Some("skipped_unmounted") => had_partial = true,
+                        _ => had_error = true,
+                    }
+                }
+            }
+            out.insert("chronicle".into(), v);
+        }
+        Err(e) => {
+            had_error = true;
+            out.insert(
+                "chronicle".into(),
+                json!({ "status": "error", "error": e.to_string() }),
+            );
+        }
+    }
+
+    if config.backup.include_transcripts {
+        let tr_dests = configured_transcript_dests(config, &dests);
+        match backup_transcript_replays(config, &tr_dests) {
+            Ok(v) => {
+                if let Some(arr) = v.get("destinations").and_then(Value::as_array) {
+                    for item in arr {
+                        match item.get("status").and_then(Value::as_str) {
+                            Some("ok") => {}
+                            Some("skipped_unmounted") => had_partial = true,
+                            _ => had_error = true,
+                        }
+                    }
+                }
+                out.insert("transcript_replays".into(), v);
+            }
+            Err(e) => {
+                had_error = true;
+                out.insert(
+                    "transcript_replays".into(),
+                    json!({ "status": "error", "error": e.to_string() }),
+                );
+            }
+        }
+    }
+
+    if let Some(ref vraw) = config.backup.vault_dir
+        && !vraw.trim().is_empty()
+    {
+        match sync_offsite_vault(
+            config,
+            &crate::config::expand_tilde(vraw.trim()),
+            config.backup.vault_push,
+            config.backup.vault_replays,
+        ) {
+            Ok(v) => {
+                out.insert("offsite_vault".into(), v);
+            }
+            Err(e) => {
+                had_partial = true;
+                out.insert(
+                    "offsite_vault".into(),
+                    json!({ "status": "error", "error": e.to_string() }),
+                );
+            }
+        }
+    }
+
+    let status = if had_error {
+        "error"
+    } else if had_partial {
+        "partial"
+    } else {
+        "ok"
+    };
+    let ran_at = now_utc_iso();
+    let mut state = load_sync_state(config);
+    if let Some(obj) = state.as_object_mut() {
+        obj.insert(
+            "scheduler".into(),
+            json!({
+                "last_run_at": ran_at,
+                "last_status": status,
+                "trigger": "daemon",
+            }),
+        );
+    }
+    let _ = save_sync_state(config, &state);
+    out.insert("scheduler_status".into(), json!(status));
+    out.insert("ran_at".into(), json!(ran_at));
+    Ok(Value::Object(out))
 }
