@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>KIROKU // DESKTOP PROTOTYPE [3D + BLOOM]</title>
+  <title>KIROKU</title>
   <link rel="stylesheet" href="./style.css" />
 </head>
 <body>
@@ -152,7 +152,10 @@
                 <button class="subtab active" id="subtab-episodes">EPISODES</button>
                 <button class="subtab" id="subtab-raw">RAW TRANSCRIPTS</button>
               </div>
-              <span class="mono-dim" id="feed-count">0 items</span>
+              <div class="feed-controls">
+                <div id="ep-status-filter" class="cselect-mount cselect-sm hidden" title="Filter by epistemic or investigation status"></div>
+                <span class="mono-dim" id="feed-count">0 items</span>
+              </div>
             </div>
             <div class="episode-list" id="episode-list"></div>
           </div>
@@ -200,7 +203,7 @@
                   <button class="seg-btn active" id="btn-dim-3d">3D</button>
                 </div>
                 <button class="mini-btn" id="btn-graph-scope" title="Toggle Global Constellation vs 2-Hop Focus">◉ GLOBAL</button>
-                <button class="mini-btn" id="btn-issue12-mode" title="Toggle epistemic status and evidence genealogy badges">▪ EVIDENCE: OFF</button>
+                <button class="mini-btn" id="btn-evidence-mode" title="Toggle epistemic status and evidence genealogy badges">▪ EVIDENCE: OFF</button>
                 <span class="leg-item"><i class="leg-line leg-caused"></i>caused_by</span>
                 <span class="leg-item"><i class="leg-line leg-linked"></i>linked_to</span>
                 <button class="mini-btn" id="btn-zoom-in">+</button>
@@ -240,7 +243,35 @@
         </div>
       </section>
 
-      <!-- VIEW 4: OPS, INTEGRITY & VISUAL MCP WIZARD -->
+      <!-- VIEW 4: DREAMING — SLEEP CONSOLIDATION, AGENT PERMISSIONS & RESEARCH RIGOR -->
+      <section class="view" id="view-dreaming">
+        <div class="split-2col">
+          <div class="pane pane-left">
+            <div class="pane-head">
+              <span class="pane-title">SLEEP CONSOLIDATION &amp; AGENT PERMISSIONS</span>
+              <span class="mono-bright" id="dream-sleep-badge">SLEEP: --</span>
+            </div>
+            <div class="dream-scroll" id="dream-sleep-host"></div>
+          </div>
+
+          <div class="pane pane-right">
+            <div class="pane-head">
+              <span class="pane-title">RESEARCH RIGOR, DISCOVERY &amp; CONFIGURATION</span>
+              <span class="mono-bright" id="dream-rigor-mode">MODE: OFF</span>
+            </div>
+            <div class="dream-scroll" id="dream-rigor-host"></div>
+            <div class="dream-diff-bar">
+              <span class="mono-dim" id="dream-diff-summary">MATCHES LIVE CONFIG.TOML</span>
+              <div class="reader-actions">
+                <button class="mini-btn" id="btn-dream-reset">RESET</button>
+                <button class="mini-btn" id="btn-dream-open-diff">INSPECT TOML DIFF →</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 5: OPS, INTEGRITY & VISUAL MCP WIZARD -->
       <section class="view" id="view-ops">
         <div class="split-2col">
           <div class="pane pane-left">
@@ -283,7 +314,7 @@
         </div>
       </section>
 
-      <!-- VIEW 5: GUI SETTINGS MENU -->
+      <!-- VIEW 6: GUI SETTINGS MENU -->
       <section class="view" id="view-settings">
         <div class="settings-layout">
           <aside class="settings-nav">
@@ -293,9 +324,9 @@
             </div>
             <button class="set-nav-btn active" data-sec="general">01 // General &amp; Lineages</button>
             <button class="set-nav-btn" data-sec="watcher">02 // Watcher &amp; Embedder</button>
-            <button class="set-nav-btn" data-sec="sleep">03 // Sleep Consolidation</button>
-            <button class="set-nav-btn" data-sec="backup">04 // 3-2-1 Backups &amp; Drives</button>
-            <button class="set-nav-btn" data-sec="security">05 // Security &amp; Integrity</button>
+            <button class="set-nav-btn" data-sec="backup">03 // 3-2-1 Backups &amp; Drives</button>
+            <button class="set-nav-btn" data-sec="security">04 // Security &amp; Integrity</button>
+            <button class="set-nav-jump" id="btn-settings-to-dreaming">04 DREAMING ↗ Sleep, Permissions &amp; Rigor</button>
 
             <div class="settings-nav-foot">
               <div class="meta-k">LIVE CONFIG SOURCE</div>
@@ -333,8 +364,9 @@
         <button class="nav-tab active" data-view="chronicle"><span class="tab-num">01</span> Chronicle</button>
         <button class="nav-tab" data-view="graph"><span class="tab-num">02</span> Graph</button>
         <button class="nav-tab" data-view="memory"><span class="tab-num">03</span> Memory</button>
-        <button class="nav-tab" data-view="ops"><span class="tab-num">04</span> Ops &amp; MCP</button>
-        <button class="nav-tab" data-view="settings"><span class="tab-num">05</span> Settings</button>
+        <button class="nav-tab" data-view="dreaming"><span class="tab-num">04</span> Dreaming</button>
+        <button class="nav-tab" data-view="ops"><span class="tab-num">05</span> Ops &amp; MCP</button>
+        <button class="nav-tab" data-view="settings"><span class="tab-num">06</span> Settings</button>
       </nav>
 
       <div class="bottom-right">

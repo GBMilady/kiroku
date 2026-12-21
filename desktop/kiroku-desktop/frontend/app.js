@@ -63,11 +63,12 @@
   }
 
   const VIEW_META = {
-    chronicle: { idx: '01/05', title: 'CHRONICLE', sub: 'Episodes, chapters, and raw transcripts across every lineage.' },
-    graph:     { idx: '02/05', title: 'CAUSAL GRAPH', sub: 'Causal links and evidence chains across recorded memory.' },
-    memory:    { idx: '03/05', title: 'MEMORY CORE', sub: 'Always-hot core sections and bi-temporal facts.' },
-    ops:       { idx: '04/05', title: 'OPS & MCP', sub: 'Cryptographic chain seals, daemon status, and harness setup.' },
-    settings:  { idx: '05/05', title: 'SETTINGS', sub: 'Watcher, sleep consolidation, backups, and security preferences.' },
+    chronicle: { idx: '01/06', title: 'CHRONICLE', sub: 'Episodes, chapters, and raw transcripts across every lineage.' },
+    graph:     { idx: '02/06', title: 'CAUSAL GRAPH', sub: 'Causal links and evidence chains across recorded memory.' },
+    memory:    { idx: '03/06', title: 'MEMORY CORE', sub: 'Always-hot core sections and bi-temporal facts.' },
+    dreaming:  { idx: '04/06', title: 'DREAMING', sub: 'Autonomous sleep consolidation, per-agent tool permissions, and research rigor.' },
+    ops:       { idx: '05/06', title: 'OPS & MCP', sub: 'Cryptographic chain seals, daemon status, and harness setup.' },
+    settings:  { idx: '06/06', title: 'SETTINGS', sub: 'Watcher, backups, security, and staged config.toml diff.' },
   };
 
   const state = {
@@ -79,6 +80,7 @@
     selectedEpisode: null,
     selectedRaw: null,
     selectedAuthor: null,
+    selectedEpistemicStatus: 'all',
     searchQuery: '',
     hubs: [],
     graph: null,
@@ -87,11 +89,13 @@
     graphTransform: { x: 0, y: 0, scale: 1 },
     orbit: { yaw: 0.42, pitch: 0.32, zoom: 0.96, autoSpin: true, dragging: false, hoverId: null, selectedId: null },
     projected3d: [],
-    issue12Overlay: false,
+    evidenceOverlay: false,
+    evidenceOverlayTouched: false,
     coreSections: [],
     selectedScope: 'neon',
     facts: [],
     ops: null,
+    rigorSnap: null,
     selectedHarnessSlug: null,
     wizardAgent: 'neon',
     configOriginal: null,
@@ -351,13 +355,58 @@
     }
   }
 
-  // ---- REAL 3D ORBITABLE CAUSAL MEMORY CONSTELLATION (ZERO DEPS, 60-120FPS BLOOM!) ----
-  const MOCK_RIGOR_STATUSES = [
-    { label: 'VERIFIED', color: '#3ee8a8', edge: 'independently_reproduced' },
-    { label: 'OBSERVED', color: '#18ecff', edge: 'observed_directly' },
-    { label: 'PROVISIONAL', color: '#ffbe3b', edge: 'derived_from' },
-    { label: 'PARKED · RECONSIDER_IF', color: '#ea5eff', edge: 'supersedes' },
-  ];
+  // ---- REAL SCHEMA V4 EPISTEMIC & EVIDENCE GENEALOGY PALETTE (ZERO MOCKS!) ----
+  const EVIDENCE_REL_TYPES = new Set([
+    'observed_directly',
+    'derived_from',
+    'independently_reproduced',
+    'contradicts',
+    'supersedes',
+  ]);
+
+  function epistemicColor(status) {
+    const light = state.theme === 'light';
+    switch ((status || '').toLowerCase()) {
+      case 'confirmed':   return light ? '#047857' : '#3ee8a8';
+      case 'inferred':    return light ? '#006d8f' : '#18ecff';
+      case 'speculation': return light ? '#b86800' : '#ffbe3b';
+      case 'refuted':     return light ? '#c93714' : '#ff6b47';
+      case 'parked':      return light ? '#9a1bb5' : '#ea5eff';
+      case 'reopened':    return light ? '#447300' : '#b5f244';
+      case 'closed':      return light ? '#626c7d' : '#7f8fa9';
+      case 'active':      return light ? '#0369a1' : '#52c8ff';
+      default:            return light ? '#5a6374' : '#8898b4';
+    }
+  }
+
+  function evidenceEdgeColor(relType, pal) {
+    const light = state.theme === 'light';
+    switch (relType) {
+      case 'independently_reproduced': return light ? '#047857' : '#3ee8a8';
+      case 'observed_directly':        return light ? '#006d8f' : '#18ecff';
+      case 'derived_from':             return light ? '#b86800' : '#ffbe3b';
+      case 'contradicts':              return light ? '#c93714' : '#ff6b47';
+      case 'supersedes':               return light ? '#9a1bb5' : '#ea5eff';
+      case 'caused_by':                return pal.caused;
+      default:                         return pal.linked;
+    }
+  }
+
+  function makeEpistemicBadge(status, isInvestigation) {
+    if (!status) return null;
+    const norm = String(status).toLowerCase();
+    const cls = isInvestigation ? `epi-pill inv-${norm}` : `epi-pill epi-${norm}`;
+    return el('span', cls, norm.toUpperCase());
+  }
+
+  function nodeRigorLabel(n) {
+    const parts = [];
+    if (n.epistemic_status) parts.push(n.epistemic_status.toUpperCase());
+    if (n.investigation_status && n.investigation_status !== 'active') {
+      parts.push(n.investigation_status.toUpperCase());
+    }
+    return parts.join(' · ');
+  }
 
   function build3DNodeCoords(gData) {
     const coords = new Map();
@@ -554,21 +603,25 @@
       const a = projMap.get(e.src_id);
       const b = projMap.get(e.target_id);
       if (!a || !b) return;
+      const isEvidence = EVIDENCE_REL_TYPES.has(e.rel_type);
       const isCaused = e.rel_type === 'caused_by';
       const connected = !focusId || (e.src_id === focusId || e.target_id === focusId);
-      const col = isCaused ? pal.caused : pal.linked;
-      const baseAlpha = isFull ? (isCaused ? 0.42 : 0.28) : (isCaused ? 0.85 : 0.65);
+      const col = (state.evidenceOverlay && isEvidence)
+        ? evidenceEdgeColor(e.rel_type, pal)
+        : (isCaused ? pal.caused : pal.linked);
+      const baseAlpha = isFull ? (isCaused || isEvidence ? 0.46 : 0.28) : (isCaused || isEvidence ? 0.86 : 0.65);
       const alpha = focusId ? (connected ? 0.92 : 0.05) : baseAlpha;
 
       ctx.save();
       ctx.globalAlpha = alpha;
       ctx.strokeStyle = col;
-      ctx.lineWidth = focusId && connected ? 2.0 : (isCaused ? (isFull ? 1.15 : 1.8) : (isFull ? 0.85 : 1.3));
-      if (pal.bloom && (!isFull || (focusId && connected)) && isCaused) {
+      ctx.lineWidth = focusId && connected ? 2.1 : (isCaused || isEvidence ? (isFull ? 1.25 : 1.9) : (isFull ? 0.85 : 1.3));
+      if (pal.bloom && (!isFull || (focusId && connected)) && (isCaused || isEvidence)) {
         ctx.shadowColor = col;
         ctx.shadowBlur = 10;
       }
-      if (!isCaused) ctx.setLineDash([4, 4]);
+      if (!isCaused && !isEvidence) ctx.setLineDash([4, 4]);
+      else if (e.rel_type === 'contradicts' || e.rel_type === 'supersedes') ctx.setLineDash([6, 3]);
       ctx.beginPath();
       ctx.moveTo(a.sx, a.sy);
       ctx.lineTo(b.sx, b.sy);
@@ -576,20 +629,19 @@
 
       // Traveling packets: every edge in 2-hop, every 3rd edge (or all focused edges) in 600-node full mode!
       if (connected && (!isFull || focusId || idx % 3 === 0)) {
-        const u = (state.time * (isCaused ? 0.48 : 0.32) + idx * 0.19) % 1;
+        const u = (state.time * (isCaused || isEvidence ? 0.48 : 0.32) + idx * 0.19) % 1;
         const px = a.sx + (b.sx - a.sx) * u;
         const py = a.sy + (b.sy - a.sy) * u;
         ctx.fillStyle = pal.packet;
         ctx.fillRect(px - 1.6, py - 1.6, 3.2, 3.2);
       }
 
-      if (state.issue12Overlay && connected && (!isFull || focusId)) {
-        const rig = MOCK_RIGOR_STATUSES[idx % MOCK_RIGOR_STATUSES.length];
+      if (state.evidenceOverlay && isEvidence && connected && (!isFull || focusId)) {
         ctx.shadowBlur = 0;
-        ctx.fillStyle = isLight ? pal.caused : rig.color;
+        ctx.fillStyle = col;
         ctx.font = '700 9px "SF Mono", Menlo, monospace';
         ctx.textAlign = 'center';
-        ctx.fillText(rig.edge, (a.sx + b.sx) * 0.5, (a.sy + b.sy) * 0.5 - 5);
+        ctx.fillText(e.rel_type, (a.sx + b.sx) * 0.5, (a.sy + b.sy) * 0.5 - 5);
       }
       ctx.restore();
     });
@@ -680,11 +732,11 @@
     const maxLabels = isFull ? 10 : 60;
     const chosen = labelQueue.slice(-maxLabels).map((entry) => {
       const { item, r, isCenter } = entry;
-      const { node: n, sx, sy, idx } = item;
+      const { node: n, sx, sy } = item;
       const shortTitle = n.title.length > 26 ? n.title.slice(0, 25) + '…' : n.title;
-      const rig = MOCK_RIGOR_STATUSES[idx % MOCK_RIGOR_STATUSES.length];
-      const tagText = state.issue12Overlay
-        ? `${n.author_agent.toUpperCase()} · ${rig.label}`
+      const rLabel = state.evidenceOverlay ? nodeRigorLabel(n) : '';
+      const tagText = rLabel
+        ? `${n.author_agent.toUpperCase()} · ${rLabel}`
         : `${n.author_agent.toUpperCase()} · ${n.kind.toUpperCase()}${isFull ? '' : ` · H${n.hop}`}`;
 
       ctx.font = '700 9.5px "SF Mono", Menlo, monospace';
@@ -780,6 +832,8 @@
       }
     } else if (viewName === 'memory' && state.coreSections.length === 0) {
       loadMemoryAndFacts();
+    } else if (viewName === 'dreaming') {
+      loadDreaming();
     } else if (viewName === 'ops') {
       loadOps();
     } else if (viewName === 'settings') {
@@ -789,14 +843,20 @@
 
   // ---- OVERVIEW + 30-DAY SPARKLINE ----
   async function loadOverview() {
-    const [ov, ops, buildLabel, cfg] = await Promise.all([
+    const [ov, ops, buildLabel, cfg, rigorSnap] = await Promise.all([
       invoke('get_overview'),
       invoke('get_ops_snapshot'),
       invoke('get_build_label'),
       invoke('get_config_redacted'),
+      invoke('get_rigor_snapshot'),
     ]);
     state.overview = ov;
     state.ops = ops;
+    state.rigorSnap = rigorSnap;
+    const statusSel = $('ep-status-filter');
+    if (statusSel) {
+      statusSel.classList.toggle('hidden', !(ov.rigor_tagged_count > 0));
+    }
     if (!state.configOriginal) {
       state.configOriginal = cfg;
       state.configDraft = JSON.parse(JSON.stringify(cfg));
@@ -930,7 +990,11 @@
     }
 
     const rows = await invoke('list_episodes', {
-      query: state.searchQuery || null, author: state.selectedAuthor, category: null, limit: 150,
+      query: state.searchQuery || null,
+      author: state.selectedAuthor,
+      category: null,
+      epistemicStatus: state.selectedEpistemicStatus !== 'all' ? state.selectedEpistemicStatus : null,
+      limit: 150,
     });
     state.episodes = rows;
     $('feed-count').textContent = `${rows.length} episodes`;
@@ -951,6 +1015,10 @@
         el('span', 'ep-cat-tag', ep.category),
         el('span', 'ep-hash', `#${ep.id.slice(-6)}`)
       );
+      if (ep.epistemic_status) meta.appendChild(makeEpistemicBadge(ep.epistemic_status, false));
+      if (ep.investigation_status && ep.investigation_status !== 'active') {
+        meta.appendChild(makeEpistemicBadge(ep.investigation_status, true));
+      }
       mid.appendChild(meta);
       const right = el('div', 'ep-right');
       if (ep.link_count > 0) right.appendChild(el('span', 'link-pill', `◈ ${ep.link_count}`));
@@ -1000,6 +1068,10 @@
       el('span', 'mono-bright', ep.category.toUpperCase()), el('span', 'dot-sep', '·'),
       el('span', 'mono-dim', `SIG:${ep.significance.toUpperCase()}`)
     );
+    if (ep.epistemic_status) kicker.appendChild(makeEpistemicBadge(ep.epistemic_status, false));
+    if (ep.investigation_status && ep.investigation_status !== 'active') {
+      kicker.appendChild(makeEpistemicBadge(ep.investigation_status, true));
+    }
     header.append(kicker, el('h2', 'reader-title', ep.title));
 
     const grid = el('div', 'reader-meta-grid');
@@ -1035,7 +1107,102 @@
       header.appendChild(chips);
     }
 
+    const evidenceHost = el('div', 'hidden');
+    header.appendChild(evidenceHost);
     body.append(header, renderSafeMarkdown(ep.narrative));
+
+    // Hydrate real evidence metadata, genealogy edges, and epistemic transitions cleanly
+    const targetId = ep.id;
+    invoke('get_item_evidence', { itemType: 'episode', itemId: targetId }).then((details) => {
+      if (!state.selectedEpisode || state.selectedEpisode.id !== targetId) return;
+      renderReaderEvidencePanel(evidenceHost, ep, details);
+    }).catch(() => {});
+  }
+
+  function renderReaderEvidencePanel(host, ep, details) {
+    const evEdges = (details && details.edges || []).filter((e) => EVIDENCE_REL_TYPES.has(e.rel_type));
+    const transitions = (details && details.transitions) || [];
+    const hasFields = Boolean(
+      ep.epistemic_status || ep.investigation_status || ep.evidence_basis
+      || ep.evidence_ref || ep.rival_refutation || ep.reconsider_if
+    );
+    if (!hasFields && !evEdges.length && !transitions.length) return;
+
+    clear(host);
+    host.classList.remove('hidden');
+    const panel = el('div', 'rigor-panel');
+    const head = el('div', 'rigor-panel-head');
+    head.appendChild(el('span', 'pane-title', 'EVIDENCE & EPISTEMIC RECORD'));
+    const badges = el('div');
+    badges.style.display = 'flex';
+    badges.style.gap = '6px';
+    badges.style.flexWrap = 'wrap';
+    if (ep.epistemic_status) badges.appendChild(makeEpistemicBadge(ep.epistemic_status, false));
+    if (ep.investigation_status) badges.appendChild(makeEpistemicBadge(ep.investigation_status, true));
+    if (ep.evidence_basis) badges.appendChild(el('span', 'tag-chip', `basis:${ep.evidence_basis}`));
+    head.appendChild(badges);
+    panel.appendChild(head);
+
+    const kvs = [
+      ['EVIDENCE REF', ep.evidence_ref],
+      ['RIVAL REFUTATION', ep.rival_refutation],
+      ['RECONSIDER IF', ep.reconsider_if],
+    ].filter(([, v]) => Boolean(v));
+    if (kvs.length) {
+      const kvList = el('div', 'rigor-kv-list');
+      kvs.forEach(([k, v]) => {
+        const row = el('div', 'rigor-kv');
+        row.append(el('span', 'meta-k', k), el('span', 'rigor-kv-val', v));
+        kvList.appendChild(row);
+      });
+      panel.appendChild(kvList);
+    }
+
+    if (evEdges.length) {
+      panel.appendChild(el('span', 'meta-k', `EVIDENCE GENEALOGY (${evEdges.length})`));
+      const elist = el('div', 'rigor-edge-list');
+      evEdges.forEach((edge) => {
+        const er = el('div', 'rigor-edge-row');
+        const dirTag = el('span', 'mono-dim', edge.direction === 'outgoing' ? '→' : '←');
+        const relChip = el('span', 'epi-pill', edge.rel_type);
+        const col = evidenceEdgeColor(edge.rel_type, themePalette());
+        relChip.style.borderColor = col;
+        relChip.style.color = col;
+        er.append(dirTag, relChip, el('span', 'rigor-edge-title', edge.peer_title), el('span', 'mono-dim', edge.peer_kind));
+        er.addEventListener('click', () => {
+          switchView('graph');
+          loadGraph(edge.peer_id, true);
+        });
+        elist.appendChild(er);
+      });
+      panel.appendChild(elist);
+    }
+
+    if (transitions.length) {
+      panel.appendChild(el('span', 'meta-k', `EPISTEMIC TRANSITIONS (${transitions.length})`));
+      const tlist = el('div', 'rigor-trans-list');
+      transitions.forEach((tr) => {
+        const row = el('div', 'rigor-trans-row');
+        const top = el('div', 'rigor-trans-top');
+        const parts = [];
+        if (tr.from_epistemic_status !== tr.to_epistemic_status) {
+          parts.push(`${tr.from_epistemic_status || 'none'} → ${tr.to_epistemic_status || 'none'}`);
+        }
+        if (tr.from_investigation_status !== tr.to_investigation_status) {
+          parts.push(`inv: ${tr.from_investigation_status || 'none'} → ${tr.to_investigation_status || 'none'}`);
+        }
+        const actor = el('span', 'mono-strong', `${tr.actor_agent.toUpperCase()} · ${parts.join(' | ') || 'updated'}`);
+        actor.style.color = colorFor(tr.actor_agent);
+        top.append(actor, el('span', 'mono-dim', (tr.transitioned_at || '').slice(0, 16).replace('T', ' ')));
+        row.appendChild(top);
+        if (tr.reason) row.appendChild(el('div', 'mono-dim', tr.reason));
+        if (tr.evidence_ref) row.appendChild(el('div', 'mono-bright', `ref: ${tr.evidence_ref}`));
+        tlist.appendChild(row);
+      });
+      panel.appendChild(tlist);
+    }
+
+    host.appendChild(panel);
   }
 
   // ---- GRAPH LOADING, 3D ORBIT INTERACTION & 2D FALLBACK ----
@@ -1066,6 +1233,14 @@
     state._coords3d = build3DNodeCoords(state.graph);
     state.orbit.selectedId = state.graph.center_id;
     state.graphTransform = { x: 0, y: 0, scale: 1 };
+    if (!state.evidenceOverlayTouched && state.graph.has_rigor_data) {
+      state.evidenceOverlay = true;
+    }
+    const evBtn = $('btn-evidence-mode');
+    if (evBtn) {
+      evBtn.textContent = state.evidenceOverlay ? '▪ EVIDENCE: ON' : '▪ EVIDENCE: OFF';
+      evBtn.classList.toggle('active', state.evidenceOverlay);
+    }
     if (state._syncGraphSurface) state._syncGraphSurface();
     renderHubList();
     const initialNode = state.graph.nodes.find((n) => n.id === state.graph.center_id) || state.graph.nodes[0];
@@ -1094,9 +1269,27 @@
     $('graph-hop-badge').textContent = `HOP ${n.hop} · ${n.kind.toUpperCase()}`;
     const host = $('graph-node-detail');
     clear(host);
+    const topRow = el('div');
+    topRow.style.display = 'flex';
+    topRow.style.alignItems = 'center';
+    topRow.style.gap = '6px';
+    topRow.style.flexWrap = 'wrap';
+    topRow.style.marginBottom = '6px';
     const chip = el('span', 'lineage-chip', n.author_agent);
     chip.style.background = colorFor(n.author_agent);
-    host.append(chip, el('div', 'ep-title', n.title), el('div', 'mono-dim', `${n.date} · ${n.id}`));
+    topRow.appendChild(chip);
+    if (n.epistemic_status) topRow.appendChild(makeEpistemicBadge(n.epistemic_status, false));
+    if (n.investigation_status && n.investigation_status !== 'active') {
+      topRow.appendChild(makeEpistemicBadge(n.investigation_status, true));
+    }
+    host.append(topRow, el('div', 'ep-title', n.title), el('div', 'mono-dim', `${n.date} · ${n.id}`));
+    if (n.evidence_ref || n.reconsider_if || n.rival_refutation) {
+      const box = el('div', 'fact-rigor-detail');
+      if (n.evidence_ref) box.appendChild(el('div', '', `REF: ${n.evidence_ref}`));
+      if (n.reconsider_if) box.appendChild(el('div', '', `RECONSIDER IF: ${n.reconsider_if}`));
+      if (n.rival_refutation) box.appendChild(el('div', '', `RIVAL: ${n.rival_refutation}`));
+      host.appendChild(box);
+    }
     const p = el('p', '', n.snippet || 'No summary snippet.');
     p.style.color = 'var(--text-dim)';
     p.style.marginTop = '8px';
@@ -1157,36 +1350,39 @@
     vp.appendChild(svgEl('ellipse', { cx, cy, rx: 215, ry: 148, fill: 'none', stroke: pal.ring1, 'stroke-dasharray': '4 5' }));
     vp.appendChild(svgEl('ellipse', { cx, cy, rx: 380, ry: 260, fill: 'none', stroke: pal.ring2, 'stroke-dasharray': '2 7' }));
 
-    gData.edges.forEach((e, idx) => {
+    gData.edges.forEach((e) => {
       const p1 = pos.get(e.src_id), p2 = pos.get(e.target_id);
       if (!p1 || !p2) return;
+      const isEvidence = EVIDENCE_REL_TYPES.has(e.rel_type);
       const isCaused = e.rel_type === 'caused_by';
-      const stroke = isCaused ? pal.caused : pal.linked;
+      const stroke = (state.evidenceOverlay && isEvidence)
+        ? evidenceEdgeColor(e.rel_type, pal)
+        : (isCaused ? pal.caused : pal.linked);
       const mx = (p1.x + p2.x) / 2, my = (p1.y + p2.y) / 2 - 18;
       const d = `M ${p1.x} ${p1.y} Q ${mx} ${my} ${p2.x} ${p2.y}`;
       vp.appendChild(svgEl('path', {
         d, fill: 'none', stroke,
-        'stroke-width': isCaused ? 1.8 : 1.3,
-        'stroke-opacity': pal.light ? 0.72 : 0.45,
-        'stroke-dasharray': isCaused ? 'none' : '5 4',
+        'stroke-width': isCaused || isEvidence ? 1.85 : 1.3,
+        'stroke-opacity': pal.light ? 0.78 : 0.55,
+        'stroke-dasharray': isCaused || (isEvidence && e.rel_type !== 'contradicts' && e.rel_type !== 'supersedes') ? 'none' : '5 4',
         'marker-end': isCaused ? 'url(#arrow-caused)' : 'url(#arrow-linked)',
       }));
-      if (isCaused && pal.bloom) {
-        vp.appendChild(svgEl('path', { d, fill: 'none', stroke, 'stroke-width': 2, 'stroke-opacity': 0.9, filter: 'url(#glow-cyan)', class: 'edge-pulse' }));
+      if ((isCaused || isEvidence) && pal.bloom) {
+        vp.appendChild(svgEl('path', { d, fill: 'none', stroke, 'stroke-width': 2, 'stroke-opacity': 0.88, filter: 'url(#glow-cyan)', class: 'edge-pulse' }));
       }
-      if (state.issue12Overlay) {
-        const rig = MOCK_RIGOR_STATUSES[idx % MOCK_RIGOR_STATUSES.length];
-        const lbl = svgEl('text', { x: mx, y: my - 4, 'text-anchor': 'middle', fill: pal.light ? pal.caused : rig.color, 'font-family': 'ui-monospace, Menlo, monospace', 'font-size': 9, 'font-weight': 700 });
-        lbl.textContent = rig.edge;
+      if (state.evidenceOverlay && isEvidence) {
+        const lbl = svgEl('text', { x: mx, y: my - 4, 'text-anchor': 'middle', fill: stroke, 'font-family': 'ui-monospace, Menlo, monospace', 'font-size': 9, 'font-weight': 700 });
+        lbl.textContent = e.rel_type;
         vp.appendChild(lbl);
       }
     });
 
-    gData.nodes.forEach((n, idx) => {
+    gData.nodes.forEach((n) => {
       const p = pos.get(n.id);
       if (!p) return;
+      const rLabel = state.evidenceOverlay ? nodeRigorLabel(n) : '';
       const w = n.hop === 0 ? 210 : 168;
-      const h = state.issue12Overlay ? (n.hop === 0 ? 74 : 62) : (n.hop === 0 ? 60 : 50);
+      const h = rLabel ? (n.hop === 0 ? 74 : 62) : (n.hop === 0 ? 60 : 50);
       const accent = colorFor(n.author_agent);
       const g = svgEl('g', { transform: `translate(${p.x - w / 2} ${p.y - h / 2})`, style: 'cursor:pointer' });
       g.appendChild(svgEl('rect', {
@@ -1203,11 +1399,11 @@
       const titleText = svgEl('text', { x: 11, y: 33, fill: pal.nodeTitle, 'font-family': '-apple-system, sans-serif', 'font-size': 11.5, 'font-weight': 700 });
       titleText.textContent = n.title.length > 26 ? n.title.slice(0, 25) + '…' : n.title;
       g.appendChild(titleText);
-      if (state.issue12Overlay) {
-        const rig = MOCK_RIGOR_STATUSES[idx % MOCK_RIGOR_STATUSES.length];
-        g.appendChild(svgEl('rect', { x: 11, y: 41, width: w - 20, height: 15, fill: pal.light ? 'rgba(0,0,0,0.04)' : 'rgba(255,255,255,0.05)', stroke: pal.light ? pal.caused : rig.color, 'stroke-width': 0.9 }));
-        const rt = svgEl('text', { x: 16, y: 52, fill: pal.light ? pal.caused : rig.color, 'font-family': 'ui-monospace, Menlo, monospace', 'font-size': 9, 'font-weight': 800 });
-        rt.textContent = rig.label;
+      if (rLabel) {
+        const rCol = epistemicColor(n.epistemic_status || n.investigation_status);
+        g.appendChild(svgEl('rect', { x: 11, y: 41, width: w - 20, height: 15, fill: pal.light ? 'rgba(0,0,0,0.04)' : 'rgba(255,255,255,0.05)', stroke: rCol, 'stroke-width': 0.9 }));
+        const rt = svgEl('text', { x: 16, y: 52, fill: rCol, 'font-family': 'ui-monospace, Menlo, monospace', 'font-size': 9, 'font-weight': 800 });
+        rt.textContent = rLabel;
         g.appendChild(rt);
       } else if (n.date) {
         const dtText = svgEl('text', { x: 11, y: h - 7, fill: pal.nodeDate, 'font-family': 'ui-monospace, Menlo, monospace', 'font-size': 9 });
@@ -1333,11 +1529,12 @@
       state.graphTransform = { x: 0, y: 0, scale: 1 };
       if (!state.graph3dMode && !state.graphAllMode) renderCausalGraph2D();
     });
-    $('btn-issue12-mode').addEventListener('click', () => {
-      state.issue12Overlay = !state.issue12Overlay;
-      $('btn-issue12-mode').textContent = state.issue12Overlay ? '▪ EVIDENCE: ON' : '▪ EVIDENCE: OFF';
-      $('btn-issue12-mode').classList.toggle('active', state.issue12Overlay);
-      if (!state.graph3dMode) renderCausalGraph2D();
+    $('btn-evidence-mode').addEventListener('click', () => {
+      state.evidenceOverlayTouched = true;
+      state.evidenceOverlay = !state.evidenceOverlay;
+      $('btn-evidence-mode').textContent = state.evidenceOverlay ? '▪ EVIDENCE: ON' : '▪ EVIDENCE: OFF';
+      $('btn-evidence-mode').classList.toggle('active', state.evidenceOverlay);
+      if (!state.graph3dMode && !state.graphAllMode) renderCausalGraph2D();
     });
   }
 
@@ -1391,6 +1588,22 @@
         el('span', '', `conf:${Math.round(f.confidence * 100)}%`), el('span', '', `from:${f.valid_from.slice(0, 10)}`)
       );
       card.append(spo, meta);
+      if (f.epistemic_status || f.investigation_status || f.evidence_basis) {
+        const rrow = el('div', 'fact-rigor-row');
+        if (f.epistemic_status) rrow.appendChild(makeEpistemicBadge(f.epistemic_status, false));
+        if (f.investigation_status && f.investigation_status !== 'active') {
+          rrow.appendChild(makeEpistemicBadge(f.investigation_status, true));
+        }
+        if (f.evidence_basis) rrow.appendChild(el('span', 'tag-chip', `basis:${f.evidence_basis}`));
+        card.appendChild(rrow);
+      }
+      if (f.evidence_ref || f.rival_refutation || f.reconsider_if) {
+        const rdet = el('div', 'fact-rigor-detail');
+        if (f.evidence_ref) rdet.appendChild(el('div', '', `REF: ${f.evidence_ref}`));
+        if (f.rival_refutation) rdet.appendChild(el('div', '', `RIVAL: ${f.rival_refutation}`));
+        if (f.reconsider_if) rdet.appendChild(el('div', '', `RECONSIDER IF: ${f.reconsider_if}`));
+        card.appendChild(rdet);
+      }
       if (f.notes) { const n = el('div', 'mono-dim', f.notes); n.style.marginTop = '6px'; card.appendChild(n); }
       host.appendChild(card);
     });
@@ -1430,6 +1643,285 @@
     ].join('\n');
 
     renderHarnessWizard();
+  }
+
+  // ---- VIEW 4: DREAMING (SLEEP CONSOLIDATION, AGENT PERMISSIONS & RESEARCH RIGOR) ----
+  async function loadDreaming() {
+    if (!state.configOriginal) {
+      const cfg = await invoke('get_config_redacted');
+      state.configOriginal = cfg;
+      state.configDraft = JSON.parse(JSON.stringify(cfg));
+      renderSmartPath($('cfg-path-label'), cfg.config_path);
+    }
+    if (!state.rigorSnap) {
+      state.rigorSnap = await invoke('get_rigor_snapshot');
+    }
+    renderDreaming();
+  }
+
+  function renderDreaming() {
+    closeActiveDropdown();
+    const d = state.configDraft;
+    if (!d) return;
+    const rig = state.rigorSnap;
+
+    const sleepBadge = $('dream-sleep-badge');
+    if (sleepBadge) {
+      sleepBadge.textContent = d.sleep_enabled
+        ? `ACTIVE · EVERY ${d.sleep_interval_hours}H · ${d.sleep_agents.length} AGENTS`
+        : `PAUSED · ${d.sleep_agents.length} CONFIGURED`;
+    }
+    const modeLabel = (d.rigor_mode || (rig && rig.mode) || 'off').toUpperCase();
+    const modeBadge = $('dream-rigor-mode');
+    if (modeBadge) {
+      const sch = rig && rig.has_schema ? 'SCHEMA v4' : 'SCHEMA v3';
+      modeBadge.textContent = `MODE: ${modeLabel} · ${sch}`;
+    }
+
+    // LEFT COLUMN: Sleep Consolidation Cadence + Per-Agent Tool Permissions
+    const leftHost = $('dream-sleep-host');
+    clear(leftHost);
+
+    const gCadence = el('div', 'cfg-group');
+    gCadence.appendChild(el('div', 'cfg-group-title', 'SLEEP CONSOLIDATION & DAEMON CADENCE (`[sleep]`)'));
+    gCadence.appendChild(makeRow(
+      'Autonomous Sleep Enabled',
+      'Runs unattended two-pass first-person consolidation inside the shared daemon.',
+      makeToggle(d.sleep_enabled, (v) => { d.sleep_enabled = v; renderDreaming(); renderSettingsDiff(); })
+    ));
+    gCadence.appendChild(makeRow(
+      'Cycle Interval (`sleep.interval_hours`)',
+      'Hours between unattended sleep checks (min 1h).',
+      makeStepper(d.sleep_interval_hours, { min: 1, max: 168, step: 1, unit: 'h' }, (v) => { d.sleep_interval_hours = v; updateDreamDiffBar(); })
+    ));
+    gCadence.appendChild(makeRow(
+      'Session Idle Threshold (`sleep.idle_mins`)',
+      'Minutes of silence before an active transcript is considered settled.',
+      makeStepper(d.sleep_idle_mins, { min: 0, max: 240, step: 5, unit: 'm' }, (v) => { d.sleep_idle_mins = v; updateDreamDiffBar(); })
+    ));
+    gCadence.appendChild(makeRow(
+      'Per-Lineage Subprocess Timeout (`sleep.timeout_secs`)',
+      'Hard wall-clock cap per headless sleep pass (min 30s).',
+      makeStepper(d.sleep_timeout_secs || 300, { min: 30, max: 3600, step: 30, unit: 's' }, (v) => { d.sleep_timeout_secs = v; updateDreamDiffBar(); })
+    ));
+    if (state.ops) {
+      const qRow = el('div', 'hero-card-row');
+      qRow.append(
+        el('span', 'meta-k', 'LIVE REFLECTION QUEUE'),
+        el('span', 'mono-bright', `${state.ops.pending_sessions_hint} settled sessions · ${state.ops.unconsolidated_episodes_hint} unconsolidated episodes`)
+      );
+      gCadence.appendChild(qRow);
+    }
+
+    const gAgents = el('div', 'cfg-group');
+    gAgents.appendChild(el('div', 'cfg-group-title', `AGENT PERMISSIONS & DREAM-TIME ROSTER (\`[[sleep.agents]]\` · ${d.sleep_agents.length})`));
+    if (!d.sleep_agents.length) {
+      gAgents.appendChild(el('div', 'mono-dim', 'No [[sleep.agents]] entries configured in config.toml yet. Zero quota is spent on unlisted lineages.'));
+    } else {
+      d.sleep_agents.forEach((sa) => {
+        const card = el('div', 'dream-agent-card');
+        card.style.borderLeft = `4px solid ${colorFor(sa.agent_id)}`;
+
+        const head = el('div', 'dream-agent-head');
+        const idBox = el('div', 'dream-agent-id');
+        const agName = el('span', 'mono-strong', sa.agent_id.toUpperCase());
+        agName.style.color = colorFor(sa.agent_id);
+        idBox.append(agName, el('span', 'tag-chip', sa.harness), el('span', 'mono-dim', sa.model));
+        if (sa.profile) idBox.appendChild(el('span', 'link-pill', `profile:${sa.profile}`));
+
+        const polSel = makeSelect(
+          [
+            { value: 'kiroku_only', label: 'KIROKU_ONLY', sub: 'Memory MCP only', color: '#3ee8a8' },
+            { value: 'read_only', label: 'READ_ONLY', sub: 'Epistemic inspect', color: '#18ecff' },
+            { value: 'autonomous', label: 'AUTONOMOUS', sub: 'Full dream-lab', color: '#ffc233' },
+          ],
+          sa.tool_policy || 'kiroku_only',
+          (nextVal) => {
+            sa.tool_policy = nextVal;
+            renderDreaming();
+            renderSettingsDiff();
+          }
+        );
+        head.append(idBox, polSel);
+
+        const perms = el('div', 'dream-perm-grid');
+        const addPerm = (label, active, warn, onClick) => {
+          const btn = el('button', 'perm-chip-btn' + (active ? ' on' : '') + (warn ? ' warn' : ''));
+          btn.type = 'button';
+          btn.append(el('span', '', label), el('span', '', active ? 'ON' : 'OFF'));
+          btn.addEventListener('click', () => { onClick(); renderDreaming(); renderSettingsDiff(); });
+          perms.appendChild(btn);
+        };
+        addPerm('DREAM IDLE', !!sa.dream_on_idle, false, () => { sa.dream_on_idle = !sa.dream_on_idle; });
+        addPerm('ALLOW WEB', !!sa.allow_web, false, () => { sa.allow_web = !sa.allow_web; });
+        addPerm('UNRESTRICTED', !!sa.allow_unrestricted_tools, true, () => { sa.allow_unrestricted_tools = !sa.allow_unrestricted_tools; });
+        addPerm('SINGLE PASS', !!sa.single_pass, false, () => { sa.single_pass = !sa.single_pass; });
+
+        const fields = el('div', 'dream-field-grid');
+        const wdWrap = el('div', 'dream-field');
+        wdWrap.appendChild(el('span', 'meta-k', 'PASS 2 WORKDIR'));
+        const wdInp = el('input', 'tact-input');
+        wdInp.value = sa.workdir || '';
+        wdInp.placeholder = '~/.local/share/kiroku/.sleep_sandbox';
+        wdInp.addEventListener('input', (e) => { sa.workdir = e.target.value.trim() || null; renderSettingsDiff(); });
+        wdWrap.appendChild(wdInp);
+
+        const agWrap = el('div', 'dream-field');
+        agWrap.appendChild(el('span', 'meta-k', 'DREAM AGENDA'));
+        const agInp = el('input', 'tact-input');
+        agInp.value = sa.agenda || '';
+        agInp.placeholder = 'Optional Pass 2 focus / curiosity prompt';
+        agInp.addEventListener('input', (e) => { sa.agenda = e.target.value.trim() || null; renderSettingsDiff(); });
+        agWrap.appendChild(agInp);
+
+        fields.append(wdWrap, agWrap);
+        card.append(head, perms, fields);
+        gAgents.appendChild(card);
+      });
+    }
+    leftHost.append(gCadence, gAgents);
+
+    // RIGHT COLUMN: Live Research Rigor Telemetry + [rigor] Configuration
+    const rightHost = $('dream-rigor-host');
+    clear(rightHost);
+
+    const statusBanner = el('div', 'rigor-status-banner');
+    if (!rig || !rig.has_schema) {
+      const top = el('div', 'hero-card-row');
+      top.append(
+        el('span', 'mono-strong', 'SCHEMA v3 STORE · RESEARCH RIGOR READY'),
+        el('span', 'tag-chip', 'MIGRATES AUTOMATICALLY ON v4')
+      );
+      statusBanner.append(
+        top,
+        el('div', 'mono-dim', 'Live epistemic tables (evidence_links, epistemic_transitions, rigor_cues) light up automatically on Schema v4. Configure [rigor] policy below.')
+      );
+    } else {
+      const stats = el('div', 'rigor-stats-strip');
+      [
+        ['TAGGED', fmtNum(rig.tagged_episodes + rig.tagged_facts)],
+        ['EV LINKS', fmtNum(rig.evidence_links)],
+        ['TRANSITIONS', fmtNum(rig.transitions_count)],
+        ['OPEN CUES', fmtNum(rig.open_cues_count)],
+      ].forEach(([k, v]) => {
+        const cell = el('div', 'rigor-stat-cell');
+        cell.append(el('span', 'meta-k', k), el('span', 'mono-strong', v));
+        stats.appendChild(cell);
+      });
+      statusBanner.appendChild(stats);
+
+      const ent = rig.entropy;
+      if (ent && ent.total_tagged > 0) {
+        const entHead = el('div', 'hero-card-row');
+        entHead.append(
+          el('span', 'meta-k', `TAG ENTROPY · H=${ent.normalized_entropy.toFixed(2)}`),
+          el('span', ent.collapsed ? 'pin-pill' : 'mono-dim',
+            ent.collapsed
+              ? `COLLAPSE RISK (${(ent.dominant_tag || '').toUpperCase()} ${Math.round(ent.dominant_share * 100)}%)`
+              : `${ent.confirmed} conf · ${ent.inferred} inf · ${ent.speculation} spec · ${ent.refuted} ref`)
+        );
+        statusBanner.appendChild(entHead);
+        const bar = el('div', 'entropy-bar');
+        [
+          ['confirmed', ent.confirmed],
+          ['inferred', ent.inferred],
+          ['speculation', ent.speculation],
+          ['refuted', ent.refuted],
+        ].forEach(([k, c]) => {
+          if (!c) return;
+          const seg = el('div', 'entropy-seg');
+          seg.style.width = `${(c / ent.total_tagged) * 100}%`;
+          seg.style.background = epistemicColor(k);
+          seg.title = `${k}: ${c}`;
+          bar.appendChild(seg);
+        });
+        statusBanner.appendChild(bar);
+      }
+
+      if (rig.cues && rig.cues.length) {
+        const clist = el('div', 'cue-list');
+        rig.cues.slice(0, 8).forEach((c) => {
+          const card = el('div', 'cue-card'
+            + (c.cue_kind === 'drift_review' ? ' cue-drift' : '')
+            + (c.status !== 'open' ? ' cue-resolved' : ''));
+          const chead = el('div', 'cue-head');
+          const kindLabel = c.cue_kind.replace(/_/g, ' ').toUpperCase();
+          const left = el('span', 'mono-strong', `${kindLabel} · ${c.agent_id.toUpperCase()}`);
+          left.style.color = colorFor(c.agent_id);
+          chead.append(left, el('span', c.status === 'open' ? 'inv-pill-sm' : 'mono-dim', c.status.toUpperCase()));
+          card.append(chead, el('div', 'cue-summary', c.summary));
+          clist.appendChild(card);
+        });
+        statusBanner.appendChild(clist);
+      } else {
+        statusBanner.appendChild(el('div', 'mono-dim', d.rigor_mode === 'off'
+          ? 'Research Rigor is currently OFF (zero-friction autobiographical default).'
+          : 'No open drift or morning eureka cues right now.'));
+      }
+    }
+
+    const gR1 = el('div', 'cfg-group');
+    gR1.appendChild(el('div', 'cfg-group-title', 'OPT-IN RESEARCH RIGOR & EMPIRICAL SCOPING (`[rigor]`)'));
+    const selMode = makeSelect(
+      [
+        { value: 'off', label: 'OFF', sub: 'Zero-friction default', color: '#8a98b0' },
+        { value: 'advisory', label: 'ADVISORY', sub: 'Prior-art + soft nudges', color: '#18ecff' },
+        { value: 'strict', label: 'STRICT', sub: 'Evidence-gated claims', color: '#ea5eff' },
+      ],
+      d.rigor_mode || 'off',
+      (nextVal) => { d.rigor_mode = nextVal; renderDreaming(); renderSettingsDiff(); }
+    );
+    gR1.appendChild(makeRow('Rigor Mode (`rigor.mode`)', 'Default `off` keeps everyday memory friction-free. `advisory` adds prior-art; `strict` requires evidence on confirmed empirical claims.', selMode));
+
+    const selFactScope = makeSelect(
+      [
+        { value: 'non_user_group', label: 'NON_USER_GROUP', sub: 'Empirical facts only' },
+        { value: 'projects_only', label: 'PROJECTS_ONLY', sub: 'Allowlisted projects' },
+        { value: 'off', label: 'OFF', sub: 'Episodes only' },
+      ],
+      d.rigor_fact_scope || 'non_user_group',
+      (nextVal) => { d.rigor_fact_scope = nextVal; renderSettingsDiff(); }
+    );
+    gR1.appendChild(makeRow('Fact Scope (`rigor.fact_scope`)', 'Soul boundary always exempts personal, relational, creative, self_model, and user facts.', selFactScope));
+
+    const catInp = el('input', 'tact-input');
+    catInp.value = (d.rigor_categories || []).join(', ');
+    catInp.addEventListener('input', (e) => {
+      d.rigor_categories = e.target.value.split(',').map((s) => s.trim()).filter(Boolean);
+      renderSettingsDiff();
+    });
+    gR1.appendChild(makeRow('Empirical Categories (`rigor.categories`)', 'Comma-separated categories where rigor applies when mode != off.', catInp));
+
+    const projInp = el('input', 'tact-input');
+    projInp.value = (d.rigor_projects || []).join(', ');
+    projInp.placeholder = 'all matching categories';
+    projInp.addEventListener('input', (e) => {
+      d.rigor_projects = e.target.value.split(',').map((s) => s.trim()).filter(Boolean);
+      renderSettingsDiff();
+    });
+    gR1.appendChild(makeRow('Project Allowlist (`rigor.projects`)', 'Optional comma-separated projects (blank = all projects in configured categories).', projInp));
+
+    const gR2 = el('div', 'cfg-group');
+    gR2.appendChild(el('div', 'cfg-group-title', 'WRITE-TIME PRIOR ART, CONSEQUENCE GATES & SLEEP DISCOVERY'));
+    gR2.appendChild(makeRow('Mechanical Prior-Art Lookup on Write', 'Fast local hybrid search on in-scope writes to surface prior art & contradictions.', makeToggle(d.rigor_prior_art_on_write, (v) => { d.rigor_prior_art_on_write = v; renderDreaming(); renderSettingsDiff(); })));
+    gR2.appendChild(makeRow(
+      'Prior-Art Top-K (`rigor.prior_art_top_k`)',
+      'Number of prior-art matches returned on in-scope writes (1..10).',
+      makeStepper(d.rigor_prior_art_top_k, { min: 1, max: 10, step: 1 }, (v) => { d.rigor_prior_art_top_k = v; updateDreamDiffBar(); })
+    ));
+    gR2.appendChild(makeRow('Gate Pinned Unverified Claims', 'Flags pinned empirical episodes lacking `confirmed` status during drift audits.', makeToggle(d.rigor_gate_pinned_unverified, (v) => { d.rigor_gate_pinned_unverified = v; renderDreaming(); renderSettingsDiff(); })));
+    gR2.appendChild(makeRow('Gate Load-Bearing Speculation', 'Flags unverified hypotheses depended upon by downstream episodes or facts.', makeToggle(d.rigor_gate_core_speculation, (v) => { d.rigor_gate_core_speculation = v; renderDreaming(); renderSettingsDiff(); })));
+    gR2.appendChild(makeRow('Sleep Drift & Premise Audit', 'Audits unverified load-bearing premises and circular corroboration during sleep.', makeToggle(d.rigor_sleep_drift_audit, (v) => { d.rigor_sleep_drift_audit = v; renderDreaming(); renderSettingsDiff(); })));
+    gR2.appendChild(makeRow('Morning Eureka Reopen Sweep', 'Matches fresh breakthroughs against parked `reconsider_if` hypotheses.', makeToggle(d.rigor_sleep_eureka_sweep, (v) => { d.rigor_sleep_eureka_sweep = v; renderDreaming(); renderSettingsDiff(); })));
+    gR2.appendChild(makeRow('Wake Idle Sleep on Eureka', 'Keep OFF to hitchhike only on already-due sleep cycles (zero idle tokens).', makeToggle(d.rigor_eureka_wake_sleep, (v) => { d.rigor_eureka_wake_sleep = v; renderDreaming(); renderSettingsDiff(); })));
+    gR2.appendChild(makeRow(
+      'Tag-Entropy Minimum Samples',
+      'Minimum tagged empirical items before flagging tag distribution collapse.',
+      makeStepper(d.rigor_entropy_min_samples, { min: 2, max: 200, step: 1 }, (v) => { d.rigor_entropy_min_samples = v; updateDreamDiffBar(); })
+    ));
+
+    rightHost.append(statusBanner, gR1, gR2);
+    updateDreamDiffBar();
   }
 
   function renderHarnessWizard() {
@@ -1573,8 +2065,9 @@
       menu = el('div', 'cselect-menu');
       menu.setAttribute('role', 'listbox');
       const r = trigger.getBoundingClientRect();
-      menu.style.minWidth = `${Math.max(160, Math.round(r.width))}px`;
-      menu.style.left = `${Math.round(r.left)}px`;
+      menu.style.minWidth = `${Math.max(150, Math.round(r.width))}px`;
+      const leftPx = Math.min(window.innerWidth - Math.max(160, Math.round(r.width)) - 10, Math.round(r.left));
+      menu.style.left = `${Math.max(8, leftPx)}px`;
       const estH = Math.min(272, options.length * 36 + 4);
       const openUp = r.bottom + estH + 12 > window.innerHeight && r.top > estH + 12;
       menu.style.top = openUp ? `${Math.round(r.top - estH - 4)}px` : `${Math.round(r.bottom + 3)}px`;
@@ -1625,6 +2118,25 @@
     });
 
     return wrap;
+  }
+
+  function mountStatusFilterSelect() {
+    const mount = $('ep-status-filter');
+    if (!mount) return;
+    clear(mount);
+    mount.appendChild(makeSelect(
+      [
+        { value: 'all', label: 'ALL STATUS' },
+        { value: 'confirmed', label: 'CONFIRMED', color: epistemicColor('confirmed') },
+        { value: 'inferred', label: 'INFERRED', color: epistemicColor('inferred') },
+        { value: 'speculation', label: 'SPECULATION', color: epistemicColor('speculation') },
+        { value: 'refuted', label: 'REFUTED', color: epistemicColor('refuted') },
+        { value: 'parked', label: 'PARKED', color: epistemicColor('parked') },
+        { value: 'reopened', label: 'REOPENED', color: epistemicColor('reopened') },
+      ],
+      state.selectedEpistemicStatus,
+      (nextVal) => { state.selectedEpistemicStatus = nextVal; loadFeed(); }
+    ));
   }
 
   function mountWizardAgentSelect() {
@@ -1755,31 +2267,9 @@
       g2.appendChild(makeRow('Active Embedding Model', `${d.embedder_backend.toUpperCase()} backend`, el('span', 'tag-chip', d.embedder_model)));
       g2.appendChild(makeRow('Cross-Encoder Reranker (`[reranker]`)', d.reranker_url || 'No HTTP reranker URL configured', makeToggle(d.reranker_enabled, (v) => { d.reranker_enabled = v; })));
       host.append(g1, g2);
-    } else if (state.settingsSection === 'sleep') {
-      const g1 = el('div', 'cfg-group');
-      g1.appendChild(el('div', 'cfg-group-title', '03 // AUTONOMOUS FIRST-PERSON SLEEP CONSOLIDATION'));
-      g1.appendChild(makeRow('Sleep Scheduler Enabled', 'Runs unattended first-person consolidation inside the shared daemon.', makeToggle(d.sleep_enabled, (v) => { d.sleep_enabled = v; })));
-      g1.appendChild(makeRow(
-        'Cycle Interval',
-        'Minimum 1h between unattended sleep cycles.',
-        makeStepper(d.sleep_interval_hours, { min: 1, max: 168, step: 1, unit: 'h' }, (v) => { d.sleep_interval_hours = v; })
-      ));
-
-      const g2 = el('div', 'cfg-group');
-      g2.appendChild(el('div', 'cfg-group-title', `CONFIGURED SLEEP LINEAGES (${d.sleep_agents.length})`));
-      if (!d.sleep_agents.length) g2.appendChild(el('div', 'mono-dim', 'No [[sleep.agents]] configured in config.toml yet.'));
-      else d.sleep_agents.forEach((sa) => {
-        const card = el('div', 'sleep-agent-card'); card.style.borderLeft = `4px solid ${colorFor(sa.agent_id)}`;
-        const left = el('div'); left.append(el('span', 'mono-strong', sa.agent_id.toUpperCase()), el('span', 'mono-dim', ` · ${sa.harness} (${sa.model})`));
-        const right = el('div'); right.style.display = 'flex'; right.style.gap = '6px';
-        right.appendChild(el('span', 'link-pill', sa.tool_policy));
-        if (sa.dream_on_idle) right.appendChild(el('span', 'pin-pill', 'DREAM'));
-        card.append(left, right); g2.appendChild(card);
-      });
-      host.append(g1, g2);
     } else if (state.settingsSection === 'backup') {
       const g1 = el('div', 'cfg-group');
-      g1.appendChild(el('div', 'cfg-group-title', '04 // 3-2-1 WAL-SAFE BACKUPS & EXTERNAL DRIVES'));
+      g1.appendChild(el('div', 'cfg-group-title', '03 // 3-2-1 WAL-SAFE BACKUPS & EXTERNAL DRIVES'));
       g1.appendChild(makeRow('Scheduled Backups Enabled', 'Native in-daemon backup scheduler (zero cron/launchd glue).', makeToggle(d.backup_enabled, (v) => { d.backup_enabled = v; })));
       g1.appendChild(makeRow(
         'Backup Interval',
@@ -1804,18 +2294,16 @@
       host.append(g1, g2);
     } else if (state.settingsSection === 'security') {
       const g1 = el('div', 'cfg-group');
-      g1.appendChild(el('div', 'cfg-group-title', '05 // CRYPTOGRAPHIC INTEGRITY & TRANSPORT'));
+      g1.appendChild(el('div', 'cfg-group-title', '04 // CRYPTOGRAPHIC INTEGRITY & TRANSPORT'));
       g1.appendChild(makeRow('HMAC-SHA256 Keyed Chain (`integrity.key_file`)', 'Secret key material is never exposed to the UI.', el('span', d.integrity_hmac_configured ? 'wired-pill' : 'tag-chip', d.integrity_hmac_configured ? 'CONFIGURED · REDACTED' : 'UNKEYED SHA-256')));
       g1.appendChild(makeRow('Streamable HTTP MCP Listener (`[http]`)', `Bind: ${d.http_bind}`, makeToggle(d.http_enabled, (v) => { d.http_enabled = v; })));
       host.append(g1);
     }
   }
 
-  function renderSettingsDiff() {
+  function computeConfigDiffs() {
     const orig = state.configOriginal, d = state.configDraft;
-    if (!orig || !d) return;
-    const host = $('settings-diff-body');
-    clear(host);
+    if (!orig || !d) return [];
     const fields = [
       ['[defaults] agent_id', orig.default_agent_id, d.default_agent_id],
       ['[defaults] timezone', orig.timezone, d.timezone],
@@ -1827,15 +2315,61 @@
       ['[reranker] enabled', orig.reranker_enabled, d.reranker_enabled],
       ['[sleep] enabled', orig.sleep_enabled, d.sleep_enabled],
       ['[sleep] interval_hours', orig.sleep_interval_hours, d.sleep_interval_hours],
+      ['[sleep] idle_mins', orig.sleep_idle_mins, d.sleep_idle_mins],
+      ['[sleep] timeout_secs', orig.sleep_timeout_secs, d.sleep_timeout_secs],
       ['[backup] enabled', orig.backup_enabled, d.backup_enabled],
       ['[backup] interval_hours', orig.backup_interval_hours, d.backup_interval_hours],
       ['[backup] include_slim', orig.backup_include_slim, d.backup_include_slim],
       ['[backup] include_transcripts', orig.backup_include_transcripts, d.backup_include_transcripts],
       ['[http] enabled', orig.http_enabled, d.http_enabled],
+      ['[rigor] mode', orig.rigor_mode, d.rigor_mode],
+      ['[rigor] fact_scope', orig.rigor_fact_scope, d.rigor_fact_scope],
+      ['[rigor] categories', orig.rigor_categories || [], d.rigor_categories || []],
+      ['[rigor] projects', orig.rigor_projects || [], d.rigor_projects || []],
+      ['[rigor] prior_art_on_write', orig.rigor_prior_art_on_write, d.rigor_prior_art_on_write],
+      ['[rigor] prior_art_top_k', orig.rigor_prior_art_top_k, d.rigor_prior_art_top_k],
+      ['[rigor] gate_pinned_unverified', orig.rigor_gate_pinned_unverified, d.rigor_gate_pinned_unverified],
+      ['[rigor] gate_core_speculation', orig.rigor_gate_core_speculation, d.rigor_gate_core_speculation],
+      ['[rigor] sleep_drift_audit', orig.rigor_sleep_drift_audit, d.rigor_sleep_drift_audit],
+      ['[rigor] sleep_eureka_sweep', orig.rigor_sleep_eureka_sweep, d.rigor_sleep_eureka_sweep],
+      ['[rigor] eureka_wake_sleep', orig.rigor_eureka_wake_sleep, d.rigor_eureka_wake_sleep],
+      ['[rigor] entropy_min_samples', orig.rigor_entropy_min_samples, d.rigor_entropy_min_samples],
     ];
-    const diffs = fields.filter(([, a, b]) => String(a) !== String(b));
+    (d.sleep_agents || []).forEach((sa, idx) => {
+      const oa = (orig.sleep_agents || [])[idx];
+      if (!oa) return;
+      const pfx = `[sleep.agents.${sa.agent_id}]`;
+      fields.push([`${pfx} tool_policy`, oa.tool_policy, sa.tool_policy]);
+      fields.push([`${pfx} dream_on_idle`, !!oa.dream_on_idle, !!sa.dream_on_idle]);
+      fields.push([`${pfx} allow_web`, !!oa.allow_web, !!sa.allow_web]);
+      fields.push([`${pfx} allow_unrestricted_tools`, !!oa.allow_unrestricted_tools, !!sa.allow_unrestricted_tools]);
+      fields.push([`${pfx} single_pass`, !!oa.single_pass, !!sa.single_pass]);
+      fields.push([`${pfx} workdir`, oa.workdir || null, sa.workdir || null]);
+      fields.push([`${pfx} agenda`, oa.agenda || null, sa.agenda || null]);
+    });
+    return fields.filter(([, a, b]) => JSON.stringify(a) !== JSON.stringify(b));
+  }
+
+  function updateDreamDiffBar() {
+    const elSum = $('dream-diff-summary');
+    if (!elSum) return;
+    const diffs = computeConfigDiffs();
+    elSum.textContent = diffs.length
+      ? `${diffs.length} STAGED CONFIG ${diffs.length === 1 ? 'CHANGE' : 'CHANGES'} (DEMO · NO DISK WRITES)`
+      : 'MATCHES LIVE CONFIG.TOML';
+    elSum.className = diffs.length ? 'mono-bright' : 'mono-dim';
+  }
+
+  function renderSettingsDiff() {
+    const orig = state.configOriginal;
+    if (!orig || !state.configDraft) return;
+    updateDreamDiffBar();
+    const host = $('settings-diff-body');
+    if (!host) return;
+    clear(host);
+    const diffs = computeConfigDiffs();
     if (!diffs.length) {
-      host.appendChild(el('div', 'diff-ctx', '# Clean — matches live config.toml on disk.\n# Toggle any setting on the left to preview the atomic TOML patch!'));
+      host.appendChild(el('div', 'diff-ctx', '# Clean — matches live config.toml on disk.\n# Adjust any setting here or in 04 DREAMING to preview the atomic TOML patch!'));
       return;
     }
     host.appendChild(el('div', 'diff-ctx', `--- ${orig.config_path} (live)\n+++ ${orig.config_path} (staged)\n`));
@@ -1864,11 +2398,15 @@
     const backupText = cfg
       ? (cfg.backup_enabled ? `${cfg.backup_interval_hours}h · ${mountedCount}/${totalDests} online` : 'OFF')
       : '—';
+    const pendingParts = [`${state.ops.pending_sessions_hint} sessions`];
+    if (state.rigorSnap && state.rigorSnap.open_cues_count > 0) {
+      pendingParts.push(`${state.rigorSnap.open_cues_count} cues`);
+    }
     [
       ['WATCHER', watcherText],
       ['SLEEP', sleepText],
       ['BACKUPS', backupText],
-      ['PENDING', `${state.ops.pending_sessions_hint} sessions`],
+      ['PENDING', pendingParts.join(' · ')],
     ].forEach(([k, v]) => {
       const box = el('div', 'tray-stat'); box.append(el('span', 'meta-k', k), el('span', 'mono-strong', v)); grid.appendChild(box);
     });
@@ -1879,11 +2417,13 @@
     { label: 'View 01 · Chronicle Explorer', hint: '1', run: () => switchView('chronicle') },
     { label: 'View 02 · Causal Graph', hint: '2', run: () => switchView('graph') },
     { label: 'View 03 · Tier 1 Memory & Bi-Temporal Facts', hint: '3', run: () => switchView('memory') },
-    { label: 'View 04 · Ops, Seal Heads & Visual MCP Wizard', hint: '4', run: () => switchView('ops') },
-    { label: 'View 05 · GUI Settings Menu (config.toml)', hint: '5', run: () => switchView('settings') },
+    { label: 'View 04 · Dreaming (Sleep, Permissions & Research Rigor)', hint: '4', run: () => switchView('dreaming') },
+    { label: 'View 05 · Ops, Seal Heads & Visual MCP Wizard', hint: '5', run: () => switchView('ops') },
+    { label: 'View 06 · GUI Settings Menu (config.toml)', hint: '6', run: () => switchView('settings') },
     { label: 'Toggle Gunmetal Dark / Archival Paper Light Theme', hint: 'THEME', run: () => toggleTheme() },
     { label: 'Toggle 2D / 3D Graph View', hint: '2D/3D', run: () => { switchView('graph'); if (state._setGraphDim) state._setGraphDim(!state.graph3dMode); } },
-    { label: 'Toggle Evidence Genealogy Graph Layer', hint: 'EVIDENCE', run: () => { switchView('graph'); $('btn-issue12-mode').click(); } },
+    { label: 'Toggle Evidence Genealogy Graph Layer', hint: 'EVIDENCE', run: () => { switchView('graph'); $('btn-evidence-mode').click(); } },
+    { label: 'Open Dreaming · Sleep Permissions & Research Rigor', hint: 'RIGOR', run: () => switchView('dreaming') },
     { label: 'Switch Feed → Raw Transcripts (19k turns)', hint: 'RAW', run: () => { switchView('chronicle'); setFeedMode('raw'); } },
     { label: 'Filter Lineage → neon (Neon-chan)', hint: 'LINEAGE', run: () => { switchView('chronicle'); toggleAuthorFilter('neon'); } },
     { label: 'Filter Lineage → mythos (Mythos-chan)', hint: 'LINEAGE', run: () => { switchView('chronicle'); toggleAuthorFilter('mythos'); } },
@@ -1909,6 +2449,7 @@
     state.theme = state.theme === 'dark' ? 'light' : 'dark';
     document.documentElement.setAttribute('data-theme', state.theme);
     mountWizardAgentSelect();
+    mountStatusFilterSelect();
     if (state.overview) {
       renderLineageBars(state.overview.lineages);
       renderHatchBar(state.overview.lineages);
@@ -1921,6 +2462,9 @@
     if (state.view === 'memory' && state.coreSections.length) {
       renderCoreSections();
       loadFacts();
+    }
+    if (state.view === 'dreaming' && state.configDraft) {
+      renderDreaming();
     }
     if (state.view === 'ops' || state.ops) {
       loadOps();
@@ -1989,11 +2533,18 @@
 
   $('wiz-budget').addEventListener('input', updateWizardPreview);
   $('btn-cli-path').addEventListener('click', () => showToast('DEMO: WOULD SYMLINK /usr/local/bin/kiroku → Kiroku.app/Contents/MacOS/kiroku'));
-  $('btn-reset-cfg').addEventListener('click', () => {
+  const resetConfigDraft = () => {
     if (!state.configOriginal) return;
     state.configDraft = JSON.parse(JSON.stringify(state.configOriginal));
-    renderSettingsPanel(); renderSettingsDiff(); showToast('STAGED CONFIG RESET');
-  });
+    if (state.view === 'dreaming') renderDreaming();
+    renderSettingsPanel();
+    renderSettingsDiff();
+    showToast('STAGED CONFIG RESET');
+  };
+  $('btn-reset-cfg').addEventListener('click', resetConfigDraft);
+  $('btn-dream-reset').addEventListener('click', resetConfigDraft);
+  $('btn-dream-open-diff').addEventListener('click', () => switchView('settings'));
+  $('btn-settings-to-dreaming').addEventListener('click', () => switchView('dreaming'));
   $('btn-apply-cfg').addEventListener('click', () => showToast('DEMO MODE · ZERO DISK WRITES (ATOMIC SAVE IN v1)'));
 
   $('btn-open-graph').addEventListener('click', () => {
@@ -2021,8 +2572,9 @@
     if (e.key === '1') switchView('chronicle');
     else if (e.key === '2') switchView('graph');
     else if (e.key === '3') switchView('memory');
-    else if (e.key === '4') switchView('ops');
-    else if (e.key === '5') switchView('settings');
+    else if (e.key === '4') switchView('dreaming');
+    else if (e.key === '5') switchView('ops');
+    else if (e.key === '6') switchView('settings');
     else if (e.key === 'g' && state.selectedEpisode) {
       switchView('graph');
       loadGraph(state.selectedEpisode.link_count > 0 ? state.selectedEpisode.id : null);
@@ -2045,6 +2597,7 @@
     tickAnimations();
     await loadOverview();
     mountWizardAgentSelect();
+    mountStatusFilterSelect();
     await loadFeed();
     state.bootElapsedMs = Math.round(performance.now() - state.t0);
   })();

@@ -1,8 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use kiroku_desktop_data::{
-    CausalGraph, CoreSectionRow, DesktopStore, EpisodeRow, FactRow, HubNode, OpsSnapshot,
-    OverviewStats, RawTurnRow, RedactedConfigSnapshot,
+    CausalGraph, CoreSectionRow, DesktopStore, EpisodeRow, FactRow, HubNode, ItemEvidenceDetails,
+    OpsSnapshot, OverviewStats, RawTurnRow, RedactedConfigSnapshot, RigorSnapshot,
 };
 use tauri::State;
 
@@ -21,6 +21,7 @@ fn list_episodes(
     query: Option<String>,
     author: Option<String>,
     category: Option<String>,
+    epistemic_status: Option<String>,
     limit: Option<usize>,
 ) -> Result<Vec<EpisodeRow>, String> {
     state
@@ -29,6 +30,7 @@ fn list_episodes(
             query.as_deref(),
             author.as_deref(),
             category.as_deref(),
+            epistemic_status.as_deref(),
             limit.unwrap_or(120),
         )
         .map_err(|e| e.to_string())
@@ -61,10 +63,7 @@ fn list_core_sections(state: State<'_, AppState>) -> Result<Vec<CoreSectionRow>,
 }
 
 #[tauri::command]
-fn list_facts(
-    state: State<'_, AppState>,
-    include_retired: bool,
-) -> Result<Vec<FactRow>, String> {
+fn list_facts(state: State<'_, AppState>, include_retired: bool) -> Result<Vec<FactRow>, String> {
     state
         .store
         .list_facts(include_retired)
@@ -93,6 +92,23 @@ fn get_config_redacted(state: State<'_, AppState>) -> Result<RedactedConfigSnaps
     state
         .store
         .read_config_redacted()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_rigor_snapshot(state: State<'_, AppState>) -> Result<RigorSnapshot, String> {
+    state.store.rigor_snapshot().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_item_evidence(
+    state: State<'_, AppState>,
+    item_type: String,
+    item_id: String,
+) -> Result<ItemEvidenceDetails, String> {
+    state
+        .store
+        .item_evidence_details(&item_type, &item_id)
         .map_err(|e| e.to_string())
 }
 
@@ -125,6 +141,8 @@ fn main() {
             get_ops_snapshot,
             list_raw_turns,
             get_config_redacted,
+            get_rigor_snapshot,
+            get_item_evidence,
             get_build_label,
         ])
         .run(tauri::generate_context!())

@@ -36,6 +36,9 @@ pub struct OverviewStats {
     pub latest_occurred_at: String,
     pub lineages: Vec<LineageCount>,
     pub rss_mb: f64,
+    pub has_rigor_schema: bool,
+    pub rigor_tagged_count: i64,
+    pub rigor_open_cues: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,6 +58,12 @@ pub struct EpisodeRow {
     pub people: Vec<String>,
     pub projects: Vec<String>,
     pub link_count: i64,
+    pub epistemic_status: Option<String>,
+    pub investigation_status: Option<String>,
+    pub evidence_basis: Option<String>,
+    pub evidence_ref: Option<String>,
+    pub rival_refutation: Option<String>,
+    pub reconsider_if: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,6 +83,12 @@ pub struct GraphNode {
     pub category: String,
     pub hop: u8,
     pub snippet: String,
+    pub epistemic_status: Option<String>,
+    pub investigation_status: Option<String>,
+    pub evidence_basis: Option<String>,
+    pub evidence_ref: Option<String>,
+    pub rival_refutation: Option<String>,
+    pub reconsider_if: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,6 +96,87 @@ pub struct CausalGraph {
     pub center_id: String,
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<CausalEdge>,
+    pub has_rigor_data: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvidenceEdgeRow {
+    pub rel_type: String,
+    pub peer_id: String,
+    pub peer_title: String,
+    pub peer_kind: String,
+    pub direction: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EpistemicTransitionRow {
+    pub id: i64,
+    pub scope: String,
+    pub item_type: String,
+    pub item_id: String,
+    pub actor_agent: String,
+    pub from_epistemic_status: Option<String>,
+    pub to_epistemic_status: Option<String>,
+    pub from_investigation_status: Option<String>,
+    pub to_investigation_status: Option<String>,
+    pub evidence_ref: Option<String>,
+    pub rival_refutation: Option<String>,
+    pub reconsider_if: Option<String>,
+    pub reason: String,
+    pub transitioned_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ItemEvidenceDetails {
+    pub edges: Vec<EvidenceEdgeRow>,
+    pub transitions: Vec<EpistemicTransitionRow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RigorCueRow {
+    pub id: String,
+    pub agent_id: String,
+    pub cue_kind: String,
+    pub item_type: Option<String>,
+    pub item_id: Option<String>,
+    pub trigger_item_id: Option<String>,
+    pub summary: String,
+    pub status: String,
+    pub created_at: String,
+    pub resolved_at: Option<String>,
+    pub resolved_by: Option<String>,
+    pub resolution_note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TagEntropySummary {
+    pub total_tagged: i64,
+    pub confirmed: i64,
+    pub inferred: i64,
+    pub speculation: i64,
+    pub refuted: i64,
+    pub parked: i64,
+    pub reopened: i64,
+    pub closed: i64,
+    pub normalized_entropy: f64,
+    pub dominant_tag: Option<String>,
+    pub dominant_share: f64,
+    pub collapsed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RigorSnapshot {
+    pub has_schema: bool,
+    pub mode: String,
+    pub tagged_episodes: i64,
+    pub tagged_facts: i64,
+    pub evidence_links: i64,
+    pub transitions_count: i64,
+    pub open_cues_count: i64,
+    pub eureka_open: i64,
+    pub drift_open: i64,
+    pub cues: Vec<RigorCueRow>,
+    pub entropy: TagEntropySummary,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,6 +203,12 @@ pub struct FactRow {
     pub source_episode_id: Option<String>,
     pub notes: String,
     pub is_active: bool,
+    pub epistemic_status: Option<String>,
+    pub investigation_status: Option<String>,
+    pub evidence_basis: Option<String>,
+    pub evidence_ref: Option<String>,
+    pub rival_refutation: Option<String>,
+    pub reconsider_if: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -166,8 +268,14 @@ pub struct SleepAgentPreview {
     pub agent_id: String,
     pub harness: String,
     pub model: String,
+    pub profile: Option<String>,
     pub tool_policy: String,
+    pub allow_web: bool,
+    pub allow_unrestricted_tools: bool,
+    pub single_pass: bool,
     pub dream_on_idle: bool,
+    pub workdir: Option<String>,
+    pub agenda: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -196,6 +304,7 @@ pub struct RedactedConfigSnapshot {
     pub sleep_enabled: bool,
     pub sleep_interval_hours: i64,
     pub sleep_idle_mins: i64,
+    pub sleep_timeout_secs: i64,
     pub sleep_agents: Vec<SleepAgentPreview>,
     pub backup_enabled: bool,
     pub backup_interval_hours: i64,
@@ -211,6 +320,20 @@ pub struct RedactedConfigSnapshot {
     pub integrity_hmac_configured: bool,
     pub reranker_enabled: bool,
     pub reranker_url: Option<String>,
+    pub rigor_mode: String,
+    pub rigor_categories: Vec<String>,
+    pub rigor_projects: Vec<String>,
+    pub rigor_fact_scope: String,
+    pub rigor_prior_art_on_write: bool,
+    pub rigor_prior_art_top_k: i64,
+    pub rigor_gate_pinned_unverified: bool,
+    pub rigor_gate_core_speculation: bool,
+    pub rigor_sleep_drift_audit: bool,
+    pub rigor_sleep_eureka_sweep: bool,
+    pub rigor_eureka_wake_sleep: bool,
+    pub rigor_entropy_min_samples: i64,
+    pub rigor_entropy_min_normalized: f64,
+    pub rigor_entropy_max_dominant_share: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -281,15 +404,26 @@ impl DesktopStore {
             &self.path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
-        .with_context(|| format!("failed to open read-only SQLite DB at {}", self.path.display()))?;
+        .with_context(|| {
+            format!(
+                "failed to open read-only SQLite DB at {}",
+                self.path.display()
+            )
+        })?;
         let _ = conn.busy_timeout(std::time::Duration::from_millis(1500));
         Ok(conn)
     }
 
     pub fn overview(&self) -> Result<OverviewStats> {
         let conn = self.conn()?;
-        let episodes: i64 = conn.query_row("SELECT count(*) FROM episodes WHERE archived=0", [], |r| r.get(0))?;
-        let chapters: i64 = conn.query_row("SELECT count(*) FROM chapters WHERE archived=0", [], |r| r.get(0))?;
+        let episodes: i64 =
+            conn.query_row("SELECT count(*) FROM episodes WHERE archived=0", [], |r| {
+                r.get(0)
+            })?;
+        let chapters: i64 =
+            conn.query_row("SELECT count(*) FROM chapters WHERE archived=0", [], |r| {
+                r.get(0)
+            })?;
         let facts_total: i64 = conn.query_row("SELECT count(*) FROM facts", [], |r| r.get(0))?;
         let facts_active: i64 = conn.query_row(
             "SELECT count(*) FROM facts WHERE valid_to IS NULL AND superseded_by IS NULL",
@@ -297,9 +431,12 @@ impl DesktopStore {
             |r| r.get(0),
         )?;
         let raw_turns: i64 = conn.query_row("SELECT count(*) FROM raw_index", [], |r| r.get(0))?;
-        let causal_links: i64 = conn.query_row("SELECT count(*) FROM causal_links", [], |r| r.get(0))?;
-        let core_sections: i64 = conn.query_row("SELECT count(*) FROM core_memory", [], |r| r.get(0))?;
-        let chain_scopes: i64 = conn.query_row("SELECT count(*) FROM integrity_heads", [], |r| r.get(0))?;
+        let causal_links: i64 =
+            conn.query_row("SELECT count(*) FROM causal_links", [], |r| r.get(0))?;
+        let core_sections: i64 =
+            conn.query_row("SELECT count(*) FROM core_memory", [], |r| r.get(0))?;
+        let chain_scopes: i64 =
+            conn.query_row("SELECT count(*) FROM integrity_heads", [], |r| r.get(0))?;
 
         let (latest_chain_head, latest_chain_algo): (String, String) = conn
             .query_row(
@@ -328,7 +465,9 @@ impl DesktopStore {
         }
 
         let mut ch_counts: HashMap<String, i64> = HashMap::new();
-        if let Ok(mut stmt) = conn.prepare("SELECT author_agent, count(*) FROM chapters WHERE archived=0 GROUP BY author_agent") {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT author_agent, count(*) FROM chapters WHERE archived=0 GROUP BY author_agent",
+        ) {
             let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)));
             if let Ok(iter) = rows {
                 for (a, c) in iter.flatten() {
@@ -365,6 +504,40 @@ impl DesktopStore {
             .map(|m| ((m.len() as f64) / (1024.0 * 1024.0) * 10.0).round() / 10.0)
             .unwrap_or(0.0);
 
+        let has_rigor_schema = has_column(&conn, "episodes", "epistemic_status");
+        let rigor_tagged_count: i64 = if has_rigor_schema {
+            let ep_t: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM episodes WHERE archived=0 AND (epistemic_status IS NOT NULL OR investigation_status IS NOT NULL)",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let f_t: i64 = if has_column(&conn, "facts", "epistemic_status") {
+                conn.query_row(
+                    "SELECT count(*) FROM facts WHERE valid_to IS NULL AND superseded_by IS NULL AND (epistemic_status IS NOT NULL OR investigation_status IS NOT NULL)",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0)
+            } else {
+                0
+            };
+            ep_t + f_t
+        } else {
+            0
+        };
+        let rigor_open_cues: i64 = if has_table(&conn, "rigor_cues") {
+            conn.query_row(
+                "SELECT count(*) FROM rigor_cues WHERE status = 'open'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0)
+        } else {
+            0
+        };
+
         Ok(OverviewStats {
             db_path: self.path.display().to_string(),
             db_size_mb,
@@ -381,6 +554,9 @@ impl DesktopStore {
             latest_occurred_at,
             lineages,
             rss_mb: current_rss_mb(),
+            has_rigor_schema,
+            rigor_tagged_count,
+            rigor_open_cues,
         })
     }
 
@@ -389,22 +565,56 @@ impl DesktopStore {
         query: Option<&str>,
         author: Option<&str>,
         category: Option<&str>,
+        epistemic_status: Option<&str>,
         limit: usize,
     ) -> Result<Vec<EpisodeRow>> {
         let conn = self.conn()?;
         let q = query.map(str::trim).filter(|s| !s.is_empty());
-        let author = author.map(str::trim).filter(|s| !s.is_empty() && *s != "all");
-        let category = category.map(str::trim).filter(|s| !s.is_empty() && *s != "all");
+        let author = author
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all");
+        let category = category
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all");
+        let ep_status = epistemic_status
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all");
         let lim = limit.clamp(1, 250) as i64;
 
         let link_counts = self.load_link_counts(&conn);
+        let has_rigor = has_column(&conn, "episodes", "epistemic_status");
+        if ep_status.is_some() && !has_rigor {
+            return Ok(Vec::new());
+        }
+        let rigor_cols_e = if has_rigor {
+            "e.epistemic_status, e.investigation_status, e.evidence_basis, e.evidence_ref, e.rival_refutation, e.reconsider_if"
+        } else {
+            "NULL, NULL, NULL, NULL, NULL, NULL"
+        };
+        let rigor_cols = if has_rigor {
+            "epistemic_status, investigation_status, evidence_basis, evidence_ref, rival_refutation, reconsider_if"
+        } else {
+            "NULL, NULL, NULL, NULL, NULL, NULL"
+        };
+        let status_clause_e = if has_rigor {
+            "AND (?4 IS NULL OR e.epistemic_status = ?4 OR e.investigation_status = ?4)"
+        } else {
+            "AND (?4 IS NULL)"
+        };
+        let status_clause = if has_rigor {
+            "AND (?4 IS NULL OR epistemic_status = ?4 OR investigation_status = ?4)"
+        } else {
+            "AND (?4 IS NULL)"
+        };
 
         if let Some(qstr) = q {
-            // Sanitize query for FTS5 MATCH (quote tokens with prefix wildcard)
             let tokens: Vec<String> = qstr
                 .split_whitespace()
                 .map(|t| {
-                    let clean: String = t.chars().filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-').collect();
+                    let clean: String = t
+                        .chars()
+                        .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+                        .collect();
                     if clean.is_empty() {
                         String::new()
                     } else {
@@ -416,20 +626,24 @@ impl DesktopStore {
 
             if !tokens.is_empty() {
                 let fts_query = tokens.join(" ");
-                let sql = "SELECT e.id, e.occurred_at, e.local_date, e.title, e.narrative,
-                                  e.author_agent, e.category, e.significance, e.mood, e.pinned,
-                                  e.tags_json, e.people_json, e.projects_json
-                           FROM episodes_fts f
-                           JOIN episodes e ON e.id = f.id
-                           WHERE episodes_fts MATCH ?1
-                             AND e.archived = 0
-                             AND (?2 IS NULL OR e.author_agent = ?2)
-                             AND (?3 IS NULL OR e.category = ?3)
-                           ORDER BY bm25(episodes_fts), e.occurred_at DESC
-                           LIMIT ?4";
-                if let Ok(mut stmt) = conn.prepare(sql) {
+                let sql = format!(
+                    "SELECT e.id, e.occurred_at, e.local_date, e.title, e.narrative,
+                            e.author_agent, e.category, e.significance, e.mood, e.pinned,
+                            e.tags_json, e.people_json, e.projects_json,
+                            {rigor_cols_e}
+                     FROM episodes_fts f
+                     JOIN episodes e ON e.id = f.id
+                     WHERE episodes_fts MATCH ?1
+                       AND e.archived = 0
+                       AND (?2 IS NULL OR e.author_agent = ?2)
+                       AND (?3 IS NULL OR e.category = ?3)
+                       {status_clause_e}
+                     ORDER BY bm25(episodes_fts), e.occurred_at DESC
+                     LIMIT ?5"
+                );
+                if let Ok(mut stmt) = conn.prepare(&sql) {
                     let rows = stmt
-                        .query_map(params![fts_query, author, category, lim], |r| {
+                        .query_map(params![fts_query, author, category, ep_status, lim], |r| {
                             parse_episode_row(r, &link_counts)
                         })?
                         .flatten()
@@ -440,22 +654,24 @@ impl DesktopStore {
                 }
             }
 
-            // LIKE fallback
             let pat = format!("%{qstr}%");
-            let mut stmt = conn.prepare(
+            let sql = format!(
                 "SELECT id, occurred_at, local_date, title, narrative,
                         author_agent, category, significance, mood, pinned,
-                        tags_json, people_json, projects_json
+                        tags_json, people_json, projects_json,
+                        {rigor_cols}
                  FROM episodes
                  WHERE archived = 0
                    AND (title LIKE ?1 OR narrative LIKE ?1 OR tags_json LIKE ?1 OR projects_json LIKE ?1)
                    AND (?2 IS NULL OR author_agent = ?2)
                    AND (?3 IS NULL OR category = ?3)
+                   {status_clause}
                  ORDER BY occurred_at DESC
-                 LIMIT ?4",
-            )?;
+                 LIMIT ?5"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt
-                .query_map(params![pat, author, category, lim], |r| {
+                .query_map(params![pat, author, category, ep_status, lim], |r| {
                     parse_episode_row(r, &link_counts)
                 })?
                 .flatten()
@@ -463,19 +679,27 @@ impl DesktopStore {
             return Ok(rows);
         }
 
-        let mut stmt = conn.prepare(
+        let sql = format!(
             "SELECT id, occurred_at, local_date, title, narrative,
                     author_agent, category, significance, mood, pinned,
-                    tags_json, people_json, projects_json
+                    tags_json, people_json, projects_json,
+                    {rigor_cols}
              FROM episodes
              WHERE archived = 0
                AND (?1 IS NULL OR author_agent = ?1)
                AND (?2 IS NULL OR category = ?2)
+               AND (?3 IS NULL OR {ep_cond})
              ORDER BY occurred_at DESC
-             LIMIT ?3",
-        )?;
+             LIMIT ?4",
+            ep_cond = if has_rigor {
+                "(epistemic_status = ?3 OR investigation_status = ?3)"
+            } else {
+                "1 = 0"
+            }
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
-            .query_map(params![author, category, lim], |r| {
+            .query_map(params![author, category, ep_status, lim], |r| {
                 parse_episode_row(r, &link_counts)
             })?
             .flatten()
@@ -537,6 +761,7 @@ impl DesktopStore {
                 center_id: String::new(),
                 nodes: Vec::new(),
                 edges: Vec::new(),
+                has_rigor_data: false,
             });
         }
 
@@ -590,22 +815,26 @@ impl DesktopStore {
         // Filter edges to kept nodes
         kept_edges.retain(|e| hops.contains_key(&e.src_id) && hops.contains_key(&e.target_id));
 
+        let has_rigor = has_column(&conn, "episodes", "epistemic_status");
         let mut nodes: Vec<GraphNode> = Vec::with_capacity(hops.len());
         for (nid, hop) in hops {
-            nodes.push(self.lookup_node(&conn, &nid, hop));
+            nodes.push(self.lookup_node(&conn, &nid, hop, has_rigor));
         }
         nodes.sort_by(|a, b| a.hop.cmp(&b.hop).then_with(|| a.id.cmp(&b.id)));
+        let has_rigor_data = graph_has_rigor_data(&nodes, &kept_edges);
 
         Ok(CausalGraph {
             center_id: start_id,
             nodes,
             edges: kept_edges,
+            has_rigor_data,
         })
     }
 
     /// Return EVERY active episode and chapter plus ALL causal_links for the full 3D constellation view!
     pub fn full_constellation(&self) -> Result<CausalGraph> {
         let conn = self.conn()?;
+        let has_rigor = has_column(&conn, "episodes", "epistemic_status");
         let mut stmt = conn.prepare("SELECT src_id, target_id, rel_type FROM causal_links")?;
         let all_edges: Vec<CausalEdge> = stmt
             .query_map([], |r| {
@@ -645,6 +874,12 @@ impl DesktopStore {
                 category: r.get(4)?,
                 hop: if deg >= 4 { 0 } else { 1 },
                 snippet: truncate_chars(&summary, 180),
+                epistemic_status: None,
+                investigation_status: None,
+                evidence_basis: None,
+                evidence_ref: None,
+                rival_refutation: None,
+                reconsider_if: None,
             })
         })?;
         for n in ch_rows.flatten() {
@@ -653,10 +888,17 @@ impl DesktopStore {
         }
 
         // Load all active episodes (hop encodes tier: 0 = hub >=4 links, 1 = linked >=1, 2 = standalone)
-        let mut ep_stmt = conn.prepare(
-            "SELECT id, title, author_agent, local_date, category, narrative, pinned
-             FROM episodes WHERE archived = 0 ORDER BY occurred_at ASC",
-        )?;
+        let ep_rigor_cols = if has_rigor {
+            "epistemic_status, investigation_status, evidence_basis, evidence_ref, rival_refutation, reconsider_if"
+        } else {
+            "NULL, NULL, NULL, NULL, NULL, NULL"
+        };
+        let ep_sql = format!(
+            "SELECT id, title, author_agent, local_date, category, narrative, pinned,
+                    {ep_rigor_cols}
+             FROM episodes WHERE archived = 0 ORDER BY occurred_at ASC"
+        );
+        let mut ep_stmt = conn.prepare(&ep_sql)?;
         let ep_rows = ep_stmt.query_map([], |r| {
             let id: String = r.get(0)?;
             let nar: String = r.get(5)?;
@@ -678,6 +920,12 @@ impl DesktopStore {
                 category: r.get(4)?,
                 hop: tier,
                 snippet: truncate_chars(&nar, 180),
+                epistemic_status: r.get(7)?,
+                investigation_status: r.get(8)?,
+                evidence_basis: r.get(9)?,
+                evidence_ref: r.get(10)?,
+                rival_refutation: r.get(11)?,
+                reconsider_if: r.get(12)?,
             })
         })?;
         for n in ep_rows.flatten() {
@@ -696,11 +944,13 @@ impl DesktopStore {
             .max_by_key(|(_, d)| *d)
             .map(|(id, _)| id)
             .unwrap_or_default();
+        let has_rigor_data = graph_has_rigor_data(&nodes, &kept_edges);
 
         Ok(CausalGraph {
             center_id,
             nodes,
             edges: kept_edges,
+            has_rigor_data,
         })
     }
 
@@ -728,21 +978,33 @@ impl DesktopStore {
 
     pub fn list_facts(&self, include_retired: bool) -> Result<Vec<FactRow>> {
         let conn = self.conn()?;
-        let sql = if include_retired {
-            "SELECT id, subject, predicate, object, scope, author_agent, confidence,
-                    valid_from, valid_to, superseded_by, source_episode_id, notes
-             FROM facts
-             ORDER BY (valid_to IS NOT NULL OR superseded_by IS NOT NULL) ASC, recorded_at DESC
-             LIMIT 200"
+        let has_rigor = has_column(&conn, "facts", "epistemic_status");
+        let rigor_cols = if has_rigor {
+            "epistemic_status, investigation_status, evidence_basis, evidence_ref, rival_refutation, reconsider_if"
         } else {
-            "SELECT id, subject, predicate, object, scope, author_agent, confidence,
-                    valid_from, valid_to, superseded_by, source_episode_id, notes
-             FROM facts
-             WHERE valid_to IS NULL AND superseded_by IS NULL
-             ORDER BY recorded_at DESC
-             LIMIT 200"
+            "NULL, NULL, NULL, NULL, NULL, NULL"
         };
-        let mut stmt = conn.prepare(sql)?;
+        let sql = if include_retired {
+            format!(
+                "SELECT id, subject, predicate, object, scope, author_agent, confidence,
+                        valid_from, valid_to, superseded_by, source_episode_id, notes,
+                        {rigor_cols}
+                 FROM facts
+                 ORDER BY (valid_to IS NOT NULL OR superseded_by IS NOT NULL) ASC, recorded_at DESC
+                 LIMIT 200"
+            )
+        } else {
+            format!(
+                "SELECT id, subject, predicate, object, scope, author_agent, confidence,
+                        valid_from, valid_to, superseded_by, source_episode_id, notes,
+                        {rigor_cols}
+                 FROM facts
+                 WHERE valid_to IS NULL AND superseded_by IS NULL
+                 ORDER BY recorded_at DESC
+                 LIMIT 200"
+            )
+        };
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
             .query_map([], |r| {
                 let valid_to: Option<String> = r.get(8)?;
@@ -762,11 +1024,318 @@ impl DesktopStore {
                     source_episode_id: r.get(10)?,
                     notes: r.get(11)?,
                     is_active,
+                    epistemic_status: r.get(12)?,
+                    investigation_status: r.get(13)?,
+                    evidence_basis: r.get(14)?,
+                    evidence_ref: r.get(15)?,
+                    rival_refutation: r.get(16)?,
+                    reconsider_if: r.get(17)?,
                 })
             })?
             .flatten()
             .collect();
         Ok(rows)
+    }
+
+    pub fn item_evidence_details(
+        &self,
+        item_type: &str,
+        item_id: &str,
+    ) -> Result<ItemEvidenceDetails> {
+        let conn = self.conn()?;
+        let mut edges: Vec<EvidenceEdgeRow> = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT rel_type, target_id FROM causal_links
+             WHERE src_id = ?1
+             ORDER BY created_at DESC",
+        ) && let Ok(rows) = stmt.query_map(params![item_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            for (rel_type, target_id) in rows.flatten() {
+                let (peer_kind, peer_title) = lookup_item_label(&conn, &target_id);
+                edges.push(EvidenceEdgeRow {
+                    rel_type,
+                    peer_id: target_id,
+                    peer_title,
+                    peer_kind,
+                    direction: "outgoing".to_string(),
+                });
+            }
+        }
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT rel_type, src_id FROM causal_links
+             WHERE target_id = ?1
+             ORDER BY created_at DESC",
+        ) && let Ok(rows) = stmt.query_map(params![item_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            for (rel_type, src_id) in rows.flatten() {
+                let (peer_kind, peer_title) = lookup_item_label(&conn, &src_id);
+                edges.push(EvidenceEdgeRow {
+                    rel_type,
+                    peer_id: src_id,
+                    peer_title,
+                    peer_kind,
+                    direction: "incoming".to_string(),
+                });
+            }
+        }
+
+        let mut transitions: Vec<EpistemicTransitionRow> = Vec::new();
+        if has_table(&conn, "epistemic_transitions")
+            && let Ok(mut stmt) = conn.prepare(
+                "SELECT id, scope, item_type, item_id, actor_agent,
+                        from_epistemic_status, to_epistemic_status,
+                        from_investigation_status, to_investigation_status,
+                        evidence_ref, rival_refutation, reconsider_if,
+                        reason, transitioned_at
+                 FROM epistemic_transitions
+                 WHERE item_type = ?1 AND item_id = ?2
+                 ORDER BY id ASC",
+            )
+            && let Ok(rows) = stmt.query_map(params![item_type, item_id], |r| {
+                Ok(EpistemicTransitionRow {
+                    id: r.get(0)?,
+                    scope: r.get(1)?,
+                    item_type: r.get(2)?,
+                    item_id: r.get(3)?,
+                    actor_agent: r.get(4)?,
+                    from_epistemic_status: r.get(5)?,
+                    to_epistemic_status: r.get(6)?,
+                    from_investigation_status: r.get(7)?,
+                    to_investigation_status: r.get(8)?,
+                    evidence_ref: r.get(9)?,
+                    rival_refutation: r.get(10)?,
+                    reconsider_if: r.get(11)?,
+                    reason: r.get(12)?,
+                    transitioned_at: r.get(13)?,
+                })
+            })
+        {
+            transitions.extend(rows.flatten());
+        }
+
+        Ok(ItemEvidenceDetails { edges, transitions })
+    }
+
+    pub fn rigor_snapshot(&self) -> Result<RigorSnapshot> {
+        let conn = self.conn()?;
+        let cfg = self.read_config_redacted()?;
+        let has_schema = has_column(&conn, "episodes", "epistemic_status");
+        if !has_schema {
+            return Ok(RigorSnapshot {
+                has_schema: false,
+                mode: cfg.rigor_mode,
+                tagged_episodes: 0,
+                tagged_facts: 0,
+                evidence_links: 0,
+                transitions_count: 0,
+                open_cues_count: 0,
+                eureka_open: 0,
+                drift_open: 0,
+                cues: Vec::new(),
+                entropy: TagEntropySummary {
+                    total_tagged: 0,
+                    confirmed: 0,
+                    inferred: 0,
+                    speculation: 0,
+                    refuted: 0,
+                    parked: 0,
+                    reopened: 0,
+                    closed: 0,
+                    normalized_entropy: 0.0,
+                    dominant_tag: None,
+                    dominant_share: 0.0,
+                    collapsed: false,
+                },
+            });
+        }
+
+        let tagged_episodes: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM episodes WHERE archived=0 AND (epistemic_status IS NOT NULL OR investigation_status IS NOT NULL)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let tagged_facts: i64 = if has_column(&conn, "facts", "epistemic_status") {
+            conn.query_row(
+                "SELECT count(*) FROM facts WHERE valid_to IS NULL AND superseded_by IS NULL AND (epistemic_status IS NOT NULL OR investigation_status IS NOT NULL)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0)
+        } else {
+            0
+        };
+        let evidence_links: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM causal_links WHERE rel_type IN ('observed_directly','derived_from','independently_reproduced','contradicts','supersedes')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let transitions_count: i64 = if has_table(&conn, "epistemic_transitions") {
+            conn.query_row("SELECT count(*) FROM epistemic_transitions", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or(0)
+        } else {
+            0
+        };
+
+        let mut confirmed = 0i64;
+        let mut inferred = 0i64;
+        let mut speculation = 0i64;
+        let mut refuted = 0i64;
+        let mut parked = 0i64;
+        let mut reopened = 0i64;
+        let mut closed = 0i64;
+
+        let mut tally = |es: Option<String>, is: Option<String>| {
+            match es.as_deref() {
+                Some("confirmed") => confirmed += 1,
+                Some("inferred") => inferred += 1,
+                Some("speculation") => speculation += 1,
+                Some("refuted") => refuted += 1,
+                _ => {}
+            }
+            match is.as_deref() {
+                Some("parked") => parked += 1,
+                Some("reopened") => reopened += 1,
+                Some("closed") => closed += 1,
+                _ => {}
+            }
+        };
+
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT epistemic_status, investigation_status FROM episodes
+             WHERE archived=0 AND (epistemic_status IS NOT NULL OR investigation_status IS NOT NULL)",
+        ) && let Ok(rows) = stmt.query_map([], |r| {
+            Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
+        }) {
+            for (es, is) in rows.flatten() {
+                tally(es, is);
+            }
+        }
+        if has_column(&conn, "facts", "epistemic_status")
+            && let Ok(mut stmt) = conn.prepare(
+                "SELECT epistemic_status, investigation_status FROM facts
+                 WHERE valid_to IS NULL AND superseded_by IS NULL
+                   AND (epistemic_status IS NOT NULL OR investigation_status IS NOT NULL)",
+            )
+            && let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                ))
+            })
+        {
+            for (es, is) in rows.flatten() {
+                tally(es, is);
+            }
+        }
+
+        let counts = [
+            ("confirmed", confirmed),
+            ("inferred", inferred),
+            ("speculation", speculation),
+            ("refuted", refuted),
+        ];
+        let total_tagged = confirmed + inferred + speculation + refuted;
+        let (normalized_entropy, dominant_tag, dominant_share) = if total_tagged > 0 {
+            let tf = total_tagged as f64;
+            let mut h = 0.0f64;
+            let mut dom_tag: Option<String> = None;
+            let mut dom_cnt = 0i64;
+            for (name, c) in counts {
+                if c > 0 {
+                    let p = c as f64 / tf;
+                    h -= p * p.ln();
+                    if c > dom_cnt {
+                        dom_cnt = c;
+                        dom_tag = Some(name.to_string());
+                    }
+                }
+            }
+            let norm = ((h / (4.0f64).ln()) * 1000.0).round() / 1000.0;
+            let share = ((dom_cnt as f64 / tf) * 1000.0).round() / 1000.0;
+            (norm, dom_tag, share)
+        } else {
+            (0.0, None, 0.0)
+        };
+        let collapsed = total_tagged >= cfg.rigor_entropy_min_samples
+            && (normalized_entropy < cfg.rigor_entropy_min_normalized
+                || dominant_share > cfg.rigor_entropy_max_dominant_share);
+
+        let mut cues: Vec<RigorCueRow> = Vec::new();
+        let mut open_cues_count = 0i64;
+        let mut eureka_open = 0i64;
+        let mut drift_open = 0i64;
+        if has_table(&conn, "rigor_cues")
+            && let Ok(mut stmt) = conn.prepare(
+                "SELECT id, agent_id, cue_kind, item_type, item_id, trigger_item_id,
+                        summary, status, created_at, resolved_at, resolved_by, resolution_note
+                 FROM rigor_cues
+                 ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, created_at DESC
+                 LIMIT 40",
+            )
+            && let Ok(rows) = stmt.query_map([], |r| {
+                Ok(RigorCueRow {
+                    id: r.get(0)?,
+                    agent_id: r.get(1)?,
+                    cue_kind: r.get(2)?,
+                    item_type: r.get(3)?,
+                    item_id: r.get(4)?,
+                    trigger_item_id: r.get(5)?,
+                    summary: r.get(6)?,
+                    status: r.get(7)?,
+                    created_at: r.get(8)?,
+                    resolved_at: r.get(9)?,
+                    resolved_by: r.get(10)?,
+                    resolution_note: r.get(11)?,
+                })
+            })
+        {
+            for c in rows.flatten() {
+                if c.status == "open" {
+                    open_cues_count += 1;
+                    if c.cue_kind == "morning_eureka" {
+                        eureka_open += 1;
+                    } else if c.cue_kind == "drift_review" {
+                        drift_open += 1;
+                    }
+                }
+                cues.push(c);
+            }
+        }
+
+        Ok(RigorSnapshot {
+            has_schema: true,
+            mode: cfg.rigor_mode,
+            tagged_episodes,
+            tagged_facts,
+            evidence_links,
+            transitions_count,
+            open_cues_count,
+            eureka_open,
+            drift_open,
+            cues,
+            entropy: TagEntropySummary {
+                total_tagged,
+                confirmed,
+                inferred,
+                speculation,
+                refuted,
+                parked,
+                reopened,
+                closed,
+                normalized_entropy,
+                dominant_tag,
+                dominant_share,
+                collapsed,
+            },
+        })
     }
 
     pub fn ops_snapshot(&self) -> Result<OpsSnapshot> {
@@ -790,7 +1359,11 @@ impl DesktopStore {
             .collect();
 
         let schema_version: i64 = conn
-            .query_row("SELECT COALESCE(MAX(version), 1) FROM schema_migrations", [], |r| r.get(0))
+            .query_row(
+                "SELECT COALESCE(MAX(version), 1) FROM schema_migrations",
+                [],
+                |r| r.get(0),
+            )
             .unwrap_or(1);
 
         let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
@@ -880,23 +1453,23 @@ impl DesktopStore {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        let (pending_sessions_hint, unconsolidated_episodes_hint) =
-            if let Ok(raw) = std::fs::read_to_string(data_dir.join(".maintenance_cache.json"))
-                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-            {
-                let p = val
-                    .get("pending_sessions")
-                    .or_else(|| val.get("unreviewed_sessions"))
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                let u = val
-                    .get("unconsolidated_episodes")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                (p, u)
-            } else {
-                (0, 0)
-            };
+        let (pending_sessions_hint, unconsolidated_episodes_hint) = if let Ok(raw) =
+            std::fs::read_to_string(data_dir.join(".maintenance_cache.json"))
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        {
+            let p = val
+                .get("pending_sessions")
+                .or_else(|| val.get("unreviewed_sessions"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let u = val
+                .get("unconsolidated_episodes")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            (p, u)
+        } else {
+            (0, 0)
+        };
 
         let activity_30d = self.load_activity_days(&conn, 30);
 
@@ -1058,15 +1631,54 @@ impl DesktopStore {
                 arr.iter()
                     .filter_map(|item| item.as_table())
                     .map(|t| SleepAgentPreview {
-                        agent_id: t.get("agent_id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                        harness: t.get("harness").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                        model: t.get("model").and_then(|v| v.as_str()).unwrap_or("default").to_string(),
+                        agent_id: t
+                            .get("agent_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        harness: t
+                            .get("harness")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        model: t
+                            .get("model")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("default")
+                            .to_string(),
+                        profile: t
+                            .get("profile")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
                         tool_policy: t
                             .get("tool_policy")
                             .and_then(|v| v.as_str())
                             .unwrap_or("kiroku_only")
                             .to_string(),
-                        dream_on_idle: t.get("dream_on_idle").and_then(|v| v.as_bool()).unwrap_or(false),
+                        allow_web: t
+                            .get("allow_web")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                        allow_unrestricted_tools: t
+                            .get("allow_unrestricted_tools")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                        single_pass: t
+                            .get("single_pass")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                        dream_on_idle: t
+                            .get("dream_on_idle")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                        workdir: t
+                            .get("workdir")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                        agenda: t
+                            .get("agenda")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
                     })
                     .collect()
             })
@@ -1105,6 +1717,13 @@ impl DesktopStore {
             .is_some_and(|s| !s.trim().is_empty())
             || std::env::var("KIROKU_INTEGRITY_KEY").is_ok();
 
+        let raw_rigor_cats = get_str_vec("rigor", "categories");
+        let rigor_categories = if raw_rigor_cats.is_empty() {
+            vec!["engineering".to_string(), "research".to_string()]
+        } else {
+            raw_rigor_cats
+        };
+
         Ok(RedactedConfigSnapshot {
             config_path: cfg_path.display().to_string(),
             exists,
@@ -1124,6 +1743,7 @@ impl DesktopStore {
             sleep_enabled: get_bool("sleep", "enabled", false),
             sleep_interval_hours: get_i64("sleep", "interval_hours", 12),
             sleep_idle_mins: get_i64("sleep", "idle_mins", 15),
+            sleep_timeout_secs: get_i64("sleep", "timeout_secs", 300),
             sleep_agents,
             backup_enabled: get_bool("backup", "enabled", false),
             backup_interval_hours: get_i64("backup", "interval_hours", 6),
@@ -1145,6 +1765,20 @@ impl DesktopStore {
                 .and_then(|t| t.get("url"))
                 .and_then(|v| v.as_str())
                 .map(str::to_string),
+            rigor_mode: get_str("rigor", "mode", "off"),
+            rigor_categories,
+            rigor_projects: get_str_vec("rigor", "projects"),
+            rigor_fact_scope: get_str("rigor", "fact_scope", "non_user_group"),
+            rigor_prior_art_on_write: get_bool("rigor", "prior_art_on_write", true),
+            rigor_prior_art_top_k: get_i64("rigor", "prior_art_top_k", 3),
+            rigor_gate_pinned_unverified: get_bool("rigor", "gate_pinned_unverified", true),
+            rigor_gate_core_speculation: get_bool("rigor", "gate_core_speculation", true),
+            rigor_sleep_drift_audit: get_bool("rigor", "sleep_drift_audit", true),
+            rigor_sleep_eureka_sweep: get_bool("rigor", "sleep_eureka_sweep", true),
+            rigor_eureka_wake_sleep: get_bool("rigor", "eureka_wake_sleep", false),
+            rigor_entropy_min_samples: get_i64("rigor", "entropy_min_samples", 10),
+            rigor_entropy_min_normalized: get_f64("rigor", "entropy_min_normalized", 0.35),
+            rigor_entropy_max_dominant_share: get_f64("rigor", "entropy_max_dominant_share", 0.85),
         })
     }
 
@@ -1193,34 +1827,46 @@ impl DesktopStore {
                 UNION ALL
                 SELECT target_id AS nid FROM causal_links
              ) GROUP BY nid",
-        ) {
-            if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
-                for (id, c) in rows.flatten() {
-                    map.insert(id, c);
-                }
+        ) && let Ok(rows) =
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+        {
+            for (id, c) in rows.flatten() {
+                map.insert(id, c);
             }
         }
         map
     }
 
-    fn lookup_node(&self, conn: &Connection, id: &str, hop: u8) -> GraphNode {
-        if let Ok(node) = conn.query_row(
-            "SELECT title, author_agent, local_date, category, narrative FROM episodes WHERE id = ?1",
-            params![id],
-            |r| {
-                let nar: String = r.get(4)?;
-                Ok(GraphNode {
-                    id: id.to_string(),
-                    kind: "episode".to_string(),
-                    title: r.get(0)?,
-                    author_agent: r.get(1)?,
-                    date: r.get(2)?,
-                    category: r.get(3)?,
-                    hop,
-                    snippet: truncate_chars(&nar, 180),
-                })
-            },
-        ) {
+    fn lookup_node(&self, conn: &Connection, id: &str, hop: u8, has_rigor: bool) -> GraphNode {
+        let ep_sql = if has_rigor {
+            "SELECT title, author_agent, local_date, category, narrative,
+                    epistemic_status, investigation_status, evidence_basis,
+                    evidence_ref, rival_refutation, reconsider_if
+             FROM episodes WHERE id = ?1"
+        } else {
+            "SELECT title, author_agent, local_date, category, narrative,
+                    NULL, NULL, NULL, NULL, NULL, NULL
+             FROM episodes WHERE id = ?1"
+        };
+        if let Ok(node) = conn.query_row(ep_sql, params![id], |r| {
+            let nar: String = r.get(4)?;
+            Ok(GraphNode {
+                id: id.to_string(),
+                kind: "episode".to_string(),
+                title: r.get(0)?,
+                author_agent: r.get(1)?,
+                date: r.get(2)?,
+                category: r.get(3)?,
+                hop,
+                snippet: truncate_chars(&nar, 180),
+                epistemic_status: r.get(5)?,
+                investigation_status: r.get(6)?,
+                evidence_basis: r.get(7)?,
+                evidence_ref: r.get(8)?,
+                rival_refutation: r.get(9)?,
+                reconsider_if: r.get(10)?,
+            })
+        }) {
             return node;
         }
         if let Ok(node) = conn.query_row(
@@ -1237,9 +1883,49 @@ impl DesktopStore {
                     category: r.get(3)?,
                     hop,
                     snippet: truncate_chars(&sum, 180),
+                    epistemic_status: None,
+                    investigation_status: None,
+                    evidence_basis: None,
+                    evidence_ref: None,
+                    rival_refutation: None,
+                    reconsider_if: None,
                 })
             },
         ) {
+            return node;
+        }
+        let fact_sql = if has_column(conn, "facts", "epistemic_status") {
+            "SELECT subject, predicate, object, author_agent, valid_from, scope,
+                    epistemic_status, investigation_status, evidence_basis,
+                    evidence_ref, rival_refutation, reconsider_if
+             FROM facts WHERE id = ?1"
+        } else {
+            "SELECT subject, predicate, object, author_agent, valid_from, scope,
+                    NULL, NULL, NULL, NULL, NULL, NULL
+             FROM facts WHERE id = ?1"
+        };
+        if let Ok(node) = conn.query_row(fact_sql, params![id], |r| {
+            let subj: String = r.get(0)?;
+            let pred: String = r.get(1)?;
+            let obj: String = r.get(2)?;
+            let vf: String = r.get(4)?;
+            Ok(GraphNode {
+                id: id.to_string(),
+                kind: "fact".to_string(),
+                title: format!("{subj}.{pred}"),
+                author_agent: r.get(3)?,
+                date: vf.chars().take(10).collect(),
+                category: r.get(5)?,
+                hop,
+                snippet: truncate_chars(&obj, 180),
+                epistemic_status: r.get(6)?,
+                investigation_status: r.get(7)?,
+                evidence_basis: r.get(8)?,
+                evidence_ref: r.get(9)?,
+                rival_refutation: r.get(10)?,
+                reconsider_if: r.get(11)?,
+            })
+        }) {
             return node;
         }
         GraphNode {
@@ -1251,11 +1937,83 @@ impl DesktopStore {
             category: "ref".to_string(),
             hop,
             snippet: String::new(),
+            epistemic_status: None,
+            investigation_status: None,
+            evidence_basis: None,
+            evidence_ref: None,
+            rival_refutation: None,
+            reconsider_if: None,
         }
     }
 }
 
-fn parse_episode_row(r: &rusqlite::Row<'_>, link_counts: &HashMap<String, i64>) -> rusqlite::Result<EpisodeRow> {
+fn has_column(conn: &Connection, table: &str, col: &str) -> bool {
+    let sql = format!("PRAGMA table_info({table})");
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) else {
+        return false;
+    };
+    rows.flatten().any(|name| name == col)
+}
+
+fn has_table(conn: &Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?1 LIMIT 1",
+        params![table],
+        |_| Ok(true),
+    )
+    .unwrap_or(false)
+}
+
+fn is_evidence_rel(rel: &str) -> bool {
+    matches!(
+        rel,
+        "observed_directly"
+            | "derived_from"
+            | "independently_reproduced"
+            | "contradicts"
+            | "supersedes"
+    )
+}
+
+fn graph_has_rigor_data(nodes: &[GraphNode], edges: &[CausalEdge]) -> bool {
+    nodes
+        .iter()
+        .any(|n| n.epistemic_status.is_some() || n.investigation_status.is_some())
+        || edges.iter().any(|e| is_evidence_rel(&e.rel_type))
+}
+
+fn lookup_item_label(conn: &Connection, id: &str) -> (String, String) {
+    if let Ok(title) = conn.query_row(
+        "SELECT title FROM episodes WHERE id = ?1",
+        params![id],
+        |r| r.get::<_, String>(0),
+    ) {
+        return ("episode".to_string(), title);
+    }
+    if let Ok(title) = conn.query_row(
+        "SELECT title FROM chapters WHERE id = ?1",
+        params![id],
+        |r| r.get::<_, String>(0),
+    ) {
+        return ("chapter".to_string(), title);
+    }
+    if let Ok((s, p)) = conn.query_row(
+        "SELECT subject, predicate FROM facts WHERE id = ?1",
+        params![id],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+    ) {
+        return ("fact".to_string(), format!("{s}.{p}"));
+    }
+    ("ref".to_string(), id.to_string())
+}
+
+fn parse_episode_row(
+    r: &rusqlite::Row<'_>,
+    link_counts: &HashMap<String, i64>,
+) -> rusqlite::Result<EpisodeRow> {
     let id: String = r.get(0)?;
     let narrative: String = r.get(4)?;
     let tags_json: String = r.get(10)?;
@@ -1279,6 +2037,12 @@ fn parse_episode_row(r: &rusqlite::Row<'_>, link_counts: &HashMap<String, i64>) 
         people: serde_json::from_str(&people_json).unwrap_or_default(),
         projects: serde_json::from_str(&projects_json).unwrap_or_default(),
         link_count,
+        epistemic_status: r.get(13)?,
+        investigation_status: r.get(14)?,
+        evidence_basis: r.get(15)?,
+        evidence_ref: r.get(16)?,
+        rival_refutation: r.get(17)?,
+        reconsider_if: r.get(18)?,
     })
 }
 
@@ -1293,4 +2057,326 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
         out.push(ch);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "kiroku-desktop-data-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn init_base_v3(db_path: &Path) {
+        let conn = Connection::open(db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE episodes (
+                id TEXT PRIMARY KEY,
+                occurred_at TEXT NOT NULL,
+                local_date TEXT NOT NULL,
+                title TEXT NOT NULL,
+                narrative TEXT NOT NULL,
+                author_agent TEXT NOT NULL,
+                category TEXT NOT NULL,
+                significance TEXT NOT NULL,
+                mood TEXT,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                archived INTEGER NOT NULL DEFAULT 0,
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                people_json TEXT NOT NULL DEFAULT '[]',
+                projects_json TEXT NOT NULL DEFAULT '[]'
+            );
+            CREATE VIRTUAL TABLE episodes_fts USING fts5(id UNINDEXED, title, narrative);
+            CREATE TABLE chapters (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                author_agent TEXT NOT NULL,
+                end_date TEXT NOT NULL,
+                level TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                archived INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE facts (
+                id TEXT PRIMARY KEY,
+                subject TEXT NOT NULL,
+                predicate TEXT NOT NULL,
+                object TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                author_agent TEXT NOT NULL,
+                confidence REAL NOT NULL DEFAULT 1.0,
+                valid_from TEXT NOT NULL,
+                valid_to TEXT,
+                superseded_by TEXT,
+                source_episode_id TEXT,
+                notes TEXT NOT NULL DEFAULT '',
+                recorded_at TEXT NOT NULL
+            );
+            CREATE TABLE raw_index (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                step_index INTEGER NOT NULL,
+                role TEXT NOT NULL,
+                local_date TEXT NOT NULL,
+                occurred_at TEXT NOT NULL,
+                thread_title TEXT NOT NULL,
+                workspace TEXT NOT NULL,
+                author_agent TEXT NOT NULL,
+                model_name TEXT NOT NULL,
+                thread_kind TEXT NOT NULL,
+                content TEXT NOT NULL,
+                char_count INTEGER NOT NULL
+            );
+            CREATE TABLE causal_links (
+                src_type TEXT NOT NULL,
+                src_id TEXT NOT NULL,
+                rel_type TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE core_memory (
+                scope TEXT NOT NULL,
+                section TEXT NOT NULL,
+                content TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE integrity_heads (
+                scope TEXT PRIMARY KEY,
+                head_seq INTEGER NOT NULL,
+                head_hash TEXT NOT NULL,
+                algo TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE agents (
+                agent_id TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL
+            );
+            CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY,
+                name TEXT NOT NULL
+            );
+            INSERT INTO schema_migrations VALUES (3, 'v3_chunked_embeddings');
+            INSERT INTO episodes VALUES (
+                'ep-v3-1', '2026-12-20T10:00:00Z', '2026-12-20', 'Legacy Episode',
+                'A pre-v4 episode.', 'neon', 'engineering', 'high', NULL, 0, 0,
+                '["kiroku"]', '[]', '["kiroku"]'
+            );
+            INSERT INTO facts VALUES (
+                'fact-v3-1', 'Kiroku', 'latest_release', 'v1.4.2', 'group', 'neon',
+                1.0, '2026-12-20T10:00:00Z', NULL, NULL, 'ep-v3-1', '', '2026-12-20T10:00:00Z'
+            );
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_schema_v3_read_only_graceful_fallback() {
+        let dir = temp_dir("v3");
+        let db = dir.join("chronicle.db");
+        init_base_v3(&db);
+
+        let store = DesktopStore::new(db);
+        let ov = store.overview().unwrap();
+        assert!(!ov.has_rigor_schema);
+        assert_eq!(ov.rigor_tagged_count, 0);
+        assert_eq!(ov.rigor_open_cues, 0);
+
+        let eps = store.list_episodes(None, None, None, None, 50).unwrap();
+        assert_eq!(eps.len(), 1);
+        assert!(eps[0].epistemic_status.is_none());
+
+        let filtered = store
+            .list_episodes(None, None, None, Some("confirmed"), 50)
+            .unwrap();
+        assert!(filtered.is_empty());
+
+        let facts = store.list_facts(true).unwrap();
+        assert_eq!(facts.len(), 1);
+        assert!(facts[0].epistemic_status.is_none());
+
+        let g = store.full_constellation().unwrap();
+        assert!(!g.has_rigor_data);
+
+        let details = store.item_evidence_details("episode", "ep-v3-1").unwrap();
+        assert!(details.edges.is_empty());
+        assert!(details.transitions.is_empty());
+
+        let rig = store.rigor_snapshot().unwrap();
+        assert!(!rig.has_schema);
+        assert_eq!(rig.mode, "off");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_schema_v4_rigor_wiring_and_config_parsing() {
+        let dir = temp_dir("v4");
+        let db = dir.join("chronicle.db");
+        init_base_v3(&db);
+        std::fs::write(
+            dir.join("config.toml"),
+            r#"
+[rigor]
+mode = "advisory"
+categories = ["engineering", "research"]
+projects = ["kiroku"]
+fact_scope = "projects_only"
+prior_art_on_write = true
+prior_art_top_k = 5
+eureka_wake_sleep = true
+"#,
+        )
+        .unwrap();
+
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            r#"
+            ALTER TABLE episodes ADD COLUMN epistemic_status TEXT;
+            ALTER TABLE episodes ADD COLUMN investigation_status TEXT;
+            ALTER TABLE episodes ADD COLUMN evidence_basis TEXT;
+            ALTER TABLE episodes ADD COLUMN evidence_ref TEXT;
+            ALTER TABLE episodes ADD COLUMN rival_refutation TEXT;
+            ALTER TABLE episodes ADD COLUMN reconsider_if TEXT;
+            ALTER TABLE facts ADD COLUMN epistemic_status TEXT;
+            ALTER TABLE facts ADD COLUMN investigation_status TEXT;
+            ALTER TABLE facts ADD COLUMN evidence_basis TEXT;
+            ALTER TABLE facts ADD COLUMN evidence_ref TEXT;
+            ALTER TABLE facts ADD COLUMN rival_refutation TEXT;
+            ALTER TABLE facts ADD COLUMN reconsider_if TEXT;
+            CREATE TABLE epistemic_transitions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scope TEXT NOT NULL DEFAULT 'group',
+                item_type TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                actor_agent TEXT NOT NULL,
+                from_epistemic_status TEXT,
+                to_epistemic_status TEXT,
+                from_investigation_status TEXT,
+                to_investigation_status TEXT,
+                evidence_ref TEXT,
+                rival_refutation TEXT,
+                reconsider_if TEXT,
+                reason TEXT NOT NULL DEFAULT '',
+                transitioned_at TEXT NOT NULL
+            );
+            CREATE TABLE rigor_cues (
+                id TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL,
+                cue_kind TEXT NOT NULL,
+                item_type TEXT,
+                item_id TEXT,
+                trigger_item_id TEXT,
+                summary TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'open',
+                created_at TEXT NOT NULL,
+                resolved_at TEXT,
+                resolved_by TEXT,
+                resolution_note TEXT NOT NULL DEFAULT ''
+            );
+            INSERT INTO schema_migrations VALUES (4, 'v4_research_rigor_and_genealogy');
+            INSERT INTO episodes VALUES (
+                'ep-v4-1', '2026-12-21T10:00:00Z', '2026-12-21', 'Confirmed Benchmark',
+                'Measured 1.6x speedup.', 'neon', 'engineering', 'high', NULL, 1, 0,
+                '["bench"]', '[]', '["kiroku"]',
+                'confirmed', 'active', 'observed_directly', 'commit:abc1234', 'Ruled out cache warmup artifact', NULL
+            );
+            INSERT INTO episodes VALUES (
+                'ep-v4-2', '2026-12-21T11:00:00Z', '2026-12-21', 'Parked Int4 Quant Idea',
+                'Deferred pending M3 Metal kernel.', 'opus', 'research', 'medium', NULL, 0, 0,
+                '["quant"]', '[]', '["kiroku"]',
+                'speculation', 'parked', 'derived', NULL, NULL, 'Revisit if Metal int4 kernel lands'
+            );
+            INSERT INTO causal_links VALUES (
+                'episode', 'ep-v4-2', 'derived_from', 'ep-v4-1', '2026-12-21T11:00:00Z'
+            );
+            INSERT INTO epistemic_transitions (
+                scope, item_type, item_id, actor_agent,
+                from_epistemic_status, to_epistemic_status,
+                from_investigation_status, to_investigation_status,
+                evidence_ref, reason, transitioned_at
+            ) VALUES (
+                'group', 'episode', 'ep-v4-1', 'neon',
+                'inferred', 'confirmed', 'active', 'active',
+                'commit:abc1234', 'Verified benchmark across 5 runs', '2026-12-21T10:05:00Z'
+            );
+            INSERT INTO rigor_cues VALUES (
+                'cue-1', 'neon', 'morning_eureka', 'episode', 'ep-v4-2', 'ep-v4-1',
+                'Fresh confirmed benchmark may unlock parked int4 idea', 'open',
+                '2026-12-21T11:30:00Z', NULL, NULL, ''
+            );
+            UPDATE facts SET epistemic_status='confirmed', evidence_ref='tag:v1.4.2' WHERE id='fact-v3-1';
+            "#,
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = DesktopStore::new(db);
+        let ov = store.overview().unwrap();
+        assert!(ov.has_rigor_schema);
+        assert_eq!(ov.rigor_tagged_count, 3);
+        assert_eq!(ov.rigor_open_cues, 1);
+
+        let conf = store
+            .list_episodes(None, None, None, Some("confirmed"), 50)
+            .unwrap();
+        assert_eq!(conf.len(), 1);
+        assert_eq!(conf[0].id, "ep-v4-1");
+        assert_eq!(conf[0].evidence_ref.as_deref(), Some("commit:abc1234"));
+
+        let parked = store
+            .list_episodes(None, None, None, Some("parked"), 50)
+            .unwrap();
+        assert_eq!(parked.len(), 1);
+        assert_eq!(parked[0].id, "ep-v4-2");
+        assert_eq!(
+            parked[0].reconsider_if.as_deref(),
+            Some("Revisit if Metal int4 kernel lands")
+        );
+
+        let g = store.causal_graph(Some("ep-v4-1")).unwrap();
+        assert!(g.has_rigor_data);
+        assert_eq!(g.edges.len(), 1);
+        assert_eq!(g.edges[0].rel_type, "derived_from");
+
+        let details = store.item_evidence_details("episode", "ep-v4-1").unwrap();
+        assert_eq!(details.edges.len(), 1);
+        assert_eq!(details.edges[0].direction, "incoming");
+        assert_eq!(details.transitions.len(), 1);
+        assert_eq!(
+            details.transitions[0].to_epistemic_status.as_deref(),
+            Some("confirmed")
+        );
+
+        let rig = store.rigor_snapshot().unwrap();
+        assert!(rig.has_schema);
+        assert_eq!(rig.mode, "advisory");
+        assert_eq!(rig.tagged_episodes, 2);
+        assert_eq!(rig.tagged_facts, 1);
+        assert_eq!(rig.evidence_links, 1);
+        assert_eq!(rig.transitions_count, 1);
+        assert_eq!(rig.open_cues_count, 1);
+        assert_eq!(rig.eureka_open, 1);
+        assert_eq!(rig.entropy.confirmed, 2);
+        assert_eq!(rig.entropy.speculation, 1);
+        assert!(rig.entropy.normalized_entropy > 0.0);
+
+        let cfg = store.read_config_redacted().unwrap();
+        assert_eq!(cfg.rigor_mode, "advisory");
+        assert_eq!(cfg.rigor_fact_scope, "projects_only");
+        assert_eq!(cfg.rigor_prior_art_top_k, 5);
+        assert!(cfg.rigor_eureka_wake_sleep);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
