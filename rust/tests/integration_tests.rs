@@ -14447,3 +14447,105 @@ min_similarity = 0.44
         "semantic search must recover immediately after dims re-embed"
     );
 }
+
+#[test]
+fn test_embed_missing_single_flight_lock_and_bounded_newest_first() {
+    use kiroku::models::RawTurn;
+    use std::time::Duration;
+
+    let td = tempfile::tempdir().unwrap();
+    let mut cfg = ChronicleConfig::for_test(td.path().join("data"));
+    cfg.embedding_backend = "hash".into();
+    cfg.embedding_dims = Some(64);
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+
+    let turns = vec![
+        RawTurn {
+            id: "raw-old".into(),
+            char_count: 18,
+            conversation_id: "c1".into(),
+            step_index: 0,
+            role: "user".into(),
+            occurred_at: "2026-12-18T10:00:00Z".into(),
+            local_date: "2026-12-18".into(),
+            thread_title: "Older".into(),
+            workspace: String::new(),
+            author_agent: "neon".into(),
+            model_name: String::new(),
+            thread_kind: "direct".into(),
+            is_subagent: false,
+            content: "older turn content".into(),
+        },
+        RawTurn {
+            id: "raw-mid".into(),
+            char_count: 18,
+            conversation_id: "c1".into(),
+            step_index: 1,
+            role: "user".into(),
+            occurred_at: "2026-12-19T10:00:00Z".into(),
+            local_date: "2026-12-19".into(),
+            thread_title: "Middle".into(),
+            workspace: String::new(),
+            author_agent: "neon".into(),
+            model_name: String::new(),
+            thread_kind: "direct".into(),
+            is_subagent: false,
+            content: "middle turn content".into(),
+        },
+        RawTurn {
+            id: "raw-new".into(),
+            char_count: 18,
+            conversation_id: "c1".into(),
+            step_index: 2,
+            role: "user".into(),
+            occurred_at: "2026-12-20T10:00:00Z".into(),
+            local_date: "2026-12-20".into(),
+            thread_title: "Newest".into(),
+            workspace: String::new(),
+            author_agent: "neon".into(),
+            model_name: String::new(),
+            thread_kind: "direct".into(),
+            is_subagent: false,
+            content: "newest turn content".into(),
+        },
+    ];
+    store.index_raw_turns(&turns, false).unwrap();
+
+    // 1. Holding `.embed_missing.lock` causes non-blocking watcher passes to yield immediately.
+    let held = ChronicleStore::try_acquire_embed_lock(&cfg.data_dir, Duration::ZERO)
+        .unwrap()
+        .expect("lock must be acquirable");
+    let skipped = store
+        .embed_missing_report_bounded(&["raw_index"], 8, false, Some(2), Duration::ZERO)
+        .unwrap();
+    assert!(skipped.skipped_locked);
+    assert_eq!(skipped.embedded, 0);
+    drop(held);
+
+    // 2. Bounded pass embeds ONLY the 2 newest turns (`raw-new`, `raw-mid`), leaving `raw-old`.
+    let bounded = store
+        .embed_missing_report_bounded(&["raw_index"], 8, false, Some(2), Duration::ZERO)
+        .unwrap();
+    assert!(!bounded.skipped_locked);
+    assert_eq!(bounded.embedded, 2);
+    let conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+    let embedded_ids: Vec<String> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT item_id FROM embeddings WHERE item_type = 'raw_index' ORDER BY item_id",
+            )
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    assert_eq!(embedded_ids, vec!["raw-mid", "raw-new"]);
+
+    // 3. Subsequent unbounded pass finishes `raw-old`.
+    let rest = store
+        .embed_missing_report_with_options(&["raw_index"], 8, false)
+        .unwrap();
+    assert!(!rest.skipped_locked);
+    assert_eq!(rest.embedded, 1);
+}

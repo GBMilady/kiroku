@@ -54,7 +54,14 @@ pub fn run_watcher_tick(store: &ChronicleStore, config: &ChronicleConfig) -> usi
         return 0;
     }
     let count = res.turns.len();
-    let _ = store.index_raw_turns(&res.turns, config.watcher.embed_new_turns);
+    // Always index new FTS turns immediately; run incremental embedding bounded & non-blocking
+    // under `.embed_missing.lock` so the daemon never duplicates a CLI `kiroku embed-missing`
+    // migration or monopolizes CPU/SQLite for an hour after a model switch.
+    let _ = store.index_raw_turns(&res.turns, false);
+    if config.watcher.embed_new_turns {
+        let _ =
+            store.embed_missing_report_bounded(&["raw_index"], 8, false, Some(64), Duration::ZERO);
+    }
     store.refresh_maintenance_cache_if_stale();
     count
 }

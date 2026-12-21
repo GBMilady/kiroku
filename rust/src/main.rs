@@ -967,6 +967,11 @@ fn main() -> Result<()> {
                 None => VALID_SCOPES.to_vec(),
             };
             let report = store.embed_missing_report_with_options(&sc_refs, batch_size, rechunk)?;
+            if report.skipped_locked {
+                eprintln!(
+                    "[kiroku] Another embed-missing process already holds .embed_missing.lock; skipping duplicate backfill."
+                );
+            }
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
@@ -974,6 +979,7 @@ fn main() -> Result<()> {
                     "failed": report.failed,
                     "chunks": report.chunks,
                     "rechunk": rechunk,
+                    "skipped_locked": report.skipped_locked,
                     "scopes": sc_refs,
                 }))?
             );

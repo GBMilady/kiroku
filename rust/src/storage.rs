@@ -647,6 +647,9 @@ pub struct EmbedMissingReport {
     pub failed: usize,
     /// Chunk vectors stored for the embedded items.
     pub chunks: usize,
+    /// True when another process (e.g. CLI `embed-missing` or daemon watcher) already held
+    /// `<data_dir>/.embed_missing.lock`, so this pass yielded without duplicating work.
+    pub skipped_locked: bool,
 }
 
 /// Cached post-upgrade / peak-ability maintenance counts persisted in
@@ -4105,6 +4108,25 @@ impl ChronicleStore {
         self.embed_missing_report_with_options(item_types, batch_size, false)
     }
 
+    /// Acquire the cross-process single-flight lock `<data_dir>/.embed_missing.lock` so daemon
+    /// watcher ticks and CLI `kiroku embed-missing` never embed the same backlog concurrently.
+    pub fn try_acquire_embed_lock(
+        data_dir: &std::path::Path,
+        max_wait: Duration,
+    ) -> Result<Option<crate::daemon::FileLock>> {
+        let lock_path = data_dir.join(".embed_missing.lock");
+        let deadline = std::time::Instant::now() + max_wait;
+        loop {
+            if let Some(lock) = crate::daemon::FileLock::try_acquire_exclusive(&lock_path)? {
+                return Ok(Some(lock));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     /// Like [`Self::embed_missing_report`]; when `rechunk` is true, also re-embeds existing
     /// single-vector (`chunk_ix = 0` only) items whose text splits into multiple chunks under the
     /// current `chunk_chars` setting (useful after migrating a Schema v2 store to v3).
@@ -4114,8 +4136,33 @@ impl ChronicleStore {
         batch_size: usize,
         rechunk: bool,
     ) -> Result<EmbedMissingReport> {
+        self.embed_missing_report_bounded(
+            item_types,
+            batch_size,
+            rechunk,
+            None,
+            Duration::from_secs(15),
+        )
+    }
+
+    /// Single-flight locked (`<data_dir>/.embed_missing.lock`) missing-embedding backfill with an
+    /// optional per-scope cap (`max_items_per_scope`, newest-first for `raw_index`) and configurable
+    /// lock-wait budget (`Duration::ZERO` for non-blocking daemon watcher ticks).
+    pub fn embed_missing_report_bounded(
+        &self,
+        item_types: &[&str],
+        batch_size: usize,
+        rechunk: bool,
+        max_items_per_scope: Option<usize>,
+        lock_wait: Duration,
+    ) -> Result<EmbedMissingReport> {
         let mut report = EmbedMissingReport::default();
         let Some(emb) = &self.embedder else {
+            return Ok(report);
+        };
+        let Some(_embed_lock) = Self::try_acquire_embed_lock(&self.config.data_dir, lock_wait)?
+        else {
+            report.skipped_locked = true;
             return Ok(report);
         };
         let model_name = emb.model_name().to_string();
@@ -4124,7 +4171,7 @@ impl ChronicleStore {
 
         for &itype in item_types {
             // (id, header, body): header is repeated in every chunk of the body.
-            let missing: Vec<(String, String, String)> = {
+            let mut missing: Vec<(String, String, String)> = {
                 let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
                 let filter_clause = |alias: &str| -> String {
                     if rechunk {
@@ -4258,9 +4305,15 @@ impl ChronicleStore {
                             .collect()
                     }
                     "raw_index" => {
+                        let order_clause = if max_items_per_scope.is_some() {
+                            " ORDER BY r.occurred_at DESC"
+                        } else {
+                            ""
+                        };
                         let sql = format!(
-                            "SELECT r.id, r.local_date || ' | ' || r.thread_title || ' (' || r.role || ')\n', r.content, (em.item_id IS NOT NULL) FROM raw_index r {}",
-                            filter_clause("r")
+                            "SELECT r.id, r.local_date || ' | ' || r.thread_title || ' (' || r.role || ')\n', r.content, (em.item_id IS NOT NULL) FROM raw_index r {}{}",
+                            filter_clause("r"),
+                            order_clause
                         );
                         let mut stmt = conn.prepare(&sql)?;
                         let rows = stmt
@@ -4281,6 +4334,9 @@ impl ChronicleStore {
                     _ => continue,
                 }
             };
+            if let Some(limit) = max_items_per_scope {
+                missing.truncate(limit);
+            }
             if missing.is_empty() {
                 continue;
             }

@@ -5,6 +5,16 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ---
 
+## [Unreleased]
+
+### Fixed
+- **Single-flight `.embed_missing.lock` & bounded watcher embedding (`storage.rs`, `daemon.rs`, `main.rs`, `backup.rs`):**
+  - Added cross-process single-flight locking (`<data_dir>/.embed_missing.lock` via `FileLock`: `flock` on Unix, `share_mode(0)` on Windows) so `com.kiroku.daemon`'s watcher and CLI `kiroku embed-missing` never duplicate embedding work or contend on CPU/SQLite during model switches or large backfills.
+  - Bounded `run_watcher_tick` incremental embedding to `<= 64` newest missing `raw_index` turns per tick (`ORDER BY occurred_at DESC`, non-blocking lock) while always indexing FTS immediately, preventing background ticks from monopolizing the daemon after a model change.
+  - Unified `BackupRunLock` onto `FileLock` so Windows gains cross-process single-flight backup locking too.
+
+---
+
 ## [1.4.0] — 2026-12-20
 
 ### Added

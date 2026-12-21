@@ -1603,63 +1603,17 @@ pub fn backup_schedule_due(config: &ChronicleConfig) -> bool {
     elapsed_secs >= (config.backup.interval_hours.max(1) as i64) * 3600
 }
 
-#[cfg(unix)]
+/// Cross-process single-flight lock for scheduled & CLI backups (`<data_dir>/.backup.lock`).
+/// Uses `flock(LOCK_EX | LOCK_NB)` on Unix and `share_mode(0)` on Windows via [`crate::daemon::FileLock`].
 pub struct BackupRunLock {
-    _file: File,
+    _lock: crate::daemon::FileLock,
 }
 
-#[cfg(unix)]
 impl BackupRunLock {
     pub fn try_acquire(data_dir: &Path) -> Result<Option<Self>> {
-        use std::os::unix::io::AsRawFd;
-        fs::create_dir_all(data_dir)?;
         let lock_path = data_dir.join(".backup.lock");
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)?;
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc != 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EWOULDBLOCK)
-                || err.kind() == io::ErrorKind::WouldBlock
-            {
-                return Ok(None);
-            }
-            return Err(anyhow!("flock failed on {}: {err}", lock_path.display()));
-        }
-        Ok(Some(Self { _file: file }))
-    }
-}
-
-#[cfg(not(unix))]
-static BACKUP_IN_PROGRESS: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-#[cfg(not(unix))]
-pub struct BackupRunLock;
-
-#[cfg(not(unix))]
-impl BackupRunLock {
-    pub fn try_acquire(_data_dir: &Path) -> Result<Option<Self>> {
-        use std::sync::atomic::Ordering;
-        if BACKUP_IN_PROGRESS
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
-            Ok(Some(Self))
-        } else {
-            Ok(None)
-        }
-    }
-}
-
-#[cfg(not(unix))]
-impl Drop for BackupRunLock {
-    fn drop(&mut self) {
-        BACKUP_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
+        Ok(crate::daemon::FileLock::try_acquire_exclusive(&lock_path)?
+            .map(|lock| Self { _lock: lock }))
     }
 }
 
