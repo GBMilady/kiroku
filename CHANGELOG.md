@@ -7,6 +7,13 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ## [Unreleased]
 
+### Performance
+- **+60% faster CPU ONNX bulk backfill (`1.60×` on Apple Silicon; `embedder.rs`, `storage.rs`, `config.rs`, `main.rs`):**
+  - Tokenizes unpadded batches first and sorts by **exact token length** (plus global length-sort across unbounded `embed-missing` passes), eliminating byte-vs-token and cross-batch padding waste.
+  - Adds **dynamic token-budget micro-batching** (`token_budget = micro_batch_size * 256`, packing short conversational turns up to `bs = 32` to amortize weight reads while capping long-chunk activation RAM).
+  - Reuses per-worker input buffers with zero-copy `ort::value::TensorRef::from_array_view` (eliminating per-batch `attention_mask` clones and allocations).
+  - Detects Apple Silicon P-cores (`hw.perflevel0.logicalcpu`) and runs a **data-parallel multi-session ONNX pool** (`2` sessions × `3` threads on 6 P-core hosts for lightweight/balanced presets without spilling onto E-cores; `KIROKU_EMBED_SESSIONS` / `KIROKU_EMBED_THREADS` overrides) with LPT longest-first work-stealing during bulk CLI backfill while keeping interactive daemon/MCP at `1` session × `2` threads.
+
 ### Fixed
 - **Single-flight `.embed_missing.lock` & bounded watcher embedding (`storage.rs`, `daemon.rs`, `main.rs`, `backup.rs`):**
   - Added cross-process single-flight locking (`<data_dir>/.embed_missing.lock` via `FileLock`: `flock` on Unix, `share_mode(0)` on Windows) so `com.kiroku.daemon`'s watcher and CLI `kiroku embed-missing` never duplicate embedding work or contend on CPU/SQLite during model switches or large backfills.

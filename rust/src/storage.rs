@@ -4336,6 +4336,10 @@ impl ChronicleStore {
             };
             if let Some(limit) = max_items_per_scope {
                 missing.truncate(limit);
+            } else if missing.len() > batch_size.max(1) {
+                // Global length-sort across unbounded bulk backfills so every commit batch has
+                // tight length homogeneity (eliminating cross-batch padding waste).
+                missing.sort_by_key(|(_, h, b)| h.len() + b.len());
             }
             if missing.is_empty() {
                 continue;

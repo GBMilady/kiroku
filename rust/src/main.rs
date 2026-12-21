@@ -13,7 +13,7 @@ use kiroku::backup::{
 use kiroku::brief::{render_boot_brief, render_boot_stage2};
 use kiroku::config::{ChronicleConfig, env_kiroku, expand_tilde};
 use kiroku::daemon::{run_daemon, run_mcp_stdio};
-use kiroku::embedder::bulk_embed_threads;
+use kiroku::embedder::apply_bulk_embed_tuning;
 use kiroku::extractor::{
     extract_all_harnesses_with_known, extract_antigravity_transcripts, import_generic_transcript,
 };
@@ -374,7 +374,7 @@ enum Commands {
     EmbedMissing {
         #[arg(long, num_args = 1..)]
         scopes: Option<Vec<String>>,
-        #[arg(long, default_value_t = 64)]
+        #[arg(long, default_value_t = 128)]
         batch_size: usize,
         /// Also re-embed existing single-vector (chunk_ix = 0 only) items whose text exceeds chunk_chars (useful after upgrading Schema v2 -> v3)
         #[arg(long)]
@@ -603,8 +603,8 @@ fn main() -> Result<()> {
             embed,
         } => {
             let mut bulk_cfg = cfg;
-            if embed && bulk_cfg.embedding_intra_threads.is_none() {
-                bulk_cfg.embedding_intra_threads = Some(bulk_embed_threads());
+            if embed {
+                apply_bulk_embed_tuning(&mut bulk_cfg);
             }
             let res = run_backfill_prepare_with_options(
                 &bulk_cfg,
@@ -622,8 +622,8 @@ fn main() -> Result<()> {
             embed,
         } => {
             let mut bulk_cfg = cfg;
-            if embed && bulk_cfg.embedding_intra_threads.is_none() {
-                bulk_cfg.embedding_intra_threads = Some(bulk_embed_threads());
+            if embed {
+                apply_bulk_embed_tuning(&mut bulk_cfg);
             }
             let author_id = bulk_cfg.resolve_agent(author.as_deref());
             let turns = import_generic_transcript(
@@ -827,8 +827,8 @@ fn main() -> Result<()> {
             };
             if index {
                 let mut bulk_cfg = cfg.clone();
-                if embed && bulk_cfg.embedding_intra_threads.is_none() {
-                    bulk_cfg.embedding_intra_threads = Some(bulk_embed_threads());
+                if embed {
+                    apply_bulk_embed_tuning(&mut bulk_cfg);
                 }
                 let store = ChronicleStore::open(bulk_cfg)?;
                 let idx_res = store.index_raw_turns(&turns, embed)?;
@@ -958,9 +958,7 @@ fn main() -> Result<()> {
             rechunk,
         } => {
             let mut bulk_cfg = cfg;
-            if bulk_cfg.embedding_intra_threads.is_none() {
-                bulk_cfg.embedding_intra_threads = Some(bulk_embed_threads());
-            }
+            apply_bulk_embed_tuning(&mut bulk_cfg);
             let store = ChronicleStore::open(bulk_cfg)?;
             let sc_refs: Vec<&str> = match &scopes {
                 Some(v) => v.iter().map(String::as_str).collect(),

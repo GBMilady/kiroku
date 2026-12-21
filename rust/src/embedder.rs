@@ -18,11 +18,11 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use ort::environment::Environment;
 use ort::session::Session;
-use ort::value::Tensor;
+use ort::value::TensorRef;
 use regex::Regex;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokenizers::{PaddingParams, PaddingStrategy, Tokenizer, TruncationParams};
+use tokenizers::{Tokenizer, TruncationParams};
 
 use crate::config::ChronicleConfig;
 
@@ -663,12 +663,62 @@ pub fn resolve_onnx_spec(config: &ChronicleConfig) -> &'static OnnxModelSpec {
     lookup_onnx_model(&config.embedding_model).unwrap_or_else(default_onnx_spec)
 }
 
-/// Recommended intra-op thread count for explicit bulk CLI backfill (`embed-missing`, `backfill-prepare`).
-pub fn bulk_embed_threads() -> usize {
+/// Detect performance CPU core count (`hw.perflevel0.logicalcpu` on macOS Apple Silicon,
+/// otherwise half of logical CPUs clamped to `[2, 8]`) for bulk CLI backfill scaling.
+pub fn perf_core_count() -> usize {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("sysctl")
+            .args(["-n", "hw.perflevel0.logicalcpu"])
+            .output()
+            && out.status.success()
+            && let Ok(n) = String::from_utf8_lossy(&out.stdout).trim().parse::<usize>()
+            && n > 0
+        {
+            return n.clamp(2, 16);
+        }
+    }
     let ncpu = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    (ncpu / 2).clamp(2, 4)
+    (ncpu / 2).clamp(2, 8)
+}
+
+/// Recommended intra-op thread count for explicit bulk CLI backfill (`embed-missing`, `backfill-prepare`).
+pub fn bulk_embed_threads() -> usize {
+    perf_core_count().clamp(2, 8)
+}
+
+/// Recommended `(sessions, intra_threads_per_session)` layout for explicit bulk CLI backfill.
+/// Lightweight/balanced presets (`<= 500 MB` RSS) run 2 data-parallel ORT sessions across P-cores
+/// to avoid single-session GEMM barrier Amdahl loss; heavier presets stay at 1 session to cap RAM.
+pub fn bulk_embed_worker_layout(spec: &OnnxModelSpec) -> (usize, usize) {
+    let p_cores = perf_core_count();
+    if spec.approx_daemon_rss_mb <= 500 && p_cores >= 4 {
+        let sessions = 2;
+        let threads = (p_cores / sessions).clamp(2, 4);
+        (sessions, threads)
+    } else {
+        (1, p_cores.clamp(2, 4))
+    }
+}
+
+/// Populate bulk CLI ONNX worker settings on `config` unless overridden by `KIROKU_EMBED_SESSIONS` / `KIROKU_EMBED_THREADS`.
+pub fn apply_bulk_embed_tuning(config: &mut ChronicleConfig) {
+    let spec = resolve_onnx_spec(config);
+    let (default_sessions, default_threads) = bulk_embed_worker_layout(spec);
+    if config.embedding_sessions.is_none() {
+        config.embedding_sessions = Some(default_sessions);
+    }
+    if config.embedding_intra_threads.is_none() {
+        let s = config.embedding_sessions.unwrap_or(1).max(1);
+        let threads = if s == default_sessions {
+            default_threads
+        } else {
+            (perf_core_count() / s).clamp(1, 8)
+        };
+        config.embedding_intra_threads = Some(threads);
+    }
 }
 
 /// Built-in pinned SHA-256 digests for legacy `Qdrant/bge-small-en-v1.5-onnx-Q` model files
@@ -1211,20 +1261,24 @@ pub struct OnnxEmbedder {
     dims: usize,
     pooling: PoolingMode,
     pad_id: u32,
-    pad_token: String,
     max_length: usize,
     micro_batch_size: usize,
     intra_threads: usize,
+    num_sessions: usize,
     prefixes: EmbedPrefixes,
-    inner: OnceLock<Result<Mutex<OnnxInner>, String>>,
+    inner: OnceLock<Result<OnnxRuntimePool, String>>,
 }
 
 /// Backwards-compatible alias for [`OnnxEmbedder`].
 pub type OnnxBgeEmbedder = OnnxEmbedder;
 
-struct OnnxInner {
+struct OnnxSessionSlot {
     session: Session,
+}
+
+struct OnnxRuntimePool {
     tokenizer: Tokenizer,
+    sessions: Vec<Mutex<OnnxSessionSlot>>,
     has_token_type_ids: bool,
 }
 
@@ -1262,13 +1316,18 @@ impl OnnxEmbedder {
             dims,
             pooling: spec.pooling,
             pad_id: spec.pad_id,
-            pad_token: spec.pad_token.to_string(),
             max_length,
             micro_batch_size: spec.micro_batch_size.max(1),
             intra_threads: intra_threads.clamp(1, 16),
+            num_sessions: 1,
             prefixes,
             inner: OnceLock::new(),
         }
+    }
+
+    pub fn with_num_sessions(mut self, num_sessions: usize) -> Self {
+        self.num_sessions = num_sessions.clamp(1, 4);
+        self
     }
 
     pub fn with_prefixes(mut self, prefixes: EmbedPrefixes) -> Self {
@@ -1289,35 +1348,32 @@ impl OnnxEmbedder {
         Self::assets_present_for_spec(model_dir, dylib_path, None)
     }
 
-    fn get_or_init(&self) -> Result<&Mutex<OnnxInner>> {
+    fn get_or_init(&self) -> Result<&OnnxRuntimePool> {
         let res = self.inner.get_or_init(|| {
-            Self::init_inner(
+            Self::init_pool(
                 &self.model_dir,
                 &self.onnx_filename,
                 &self.dylib_path,
-                self.pad_id,
-                &self.pad_token,
                 self.max_length,
                 self.intra_threads,
+                self.num_sessions,
             )
-            .map(Mutex::new)
             .map_err(|e| format!("{e:#}"))
         });
         match res {
-            Ok(m) => Ok(m),
+            Ok(p) => Ok(p),
             Err(msg) => Err(anyhow!("{msg}")),
         }
     }
 
-    fn init_inner(
+    fn init_pool(
         model_dir: &Path,
         onnx_filename: &str,
         dylib_path: &Path,
-        pad_id: u32,
-        pad_token: &str,
         max_length: usize,
         intra_threads: usize,
-    ) -> Result<OnnxInner> {
+        num_sessions: usize,
+    ) -> Result<OnnxRuntimePool> {
         static ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
         let ort_res = ORT_ENV.get_or_init(|| {
             if !dylib_path.exists() {
@@ -1355,21 +1411,27 @@ impl OnnxEmbedder {
             ));
         }
 
-        let session = Session::builder(env)
-            .map_err(|e| anyhow!("Session::builder: {e}"))?
-            .with_intra_threads(intra_threads)
-            .map_err(|e| anyhow!("with_intra_threads: {e}"))?
-            .with_inter_threads(1)
-            .map_err(|e| anyhow!("with_inter_threads: {e}"))?
-            .with_memory_pattern(false)
-            .map_err(|e| anyhow!("with_memory_pattern: {e}"))?
-            .commit_from_file(&onnx_path)
-            .map_err(|e| anyhow!("load ONNX model {}: {e}", onnx_path.display()))?;
-
-        let has_token_type_ids = session
-            .inputs()
-            .iter()
-            .any(|inp| inp.name() == "token_type_ids");
+        let mut sessions = Vec::with_capacity(num_sessions);
+        let mut has_token_type_ids = false;
+        for idx in 0..num_sessions {
+            let session = Session::builder(env)
+                .map_err(|e| anyhow!("Session::builder: {e}"))?
+                .with_intra_threads(intra_threads)
+                .map_err(|e| anyhow!("with_intra_threads: {e}"))?
+                .with_inter_threads(1)
+                .map_err(|e| anyhow!("with_inter_threads: {e}"))?
+                .with_memory_pattern(false)
+                .map_err(|e| anyhow!("with_memory_pattern: {e}"))?
+                .commit_from_file(&onnx_path)
+                .map_err(|e| anyhow!("load ONNX model {}: {e}", onnx_path.display()))?;
+            if idx == 0 {
+                has_token_type_ids = session
+                    .inputs()
+                    .iter()
+                    .any(|inp| inp.name() == "token_type_ids");
+            }
+            sessions.push(Mutex::new(OnnxSessionSlot { session }));
+        }
 
         let mut tokenizer = Tokenizer::from_file(&tok_path)
             .map_err(|e| anyhow!("load tokenizer {}: {e}", tok_path.display()))?;
@@ -1377,16 +1439,13 @@ impl OnnxEmbedder {
             max_length,
             ..Default::default()
         }));
-        tokenizer.with_padding(Some(PaddingParams {
-            strategy: PaddingStrategy::BatchLongest,
-            pad_id,
-            pad_token: pad_token.to_string(),
-            ..Default::default()
-        }));
+        // Disable batch-wide tokenizer padding so we sort by exact token count and pad each
+        // dynamic token-budget micro-batch directly into reused buffers.
+        tokenizer.with_padding(None);
 
-        Ok(OnnxInner {
-            session,
+        Ok(OnnxRuntimePool {
             tokenizer,
+            sessions,
             has_token_type_ids,
         })
     }
@@ -1467,21 +1526,80 @@ impl OnnxEmbedder {
         batch_vecs
     }
 
+    fn run_micro_batch(
+        &self,
+        session: &mut Session,
+        has_token_type_ids: bool,
+        encodings: &[tokenizers::Encoding],
+        mb_indices: &[usize],
+        input_ids: &mut Vec<i64>,
+        attention_mask: &mut Vec<i64>,
+        token_type_ids: &mut Vec<i64>,
+    ) -> Result<Vec<Vec<f32>>> {
+        let batch_size = mb_indices.len();
+        let seq_len = mb_indices
+            .iter()
+            .map(|&i| encodings[i].len())
+            .max()
+            .unwrap_or(0);
+        if seq_len == 0 {
+            return Ok(vec![vec![0.0f32; self.dims]; batch_size]);
+        }
+        let total_elems = batch_size * seq_len;
+        input_ids.clear();
+        input_ids.resize(total_elems, self.pad_id as i64);
+        attention_mask.clear();
+        attention_mask.resize(total_elems, 0);
+        if has_token_type_ids {
+            token_type_ids.clear();
+            token_type_ids.resize(total_elems, 0);
+        }
+        for (row, &idx) in mb_indices.iter().enumerate() {
+            let enc = &encodings[idx];
+            let base = row * seq_len;
+            for (c, &id) in enc.get_ids().iter().enumerate() {
+                input_ids[base + c] = id as i64;
+            }
+            for (c, &m) in enc.get_attention_mask().iter().enumerate() {
+                attention_mask[base + c] = m as i64;
+            }
+            if has_token_type_ids {
+                for (c, &t) in enc.get_type_ids().iter().enumerate() {
+                    token_type_ids[base + c] = t as i64;
+                }
+            }
+        }
+
+        let shape = [batch_size, seq_len];
+        let t_ids = TensorRef::from_array_view((shape, input_ids.as_slice()))?;
+        let t_mask = TensorRef::from_array_view((shape, attention_mask.as_slice()))?;
+
+        let outputs = if has_token_type_ids {
+            let t_type = TensorRef::from_array_view((shape, token_type_ids.as_slice()))?;
+            session.run(ort::inputs![
+                "input_ids" => t_ids,
+                "attention_mask" => t_mask,
+                "token_type_ids" => t_type,
+            ])?
+        } else {
+            session.run(ort::inputs![
+                "input_ids" => t_ids,
+                "attention_mask" => t_mask,
+            ])?
+        };
+
+        let (out_shape, out_data) = outputs[0].try_extract_tensor::<f32>()?;
+        Ok(self.pool_and_normalize(out_data, out_shape, attention_mask, batch_size, seq_len))
+    }
+
     fn embed_raw(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
         // Missing/unloadable assets affect every input alike: report them as fatal.
-        let mut guard = self
+        let pool = self
             .get_or_init()
-            .map_err(|e| embed_err(EmbedErrorKind::Fatal, format!("{e:#}")))?
-            .lock()
-            .map_err(|_| embed_err(EmbedErrorKind::Fatal, "ONNX embedder lock poisoned".into()))?;
-        let OnnxInner {
-            session,
-            tokenizer,
-            has_token_type_ids,
-        } = &mut *guard;
+            .map_err(|e| embed_err(EmbedErrorKind::Fatal, format!("{e:#}")))?;
 
         let max_chars = (self.max_length * 8).max(4000);
         let prepared: Vec<String> = texts
@@ -1496,101 +1614,126 @@ impl OnnxEmbedder {
             })
             .collect();
 
-        // Sort by text length across multi-batch calls to eliminate padding waste (+30-58%
-        // backfill speedup with zero quality change), restoring caller order on return.
-        let bs = self.micro_batch_size;
-        let sort_order: Option<Vec<usize>> = if prepared.len() > bs {
-            let mut idx: Vec<usize> = (0..prepared.len()).collect();
-            idx.sort_by_key(|&i| prepared[i].len());
-            Some(idx)
-        } else {
-            None
-        };
+        // 1. Tokenize unpadded batch first so we know exact token counts (zero byte-vs-token padding waste).
+        let refs: Vec<&str> = prepared.iter().map(String::as_str).collect();
+        let encodings = pool
+            .tokenizer
+            .encode_batch(refs, true)
+            .map_err(|e| anyhow!("tokenize batch failed: {e}"))?;
 
-        let mut ordered_vecs = Vec::with_capacity(prepared.len());
-        let total = prepared.len();
-        let mut offset = 0usize;
-        while offset < total {
-            let end = (offset + bs).min(total);
-            let refs: Vec<&str> = match &sort_order {
-                Some(ord) => ord[offset..end]
-                    .iter()
-                    .map(|&i| prepared[i].as_str())
-                    .collect(),
-                None => prepared[offset..end].iter().map(String::as_str).collect(),
-            };
-            let encodings = tokenizer
-                .encode_batch(refs, true)
-                .map_err(|e| anyhow!("tokenize batch failed: {e}"))?;
-            let batch_size = encodings.len();
-            let seq_len = encodings.first().map(|e| e.len()).unwrap_or(0);
-            if seq_len == 0 {
-                for _ in 0..batch_size {
-                    ordered_vecs.push(vec![0.0f32; self.dims]);
+        let total = encodings.len();
+        let mut order: Vec<usize> = (0..total).collect();
+        if total > 1 {
+            order.sort_by_key(|&i| encodings[i].len());
+        }
+
+        // 2. Partition into dynamic token-budget micro-batches: pack short turns up to bs=32
+        //    to amortize weight reads while strictly capping peak activation RAM on long chunks.
+        let token_budget = (self.micro_batch_size * 256).max(self.max_length);
+        let max_bs = (self.micro_batch_size * 4).clamp(1, 32);
+        let mut micro_batches: Vec<&[usize]> = Vec::new();
+        let mut start = 0usize;
+        while start < order.len() {
+            let mut end = start + 1;
+            while end < order.len() && (end - start) < max_bs {
+                let next_max_len = encodings[order[end]].len().max(1);
+                let next_bs = (end - start) + 1;
+                if next_bs * next_max_len > token_budget {
+                    break;
                 }
-                offset = end;
-                continue;
+                end += 1;
             }
+            micro_batches.push(&order[start..end]);
+            start = end;
+        }
 
-            let mut input_ids = Vec::with_capacity(batch_size * seq_len);
-            let mut attention_mask = Vec::with_capacity(batch_size * seq_len);
-            let mut token_type_ids = if *has_token_type_ids {
-                Vec::with_capacity(batch_size * seq_len)
-            } else {
-                Vec::new()
-            };
-            for enc in &encodings {
-                for &id in enc.get_ids() {
-                    input_ids.push(id as i64);
+        let mut restored = vec![Vec::new(); total];
+
+        // 3. Execute across 1 session inline (daemon/MCP/single query) or work-stealing across
+        //    N independent sessions (LPT longest-first order) for bulk CLI backfill.
+        if pool.sessions.len() <= 1 || micro_batches.len() <= 1 {
+            let mut slot = pool.sessions[0].lock().map_err(|_| {
+                embed_err(EmbedErrorKind::Fatal, "ONNX embedder lock poisoned".into())
+            })?;
+            let mut input_ids = Vec::new();
+            let mut attention_mask = Vec::new();
+            let mut token_type_ids = Vec::new();
+            for mb in &micro_batches {
+                let vecs = self.run_micro_batch(
+                    &mut slot.session,
+                    pool.has_token_type_ids,
+                    &encodings,
+                    mb,
+                    &mut input_ids,
+                    &mut attention_mask,
+                    &mut token_type_ids,
+                )?;
+                for (&orig_idx, v) in mb.iter().zip(vecs) {
+                    restored[orig_idx] = v;
                 }
-                for &m in enc.get_attention_mask() {
-                    attention_mask.push(m as i64);
-                }
-                if *has_token_type_ids {
-                    for &t in enc.get_type_ids() {
-                        token_type_ids.push(t as i64);
+            }
+            return Ok(restored);
+        }
+
+        // Schedule heaviest (longest-sequence) micro-batches first so both sessions finish together.
+        micro_batches.reverse();
+        let next_mb = std::sync::atomic::AtomicUsize::new(0);
+        let worker_count = pool.sessions.len().min(micro_batches.len());
+        let worker_results: Vec<Result<Vec<(usize, Vec<f32>)>>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for slot_mutex in pool.sessions.iter().take(worker_count) {
+                let mb_ref = &micro_batches;
+                let enc_ref = &encodings;
+                let next_ref = &next_mb;
+                let has_tt = pool.has_token_type_ids;
+                handles.push(s.spawn(move || -> Result<Vec<(usize, Vec<f32>)>> {
+                    let mut slot = slot_mutex.lock().map_err(|_| {
+                        embed_err(EmbedErrorKind::Fatal, "ONNX embedder lock poisoned".into())
+                    })?;
+                    let mut input_ids = Vec::new();
+                    let mut attention_mask = Vec::new();
+                    let mut token_type_ids = Vec::new();
+                    let mut local_out = Vec::new();
+                    loop {
+                        let mb_idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if mb_idx >= mb_ref.len() {
+                            break;
+                        }
+                        let mb = mb_ref[mb_idx];
+                        let vecs = self.run_micro_batch(
+                            &mut slot.session,
+                            has_tt,
+                            enc_ref,
+                            mb,
+                            &mut input_ids,
+                            &mut attention_mask,
+                            &mut token_type_ids,
+                        )?;
+                        for (&orig_idx, v) in mb.iter().zip(vecs) {
+                            local_out.push((orig_idx, v));
+                        }
                     }
-                }
+                    Ok(local_out)
+                }));
             }
-
-            let shape = vec![batch_size, seq_len];
-            let t_ids = Tensor::from_array((shape.clone(), input_ids))?;
-            let t_mask = Tensor::from_array((shape.clone(), attention_mask.clone()))?;
-
-            let outputs = if *has_token_type_ids {
-                let t_type = Tensor::from_array((shape, token_type_ids))?;
-                session.run(ort::inputs![
-                    "input_ids" => t_ids,
-                    "attention_mask" => t_mask,
-                    "token_type_ids" => t_type,
-                ])?
-            } else {
-                session.run(ort::inputs![
-                    "input_ids" => t_ids,
-                    "attention_mask" => t_mask,
-                ])?
-            };
-
-            let (out_shape, out_data) = outputs[0].try_extract_tensor::<f32>()?;
-            ordered_vecs.extend(self.pool_and_normalize(
-                out_data,
-                out_shape,
-                &attention_mask,
-                batch_size,
-                seq_len,
-            ));
-            offset = end;
-        }
-
-        if let Some(ord) = sort_order {
-            let mut restored = vec![Vec::new(); total];
-            for (pos, orig_idx) in ord.into_iter().enumerate() {
-                restored[orig_idx] = std::mem::take(&mut ordered_vecs[pos]);
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        Err(embed_err(
+                            EmbedErrorKind::Fatal,
+                            "ONNX worker thread panicked".into(),
+                        ))
+                    })
+                })
+                .collect()
+        });
+        for chunk in worker_results {
+            for (orig_idx, v) in chunk? {
+                restored[orig_idx] = v;
             }
-            Ok(restored)
-        } else {
-            Ok(ordered_vecs)
         }
+        Ok(restored)
     }
 }
 
@@ -1654,6 +1797,7 @@ pub fn create_embedder(config: &ChronicleConfig) -> Option<Box<dyn Embedder>> {
             }
             let (chunk_chars, _) = chunk_params(config);
             let threads = config.embedding_intra_threads.unwrap_or(2);
+            let sessions = config.embedding_sessions.unwrap_or(1);
             // If legacy bge-small dir is in use while config still holds the new default model name,
             // tag stored vectors under the actual loaded model_id so dimensions & model names stay consistent.
             let effective_model = if mdir
@@ -1680,6 +1824,7 @@ pub fn create_embedder(config: &ChronicleConfig) -> Option<Box<dyn Embedder>> {
                     chunk_chars,
                     threads,
                 )
+                .with_num_sessions(sessions)
                 .with_prefixes(prefixes),
             ))
         }

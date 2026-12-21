@@ -14548,4 +14548,16 @@ fn test_embed_missing_single_flight_lock_and_bounded_newest_first() {
         .unwrap();
     assert!(!rest.skipped_locked);
     assert_eq!(rest.embedded, 1);
+
+    // 4. Bulk worker layout stays within P-core budget and keeps heavy presets single-session.
+    let (bal_s, bal_t) = kiroku::embedder::bulk_embed_worker_layout(
+        kiroku::embedder::lookup_onnx_model("balanced").unwrap(),
+    );
+    assert!((1..=2).contains(&bal_s));
+    assert!((2..=4).contains(&bal_t));
+    let (heavy_s, heavy_t) = kiroku::embedder::bulk_embed_worker_layout(
+        kiroku::embedder::lookup_onnx_model("heavy").unwrap(),
+    );
+    assert_eq!(heavy_s, 1);
+    assert!((2..=4).contains(&heavy_t));
 }

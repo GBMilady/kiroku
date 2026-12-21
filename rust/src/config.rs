@@ -1281,6 +1281,7 @@ pub struct ChronicleConfig {
     pub embedding_http_api_key: Option<String>,
     pub embedding_dims: Option<usize>,
     pub embedding_intra_threads: Option<usize>,
+    pub embedding_sessions: Option<usize>,
     pub embedding_query_prefix: Option<String>,
     pub embedding_doc_prefix: Option<String>,
     pub embedding_chunk_chars: Option<usize>,
@@ -1427,6 +1428,9 @@ impl ChronicleConfig {
             .filter(|&d| d > 0)
             .or(file_cfg.embedder.dims);
         let embedding_intra_threads = env_kiroku("EMBED_THREADS")
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0);
+        let embedding_sessions = env_kiroku("EMBED_SESSIONS")
             .and_then(|s| s.trim().parse::<usize>().ok())
             .filter(|&n| n > 0);
         let query_prefix =
@@ -1692,6 +1696,7 @@ impl ChronicleConfig {
             embedding_http_api_key: http_api_key,
             embedding_dims,
             embedding_intra_threads,
+            embedding_sessions,
             embedding_query_prefix: query_prefix,
             embedding_doc_prefix: doc_prefix,
             embedding_chunk_chars: file_cfg.embedder.chunk_chars,
@@ -1749,6 +1754,7 @@ impl ChronicleConfig {
             embedding_http_api_key: None,
             embedding_dims: None,
             embedding_intra_threads: None,
+            embedding_sessions: None,
             embedding_query_prefix: None,
             embedding_doc_prefix: None,
             embedding_chunk_chars: None,
