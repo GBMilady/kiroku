@@ -191,7 +191,7 @@ pub fn list_tools_json() -> Value {
             },
             {
                 "name": "kiroku_amend",
-                "description": "Amend title/body/tags, pin/unpin (pinned=True|False for episodes), promote a private episode one-way to visibility='group', set the discreet=True|False courtesy flag on an already-group episode you wish had been recorded private (keeps history honest while omitting it from siblings' unsolicited CREW boot cards and attaching a discretion_note on read/search), update causal links (caused_by, linked_to), or soft-archive (archive=True) your own episode or chapter while preserving an immutable prior-version log in amendment_history. Note: visibility='private' cannot retroactively hide an already-group episode (use discreet=True instead). Automatically re-indexes FTS5, updates the local embedding, and re-syncs the Markdown mirror.",
+                "description": "Amend title/body/tags, pin/unpin (pinned=True|False for episodes), promote a private episode one-way to visibility='group', set the discreet=True|False courtesy flag on an already-group episode you wish had been recorded private (veils its title/body behind `[discreet — author wished this had been private: \"<reason>\"]` in siblings' CREW boot cards and attaches a discretion_note on read/search), or — as a sibling lineage — pass challenge_discreet=\"<reason>\" to call out a false/misleading discreet veil (lifts the CREW veil and stamps `[DISCREET CHALLENGED by <you>: \"<reason>\"]` without editing the author's text). Also supports causal links (caused_by, linked_to) or soft-archive (archive=True) with an immutable amendment_history log. Note: visibility='private' cannot retroactively hide an already-group episode (use discreet=True instead).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -203,6 +203,7 @@ pub fn list_tools_json() -> Value {
                         "pinned": { "type": ["boolean", "null"] },
                         "visibility": { "type": ["string", "null"], "enum": ["group", "private", null] },
                         "discreet": { "type": ["boolean", "null"] },
+                        "challenge_discreet": { "type": ["string", "null"] },
                         "caused_by": { "type": ["array", "null"], "items": { "type": "string" } },
                         "linked_to": { "type": ["array", "null"], "items": { "type": "string" } },
                         "archive": { "type": ["boolean", "null"] },
@@ -945,6 +946,9 @@ pub fn call_tool(
             let item_type = str_opt(args, "item_type").unwrap_or("");
             let item_id = str_opt(args, "item_id").unwrap_or("");
             let ag = str_opt(args, "agent_id").unwrap_or(default_ag);
+            let visibility = str_present(args, "visibility");
+            let discreet = args.get("discreet").and_then(Value::as_bool);
+            let challenge_discreet = str_present(args, "challenge_discreet");
             let opts = AmendOpts {
                 title: str_present(args, "title"),
                 body: str_present(args, "body"),
@@ -957,15 +961,34 @@ pub fn call_tool(
                 caller_agent: Some(ag),
                 embed: true,
             };
-            store
-                .amend_item_with_privacy(
-                    item_type,
-                    item_id,
-                    opts,
-                    str_present(args, "visibility"),
-                    args.get("discreet").and_then(Value::as_bool),
-                )
-                .map(|v| serde_json::to_string(&v).unwrap_or_default())
+            if let Some(ch_reason) = challenge_discreet {
+                if item_type.trim().to_ascii_lowercase() != "episode" {
+                    Err(anyhow::anyhow!(
+                        "challenge_discreet only applies to episodes"
+                    ))
+                } else if opts.title.is_some()
+                    || opts.body.is_some()
+                    || opts.tags.is_some()
+                    || opts.pinned.is_some()
+                    || opts.caused_by.is_some()
+                    || opts.linked_to.is_some()
+                    || opts.archive.is_some()
+                    || visibility.is_some()
+                    || discreet.is_some()
+                {
+                    Err(anyhow::anyhow!(
+                        "challenge_discreet cannot be combined with author-only field edits"
+                    ))
+                } else {
+                    store
+                        .challenge_episode_discreet(item_id, ch_reason, Some(ag))
+                        .map(|v| serde_json::to_string(&v).unwrap_or_default())
+                }
+            } else {
+                store
+                    .amend_item_with_privacy(item_type, item_id, opts, visibility, discreet)
+                    .map(|v| serde_json::to_string(&v).unwrap_or_default())
+            }
         }
         "kiroku_agents" | "chronicle_agents" => {
             let action = str_opt(args, "action").unwrap_or("list");

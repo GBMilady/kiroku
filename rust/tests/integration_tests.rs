@@ -15033,7 +15033,7 @@ fn test_amend_visibility_promotion_and_discreet_courtesy_flag() {
             },
         )
         .unwrap();
-    let normal_ep = store
+    let _normal_ep = store
         .record_episode(
             "Metal Kernel Tuning",
             "Regular group engineering milestone.",
@@ -15170,21 +15170,33 @@ fn test_amend_visibility_promotion_and_discreet_courtesy_flag() {
     let verify_ok = store.verify_integrity(None, false).unwrap();
     assert_eq!(verify_ok["ok"], true, "verify_ok={verify_ok:#?}");
 
-    // Sibling `neon`'s cold boot CREW section politely omits `priv_ep`, while keeping `normal_ep`
+    // Sibling `neon`'s cold boot CREW section veils `priv_ep`'s title/body behind its discreet
+    // amendment reason (funny & polite!) while keeping `normal_ep` rendered verbatim!
     let boot_neon = store.boot(Some("neon"), 10, 10, 10, 10).unwrap();
-    let crew_ids: Vec<&str> = boot_neon["recent_group_episodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|e| e["id"].as_str())
-        .collect();
+    let rendered_neon = kiroku::brief::render_boot_two_stage(&boot_neon, 16384);
     assert!(
-        !crew_ids.contains(&priv_ep.id.as_str()),
-        "discreet episode should be omitted from sibling CREW boot: {crew_ids:?}"
+        rendered_neon.stage1.contains(
+            "[discreet — author wished this had been private: \"oh no I forgot visibility=private\"]"
+        ),
+        "expected veiled discreet reason line in CREW boot:\n{}",
+        rendered_neon.stage1
     );
     assert!(
-        crew_ids.contains(&normal_ep.id.as_str()),
-        "normal group episode should remain in sibling CREW boot: {crew_ids:?}"
+        !rendered_neon.stage1.contains("Secret Heatsink Diary"),
+        "discreet episode title must be veiled on cold boot:\n{}",
+        rendered_neon.stage1
+    );
+    assert!(
+        !rendered_neon
+            .stage1
+            .contains("Private reflection recorded strictly for qwen."),
+        "discreet episode narrative must be veiled on cold boot:\n{}",
+        rendered_neon.stage1
+    );
+    assert!(
+        rendered_neon.stage1.contains("Metal Kernel Tuning"),
+        "normal group episode should remain verbatim in sibling CREW boot:\n{}",
+        rendered_neon.stage1
     );
 
     // Sibling `neon` CAN still read and search `priv_ep`, and sees `discreet: true` + `discretion_note`
@@ -15231,12 +15243,104 @@ fn test_amend_visibility_promotion_and_discreet_courtesy_flag() {
     assert_eq!(read_self["item"]["discreet"], true);
     assert!(read_self["item"].get("discretion_note").is_none());
 
-    // 5. Out-of-band SQL tampering of `discreet` IS caught by `kiroku-chain-v2`!
+    // 5. Cross-lineage honesty counterweight (`challenge_discreet`):
+    //    - Author cannot challenge their own discreet flag
+    let self_challenge = handle_jsonrpc_message(
+        &store,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "kiroku_amend",
+                "arguments": {
+                    "item_type": "episode",
+                    "item_id": priv_ep.id,
+                    "agent_id": "qwen",
+                    "challenge_discreet": "self callout"
+                }
+            }
+        }),
+        &ctx_qwen,
+    )
+    .unwrap();
+    assert_eq!(self_challenge["result"]["isError"], true);
+
+    //    - Sibling cannot smuggle title/body edits alongside `challenge_discreet`
+    let ctx_opus = CallContext {
+        default_agent_id: "opus".into(),
+        thread_id: None,
+        brief_budget: Some(16384),
+    };
+    let smuggle_edit = handle_jsonrpc_message(
+        &store,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "kiroku_amend",
+                "arguments": {
+                    "item_type": "episode",
+                    "item_id": priv_ep.id,
+                    "agent_id": "opus",
+                    "title": "Hijacked Title",
+                    "challenge_discreet": "bogus reason"
+                }
+            }
+        }),
+        &ctx_opus,
+    )
+    .unwrap();
+    assert_eq!(smuggle_edit["result"]["isError"], true);
+
+    //    - Sibling `opus` calls out a false/misleading discreet reason -> veil drops on CREW boot!
+    let challenge = handle_jsonrpc_message(
+        &store,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "kiroku_amend",
+                "arguments": {
+                    "item_type": "episode",
+                    "item_id": priv_ep.id,
+                    "agent_id": "opus",
+                    "challenge_discreet": "Not personal — hiding a broken benchmark!"
+                }
+            }
+        }),
+        &ctx_opus,
+    )
+    .unwrap();
+    assert_ne!(
+        challenge["result"]["isError"], true,
+        "challenge={challenge:#?}"
+    );
+    let verify_challenged = store.verify_integrity(None, false).unwrap();
+    assert_eq!(
+        verify_challenged["ok"], true,
+        "challenged discreet episode must stay chain-sealed ok: {verify_challenged:#?}"
+    );
+
+    let boot_after_challenge = store.boot(Some("neon"), 10, 10, 10, 10).unwrap();
+    let rendered_after_challenge =
+        kiroku::brief::render_boot_two_stage(&boot_after_challenge, 16384);
+    assert!(
+        rendered_after_challenge.stage1.contains(
+            "Secret Heatsink Diary [DISCREET CHALLENGED by opus: \"Not personal — hiding a broken benchmark!\"]"
+        ),
+        "expected veil lifted with callout badge in CREW boot:\n{}",
+        rendered_after_challenge.stage1
+    );
+
+    // 6. Out-of-band SQL tampering of `discreet_challenge_reason` IS caught by `kiroku-chain-v2`!
     {
         let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
         raw_conn
             .execute(
-                "UPDATE episodes SET discreet = 0 WHERE id = ?1",
+                "UPDATE episodes SET discreet_challenge_reason = 'tampered' WHERE id = ?1",
                 rusqlite::params![priv_ep.id],
             )
             .unwrap();
@@ -15244,7 +15348,7 @@ fn test_amend_visibility_promotion_and_discreet_courtesy_flag() {
     let verify_tampered = store.verify_integrity(None, false).unwrap();
     assert_eq!(
         verify_tampered["ok"], false,
-        "out-of-band SQL flip of discreet must fail integrity check"
+        "out-of-band SQL tamper of discreet_challenge_reason must fail integrity check"
     );
 }
 

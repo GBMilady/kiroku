@@ -157,6 +157,62 @@ pub fn render_boot_stage2(payload: &Value, soft_budget: usize) -> String {
     })
 }
 
+fn format_crew_episode_line(
+    e: &Value,
+    snip_len: usize,
+    suffix_counts: &HashMap<String, usize>,
+) -> String {
+    let id = e["id"].as_str().unwrap_or("");
+    let cat = flat_field(short_cat(e["category"].as_str().unwrap_or("")), 24);
+    let handle = render_handle(id, suffix_counts);
+    let date = flat_field(e["local_date"].as_str().unwrap_or(""), 32);
+    let author = flat_field(e["author_agent"].as_str().unwrap_or(""), 48);
+    if e["discreet"].as_bool().unwrap_or(false) {
+        if let Some(challenger) = e["discreet_challenged_by"]
+            .as_str()
+            .map(|c| flat_field(c, 48))
+            .filter(|c| !c.is_empty())
+        {
+            let ch_reason = e["discreet_challenge_reason"]
+                .as_str()
+                .map(|r| flat_field(r, 120))
+                .filter(|r| !r.is_empty());
+            let badge = match ch_reason {
+                Some(r) => format!("[DISCREET CHALLENGED by {challenger}: \"{r}\"]"),
+                None => format!("[DISCREET CHALLENGED by {challenger}]"),
+            };
+            return format!(
+                "- {date} [{author}/{cat}] {} {badge} ({handle})",
+                flat_field(e["title"].as_str().unwrap_or(""), 160),
+            );
+        }
+        let reason = e["discreet_reason"]
+            .as_str()
+            .map(|r| flat_field(r, 120))
+            .filter(|r| !r.is_empty());
+        return match reason {
+            Some(r) => format!(
+                "- {date} [{author}/{cat}] [discreet — author wished this had been private: \"{r}\"] ({handle})"
+            ),
+            None => format!(
+                "- {date} [{author}/{cat}] [discreet — author wished this had been private] ({handle})"
+            ),
+        };
+    }
+    let sn = if snip_len > 0 {
+        format!(
+            " — {}",
+            clip_text(e["narrative"].as_str().unwrap_or(""), snip_len)
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "- {date} [{author}/{cat}] {}{sn} ({handle})",
+        flat_field(e["title"].as_str().unwrap_or(""), 160),
+    )
+}
+
 pub fn render_boot_two_stage(payload: &Value, soft_budget: usize) -> TwoStageBoot {
     let caller = flat_field(payload["caller_agent"].as_str().unwrap_or("default"), 64);
     let st = &payload["stats"];
@@ -526,22 +582,7 @@ pub fn render_boot_two_stage(payload: &Value, soft_budget: usize) -> TwoStageBoo
                 for e in rec_crew {
                     let id = e["id"].as_str().unwrap_or("");
                     shown_crew_ids.insert(id.to_string());
-                    let sn = if crew_snip > 0 {
-                        format!(
-                            " — {}",
-                            clip_text(e["narrative"].as_str().unwrap_or(""), crew_snip)
-                        )
-                    } else {
-                        String::new()
-                    };
-                    let cat = flat_field(short_cat(e["category"].as_str().unwrap_or("")), 24);
-                    let handle = render_handle(id, &suffix_counts);
-                    lines.push(format!(
-                        "- {} [{}/{cat}] {}{sn} ({handle})",
-                        flat_field(e["local_date"].as_str().unwrap_or(""), 32),
-                        flat_field(e["author_agent"].as_str().unwrap_or(""), 48),
-                        flat_field(e["title"].as_str().unwrap_or(""), 160),
-                    ));
+                    lines.push(format_crew_episode_line(e, crew_snip, &suffix_counts));
                 }
             }
         }
@@ -851,22 +892,7 @@ pub fn render_boot_two_stage(payload: &Value, soft_budget: usize) -> TwoStageBoo
             lines.push(String::new());
             lines.push("## CREW (FULL MULTI-HARNESS CONTEXT)".to_string());
             for e in rec_crew {
-                let sn = if s2_crew_snip > 0 {
-                    format!(
-                        " — {}",
-                        clip_text(e["narrative"].as_str().unwrap_or(""), s2_crew_snip)
-                    )
-                } else {
-                    String::new()
-                };
-                let cat = flat_field(short_cat(e["category"].as_str().unwrap_or("")), 24);
-                let handle = render_handle(e["id"].as_str().unwrap_or(""), &suffix_counts);
-                lines.push(format!(
-                    "- {} [{}/{cat}] {}{sn} ({handle})",
-                    flat_field(e["local_date"].as_str().unwrap_or(""), 32),
-                    flat_field(e["author_agent"].as_str().unwrap_or(""), 48),
-                    flat_field(e["title"].as_str().unwrap_or(""), 160),
-                ));
+                lines.push(format_crew_episode_line(e, s2_crew_snip, &suffix_counts));
             }
         }
 
