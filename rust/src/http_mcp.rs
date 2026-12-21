@@ -395,8 +395,10 @@ pub fn check_http_health(bind_or_url: &str) -> bool {
         .timeout_read(Duration::from_millis(800))
         .timeout_write(Duration::from_millis(400))
         .build();
-    match agent.get(&url).call() {
-        Ok(resp) if resp.status() == 200 => resp
+    let call_res =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| agent.get(&url).call()));
+    match call_res {
+        Ok(Ok(resp)) if resp.status() == 200 => resp
             .into_json::<Value>()
             .ok()
             .and_then(|v| v.get("ok").and_then(Value::as_bool))
@@ -419,8 +421,13 @@ pub fn check_http_health_authenticated(bind_or_url: &str, token: &str) -> bool {
         .timeout_read(Duration::from_millis(800))
         .timeout_write(Duration::from_millis(400))
         .build();
-    match agent.get(&url).set("Authorization", &auth_hdr).call() {
-        Ok(resp) if resp.status() == 200 => {
+    // Guard against upstream ureq 2.12.1 macOS `EINVAL` panic inside `return_to_pool()` when
+    // a fast-closing peer resets/closes the socket right after sending a short Content-Length body.
+    let call_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        agent.get(&url).set("Authorization", &auth_hdr).call()
+    }));
+    match call_res {
+        Ok(Ok(resp)) if resp.status() == 200 => {
             let status = resp.status();
             let Some(resp_mac) = resp
                 .header(RESPONSE_AUTH_HEADER)
@@ -1634,9 +1641,14 @@ pub fn forward_jsonrpc_over_http(
         builder = builder.set("Mcp-Session-Id", sid);
     }
 
-    let resp = match builder.send_bytes(&body_bytes) {
-        Ok(r) => r,
-        Err(ureq::Error::Status(code, r)) => {
+    // Guard against upstream ureq 2.12.1 macOS `EINVAL` panic inside `return_to_pool()` when
+    // a hostile/fast-closing peer drops the socket immediately after a short Content-Length body.
+    let send_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        builder.send_bytes(&body_bytes)
+    }));
+    let resp = match send_res {
+        Ok(Ok(r)) => r,
+        Ok(Err(ureq::Error::Status(code, r))) => {
             // Verify mutual server MAC BEFORE forwarding any 4xx/5xx error text to the harness
             // so an unauthenticated rogue listener cannot inject attacker-controlled error messages!
             let err_mac = r
@@ -1663,7 +1675,12 @@ pub fn forward_jsonrpc_over_http(
                 err_txt.trim()
             ));
         }
-        Err(e) => return Err(anyhow!("Remote Kiroku HTTP MCP request failed: {e}")),
+        Ok(Err(e)) => return Err(anyhow!("Remote Kiroku HTTP MCP request failed: {e}")),
+        Err(_) => {
+            return Err(anyhow!(
+                "Remote Kiroku HTTP MCP peer closed connection abruptly during response read"
+            ));
+        }
     };
 
     let status = resp.status();
