@@ -3246,37 +3246,15 @@ pub fn run_install_mcp_full(
                             discovered.join(", ")
                         ));
                     } else {
-                        let mut cmd = std::process::Command::new("hermes");
-                        if !prof_name.eq_ignore_ascii_case("default") {
-                            cmd.args(["-p", prof_name]);
-                        }
-                        cmd.args([
-                            "mcp",
-                            "add",
-                            "kiroku",
-                            "--command",
-                            &bin,
-                            "--env",
-                            &format!("KIROKU_DATA_DIR={data_dir}"),
-                            &format!("KIROKU_AGENT_ID={agent_id}"),
-                            &format!("KIROKU_BRIEF_BUDGET={budget}"),
-                            "--args",
-                            "mcp",
-                        ]);
-                        match cmd.output() {
-                            Ok(o) if o.status.success() => applied = true,
-                            Ok(o) => {
-                                let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                                apply_error = Some(if err.is_empty() {
-                                    format!("`hermes mcp add` exited with status {}", o.status)
-                                } else {
-                                    err
-                                });
-                            }
+                        let cfg_path = prof_dir.join("config.yaml");
+                        match upsert_hermes_mcp_server_yaml(
+                            &cfg_path, "kiroku", &bin, &data_dir, agent_id, budget,
+                        ) {
+                            Ok(()) => applied = true,
                             Err(e) => {
                                 apply_error = Some(format!(
-                                    "Could not invoke `hermes mcp add` ({e}); paste `yaml_snippet` into {} or run `cli_command` manually.",
-                                    prof_dir.join("config.yaml").display()
+                                    "Failed to update {}: {e}. Paste `yaml_snippet` manually or run `cli_command` manually.",
+                                    cfg_path.display()
                                 ));
                             }
                         }
@@ -3326,6 +3304,309 @@ pub fn run_install_mcp_full(
         "apply_requested": apply,
         "auto_allow_skipped": no_auto_allow,
         "harnesses": out,
+    }))
+}
+
+const HERMES_PLUGIN_YAML: &str = include_str!("../../plugins/hermes/kiroku/plugin.yaml");
+const HERMES_PLUGIN_CONFIG_SCHEMA_PY: &str =
+    include_str!("../../plugins/hermes/kiroku/config_schema.py");
+const HERMES_PLUGIN_CLIENT_PY: &str = include_str!("../../plugins/hermes/kiroku/client.py");
+const HERMES_PLUGIN_INIT_PY: &str = include_str!("../../plugins/hermes/kiroku/__init__.py");
+const HERMES_PLUGIN_README_MD: &str = include_str!("../../plugins/hermes/kiroku/README.md");
+
+fn yaml_double_quote(s: &str) -> String {
+    let escaped = s
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r");
+    format!("\"{escaped}\"")
+}
+
+/// Atomically insert or update `mcp_servers.<server_name>` inside a Hermes profile `config.yaml`
+/// while preserving all comments, formatting, and sibling `mcp_servers:` entries.
+/// (Replaces invoking interactive `hermes mcp add`, which reads EOF on non-TTY stdin and exits 0
+/// without modifying `config.yaml`!)
+pub fn upsert_hermes_mcp_server_yaml(
+    config_path: &Path,
+    server_name: &str,
+    bin: &str,
+    data_dir: &str,
+    agent_id: &str,
+    budget: usize,
+) -> Result<()> {
+    let build_entry = |indent: usize| -> Vec<String> {
+        let p1 = " ".repeat(indent);
+        let p2 = " ".repeat(indent + 2);
+        let p3 = " ".repeat(indent + 4);
+        vec![
+            format!("{p1}{server_name}:"),
+            format!("{p2}command: {}", yaml_double_quote(bin)),
+            format!("{p2}args:"),
+            format!("{p3}- \"mcp\""),
+            format!("{p2}env:"),
+            format!("{p3}KIROKU_DATA_DIR: {}", yaml_double_quote(data_dir)),
+            format!("{p3}KIROKU_AGENT_ID: {}", yaml_double_quote(agent_id)),
+            format!("{p3}KIROKU_BRIEF_BUDGET: \"{}\"", budget),
+            format!("{p2}enabled: true"),
+        ]
+    };
+
+    if let Some(parent) = config_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let existing = if config_path.is_file() {
+        fs::read_to_string(config_path)?
+    } else {
+        String::new()
+    };
+
+    let updated = if existing.trim().is_empty() {
+        let mut out = vec!["mcp_servers:".to_string()];
+        out.extend(build_entry(2));
+        out.join("\n") + "\n"
+    } else {
+        let mut lines: Vec<String> = existing.lines().map(str::to_string).collect();
+        // Find active top-level `mcp_servers:` key at column 0 (ignoring commented `# mcp_servers:`)
+        let section_idx = lines.iter().position(|line| {
+            if let Some(rest) = line.strip_prefix("mcp_servers:") {
+                let code = rest.split('#').next().unwrap_or("").trim();
+                code.is_empty() || code == "{}" || code == "null" || code == "~"
+            } else {
+                false
+            }
+        });
+
+        if let Some(sec_start) = section_idx {
+            lines[sec_start] = "mcp_servers:".to_string();
+
+            let mut sec_end = lines.len();
+            for (idx, line) in lines.iter().enumerate().skip(sec_start + 1) {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                let indent = line.len() - line.trim_start_matches(' ').len();
+                if indent == 0 {
+                    sec_end = idx;
+                    break;
+                }
+            }
+
+            let mut child_indent: Option<usize> = None;
+            let mut existing_entry: Option<(usize, usize)> = None;
+            let mut last_content_line = sec_start;
+
+            let mut idx = sec_start + 1;
+            while idx < sec_end {
+                let line = &lines[idx];
+                let trimmed = line.trim();
+                if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                    last_content_line = idx;
+                    let indent = line.len() - line.trim_start_matches(' ').len();
+                    let ci = *child_indent.get_or_insert(indent.max(2));
+                    if indent == ci {
+                        let key_prefix = format!("{server_name}:");
+                        if trimmed == key_prefix || trimmed.starts_with(&format!("{key_prefix} ")) {
+                            let mut entry_end = idx + 1;
+                            while entry_end < sec_end {
+                                let sub = &lines[entry_end];
+                                let sub_trim = sub.trim();
+                                if sub_trim.is_empty() || sub_trim.starts_with('#') {
+                                    entry_end += 1;
+                                    continue;
+                                }
+                                let sub_indent = sub.len() - sub.trim_start_matches(' ').len();
+                                if sub_indent <= ci {
+                                    break;
+                                }
+                                entry_end += 1;
+                            }
+                            existing_entry = Some((idx, entry_end));
+                            break;
+                        }
+                    }
+                }
+                idx += 1;
+            }
+
+            let indent = child_indent.unwrap_or(2);
+            let entry = build_entry(indent);
+            if let Some((start, end)) = existing_entry {
+                lines.splice(start..end, entry);
+            } else {
+                let insert_at = last_content_line + 1;
+                lines.splice(insert_at..insert_at, entry);
+            }
+            lines.join("\n") + "\n"
+        } else {
+            let mut out = existing;
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str("\nmcp_servers:\n");
+            out.push_str(&build_entry(2).join("\n"));
+            out.push('\n');
+            out
+        }
+    };
+
+    let tmp_path =
+        config_path.with_file_name(format!(".config.yaml.kiroku.tmp.{}", std::process::id()));
+    fs::write(&tmp_path, updated)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp_path, config_path)?;
+    Ok(())
+}
+
+/// Install Kiroku's native zero-dependency Hermes Agent `MemoryProvider` plugin so **Kiroku (記録)**
+/// appears in Hermes Desktop's `Agents > <profile> > Memory & Context > Memory provider` dropdown.
+pub fn run_install_hermes_plugin(
+    config: &ChronicleConfig,
+    profile: Option<&str>,
+    all_profiles: bool,
+    agent_id_override: Option<&str>,
+    budget_override: Option<usize>,
+    apply: bool,
+) -> Result<Value> {
+    let bin = env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "kiroku".to_string());
+    let data_dir = config.data_dir.to_string_lossy().to_string();
+    let discovered = discover_hermes_profiles(&config.hermes_home);
+    let split_use = discovered.len() > 1;
+    let explicit_prof = profile.map(str::trim).filter(|s| !s.is_empty());
+
+    let targets: Vec<String> = if all_profiles {
+        if discovered.is_empty() {
+            vec!["default".to_string()]
+        } else {
+            discovered.clone()
+        }
+    } else {
+        vec![explicit_prof.unwrap_or("default").to_string()]
+    };
+
+    if apply && split_use && explicit_prof.is_none() && !all_profiles {
+        return Ok(json!({
+            "applied": false,
+            "requires_explicit_profile": true,
+            "discovered_profiles": discovered,
+            "apply_error": format!(
+                "Refused to auto-install Hermes plugin because {} profiles exist ({}). Pass `--profile default`, `--profile <name>`, or `--all-profiles` explicitly so unrelated personas are never modified.",
+                discovered.len(),
+                discovered.join(", ")
+            ),
+        }));
+    }
+
+    let mut installed = Vec::new();
+    for prof_name in &targets {
+        let prof_dir = config.hermes_profile_dir(prof_name).ok_or_else(|| {
+            anyhow!("Invalid Hermes profile name {prof_name:?} (must not contain path separators or '..')")
+        })?;
+        let insp = inspect_hermes_profile(prof_name, &prof_dir, budget_override);
+        let budget = insp.recommended_brief_budget;
+        let effective_agent = agent_id_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if prof_name.eq_ignore_ascii_case("default") {
+                    config.default_agent_id.clone()
+                } else {
+                    prof_name.to_lowercase()
+                }
+            });
+
+        let plugin_dir = prof_dir.join("plugins").join("kiroku");
+        let cfg_path = prof_dir.join("kiroku").join("config.json");
+
+        if apply {
+            fs::create_dir_all(&plugin_dir)?;
+            for (fname, content) in [
+                ("plugin.yaml", HERMES_PLUGIN_YAML),
+                ("config_schema.py", HERMES_PLUGIN_CONFIG_SCHEMA_PY),
+                ("client.py", HERMES_PLUGIN_CLIENT_PY),
+                ("__init__.py", HERMES_PLUGIN_INIT_PY),
+                ("README.md", HERMES_PLUGIN_README_MD),
+            ] {
+                fs::write(plugin_dir.join(fname), content)?;
+            }
+
+            if let Some(parent) = cfg_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut cfg_obj = if cfg_path.is_file() {
+                fs::read_to_string(&cfg_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default()
+            } else {
+                serde_json::Map::new()
+            };
+            cfg_obj
+                .entry("agent_id".to_string())
+                .or_insert_with(|| json!(effective_agent));
+            if agent_id_override.is_some() {
+                cfg_obj.insert("agent_id".to_string(), json!(effective_agent));
+            }
+            cfg_obj.insert("data_dir".to_string(), json!(data_dir));
+            cfg_obj.insert("kiroku_bin".to_string(), json!(bin));
+            cfg_obj
+                .entry("transport".to_string())
+                .or_insert_with(|| json!("auto"));
+            if budget_override.is_some() || !cfg_obj.contains_key("brief_budget") {
+                cfg_obj.insert("brief_budget".to_string(), json!(budget));
+            }
+            cfg_obj
+                .entry("default_visibility".to_string())
+                .or_insert_with(|| json!("group"));
+            cfg_obj
+                .entry("prefetch_enabled".to_string())
+                .or_insert_with(|| json!(true));
+            cfg_obj
+                .entry("prefetch_limit".to_string())
+                .or_insert_with(|| json!(5));
+
+            let tmp_cfg =
+                cfg_path.with_file_name(format!(".config.json.tmp.{}", std::process::id()));
+            fs::write(
+                &tmp_cfg,
+                serde_json::to_string_pretty(&Value::Object(cfg_obj))? + "\n",
+            )?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&tmp_cfg, fs::Permissions::from_mode(0o600));
+            }
+            fs::rename(&tmp_cfg, &cfg_path)?;
+        }
+
+        installed.push(json!({
+            "profile": prof_name,
+            "profile_dir": prof_dir.to_string_lossy(),
+            "plugin_dir": plugin_dir.to_string_lossy(),
+            "config_path": cfg_path.to_string_lossy(),
+            "agent_id": effective_agent,
+            "brief_budget": budget,
+            "applied": apply,
+        }));
+    }
+
+    Ok(json!({
+        "applied": apply,
+        "requires_explicit_profile": false,
+        "apply_error": Value::Null,
+        "discovered_profiles": discovered,
+        "profiles": installed,
+        "next_step": "Open Hermes Desktop -> Agents -> <profile> -> Memory & Context -> Memory provider and select 'Kiroku (記録)' (or set `memory: { provider: kiroku }` in config.yaml).",
     }))
 }
 

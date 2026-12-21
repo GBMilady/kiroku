@@ -24,8 +24,8 @@ use kiroku::http_mcp::{
 use kiroku::setup::{
     InitOptions, check_for_updates, emit_docker_sleep_host_helper, run_alias_list,
     run_alias_remove, run_alias_set, run_backfill_prepare_with_options, run_doctor,
-    run_hardware_probe, run_init_full, run_install_mcp_full, run_install_mcp_http_with_options,
-    run_set_default_agent, run_sleep_consolidation,
+    run_hardware_probe, run_init_full, run_install_hermes_plugin, run_install_mcp_full,
+    run_install_mcp_http_with_options, run_set_default_agent, run_sleep_consolidation,
 };
 use kiroku::storage::{ChronicleStore, SearchOpts, VALID_SCOPES};
 
@@ -161,6 +161,25 @@ enum Commands {
         /// When `--apply` is set, skip adding wildcard `kiroku` auto-allow rules to harness permission files
         #[arg(long)]
         no_auto_allow: bool,
+    },
+
+    /// Install Kiroku's native Hermes Agent `MemoryProvider` plugin (appears in Hermes Desktop's Memory provider dropdown)
+    InstallHermesPlugin {
+        /// Optional named Hermes profile (`default` or a profile under `<HERMES_HOME>/profiles/<name>`)
+        #[arg(long)]
+        profile: Option<String>,
+        /// Install the plugin into every discovered Hermes profile
+        #[arg(long)]
+        all_profiles: bool,
+        /// Agent identity to store in `<profile>/kiroku/config.json` (defaults to profile name)
+        #[arg(long)]
+        agent_id: Option<String>,
+        /// Optional explicit `brief_budget` override in bytes (2048..49152; overrides auto-sizing)
+        #[arg(long)]
+        budget: Option<usize>,
+        /// Write plugin files and seed `<profile>/kiroku/config.json` on disk (without activating `memory.provider`)
+        #[arg(long)]
+        apply: bool,
     },
 
     /// Print or rotate the `0600` Bearer authentication token for `kiroku daemon --http`
@@ -550,6 +569,23 @@ fn main() -> Result<()> {
                     no_auto_allow,
                 )?
             };
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::InstallHermesPlugin {
+            profile,
+            all_profiles,
+            agent_id,
+            budget,
+            apply,
+        } => {
+            let res = run_install_hermes_plugin(
+                &cfg,
+                profile.as_deref(),
+                all_profiles,
+                agent_id.as_deref(),
+                budget,
+                apply,
+            )?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
         Commands::HttpToken { rotate } => {

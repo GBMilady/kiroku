@@ -14789,3 +14789,146 @@ fn test_cross_platform_linux_windows_topology_cgroup_and_worker_layout() {
     assert_eq!(cfg_t.embedding_sessions, Some(1));
     assert_eq!(cfg_t.embedding_intra_threads, Some(6));
 }
+
+#[test]
+fn test_hermes_install_mcp_apply_upserts_existing_mcp_servers_and_plugin_install() {
+    let td = tempfile::TempDir::new().unwrap();
+    let data_dir = td.path().join("kiroku_data");
+    let hermes_home = td.path().join("hermes");
+    let leona_dir = hermes_home.join("profiles").join("leona");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&hermes_home).unwrap();
+    fs::create_dir_all(&leona_dir).unwrap();
+    fs::write(hermes_home.join("config.yaml"), "model: claude-opus-5-5\n").unwrap();
+
+    // Exact reproduction of the `leona` profile bug:
+    // commented `# mcp_servers:` earlier in file + active `mcp_servers:` with a sibling server.
+    let leona_cfg_path = leona_dir.join("config.yaml");
+    let initial_yaml = "\
+model: gpt-5
+# mcp_servers:
+#   example:
+#     command: npx
+webapp:
+  enabled: true
+mcp_servers:
+  graphiti-memory:
+    url: http://127.0.0.1:7688/mcp
+    enabled: false
+";
+    fs::write(&leona_cfg_path, initial_yaml).unwrap();
+
+    let mut cfg = ChronicleConfig::for_test(data_dir.clone());
+    cfg.hermes_home = hermes_home.clone();
+
+    // 1. Regression test: `install-mcp --harness hermes --profile leona --apply` MUST actually write kiroku into config.yaml!
+    let res = kiroku::setup::run_install_mcp_full(
+        &cfg,
+        "hermes",
+        "leona",
+        true,
+        Some("leona"),
+        Some(24576),
+        false,
+    )
+    .unwrap();
+    let h = &res["harnesses"]["hermes"];
+    assert_eq!(h["applied"], true);
+    assert!(h["apply_error"].is_null());
+
+    let after = fs::read_to_string(&leona_cfg_path).unwrap();
+    assert!(
+        after.contains("# mcp_servers:"),
+        "comments must be preserved"
+    );
+    assert!(
+        after
+            .contains("  graphiti-memory:\n    url: http://127.0.0.1:7688/mcp\n    enabled: false"),
+        "existing sibling MCP server must be preserved intact: {after}"
+    );
+    assert!(
+        after.contains("  kiroku:\n"),
+        "kiroku entry must be inserted: {after}"
+    );
+    assert!(after.contains("KIROKU_AGENT_ID: \"leona\""), "{after}");
+    assert!(after.contains("KIROKU_BRIEF_BUDGET: \"24576\""), "{after}");
+    assert_eq!(after.matches("  kiroku:").count(), 1);
+
+    // 2. Idempotent re-run updates existing `kiroku:` block in place without duplicating it
+    let res2 = kiroku::setup::run_install_mcp_full(
+        &cfg,
+        "hermes",
+        "leona",
+        true,
+        Some("leona"),
+        Some(32768),
+        false,
+    )
+    .unwrap();
+    assert_eq!(res2["harnesses"]["hermes"]["applied"], true);
+    let after2 = fs::read_to_string(&leona_cfg_path).unwrap();
+    assert_eq!(
+        after2.matches("  kiroku:").count(),
+        1,
+        "must not duplicate kiroku entry: {after2}"
+    );
+    assert!(
+        after2.contains("KIROKU_BRIEF_BUDGET: \"32768\""),
+        "{after2}"
+    );
+    assert!(after2.contains("  graphiti-memory:"), "{after2}");
+
+    // 3. Also handles `mcp_servers: {}` cleanly
+    let empty_map_path = td.path().join("empty_map.yaml");
+    fs::write(&empty_map_path, "model: x\nmcp_servers: {}\nother: 1\n").unwrap();
+    kiroku::setup::upsert_hermes_mcp_server_yaml(
+        &empty_map_path,
+        "kiroku",
+        "/usr/local/bin/kiroku",
+        "/tmp/k",
+        "neon",
+        16384,
+    )
+    .unwrap();
+    let after_empty = fs::read_to_string(&empty_map_path).unwrap();
+    assert!(
+        after_empty.contains("mcp_servers:\n  kiroku:\n"),
+        "{after_empty}"
+    );
+    assert!(after_empty.contains("\nother: 1\n"), "{after_empty}");
+
+    // 4. Native Hermes MemoryProvider plugin installer: split-use guard refuses ambiguous apply
+    let guard =
+        kiroku::setup::run_install_hermes_plugin(&cfg, None, false, None, None, true).unwrap();
+    assert_eq!(guard["applied"], false);
+    assert_eq!(guard["requires_explicit_profile"], true);
+
+    // 5. Explicit profile installs all plugin files + seeds `<profile>/kiroku/config.json`
+    let inst = kiroku::setup::run_install_hermes_plugin(
+        &cfg,
+        Some("leona"),
+        false,
+        None,
+        Some(24576),
+        true,
+    )
+    .unwrap();
+    assert_eq!(inst["applied"], true);
+    let pdir = leona_dir.join("plugins").join("kiroku");
+    for fname in [
+        "plugin.yaml",
+        "config_schema.py",
+        "client.py",
+        "__init__.py",
+        "README.md",
+    ] {
+        assert!(pdir.join(fname).is_file(), "missing plugin file {fname}");
+    }
+    let seeded: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(leona_dir.join("kiroku").join("config.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(seeded["agent_id"], "leona");
+    assert_eq!(seeded["brief_budget"], 24576);
+    assert_eq!(seeded["data_dir"], data_dir.to_string_lossy().as_ref());
+}

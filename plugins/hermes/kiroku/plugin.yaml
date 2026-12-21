@@ -1,0 +1,4 @@
+name: kiroku
+version: 1.0.0
+description: "Kiroku (記録) — local-first, multi-lineage 3-tier autobiographical memory with hybrid FTS5 + ONNX semantic search, bi-temporal facts, causal links, and epistemic integrity."
+requires_env: []
