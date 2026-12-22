@@ -1,10 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use kiroku_desktop_data::{
-    AgentIdentity, CausalGraph, ChapterDetail, ConfigSaveRequest, ConfigSaveResult, CoreSectionRow,
-    DesktopStore, EmbedderCatalogSnapshot, EmbedderDownloadResult, EpisodeRow, FactRow, HubNode,
-    ItemEvidenceDetails, OpsSnapshot, OverviewStats, RawTurnRow, RedactedConfigSnapshot,
-    RigorSnapshot, SpotlightResponse,
+    AgentIdentity, BackfillDiscoverSnapshot, BackfillRunRequest, BackfillRunResult, CausalGraph,
+    ChainVerifyResult, ChapterDetail, CliActionResult, ConfigSaveRequest, ConfigSaveResult,
+    CoreSectionRow, DesktopStore, EmbedderCatalogSnapshot, EmbedderDownloadResult, EpisodeRow,
+    FactRow, HubNode, InitRequest, InitResult, ItemEvidenceDetails, OpsSnapshot, OverviewStats,
+    RawTurnRow, RedactedConfigSnapshot, RigorSnapshot, SetupStatusSnapshot, SpotlightResponse,
 };
 use tauri::State;
 
@@ -170,6 +171,72 @@ fn save_config_patch(
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command(async)]
+fn get_setup_status(state: State<'_, AppState>) -> Result<SetupStatusSnapshot, String> {
+    state.store.setup_status().map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn run_kiroku_init(state: State<'_, AppState>, req: InitRequest) -> Result<InitResult, String> {
+    state.store.run_kiroku_init(&req).map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn apply_harness_mcp(
+    state: State<'_, AppState>,
+    harness: String,
+    agent_id: String,
+    budget: i64,
+) -> Result<CliActionResult, String> {
+    state
+        .store
+        .apply_harness_mcp(&harness, &agent_id, budget)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn run_sync_harnesses(
+    state: State<'_, AppState>,
+    init_markers: bool,
+) -> Result<CliActionResult, String> {
+    state
+        .store
+        .run_sync_harnesses(init_markers)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn discover_backfill(state: State<'_, AppState>) -> Result<BackfillDiscoverSnapshot, String> {
+    state.store.discover_backfill().map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn run_backfill_prepare(
+    state: State<'_, AppState>,
+    req: BackfillRunRequest,
+) -> Result<BackfillRunResult, String> {
+    state
+        .store
+        .run_backfill_prepare(&req)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn run_chain_verify(
+    state: State<'_, AppState>,
+    skip_raw: bool,
+) -> Result<ChainVerifyResult, String> {
+    state
+        .store
+        .run_chain_verify(skip_raw)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn run_backup_now(state: State<'_, AppState>) -> Result<CliActionResult, String> {
+    state.store.run_backup_now().map_err(|e| e.to_string())
+}
+
 #[derive(serde::Serialize)]
 struct BuildInfo {
     title: &'static str,
@@ -208,6 +275,14 @@ fn main() {
             get_embedder_catalog,
             download_embedder_model,
             save_config_patch,
+            get_setup_status,
+            run_kiroku_init,
+            apply_harness_mcp,
+            run_sync_harnesses,
+            discover_backfill,
+            run_backfill_prepare,
+            run_chain_verify,
+            run_backup_now,
             get_build_label,
         ])
         .run(tauri::generate_context!())

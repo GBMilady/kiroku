@@ -144,8 +144,11 @@
           <div class="hud-corner bl"></div><div class="hud-corner br"></div>
           <span class="pane-title">CHRONICLE UNAVAILABLE</span>
           <div class="fault-msg" id="fault-msg"></div>
-          <div class="mono-dim">Set KIROKU_DESKTOP_DB to point Desktop at another chronicle.db, then relaunch.</div>
-          <button class="inv-btn" id="btn-fault-retry" type="button">RETRY</button>
+          <div class="mono-dim">Initialize a new store with Setup, or set KIROKU_DESKTOP_DB to point at an existing chronicle.db.</div>
+          <div class="reader-actions">
+            <button class="inv-btn" id="btn-fault-setup" type="button">FIRST-TIME SETUP →</button>
+            <button class="mini-btn" id="btn-fault-retry" type="button">RETRY</button>
+          </div>
         </div>
       </div>
 
@@ -300,12 +303,16 @@
           <div class="pane pane-left">
             <div class="pane-head">
               <span class="pane-title">KIROKU-CHAIN-V2 CRYPTOGRAPHIC SEAL HEADS</span>
-              <span class="mono-bright" id="ops-schema">SCHEMA v--</span>
+              <div class="reader-actions">
+                <span class="mono-bright" id="ops-schema">SCHEMA v--</span>
+                <button class="mini-btn" id="btn-verify-chain" type="button">VERIFY CHAIN</button>
+              </div>
             </div>
             <div class="ops-table" id="integrity-table"></div>
 
             <div class="pane-head">
               <span class="pane-title">DAEMON &amp; REFLECTION TELEMETRY</span>
+              <button class="mini-btn" id="btn-ops-backup" type="button">RUN BACKUP</button>
             </div>
             <div class="telemetry-box" id="telemetry-box"></div>
           </div>
@@ -313,7 +320,10 @@
           <div class="pane pane-right">
             <div class="pane-head">
               <span class="pane-title">MCP HARNESS WIRING</span>
-              <button class="mini-btn" id="btn-cli-path" type="button" disabled title="Needs the Desktop write channel">INSTALL CLI TO PATH</button>
+              <div class="reader-actions">
+                <button class="mini-btn" id="btn-sync-harnesses" type="button">SYNC SKILLS</button>
+                <button class="mini-btn accent" id="btn-open-setup" type="button">SETUP &amp; BACKFILL</button>
+              </div>
             </div>
             <div class="wizard-bar">
               <div class="wizard-ctrl">
@@ -330,8 +340,9 @@
               <span class="pane-title">GENERATED CONFIG</span>
               <span class="mono-bright" id="wiz-preview-target"></span>
               <div class="reader-actions">
-                <button class="mini-btn" id="btn-copy-cmd" type="button">COPY COMMAND</button>
-                <button class="mini-btn" id="btn-copy-cfg" type="button">COPY CONFIG</button>
+                <button class="mini-btn accent" id="btn-apply-mcp" type="button">APPLY MCP</button>
+                <button class="mini-btn" id="btn-copy-cmd" type="button">COPY CMD</button>
+                <button class="mini-btn" id="btn-copy-cfg" type="button">COPY CFG</button>
               </div>
             </div>
             <pre class="code-preview" id="wiz-code-preview"></pre>
@@ -452,9 +463,31 @@
     </div>
     <div class="tray-grid" id="tray-grid"></div>
     <div class="tray-actions">
-      <button class="mini-btn full-w" id="tray-act-seals" type="button">◈ VIEW SEAL HEADS</button>
-      <button class="mini-btn full-w" type="button" disabled title="Needs a daemon control channel">↻ RUN BACKUP NOW</button>
-      <button class="mini-btn full-w" type="button" disabled title="Needs a daemon control channel">⏸ PAUSE WATCHER</button>
+      <button class="mini-btn full-w" id="tray-act-verify" type="button">◈ VERIFY INTEGRITY CHAIN</button>
+      <button class="mini-btn full-w" id="tray-act-backup" type="button">↻ RUN BACKUP NOW</button>
+      <button class="mini-btn full-w" id="tray-act-setup" type="button">✦ SETUP &amp; BACKFILL WIZARD</button>
+    </div>
+  </div>
+
+  <!-- FIRST-TIME SETUP & HISTORICAL BACKPROPAGATION WIZARD -->
+  <div class="modal-backdrop hidden" id="setup-backdrop">
+    <div class="setup-modal hud-frame" role="dialog" aria-modal="true" aria-label="Setup and backfill wizard">
+      <div class="hud-corner tl"></div><div class="hud-corner tr"></div>
+      <div class="hud-corner bl"></div><div class="hud-corner br"></div>
+      <div class="setup-head">
+        <span class="pane-title">KIROKU SETUP &amp; BACKPROPAGATION</span>
+        <div class="setup-steps" id="setup-steps" role="tablist">
+          <button class="setup-step active" data-step="init" type="button"><span class="tab-num">01</span> INITIALIZE</button>
+          <button class="setup-step" data-step="harnesses" type="button"><span class="tab-num">02</span> HARNESSES</button>
+          <button class="setup-step" data-step="backfill" type="button"><span class="tab-num">03</span> BACKFILL</button>
+        </div>
+        <button class="mini-btn" id="btn-setup-close" type="button">ESC</button>
+      </div>
+      <div class="setup-body" id="setup-body"></div>
+      <div class="setup-foot">
+        <span class="mono-dim" id="setup-foot-status"></span>
+        <div class="reader-actions" id="setup-foot-actions"></div>
+      </div>
     </div>
   </div>
 

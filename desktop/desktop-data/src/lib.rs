@@ -396,6 +396,101 @@ pub struct BackupDestPreview {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackfillPromptItem {
+    pub lineage: String,
+    pub prompt_path: String,
+    pub digest_path: Option<String>,
+    pub prompt_text: String,
+    pub turns: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetupStatusSnapshot {
+    pub db_exists: bool,
+    pub config_exists: bool,
+    pub data_dir: String,
+    pub kiroku_bin: Option<String>,
+    pub os_username: Option<String>,
+    pub episodes: i64,
+    pub raw_turns: i64,
+    pub needs_onboarding: bool,
+    pub existing_prompts: Vec<BackfillPromptItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InitRequest {
+    pub agent_id: String,
+    pub embed_model: String,
+    pub user_aliases: Vec<String>,
+    pub timezone: Option<String>,
+    pub watcher_enabled: bool,
+    pub watcher_interval_secs: i64,
+    pub force_config: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InitResult {
+    pub initialized: bool,
+    pub data_dir: String,
+    pub config_path: String,
+    pub embed_model: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredModelRow {
+    pub model_name: String,
+    pub resolved_lineage: String,
+    pub is_fallback: bool,
+    pub sessions: usize,
+    pub turns: usize,
+    pub workspaces: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackfillDiscoverSnapshot {
+    pub total_turns: usize,
+    pub sleep_excluded: usize,
+    pub default_agent_id: String,
+    pub harnesses: Vec<(String, usize)>,
+    pub by_agent: Vec<(String, usize)>,
+    pub models_discovered: Vec<DiscoveredModelRow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackfillRunRequest {
+    pub mode: String,
+    pub target_agent: Option<String>,
+    pub embed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackfillRunResult {
+    pub mode: String,
+    pub total_turns_extracted: usize,
+    pub indexed_new: usize,
+    pub prompts: Vec<BackfillPromptItem>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CliActionResult {
+    pub ok: bool,
+    pub summary: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChainVerifyResult {
+    pub ok: bool,
+    pub skip_raw: bool,
+    pub scopes_verified: usize,
+    pub anomaly_count: usize,
+    pub anomalies: Vec<String>,
+    pub checked_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfigChange {
     pub section: String,
     pub key: String,
@@ -2906,6 +3001,561 @@ impl DesktopStore {
             warning,
         })
     }
+
+    /// Read-only onboarding & backfill readiness snapshot (works even before `chronicle.db` exists).
+    pub fn setup_status(&self) -> Result<SetupStatusSnapshot> {
+        let data_dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+        let db_exists = self.path.is_file();
+        let config_exists = data_dir.join("config.toml").is_file();
+        let kiroku_bin = locate_kiroku_binary(data_dir).map(|p| p.to_string_lossy().into_owned());
+        let os_username = std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let (episodes, raw_turns) = if db_exists {
+            match self.conn() {
+                Ok(conn) => {
+                    let ep: i64 = conn
+                        .query_row("SELECT count(*) FROM episodes WHERE archived=0", [], |r| {
+                            r.get(0)
+                        })
+                        .unwrap_or(0);
+                    let raw: i64 = conn
+                        .query_row("SELECT count(*) FROM raw_index", [], |r| r.get(0))
+                        .unwrap_or(0);
+                    (ep, raw)
+                }
+                Err(_) => (0, 0),
+            }
+        } else {
+            (0, 0)
+        };
+
+        let existing_prompts = load_existing_backfill_prompts(data_dir);
+        let needs_onboarding = !db_exists || !config_exists;
+        Ok(SetupStatusSnapshot {
+            db_exists,
+            config_exists,
+            data_dir: data_dir.display().to_string(),
+            kiroku_bin,
+            os_username,
+            episodes,
+            raw_turns,
+            needs_onboarding,
+            existing_prompts,
+        })
+    }
+
+    /// Bootstrap Kiroku via `kiroku init` with allowlisted embed model & options.
+    pub fn run_kiroku_init(&self, req: &InitRequest) -> Result<InitResult> {
+        let data_dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+        let bin = require_kiroku_binary(data_dir)?;
+
+        let agent = req.agent_id.trim();
+        if !is_safe_slug(agent) {
+            anyhow::bail!("invalid default lineage id {agent:?}");
+        }
+        let embed_preset = req.embed_model.trim().to_ascii_lowercase();
+        if !matches!(
+            embed_preset.as_str(),
+            "balanced" | "fast" | "multilingual" | "heavy" | "http" | "none"
+        ) {
+            anyhow::bail!("unsupported embed model preset {embed_preset:?}");
+        }
+        let interval = req.watcher_interval_secs.clamp(10, 3600);
+
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.arg("--data-dir")
+            .arg(data_dir)
+            .arg("init")
+            .args(["--agent", agent])
+            .args(["--embed-model", &embed_preset])
+            .args(["--watcher-interval", &interval.to_string()]);
+        if !req.watcher_enabled {
+            cmd.arg("--no-watcher");
+        }
+        if req.force_config {
+            cmd.arg("--force-config");
+        }
+        let aliases: Vec<String> = req
+            .user_aliases
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !aliases.is_empty() {
+            cmd.args(["--user-aliases", &aliases.join(",")]);
+        }
+
+        let out = cmd
+            .output()
+            .with_context(|| format!("failed to launch {}", bin.display()))?;
+        if !out.status.success() {
+            anyhow::bail!("kiroku init failed: {}", cli_error_detail(&out));
+        }
+
+        // Apply optional explicit timezone override cleanly via toml_edit.
+        if let Some(tz) = req
+            .timezone
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Ok(snap) = self.read_config_redacted()
+            && snap.config_error.is_none()
+            && snap.timezone != tz
+        {
+            let _ = self.save_config_patch(&ConfigSaveRequest {
+                expected_sha256: snap.config_sha256,
+                changes: vec![ConfigChange {
+                    section: "defaults".into(),
+                    key: "timezone".into(),
+                    value: Some(serde_json::json!(tz)),
+                }],
+                sleep_agents: None,
+                reload_daemon: false,
+            });
+        }
+
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        let embed_model = parsed
+            .get("embed_model")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&embed_preset)
+            .to_string();
+        let config_path = parsed
+            .get("config_toml")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| data_dir.join("config.toml").display().to_string());
+
+        Ok(InitResult {
+            initialized: true,
+            data_dir: data_dir.display().to_string(),
+            config_path,
+            embed_model: embed_model.clone(),
+            summary: format!("Kiroku initialized ({embed_model})"),
+        })
+    }
+
+    /// Wire MCP config & auto-allow rules for a specific harness (or `all`) via `kiroku install-mcp --apply`.
+    pub fn apply_harness_mcp(
+        &self,
+        harness: &str,
+        agent_id: &str,
+        budget: i64,
+    ) -> Result<CliActionResult> {
+        let data_dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+        let bin = require_kiroku_binary(data_dir)?;
+        let harness_lc = harness.trim().to_ascii_lowercase();
+        let h_norm = match harness_lc.as_str() {
+            "agy" => "antigravity",
+            other => other,
+        };
+        if !matches!(
+            h_norm,
+            "all"
+                | "claude"
+                | "codex"
+                | "cursor"
+                | "opencode"
+                | "grok"
+                | "antigravity"
+                | "gemini"
+                | "omp"
+                | "pi"
+                | "hermes"
+        ) {
+            anyhow::bail!("unsupported harness {harness:?}");
+        }
+        let ag = agent_id.trim();
+        if !is_safe_slug(ag) {
+            anyhow::bail!("invalid agent_id {agent_id:?}");
+        }
+        let budget_clamped = budget.clamp(2048, 49_152);
+        let out = std::process::Command::new(&bin)
+            .arg("--data-dir")
+            .arg(data_dir)
+            .args([
+                "install-mcp",
+                "--harness",
+                h_norm,
+                "--agent-id",
+                ag,
+                "--budget",
+                &budget_clamped.to_string(),
+                "--apply",
+            ])
+            .output()
+            .with_context(|| format!("failed to launch {}", bin.display()))?;
+        if !out.status.success() {
+            anyhow::bail!("install-mcp failed: {}", cli_error_detail(&out));
+        }
+        let detail = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Ok(CliActionResult {
+            ok: true,
+            summary: format!("Wired MCP for {h_norm} (agent={ag})"),
+            detail: (!detail.is_empty()).then_some(detail),
+        })
+    }
+
+    /// Sync embedded `SKILL.md`, Hermes `MemoryProvider`, and fenced protocol blocks across harnesses.
+    pub fn run_sync_harnesses(&self, init_markers: bool) -> Result<CliActionResult> {
+        let data_dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+        let bin = require_kiroku_binary(data_dir)?;
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.arg("--data-dir")
+            .arg(data_dir)
+            .args(["sync-harnesses", "--apply"]);
+        if init_markers {
+            cmd.arg("--init-markers");
+        }
+        let out = cmd
+            .output()
+            .with_context(|| format!("failed to launch {}", bin.display()))?;
+        if !out.status.success() {
+            anyhow::bail!("sync-harnesses failed: {}", cli_error_detail(&out));
+        }
+        let detail = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Ok(CliActionResult {
+            ok: true,
+            summary: "Synced Kiroku skills, Hermes plugin & protocol blocks".to_string(),
+            detail: (!detail.is_empty()).then_some(detail),
+        })
+    }
+
+    /// Read-only pre-flight transcript discovery across all configured harnesses (`backfill-prepare --discover`).
+    pub fn discover_backfill(&self) -> Result<BackfillDiscoverSnapshot> {
+        let data_dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+        let bin = require_kiroku_binary(data_dir)?;
+        let out = std::process::Command::new(&bin)
+            .arg("--data-dir")
+            .arg(data_dir)
+            .args(["backfill-prepare", "--discover"])
+            .output()
+            .with_context(|| format!("failed to launch {}", bin.display()))?;
+        if !out.status.success() {
+            anyhow::bail!("backfill discovery failed: {}", cli_error_detail(&out));
+        }
+        let val: serde_json::Value =
+            serde_json::from_slice(&out.stdout).context("invalid JSON from backfill-prepare")?;
+        let mut harnesses: Vec<(String, usize)> = val
+            .get("harnesses")
+            .and_then(|v| v.as_object())
+            .map(|obj| {
+                obj.iter()
+                    .filter(|(k, _)| k.as_str() != "total" && k.as_str() != "sleep_excluded")
+                    .filter_map(|(k, v)| v.as_u64().map(|n| (k.clone(), n as usize)))
+                    .filter(|(_, n)| *n > 0)
+                    .collect()
+            })
+            .unwrap_or_default();
+        harnesses.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut by_agent: Vec<(String, usize)> = val
+            .get("by_agent")
+            .and_then(|v| v.as_object())
+            .map(|obj| {
+                obj.iter()
+                    .filter_map(|(k, v)| v.as_u64().map(|n| (k.clone(), n as usize)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        by_agent.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let models_discovered: Vec<DiscoveredModelRow> = val
+            .get("models_discovered")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|m| DiscoveredModelRow {
+                        model_name: m
+                            .get("model_name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        resolved_lineage: m
+                            .get("resolved_lineage")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        is_fallback: m
+                            .get("is_fallback")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                        sessions: m.get("sessions").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                        turns: m.get("turns").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                        workspaces: m
+                            .get("workspaces")
+                            .and_then(|v| v.as_array())
+                            .map(|ws| {
+                                ws.iter()
+                                    .filter_map(|x| x.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok(BackfillDiscoverSnapshot {
+            total_turns: val
+                .get("harnesses")
+                .and_then(|h| h.get("total"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize,
+            sleep_excluded: val
+                .get("harnesses")
+                .and_then(|h| h.get("sleep_excluded"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize,
+            default_agent_id: val
+                .get("default_agent_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("default")
+                .to_string(),
+            harnesses,
+            by_agent,
+            models_discovered,
+        })
+    }
+
+    /// Run historical transcript extraction & generate self-authoring backfill prompts (`backfill-prepare`).
+    pub fn run_backfill_prepare(&self, req: &BackfillRunRequest) -> Result<BackfillRunResult> {
+        let data_dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+        let bin = require_kiroku_binary(data_dir)?;
+        let mode = match req.mode.trim().to_ascii_lowercase().as_str() {
+            "single" => "single",
+            "multi-lineage" | "multi" => "multi-lineage",
+            other => anyhow::bail!("unsupported backfill mode {other:?}"),
+        };
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.arg("--data-dir")
+            .arg(data_dir)
+            .args(["backfill-prepare", "--mode", mode]);
+        if let Some(target) = req
+            .target_agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !is_safe_slug(target) {
+                anyhow::bail!("invalid target_agent {target:?}");
+            }
+            cmd.args(["--target-agent", target]);
+        }
+        if req.embed {
+            cmd.arg("--embed");
+        }
+        let out = cmd
+            .output()
+            .with_context(|| format!("failed to launch {}", bin.display()))?;
+        if !out.status.success() {
+            anyhow::bail!("backfill-prepare failed: {}", cli_error_detail(&out));
+        }
+        let val: serde_json::Value =
+            serde_json::from_slice(&out.stdout).context("invalid JSON from backfill-prepare")?;
+        let total_turns_extracted = val
+            .get("total_turns_extracted")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let indexed_new = val
+            .get("raw_index")
+            .and_then(|r| r.get("inserted").or_else(|| r.get("indexed")))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let by_agent: HashMap<String, usize> = val
+            .get("by_agent")
+            .and_then(|v| v.as_object())
+            .map(|o| {
+                o.iter()
+                    .filter_map(|(k, v)| v.as_u64().map(|n| (k.clone(), n as usize)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let digests: HashMap<String, String> = val
+            .get("digests")
+            .and_then(|v| v.as_object())
+            .map(|o| {
+                o.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut prompts: Vec<BackfillPromptItem> = val
+            .get("backfill_prompts")
+            .and_then(|v| v.as_object())
+            .map(|o| {
+                o.iter()
+                    .filter_map(|(lineage, path_v)| {
+                        let p = path_v.as_str()?;
+                        let text = std::fs::read_to_string(p).unwrap_or_default();
+                        Some(BackfillPromptItem {
+                            lineage: lineage.clone(),
+                            prompt_path: p.to_string(),
+                            digest_path: digests.get(lineage).cloned(),
+                            prompt_text: text,
+                            turns: *by_agent.get(lineage).unwrap_or(&0),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        prompts.sort_by(|a, b| {
+            b.turns
+                .cmp(&a.turns)
+                .then_with(|| a.lineage.cmp(&b.lineage))
+        });
+
+        Ok(BackfillRunResult {
+            mode: mode.to_string(),
+            total_turns_extracted,
+            indexed_new,
+            summary: format!(
+                "Extracted {total_turns_extracted} turns · generated {} self-authoring brief{}",
+                prompts.len(),
+                if prompts.len() == 1 { "" } else { "s" }
+            ),
+            prompts,
+        })
+    }
+
+    /// Run real cryptographic integrity verification via `kiroku verify` (never reseals!).
+    pub fn run_chain_verify(&self, skip_raw: bool) -> Result<ChainVerifyResult> {
+        let data_dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+        let bin = require_kiroku_binary(data_dir)?;
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.arg("--data-dir").arg(data_dir).arg("verify");
+        if skip_raw {
+            cmd.arg("--skip-raw");
+        }
+        let out = cmd
+            .output()
+            .with_context(|| format!("failed to launch {}", bin.display()))?;
+        // Exit code 0 = verified clean, exit code 2 = tampering detected (still valid JSON).
+        let val: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| {
+            anyhow::anyhow!(
+                "kiroku verify failed (exit {:?}): {} ({e})",
+                out.status.code(),
+                cli_error_detail(&out)
+            )
+        })?;
+        let anomaly_count = val
+            .get("anomaly_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let scopes_verified = val
+            .get("heads")
+            .and_then(|v| v.as_object())
+            .map(|o| o.len())
+            .unwrap_or(0);
+        let anomalies: Vec<String> = val
+            .get("anomalies")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .take(25)
+                    .map(|a| {
+                        a.as_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| a.to_string())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let ok = out.status.success() && anomaly_count == 0;
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        Ok(ChainVerifyResult {
+            ok,
+            skip_raw,
+            scopes_verified,
+            anomaly_count,
+            anomalies,
+            checked_at: format!("{now_secs}"),
+        })
+    }
+
+    /// Trigger a real WAL-safe online backup via `kiroku backup`.
+    pub fn run_backup_now(&self) -> Result<CliActionResult> {
+        let data_dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+        let bin = require_kiroku_binary(data_dir)?;
+        let out = std::process::Command::new(&bin)
+            .arg("--data-dir")
+            .arg(data_dir)
+            .arg("backup")
+            .output()
+            .with_context(|| format!("failed to launch {}", bin.display()))?;
+        if !out.status.success() {
+            anyhow::bail!("kiroku backup failed: {}", cli_error_detail(&out));
+        }
+        let detail = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Ok(CliActionResult {
+            ok: true,
+            summary: "WAL-safe backup snapshot complete".to_string(),
+            detail: (!detail.is_empty()).then_some(detail),
+        })
+    }
+}
+
+fn require_kiroku_binary(data_dir: &Path) -> Result<PathBuf> {
+    locate_kiroku_binary(data_dir).ok_or_else(|| {
+        anyhow::anyhow!(
+            "kiroku CLI binary not found (checked {}/bin, ~/.local/bin, PATH)",
+            data_dir.parent().unwrap_or(data_dir).display()
+        )
+    })
+}
+
+fn is_safe_slug(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn cli_error_detail(out: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !stderr.is_empty() {
+        stderr
+    } else {
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+}
+
+fn load_existing_backfill_prompts(data_dir: &Path) -> Vec<BackfillPromptItem> {
+    let prompts_dir = data_dir.join("extracted").join("backfill_prompts");
+    let digests_dir = data_dir.join("extracted").join("backfill_digests");
+    let Ok(entries) = std::fs::read_dir(&prompts_dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<BackfillPromptItem> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            let name = p.file_name()?.to_str()?;
+            let lineage = name.strip_suffix("_backfill.md")?.to_string();
+            let prompt_text = std::fs::read_to_string(&p).ok()?;
+            let digest_candidate = digests_dir.join(format!("{lineage}_digest.md"));
+            let digest_path = digest_candidate
+                .is_file()
+                .then(|| digest_candidate.to_string_lossy().into_owned());
+            Some(BackfillPromptItem {
+                lineage,
+                prompt_path: p.to_string_lossy().into_owned(),
+                digest_path,
+                prompt_text,
+                turns: 0,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| a.lineage.cmp(&b.lineage));
+    out
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -5945,6 +6595,59 @@ old-alias = "neon"
         assert_eq!(after.sleep_agents.len(), 1);
         assert_eq!(after.sleep_agents[0].tool_policy, "read_only");
         assert!(after.sleep_agents[0].dream_on_idle);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_setup_status_and_backfill_prompt_discovery_guards() {
+        let dir = temp_dir("setup_status");
+        let db = dir.join("chronicle.db");
+        let store = DesktopStore::new(db.clone());
+
+        // Missing DB + config flags onboarding cleanly without erroring.
+        let st = store.setup_status().unwrap();
+        assert!(!st.db_exists);
+        assert!(!st.config_exists);
+        assert!(st.needs_onboarding);
+        assert!(st.existing_prompts.is_empty());
+
+        // Existing generated backfill prompt is discovered cleanly.
+        let pdir = dir.join("extracted").join("backfill_prompts");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(pdir.join("neon_backfill.md"), "# Backfill brief for neon").unwrap();
+        init_base_v3(&db);
+        std::fs::write(dir.join("config.toml"), "[defaults]\nagent_id = \"neon\"\n").unwrap();
+
+        let st2 = store.setup_status().unwrap();
+        assert!(st2.db_exists);
+        assert!(st2.config_exists);
+        assert!(!st2.needs_onboarding);
+        assert_eq!(st2.existing_prompts.len(), 1);
+        assert_eq!(st2.existing_prompts[0].lineage, "neon");
+        assert!(
+            st2.existing_prompts[0]
+                .prompt_text
+                .contains("Backfill brief for neon")
+        );
+
+        // Input validation guards reject unsafe slugs, modes, and harnesses.
+        assert!(!is_safe_slug("neon; rm -rf /"));
+        assert!(is_safe_slug("gemini-4_neon.1"));
+        assert!(
+            store
+                .apply_harness_mcp("evil-harness", "neon", 8192)
+                .is_err()
+        );
+        assert!(
+            store
+                .run_backfill_prepare(&BackfillRunRequest {
+                    mode: "bogus".into(),
+                    target_agent: None,
+                    embed: false,
+                })
+                .is_err()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

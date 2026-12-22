@@ -191,6 +191,21 @@
     embedderDownloading: null,
     configSaving: false,
     pendingElevatedConfirm: false,
+    verifyResult: null,
+    verifyingChain: false,
+    backingUp: false,
+    setup: {
+      step: 'init',
+      status: null,
+      busy: null,
+      discover: null,
+      backfillResult: null,
+      backfillMode: 'multi-lineage',
+      backfillTarget: '',
+      backfillEmbed: false,
+      expandedPrompt: null,
+      initDraft: null,
+    },
     lineageCreatorOpen: false,
     lineageFilter: '',
     embedderAdvOpen: false,
@@ -1333,6 +1348,10 @@
       } else {
         $('fault-msg').textContent = errText(err);
         $('fault-panel').classList.remove('hidden');
+        invoke('get_setup_status').then((st) => {
+          state.setup.status = st;
+          if (st && st.needs_onboarding && st.kiroku_bin) openSetupWizard('init');
+        }).catch(() => {});
       }
     } finally {
       btn.disabled = false;
@@ -2492,14 +2511,519 @@
 
     const box = $('telemetry-box');
     clear(box);
+    const verifyLine = state.verifyResult
+      ? (state.verifyResult.ok
+        ? `VERIFIED ✓ (${state.verifyResult.scopes_verified} scopes · 0 anomalies)`
+        : `TAMPER ALERT (${state.verifyResult.anomaly_count} anomal${state.verifyResult.anomaly_count === 1 ? 'y' : 'ies'})`)
+      : 'Not verified this session (click VERIFY CHAIN)';
     [
+      ['INTEGRITY', verifyLine],
       ['DAEMON IPC', ops.daemon_socket_present ? 'connected (daemon/version ok)' : 'offline'],
       ['REFLECTION', `${ops.pending_sessions_hint} settled sessions · ${ops.unconsolidated_episodes_hint} unconsolidated episodes`],
       ['COLD LOAD', state.bootElapsedMs ? `${state.bootElapsedMs} ms` : '—'],
       ['DATABASE', state.overview ? state.overview.db_path : '—'],
     ].forEach(([k, v]) => box.append(el('span', 'meta-k', k), appendBreakable(el('span'), v)));
+    if (state.verifyResult && !state.verifyResult.ok && state.verifyResult.anomalies.length) {
+      const warn = el('div', 'verify-anomalies');
+      state.verifyResult.anomalies.forEach((a) => warn.appendChild(el('div', 'mono-dim', a)));
+      box.append(el('span', 'meta-k', 'ANOMALIES'), warn);
+    }
 
     renderHarnessWizard();
+  }
+
+  async function runChainVerify({ skipRaw = true } = {}) {
+    if (state.verifyingChain) return;
+    state.verifyingChain = true;
+    const btn = $('btn-verify-chain');
+    if (btn) { btn.disabled = true; btn.textContent = 'VERIFYING…'; }
+    try {
+      const res = await invoke('run_chain_verify', { skipRaw });
+      state.verifyResult = res;
+      const badge = $('integrity-pill');
+      if (badge) {
+        badge.textContent = res.ok ? 'VERIFIED ✓' : `TAMPER (${res.anomaly_count})`;
+        badge.style.borderColor = res.ok ? 'var(--emerald)' : 'var(--orange)';
+        badge.style.color = res.ok ? 'var(--emerald)' : 'var(--orange)';
+      }
+      if (state.view === 'ops') renderOps();
+      toast(res.ok
+        ? `Chain verified clean across ${res.scopes_verified} scopes ✓`
+        : `INTEGRITY ANOMALY: ${res.anomaly_count} issue(s) detected — inspect 05 Ops!`);
+    } catch (err) {
+      reportFault('CHAIN VERIFY FAILED')(err);
+    } finally {
+      state.verifyingChain = false;
+      if (btn) { btn.disabled = false; btn.textContent = 'VERIFY CHAIN'; }
+    }
+  }
+
+  async function runBackupNow() {
+    if (state.backingUp) return;
+    state.backingUp = true;
+    const opsBtn = $('btn-ops-backup');
+    const trayBtn = $('tray-act-backup');
+    if (opsBtn) { opsBtn.disabled = true; opsBtn.textContent = 'BACKING UP…'; }
+    if (trayBtn) { trayBtn.disabled = true; trayBtn.textContent = '↻ BACKING UP…'; }
+    try {
+      const res = await invoke('run_backup_now');
+      toast(res.summary || 'Backup complete');
+    } catch (err) {
+      reportFault('BACKUP FAILED')(err);
+    } finally {
+      state.backingUp = false;
+      if (opsBtn) { opsBtn.disabled = false; opsBtn.textContent = 'RUN BACKUP'; }
+      if (trayBtn) { trayBtn.disabled = false; trayBtn.textContent = '↻ RUN BACKUP NOW'; }
+    }
+  }
+
+  async function applySelectedHarnessMcp(harnessOverride) {
+    const h = harnessOverride || (selectedHarness() && selectedHarness().slug);
+    if (!h) return;
+    const agentId = state.wizardAgent || (state.configOriginal && state.configOriginal.default_agent_id) || 'default';
+    const budget = state.wizardBudget || 8192;
+    const btn = $('btn-apply-mcp');
+    if (btn) { btn.disabled = true; btn.textContent = 'APPLYING…'; }
+    try {
+      const res = await invoke('apply_harness_mcp', { harness: h, agentId, budget });
+      const ops = await invoke('get_ops_snapshot');
+      state.ops = ops;
+      if (state.view === 'ops') renderOps();
+      if (setupOpen()) renderSetupWizard();
+      toast(res.summary);
+    } catch (err) {
+      reportFault('MCP APPLY FAILED')(err);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = 'APPLY MCP'; }
+    }
+  }
+
+  async function runSyncHarnesses(initMarkers = true) {
+    const btn = $('btn-sync-harnesses');
+    if (btn) { btn.disabled = true; btn.textContent = 'SYNCING…'; }
+    try {
+      const res = await invoke('run_sync_harnesses', { initMarkers });
+      toast(res.summary);
+    } catch (err) {
+      reportFault('HARNESS SYNC FAILED')(err);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = 'SYNC SKILLS'; }
+    }
+  }
+
+  // ---- FIRST-TIME SETUP & HISTORICAL BACKPROPAGATION WIZARD ----
+  const setupOpen = () => !$('setup-backdrop').classList.contains('hidden');
+
+  function closeSetupWizard() {
+    closeActiveDropdown();
+    $('setup-backdrop').classList.add('hidden');
+  }
+
+  async function openSetupWizard(step) {
+    closeCmdk();
+    closeSpotlight(false);
+    $('tray-popover').classList.add('hidden');
+    $('setup-backdrop').classList.remove('hidden');
+    if (step) state.setup.step = step;
+    renderSetupWizard();
+    try {
+      const [st, cat] = await Promise.all([
+        invoke('get_setup_status'),
+        state.embedderCatalog ? Promise.resolve(state.embedderCatalog) : invoke('get_embedder_catalog').catch(() => null),
+      ]);
+      state.setup.status = st;
+      if (cat) state.embedderCatalog = cat;
+      if (!step) {
+        state.setup.step = st.needs_onboarding ? 'init' : 'backfill';
+      }
+      if (!state.setup.initDraft) {
+        const cfg = state.configOriginal;
+        const sysTz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+        const defaultAliases = cfg && cfg.user_aliases && cfg.user_aliases.length
+          ? [...cfg.user_aliases]
+          : uniqueValues(['user', st.os_username].filter(Boolean));
+        state.setup.initDraft = {
+          agent_id: (cfg && cfg.default_agent_id && cfg.default_agent_id !== 'default') ? cfg.default_agent_id : 'neon',
+          embed_model: (cat && cat.recommended_en) || 'balanced',
+          user_aliases: defaultAliases,
+          timezone: (cfg && cfg.timezone) || sysTz,
+          watcher_enabled: cfg ? cfg.watcher_enabled : true,
+          watcher_interval_secs: (cfg && cfg.watcher_interval_secs) || 60,
+          force_config: false,
+        };
+      }
+    } catch (err) {
+      reportFault('SETUP STATUS FAILED')(err);
+    }
+    renderSetupWizard();
+  }
+
+  async function runSetupInit() {
+    const s = state.setup;
+    if (s.busy || !s.initDraft) return;
+    s.busy = 'Initializing Kiroku store, config.toml & ONNX model…';
+    renderSetupWizard();
+    try {
+      const res = await invoke('run_kiroku_init', { req: s.initDraft });
+      s.status = await invoke('get_setup_status');
+      await refreshAll();
+      toast(res.summary);
+      s.step = 'harnesses';
+    } catch (err) {
+      reportFault('KIROKU INIT FAILED')(err);
+    } finally {
+      s.busy = null;
+      renderSetupWizard();
+    }
+  }
+
+  async function runBackfillDiscover() {
+    const s = state.setup;
+    if (s.busy) return;
+    s.busy = 'Scanning installed harnesses for historical transcripts…';
+    renderSetupWizard();
+    try {
+      s.discover = await invoke('discover_backfill');
+      toast(`Discovered ${fmtNum(s.discover.total_turns)} turns across ${s.discover.harnesses.length} harness${s.discover.harnesses.length === 1 ? '' : 'es'}`);
+    } catch (err) {
+      reportFault('TRANSCRIPT SCAN FAILED')(err);
+    } finally {
+      s.busy = null;
+      renderSetupWizard();
+    }
+  }
+
+  async function quickMapModelAlias(modelName, targetLineage) {
+    const slug = targetLineage.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^[-_]+|[-_]+$/g, '');
+    if (!slug || !state.configOriginal) return;
+    state.setup.busy = `Mapping ${modelName} → ${slug} in config.toml…`;
+    renderSetupWizard();
+    try {
+      await invoke('save_config_patch', {
+        req: {
+          expected_sha256: state.configOriginal.config_sha256 || '',
+          changes: [{ section: 'aliases', key: modelName.toLowerCase(), value: slug }],
+          sleep_agents: null,
+          reload_daemon: false,
+        },
+      });
+      const cfg = await invoke('get_config_redacted');
+      state.configOriginal = cfg;
+      state.configDraft = JSON.parse(JSON.stringify(cfg));
+      state.setup.discover = await invoke('discover_backfill');
+      toast(`Mapped ${modelName} → ${slug}`);
+    } catch (err) {
+      reportFault('ALIAS MAP FAILED')(err);
+    } finally {
+      state.setup.busy = null;
+      renderSetupWizard();
+    }
+  }
+
+  async function runBackfillExtract() {
+    const s = state.setup;
+    if (s.busy) return;
+    s.busy = s.backfillEmbed
+      ? 'Extracting transcripts, indexing raw turns & computing ONNX embeddings…'
+      : 'Extracting transcripts & generating per-lineage backfill briefs…';
+    renderSetupWizard();
+    try {
+      const res = await invoke('run_backfill_prepare', {
+        req: {
+          mode: s.backfillMode,
+          target_agent: s.backfillTarget || null,
+          embed: Boolean(s.backfillEmbed),
+        },
+      });
+      s.backfillResult = res;
+      s.status = await invoke('get_setup_status');
+      await refreshAll();
+      toast(res.summary);
+    } catch (err) {
+      reportFault('BACKFILL PREPARE FAILED')(err);
+    } finally {
+      s.busy = null;
+      renderSetupWizard();
+    }
+  }
+
+  function renderSetupWizard() {
+    if (!setupOpen()) return;
+    const s = state.setup;
+    const st = s.status;
+    document.querySelectorAll('.setup-step').forEach((b) => b.classList.toggle('active', b.dataset.step === s.step));
+
+    const body = $('setup-body');
+    const footStatus = $('setup-foot-status');
+    const footActions = $('setup-foot-actions');
+    clear(body);
+    clear(footActions);
+
+    if (!st) {
+      body.appendChild(el('div', 'empty-state', 'Probing Kiroku installation status…'));
+      footStatus.textContent = '';
+      return;
+    }
+
+    if (s.busy) {
+      const bar = el('div', 'setup-busy');
+      bar.append(el('span', 'pulse-dot online'), el('span', 'mono-bright', s.busy));
+      body.appendChild(bar);
+    }
+
+    if (!st.kiroku_bin) {
+      const warn = el('div', 'rigor-status-banner');
+      warn.style.borderLeftColor = 'var(--orange)';
+      const desc = el('div', 'mono-dim');
+      appendInlineMd(desc, 'Install the `kiroku` CLI binary into `~/Kiroku/bin`, `~/.local/bin`, or `PATH` to run init, MCP apply, and backfill from Chronicle.');
+      warn.append(el('div', 'mono-strong', 'KIROKU CLI BINARY NOT FOUND'), desc);
+      body.appendChild(warn);
+    }
+
+    footStatus.textContent = `${st.data_dir}${st.kiroku_bin ? ' · CLI READY' : ' · CLI MISSING'}`;
+
+    if (s.step === 'init') {
+      const d = s.initDraft || {
+        agent_id: 'neon', embed_model: 'balanced', user_aliases: ['user'], timezone: 'UTC',
+        watcher_enabled: true, watcher_interval_secs: 60, force_config: false,
+      };
+      s.initDraft = d;
+
+      const statusStrip = el('div', 'chip-row');
+      statusStrip.append(
+        el('span', st.db_exists ? 'wired-pill' : 'pin-pill', st.db_exists ? `DB READY (${fmtNum(st.episodes)} ep · ${fmtNum(st.raw_turns)} raw)` : 'DB NOT INITIALIZED'),
+        el('span', st.config_exists ? 'wired-pill' : 'pin-pill', st.config_exists ? 'CONFIG.TOML PRESENT' : 'NEW CONFIG.TOML'),
+        el('span', st.kiroku_bin ? 'wired-pill' : 'embed-tag warn', st.kiroku_bin ? 'CLI DETECTED ✓' : 'CLI NOT FOUND')
+      );
+      body.appendChild(statusStrip);
+
+      const g = el('div', 'cfg-group');
+      g.appendChild(makeGroupTitle('BOOTSTRAP STORE, IDENTITY & EMBEDDER'));
+      g.appendChild(makeRow(
+        'Default Lineage (`defaults.agent_id`)',
+        'Fallback agent identity when KIROKU_AGENT_ID is unset.',
+        makeTextInput(d.agent_id, 'neon', (v) => { d.agent_id = v.trim(); })
+      ));
+      g.appendChild(makeRow(
+        'User Subject Aliases (`user.aliases`)',
+        'Names agents use to refer to you in facts & user profile memory.',
+        makeTagAutocomplete(d.user_aliases, ['user', st.os_username].filter(Boolean), 'Add alias…', (next) => { d.user_aliases = next; })
+      ));
+      g.appendChild(makeRow(
+        'Local Timezone (`defaults.timezone`)',
+        'Used for daily chapters and local date bucketing.',
+        makeSelect(timezoneOptions(d.timezone), d.timezone, (v) => { d.timezone = v; }, { searchable: true })
+      ));
+      const cat = state.embedderCatalog;
+      const rec = (cat && cat.recommended_en) || 'balanced';
+      const embedOpts = [
+        { value: 'balanced', label: 'BALANCED · bge-base-en-v1.5', sub: rec === 'balanced' ? 'RECOMMENDED · 110 MB' : '768D · 110 MB' },
+        { value: 'fast', label: 'FAST · bge-small-en-v1.5', sub: rec === 'fast' ? 'RECOMMENDED · 67 MB' : '384D · 67 MB' },
+        { value: 'multilingual', label: 'MULTILINGUAL · Arctic v2 (256D MRL)', sub: 'CJK + EN · 328 MB' },
+        { value: 'heavy', label: 'HEAVY · bge-m3 (1024D)', sub: '586 MB · >=32 GB FREE' },
+        { value: 'none', label: 'FTS5 ONLY (SKIP MODEL)', sub: '0 MB · INSTANT START' },
+      ];
+      g.appendChild(makeRow(
+        'Embedding Model Tier',
+        'Downloaded with SHA-256 verification into `<data_dir>/models/`.',
+        makeSelect(embedOpts, d.embed_model, (v) => { d.embed_model = v; }, { searchable: false })
+      ));
+      g.appendChild(makeRow(
+        'Background Transcript Watcher',
+        'Incrementally indexes active harness chats inside the shared daemon.',
+        makeToggle(d.watcher_enabled, (v) => { d.watcher_enabled = v; })
+      ));
+      body.appendChild(g);
+
+      const btnRun = el('button', 'inv-btn', st.db_exists ? 'RE-RUN INIT' : 'INITIALIZE KIROKU');
+      btnRun.type = 'button';
+      btnRun.disabled = Boolean(s.busy) || !st.kiroku_bin;
+      btnRun.addEventListener('click', runSetupInit);
+      const btnNext = el('button', 'mini-btn', 'HARNESSES →');
+      btnNext.type = 'button';
+      btnNext.addEventListener('click', () => { s.step = 'harnesses'; renderSetupWizard(); });
+      footActions.append(btnRun, btnNext);
+    } else if (s.step === 'harnesses') {
+      const g = el('div', 'cfg-group');
+      const head = makeGroupTitle('DETECTED HARNESSES & MCP WIRING');
+      head.classList.add('with-action');
+      const btnSync = el('button', 'mini-btn', 'SYNC SKILLS & PLUGINS');
+      btnSync.type = 'button';
+      btnSync.disabled = Boolean(s.busy) || !st.kiroku_bin;
+      btnSync.addEventListener('click', () => runSyncHarnesses(true));
+      const btnAll = el('button', 'mini-btn accent', 'WIRE ALL');
+      btnAll.type = 'button';
+      btnAll.disabled = Boolean(s.busy) || !st.kiroku_bin;
+      btnAll.addEventListener('click', () => applySelectedHarnessMcp('all'));
+      const actWrap = el('div', 'reader-actions');
+      actWrap.append(btnSync, btnAll);
+      head.appendChild(actWrap);
+      g.appendChild(head);
+
+      const harnesses = (state.ops && state.ops.harnesses) || [];
+      if (!harnesses.length) {
+        g.appendChild(el('div', 'mono-dim', 'Initialize Kiroku first to inspect detected harnesses.'));
+      } else {
+        const list = el('div', 'setup-harness-list');
+        harnesses.forEach((h) => {
+          const row = el('div', 'drive-row');
+          const left = el('div', 'lbar-ident');
+          left.append(
+            makeAgentAvatar(h.slug, { size: 22, harness: h.slug }),
+            el('span', 'mono-strong', h.name),
+            el('span', 'mono-dim', h.detected ? 'detected' : 'not found')
+          );
+          const right = el('div', 'drive-row-actions');
+          right.appendChild(el('span', h.mcp_wired ? 'wired-pill' : 'pin-pill', h.mcp_wired ? 'WIRED ✓' : 'NOT WIRED'));
+          if (APPLY_HARNESSES.has(h.slug)) {
+            const btn = el('button', 'mini-btn', h.mcp_wired ? 'RE-APPLY' : 'APPLY MCP');
+            btn.type = 'button';
+            btn.disabled = Boolean(s.busy) || !st.kiroku_bin;
+            btn.addEventListener('click', () => applySelectedHarnessMcp(h.slug));
+            right.appendChild(btn);
+          } else {
+            const btn = el('button', 'mini-btn', 'COPY CFG');
+            btn.type = 'button';
+            btn.addEventListener('click', () => copyText(buildHarnessPreview(h).config, `${h.name} CONFIG`));
+            right.appendChild(btn);
+          }
+          row.append(left, right);
+          list.appendChild(row);
+        });
+        g.appendChild(list);
+      }
+      body.appendChild(g);
+
+      const btnNext = el('button', 'inv-btn', 'NEXT: BACKFILL HISTORY →');
+      btnNext.type = 'button';
+      btnNext.addEventListener('click', () => { s.step = 'backfill'; renderSetupWizard(); });
+      footActions.appendChild(btnNext);
+    } else if (s.step === 'backfill') {
+      const gScan = el('div', 'cfg-group');
+      const scanHead = makeGroupTitle('STEP 1 · DISCOVER HISTORICAL TRANSCRIPTS (READ-ONLY)');
+      scanHead.classList.add('with-action');
+      const btnScan = el('button', 'mini-btn accent', s.discover ? 'RE-SCAN' : 'SCAN HARNESSES');
+      btnScan.type = 'button';
+      btnScan.disabled = Boolean(s.busy) || !st.kiroku_bin;
+      btnScan.addEventListener('click', runBackfillDiscover);
+      scanHead.appendChild(btnScan);
+      gScan.appendChild(scanHead);
+
+      if (s.discover) {
+        const disc = s.discover;
+        const chips = el('div', 'chip-row');
+        chips.appendChild(el('span', 'wired-pill', `${fmtNum(disc.total_turns)} TOTAL TURNS`));
+        disc.harnesses.forEach(([h, n]) => chips.appendChild(el('span', 'tag-chip', `${h}: ${fmtNum(n)}`)));
+        gScan.appendChild(chips);
+
+        if (disc.models_discovered.length) {
+          const mlist = el('div', 'model-map-list');
+          disc.models_discovered.slice(0, 16).forEach((m) => {
+            const row = el('div', 'model-map-row' + (m.is_fallback ? ' fallback' : ''));
+            const left = el('div', 'model-map-left');
+            left.append(
+              el('span', 'mono-strong', m.model_name || '(unknown model)'),
+              el('span', 'mono-dim', `${fmtNum(m.turns)} turns · ${m.sessions} sess`)
+            );
+            const right = el('div', 'drive-row-actions');
+            const arrow = el('span', 'mono-dim', '→');
+            const badge = el('span', m.is_fallback ? 'embed-tag warn' : 'embed-tag rec',
+              m.is_fallback ? `FALLBACK (${m.resolved_lineage})` : m.resolved_lineage.toUpperCase());
+            right.append(arrow, badge);
+            if (m.is_fallback && m.model_name) {
+              const inp = el('input', 'tact-input map-mini-inp');
+              inp.placeholder = 'lineage…';
+              const btnMap = el('button', 'mini-btn', 'MAP');
+              btnMap.type = 'button';
+              btnMap.disabled = Boolean(s.busy);
+              btnMap.addEventListener('click', () => quickMapModelAlias(m.model_name, inp.value));
+              right.append(inp, btnMap);
+            }
+            row.append(left, right);
+            mlist.appendChild(row);
+          });
+          gScan.appendChild(mlist);
+        }
+      } else {
+        gScan.appendChild(el('div', 'mono-dim', 'Run a read-only scan across Antigravity, Claude Code, Codex, OpenCode, Grok, Hermes, Cursor, T3 & OMP to verify model → lineage routing before extracting.'));
+      }
+
+      const gRun = el('div', 'cfg-group');
+      gRun.appendChild(makeGroupTitle('STEP 2 · EXTRACT & GENERATE SELF-AUTHORING BRIEFS'));
+      gRun.appendChild(makeRow(
+        'Backpropagation Mode',
+        '`multi-lineage` generates one voice-isolated brief per model; `single` merges into one agent.',
+        makeSelect(
+          [
+            { value: 'multi-lineage', label: 'MULTI-LINEAGE', sub: 'Voice-isolated per model' },
+            { value: 'single', label: 'SINGLE AGENT', sub: 'Unified history' },
+          ],
+          s.backfillMode,
+          (v) => { s.backfillMode = v; },
+          { searchable: false }
+        )
+      ));
+      const targetOpts = [{ value: '', label: 'ALL DISCOVERED LINEAGES' }, ...defaultLineageOptions('')];
+      gRun.appendChild(makeRow(
+        'Target Lineage (Optional)',
+        'Limit prompt generation to one lineage, or leave as ALL.',
+        makeSelect(targetOpts, s.backfillTarget, (v) => { s.backfillTarget = v; }, { searchable: true })
+      ));
+      gRun.appendChild(makeRow(
+        'Compute Local ONNX Embeddings',
+        'Also embeds newly indexed raw turns during extraction (slower on huge archives).',
+        makeToggle(s.backfillEmbed, (v) => { s.backfillEmbed = v; })
+      ));
+
+      const prompts = (s.backfillResult && s.backfillResult.prompts) || st.existing_prompts || [];
+      const gPrompts = el('div', 'cfg-group');
+      gPrompts.appendChild(makeGroupTitle(`STEP 3 · HAND EACH LINEAGE ITS SELF-AUTHORING BRIEF (${prompts.length})`));
+      if (!prompts.length) {
+        const em = el('div', 'mono-dim');
+        appendInlineMd(em, 'Click EXTRACT & GENERATE BRIEFS below to create per-lineage digests and prompts under `<data_dir>/extracted/backfill_prompts/`.');
+        gPrompts.appendChild(em);
+      } else {
+        const plist = el('div', 'prompt-list');
+        prompts.forEach((p) => {
+          const card = el('div', 'prompt-card');
+          card.style.borderLeft = `3px solid ${colorFor(p.lineage)}`;
+          const top = el('div', 'prompt-card-head');
+          const idWrap = el('div', 'lbar-ident');
+          const name = el('span', 'mono-strong', p.lineage.toUpperCase());
+          name.style.color = colorFor(p.lineage);
+          idWrap.append(makeAgentAvatar(p.lineage, { size: 22 }), name);
+          if (p.turns) idWrap.appendChild(el('span', 'mono-dim', `${fmtNum(p.turns)} turns`));
+          const acts = el('div', 'reader-actions');
+          const expanded = s.expandedPrompt === p.lineage;
+          const btnView = el('button', 'mini-btn', expanded ? 'HIDE' : 'PREVIEW');
+          btnView.type = 'button';
+          btnView.addEventListener('click', () => {
+            s.expandedPrompt = expanded ? null : p.lineage;
+            renderSetupWizard();
+          });
+          const btnCopy = el('button', 'mini-btn accent', 'COPY PROMPT');
+          btnCopy.type = 'button';
+          btnCopy.addEventListener('click', () => copyText(p.prompt_text, `${p.lineage.toUpperCase()} BACKFILL BRIEF`));
+          acts.append(btnView, btnCopy);
+          top.append(idWrap, acts);
+          card.appendChild(top);
+          if (expanded) {
+            const pre = el('pre', 'prompt-preview', p.prompt_text);
+            card.appendChild(pre);
+          }
+          plist.appendChild(card);
+        });
+        gPrompts.appendChild(plist);
+      }
+
+      body.append(gScan, gRun, gPrompts);
+
+      const btnExec = el('button', 'inv-btn', 'EXTRACT & GENERATE BRIEFS');
+      btnExec.type = 'button';
+      btnExec.disabled = Boolean(s.busy) || !st.kiroku_bin;
+      btnExec.addEventListener('click', runBackfillExtract);
+      footActions.appendChild(btnExec);
+    }
   }
 
   // ---- VIEW 4: DREAMING (SLEEP CONSOLIDATION, AGENT PERMISSIONS & RESEARCH RIGOR) ----
@@ -3046,6 +3570,8 @@
     };
   }
 
+  const APPLY_HARNESSES = new Set(['claude', 'cursor', 'antigravity', 'agy', 'gemini', 'omp', 'pi', 'hermes']);
+
   const selectedHarness = () => state.ops && state.ops.harnesses.find((x) => x.slug === state.selectedHarnessSlug);
 
   function updateWizardPreview() {
@@ -3054,6 +3580,12 @@
     const p = buildHarnessPreview(h);
     $('wiz-preview-target').textContent = h.name;
     $('wiz-code-preview').textContent = `${p.note ? `# ${p.note}\n` : ''}${p.command}\n\n${p.config}`;
+    const applyBtn = $('btn-apply-mcp');
+    if (applyBtn) {
+      const canApply = APPLY_HARNESSES.has(h.slug);
+      applyBtn.disabled = !canApply;
+      applyBtn.title = canApply ? `Run kiroku install-mcp --harness ${h.slug} --apply` : `${h.name} requires pasting the generated config snippet`;
+    }
   }
 
   function renderConfigPath(cfg) {
@@ -4755,6 +5287,9 @@
       { label: 'Search Everything', hint: '/', run: () => openSpotlight() },
       { label: 'Show Episodes', hint: 'FEED', run: () => { switchView('chronicle'); setFeedMode('episodes'); } },
       { label: 'Show Raw Transcripts', hint: 'FEED', run: () => { switchView('chronicle'); setFeedMode('raw'); } },
+      { label: 'Setup & Historical Backpropagation Wizard', hint: 'SETUP', run: () => openSetupWizard() },
+      { label: 'Verify Cryptographic Integrity Chain', hint: 'VERIFY', run: () => runChainVerify({ skipRaw: true }) },
+      { label: 'Run WAL-Safe Backup Now', hint: 'BACKUP', run: () => runBackupNow() },
       { label: `Switch to ${state.theme === 'dark' ? 'Archival Paper Light' : 'Gunmetal Dark'} Theme`, hint: 'THEME', run: toggleTheme },
       { label: `Graph: Switch to ${state.graph3dMode ? '2D' : '3D'}`, hint: 'GRAPH', run: () => { switchView('graph'); state._setGraphDim(!state.graph3dMode); } },
       { label: 'Graph: Toggle Evidence Layer', hint: 'GRAPH', run: () => { switchView('graph'); $('btn-evidence-mode').click(); } },
@@ -5206,7 +5741,21 @@
       pop.classList.add('hidden');
     }
   });
-  $('tray-act-seals').addEventListener('click', () => { $('tray-popover').classList.add('hidden'); switchView('ops'); });
+  $('tray-act-verify').addEventListener('click', () => { $('tray-popover').classList.add('hidden'); switchView('ops'); runChainVerify({ skipRaw: true }); });
+  $('tray-act-backup').addEventListener('click', () => { $('tray-popover').classList.add('hidden'); runBackupNow(); });
+  $('tray-act-setup').addEventListener('click', () => openSetupWizard());
+  $('btn-verify-chain').addEventListener('click', () => runChainVerify({ skipRaw: true }));
+  $('btn-ops-backup').addEventListener('click', () => runBackupNow());
+  $('btn-apply-mcp').addEventListener('click', () => applySelectedHarnessMcp());
+  $('btn-sync-harnesses').addEventListener('click', () => runSyncHarnesses(true));
+  $('btn-open-setup').addEventListener('click', () => openSetupWizard());
+  $('btn-fault-setup').addEventListener('click', () => openSetupWizard('init'));
+  $('btn-setup-close').addEventListener('click', closeSetupWizard);
+  $('setup-backdrop').addEventListener('click', (e) => { if (e.target === $('setup-backdrop')) closeSetupWizard(); });
+  document.querySelectorAll('.setup-step').forEach((btn) => btn.addEventListener('click', () => {
+    state.setup.step = btn.dataset.step;
+    renderSetupWizard();
+  }));
 
   $('cmdk-backdrop').addEventListener('click', (e) => { if (e.target === $('cmdk-backdrop')) closeCmdk(); });
   $('cmdk-input').addEventListener('input', (e) => renderCmdk(e.target.value));
@@ -5267,11 +5816,12 @@
       if (activeDropdownCloser) closeActiveDropdown();
       else if (cmdkOpen()) closeCmdk();
       else if (spotOpen()) closeSpotlight();
+      else if (setupOpen()) closeSetupWizard();
       else if (!tray.classList.contains('hidden')) tray.classList.add('hidden');
       else if (inInput) document.activeElement.blur();
       return;
     }
-    if (inInput || cmdkOpen() || spotOpen()) return;
+    if (inInput || cmdkOpen() || spotOpen() || setupOpen()) return;
     const inFeed = $('episode-list').contains(document.activeElement);
     if (e.key === '1') switchView('chronicle');
     else if (e.key === '2') switchView('graph');
