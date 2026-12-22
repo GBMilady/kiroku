@@ -2465,6 +2465,7 @@ button:disabled { cursor: not-allowed; }
   flex: 1; min-width: 0; background: transparent; border: none; color: var(--white);
   font-family: var(--mono); font-size: 14px; font-weight: 600; outline: none;
 }
+.cmdk-input-row input::placeholder { text-overflow: ellipsis; }
 .cmdk-list { max-height: 460px; overflow-y: auto; }
 .cmdk-group {
   padding: 6px 15px 5px;
