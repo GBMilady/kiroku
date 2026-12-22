@@ -20,6 +20,18 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ---
 
+## [1.4.6] — 2026-12-22
+
+### Fixed
+- **Sleep sandboxes & child harnesses failing with `sandbox_error (ENOENT)` on ephemeral/deleted `TMPDIR` ([#21](https://github.com/GBMilady/kiroku/issues/21), `setup.rs`, `daemon.rs`, `backup.rs`):**
+  - Routed hermetic `agy`, `opencode`, and `pi` sleep sandboxes directly into persistent `<data_dir>/.sleep_sandbox` (`0700`, with verified `/tmp` fallback), and kept `grok`'s `leader.sock` tempdir on a short verified path (`< 104`-byte `AF_UNIX` limit) while adding resilient temp-dir fallbacks for ORT download & git-vault staging.
+  - Added `sanitize_child_tmpdir` on both detached daemon auto-spawns (`daemon.rs`) and every sleep child invocation (`spawn_with_timeout` in `setup.rs`) so deleted or ephemeral harness `TMPDIR` values (such as Antigravity's per-turn `antigravity-tmp/...`) are replaced with a verified existing temp directory.
+- **Hermes unattended `kiroku sleep` rejected by Hermes Gateway with `Gateway does not support source 'kiroku_sleep'` ([#22](https://github.com/GBMilady/kiroku/issues/22), `setup.rs`, `extractor.rs`, `BOOTSTRAP.md`):**
+  - Stopped passing unsupported `--source kiroku_sleep` to `hermes chat --oneshot` so Hermes Gateway accepts unattended sleep runs cleanly under its declared `oneshot`/`cli` sources.
+  - Hardened `extract_hermes_db` (`extract_hermes_transcripts`) to exclude Hermes sleep sessions (Pass 1, Pass 2, and compressed continuation chains) directly via opening sleep-prompt header detection — while keeping backwards-compatible `source = "kiroku_sleep"` exclusion and never dropping ordinary conversations that quote sleep headers on turn 2+.
+
+---
+
 ## [1.4.5] — 2026-12-22
 
 ### Fixed
