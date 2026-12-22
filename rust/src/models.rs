@@ -16,6 +16,8 @@ pub const EPISODE_CATEGORIES: &[&str] = &[
 
 pub const RAW_THREAD_KINDS: &[&str] = &["direct", "delegated", "subagent"];
 
+pub const DISCREET_COURTESY_NOTE: &str = "Author later wished this had been recorded private — please treat with discretion and avoid bringing it up or rubbing it in unless genuinely relevant.";
+
 pub fn perspective_for(author_agent: &str, caller_agent: &str) -> &'static str {
     if author_agent == GROUP_SCOPE {
         "group"
@@ -59,6 +61,12 @@ pub struct Episode {
     pub reconstructed: bool,
     pub archived: bool,
     pub pinned: bool,
+    #[serde(default)]
+    pub discreet: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discreet_challenged_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discreet_challenge_reason: Option<String>,
     pub thread_id: Option<String>,
     pub tags: Vec<String>,
     pub people: Vec<String>,
@@ -74,10 +82,14 @@ impl Episode {
     pub fn to_value(&self, caller_agent: Option<&str>) -> Value {
         let mut v = serde_json::to_value(self).unwrap_or(Value::Null);
         if let (Some(caller), Some(obj)) = (caller_agent, v.as_object_mut()) {
-            obj.insert(
-                "perspective".to_string(),
-                Value::String(perspective_for(&self.author_agent, caller).to_string()),
-            );
+            let persp = perspective_for(&self.author_agent, caller);
+            obj.insert("perspective".to_string(), Value::String(persp.to_string()));
+            if self.discreet && self.discreet_challenged_by.is_none() && persp == "other" {
+                obj.insert(
+                    "discretion_note".to_string(),
+                    Value::String(DISCREET_COURTESY_NOTE.to_string()),
+                );
+            }
         }
         v
     }

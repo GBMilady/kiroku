@@ -88,6 +88,14 @@ fn spawn_background_workers(
                 return;
             }
             let _ = st_warm.purge_duplicate_t3_raw_turns(&cfg_warm.t3_userdata_dir);
+            if shutdown.load(Ordering::SeqCst) {
+                return;
+            }
+            if cfg_warm.updates.auto_sync_harnesses
+                && std::env::var("KIROKU_SKIP_HARNESS_SYNC").ok().as_deref() != Some("1")
+            {
+                let _ = crate::setup::run_sync_harnesses(&cfg_warm, true, false, false);
+            }
         });
     }
 

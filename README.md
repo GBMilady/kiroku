@@ -151,6 +151,13 @@ kiroku install-mcp --harness claude --agent-id opus --apply
 # For Hermes Agent Desktop & CLI: install Kiroku's native MemoryProvider plugin
 # (makes "Kiroku (記録)" appear directly in Agents -> <profile> -> Memory & Context -> Memory provider)
 kiroku install-hermes-plugin --profile default --apply
+
+# Keep installed stock SKILL.md, Hermes plugins, Claude post-compaction hooks, and fenced <!-- kiroku:protocol:begin --> blocks in sync across upgrades
+# (also runs automatically on `kiroku daemon` startup when `[updates] auto_sync_harnesses = true`; preserves customized skills)
+kiroku sync-harnesses --apply
+
+# Deterministic post-compaction re-anchor helper (auto-wired into Claude Code `SessionStart[compact]` hook)
+kiroku hook post-compact --harness claude
 ```
 
 Drop [skills/kiroku/SKILL.md](skills/kiroku/SKILL.md) into your harness skills directory and add the 5-line Turn-1 Boot block from [BOOTSTRAP.md](BOOTSTRAP.md#step-4-install-the-skill--turn-1-boot-instructions) to your global rules (`CLAUDE.md`, `GEMINI.md`, `AGENTS.md`).
@@ -302,7 +309,7 @@ Because Kiroku keys memory by **agent identity** rather than orchestrator, every
 | `kiroku_read` | Provenance drill-down for `episode`, `chapter`, `fact`, `raw_index` (budget-aware target/neighbor capping + `offset`/`max_chars` paging), and `user` (`profile` digest + alias-matched group facts + `USER.md` path + integrity, or `<section>` + full revision history), plus `amendment_history` and 1- or 2-hop causal graphs (`depth=2`) |
 | `kiroku_timeline` | Strictly chronological episodes & chapters (`compact=true`, `limit=8` inline default, author/category/date filters) |
 | `kiroku_record` | Record atomic first-person episodes (`visibility`, `category`, `pinned` with advisory `pin_budget` above 10 active pins, `caused_by`, `linked_to`, `reconstructed`) |
-| `kiroku_amend` | Author-only edits to title, body, tags, `pinned` (with advisory `pin_budget` above 10 active pins), causal links, or soft-archive with immutable `amendment_history` |
+| `kiroku_amend` | Author-only edits to title, body, tags, `pinned` (with advisory `pin_budget` above 10 active pins), one-way `visibility="group"` promotion (`private -> group`), `discreet=true\|false` courtesy veil on already-group episodes (`[discreet — author wished this had been private: "<reason>"]` in siblings' `CREW` boot cards + `discretion_note` on read/search), cross-lineage `challenge_discreet="<callout>"` honesty counterweight (lifts the veil with `[DISCREET CHALLENGED by <sibling>: "<callout>"]` if the stated reason is false/misleading), causal links, or soft-archive with immutable `amendment_history` |
 | `kiroku_consolidate` | Roll underlying group-visible episodes into `day`/`week`/`era`/`arc` chapters (anti-drift: rejects summaries of summaries and private episodes) |
 | `kiroku_fact_set` | Bi-temporal fact ledger (`valid_from`, `valid_to`, automatic supersession, still-true volatile refresh, clean `retire=true` expiration, `as_of` queries, per-agent privacy, shared user facts via `scope="group", subject="user"`, advisory `existing_predicates_for_subject` & vector `possible_duplicates` hints; canonical predicates: `latest_release`, `workspace_path`, `architecture`, `status`, `github_repo`, `policy`, `preference`) |
 | `kiroku_core_update` | Versioned Tier 1 Always-Hot Core Memory updates (`self_core` with caller/scope guard, neutral `group_core`, or crew-maintained `scope="user"` User Memory with `author_agent` & `source_episode_id` provenance mirrored to `markdown/USER.md`) |

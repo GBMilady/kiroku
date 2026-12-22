@@ -418,6 +418,158 @@ pub fn digest_episode(
     sha256_hex(&buf)
 }
 
+/// Canonical episode digest supporting the optional `discreet` courtesy flag.
+/// Bit-for-bit identical to [`digest_episode`] whenever `discreet == 0` so existing
+/// `kiroku-chain-v2` sealed stores require zero reseal on upgrade.
+#[allow(clippy::too_many_arguments)]
+pub fn digest_episode_with_discreet(
+    id: &str,
+    occurred_at: &str,
+    local_date: &str,
+    title: &str,
+    narrative: &str,
+    author_agent: &str,
+    visibility: &str,
+    category: &str,
+    reconstructed: i64,
+    archived: i64,
+    pinned: i64,
+    discreet: i64,
+    thread_id: Option<&str>,
+    tags_json: &str,
+    people_json: &str,
+    projects_json: &str,
+    significance: &str,
+    mood: Option<&str>,
+    created_at: &str,
+) -> String {
+    if discreet == 0 {
+        return digest_episode(
+            id,
+            occurred_at,
+            local_date,
+            title,
+            narrative,
+            author_agent,
+            visibility,
+            category,
+            reconstructed,
+            archived,
+            pinned,
+            thread_id,
+            tags_json,
+            people_json,
+            projects_json,
+            significance,
+            mood,
+            created_at,
+        );
+    }
+    let mut buf = Vec::with_capacity(title.len() + narrative.len() + 272);
+    push_field(&mut buf, "episode:v2");
+    push_field(&mut buf, id);
+    push_field(&mut buf, occurred_at);
+    push_field(&mut buf, local_date);
+    push_field(&mut buf, title);
+    push_field(&mut buf, narrative);
+    push_field(&mut buf, author_agent);
+    push_field(&mut buf, visibility);
+    push_field(&mut buf, category);
+    push_field(&mut buf, &reconstructed.to_string());
+    push_field(&mut buf, &archived.to_string());
+    push_field(&mut buf, &pinned.to_string());
+    push_opt_field(&mut buf, thread_id);
+    push_field(&mut buf, tags_json);
+    push_field(&mut buf, people_json);
+    push_field(&mut buf, projects_json);
+    push_field(&mut buf, significance);
+    push_opt_field(&mut buf, mood);
+    push_field(&mut buf, created_at);
+    push_field(&mut buf, "discreet:1");
+    sha256_hex(&buf)
+}
+
+/// Canonical episode digest supporting `discreet` and optional sibling `challenge_discreet` callouts.
+/// Bit-for-bit identical to [`digest_episode`] when `discreet == 0 && challenged_by.is_none()`,
+/// and bit-for-bit identical to [`digest_episode_with_discreet`] when `challenged_by.is_none()`.
+#[allow(clippy::too_many_arguments)]
+pub fn digest_episode_with_privacy(
+    id: &str,
+    occurred_at: &str,
+    local_date: &str,
+    title: &str,
+    narrative: &str,
+    author_agent: &str,
+    visibility: &str,
+    category: &str,
+    reconstructed: i64,
+    archived: i64,
+    pinned: i64,
+    discreet: i64,
+    discreet_challenged_by: Option<&str>,
+    discreet_challenge_reason: Option<&str>,
+    thread_id: Option<&str>,
+    tags_json: &str,
+    people_json: &str,
+    projects_json: &str,
+    significance: &str,
+    mood: Option<&str>,
+    created_at: &str,
+) -> String {
+    if discreet_challenged_by.is_none() {
+        return digest_episode_with_discreet(
+            id,
+            occurred_at,
+            local_date,
+            title,
+            narrative,
+            author_agent,
+            visibility,
+            category,
+            reconstructed,
+            archived,
+            pinned,
+            discreet,
+            thread_id,
+            tags_json,
+            people_json,
+            projects_json,
+            significance,
+            mood,
+            created_at,
+        );
+    }
+    let mut buf = Vec::with_capacity(title.len() + narrative.len() + 320);
+    push_field(&mut buf, "episode:v2");
+    push_field(&mut buf, id);
+    push_field(&mut buf, occurred_at);
+    push_field(&mut buf, local_date);
+    push_field(&mut buf, title);
+    push_field(&mut buf, narrative);
+    push_field(&mut buf, author_agent);
+    push_field(&mut buf, visibility);
+    push_field(&mut buf, category);
+    push_field(&mut buf, &reconstructed.to_string());
+    push_field(&mut buf, &archived.to_string());
+    push_field(&mut buf, &pinned.to_string());
+    push_opt_field(&mut buf, thread_id);
+    push_field(&mut buf, tags_json);
+    push_field(&mut buf, people_json);
+    push_field(&mut buf, projects_json);
+    push_field(&mut buf, significance);
+    push_opt_field(&mut buf, mood);
+    push_field(&mut buf, created_at);
+    if discreet != 0 {
+        push_field(&mut buf, "discreet:1");
+    }
+    if let Some(cb) = discreet_challenged_by {
+        push_field(&mut buf, "discreet_challenge");
+        push_field(&mut buf, cb);
+        push_field(&mut buf, discreet_challenge_reason.unwrap_or(""));
+    }
+    sha256_hex(&buf)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn digest_chapter(
     id: &str,
@@ -560,7 +712,7 @@ fn digest_snapshot_json(v: &Value) -> Option<String> {
             req_i("version")?,
             req_s("updated_at")?,
         )),
-        "episode" => Some(digest_episode(
+        "episode" => Some(digest_episode_with_privacy(
             req_s("id")?,
             req_s("occurred_at")?,
             req_s("local_date")?,
@@ -572,6 +724,9 @@ fn digest_snapshot_json(v: &Value) -> Option<String> {
             req_i("reconstructed")?,
             req_i("archived")?,
             req_i("pinned")?,
+            obj.get("discreet").and_then(Value::as_i64).unwrap_or(0),
+            obj.get("discreet_challenged_by").and_then(Value::as_str),
+            obj.get("discreet_challenge_reason").and_then(Value::as_str),
             req_opt_s("thread_id")?,
             req_s("tags_json")?,
             req_s("people_json")?,
@@ -766,6 +921,9 @@ fn compute_snapshot_diff(before: &Value, after: &Value, field_window: usize) -> 
             "reconstructed",
             "archived",
             "pinned",
+            "discreet",
+            "discreet_challenged_by",
+            "discreet_challenge_reason",
             "thread_id",
             "occurred_at",
             "local_date",
@@ -1930,6 +2088,27 @@ pub fn verified_core_section_history(
     Ok((ok, first_err, revisions))
 }
 
+fn episodes_has_privacy_columns(conn: &Connection) -> bool {
+    let Ok(mut stmt) = conn.prepare("PRAGMA table_info(episodes)") else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) else {
+        return false;
+    };
+    let mut has_discreet = false;
+    let mut has_cb = false;
+    let mut has_cr = false;
+    for name in rows.flatten() {
+        match name.as_str() {
+            "discreet" => has_discreet = true,
+            "discreet_challenged_by" => has_cb = true,
+            "discreet_challenge_reason" => has_cr = true,
+            _ => {}
+        }
+    }
+    has_discreet && has_cb && has_cr
+}
+
 pub fn seal_episode_by_id(
     conn: &Connection,
     key: Option<&[u8]>,
@@ -1937,76 +2116,99 @@ pub fn seal_episode_by_id(
     action: &str,
     recorded_at: &str,
 ) -> Result<()> {
+    let has_priv = episodes_has_privacy_columns(conn);
+    let sql = if has_priv {
+        "SELECT id, occurred_at, local_date, title, narrative, author_agent, visibility, category,
+                reconstructed, archived, pinned, thread_id, tags_json, people_json, projects_json,
+                significance, mood, created_at, COALESCE(discreet, 0),
+                discreet_challenged_by, discreet_challenge_reason
+         FROM episodes WHERE id = ?1"
+    } else {
+        "SELECT id, occurred_at, local_date, title, narrative, author_agent, visibility, category,
+                reconstructed, archived, pinned, thread_id, tags_json, people_json, projects_json,
+                significance, mood, created_at, 0, NULL, NULL
+         FROM episodes WHERE id = ?1"
+    };
     let row = conn
-        .query_row(
-            "SELECT id, occurred_at, local_date, title, narrative, author_agent, visibility, category,
-                    reconstructed, archived, pinned, thread_id, tags_json, people_json, projects_json,
-                    significance, mood, created_at
-             FROM episodes WHERE id = ?1",
-            params![episode_id],
-            |r| {
-                let id: String = r.get(0)?;
-                let occurred_at: String = r.get(1)?;
-                let local_date: String = r.get(2)?;
-                let title: String = r.get(3)?;
-                let narrative: String = r.get(4)?;
-                let author: String = r.get(5)?;
-                let visibility: String = r.get(6)?;
-                let category: String = r.get(7)?;
-                let reconstructed: i64 = r.get(8)?;
-                let archived: i64 = r.get(9)?;
-                let pinned: i64 = r.get(10)?;
-                let thread_id: Option<String> = r.get(11)?;
-                let tags_json: String = r.get(12)?;
-                let people_json: String = r.get(13)?;
-                let projects_json: String = r.get(14)?;
-                let significance: String = r.get(15)?;
-                let mood: Option<String> = r.get(16)?;
-                let created_at: String = r.get(17)?;
-                let digest = digest_episode(
-                    &id,
-                    &occurred_at,
-                    &local_date,
-                    &title,
-                    &narrative,
-                    &author,
-                    &visibility,
-                    &category,
-                    reconstructed,
-                    archived,
-                    pinned,
-                    thread_id.as_deref(),
-                    &tags_json,
-                    &people_json,
-                    &projects_json,
-                    &significance,
-                    mood.as_deref(),
-                    &created_at,
-                );
-                let snap = json!({
-                    "item_type": "episode",
-                    "id": id,
-                    "occurred_at": occurred_at,
-                    "local_date": local_date,
-                    "title": title,
-                    "narrative": narrative,
-                    "author_agent": author,
-                    "visibility": visibility,
-                    "category": category,
-                    "reconstructed": reconstructed,
-                    "archived": archived,
-                    "pinned": pinned,
-                    "thread_id": thread_id,
-                    "tags_json": tags_json,
-                    "people_json": people_json,
-                    "projects_json": projects_json,
-                    "significance": significance,
-                    "mood": mood,
-                    "created_at": created_at,
-                });
-                Ok((author, digest, snap))
-            },
-        )
+        .query_row(sql, params![episode_id], |r| {
+            let id: String = r.get(0)?;
+            let occurred_at: String = r.get(1)?;
+            let local_date: String = r.get(2)?;
+            let title: String = r.get(3)?;
+            let narrative: String = r.get(4)?;
+            let author: String = r.get(5)?;
+            let visibility: String = r.get(6)?;
+            let category: String = r.get(7)?;
+            let reconstructed: i64 = r.get(8)?;
+            let archived: i64 = r.get(9)?;
+            let pinned: i64 = r.get(10)?;
+            let thread_id: Option<String> = r.get(11)?;
+            let tags_json: String = r.get(12)?;
+            let people_json: String = r.get(13)?;
+            let projects_json: String = r.get(14)?;
+            let significance: String = r.get(15)?;
+            let mood: Option<String> = r.get(16)?;
+            let created_at: String = r.get(17)?;
+            let discreet: i64 = r.get(18)?;
+            let discreet_challenged_by: Option<String> = r.get(19)?;
+            let discreet_challenge_reason: Option<String> = r.get(20)?;
+            let digest = digest_episode_with_privacy(
+                &id,
+                &occurred_at,
+                &local_date,
+                &title,
+                &narrative,
+                &author,
+                &visibility,
+                &category,
+                reconstructed,
+                archived,
+                pinned,
+                discreet,
+                discreet_challenged_by.as_deref(),
+                discreet_challenge_reason.as_deref(),
+                thread_id.as_deref(),
+                &tags_json,
+                &people_json,
+                &projects_json,
+                &significance,
+                mood.as_deref(),
+                &created_at,
+            );
+            let mut snap = json!({
+                "item_type": "episode",
+                "id": id,
+                "occurred_at": occurred_at,
+                "local_date": local_date,
+                "title": title,
+                "narrative": narrative,
+                "author_agent": author,
+                "visibility": visibility,
+                "category": category,
+                "reconstructed": reconstructed,
+                "archived": archived,
+                "pinned": pinned,
+                "thread_id": thread_id,
+                "tags_json": tags_json,
+                "people_json": people_json,
+                "projects_json": projects_json,
+                "significance": significance,
+                "mood": mood,
+                "created_at": created_at,
+            });
+            if let Some(obj) = snap.as_object_mut() {
+                if discreet != 0 {
+                    obj.insert("discreet".into(), json!(discreet));
+                }
+                if let Some(ref cb) = discreet_challenged_by {
+                    obj.insert("discreet_challenged_by".into(), json!(cb));
+                }
+                if let Some(ref cr) = discreet_challenge_reason {
+                    obj.insert("discreet_challenge_reason".into(), json!(cr));
+                }
+            }
+            Ok((author, digest, snap))
+        })
         .optional()?;
     if let Some((author, digest, snap)) = row {
         append_ledger_entry_with_snapshot(
@@ -2560,12 +2762,20 @@ fn snapshot_live_semantic_items(
 
     // 2. episodes
     {
-        let mut stmt = conn.prepare(
+        let has_priv = episodes_has_privacy_columns(conn);
+        let ep_sql = if has_priv {
             "SELECT id, occurred_at, local_date, title, narrative, author_agent, visibility, category,
                     reconstructed, archived, pinned, thread_id, tags_json, people_json, projects_json,
-                    significance, mood, created_at
-             FROM episodes ORDER BY occurred_at, id",
-        )?;
+                    significance, mood, created_at, COALESCE(discreet, 0),
+                    discreet_challenged_by, discreet_challenge_reason
+             FROM episodes ORDER BY occurred_at, id"
+        } else {
+            "SELECT id, occurred_at, local_date, title, narrative, author_agent, visibility, category,
+                    reconstructed, archived, pinned, thread_id, tags_json, people_json, projects_json,
+                    significance, mood, created_at, 0, NULL, NULL
+             FROM episodes ORDER BY occurred_at, id"
+        };
+        let mut stmt = conn.prepare(ep_sql)?;
         let rows = stmt.query_map([], |r| {
             let id: String = r.get(0)?;
             let occurred_at: String = r.get(1)?;
@@ -2585,7 +2795,10 @@ fn snapshot_live_semantic_items(
             let significance: String = r.get(15)?;
             let mood: Option<String> = r.get(16)?;
             let created_at: String = r.get(17)?;
-            let d = digest_episode(
+            let discreet: i64 = r.get(18)?;
+            let discreet_challenged_by: Option<String> = r.get(19)?;
+            let discreet_challenge_reason: Option<String> = r.get(20)?;
+            let d = digest_episode_with_privacy(
                 &id,
                 &occurred_at,
                 &local_date,
@@ -2597,6 +2810,9 @@ fn snapshot_live_semantic_items(
                 reconstructed,
                 archived,
                 pinned,
+                discreet,
+                discreet_challenged_by.as_deref(),
+                discreet_challenge_reason.as_deref(),
                 thread_id.as_deref(),
                 &tags_json,
                 &people_json,
@@ -2605,7 +2821,7 @@ fn snapshot_live_semantic_items(
                 mood.as_deref(),
                 &created_at,
             );
-            let snap = json!({
+            let mut snap = json!({
                 "item_type": "episode",
                 "id": id,
                 "occurred_at": occurred_at,
@@ -2626,6 +2842,17 @@ fn snapshot_live_semantic_items(
                 "mood": mood,
                 "created_at": created_at,
             });
+            if let Some(obj) = snap.as_object_mut() {
+                if discreet != 0 {
+                    obj.insert("discreet".into(), json!(discreet));
+                }
+                if let Some(ref cb) = discreet_challenged_by {
+                    obj.insert("discreet_challenged_by".into(), json!(cb));
+                }
+                if let Some(ref cr) = discreet_challenge_reason {
+                    obj.insert("discreet_challenge_reason".into(), json!(cr));
+                }
+            }
             Ok((author, id, d, snap))
         })?;
         for r in rows {
@@ -4702,37 +4929,49 @@ pub fn verify_single_item(
                 None
             }
         }
-        "episode" => conn
-            .query_row(
+        "episode" => {
+            let has_priv = episodes_has_privacy_columns(conn);
+            let ep_sql = if has_priv {
                 "SELECT id, occurred_at, local_date, title, narrative, author_agent, visibility, category,
                         reconstructed, archived, pinned, thread_id, tags_json, people_json, projects_json,
-                        significance, mood, created_at
-                 FROM episodes WHERE id = ?1",
-                params![item_id],
-                |r| {
-                    Ok(digest_episode(
-                        &r.get::<_, String>(0)?,
-                        &r.get::<_, String>(1)?,
-                        &r.get::<_, String>(2)?,
-                        &r.get::<_, String>(3)?,
-                        &r.get::<_, String>(4)?,
-                        &r.get::<_, String>(5)?,
-                        &r.get::<_, String>(6)?,
-                        &r.get::<_, String>(7)?,
-                        r.get::<_, i64>(8)?,
-                        r.get::<_, i64>(9)?,
-                        r.get::<_, i64>(10)?,
-                        r.get::<_, Option<String>>(11)?.as_deref(),
-                        &r.get::<_, String>(12)?,
-                        &r.get::<_, String>(13)?,
-                        &r.get::<_, String>(14)?,
-                        &r.get::<_, String>(15)?,
-                        r.get::<_, Option<String>>(16)?.as_deref(),
-                        &r.get::<_, String>(17)?,
-                    ))
-                },
-            )
-            .optional()?,
+                        significance, mood, created_at, COALESCE(discreet, 0),
+                        discreet_challenged_by, discreet_challenge_reason
+                 FROM episodes WHERE id = ?1"
+            } else {
+                "SELECT id, occurred_at, local_date, title, narrative, author_agent, visibility, category,
+                        reconstructed, archived, pinned, thread_id, tags_json, people_json, projects_json,
+                        significance, mood, created_at, 0, NULL, NULL
+                 FROM episodes WHERE id = ?1"
+            };
+            conn.query_row(ep_sql, params![item_id], |r| {
+                let cb: Option<String> = r.get(19)?;
+                let cr: Option<String> = r.get(20)?;
+                Ok(digest_episode_with_privacy(
+                    &r.get::<_, String>(0)?,
+                    &r.get::<_, String>(1)?,
+                    &r.get::<_, String>(2)?,
+                    &r.get::<_, String>(3)?,
+                    &r.get::<_, String>(4)?,
+                    &r.get::<_, String>(5)?,
+                    &r.get::<_, String>(6)?,
+                    &r.get::<_, String>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, i64>(9)?,
+                    r.get::<_, i64>(10)?,
+                    r.get::<_, i64>(18)?,
+                    cb.as_deref(),
+                    cr.as_deref(),
+                    r.get::<_, Option<String>>(11)?.as_deref(),
+                    &r.get::<_, String>(12)?,
+                    &r.get::<_, String>(13)?,
+                    &r.get::<_, String>(14)?,
+                    &r.get::<_, String>(15)?,
+                    r.get::<_, Option<String>>(16)?.as_deref(),
+                    &r.get::<_, String>(17)?,
+                ))
+            })
+            .optional()?
+        }
         "chapter" => conn
             .query_row(
                 "SELECT id, level, start_date, end_date, title, summary, author_agent, written_by,
