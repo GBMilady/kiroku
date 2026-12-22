@@ -234,6 +234,171 @@ fn decompress_snapshot(blob: &[u8]) -> Result<Value> {
     Ok(serde_json::from_slice(&out)?)
 }
 
+fn find_preceding_episode_amendment_id(
+    conn: &Connection,
+    scope: &str,
+    before_seq: i64,
+    ep_id: &str,
+    recorded_at: &str,
+) -> Option<i64> {
+    // Primary: exact amendment sealed immediately before the episode transition in the same tx.
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT item_id, snapshot_gz FROM integrity_ledger \
+         WHERE scope = ?1 AND seq < ?2 AND item_type = 'amendment' \
+         ORDER BY seq DESC LIMIT 16",
+    ) && let Ok(rows) = stmt.query_map(params![scope, before_seq], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, Option<Vec<u8>>>(1)?))
+    }) {
+        for row in rows.flatten() {
+            let (ledger_item_id, snap_blob) = row;
+            if let Some(blob) = snap_blob
+                && let Ok(snap) = decompress_snapshot(&blob)
+                && snap.get("target_item_type").and_then(Value::as_str) == Some("episode")
+                && snap.get("item_id").and_then(Value::as_str) == Some(ep_id)
+            {
+                if let Some(id) = snap.get("id").and_then(Value::as_i64) {
+                    return Some(id);
+                }
+                if let Ok(id) = ledger_item_id.parse::<i64>() {
+                    return Some(id);
+                }
+            }
+        }
+    }
+    // Fallback for legacy rows without compressed amendment snapshots: match by timestamp.
+    conn.query_row(
+        "SELECT MAX(id) FROM amendment_history \
+         WHERE item_type = 'episode' AND item_id = ?1 AND amended_at <= ?2",
+        params![ep_id, recorded_at],
+        |r| r.get::<_, Option<i64>>(0),
+    )
+    .ok()
+    .flatten()
+}
+
+/// Derive the exact `amendment_history.id` cutoff for a pre-v1.4.4 `private -> group` episode
+/// promotion from `integrity_ledger` (where `promoted_from_private_amend_id` is still `NULL`).
+/// Returns `None` if the episode was never private before becoming `group`.
+pub(crate) fn episode_promotion_amend_id_from_ledger(
+    conn: &Connection,
+    ep_id: &str,
+) -> Option<i64> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT seq, scope, snapshot_gz, recorded_at FROM integrity_ledger \
+             WHERE item_type = 'episode' AND item_id = ?1 \
+             ORDER BY seq ASC",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map(params![ep_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<Vec<u8>>>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })
+        .ok()?;
+    let mut saw_private = false;
+    for row in rows.flatten() {
+        let (seq, scope, snap_blob, recorded_at) = row;
+        let Some(blob) = snap_blob else {
+            continue;
+        };
+        let Ok(snap) = decompress_snapshot(&blob) else {
+            continue;
+        };
+        let vis = snap
+            .get("visibility")
+            .and_then(Value::as_str)
+            .unwrap_or("group");
+        if vis == "private" {
+            saw_private = true;
+        } else if saw_private && vis == "group" {
+            return find_preceding_episode_amendment_id(conn, &scope, seq, ep_id, &recorded_at);
+        }
+    }
+    None
+}
+
+/// Persist ledger-derived promotion cutoffs into the sealed `promoted_from_private_amend_id` column.
+/// `--force-rebuild-chain` deletes the ledger, which is the only evidence of a pre-v1.4.4
+/// `private -> group` promotion, so this MUST run before that delete (the rebuild re-digests rows).
+fn persist_legacy_promotion_cutoffs(
+    conn: &Connection,
+    scopes_filter: Option<&BTreeSet<String>>,
+) -> Result<()> {
+    let rows: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT id, author_agent FROM episodes \
+             WHERE visibility = 'group' AND promoted_from_private_amend_id IS NULL",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    for (id, author) in rows {
+        // Never touch a scope that is not being re-sealed in this rebuild.
+        if scopes_filter.is_some_and(|f| !f.contains(&author)) {
+            continue;
+        }
+        if let Some(amend_id) = episode_promotion_amend_id_from_ledger(conn, &id) {
+            conn.execute(
+                "UPDATE episodes SET promoted_from_private_amend_id = ?1 WHERE id = ?2",
+                params![amend_id, id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Derive the exact `amendment_history.id` of the most recent `discreet: 0 -> 1` transition for
+/// a pre-v1.4.4 discreet episode (`discreet_reason IS NULL`), so unrelated later amendments can
+/// never overwrite or invent a discreet veil reason.
+pub(crate) fn episode_legacy_discreet_amend_id_from_ledger(
+    conn: &Connection,
+    ep_id: &str,
+) -> Option<i64> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT seq, scope, snapshot_gz, recorded_at FROM integrity_ledger \
+             WHERE item_type = 'episode' AND item_id = ?1 \
+             ORDER BY seq ASC",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map(params![ep_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<Vec<u8>>>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })
+        .ok()?;
+    let mut prev_discreet = false;
+    let mut latest_transition: Option<(i64, String, String)> = None;
+    for row in rows.flatten() {
+        let (seq, scope, snap_blob, recorded_at) = row;
+        let Some(blob) = snap_blob else {
+            continue;
+        };
+        let Ok(snap) = decompress_snapshot(&blob) else {
+            continue;
+        };
+        let cur_discreet = match snap.get("discreet") {
+            Some(Value::Bool(b)) => *b,
+            Some(Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+            _ => false,
+        };
+        if !prev_discreet && cur_discreet {
+            latest_transition = Some((seq, scope, recorded_at));
+        }
+        prev_discreet = cur_discreet;
+    }
+    let (seq, scope, recorded_at) = latest_transition?;
+    find_preceding_episode_amendment_id(conn, &scope, seq, ep_id, &recorded_at)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_chain_hash(
     seq: i64,
@@ -489,9 +654,10 @@ pub fn digest_episode_with_discreet(
     sha256_hex(&buf)
 }
 
-/// Canonical episode digest supporting `discreet` and optional sibling `challenge_discreet` callouts.
-/// Bit-for-bit identical to [`digest_episode`] when `discreet == 0 && challenged_by.is_none()`,
-/// and bit-for-bit identical to [`digest_episode_with_discreet`] when `challenged_by.is_none()`.
+/// Canonical episode digest supporting `discreet`, `discreet_reason`, optional sibling
+/// `challenge_discreet` callouts, and `promoted_from_private_amend_id`.
+/// Bit-for-bit identical to [`digest_episode`] when all optional privacy fields are unset/zero,
+/// and bit-for-bit identical to [`digest_episode_with_discreet`] when only `discreet=1` is set.
 #[allow(clippy::too_many_arguments)]
 pub fn digest_episode_with_privacy(
     id: &str,
@@ -516,7 +682,64 @@ pub fn digest_episode_with_privacy(
     mood: Option<&str>,
     created_at: &str,
 ) -> String {
-    if discreet_challenged_by.is_none() {
+    digest_episode_full(
+        id,
+        occurred_at,
+        local_date,
+        title,
+        narrative,
+        author_agent,
+        visibility,
+        category,
+        reconstructed,
+        archived,
+        pinned,
+        discreet,
+        None,
+        discreet_challenged_by,
+        discreet_challenge_reason,
+        None,
+        thread_id,
+        tags_json,
+        people_json,
+        projects_json,
+        significance,
+        mood,
+        created_at,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn digest_episode_full(
+    id: &str,
+    occurred_at: &str,
+    local_date: &str,
+    title: &str,
+    narrative: &str,
+    author_agent: &str,
+    visibility: &str,
+    category: &str,
+    reconstructed: i64,
+    archived: i64,
+    pinned: i64,
+    discreet: i64,
+    discreet_reason: Option<&str>,
+    discreet_challenged_by: Option<&str>,
+    discreet_challenge_reason: Option<&str>,
+    promoted_from_private_amend_id: Option<i64>,
+    thread_id: Option<&str>,
+    tags_json: &str,
+    people_json: &str,
+    projects_json: &str,
+    significance: &str,
+    mood: Option<&str>,
+    created_at: &str,
+) -> String {
+    if discreet_reason.is_none()
+        && discreet_challenged_by.is_none()
+        && discreet_challenge_reason.is_none()
+        && promoted_from_private_amend_id.is_none()
+    {
         return digest_episode_with_discreet(
             id,
             occurred_at,
@@ -539,7 +762,7 @@ pub fn digest_episode_with_privacy(
             created_at,
         );
     }
-    let mut buf = Vec::with_capacity(title.len() + narrative.len() + 320);
+    let mut buf = Vec::with_capacity(title.len() + narrative.len() + 360);
     push_field(&mut buf, "episode:v2");
     push_field(&mut buf, id);
     push_field(&mut buf, occurred_at);
@@ -562,10 +785,18 @@ pub fn digest_episode_with_privacy(
     if discreet != 0 {
         push_field(&mut buf, "discreet:1");
     }
-    if let Some(cb) = discreet_challenged_by {
+    if discreet_challenged_by.is_some() || discreet_challenge_reason.is_some() {
         push_field(&mut buf, "discreet_challenge");
-        push_field(&mut buf, cb);
+        push_field(&mut buf, discreet_challenged_by.unwrap_or(""));
         push_field(&mut buf, discreet_challenge_reason.unwrap_or(""));
+    }
+    if let Some(dr) = discreet_reason {
+        push_field(&mut buf, "discreet_reason");
+        push_field(&mut buf, dr);
+    }
+    if let Some(pid) = promoted_from_private_amend_id {
+        push_field(&mut buf, "promoted_from_private_amend_id");
+        push_field(&mut buf, &pid.to_string());
     }
     sha256_hex(&buf)
 }
@@ -712,29 +943,45 @@ fn digest_snapshot_json(v: &Value) -> Option<String> {
             req_i("version")?,
             req_s("updated_at")?,
         )),
-        "episode" => Some(digest_episode_with_privacy(
-            req_s("id")?,
-            req_s("occurred_at")?,
-            req_s("local_date")?,
-            req_s("title")?,
-            req_s("narrative")?,
-            req_s("author_agent")?,
-            req_s("visibility")?,
-            req_s("category")?,
-            req_i("reconstructed")?,
-            req_i("archived")?,
-            req_i("pinned")?,
-            obj.get("discreet").and_then(Value::as_i64).unwrap_or(0),
-            obj.get("discreet_challenged_by").and_then(Value::as_str),
-            obj.get("discreet_challenge_reason").and_then(Value::as_str),
-            req_opt_s("thread_id")?,
-            req_s("tags_json")?,
-            req_s("people_json")?,
-            req_s("projects_json")?,
-            req_s("significance")?,
-            req_opt_s("mood")?,
-            req_s("created_at")?,
-        )),
+        "episode" => {
+            let opt_typed_i = |k: &str| -> Option<Option<i64>> {
+                match obj.get(k) {
+                    None | Some(Value::Null) => Some(None),
+                    Some(v) => v.as_i64().map(Some),
+                }
+            };
+            let opt_typed_s = |k: &str| -> Option<Option<&str>> {
+                match obj.get(k) {
+                    None | Some(Value::Null) => Some(None),
+                    Some(v) => v.as_str().map(Some),
+                }
+            };
+            Some(digest_episode_full(
+                req_s("id")?,
+                req_s("occurred_at")?,
+                req_s("local_date")?,
+                req_s("title")?,
+                req_s("narrative")?,
+                req_s("author_agent")?,
+                req_s("visibility")?,
+                req_s("category")?,
+                req_i("reconstructed")?,
+                req_i("archived")?,
+                req_i("pinned")?,
+                opt_typed_i("discreet")?.unwrap_or(0),
+                opt_typed_s("discreet_reason")?,
+                opt_typed_s("discreet_challenged_by")?,
+                opt_typed_s("discreet_challenge_reason")?,
+                opt_typed_i("promoted_from_private_amend_id")?,
+                req_opt_s("thread_id")?,
+                req_s("tags_json")?,
+                req_s("people_json")?,
+                req_s("projects_json")?,
+                req_s("significance")?,
+                req_opt_s("mood")?,
+                req_s("created_at")?,
+            ))
+        }
         "chapter" => Some(digest_chapter(
             req_s("id")?,
             req_s("level")?,
@@ -922,8 +1169,10 @@ fn compute_snapshot_diff(before: &Value, after: &Value, field_window: usize) -> 
             "archived",
             "pinned",
             "discreet",
+            "discreet_reason",
             "discreet_challenged_by",
             "discreet_challenge_reason",
+            "promoted_from_private_amend_id",
             "thread_id",
             "occurred_at",
             "local_date",
@@ -2088,25 +2337,73 @@ pub fn verified_core_section_history(
     Ok((ok, first_err, revisions))
 }
 
-fn episodes_has_privacy_columns(conn: &Connection) -> bool {
+struct EpisodePrivacyCols {
+    has_discreet: bool,
+    has_discreet_reason: bool,
+    has_challenged_by: bool,
+    has_challenge_reason: bool,
+    has_promoted_amend_id: bool,
+}
+
+fn inspect_episode_privacy_columns(conn: &Connection) -> EpisodePrivacyCols {
+    let mut cols = EpisodePrivacyCols {
+        has_discreet: false,
+        has_discreet_reason: false,
+        has_challenged_by: false,
+        has_challenge_reason: false,
+        has_promoted_amend_id: false,
+    };
     let Ok(mut stmt) = conn.prepare("PRAGMA table_info(episodes)") else {
-        return false;
+        return cols;
     };
     let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) else {
-        return false;
+        return cols;
     };
-    let mut has_discreet = false;
-    let mut has_cb = false;
-    let mut has_cr = false;
     for name in rows.flatten() {
         match name.as_str() {
-            "discreet" => has_discreet = true,
-            "discreet_challenged_by" => has_cb = true,
-            "discreet_challenge_reason" => has_cr = true,
+            "discreet" => cols.has_discreet = true,
+            "discreet_reason" => cols.has_discreet_reason = true,
+            "discreet_challenged_by" => cols.has_challenged_by = true,
+            "discreet_challenge_reason" => cols.has_challenge_reason = true,
+            "promoted_from_private_amend_id" => cols.has_promoted_amend_id = true,
             _ => {}
         }
     }
-    has_discreet && has_cb && has_cr
+    cols
+}
+
+fn episode_select_expr(conn: &Connection) -> String {
+    let c = inspect_episode_privacy_columns(conn);
+    let e_discreet = if c.has_discreet {
+        "COALESCE(discreet, 0)"
+    } else {
+        "0"
+    };
+    let e_cb = if c.has_challenged_by {
+        "discreet_challenged_by"
+    } else {
+        "NULL"
+    };
+    let e_cr = if c.has_challenge_reason {
+        "discreet_challenge_reason"
+    } else {
+        "NULL"
+    };
+    let e_dr = if c.has_discreet_reason {
+        "discreet_reason"
+    } else {
+        "NULL"
+    };
+    let e_promo = if c.has_promoted_amend_id {
+        "promoted_from_private_amend_id"
+    } else {
+        "NULL"
+    };
+    format!(
+        "SELECT id, occurred_at, local_date, title, narrative, author_agent, visibility, category, \
+         reconstructed, archived, pinned, thread_id, tags_json, people_json, projects_json, \
+         significance, mood, created_at, {e_discreet}, {e_cb}, {e_cr}, {e_dr}, {e_promo} FROM episodes"
+    )
 }
 
 pub fn seal_episode_by_id(
@@ -2116,21 +2413,9 @@ pub fn seal_episode_by_id(
     action: &str,
     recorded_at: &str,
 ) -> Result<()> {
-    let has_priv = episodes_has_privacy_columns(conn);
-    let sql = if has_priv {
-        "SELECT id, occurred_at, local_date, title, narrative, author_agent, visibility, category,
-                reconstructed, archived, pinned, thread_id, tags_json, people_json, projects_json,
-                significance, mood, created_at, COALESCE(discreet, 0),
-                discreet_challenged_by, discreet_challenge_reason
-         FROM episodes WHERE id = ?1"
-    } else {
-        "SELECT id, occurred_at, local_date, title, narrative, author_agent, visibility, category,
-                reconstructed, archived, pinned, thread_id, tags_json, people_json, projects_json,
-                significance, mood, created_at, 0, NULL, NULL
-         FROM episodes WHERE id = ?1"
-    };
+    let sql = format!("{} WHERE id = ?1", episode_select_expr(conn));
     let row = conn
-        .query_row(sql, params![episode_id], |r| {
+        .query_row(&sql, params![episode_id], |r| {
             let id: String = r.get(0)?;
             let occurred_at: String = r.get(1)?;
             let local_date: String = r.get(2)?;
@@ -2152,7 +2437,9 @@ pub fn seal_episode_by_id(
             let discreet: i64 = r.get(18)?;
             let discreet_challenged_by: Option<String> = r.get(19)?;
             let discreet_challenge_reason: Option<String> = r.get(20)?;
-            let digest = digest_episode_with_privacy(
+            let discreet_reason: Option<String> = r.get(21)?;
+            let promoted_from_private_amend_id: Option<i64> = r.get(22)?;
+            let digest = digest_episode_full(
                 &id,
                 &occurred_at,
                 &local_date,
@@ -2165,8 +2452,10 @@ pub fn seal_episode_by_id(
                 archived,
                 pinned,
                 discreet,
+                discreet_reason.as_deref(),
                 discreet_challenged_by.as_deref(),
                 discreet_challenge_reason.as_deref(),
+                promoted_from_private_amend_id,
                 thread_id.as_deref(),
                 &tags_json,
                 &people_json,
@@ -2200,11 +2489,17 @@ pub fn seal_episode_by_id(
                 if discreet != 0 {
                     obj.insert("discreet".into(), json!(discreet));
                 }
+                if let Some(ref dr) = discreet_reason {
+                    obj.insert("discreet_reason".into(), json!(dr));
+                }
                 if let Some(ref cb) = discreet_challenged_by {
                     obj.insert("discreet_challenged_by".into(), json!(cb));
                 }
                 if let Some(ref cr) = discreet_challenge_reason {
                     obj.insert("discreet_challenge_reason".into(), json!(cr));
+                }
+                if let Some(pid) = promoted_from_private_amend_id {
+                    obj.insert("promoted_from_private_amend_id".into(), json!(pid));
                 }
             }
             Ok((author, digest, snap))
@@ -2762,20 +3057,8 @@ fn snapshot_live_semantic_items(
 
     // 2. episodes
     {
-        let has_priv = episodes_has_privacy_columns(conn);
-        let ep_sql = if has_priv {
-            "SELECT id, occurred_at, local_date, title, narrative, author_agent, visibility, category,
-                    reconstructed, archived, pinned, thread_id, tags_json, people_json, projects_json,
-                    significance, mood, created_at, COALESCE(discreet, 0),
-                    discreet_challenged_by, discreet_challenge_reason
-             FROM episodes ORDER BY occurred_at, id"
-        } else {
-            "SELECT id, occurred_at, local_date, title, narrative, author_agent, visibility, category,
-                    reconstructed, archived, pinned, thread_id, tags_json, people_json, projects_json,
-                    significance, mood, created_at, 0, NULL, NULL
-             FROM episodes ORDER BY occurred_at, id"
-        };
-        let mut stmt = conn.prepare(ep_sql)?;
+        let ep_sql = format!("{} ORDER BY occurred_at, id", episode_select_expr(conn));
+        let mut stmt = conn.prepare(&ep_sql)?;
         let rows = stmt.query_map([], |r| {
             let id: String = r.get(0)?;
             let occurred_at: String = r.get(1)?;
@@ -2798,7 +3081,9 @@ fn snapshot_live_semantic_items(
             let discreet: i64 = r.get(18)?;
             let discreet_challenged_by: Option<String> = r.get(19)?;
             let discreet_challenge_reason: Option<String> = r.get(20)?;
-            let d = digest_episode_with_privacy(
+            let discreet_reason: Option<String> = r.get(21)?;
+            let promoted_from_private_amend_id: Option<i64> = r.get(22)?;
+            let d = digest_episode_full(
                 &id,
                 &occurred_at,
                 &local_date,
@@ -2811,8 +3096,10 @@ fn snapshot_live_semantic_items(
                 archived,
                 pinned,
                 discreet,
+                discreet_reason.as_deref(),
                 discreet_challenged_by.as_deref(),
                 discreet_challenge_reason.as_deref(),
+                promoted_from_private_amend_id,
                 thread_id.as_deref(),
                 &tags_json,
                 &people_json,
@@ -2846,11 +3133,17 @@ fn snapshot_live_semantic_items(
                 if discreet != 0 {
                     obj.insert("discreet".into(), json!(discreet));
                 }
+                if let Some(ref dr) = discreet_reason {
+                    obj.insert("discreet_reason".into(), json!(dr));
+                }
                 if let Some(ref cb) = discreet_challenged_by {
                     obj.insert("discreet_challenged_by".into(), json!(cb));
                 }
                 if let Some(ref cr) = discreet_challenge_reason {
                     obj.insert("discreet_challenge_reason".into(), json!(cr));
+                }
+                if let Some(pid) = promoted_from_private_amend_id {
+                    obj.insert("promoted_from_private_amend_id".into(), json!(pid));
                 }
             }
             Ok((author, id, d, snap))
@@ -4930,23 +5223,13 @@ pub fn verify_single_item(
             }
         }
         "episode" => {
-            let has_priv = episodes_has_privacy_columns(conn);
-            let ep_sql = if has_priv {
-                "SELECT id, occurred_at, local_date, title, narrative, author_agent, visibility, category,
-                        reconstructed, archived, pinned, thread_id, tags_json, people_json, projects_json,
-                        significance, mood, created_at, COALESCE(discreet, 0),
-                        discreet_challenged_by, discreet_challenge_reason
-                 FROM episodes WHERE id = ?1"
-            } else {
-                "SELECT id, occurred_at, local_date, title, narrative, author_agent, visibility, category,
-                        reconstructed, archived, pinned, thread_id, tags_json, people_json, projects_json,
-                        significance, mood, created_at, 0, NULL, NULL
-                 FROM episodes WHERE id = ?1"
-            };
-            conn.query_row(ep_sql, params![item_id], |r| {
+            let ep_sql = format!("{} WHERE id = ?1", episode_select_expr(conn));
+            conn.query_row(&ep_sql, params![item_id], |r| {
                 let cb: Option<String> = r.get(19)?;
                 let cr: Option<String> = r.get(20)?;
-                Ok(digest_episode_with_privacy(
+                let dr: Option<String> = r.get(21)?;
+                let promo: Option<i64> = r.get(22)?;
+                Ok(digest_episode_full(
                     &r.get::<_, String>(0)?,
                     &r.get::<_, String>(1)?,
                     &r.get::<_, String>(2)?,
@@ -4959,8 +5242,10 @@ pub fn verify_single_item(
                     r.get::<_, i64>(9)?,
                     r.get::<_, i64>(10)?,
                     r.get::<_, i64>(18)?,
+                    dr.as_deref(),
                     cb.as_deref(),
                     cr.as_deref(),
+                    promo,
                     r.get::<_, Option<String>>(11)?.as_deref(),
                     &r.get::<_, String>(12)?,
                     &r.get::<_, String>(13)?,
@@ -5278,6 +5563,7 @@ pub fn reseal_integrity(
         .unwrap_or_else(|| GENESIS_PREV_HASH.to_string());
 
     if force_rebuild_chain {
+        persist_legacy_promotion_cutoffs(&tx, scopes_filter)?;
         if let Some(filter) = scopes_filter {
             for sc in filter {
                 tx.execute("DELETE FROM integrity_ledger WHERE scope = ?1", params![sc])?;
