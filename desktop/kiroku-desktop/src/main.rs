@@ -3,9 +3,9 @@
 use kiroku_desktop_data::{
     AgentIdentity, AppUpdateInfo, AppUpdateInstallResult, BackfillDiscoverSnapshot,
     BackfillRunRequest, BackfillRunResult, CausalGraph, ChainVerifyResult, ChapterDetail,
-    CliActionResult, ConfigSaveRequest, ConfigSaveResult, CoreSectionRow, DaemonControlResult,
-    DesktopStore, EmbedderCatalogSnapshot, EmbedderDownloadResult, EpisodeRow, FactRow, HubNode,
-    InitRequest, InitResult, ItemEvidenceDetails, OpsSnapshot, OverviewStats,
+    CliActionResult, ConfigSaveRequest, ConfigSaveResult, CoreSectionRow, CustomMcpApplyRequest,
+    DaemonControlResult, DesktopStore, EmbedderCatalogSnapshot, EmbedderDownloadResult, EpisodeRow,
+    FactRow, HubNode, InitRequest, InitResult, ItemEvidenceDetails, OpsSnapshot, OverviewStats,
     PostUpdateReconcileResult, PostUpdateState, RawTurnRow, RedactedConfigSnapshot, RigorSnapshot,
     SetupStatusSnapshot, SpotlightResponse, open_verified_github_url, run_live_event_loop,
 };
@@ -233,6 +233,17 @@ fn apply_harness_mcp(
     state
         .store
         .apply_harness_mcp(&harness, &agent_id, budget)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn apply_custom_mcp_json(
+    state: State<'_, AppState>,
+    req: CustomMcpApplyRequest,
+) -> Result<CliActionResult, String> {
+    state
+        .store
+        .apply_custom_mcp_json(&req)
         .map_err(|e| e.to_string())
 }
 
@@ -593,6 +604,7 @@ fn main() {
             get_setup_status,
             run_kiroku_init,
             apply_harness_mcp,
+            apply_custom_mcp_json,
             run_sync_harnesses,
             discover_backfill,
             run_backfill_prepare,

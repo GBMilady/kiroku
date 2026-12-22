@@ -475,6 +475,15 @@ pub struct BackfillRunResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomMcpApplyRequest {
+    pub config_path: Option<String>,
+    pub container_key: String,
+    pub agent_id: String,
+    pub budget: i64,
+    pub extra_transcript_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CliActionResult {
     pub ok: bool,
     pub summary: String,
@@ -4033,6 +4042,155 @@ impl DesktopStore {
                 format!("Sleep consolidation complete for {target_label}")
             },
             detail,
+        })
+    }
+
+    /// Wire an unlisted MCP-compatible client by atomically merging a `kiroku` server block into
+    /// a user-specified JSON config file (`mcpServers` / `context_servers` / `mcp`) and/or adding
+    /// an extra transcript directory into `[paths] extra_transcript_dirs`.
+    pub fn apply_custom_mcp_json(&self, req: &CustomMcpApplyRequest) -> Result<CliActionResult> {
+        let data_dir = self.data_dir();
+        let container = req.container_key.trim();
+        if !matches!(container, "mcpServers" | "context_servers" | "mcp") {
+            anyhow::bail!(
+                "unsupported JSON container key '{container}'; expected mcpServers, context_servers, or mcp"
+            );
+        }
+        let agent = req.agent_id.trim();
+        if !is_safe_slug(agent) {
+            anyhow::bail!("invalid agent_id '{agent}'");
+        }
+        let budget = req.budget.clamp(2048, 49152);
+        let kiroku_bin = locate_kiroku_binary(data_dir)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| "kiroku".to_string());
+
+        let mut actions: Vec<String> = Vec::new();
+
+        // 1. Optional safe JSON merge into target MCP client config file
+        if let Some(raw_path) = req
+            .config_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let home = user_home_dir();
+            let target = expand_tilde_path(raw_path, home.as_deref());
+            if !target.is_absolute() {
+                anyhow::bail!("MCP config path must be absolute or start with ~/");
+            }
+            if target
+                .symlink_metadata()
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                anyhow::bail!("refusing to write through symlink: {}", target.display());
+            }
+            let mut doc: serde_json::Value = if target.exists() {
+                let raw = std::fs::read_to_string(&target)
+                    .with_context(|| format!("failed to read {}", target.display()))?;
+                if raw.trim().is_empty() {
+                    serde_json::json!({})
+                } else {
+                    serde_json::from_str(&raw)
+                        .with_context(|| format!("{} is not valid JSON", target.display()))?
+                }
+            } else {
+                serde_json::json!({})
+            };
+            let root = doc.as_object_mut().ok_or_else(|| {
+                anyhow::anyhow!("{} root must be a JSON object", target.display())
+            })?;
+
+            let entry = if container == "context_servers" {
+                // Zed context_servers schema
+                serde_json::json!({
+                    "command": {
+                        "path": kiroku_bin,
+                        "args": ["--data-dir", data_dir.to_string_lossy(), "mcp"],
+                        "env": {
+                            "KIROKU_AGENT_ID": agent,
+                            "KIROKU_BRIEF_BUDGET": budget.to_string(),
+                        }
+                    }
+                })
+            } else if container == "mcp" {
+                // OpenCode-style local MCP schema
+                serde_json::json!({
+                    "type": "local",
+                    "command": [kiroku_bin, "--data-dir", data_dir.to_string_lossy(), "mcp"],
+                    "environment": {
+                        "KIROKU_AGENT_ID": agent,
+                        "KIROKU_BRIEF_BUDGET": budget.to_string(),
+                    },
+                    "enabled": true,
+                })
+            } else {
+                // Standard MCP JSON schema (Windsurf, Cline, Roo Code, Claude Desktop, Cursor, etc.)
+                serde_json::json!({
+                    "command": kiroku_bin,
+                    "args": ["--data-dir", data_dir.to_string_lossy(), "mcp"],
+                    "env": {
+                        "KIROKU_AGENT_ID": agent,
+                        "KIROKU_BRIEF_BUDGET": budget.to_string(),
+                    }
+                })
+            };
+
+            let servers = root
+                .entry(container.to_string())
+                .or_insert_with(|| serde_json::json!({}));
+            let servers_obj = servers.as_object_mut().ok_or_else(|| {
+                anyhow::anyhow!("'{container}' in {} is not a JSON object", target.display())
+            })?;
+            servers_obj.insert("kiroku".to_string(), entry);
+
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if target.exists() {
+                let bak = target.with_extension("json.kiroku.bak");
+                let _ = std::fs::copy(&target, &bak);
+            }
+            let tmp = target.with_extension(format!("kiroku.tmp.{}", std::process::id()));
+            std::fs::write(&tmp, serde_json::to_string_pretty(&doc)? + "\n")?;
+            std::fs::rename(&tmp, &target)?;
+            actions.push(format!("wired {container}.kiroku in {}", target.display()));
+        }
+
+        // 2. Optional transcript directory registration in [paths] extra_transcript_dirs
+        if let Some(raw_dir) = req
+            .extra_transcript_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let cfg = self.read_config_redacted()?;
+            let mut dirs = cfg.paths_extra_transcript_dirs;
+            if !dirs.iter().any(|d| d == raw_dir) {
+                dirs.push(raw_dir.to_string());
+                let save_req = ConfigSaveRequest {
+                    expected_sha256: cfg.config_sha256,
+                    changes: vec![ConfigChange {
+                        section: "paths".to_string(),
+                        key: "extra_transcript_dirs".to_string(),
+                        value: Some(serde_json::json!(dirs)),
+                    }],
+                    sleep_agents: None,
+                    reload_daemon: true,
+                };
+                self.save_config_patch(&save_req)?;
+                actions.push(format!("added {raw_dir} to [paths] extra_transcript_dirs"));
+            }
+        }
+
+        if actions.is_empty() {
+            anyhow::bail!("provide a target MCP JSON path and/or an extra transcript directory");
+        }
+        Ok(CliActionResult {
+            ok: true,
+            summary: format!("Custom harness updated: {}", actions.join(" · ")),
+            detail: None,
         })
     }
 
@@ -8651,6 +8809,33 @@ old-alias = "neon"
         store.acknowledge_post_update().unwrap();
         let after = store.check_post_update_state().unwrap();
         assert!(!after.needs_reconcile);
+
+        // Custom unlisted MCP JSON merge preserves existing servers cleanly
+        let custom_cfg = dir.join("windsurf_mcp.json");
+        std::fs::write(
+            &custom_cfg,
+            r#"{"mcpServers":{"other":{"command":"echo","args":["hi"]}}}"#,
+        )
+        .unwrap();
+        let res = store
+            .apply_custom_mcp_json(&CustomMcpApplyRequest {
+                config_path: Some(custom_cfg.to_string_lossy().to_string()),
+                container_key: "mcpServers".into(),
+                agent_id: "neon".into(),
+                budget: 16384,
+                extra_transcript_dir: None,
+            })
+            .unwrap();
+        assert!(res.ok);
+        let merged: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&custom_cfg).unwrap()).unwrap();
+        assert!(merged.pointer("/mcpServers/other").is_some());
+        assert_eq!(
+            merged
+                .pointer("/mcpServers/kiroku/env/KIROKU_AGENT_ID")
+                .and_then(|v| v.as_str()),
+            Some("neon")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

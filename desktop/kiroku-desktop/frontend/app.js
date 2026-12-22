@@ -225,6 +225,16 @@
       remapModel: null,
       showAllModels: false,
       initDraft: null,
+      editHarnessSlug: null,
+      customHarnessOpen: false,
+      customHarness: {
+        preset: 'windsurf',
+        configPath: '~/.codeium/windsurf/mcp_config.json',
+        containerKey: 'mcpServers',
+        agentId: '',
+        budget: 16384,
+        transcriptDir: '',
+      },
     },
     lineageCreatorOpen: false,
     lineageFilter: '',
@@ -3172,12 +3182,195 @@
     if (bRestart) { bRestart.classList.toggle('hidden', !daemonOnline); bRestart.disabled = state.daemonBusy; }
     if (bStop) { bStop.classList.toggle('hidden', !daemonOnline); bStop.disabled = state.daemonBusy; }
 
-    renderOpsConsoleHost($('ops-console'), state.opsConsole, () => {
-      state.opsConsole = null;
-      renderOps();
-    });
-
     renderHarnessWizard();
+  }
+
+  // ---- PRETTY STRUCTURED DIAGNOSTIC REPORT MODAL (DOCTOR / SLEEP / FORENSIC DIFF) ----
+  const reportOpen = () => !$('report-backdrop').classList.contains('hidden');
+  function closeReportModal() { $('report-backdrop').classList.add('hidden'); }
+
+  function renderDoctorPretty(rawText) {
+    let data = null;
+    try { data = JSON.parse(rawText); } catch (_) { /* fallback to plain text */ }
+    if (!data || typeof data !== 'object') {
+      return el('pre', 'ops-console-body', rawText || 'No output.');
+    }
+    const grid = el('div', 'diag-grid');
+
+    // 1. Database & Embeddings
+    const db = data.database || {};
+    const cnt = db.counts || {};
+    const miss = db.missing_embeddings || {};
+    const totalMiss = Object.values(miss).reduce((a, b) => a + (Number(b) || 0), 0);
+    const cDb = el('div', 'diag-card');
+    cDb.appendChild(el('div', 'diag-card-title', 'DATABASE & EMBEDDINGS'));
+    const kvDb = el('div', 'diag-kv');
+    [
+      ['INTEGRITY', db.integrity_check || 'ok'],
+      ['SCHEMA', `v${db.schema_version || db.binary_supports_schema || '?'}`],
+      ['MEMORY', `${fmtNum(cnt.episodes_active || 0)} ep · ${fmtNum(cnt.chapters_active || 0)} ch · ${fmtNum(cnt.facts_active || 0)} facts`],
+      ['RAW TURNS', fmtNum(cnt.raw_index_turns || 0)],
+      ['EMBEDDINGS', `${fmtNum(cnt.embeddings || 0)} (${totalMiss === 0 ? '100% indexed' : `${fmtNum(totalMiss)} pending`})`],
+    ].forEach(([k, v]) => kvDb.append(el('span', 'meta-k', k), el('span', '', v)));
+    cDb.appendChild(kvDb);
+    grid.appendChild(cDb);
+
+    // 2. Daemon & Workers
+    const dm = data.daemon || {};
+    const cDm = el('div', 'diag-card');
+    cDm.appendChild(el('div', 'diag-card-title', 'DAEMON & WORKERS'));
+    const kvDm = el('div', 'diag-kv');
+    [
+      ['STATUS', dm.alive ? `ONLINE (PID ${dm.pid || '?'})` : 'OFFLINE'],
+      ['SOCKET', dm.socket_mode ? `mode ${dm.socket_mode}` : '—'],
+      ['WATCHER', dm.watcher_enabled ? `every ${dm.watcher_interval_secs || 60}s` : 'OFF'],
+      ['SLEEP', dm.sleep_enabled ? `every ${dm.sleep_interval_hours || 12}h · ${(dm.sleep_agents || []).length} agents` : 'OFF'],
+      ['HTTP MCP', dm.http && dm.http.enabled ? `${dm.http.bind} (${dm.http.alive ? 'live' : 'stopped'})` : 'OFF'],
+    ].forEach(([k, v]) => kvDm.append(el('span', 'meta-k', k), el('span', '', v)));
+    cDm.appendChild(kvDm);
+    grid.appendChild(cDm);
+
+    // 3. 3-2-1 Backups & Offsite Vault
+    const bk = data.backups || {};
+    const chron = bk.chronicle || {};
+    const vaults = bk.offsite_vault || {};
+    const cBk = el('div', 'diag-card span-2');
+    cBk.appendChild(el('div', 'diag-card-title', '3-2-1 BACKUPS & OFFSITE VAULT'));
+    const bPills = el('div', 'diag-pills');
+    Object.entries(chron).forEach(([p, info]) => {
+      const ok = info.currently_mounted && info.last_status === 'ok';
+      const label = p.split('/').filter(Boolean).slice(-2).join('/');
+      const pill = el('span', `diag-pill ${ok ? 'ok' : 'warn'}`, `${label} · ${ok ? 'OK ✓' : (info.currently_mounted ? info.last_status || 'WARN' : 'UNMOUNTED')}`);
+      pill.title = `${p} · last: ${info.last_success_at || 'never'}`;
+      bPills.appendChild(pill);
+    });
+    Object.entries(vaults).forEach(([p, info]) => {
+      const ok = info.last_status === 'ok';
+      const pill = el('span', `diag-pill ${ok ? 'ok' : 'warn'}`, `vault ${info.last_commit ? `#${info.last_commit}` : ''} · ${ok ? 'OK ✓' : 'WARN'}`);
+      pill.title = `${p} · last: ${info.last_success_at || 'never'}`;
+      bPills.appendChild(pill);
+    });
+    if (!bPills.childNodes.length) bPills.appendChild(el('span', 'mono-dim', 'No backup destinations configured.'));
+    cBk.appendChild(bPills);
+    grid.appendChild(cBk);
+
+    // 4. Last Sleep Results (if any)
+    const sl = dm.sleep_last_state && dm.sleep_last_state.results;
+    if (Array.isArray(sl) && sl.length) {
+      const cSl = el('div', 'diag-card span-2');
+      cSl.appendChild(el('div', 'diag-card-title', `LAST SLEEP CYCLE · ${dm.sleep_last_state.last_run_at ? fmtStamp(dm.sleep_last_state.last_run_at, 'full') : ''}`));
+      const sPills = el('div', 'diag-pills');
+      sl.forEach((r) => {
+        const cls = r.status === 'ok' ? 'ok' : r.status === 'skipped_idle' ? 'muted' : 'err';
+        const stTxt = r.status === 'ok' ? 'OK ✓' : r.status === 'skipped_idle' ? 'IDLE' : (r.status || 'ERR').toUpperCase();
+        const p = el('span', `diag-pill ${cls}`);
+        p.append(makeAgentAvatar(r.agent_id, { size: 16 }), el('span', '', `${(r.agent_id || '').toUpperCase()} · ${stTxt}`));
+        if (r.log_file) p.title = r.log_file;
+        sPills.appendChild(p);
+      });
+      cSl.appendChild(sPills);
+      grid.appendChild(cSl);
+    }
+
+    // 5. Harness Sync & Transcript Sources
+    const ts = data.transcript_sources || {};
+    const cSrc = el('div', 'diag-card span-2');
+    cSrc.appendChild(el('div', 'diag-card-title', 'TRANSCRIPT SOURCES'));
+    const srcPills = el('div', 'diag-pills');
+    Object.entries(ts).forEach(([k, v]) => {
+      if (k === 'extra_dirs') return;
+      const found = Boolean(v && (v.exists || (Array.isArray(v.profiles) && v.profiles.some((p) => p.exists))));
+      srcPills.appendChild(el('span', `diag-pill ${found ? 'ok' : 'muted'}`, `${k.replace(/_/g, ' ')} ${found ? '✓' : '—'}`));
+    });
+    cSrc.appendChild(srcPills);
+    grid.appendChild(cSrc);
+
+    // 6. Warnings (only if present)
+    if (Array.isArray(data.warnings) && data.warnings.length) {
+      const cW = el('div', 'diag-card span-2');
+      cW.style.borderColor = 'var(--amber)';
+      cW.appendChild(el('div', 'diag-card-title', 'WARNINGS'));
+      data.warnings.forEach((w) => cW.appendChild(el('div', 'reconcile-detail', String(w))));
+      grid.appendChild(cW);
+    }
+    return grid;
+  }
+
+  function renderSleepPretty(rawText) {
+    let data = null;
+    try { data = JSON.parse(rawText); } catch (_) { /* plain text output */ }
+    if (!data || !Array.isArray(data.results)) {
+      return el('pre', 'ops-console-body', rawText || 'No output.');
+    }
+    const list = el('div', 'reconcile-list');
+    data.results.forEach((r) => {
+      const st = r.status === 'ok' ? 'ok' : (r.status === 'skipped_idle' || r.status === 'dry_run') ? 'skipped' : 'error';
+      const row = el('div', `reconcile-row ${st}`);
+      const badge = st === 'ok' ? 'OK ✓' : r.status === 'dry_run' ? 'DRY RUN' : r.status === 'skipped_idle' ? 'IDLE' : 'ERROR';
+      row.appendChild(el('span', `reconcile-badge ${st}`, badge));
+      const right = el('div');
+      const head = el('div', 'lbar-ident');
+      const nm = el('span', 'mono-strong', (r.agent_id || 'agent').toUpperCase());
+      nm.style.color = colorFor(r.agent_id);
+      head.append(makeAgentAvatar(r.agent_id, { size: 18 }), nm, el('span', 'mono-dim', [r.harness, r.model, r.tool_policy].filter(Boolean).join(' · ')));
+      right.appendChild(head);
+      const detParts = [];
+      if (r.pending_sessions !== undefined) detParts.push(`${r.pending_sessions} pending sessions`);
+      if (r.unconsolidated_episodes !== undefined) detParts.push(`${r.unconsolidated_episodes} unconsolidated episodes`);
+      if (r.command) detParts.push(Array.isArray(r.command) ? r.command.join(' ') : String(r.command));
+      if (r.log_file) detParts.push(r.log_file);
+      if (detParts.length) right.appendChild(el('div', 'reconcile-detail', detParts.join(' · ')));
+      row.appendChild(right);
+      list.appendChild(row);
+    });
+    return list;
+  }
+
+  function openReportModal({ title, badge, tone, rawText, contentNode, isDiff = false }) {
+    closeActiveDropdown();
+    closeCmdk();
+    closeSpotlight();
+    $('tray-popover').classList.add('hidden');
+    $('report-modal-title').textContent = title;
+    const bEl = $('report-modal-badge');
+    bEl.textContent = badge || '';
+    bEl.style.color = tone === 'fault' ? 'var(--orange)' : tone === 'ok' ? 'var(--emerald)' : 'var(--cyan)';
+
+    const body = $('report-modal-body');
+    const left = $('report-foot-left');
+    const right = $('report-foot-actions');
+    clear(body); clear(left); clear(right);
+
+    if (contentNode) {
+      body.appendChild(contentNode);
+    } else if (isDiff) {
+      const pre = el('pre', 'ops-console-body');
+      pre.style.maxHeight = '440px';
+      String(rawText || '').split('\n').forEach((line) => {
+        const cls = line.startsWith('-') ? 'fdiff-del'
+          : line.startsWith('+') ? 'fdiff-add'
+            : (line.startsWith('===') || line.startsWith('---') || line.startsWith('@@')) ? 'fdiff-hdr' : '';
+        pre.appendChild(el('span', cls, line + '\n'));
+      });
+      body.appendChild(pre);
+    } else {
+      const pre = el('pre', 'ops-console-body', rawText || '');
+      pre.style.maxHeight = '440px';
+      body.appendChild(pre);
+    }
+
+    if (rawText) {
+      const copyBtn = el('button', 'mini-btn', 'COPY RAW');
+      copyBtn.type = 'button';
+      copyBtn.addEventListener('click', () => copyText(rawText, title));
+      left.appendChild(copyBtn);
+    }
+    const closeBtn = el('button', 'inv-btn', 'CLOSE');
+    closeBtn.type = 'button';
+    closeBtn.addEventListener('click', closeReportModal);
+    right.appendChild(closeBtn);
+
+    $('report-backdrop').classList.remove('hidden');
   }
 
   async function runChainVerify({ skipRaw = true } = {}) {
@@ -3188,18 +3381,19 @@
     try {
       const res = await invoke('run_chain_verify', { skipRaw });
       state.verifyResult = res;
-      if (!res.ok) {
-        state.opsConsole = {
-          title: `FORENSIC TAMPER DIFF · ${res.anomaly_count} ANOMAL${res.anomaly_count === 1 ? 'Y' : 'IES'} (READ-ONLY)`,
-          body: res.forensic_diff || res.anomalies.join('\n') || 'Tamper detected; run `kiroku verify --diff` in a terminal for full output.',
-          tone: 'fault',
-          isDiff: true,
-        };
-      }
       if (state.view === 'ops') renderOps();
+      if (!res.ok) {
+        openReportModal({
+          title: 'FORENSIC TAMPER DIFF (READ-ONLY)',
+          badge: `${res.anomaly_count} ANOMAL${res.anomaly_count === 1 ? 'Y' : 'IES'}`,
+          tone: 'fault',
+          rawText: res.forensic_diff || res.anomalies.join('\n') || 'Tamper detected; run `kiroku verify --diff` in a terminal for full output.',
+          isDiff: true,
+        });
+      }
       showToast(res.ok
         ? `Chain verified clean across ${res.scopes_verified} scopes ✓`
-        : `INTEGRITY ANOMALY: ${res.anomaly_count} issue(s) detected — forensic diff open in 05 Ops!`, !res.ok);
+        : `INTEGRITY ANOMALY: ${res.anomaly_count} issue(s) detected!`, !res.ok);
     } catch (err) {
       reportFault('CHAIN VERIFY FAILED')(err);
     } finally {
@@ -3241,24 +3435,24 @@
     if (bNow) { bNow.disabled = true; bNow.textContent = dryRun ? 'PREVIEWING…' : 'DREAMING…'; }
     try {
       const res = await invoke('run_sleep_now', { agent, dryRun });
-      state.sleepConsole = {
-        title: res.summary.toUpperCase(),
-        body: res.detail || res.summary,
+      const raw = res.detail || res.summary;
+      openReportModal({
+        title: dryRun ? 'SLEEP CONSOLIDATION · DRY RUN' : 'SLEEP CONSOLIDATION REPORT',
+        badge: res.ok ? 'COMPLETE ✓' : 'ERROR',
         tone: res.ok ? 'ok' : 'fault',
-        isDiff: false,
-      };
+        rawText: raw,
+        contentNode: renderSleepPretty(raw),
+      });
       showToast(res.summary);
       if (!dryRun) await refreshAll();
-      if (state.view === 'dreaming') renderDreaming();
     } catch (err) {
-      state.sleepConsole = {
+      openReportModal({
         title: 'SLEEP CONSOLIDATION ERROR',
-        body: errText(err),
+        badge: 'FAILED',
         tone: 'fault',
-        isDiff: false,
-      };
+        rawText: errText(err),
+      });
       reportFault('SLEEP RUN FAILED')(err);
-      if (state.view === 'dreaming') renderDreaming();
     } finally {
       state.sleepBusy = false;
       if (bDry) bDry.disabled = false;
@@ -3271,14 +3465,14 @@
     if (btn) { btn.disabled = true; btn.textContent = 'CHECKING…'; }
     try {
       const res = await invoke('run_doctor');
-      state.opsConsole = {
-        title: `KIROKU DOCTOR · ${res.ok ? 'HEALTHY' : 'ISSUES FOUND'}`,
-        body: res.detail || res.summary,
+      const raw = res.detail || res.summary;
+      openReportModal({
+        title: 'KIROKU SYSTEM DIAGNOSTIC',
+        badge: res.ok ? 'HEALTHY ✓' : 'ISSUES FOUND',
         tone: res.ok ? 'ok' : 'fault',
-        isDiff: false,
-      };
-      if (state.view === 'ops') renderOps();
-      showToast(res.summary, !res.ok);
+        rawText: raw,
+        contentNode: renderDoctorPretty(raw),
+      });
     } catch (err) {
       reportFault('DOCTOR FAILED')(err);
     } finally {
@@ -4092,9 +4286,19 @@
       btnNext.addEventListener('click', () => { s.step = 'harnesses'; renderSetupWizard(); });
       footActions.append(btnBack, btnRun, btnNext);
     } else if (s.step === 'harnesses') {
+      const cfgOrig = state.configOriginal;
       const g = el('div', 'cfg-group');
       const head = makeGroupTitle('DETECTED HARNESSES & PLUGINS');
       head.classList.add('with-action');
+      const btnCustom = el('button', 'mini-btn' + (s.customHarnessOpen ? ' active' : ''), s.customHarnessOpen ? 'CLOSE CUSTOM' : '+ CUSTOM HARNESS');
+      btnCustom.type = 'button';
+      btnCustom.addEventListener('click', () => {
+        s.customHarnessOpen = !s.customHarnessOpen;
+        if (s.customHarnessOpen && !s.customHarness.agentId) {
+          s.customHarness.agentId = (cfgOrig && cfgOrig.default_agent_id) || 'neon';
+        }
+        renderSetupWizard();
+      });
       const btnSync = el('button', 'mini-btn', 'SYNC SKILLS & PLUGINS');
       btnSync.type = 'button';
       btnSync.disabled = Boolean(s.busy) || !st.kiroku_bin;
@@ -4104,9 +4308,143 @@
       btnAll.disabled = Boolean(s.busy) || !st.kiroku_bin;
       btnAll.addEventListener('click', () => applySelectedHarnessMcp('all'));
       const actWrap = el('div', 'reader-actions');
-      actWrap.append(btnSync, btnAll);
+      actWrap.append(btnCustom, btnSync, btnAll);
       head.appendChild(actWrap);
       g.appendChild(head);
+
+      // Custom / unlisted MCP-compatible harness wiring panel (Windsurf, Zed, Cline, Roo, Claude Desktop, generic)
+      if (s.customHarnessOpen) {
+        const ch = s.customHarness;
+        const CUSTOM_PRESETS = [
+          { id: 'windsurf', label: 'Windsurf', path: '~/.codeium/windsurf/mcp_config.json', key: 'mcpServers', budget: 16384 },
+          { id: 'zed', label: 'Zed', path: '~/.config/zed/settings.json', key: 'context_servers', budget: 16384 },
+          { id: 'cline', label: 'Cline / Roo', path: '~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json', key: 'mcpServers', budget: 16384 },
+          { id: 'claude_desktop', label: 'Claude Desktop', path: '~/Library/Application Support/Claude/claude_desktop_config.json', key: 'mcpServers', budget: 16384 },
+          { id: 'generic', label: 'Generic MCP', path: '', key: 'mcpServers', budget: 8192 },
+        ];
+        const panel = el('div', 'custom-harness-panel');
+        const pRow = el('div', 'custom-harness-presets');
+        pRow.appendChild(el('span', 'meta-k', 'PRESET'));
+        CUSTOM_PRESETS.forEach((p) => {
+          const b = el('button', 'mini-btn' + (ch.preset === p.id ? ' active' : ''), p.label);
+          b.type = 'button';
+          b.addEventListener('click', () => {
+            ch.preset = p.id;
+            ch.configPath = p.path;
+            ch.containerKey = p.key;
+            ch.budget = p.budget;
+            renderSetupWizard();
+          });
+          pRow.appendChild(b);
+        });
+        panel.appendChild(pRow);
+
+        const cGrid = el('div', 'custom-harness-grid');
+        const pathField = el('div', 'custom-harness-field span-2');
+        pathField.appendChild(el('span', 'meta-k', 'MCP CONFIG JSON PATH (OPTIONAL — FOR 1-CLICK MERGE)'));
+        const pathInp = el('input', 'tact-input');
+        pathInp.placeholder = '~/.config/my-agent/mcp.json';
+        pathInp.value = ch.configPath || '';
+        pathInp.addEventListener('input', () => { ch.configPath = pathInp.value; });
+        pathField.appendChild(pathInp);
+
+        const keyField = el('div', 'custom-harness-field');
+        keyField.appendChild(el('span', 'meta-k', 'JSON SCHEMA'));
+        keyField.appendChild(makeSelect(
+          [
+            { value: 'mcpServers', label: 'mcpServers (Standard MCP)' },
+            { value: 'context_servers', label: 'context_servers (Zed)' },
+            { value: 'mcp', label: 'mcp (OpenCode-style)' },
+          ],
+          ch.containerKey || 'mcpServers',
+          (v) => { ch.containerKey = v; renderSetupWizard(); },
+          { searchable: false }
+        ));
+
+        const agField = el('div', 'custom-harness-field');
+        agField.appendChild(el('span', 'meta-k', 'KIROKU_AGENT_ID'));
+        agField.appendChild(makeSelect(
+          defaultLineageOptions(ch.agentId || (cfgOrig && cfgOrig.default_agent_id) || 'neon'),
+          ch.agentId || (cfgOrig && cfgOrig.default_agent_id) || 'neon',
+          (v) => { ch.agentId = v; renderSetupWizard(); },
+          { searchable: true }
+        ));
+
+        const trField = el('div', 'custom-harness-field span-2');
+        trField.appendChild(el('span', 'meta-k', 'TRANSCRIPT / SESSION DIR (OPTIONAL — SAVED TO [paths] extra_transcript_dirs)'));
+        const trInp = el('input', 'tact-input');
+        trInp.placeholder = '~/.my-agent/sessions (JSONL / JSON / Markdown logs)';
+        trInp.value = ch.transcriptDir || '';
+        trInp.addEventListener('input', () => { ch.transcriptDir = trInp.value; });
+        trField.appendChild(trInp);
+
+        cGrid.append(pathField, keyField, agField, trField);
+        panel.appendChild(cGrid);
+
+        const binPath = st.kiroku_bin || 'kiroku';
+        const dataDir = st.data_dir || '~/.local/share/kiroku';
+        const agVal = ch.agentId || (cfgOrig && cfgOrig.default_agent_id) || 'neon';
+        const budVal = String(ch.budget || 16384);
+        const snippetObj = ch.containerKey === 'context_servers'
+          ? { context_servers: { kiroku: { command: { path: binPath, args: ['--data-dir', dataDir, 'mcp'], env: { KIROKU_AGENT_ID: agVal, KIROKU_BRIEF_BUDGET: budVal } } } } }
+          : ch.containerKey === 'mcp'
+            ? { mcp: { kiroku: { type: 'local', command: [binPath, '--data-dir', dataDir, 'mcp'], environment: { KIROKU_AGENT_ID: agVal, KIROKU_BRIEF_BUDGET: budVal }, enabled: true } } }
+            : { mcpServers: { kiroku: { command: binPath, args: ['--data-dir', dataDir, 'mcp'], env: { KIROKU_AGENT_ID: agVal, KIROKU_BRIEF_BUDGET: budVal } } } };
+        const snippetText = JSON.stringify(snippetObj, null, 2);
+        panel.appendChild(el('pre', 'custom-harness-code', snippetText));
+
+        const cActs = el('div', 'reader-actions');
+        const btnCopyJson = el('button', 'mini-btn', 'COPY JSON');
+        btnCopyJson.type = 'button';
+        btnCopyJson.addEventListener('click', () => copyText(snippetText, 'CUSTOM MCP JSON'));
+        const btnWireCustom = el('button', 'mini-btn accent', 'WIRE & SAVE');
+        btnWireCustom.type = 'button';
+        btnWireCustom.disabled = Boolean(s.busy);
+        btnWireCustom.addEventListener('click', async () => {
+          s.busy = 'Wiring custom MCP harness…';
+          renderSetupWizard();
+          try {
+            const res = await invoke('apply_custom_mcp_json', {
+              req: {
+                config_path: (ch.configPath || '').trim() || null,
+                container_key: ch.containerKey || 'mcpServers',
+                agent_id: agVal,
+                budget: ch.budget || 16384,
+                extra_transcript_dir: (ch.transcriptDir || '').trim() || null,
+              },
+            });
+            ch.transcriptDir = '';
+            showToast(res.summary);
+            await refreshAll();
+          } catch (err) {
+            reportFault('CUSTOM HARNESS FAILED')(err);
+          } finally {
+            s.busy = null;
+            renderSetupWizard();
+          }
+        });
+        cActs.append(btnCopyJson, btnWireCustom);
+        panel.appendChild(cActs);
+        g.appendChild(panel);
+      }
+
+      // Per-harness [paths] override specs for uncommon install / session locations
+      const HARNESS_PATH_SPEC = {
+        claude: [{ key: 'claude_projects_dir', field: 'paths_claude_projects_dir', label: 'Claude Projects Dir', ph: '~/.claude/projects', list: false }],
+        antigravity: [
+          { key: 'antigravity_dirs', field: 'paths_antigravity_dirs', label: 'Antigravity Brain Dirs', ph: '~/.gemini/antigravity', list: true },
+          { key: 't3_userdata_dir', field: 'paths_t3_userdata_dir', label: 'T3 Code Userdata Dir', ph: '~/.t3/userdata', list: false },
+        ],
+        codex: [{ key: 'codex_sessions_dir', field: 'paths_codex_sessions_dir', label: 'Codex Sessions Dir', ph: '~/.codex/sessions', list: false }],
+        cursor: [{ key: 'cursor_dir', field: 'paths_cursor_dir', label: 'Cursor User Dir', ph: '~/Library/Application Support/Cursor/User', list: false }],
+        opencode: [{ key: 'opencode_db_path', field: 'paths_opencode_db_path', label: 'OpenCode SQLite DB', ph: '~/.local/share/opencode/opencode.db', list: false }],
+        hermes: [
+          { key: 'hermes_profiles', field: 'paths_hermes_profiles', label: 'Hermes Profiles Allowlist', ph: 'leona', list: true },
+          { key: 'hermes_state_db', field: 'paths_hermes_state_db', label: 'Hermes Root state.db Override', ph: '~/.hermes/state.db (or /dev/null)', list: false },
+        ],
+        grok: [{ key: 'grok_sessions_dir', field: 'paths_grok_sessions_dir', label: 'Grok Sessions Dir', ph: '~/.grok/sessions', list: false }],
+        omp: [{ key: 'pi_omp_dirs', field: 'paths_pi_omp_dirs', label: 'Pi / OMP Session Dirs', ph: '~/.omp/agent/sessions', list: true }],
+      };
 
       const harnesses = (state.ops && state.ops.harnesses) || [];
       if (!harnesses.length) {
@@ -4114,6 +4452,13 @@
       } else {
         const list = el('div', 'setup-harness-list');
         harnesses.forEach((h) => {
+          const pathSpecs = HARNESS_PATH_SPEC[h.slug] || [];
+          const hasOverride = Boolean(cfgOrig && pathSpecs.some((sp) => {
+            const v = cfgOrig[sp.field];
+            return Array.isArray(v) ? v.length > 0 : Boolean(v);
+          }));
+          const isEditingPaths = s.editHarnessSlug === h.slug;
+
           const row = el('div', 'drive-row');
           const left = el('div', 'lbar-ident');
           left.append(
@@ -4125,6 +4470,16 @@
           const isHermes = h.slug === 'hermes';
           right.appendChild(el('span', h.mcp_wired ? 'wired-pill' : 'pin-pill',
             h.mcp_wired ? (isHermes ? 'PLUGIN ✓' : 'WIRED ✓') : 'NOT WIRED'));
+          if (pathSpecs.length && cfgOrig) {
+            const btnPath = el('button', 'mini-btn' + (isEditingPaths ? ' active' : ''), hasOverride ? 'PATHS •' : 'PATHS');
+            btnPath.type = 'button';
+            btnPath.title = 'Configure custom install or transcript paths in config.toml';
+            btnPath.addEventListener('click', () => {
+              s.editHarnessSlug = isEditingPaths ? null : h.slug;
+              renderSetupWizard();
+            });
+            right.appendChild(btnPath);
+          }
           if (APPLY_HARNESSES.has(h.slug)) {
             const btnLabel = isHermes
               ? (h.mcp_wired ? 'SYNC PLUGIN' : 'INSTALL PLUGIN')
@@ -4142,10 +4497,113 @@
           }
           row.append(left, right);
           list.appendChild(row);
+
+          if (isEditingPaths && cfgOrig && pathSpecs.length) {
+            const drawer = el('div', 'harness-path-drawer');
+            const draftVals = {};
+            pathSpecs.forEach((sp) => {
+              const cur = cfgOrig[sp.field];
+              draftVals[sp.key] = sp.list ? [...(cur || [])] : (cur || '');
+              const f = el('div', 'custom-harness-field');
+              f.appendChild(el('span', 'meta-k', `${sp.label.toUpperCase()} (paths.${sp.key})`));
+              if (sp.list) {
+                f.appendChild(makePathListEditor(draftVals[sp.key], { placeholder: sp.ph, emptyText: 'Using auto-detected defaults.' }, (next) => { draftVals[sp.key] = next; }));
+              } else {
+                const inp = el('input', 'tact-input');
+                inp.placeholder = `${sp.ph} (empty = auto-detect)`;
+                inp.value = draftVals[sp.key];
+                inp.addEventListener('input', () => { draftVals[sp.key] = inp.value; });
+                f.appendChild(inp);
+              }
+              drawer.appendChild(f);
+            });
+            const dActs = el('div', 'reader-actions');
+            const btnSaveP = el('button', 'mini-btn accent', 'SAVE PATHS & RELOAD');
+            btnSaveP.type = 'button';
+            btnSaveP.disabled = Boolean(s.busy);
+            btnSaveP.addEventListener('click', async () => {
+              s.busy = `Saving ${h.name} paths…`;
+              renderSetupWizard();
+              try {
+                const changes = pathSpecs.map((sp) => {
+                  const val = draftVals[sp.key];
+                  return {
+                    section: 'paths',
+                    key: sp.key,
+                    value: sp.list ? val : (String(val || '').trim() || null),
+                  };
+                });
+                await invoke('save_config_patch', {
+                  req: {
+                    expected_sha256: state.configOriginal.config_sha256,
+                    changes,
+                    sleep_agents: null,
+                    reload_daemon: true,
+                  },
+                });
+                s.editHarnessSlug = null;
+                s.discover = null;
+                await refreshAll();
+                showToast(`Updated ${h.name} paths in config.toml`);
+              } catch (err) {
+                reportFault('SAVE PATHS FAILED')(err);
+              } finally {
+                s.busy = null;
+                renderSetupWizard();
+              }
+            });
+            const btnCancelP = el('button', 'mini-btn', 'CANCEL');
+            btnCancelP.type = 'button';
+            btnCancelP.addEventListener('click', () => { s.editHarnessSlug = null; renderSetupWizard(); });
+            dActs.append(btnCancelP, btnSaveP);
+            drawer.appendChild(dActs);
+            list.appendChild(drawer);
+          }
         });
         g.appendChild(list);
       }
-      body.appendChild(g);
+
+      // Show any custom [paths] extra_transcript_dirs registered for unlisted harnesses
+      const extraDirs = (cfgOrig && cfgOrig.paths_extra_transcript_dirs) || [];
+      if (extraDirs.length) {
+        const exBox = el('div', 'cfg-group');
+        exBox.appendChild(makeGroupTitle('CUSTOM TRANSCRIPT DIRECTORIES (`[paths].extra_transcript_dirs`)'));
+        extraDirs.forEach((dirPath) => {
+          const row = el('div', 'drive-row');
+          row.appendChild(appendBreakable(el('span'), dirPath));
+          const rm = el('button', 'mini-btn danger', 'REMOVE');
+          rm.type = 'button';
+          rm.disabled = Boolean(s.busy);
+          rm.addEventListener('click', async () => {
+            s.busy = 'Removing custom transcript dir…';
+            renderSetupWizard();
+            try {
+              const next = extraDirs.filter((x) => x !== dirPath);
+              await invoke('save_config_patch', {
+                req: {
+                  expected_sha256: state.configOriginal.config_sha256,
+                  changes: [{ section: 'paths', key: 'extra_transcript_dirs', value: next }],
+                  sleep_agents: null,
+                  reload_daemon: true,
+                },
+              });
+              s.discover = null;
+              await refreshAll();
+              showToast('Removed custom transcript directory');
+            } catch (err) {
+              reportFault('REMOVE PATH FAILED')(err);
+            } finally {
+              s.busy = null;
+              renderSetupWizard();
+            }
+          });
+          row.appendChild(rm);
+          exBox.appendChild(row);
+        });
+        body.append(g, exBox);
+      } else {
+        body.appendChild(g);
+      }
 
       const btnBack = el('button', 'mini-btn', '← CONFIGURE');
       btnBack.type = 'button';
@@ -7621,6 +8079,7 @@
   $('btn-update-avail').addEventListener('click', () => openUpdateModal());
   $('update-backdrop').addEventListener('click', (e) => { if (e.target === $('update-backdrop')) closeUpdateModal(); });
   $('post-update-backdrop').addEventListener('click', (e) => { if (e.target === $('post-update-backdrop')) closePostUpdateModal(true); });
+  $('report-backdrop').addEventListener('click', (e) => { if (e.target === $('report-backdrop')) closeReportModal(); });
 
   $('btn-ops-update').addEventListener('click', () => checkAppUpdateAndOpen(true));
   $('btn-verify-chain').addEventListener('click', () => runChainVerify({ skipRaw: true }));
@@ -7705,6 +8164,7 @@
     if (e.key === 'Escape') { // peel one layer at a time
       const tray = $('tray-popover');
       if (activeDropdownCloser) closeActiveDropdown();
+      else if (reportOpen()) closeReportModal();
       else if (updateOpen()) closeUpdateModal();
       else if (postUpdateOpen()) closePostUpdateModal(true);
       else if (cmdkOpen()) closeCmdk();
@@ -7714,7 +8174,7 @@
       else if (inInput) document.activeElement.blur();
       return;
     }
-    if (inInput || cmdkOpen() || spotOpen() || setupOpen() || updateOpen() || postUpdateOpen()) return;
+    if (inInput || cmdkOpen() || spotOpen() || setupOpen() || updateOpen() || postUpdateOpen() || reportOpen()) return;
     const inFeed = $('episode-list').contains(document.activeElement);
     if (e.key === '1') switchView('chronicle');
     else if (e.key === '2') switchView('graph');

@@ -355,7 +355,6 @@
               </div>
             </div>
             <div class="telemetry-box" id="telemetry-box"></div>
-            <div class="ops-console hidden" id="ops-console"></div>
           </div>
 
           <div class="pane pane-right">
@@ -565,6 +564,23 @@
       <div class="setup-foot">
         <div></div>
         <div class="reader-actions" id="post-update-actions"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- STRUCTURED DIAGNOSTIC & ACTION REPORT MODAL (DOCTOR / SLEEP / FORENSIC DIFF) -->
+  <div class="modal-backdrop hidden" id="report-backdrop">
+    <div class="update-modal hud-frame" role="dialog" aria-modal="true" aria-label="Diagnostic report">
+      <div class="hud-corner tl"></div><div class="hud-corner tr"></div>
+      <div class="hud-corner bl"></div><div class="hud-corner br"></div>
+      <div class="setup-head">
+        <span class="pane-title" id="report-modal-title">DIAGNOSTIC REPORT</span>
+        <span class="mono-bright" id="report-modal-badge"></span>
+      </div>
+      <div class="update-modal-body" id="report-modal-body"></div>
+      <div class="setup-foot">
+        <div class="reader-actions" id="report-foot-left"></div>
+        <div class="reader-actions" id="report-foot-actions"></div>
       </div>
     </div>
   </div>
