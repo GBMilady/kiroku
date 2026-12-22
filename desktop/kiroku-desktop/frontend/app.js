@@ -4160,7 +4160,10 @@
       footActions.append(btnBack, btnNext);
     } else if (s.step === 'backfill') {
       if (!s.discover && !s.discovering && !s.busy && st.kiroku_bin) {
+        // runBackfillDiscover sets s.discovering + s.busy and renders cleanly once; return here
+        // so this outer render never appends a duplicate second copy of the backfill pane!
         runBackfillDiscover({ quiet: true });
+        return;
       }
       body.appendChild(el('div', 'cfg-desc',
         'Backpropagation indexes your past chat logs into raw_index and generates a self-authoring prompt per lineage so each AI can write its own autobiographical memories.'));
@@ -7626,10 +7629,10 @@
   $('btn-sync-harnesses').addEventListener('click', () => runSyncHarnesses(true));
   $('btn-open-setup').addEventListener('click', () => openSetupWizard());
   $('btn-fault-setup').addEventListener('click', () => openSetupWizard('choose'));
-  $('btn-setup-close').addEventListener('click', closeSetupWizard);
   $('setup-backdrop').addEventListener('click', (e) => { if (e.target === $('setup-backdrop')) closeSetupWizard(); });
   document.querySelectorAll('.setup-step').forEach((btn) => btn.addEventListener('click', () => {
     state.setup.step = btn.dataset.step;
+    $('setup-body').scrollTop = 0;
     renderSetupWizard();
     if (btn.dataset.step === 'choose') requestAnimationFrame(drawSetupChoiceCanvases);
   }));
@@ -7811,12 +7814,70 @@
     try { await invoke('show_main_window'); } catch (_) { /* browser / headless harness */ }
     bootSplash.startedAt = performance.now();
 
+    // Silently warm secondary views (Chapters, Core/Facts, Hubs, Embedder Catalog, Setup & Backfill)
+    // off the main thread after boot so every tab & wizard step opens instantaneously with zero pop-in.
+    function preloadBackgroundPanels() {
+      const quiet = (p) => p.catch(() => null);
+      setTimeout(async () => {
+        if (!state.overview) return;
+        const [chs, core, facts, hubs] = await Promise.all([
+          !state.chapters.length ? quiet(invoke('list_chapters', { author: state.selectedAuthor, limit: CHAPTER_LIMIT, offset: 0 })) : null,
+          !state.coreSections.length ? quiet(invoke('list_core_sections')) : null,
+          !state.facts.length ? quiet(invoke('list_facts', { includeRetired: state.includeRetiredFacts, limit: FACT_LIMIT, offset: 0 })) : null,
+          !state.hubs.length ? quiet(invoke('get_top_hubs')) : null,
+        ]);
+        if (chs && !state.chapters.length) {
+          state.chapters = chs.map((c) => ({ ...c, isChapter: true }));
+          state.feedHasMore.chapters = chs.length >= CHAPTER_LIMIT;
+          if (state.feedMode === 'chapters') renderFeed();
+        }
+        if (core && !state.coreSections.length) {
+          state.coreSections = core;
+          if (!state.selectedScope && core.length) state.selectedScope = core[0].scope;
+          if (state.view === 'memory') { renderCoreTabs(); renderCoreSections(); }
+        }
+        if (facts && !state.facts.length) {
+          state.facts = facts;
+          state.factsHasMore = facts.length >= FACT_LIMIT;
+          if (state.view === 'memory') renderFacts();
+        }
+        if (hubs && !state.hubs.length) {
+          state.hubs = hubs;
+          if (state.view === 'graph') renderHubList();
+        }
+
+        // Stage 2: hardware embedder catalog + setup status + historical transcript discovery
+        const [cat, st] = await Promise.all([
+          !state.embedderCatalog && !state.embedderLoading ? quiet(invoke('get_embedder_catalog')) : null,
+          !state.setup.status ? quiet(invoke('get_setup_status')) : null,
+        ]);
+        if (cat && !state.embedderCatalog) {
+          state.embedderCatalog = cat;
+          if (state.view === 'settings' && state.settingsSection === 'watcher') renderSettingsPanel();
+        }
+        if (st && !state.setup.status) {
+          state.setup.status = st;
+        }
+        const setupSt = state.setup.status;
+        if (setupSt && setupSt.kiroku_bin && !state.setup.discover && !state.setup.discovering) {
+          state.setup.discovering = true;
+          const disc = await quiet(invoke('discover_backfill'));
+          state.setup.discovering = false;
+          if (disc && !state.setup.discover) {
+            state.setup.discover = disc;
+            if (setupOpen() && state.setup.step === 'backfill') renderSetupWizard();
+          }
+        }
+      }, 450);
+    }
+
     try {
       await hydrate;
     } finally {
       state.bootElapsedMs = Math.round(performance.now() - state.t0);
       bootSplash.dataReady = true;
       dismissBootSplash(false);
+      preloadBackgroundPanels();
       // Background non-blocking post-update reconciliation & GitHub release check
       setTimeout(async () => {
         try {
