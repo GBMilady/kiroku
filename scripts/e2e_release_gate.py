@@ -387,11 +387,12 @@ profile = "coder"
                 assert slp["results"][0]["status"] == "ok", f"sleep failed: {slp}"
                 got_argv = json.loads(argv_dump.read_text(encoding="utf-8"))
                 assert "--yolo" not in got_argv, f"hermes sleep must never pass --yolo: {got_argv}"
-                assert got_argv[:14] == [
+                assert "--source" not in got_argv, f"hermes sleep must omit --source for Gateway compatibility: {got_argv}"
+                assert got_argv[:12] == [
                     "-p", "coder", "chat", "--oneshot", "-Q", "--toolsets", "mcp-kiroku",
-                    "--source", "kiroku_sleep", "--run-budget", "90",
+                    "--run-budget", "90",
                     "-m", "claude-sonnet-4", "-q",
-                ], f"unexpected hermes sleep argv: {got_argv[:14]}"
+                ], f"unexpected hermes sleep argv: {got_argv[:12]}"
                 print("[E2E] 6/7 live `kiroku sleep` -> mock `hermes` subprocess spawn OK")
             else:
                 print("[E2E] 6/7 skipped mock POSIX exec on Windows (covered by Rust integration tests)")

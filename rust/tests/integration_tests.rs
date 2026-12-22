@@ -11327,14 +11327,16 @@ fn test_v1_3_4_hermes_profile_lifecycle_ctx_budget_and_sleep() {
             "-Q",
             "--toolsets",
             "mcp-kiroku",
-            "--source",
-            "kiroku_sleep",
             "--run-budget",
             "240",
             "-m",
             "claude-sonnet-4",
             "-q",
         ]
+    );
+    assert!(
+        !preview_args.contains(&"--source"),
+        "hermes unattended sleep must omit unsupported --source so Hermes Gateway accepts --oneshot"
     );
     assert!(
         !preview_args.contains(&"--yolo"),
@@ -17233,4 +17235,454 @@ fn test_v145_issue20_bundled_ort_verification_self_heal_and_dsym_tar_skip() {
     )
     .unwrap();
     assert!(noop.is_none());
+}
+
+#[test]
+fn test_v146_issue21_sleep_sandbox_survives_deleted_and_ephemeral_tmpdir() {
+    use kiroku::config::{ChronicleConfig, SleepAgentConfig};
+    use kiroku::models::RawTurn;
+    use kiroku::setup::{
+        prepare_agy_sleep_sandbox, prepare_grok_sleep_sandbox, prepare_opencode_sleep_sandbox,
+        prepare_pi_sleep_sandbox,
+    };
+    use kiroku::storage::ChronicleStore;
+    use std::fs;
+    use std::process::Command;
+
+    let td = tempfile::tempdir().unwrap();
+    let data_dir = td.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let data_dir_str = data_dir.to_string_lossy().to_string();
+    let expected_parent = data_dir.join(".sleep_sandbox");
+
+    // 1. In-process: `agy`, `opencode`, and `pi` sandboxes live under persistent
+    //    `<data_dir>/.sleep_sandbox` (never depending on an ephemeral `$TMPDIR`), while `grok`
+    //    keeps a short Unix socket path for `leader.sock`.
+    let agy_sb = prepare_agy_sleep_sandbox("/bin/kiroku", &data_dir_str, "neon").unwrap();
+    assert!(
+        agy_sb.work_dir.starts_with(&expected_parent),
+        "agy sandbox should live inside <data_dir>/.sleep_sandbox, got {}",
+        agy_sb.work_dir.display()
+    );
+    let oc_sb =
+        prepare_opencode_sleep_sandbox(td.path(), "/bin/kiroku", &data_dir_str, "savant").unwrap();
+    assert!(
+        oc_sb.work_dir.starts_with(&expected_parent),
+        "opencode sandbox should live inside <data_dir>/.sleep_sandbox, got {}",
+        oc_sb.work_dir.display()
+    );
+    let pi_sb =
+        prepare_pi_sleep_sandbox(td.path(), "/bin/kiroku", &data_dir_str, "sonnet").unwrap();
+    assert!(
+        pi_sb.work_dir.starts_with(&expected_parent),
+        "pi sandbox should live inside <data_dir>/.sleep_sandbox, got {}",
+        pi_sb.work_dir.display()
+    );
+    let grok_sb =
+        prepare_grok_sleep_sandbox(td.path(), "/bin/kiroku", &data_dir_str, "grok").unwrap();
+    if let Some(ref sock) = grok_sb.leader_socket {
+        assert!(
+            sock.to_string_lossy().len() < 104,
+            "grok leader.sock must stay below macOS 104-byte AF_UNIX limit: {}",
+            sock.display()
+        );
+    }
+
+    // 2. End-to-end subprocess with a deleted ephemeral `TMPDIR` (no global env mutation!).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut cfg = ChronicleConfig::for_test(data_dir.clone());
+        cfg.embedding_backend = "none".into();
+        cfg.sleep.enabled = true;
+        cfg.sleep.interval_hours = 12;
+        cfg.sleep.idle_mins = 0;
+        cfg.sleep.timeout_secs = 60;
+        cfg.sleep.agents = vec![SleepAgentConfig {
+            agent_id: "neon".into(),
+            harness: "agy".into(),
+            model: None,
+            profile: None,
+            allow_unrestricted_tools: false,
+            tool_policy: Some("kiroku_only".into()),
+            workdir: None,
+            allow_web: false,
+            dream_on_idle: false,
+            agenda: None,
+            single_pass: false,
+        }];
+        let cfg_toml = format!(
+            "[storage]\ndata_dir = {:?}\n\n[embedding]\nbackend = \"none\"\n\n[sleep]\nenabled = true\nidle_mins = 0\ntimeout_secs = 60\n\n[[sleep.agents]]\nagent_id = \"neon\"\nharness = \"agy\"\ntool_policy = \"kiroku_only\"\n",
+            data_dir_str
+        );
+        fs::write(data_dir.join("config.toml"), cfg_toml).unwrap();
+
+        let store = ChronicleStore::open(cfg).unwrap();
+        let body = "Substantial settled session verifying ephemeral TMPDIR recovery during unattended sleep consolidation.";
+        store
+            .index_raw_turns(
+                &[
+                    RawTurn {
+                        id: "t-dead-tmp-1".into(),
+                        conversation_id: "conv-dead-tmp".into(),
+                        step_index: 1,
+                        role: "user".into(),
+                        occurred_at: "2026-04-01T10:00:00Z".into(),
+                        local_date: "2026-04-01".into(),
+                        thread_title: "TMPDIR resilience check".into(),
+                        workspace: "kiroku".into(),
+                        content: body.into(),
+                        author_agent: "neon".into(),
+                        model_name: "gemini-4-neon".into(),
+                        thread_kind: "direct".into(),
+                        is_subagent: false,
+                        char_count: body.len(),
+                    },
+                    RawTurn {
+                        id: "t-dead-tmp-2".into(),
+                        conversation_id: "conv-dead-tmp".into(),
+                        step_index: 2,
+                        role: "assistant".into(),
+                        occurred_at: "2026-04-01T10:01:00Z".into(),
+                        local_date: "2026-04-01".into(),
+                        thread_title: "TMPDIR resilience check".into(),
+                        workspace: "kiroku".into(),
+                        content: body.into(),
+                        author_agent: "neon".into(),
+                        model_name: "gemini-4-neon".into(),
+                        thread_kind: "direct".into(),
+                        is_subagent: false,
+                        char_count: body.len(),
+                    },
+                ],
+                false,
+            )
+            .unwrap();
+        drop(store);
+
+        let fake_bin = td.path().join("bin");
+        fs::create_dir_all(&fake_bin).unwrap();
+        let seen_tmp = td.path().join("child_tmpdir.txt");
+        let stub_agy = fake_bin.join("agy");
+        fs::write(
+            &stub_agy,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"$TMPDIR\" > {:?}\ntest -d \"$TMPDIR\"\n",
+                seen_tmp.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&stub_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dead_tmpdir = td
+            .path()
+            .join("antigravity-tmp/run-deleted-issue21-nonexistent");
+        assert!(!dead_tmpdir.exists());
+        let orig_path = std::env::var("PATH").unwrap_or_default();
+        let test_path = format!("{}:{}", fake_bin.display(), orig_path);
+
+        let out = Command::new(env!("CARGO_BIN_EXE_kiroku"))
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .arg("sleep")
+            .arg("--agent")
+            .arg("neon")
+            .env("TMPDIR", &dead_tmpdir)
+            .env("PATH", &test_path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "kiroku sleep failed under dead TMPDIR: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            parsed["results"][0]["status"], "ok",
+            "expected status=ok (not sandbox_error), got: {parsed}"
+        );
+        let child_tmp = fs::read_to_string(&seen_tmp).unwrap();
+        assert_ne!(
+            child_tmp,
+            dead_tmpdir.to_string_lossy(),
+            "child harness must not inherit deleted TMPDIR"
+        );
+        assert!(
+            std::path::Path::new(&child_tmp).is_dir(),
+            "sanitized child TMPDIR must point to an existing directory, got {child_tmp:?}"
+        );
+    }
+}
+
+#[test]
+fn test_v146_issue22_hermes_gateway_sleep_omits_source_and_extractor_excludes_oneshot_sleep() {
+    use kiroku::config::{ChronicleConfig, SleepAgentConfig, SleepToolPolicy};
+    use kiroku::extractor::{extract_all_harnesses, extract_hermes_transcripts};
+    use kiroku::models::RawTurn;
+    use kiroku::setup::run_sleep_consolidation;
+    use kiroku::storage::ChronicleStore;
+    use serde_json::json;
+    use std::fs;
+
+    let td = tempfile::tempdir().unwrap();
+    let data_dir = td.path().join("data");
+    let hermes_home = td.path().join("hermes");
+    let leona_dir = hermes_home.join("profiles/leona");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&leona_dir).unwrap();
+
+    // 1. Dry-run sleep command builder for `hermes` must omit `--source kiroku_sleep`
+    //    so Hermes Gateway (`session_create.sources = ["oneshot", "cli"]`) accepts it cleanly.
+    let mut cfg = ChronicleConfig::for_test(data_dir.clone());
+    cfg.embedding_backend = "none".into();
+    cfg.hermes_home = hermes_home.clone();
+    cfg.hermes_state_db = hermes_home.join("state.db");
+    cfg.hermes_profiles = vec!["leona".into()];
+    cfg.hermes_sources = vec!["*".into()];
+    cfg.sleep.enabled = true;
+    cfg.sleep.interval_hours = 12;
+    cfg.sleep.idle_mins = 0;
+    cfg.sleep.timeout_secs = 300;
+    cfg.sleep.agents = vec![SleepAgentConfig {
+        agent_id: "leona".into(),
+        harness: "hermes".into(),
+        model: None,
+        profile: Some("leona".into()),
+        allow_unrestricted_tools: false,
+        tool_policy: Some("kiroku_only".into()),
+        workdir: None,
+        allow_web: false,
+        dream_on_idle: false,
+        agenda: None,
+        single_pass: false,
+    }];
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+    let body = "Substantial Hermes Leona conversation turn ready for unattended sleep consolidation under Hermes Gateway.";
+    store
+        .index_raw_turns(
+            &[
+                RawTurn {
+                    id: "leona-raw-1".into(),
+                    conversation_id: "hermes:leona:bot-chat".into(),
+                    step_index: 1,
+                    role: "user".into(),
+                    occurred_at: "2026-04-01T10:00:00Z".into(),
+                    local_date: "2026-04-01".into(),
+                    thread_title: "Bot Chat".into(),
+                    workspace: "leona".into(),
+                    content: body.into(),
+                    author_agent: "leona".into(),
+                    model_name: "hermes".into(),
+                    thread_kind: "direct".into(),
+                    is_subagent: false,
+                    char_count: body.len(),
+                },
+                RawTurn {
+                    id: "leona-raw-2".into(),
+                    conversation_id: "hermes:leona:bot-chat".into(),
+                    step_index: 2,
+                    role: "assistant".into(),
+                    occurred_at: "2026-04-01T10:01:00Z".into(),
+                    local_date: "2026-04-01".into(),
+                    thread_title: "Bot Chat".into(),
+                    workspace: "leona".into(),
+                    content: body.into(),
+                    author_agent: "leona".into(),
+                    model_name: "hermes".into(),
+                    thread_kind: "direct".into(),
+                    is_subagent: false,
+                    char_count: body.len(),
+                },
+            ],
+            false,
+        )
+        .unwrap();
+
+    let dry = run_sleep_consolidation(&cfg, Some(&store), Some("leona"), true).unwrap();
+    let res0 = &dry["results"][0];
+    assert_eq!(res0["status"], "would_run");
+    assert_eq!(res0["program"], "hermes");
+    let preview: Vec<&str> = res0["args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(
+        preview,
+        vec![
+            "-p",
+            "leona",
+            "chat",
+            "--oneshot",
+            "-Q",
+            "--toolsets",
+            "mcp-kiroku",
+            "--run-budget",
+            "300",
+            "-q",
+        ]
+    );
+    assert!(!preview.contains(&"--source"));
+    assert!(!preview.contains(&"kiroku_sleep"));
+
+    // 2. Build a Hermes `state.db` containing gateway-stored `oneshot` / `cli` sleep runs
+    //    (Pass 1 + continuation child + Pass 2), a legacy `kiroku_sleep` run, a normal
+    //    `oneshot` chat, and a normal `cli` chat that quotes the sleep header on turn 2.
+    let db_path = leona_dir.join("state.db");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE sessions (
+            id TEXT PRIMARY KEY,
+            source TEXT,
+            parent_session_id TEXT,
+            model TEXT,
+            title TEXT,
+            started_at REAL,
+            archived INTEGER DEFAULT 0
+         );
+         CREATE TABLE messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT,
+            role TEXT,
+            content TEXT,
+            timestamp REAL
+         );",
+    )
+    .unwrap();
+
+    let p1_prompt = ChronicleStore::render_reflection_prompt(&json!({
+        "agent_id": "leona",
+        "pending_sessions_count": 1,
+        "unconsolidated_episodes_count": 0,
+        "settled_before": "2026-04-01T10:00:00Z",
+        "pending_sessions": [],
+    }));
+    let p2_prompt = ChronicleStore::render_sleep_activity_prompt(
+        "leona",
+        SleepToolPolicy::ReadOnly,
+        false,
+        td.path(),
+        None,
+        true,
+    );
+
+    // Gateway Pass 1 sleep (`source = 'oneshot'`) + compressed continuation child
+    conn.execute(
+        "INSERT INTO sessions VALUES ('s-sleep-oneshot', 'oneshot', NULL, 'claude-sonnet-4', 'Oneshot Sleep', 1775000000.0, 0)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages (session_id, role, content, timestamp) VALUES ('s-sleep-oneshot', 'user', ?1, 1775000001.0)",
+        rusqlite::params![p1_prompt],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages (session_id, role, content, timestamp) VALUES ('s-sleep-oneshot', 'assistant', 'Consolidated cleanly.', 1775000002.0)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO sessions VALUES ('s-sleep-cont', 'oneshot', 's-sleep-oneshot', 'claude-sonnet-4', 'Oneshot Sleep Cont', 1775000010.0, 0)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages (session_id, role, content, timestamp) VALUES ('s-sleep-cont', 'user', 'Follow-up inside compressed sleep session', 1775000011.0)",
+        [],
+    )
+    .unwrap();
+
+    // Gateway Pass 2 sleep (`source = 'cli'`)
+    conn.execute(
+        "INSERT INTO sessions VALUES ('s-sleep-p2', 'cli', NULL, 'claude-sonnet-4', 'Pass 2', 1775000020.0, 0)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages (session_id, role, content, timestamp) VALUES ('s-sleep-p2', 'user', ?1, 1775000021.0)",
+        rusqlite::params![p2_prompt],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages (session_id, role, content, timestamp) VALUES ('s-sleep-p2', 'assistant', 'Pass 2 done.', 1775000022.0)",
+        [],
+    )
+    .unwrap();
+
+    // Legacy `source = 'kiroku_sleep'` (must remain excluded even under `["*"]`)
+    conn.execute(
+        "INSERT INTO sessions VALUES ('s-sleep-legacy', 'kiroku_sleep', NULL, 'claude-sonnet-4', 'Legacy Sleep', 1775000030.0, 0)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages (session_id, role, content, timestamp) VALUES ('s-sleep-legacy', 'user', 'Legacy sleep run', 1775000031.0)",
+        [],
+    )
+    .unwrap();
+
+    // Normal `oneshot` user session (MUST be extracted)
+    conn.execute(
+        "INSERT INTO sessions VALUES ('s-normal-oneshot', 'oneshot', NULL, 'claude-sonnet-4', 'Quick Question', 1775000040.0, 0)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages (session_id, role, content, timestamp) VALUES ('s-normal-oneshot', 'user', 'Summarize the release checklist.', 1775000041.0)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages (session_id, role, content, timestamp) VALUES ('s-normal-oneshot', 'assistant', 'Here is the checklist.', 1775000042.0)",
+        [],
+    )
+    .unwrap();
+
+    // Normal `cli` session that quotes the sleep header on turn 2 (MUST NOT be dropped!)
+    conn.execute(
+        "INSERT INTO sessions VALUES ('s-normal-quotes-sleep', 'cli', NULL, 'claude-sonnet-4', 'Discussing Sleep', 1775000050.0, 0)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages (session_id, role, content, timestamp) VALUES ('s-normal-quotes-sleep', 'user', 'How does Kiroku detect sleep prompts?', 1775000051.0)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages (session_id, role, content, timestamp) VALUES ('s-normal-quotes-sleep', 'user', '# Kiroku First-Person Sleep Consolidation — quoted on turn 2', 1775000052.0)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Direct `extract_hermes_transcripts()` check
+    let direct = extract_hermes_transcripts(&cfg, false, None, None);
+    let direct_cids: std::collections::HashSet<&str> =
+        direct.iter().map(|t| t.conversation_id.as_str()).collect();
+    assert!(!direct_cids.contains("hermes:leona:s-sleep-oneshot"));
+    assert!(!direct_cids.contains("hermes:leona:s-sleep-cont"));
+    assert!(!direct_cids.contains("hermes:leona:s-sleep-p2"));
+    assert!(!direct_cids.contains("hermes:leona:s-sleep-legacy"));
+    assert!(
+        direct_cids.contains("hermes:leona:s-normal-oneshot"),
+        "normal oneshot session must still be extracted: {direct_cids:?}"
+    );
+    assert!(
+        direct_cids.contains("hermes:leona:s-normal-quotes-sleep"),
+        "normal chat quoting sleep header on turn 2 must NOT be dropped: {direct_cids:?}"
+    );
+
+    // Full `extract_all_harnesses()` parity check (`for_test` already isolates all other harnesses)
+    let all = extract_all_harnesses(&cfg, false, None, None);
+    let all_cids: std::collections::HashSet<&str> = all
+        .turns
+        .iter()
+        .map(|t| t.conversation_id.as_str())
+        .collect();
+    assert_eq!(all_cids, direct_cids);
 }

@@ -879,7 +879,15 @@ fn download_ort_library(
         }
     }
 
-    let td = tempfile::Builder::new().prefix("kiroku-ort-").tempdir()?;
+    let td = tempfile::Builder::new()
+        .prefix("kiroku-ort-")
+        .tempdir()
+        .or_else(|_| {
+            let _ = fs::create_dir_all(lib_dir);
+            tempfile::Builder::new()
+                .prefix("kiroku-ort-")
+                .tempdir_in(lib_dir)
+        })?;
     let is_zip = url.ends_with(".zip");
     let archive_path = td.path().join(if is_zip { "ort.zip" } else { "ort.tgz" });
     download_file_atomic(&url, &archive_path, expected_archive_sha)?;
@@ -1784,7 +1792,7 @@ pub fn run_init_full(config: &ChronicleConfig, opts: InitOptions<'_>) -> Result<
 
 /// Concise capability rundown for the current binary release (surfaced in `kiroku doctor`
 /// and once per lineage in `[UPGRADED: ...]` on the first `kiroku_boot` after an upgrade).
-pub const RELEASE_HIGHLIGHTS: &str = "Fixed macOS -full bundle ORT packaging (.dSYM exclusion + release SHA-256 verification + self-healing kiroku init, #20) & Windows 8 MiB main stack + sync path normalization";
+pub const RELEASE_HIGHLIGHTS: &str = "Fixed sleep sandbox ENOENT on ephemeral/deleted TMPDIR (#21) & Hermes Gateway --source rejection on unattended sleep (#22)";
 
 /// Fast (~50 ms) health check across SQLite integrity, FTS/embedding coverage, ONNX assets,
 /// live daemon state, socket permissions, and backup freshness.
@@ -5463,6 +5471,139 @@ pub fn build_opencode_sleep_config_json(
     Value::Object(out)
 }
 
+/// Returns `true` when `p` looks like an ephemeral per-turn harness temp directory
+/// (e.g. Antigravity's `.../antigravity-tmp/.../run-XXXX`) that can be deleted while a
+/// long-lived daemon or background sleep pass is still running.
+fn is_ephemeral_harness_tmpdir(p: &Path) -> bool {
+    p.to_string_lossy().contains("antigravity-tmp")
+}
+
+/// Resolve a verified, existing temporary directory suitable for child subprocesses,
+/// falling back to `/tmp` (Unix) or `fallback_dir` when `std::env::temp_dir()` is
+/// missing, deleted, or an ephemeral harness temp directory.
+pub fn resolve_verified_temp_dir(fallback_dir: Option<&Path>) -> PathBuf {
+    let sys = std::env::temp_dir();
+    if sys.is_dir() && !is_ephemeral_harness_tmpdir(&sys) {
+        return sys;
+    }
+    #[cfg(unix)]
+    {
+        let slash_tmp = PathBuf::from("/tmp");
+        if slash_tmp.is_dir() {
+            return slash_tmp;
+        }
+    }
+    if let Some(fb) = fallback_dir {
+        let _ = fs::create_dir_all(fb);
+        #[cfg(unix)]
+        let _ = fs::set_permissions(fb, fs::Permissions::from_mode(0o700));
+        if fb.is_dir() {
+            return fb.to_path_buf();
+        }
+    }
+    sys
+}
+
+/// Scrub or override a missing, deleted, or ephemeral `TMPDIR` (Unix) / `TMP`+`TEMP` (Windows)
+/// on a child `Command` so neither detached daemons nor sleep harness CLIs crash with `ENOENT`
+/// after an invoking harness turn cleans up its temporary directory.
+pub fn sanitize_child_tmpdir(cmd: &mut std::process::Command, fallback_dir: Option<&Path>) {
+    #[cfg(unix)]
+    {
+        if let Some(raw) = env::var_os("TMPDIR") {
+            let p = PathBuf::from(&raw);
+            if raw.is_empty() || !p.is_dir() || is_ephemeral_harness_tmpdir(&p) {
+                let safe = resolve_verified_temp_dir(fallback_dir);
+                cmd.env("TMPDIR", safe);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        for key in ["TMP", "TEMP"] {
+            if let Some(raw) = env::var_os(key) {
+                let p = PathBuf::from(&raw);
+                if raw.is_empty() || !p.is_dir() {
+                    let safe = resolve_verified_temp_dir(fallback_dir);
+                    cmd.env(key, safe);
+                }
+            }
+        }
+    }
+}
+
+/// Create a `0700` hermetic sleep-sandbox temporary directory that never fails when `$TMPDIR`
+/// points at a deleted or ephemeral harness directory.
+/// - When `prefer_short_socket_path` is `true` (Grok's `leader.sock`, bounded by macOS's 104-byte
+///   `AF_UNIX` `sun_path` limit), tries a short verified temp dir (`/tmp` or short non-ephemeral
+///   `std::env::temp_dir()`) first and falls back to `<data_dir>/.sleep_sandbox`.
+/// - Otherwise, whenever `data_dir` is an existing directory, creates the tempdir directly inside
+///   persistent `<data_dir>/.sleep_sandbox` (`0700`), falling back to a verified system temp dir.
+fn create_sleep_sandbox_tempdir(
+    data_dir: &str,
+    prefix: &str,
+    prefer_short_socket_path: bool,
+) -> Result<tempfile::TempDir> {
+    let persistent_parent = (!data_dir.trim().is_empty() && Path::new(data_dir).is_dir())
+        .then(|| Path::new(data_dir).join(".sleep_sandbox"));
+
+    let try_persistent = || -> Option<tempfile::TempDir> {
+        let parent = persistent_parent.as_ref()?;
+        fs::create_dir_all(parent).ok()?;
+        #[cfg(unix)]
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir_in(parent)
+            .ok()
+    };
+
+    let try_verified_sys = || -> Option<tempfile::TempDir> {
+        let sys = std::env::temp_dir();
+        if sys.is_dir()
+            && !is_ephemeral_harness_tmpdir(&sys)
+            && (!prefer_short_socket_path || sys.to_string_lossy().len() <= 60)
+            && let Ok(td) = tempfile::Builder::new().prefix(prefix).tempdir_in(&sys)
+        {
+            return Some(td);
+        }
+        #[cfg(unix)]
+        {
+            let slash_tmp = Path::new("/tmp");
+            if slash_tmp.is_dir()
+                && let Ok(td) = tempfile::Builder::new()
+                    .prefix(prefix)
+                    .tempdir_in(slash_tmp)
+            {
+                return Some(td);
+            }
+        }
+        None
+    };
+
+    let td = if prefer_short_socket_path {
+        try_verified_sys().or_else(try_persistent)
+    } else {
+        try_persistent().or_else(try_verified_sys)
+    };
+
+    match td {
+        Some(d) => Ok(d),
+        None => {
+            let fallback = resolve_verified_temp_dir(persistent_parent.as_deref());
+            tempfile::Builder::new()
+                .prefix(prefix)
+                .tempdir_in(&fallback)
+                .with_context(|| {
+                    format!(
+                        "Failed to create sleep sandbox tempdir with prefix `{prefix}` under {}",
+                        fallback.display()
+                    )
+                })
+        }
+    }
+}
+
 /// Create an ephemeral `0700` hermetic sandbox for `grok` `KirokuOnly` sleep consolidation:
 /// empty `HOME` (blocking `~/.claude/plugins`, `~/.claude/settings.json`, `~/.grok/AGENTS.md`),
 /// isolated `GROK_HOME` with `0600` Kiroku-only `config.toml` + symlinked `auth.json`,
@@ -5473,9 +5614,7 @@ pub fn prepare_grok_sleep_sandbox(
     data_dir: &str,
     agent_id: &str,
 ) -> Result<HermeticSleepSandbox> {
-    let td = tempfile::Builder::new()
-        .prefix("kiroku-grok-sleep-")
-        .tempdir()?;
+    let td = create_sleep_sandbox_tempdir(data_dir, "kiroku-grok-sleep-", true)?;
     #[cfg(unix)]
     let _ = fs::set_permissions(td.path(), fs::Permissions::from_mode(0o700));
 
@@ -5543,9 +5682,7 @@ pub fn prepare_opencode_sleep_sandbox(
     data_dir: &str,
     agent_id: &str,
 ) -> Result<HermeticSleepSandbox> {
-    let td = tempfile::Builder::new()
-        .prefix("kiroku-opencode-sleep-")
-        .tempdir()?;
+    let td = create_sleep_sandbox_tempdir(data_dir, "kiroku-opencode-sleep-", false)?;
     #[cfg(unix)]
     let _ = fs::set_permissions(td.path(), fs::Permissions::from_mode(0o700));
 
@@ -5678,9 +5815,7 @@ pub fn prepare_pi_sleep_sandbox(
     data_dir: &str,
     agent_id: &str,
 ) -> Result<HermeticSleepSandbox> {
-    let td = tempfile::Builder::new()
-        .prefix("kiroku-pi-sleep-")
-        .tempdir()?;
+    let td = create_sleep_sandbox_tempdir(data_dir, "kiroku-pi-sleep-", false)?;
     #[cfg(unix)]
     let _ = fs::set_permissions(td.path(), fs::Permissions::from_mode(0o700));
 
@@ -5798,9 +5933,7 @@ pub fn prepare_agy_sleep_sandbox(
     data_dir: &str,
     agent_id: &str,
 ) -> Result<HermeticSleepSandbox> {
-    let td = tempfile::Builder::new()
-        .prefix("kiroku-agy-sleep-")
-        .tempdir()?;
+    let td = create_sleep_sandbox_tempdir(data_dir, "kiroku-agy-sleep-", false)?;
     #[cfg(unix)]
     let _ = fs::set_permissions(td.path(), fs::Permissions::from_mode(0o700));
 
@@ -6173,8 +6306,12 @@ fn build_harness_sleep_command(
                 args.push("--in".into());
                 args.push(wd.to_string_lossy().into_owned());
             }
-            args.push("--source".into());
-            args.push("kiroku_sleep".into());
+            // Do NOT pass `--source kiroku_sleep`: under Hermes Gateway (`hermes_cli/gateway_chat.py`),
+            // explicit `--source` is strictly validated against the gateway's `session_create.sources`
+            // allowlist (`oneshot`/`cli`), causing `Gateway does not support source 'kiroku_sleep'`.
+            // Omitting `--source` lets Hermes store `--oneshot` runs under `oneshot` (or `cli` on older
+            // gateways), while `extractor.rs` excludes them cleanly via `is_sleep_consolidation_prompt`
+            // / `sleep_meta_conversation_ids` (and retains legacy `source == "kiroku_sleep"` exclusion).
             args.push("--run-budget".into());
             args.push(timeout_secs.max(30).to_string());
             if let Some(mv) = m {
@@ -6264,6 +6401,7 @@ fn spawn_with_timeout(
     for k in env_removes {
         cmd.env_remove(k);
     }
+    sanitize_child_tmpdir(&mut cmd, Some(work_dir));
     for (k, v) in envs {
         cmd.env(k, v);
     }

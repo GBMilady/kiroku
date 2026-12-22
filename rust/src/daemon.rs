@@ -277,6 +277,17 @@ mod platform {
         }
     }
 
+    impl Drop for FileLock {
+        fn drop(&mut self) {
+            // Explicitly unlock the open file description before `close()` so a concurrent
+            // thread's `fork()` -> `exec()` window (which briefly duplicates O_CLOEXEC FDs)
+            // cannot keep the `flock` held past drop.
+            unsafe {
+                let _ = libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+
     pub fn restore_lock_path(data_dir: &Path) -> PathBuf {
         data_dir.join(".restore.lock")
     }
@@ -1027,6 +1038,10 @@ mod platform {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        crate::setup::sanitize_child_tmpdir(
+            &mut cmd,
+            Some(&config.data_dir.join(".sleep_sandbox")),
+        );
 
         // Detach into new session so daemon survives when a single harness tab closes
         #[cfg(unix)]
@@ -1558,6 +1573,10 @@ mod platform {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        crate::setup::sanitize_child_tmpdir(
+            &mut cmd,
+            Some(&config.data_dir.join(".sleep_sandbox")),
+        );
         if config.http.enabled {
             cmd.env("KIROKU_HTTP_ENABLED", "1")
                 .env("KIROKU_HTTP_BIND", &config.http.bind);

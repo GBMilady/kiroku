@@ -1368,17 +1368,20 @@ fn extract_hermes_db(
     }
 
     // Precompute each compression root's earliest cleaned user message so untitled continuation
-    // sessions share their root session's derived `thread_title` under `hermes:{root_sid}`.
+    // sessions share their root session's derived `thread_title` under `hermes:{root_sid}`, AND
+    // mark any session/root whose opening user turn is a Kiroku unattended sleep prompt so
+    // gateway-backed `--oneshot` (`source = 'oneshot'` or `'cli'`) sleep runs are excluded even
+    // when `extract_hermes_transcripts()` is called directly (never dropping ordinary chats that
+    // merely quote sleep headers on turn 2+).
     // Tuple: (from_root_session, rowid, cleaned_user_text).
     let mut root_first_user: HashMap<String, (bool, i64, String)> = HashMap::new();
+    let mut sleep_session_ids: HashSet<String> = HashSet::new();
     for (sid, s_msgs) in &msgs_by_sess {
         let Some(sess) = sessions.get(sid) else {
             continue;
         };
-        if sess.source == "subagent" {
-            continue;
-        }
-        let root_sid = root_of(sid);
+        let is_sub = sess.source == "subagent";
+        let root_sid = if is_sub { sid.clone() } else { root_of(sid) };
         let is_root = *sid == root_sid;
         for (rowid, role, content, _) in s_msgs {
             if role != "user" {
@@ -1389,14 +1392,21 @@ fn extract_hermes_db(
             if cleaned.is_empty() {
                 continue;
             }
-            let replace = match root_first_user.get(&root_sid) {
-                None => true,
-                Some((prev_root, prev_rowid, _)) => {
-                    (is_root && !*prev_root) || (is_root == *prev_root && *rowid < *prev_rowid)
+            if (is_root || is_sub)
+                && (is_sleep_consolidation_prompt(&text) || is_sleep_consolidation_prompt(&cleaned))
+            {
+                sleep_session_ids.insert(sid.clone());
+            }
+            if !is_sub {
+                let replace = match root_first_user.get(&root_sid) {
+                    None => true,
+                    Some((prev_root, prev_rowid, _)) => {
+                        (is_root && !*prev_root) || (is_root == *prev_root && *rowid < *prev_rowid)
+                    }
+                };
+                if replace {
+                    root_first_user.insert(root_sid.clone(), (is_root, *rowid, cleaned));
                 }
-            };
-            if replace {
-                root_first_user.insert(root_sid.clone(), (is_root, *rowid, cleaned));
             }
             break;
         }
@@ -1412,9 +1422,12 @@ fn extract_hermes_db(
         if is_sub && !include_subagents {
             continue;
         }
-        let author = resolve_extracted_agent(Some(&sess.model), "hermes", config);
         // Subagent runs stay their own thread; everything else joins its compression chain's root.
         let root_sid = if is_sub { sid.clone() } else { root_of(&sid) };
+        if sleep_session_ids.contains(&sid) || (!is_sub && sleep_session_ids.contains(&root_sid)) {
+            continue;
+        }
+        let author = resolve_extracted_agent(Some(&sess.model), "hermes", config);
         let root = sessions.get(&root_sid).unwrap_or(sess);
         let cid = match profile_ns {
             Some(p) => format!("hermes:{p}:{root_sid}"),

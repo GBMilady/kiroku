@@ -1105,7 +1105,14 @@ pub fn sync_offsite_vault(
     let snap_dir = vault.join("snapshots");
     fs::create_dir_all(&snap_dir)?;
 
-    let td = tempfile::Builder::new().prefix("kiroku-vault-").tempdir()?;
+    let td = tempfile::Builder::new()
+        .prefix("kiroku-vault-")
+        .tempdir()
+        .or_else(|_| {
+            tempfile::Builder::new()
+                .prefix("kiroku-vault-")
+                .tempdir_in(&config.data_dir)
+        })?;
     let full_db = td.path().join("chronicle.db");
     let snap_info = sqlite_online_backup(&config.db_path(), &full_db)?;
     let slim_db = td.path().join("chronicle-slim.db");
