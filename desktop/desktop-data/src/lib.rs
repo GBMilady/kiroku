@@ -3455,41 +3455,67 @@ impl DesktopStore {
             .unwrap_or_default();
         by_agent.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-        let models_discovered: Vec<DiscoveredModelRow> = val
-            .get("models_discovered")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .map(|m| DiscoveredModelRow {
-                        model_name: m
-                            .get("model_name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        resolved_lineage: m
-                            .get("resolved_lineage")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        is_fallback: m
-                            .get("is_fallback")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false),
-                        sessions: m.get("sessions").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
-                        turns: m.get("turns").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
-                        workspaces: m
-                            .get("workspaces")
-                            .and_then(|v| v.as_array())
-                            .map(|ws| {
-                                ws.iter()
-                                    .filter_map(|x| x.as_str().map(str::to_string))
-                                    .collect()
-                            })
-                            .unwrap_or_default(),
+        let mut merged_models: std::collections::BTreeMap<(String, String), DiscoveredModelRow> =
+            std::collections::BTreeMap::new();
+        if let Some(arr) = val.get("models_discovered").and_then(|v| v.as_array()) {
+            for m in arr {
+                let raw_name = m
+                    .get("model_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let base_name = if raw_name.is_empty() || raw_name == "(untagged)" {
+                    raw_name.to_string()
+                } else {
+                    strip_thinking_effort_suffix(raw_name).to_string()
+                };
+                let lineage = m
+                    .get("resolved_lineage")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let is_fallback = m
+                    .get("is_fallback")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let sessions = m.get("sessions").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let turns = m.get("turns").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let workspaces: Vec<String> = m
+                    .get("workspaces")
+                    .and_then(|v| v.as_array())
+                    .map(|ws| {
+                        ws.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect()
                     })
-                    .collect()
-            })
-            .unwrap_or_default();
+                    .unwrap_or_default();
+
+                let entry = merged_models
+                    .entry((base_name.to_ascii_lowercase(), lineage.clone()))
+                    .or_insert_with(|| DiscoveredModelRow {
+                        model_name: base_name.clone(),
+                        resolved_lineage: lineage.clone(),
+                        is_fallback,
+                        sessions: 0,
+                        turns: 0,
+                        workspaces: Vec::new(),
+                    });
+                entry.sessions += sessions;
+                entry.turns += turns;
+                entry.is_fallback = entry.is_fallback || is_fallback;
+                for w in workspaces {
+                    if !entry.workspaces.contains(&w) {
+                        entry.workspaces.push(w);
+                    }
+                }
+            }
+        }
+        let mut models_discovered: Vec<DiscoveredModelRow> = merged_models.into_values().collect();
+        models_discovered.sort_by(|a, b| {
+            b.turns
+                .cmp(&a.turns)
+                .then_with(|| a.model_name.cmp(&b.model_name))
+        });
 
         Ok(BackfillDiscoverSnapshot {
             total_turns: val
@@ -3708,6 +3734,41 @@ fn is_safe_slug(s: &str) -> bool {
         && s.len() <= 64
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn strip_thinking_effort_suffix(model: &str) -> &str {
+    const SUFFIXES: &[&str] = &[
+        "-xhigh",
+        "-high",
+        "-medium",
+        "-med",
+        "-low",
+        "-minimal",
+        "-max",
+        "-thinking",
+        ":thinking",
+        "-reasoning",
+        ":reasoning",
+    ];
+    let mut cur = model.trim();
+    for _ in 0..2 {
+        let lc = cur.to_ascii_lowercase();
+        let mut stripped = false;
+        for suf in SUFFIXES {
+            if lc.ends_with(suf) && cur.len() > suf.len() {
+                let candidate = cur[..cur.len() - suf.len()].trim_end_matches(['-', ':', ' ']);
+                if candidate.chars().any(|c| c.is_ascii_alphanumeric()) {
+                    cur = candidate;
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    cur
 }
 
 fn cli_error_detail(out: &std::process::Output) -> String {
@@ -6880,6 +6941,16 @@ old-alias = "neon"
         // Input validation guards reject unsafe slugs, modes, and harnesses.
         assert!(!is_safe_slug("neon; rm -rf /"));
         assert!(is_safe_slug("gemini-4_neon.1"));
+        assert_eq!(
+            strip_thinking_effort_suffix("gemini-4-neon-high"),
+            "gemini-4-neon"
+        );
+        assert_eq!(
+            strip_thinking_effort_suffix("claude-opus-5-6-thinking"),
+            "claude-opus-5-6"
+        );
+        assert_eq!(strip_thinking_effort_suffix("o3-mini-xhigh"), "o3-mini");
+        assert_eq!(strip_thinking_effort_suffix("max"), "max");
         assert!(
             store
                 .apply_harness_mcp("evil-harness", "neon", 8192)

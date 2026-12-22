@@ -204,6 +204,7 @@
       backfillMode: 'multi-lineage',
       backfillTarget: '',
       backfillEmbed: false,
+      confirmSingleAgent: false,
       expandedPrompt: null,
       remapModel: null,
       showAllModels: false,
@@ -2897,9 +2898,17 @@
     }
   }
 
-  async function runBackfillExtract() {
+  async function runBackfillExtract({ confirmedSingle = false } = {}) {
     const s = state.setup;
     if (s.busy) return;
+    if (s.backfillMode === 'single' && !confirmedSingle) {
+      s.confirmSingleAgent = true;
+      renderSetupWizard();
+      const box = document.querySelector('.single-agent-confirm');
+      if (box) box.scrollIntoView({ block: 'nearest' });
+      return;
+    }
+    s.confirmSingleAgent = false;
     s.busy = s.backfillEmbed
       ? 'Extracting transcripts, indexing raw turns & computing ONNX embeddings…'
       : 'Extracting transcripts & generating per-lineage backfill briefs…';
@@ -2960,7 +2969,7 @@
       body.appendChild(warn);
     }
 
-    footStatus.textContent = `${st.data_dir}${st.kiroku_bin ? ' · CLI READY' : ' · CLI MISSING'}`;
+    footStatus.textContent = '';
 
     if (s.step === 'choose') {
       const intro = el('div', 'setup-choose-intro');
@@ -3078,11 +3087,6 @@
         'Incrementally indexes active harness chats inside the shared daemon.',
         makeToggle(d.watcher_enabled, (v) => { d.watcher_enabled = v; })
       ));
-      g.appendChild(makeRow(
-        'Fallback Lineage (`defaults.agent_id`)',
-        'Used only when a harness call omits KIROKU_AGENT_ID.',
-        makeSelect(defaultLineageOptions(d.agent_id), d.agent_id, (v) => { d.agent_id = v; }, { searchable: true })
-      ));
       body.appendChild(g);
 
       const btnBack = el('button', 'mini-btn', '← MODE');
@@ -3182,37 +3186,37 @@
 
       if (s.discover) {
         const disc = s.discover;
-        const HARNESS_ICON_MAP = {
-          antigravity: 'agy',
-          t3_statev2: 'agy',
-          claude_code: 'claude',
-          codex: 'codex',
-          hermes: 'hermes',
-          opencode: 'opencode',
-          grok: 'grok',
-          cursor: 'cursor',
-          pi_omp: 'omp',
+        const HARNESS_META = {
+          antigravity: ['Antigravity', 'agy'],
+          t3_statev2: ['T3 Code', 'agy'],
+          claude_code: ['Claude Code', 'claude'],
+          codex: ['Codex', 'codex'],
+          hermes: ['Hermes', 'hermes'],
+          opencode: ['OpenCode', 'opencode'],
+          grok: ['Grok', 'grok'],
+          cursor: ['Cursor', 'cursor'],
+          pi_omp: ['Pi / OMP', 'omp'],
         };
-        const chips = el('div', 'chip-row');
-        chips.appendChild(el('span', 'wired-pill', `${fmtNum(disc.total_turns)} TURNS`));
+        const hStrip = el('div', 'harness-stats-bar');
+        hStrip.appendChild(el('span', 'harness-total-metric', `${fmtNum(disc.total_turns)} TURNS`));
         disc.harnesses.forEach(([h, n]) => {
-          const chip = el('span', 'tag-chip harness-turn-chip');
-          const iconSlug = HARNESS_ICON_MAP[h];
-          if (iconSlug) chip.appendChild(makeAgentAvatar(iconSlug, { size: 15, harness: iconSlug }));
-          chip.appendChild(el('span', '', `${h.replace(/_/g, ' ')} ${fmtNum(n)}`));
-          chips.appendChild(chip);
+          const [label, iconSlug] = HARNESS_META[h] || [h.replace(/_/g, ' '), null];
+          const item = el('span', 'harness-stat-item');
+          if (iconSlug) item.appendChild(makeHarnessBadge(iconSlug, 15));
+          item.append(el('span', 'harness-stat-name', label), el('span', 'harness-stat-num', fmtNum(n)));
+          hStrip.appendChild(item);
         });
-        gScan.appendChild(chips);
+        gScan.appendChild(hStrip);
 
         if (disc.by_agent && disc.by_agent.length) {
-          const lbar = el('div', 'chip-row');
+          const lbar = el('div', 'lineage-pill-strip');
           disc.by_agent.forEach(([ag, n]) => {
             const c = colorFor(ag);
-            const chip = el('span', 'tag-chip lineage-turn-chip');
-            chip.style.borderColor = c;
-            const lbl = el('span', 'mono-strong', ag.toUpperCase());
+            const chip = el('span', 'lineage-stat-pill');
+            chip.style.borderLeftColor = c;
+            const lbl = el('span', 'lineage-stat-name', ag.toUpperCase());
             lbl.style.color = c;
-            chip.append(makeAgentAvatar(ag, { size: 16 }), lbl, el('span', 'mono-dim', fmtNum(n)));
+            chip.append(makeAgentAvatar(ag, { size: 18 }), lbl, el('span', 'lineage-stat-num', fmtNum(n)));
             lbar.appendChild(chip);
           });
           gScan.appendChild(lbar);
@@ -3260,7 +3264,7 @@
               const sel = makeSelect(existingOpts, picked, (v) => { picked = v; customInp.value = ''; }, { searchable: true });
               const customInp = el('input', 'tact-input map-mini-inp');
               customInp.placeholder = 'or new lineage…';
-              const btnSave = el('button', 'mini-btn accent', 'SAVE ALIAS');
+              const btnSave = el('button', 'mini-btn accent remap-save-btn', 'SAVE ALIAS');
               btnSave.type = 'button';
               btnSave.disabled = Boolean(s.busy);
               const commit = () => {
@@ -3298,17 +3302,29 @@
       gRun.appendChild(makeGroupTitle('BACKPROPAGATION OPTIONS'));
       gRun.appendChild(makeRow(
         'Lineage Mode',
-        '`multi-lineage` creates one voice-isolated prompt per AI lineage; `single` merges everything into one agent.',
+        'Multi-lineage is Kiroku’s core design: every model keeps its own voice-isolated history.',
         makeSelect(
           [
-            { value: 'multi-lineage', label: 'MULTI-LINEAGE', sub: 'Voice-isolated per model' },
-            { value: 'single', label: 'SINGLE AGENT', sub: 'Unified history' },
+            { value: 'multi-lineage', label: 'MULTI-LINEAGE', sub: 'Recommended · voice-isolated', color: token('cyan') },
+            { value: 'single', label: 'SINGLE AGENT', sub: 'Not recommended · merges all', color: token('orange') },
           ],
           s.backfillMode,
-          (v) => { s.backfillMode = v; },
+          (v) => {
+            s.backfillMode = v;
+            s.confirmSingleAgent = false;
+            renderSetupWizard();
+          },
           { searchable: false }
         )
       ));
+      if (s.backfillMode === 'single') {
+        const warn = el('div', 'single-agent-warn');
+        warn.append(
+          el('div', 'mono-strong', 'NOT RECOMMENDED — SINGLE-AGENT MERGE'),
+          el('div', 'cfg-desc', 'Multi-lineage continuity is the core reason Kiroku exists. Merging all models into one identity erases voice isolation, per-agent self_core, and sibling awareness.')
+        );
+        gRun.appendChild(warn);
+      }
       const targetOpts = [{ value: '', label: 'ALL DISCOVERED LINEAGES' }, ...defaultLineageOptions('')];
       gRun.appendChild(makeRow(
         'Filter Lineage (Optional)',
@@ -3316,10 +3332,33 @@
         makeSelect(targetOpts, s.backfillTarget, (v) => { s.backfillTarget = v; }, { searchable: true })
       ));
       gRun.appendChild(makeRow(
-        'Embed New Turns Immediately',
-        'Computes local ONNX vectors during extraction (the background watcher also embeds automatically).',
+        'Embed Turns Synchronously',
+        'Off (recommended): finishes in seconds while the background watcher embeds asynchronously. Turn on only to block until all vectors finish.',
         makeToggle(s.backfillEmbed, (v) => { s.backfillEmbed = v; })
       ));
+
+      if (s.confirmSingleAgent && s.backfillMode === 'single') {
+        const cbox = el('div', 'single-agent-confirm');
+        cbox.append(
+          el('div', 'mono-strong', 'CONFIRM SINGLE-AGENT MODE (NOT RECOMMENDED)'),
+          el('div', 'cfg-desc', 'Multi-lineage autobiographical memory is THE core reason Kiroku exists — giving every model lineage its own voice-isolated self_core, first-person episodes, and sibling continuity instead of collapsing distinct minds into one flat identity. Are you sure you want to merge every discovered model into a single agent?')
+        );
+        const crow = el('div', 'reader-actions');
+        const btnKeep = el('button', 'mini-btn accent', 'USE MULTI-LINEAGE (RECOMMENDED)');
+        btnKeep.type = 'button';
+        btnKeep.addEventListener('click', () => {
+          s.backfillMode = 'multi-lineage';
+          s.confirmSingleAgent = false;
+          renderSetupWizard();
+        });
+        const btnProceed = el('button', 'mini-btn danger', 'MERGE INTO ONE AGENT ANYWAY');
+        btnProceed.type = 'button';
+        btnProceed.disabled = Boolean(s.busy);
+        btnProceed.addEventListener('click', () => runBackfillExtract({ confirmedSingle: true }));
+        crow.append(btnKeep, btnProceed);
+        cbox.appendChild(crow);
+        gRun.appendChild(cbox);
+      }
 
       body.append(gScan, gRun);
 
@@ -3327,10 +3366,14 @@
       const prompts = freshRun ? s.backfillResult.prompts : (st.existing_prompts || []);
       if (prompts.length) {
         const gPrompts = el('div', 'cfg-group');
-        gPrompts.appendChild(makeGroupTitle(`READY-TO-PASTE SELF-AUTHORING PROMPTS (${prompts.length})`));
+        gPrompts.appendChild(makeGroupTitle(
+          freshRun
+            ? `READY-TO-PASTE SELF-AUTHORING PROMPTS (${prompts.length})`
+            : `SAVED SELF-AUTHORING PROMPTS (${prompts.length})`
+        ));
         gPrompts.appendChild(el('div', 'cfg-desc', freshRun
           ? 'Paste each prompt into a chat with that AI lineage so it reads its extracted digest and authors its own first-person memories.'
-          : 'Prompts saved from an earlier run. Click INDEX & GENERATE PROMPTS below to refresh prompts for all discovered lineages.'));
+          : 'Previously generated on disk. Click INDEX & GENERATE PROMPTS below to build fresh prompts for all discovered lineages.'));
         const plist = el('div', 'prompt-list');
         prompts.forEach((p) => {
           const card = el('div', 'prompt-card');
@@ -3341,7 +3384,6 @@
           name.style.color = colorFor(p.lineage);
           idWrap.append(makeAgentAvatar(p.lineage, { size: 22 }), name);
           if (p.turns) idWrap.appendChild(el('span', 'mono-dim', `${fmtNum(p.turns)} turns`));
-          else if (!freshRun) idWrap.appendChild(el('span', 'mono-dim', 'saved from earlier run'));
           const acts = el('div', 'reader-actions');
           const expanded = s.expandedPrompt === p.lineage;
           const btnView = el('button', 'mini-btn', expanded ? 'HIDE' : 'PREVIEW');

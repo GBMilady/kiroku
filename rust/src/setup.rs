@@ -7978,10 +7978,11 @@ fn summarize_discovered_models(turns: &[crate::models::RawTurn]) -> (Vec<Value>,
     let mut by_ws: BTreeMap<String, (String, usize, BTreeSet<String>)> = BTreeMap::new();
 
     for t in turns {
-        let model_lbl = if t.model_name.trim().is_empty() {
+        let raw_trimmed = t.model_name.trim();
+        let model_lbl = if raw_trimmed.is_empty() {
             "(untagged)".to_string()
         } else {
-            t.model_name.trim().to_string()
+            crate::extractor::strip_thinking_effort_suffix(raw_trimmed).to_string()
         };
         let ent = by_model
             .entry((model_lbl, t.author_agent.clone()))

@@ -272,6 +272,44 @@ pub fn infer_agent_from_model(model_name: Option<&str>, default: &str) -> String
     }
 }
 
+/// Strip trailing reasoning/thinking-effort suffixes (e.g. `-high`, `-xhigh`, `-medium`,
+/// `-low`, `-minimal`, `-max`, `-thinking`, `:thinking`) so effort presets are never treated
+/// as distinct AI models during discovery or `[aliases]` resolution.
+pub(crate) fn strip_thinking_effort_suffix(model: &str) -> &str {
+    const SUFFIXES: &[&str] = &[
+        "-xhigh",
+        "-high",
+        "-medium",
+        "-med",
+        "-low",
+        "-minimal",
+        "-max",
+        "-thinking",
+        ":thinking",
+        "-reasoning",
+        ":reasoning",
+    ];
+    let mut cur = model.trim();
+    for _ in 0..2 {
+        let lc = cur.to_ascii_lowercase();
+        let mut stripped = false;
+        for suf in SUFFIXES {
+            if lc.ends_with(suf) && cur.len() > suf.len() {
+                let candidate = cur[..cur.len() - suf.len()].trim_end_matches(['-', ':', ' ']);
+                if candidate.chars().any(|c| c.is_ascii_alphanumeric()) {
+                    cur = candidate;
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    cur
+}
+
 pub fn resolve_extracted_agent(
     model_name: Option<&str>,
     default: &str,
@@ -280,10 +318,15 @@ pub fn resolve_extracted_agent(
     let m = model_name.unwrap_or("").trim().to_lowercase();
     if !m.is_empty() {
         // Exact full-model-string alias takes top priority (e.g. `my-custom-model-v2 = "luna"`),
-        // without allowing generic family aliases like `claude = "mythos"` to hijack specific
-        // lineages like `claude-opus-5-5` before `infer_agent_from_model` runs!
-        if let Some(target) = config.agent_aliases.get(&m)
-            && !target.is_empty()
+        // falling back to the effort-stripped base model (e.g. `gemini-4-neon` for
+        // `gemini-4-neon-high`), without allowing generic family aliases like `claude = "mythos"`
+        // to hijack specific lineages like `claude-opus-5-5` before `infer_agent_from_model` runs!
+        let base = strip_thinking_effort_suffix(&m);
+        if let Some(target) = config.agent_aliases.get(&m).or_else(|| {
+            (base != m)
+                .then(|| config.agent_aliases.get(base))
+                .flatten()
+        }) && !target.is_empty()
         {
             return config.resolve_agent(Some(target));
         }
