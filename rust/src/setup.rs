@@ -4082,6 +4082,7 @@ pub fn upsert_hermes_mcp_server_yaml(
         }
     };
 
+    #[cfg(unix)]
     let had_existing = config_path.exists();
     atomic_write_preserving_mode(config_path, updated.as_bytes())?;
     #[cfg(unix)]
@@ -4382,17 +4383,8 @@ fn atomic_write_preserving_mode(path: &Path, bytes: &[u8]) -> Result<()> {
     } else {
         path.to_path_buf()
     };
-    let existing_mode = {
-        #[cfg(unix)]
-        {
-            fs::metadata(&target).ok().map(|m| m.permissions().mode())
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = &target;
-            None::<u32>
-        }
-    };
+    #[cfg(unix)]
+    let existing_mode = fs::metadata(&target).ok().map(|m| m.permissions().mode());
     let parent = target
         .parent()
         .ok_or_else(|| anyhow!("target path has no parent: {}", target.display()))?;
@@ -4437,6 +4429,36 @@ struct HarnessSyncState {
     stock_skill_hashes: BTreeMap<String, String>,
     #[serde(default)]
     stock_plugin_hashes: BTreeMap<String, String>,
+}
+
+fn normalize_sync_path_key(raw: &str) -> String {
+    let unified = raw.replace('\\', "/");
+    #[cfg(windows)]
+    {
+        unified.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        unified
+    }
+}
+
+fn lookup_saved_stock_hash<'a>(map: &'a BTreeMap<String, String>, path: &Path) -> Option<&'a str> {
+    let raw_key = path.to_string_lossy();
+    if let Some(v) = map.get(raw_key.as_ref()) {
+        return Some(v.as_str());
+    }
+    let norm_raw = normalize_sync_path_key(&raw_key);
+    let norm_canon = fs::canonicalize(path)
+        .ok()
+        .map(|p| normalize_sync_path_key(&p.to_string_lossy()));
+    for (k, v) in map {
+        let nk = normalize_sync_path_key(k);
+        if nk == norm_raw || norm_canon.as_deref() == Some(nk.as_str()) {
+            return Some(v.as_str());
+        }
+    }
+    None
 }
 
 fn read_harness_sync_state(data_dir: &Path) -> HarnessSyncState {
@@ -4617,7 +4639,7 @@ pub fn run_sync_harnesses_in_home(
             }));
             continue;
         }
-        let is_known_stock = state.stock_skill_hashes.get(&key).map(String::as_str)
+        let is_known_stock = lookup_saved_stock_hash(&state.stock_skill_hashes, &path)
             == Some(disk_sha.as_str())
             || KNOWN_STOCK_SKILL_SHA256S.contains(&disk_sha.as_str());
         if is_known_stock {
@@ -4684,7 +4706,7 @@ pub fn run_sync_harnesses_in_home(
                 state.stock_plugin_hashes.insert(fp_key, expected_sha);
                 continue;
             }
-            let is_known_stock = state.stock_plugin_hashes.get(&fp_key).map(String::as_str)
+            let is_known_stock = lookup_saved_stock_hash(&state.stock_plugin_hashes, &fp)
                 == Some(disk_sha.as_str())
                 || KNOWN_STOCK_PLUGIN_SHA256S
                     .iter()
