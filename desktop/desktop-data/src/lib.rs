@@ -3,11 +3,12 @@
 //! Strictly opens `chronicle.db` with `SQLITE_OPEN_READ_ONLY` so the live chronicle
 //! is never mutated or write-locked.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::types::Value;
+use rusqlite::{Connection, OpenFlags, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,6 +40,8 @@ pub struct OverviewStats {
     pub has_rigor_schema: bool,
     pub rigor_tagged_count: i64,
     pub rigor_open_cues: i64,
+    pub known_categories: Vec<String>,
+    pub known_projects: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -261,6 +264,43 @@ pub struct RawTurnRow {
     pub thread_kind: String,
     pub snippet: String,
     pub char_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpotlightHit {
+    /// `episode` | `chapter` | `fact` | `core` | `raw`
+    pub kind: String,
+    /// Row id; core sections have none, so theirs is `scope:section`.
+    pub id: String,
+    pub title: String,
+    pub excerpt: String,
+    pub author_agent: String,
+    pub date: String,
+    pub occurred_at: String,
+    pub meta: String,
+    pub score: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpotlightResponse {
+    pub query: String,
+    /// Every match across all five kinds, regardless of the `kind` filter or `limit`.
+    pub total: usize,
+    pub counts: HashMap<String, usize>,
+    pub hits: Vec<SpotlightHit>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChapterDetail {
+    pub id: String,
+    pub title: String,
+    pub summary: String,
+    pub author_agent: String,
+    pub level: String,
+    pub start_date: String,
+    pub end_date: String,
+    pub tags: Vec<String>,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -615,6 +655,27 @@ impl DesktopStore {
             0
         };
 
+        let mut categories: BTreeSet<String> =
+            STOCK_CATEGORIES.iter().map(|c| c.to_string()).collect();
+        let mut stmt =
+            conn.prepare("SELECT DISTINCT trim(category) FROM episodes WHERE archived = 0")?;
+        for c in stmt.query_map([], |r| r.get::<_, String>(0))?.flatten() {
+            if !c.is_empty() {
+                categories.insert(c);
+            }
+        }
+        let mut projects: BTreeSet<String> = BTreeSet::new();
+        let mut stmt =
+            conn.prepare("SELECT DISTINCT projects_json FROM episodes WHERE archived = 0")?;
+        for raw in stmt.query_map([], |r| r.get::<_, String>(0))?.flatten() {
+            for p in serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default() {
+                let p = p.trim();
+                if !p.is_empty() {
+                    projects.insert(p.to_string());
+                }
+            }
+        }
+
         Ok(OverviewStats {
             db_path: self.path.display().to_string(),
             db_size_mb,
@@ -634,6 +695,8 @@ impl DesktopStore {
             has_rigor_schema,
             rigor_tagged_count,
             rigor_open_cues,
+            known_categories: categories.into_iter().collect(),
+            known_projects: projects.into_iter().collect(),
         })
     }
 
@@ -663,99 +726,30 @@ impl DesktopStore {
         if ep_status.is_some() && !has_rigor {
             return Ok(Vec::new());
         }
-        let rigor_cols_e = if has_rigor {
-            "e.epistemic_status, e.investigation_status, e.evidence_basis, e.evidence_ref, e.rival_refutation, e.reconsider_if"
-        } else {
-            "NULL, NULL, NULL, NULL, NULL, NULL"
-        };
         let rigor_cols = if has_rigor {
             "epistemic_status, investigation_status, evidence_basis, evidence_ref, rival_refutation, reconsider_if"
         } else {
             "NULL, NULL, NULL, NULL, NULL, NULL"
         };
-        let status_clause_e = if has_rigor {
-            "AND (?4 IS NULL OR e.epistemic_status = ?4 OR e.investigation_status = ?4)"
-        } else {
-            "AND (?4 IS NULL)"
-        };
         let status_clause = if has_rigor {
-            "AND (?4 IS NULL OR epistemic_status = ?4 OR investigation_status = ?4)"
+            "AND (?3 IS NULL OR epistemic_status = ?3 OR investigation_status = ?3)"
         } else {
-            "AND (?4 IS NULL)"
+            ""
         };
 
-        if let Some(qstr) = q {
-            let tokens: Vec<String> = qstr
-                .split_whitespace()
-                .map(|t| {
-                    let clean: String = t
-                        .chars()
-                        .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
-                        .collect();
-                    if clean.is_empty() {
-                        String::new()
-                    } else {
-                        format!("\"{clean}\"*")
-                    }
-                })
-                .filter(|s| !s.is_empty())
-                .collect();
-
-            if !tokens.is_empty() {
-                let fts_query = tokens.join(" ");
-                let sql = format!(
-                    "SELECT e.id, e.occurred_at, e.local_date, e.title, e.narrative,
-                            e.author_agent, e.category, e.significance, e.mood, e.pinned,
-                            e.tags_json, e.people_json, e.projects_json,
-                            {rigor_cols_e}
-                     FROM episodes_fts f
-                     JOIN episodes e ON e.id = f.id
-                     WHERE episodes_fts MATCH ?1
-                       AND e.archived = 0
-                       AND (?2 IS NULL OR e.author_agent = ?2)
-                       AND (?3 IS NULL OR e.category = ?3)
-                       {status_clause_e}
-                     ORDER BY bm25(episodes_fts), e.occurred_at DESC
-                     LIMIT ?5"
-                );
-                if let Ok(mut stmt) = conn.prepare(&sql) {
-                    let rows = stmt
-                        .query_map(params![fts_query, author, category, ep_status, lim], |r| {
-                            parse_episode_row(r, &link_counts)
-                        })?
-                        .flatten()
-                        .collect::<Vec<_>>();
-                    if !rows.is_empty() {
-                        return Ok(rows);
-                    }
-                }
-            }
-
-            let pat = format!("%{qstr}%");
-            let sql = format!(
-                "SELECT id, occurred_at, local_date, title, narrative,
-                        author_agent, category, significance, mood, pinned,
-                        tags_json, people_json, projects_json,
-                        {rigor_cols}
-                 FROM episodes
-                 WHERE archived = 0
-                   AND (title LIKE ?1 OR narrative LIKE ?1 OR tags_json LIKE ?1 OR projects_json LIKE ?1)
-                   AND (?2 IS NULL OR author_agent = ?2)
-                   AND (?3 IS NULL OR category = ?3)
-                   {status_clause}
-                 ORDER BY occurred_at DESC
-                 LIMIT ?5"
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt
-                .query_map(params![pat, author, category, ep_status, lim], |r| {
-                    parse_episode_row(r, &link_counts)
-                })?
-                .flatten()
-                .collect();
-            return Ok(rows);
-        }
-
+        let mut args = SqlArgs::default();
+        args.bind(author.map(str::to_string));
+        args.bind(category.map(str::to_string));
+        args.bind(ep_status.map(str::to_string));
+        args.bind(lim);
+        // Same predicate as `spotlight_search`, so the feed and Spotlight never disagree.
+        let (match_clause, rank) = match q.and_then(SearchQuery::parse) {
+            Some(sq) => (
+                format!("AND {}", EPISODE_SOURCE.match_sql(&sq, &mut args)),
+                format!("{} DESC,", EPISODE_SOURCE.rank_sql(&sq, &mut args)),
+            ),
+            None => (String::new(), String::new()),
+        };
         let sql = format!(
             "SELECT id, occurred_at, local_date, title, narrative,
                     author_agent, category, significance, mood, pinned,
@@ -765,23 +759,98 @@ impl DesktopStore {
              WHERE archived = 0
                AND (?1 IS NULL OR author_agent = ?1)
                AND (?2 IS NULL OR category = ?2)
-               AND (?3 IS NULL OR {ep_cond})
-             ORDER BY occurred_at DESC
-             LIMIT ?4",
-            ep_cond = if has_rigor {
-                "(epistemic_status = ?3 OR investigation_status = ?3)"
-            } else {
-                "1 = 0"
-            }
+               {status_clause}
+               {match_clause}
+             ORDER BY {rank} occurred_at DESC, id
+             LIMIT ?4"
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
-            .query_map(params![author, category, ep_status, lim], |r| {
+            .query_map(params_from_iter(args.0), |r| {
                 parse_episode_row(r, &link_counts)
             })?
-            .flatten()
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// Search episodes, chapters, facts, core memory, and raw turns with one literal,
+    /// case-insensitive predicate: every whitespace token must occur somewhere in the row.
+    pub fn spotlight_search(
+        &self,
+        query: &str,
+        kind: Option<&str>,
+        limit: usize,
+    ) -> Result<SpotlightResponse> {
+        let kind = kind
+            .map(str::trim)
+            .filter(|k| SEARCH_SOURCES.iter().any(|s| s.kind == *k));
+        let mut counts: HashMap<String, usize> = SEARCH_SOURCES
+            .iter()
+            .map(|s| (s.kind.to_string(), 0))
+            .collect();
+        let Some(sq) = SearchQuery::parse(query) else {
+            return Ok(SpotlightResponse {
+                query: query.trim().to_string(),
+                total: 0,
+                counts,
+                hits: Vec::new(),
+            });
+        };
+
+        let conn = self.conn()?;
+        // One read snapshot, so counts and hits agree while the daemon is writing.
+        let tx = conn.unchecked_transaction()?;
+        let mut found: Vec<SearchCandidate> = Vec::new();
+        for src in SEARCH_SOURCES {
+            let wanted = kind.is_none_or(|k| k == src.kind);
+            let ids = src.matching_rowids(&tx, &sq)?;
+            counts.insert(src.kind.to_string(), ids.len());
+            if wanted {
+                src.load_candidates(&tx, &sq, &ids, &mut found)?;
+            }
+        }
+
+        found.sort_by(|a, b| {
+            b.hit
+                .score
+                .cmp(&a.hit.score)
+                .then_with(|| b.hit.occurred_at.cmp(&a.hit.occurred_at))
+                .then_with(|| a.hit.kind.cmp(&b.hit.kind))
+                .then_with(|| a.hit.id.cmp(&b.hit.id))
+        });
+        found.truncate(limit.clamp(1, 150));
+
+        Ok(SpotlightResponse {
+            query: query.trim().to_string(),
+            total: counts.values().sum(),
+            counts,
+            hits: found.into_iter().map(|c| c.into_hit(&sq)).collect(),
+        })
+    }
+
+    pub fn chapter_detail(&self, id: &str) -> Result<ChapterDetail> {
+        let conn = self.conn()?;
+        conn.query_row(
+            "SELECT id, title, summary, author_agent, level, start_date, end_date,
+                    tags_json, created_at
+             FROM chapters WHERE id = ?1",
+            params![id],
+            |r| {
+                let tags_json: String = r.get(7)?;
+                Ok(ChapterDetail {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    summary: r.get(2)?,
+                    author_agent: r.get(3)?,
+                    level: r.get(4)?,
+                    start_date: r.get(5)?,
+                    end_date: r.get(6)?,
+                    tags: serde_json::from_str(&tags_json).unwrap_or_default(),
+                    created_at: r.get(8)?,
+                })
+            },
+        )
+        .with_context(|| format!("chapter not found: {id}"))
     }
 
     pub fn top_hubs(&self, limit: usize) -> Result<Vec<HubNode>> {
@@ -1561,52 +1630,24 @@ impl DesktopStore {
     pub fn list_raw_turns(&self, query: Option<&str>, limit: usize) -> Result<Vec<RawTurnRow>> {
         let conn = self.conn()?;
         let q = query.map(str::trim).filter(|s| !s.is_empty());
-        let lim = limit.clamp(1, 150) as i64;
-        if let Some(qstr) = q {
-            let pat = format!("%{qstr}%");
-            let mut stmt = conn.prepare(
-                "SELECT id, conversation_id, step_index, role, local_date, occurred_at,
-                        thread_title, workspace, author_agent, model_name, thread_kind,
-                        content, char_count
-                 FROM raw_index
-                 WHERE thread_title LIKE ?1 OR content LIKE ?1 OR workspace LIKE ?1
-                 ORDER BY occurred_at DESC
-                 LIMIT ?2",
-            )?;
-            let rows = stmt
-                .query_map(params![pat, lim], |r| {
-                    let content: String = r.get(11)?;
-                    Ok(RawTurnRow {
-                        id: r.get(0)?,
-                        conversation_id: r.get(1)?,
-                        step_index: r.get(2)?,
-                        role: r.get(3)?,
-                        local_date: r.get(4)?,
-                        occurred_at: r.get(5)?,
-                        thread_title: r.get(6)?,
-                        workspace: r.get(7)?,
-                        author_agent: r.get(8)?,
-                        model_name: r.get(9)?,
-                        thread_kind: r.get(10)?,
-                        snippet: truncate_chars(&content, 260),
-                        char_count: r.get(12)?,
-                    })
-                })?
-                .flatten()
-                .collect();
-            return Ok(rows);
-        }
-
-        let mut stmt = conn.prepare(
+        let mut args = SqlArgs::default();
+        args.bind(limit.clamp(1, 150) as i64);
+        let match_clause = match q.and_then(SearchQuery::parse) {
+            Some(sq) => format!("WHERE {}", RAW_SOURCE.match_sql(&sq, &mut args)),
+            None => String::new(),
+        };
+        let sql = format!(
             "SELECT id, conversation_id, step_index, role, local_date, occurred_at,
                     thread_title, workspace, author_agent, model_name, thread_kind,
                     content, char_count
              FROM raw_index
+             {match_clause}
              ORDER BY occurred_at DESC
-             LIMIT ?1",
-        )?;
+             LIMIT ?1"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
-            .query_map(params![lim], |r| {
+            .query_map(params_from_iter(args.0), |r| {
                 let content: String = r.get(11)?;
                 Ok(RawTurnRow {
                     id: r.get(0)?,
@@ -1620,12 +1661,11 @@ impl DesktopStore {
                     author_agent: r.get(8)?,
                     model_name: r.get(9)?,
                     thread_kind: r.get(10)?,
-                    snippet: truncate_chars(&content, 260),
+                    snippet: truncate_chars(strip_raw_boilerplate(&content), 260),
                     char_count: r.get(12)?,
                 })
             })?
-            .flatten()
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
@@ -2240,6 +2280,509 @@ impl DesktopStore {
     }
 }
 
+const STOCK_CATEGORIES: [&str; 10] = [
+    "engineering",
+    "research",
+    "debugging",
+    "architecture",
+    "security",
+    "milestone",
+    "reflection",
+    "decision",
+    "ops",
+    "personal",
+];
+
+/// Rows whose full text is loaded and scored per source. Matches are ranked in SQL first,
+/// so this only drops the lowest-ranked tail; `counts` always covers every match.
+const CANDIDATE_CAP: usize = 150;
+
+/// Distinct tokens bound per query; keeps pasted walls of text under SQLite's
+/// expression-depth limit.
+const MAX_QUERY_TOKENS: usize = 48;
+
+/// Case-fold one char to exactly one char, so folded text keeps the original's indices.
+fn fold_char(c: char) -> char {
+    let mut lower = c.to_lowercase();
+    match (lower.next(), lower.next()) {
+        (Some(l), None) => l,
+        _ => c,
+    }
+}
+
+fn fold_text(s: &str) -> String {
+    s.chars().map(fold_char).collect()
+}
+
+fn collapse_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for word in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+struct SearchQuery {
+    /// Distinct folded tokens, all of which must match.
+    tokens: Vec<String>,
+    /// Folded, whitespace-collapsed query: as typed, plus without wrapping double quotes.
+    phrases: Vec<String>,
+}
+
+impl SearchQuery {
+    fn parse(raw: &str) -> Option<Self> {
+        let typed = collapse_ws(&fold_text(raw));
+        let words: Vec<&str> = typed
+            .split(' ')
+            .map(|t| {
+                // `"exact phrase"` is search-box syntax, not literal quotes to look for.
+                let bare = t.trim_matches(['"', '“', '”']);
+                if bare.is_empty() { t } else { bare }
+            })
+            .filter(|t| !t.is_empty())
+            .collect();
+        if words.is_empty() {
+            return None;
+        }
+        let unquoted = words.join(" ");
+        let mut tokens: Vec<String> = Vec::new();
+        for w in words {
+            if tokens.len() < MAX_QUERY_TOKENS && !tokens.iter().any(|t| t == w) {
+                tokens.push(w.to_string());
+            }
+        }
+        let mut phrases = vec![typed];
+        if phrases[0] != unquoted {
+            phrases.push(unquoted);
+        }
+        Some(Self { tokens, phrases })
+    }
+
+    fn phrase_in(&self, folded: &str) -> bool {
+        self.phrases.iter().any(|p| folded.contains(p.as_str()))
+    }
+
+    fn all_tokens_in(&self, folded: &str) -> bool {
+        self.tokens.iter().all(|t| folded.contains(t.as_str()))
+    }
+
+    fn any_token_in(&self, folded: &str) -> bool {
+        self.tokens.iter().any(|t| folded.contains(t.as_str()))
+    }
+
+    fn score(&self, title: &str, body: &str, active_fact: bool) -> i64 {
+        let title = fold_text(&collapse_ws(title));
+        let body = fold_text(&collapse_ws(body));
+        let mut score = 0;
+        if self.phrase_in(&title) {
+            score += 120;
+        }
+        if self.phrase_in(&body) {
+            score += 70;
+        }
+        if self.all_tokens_in(&title) {
+            score += 45;
+        }
+        if active_fact {
+            score += 10;
+        }
+        score
+    }
+}
+
+/// Positional SQL parameters (`?1`, `?2`, …) collected while a statement is assembled.
+#[derive(Default)]
+struct SqlArgs(Vec<Value>);
+
+impl SqlArgs {
+    fn bind(&mut self, v: impl Into<Value>) -> String {
+        self.0.push(v.into());
+        format!("?{}", self.0.len())
+    }
+
+    /// Literal case-insensitive containment, free of LIKE wildcards and FTS5 syntax.
+    /// SQLite's `lower()` folds ASCII only, so other cased letters in the needle are
+    /// folded explicitly.
+    fn contains(&mut self, expr: &str, needle: &str) -> String {
+        let mut hay = format!("lower({expr})");
+        let cased: BTreeSet<char> = needle.chars().filter(|c| !c.is_ascii()).collect();
+        for lower in cased {
+            let mut upper = lower.to_uppercase();
+            if let (Some(u), None) = (upper.next(), upper.next())
+                && u != lower
+                && fold_char(u) == lower
+            {
+                let (from, to) = (self.bind(u.to_string()), self.bind(lower.to_string()));
+                hay = format!("replace({hay}, {from}, {to})");
+            }
+        }
+        format!("instr({hay}, {}) > 0", self.bind(needle.to_string()))
+    }
+}
+
+/// SQL expressions describing one searchable table. `title`, `body`, and `extra`
+/// together form the haystack; `extra` is matched but only shown when nothing else hit.
+struct SearchSource {
+    kind: &'static str,
+    table: &'static str,
+    filter: &'static str,
+    fts: Option<&'static str>,
+    id: &'static str,
+    title: &'static str,
+    body: &'static str,
+    extra: &'static str,
+    author: &'static str,
+    date: &'static str,
+    occurred_at: &'static str,
+    meta: &'static str,
+    active_fact: &'static str,
+}
+
+const EPISODE_SOURCE: SearchSource = SearchSource {
+    kind: "episode",
+    table: "episodes",
+    filter: "archived = 0",
+    fts: None,
+    id: "id",
+    title: "title",
+    body: "narrative",
+    extra: "tags_json || ' ' || people_json || ' ' || projects_json || ' ' || category
+            || ' ' || ifnull(mood, '') || ' ' || author_agent || ' ' || local_date || ' ' || id",
+    author: "author_agent",
+    date: "local_date",
+    occurred_at: "occurred_at",
+    meta: "category",
+    active_fact: "0",
+};
+
+const CHAPTER_SOURCE: SearchSource = SearchSource {
+    kind: "chapter",
+    table: "chapters",
+    filter: "archived = 0",
+    fts: None,
+    id: "id",
+    title: "title",
+    body: "summary",
+    extra: "tags_json || ' ' || level || ' ' || author_agent || ' ' || start_date
+            || ' ' || end_date || ' ' || id",
+    author: "author_agent",
+    date: "end_date",
+    occurred_at: "end_date",
+    meta: "level",
+    active_fact: "0",
+};
+
+const FACT_SOURCE: SearchSource = SearchSource {
+    kind: "fact",
+    table: "facts",
+    filter: "1",
+    fts: None,
+    id: "id",
+    title: "subject || '.' || predicate",
+    body: "object || CASE WHEN ifnull(notes, '') = '' THEN '' ELSE ' — ' || notes END",
+    extra: "scope || ' ' || author_agent || ' ' || substr(valid_from, 1, 10) || ' ' || id",
+    author: "author_agent",
+    date: "substr(valid_from, 1, 10)",
+    occurred_at: "valid_from",
+    meta: "scope || CASE WHEN valid_to IS NULL AND superseded_by IS NULL
+                         THEN '' ELSE ' · retired' END",
+    active_fact: "valid_to IS NULL AND superseded_by IS NULL",
+};
+
+const CORE_SOURCE: SearchSource = SearchSource {
+    kind: "core",
+    table: "core_memory",
+    filter: "1",
+    fts: None,
+    id: "scope || ':' || section",
+    title: "section",
+    body: "content",
+    extra: "scope || ':' || section",
+    author: "scope",
+    date: "substr(updated_at, 1, 10)",
+    occurred_at: "updated_at",
+    meta: "scope",
+    active_fact: "0",
+};
+
+const RAW_SOURCE: SearchSource = SearchSource {
+    kind: "raw",
+    table: "raw_index",
+    filter: "1",
+    fts: Some("raw_index_fts"),
+    id: "id",
+    title: "thread_title",
+    body: "content",
+    extra: "workspace || ' ' || author_agent || ' ' || model_name",
+    author: "author_agent",
+    date: "local_date",
+    occurred_at: "occurred_at",
+    meta: "workspace",
+    active_fact: "0",
+};
+
+const SEARCH_SOURCES: [&SearchSource; 5] = [
+    &EPISODE_SOURCE,
+    &CHAPTER_SOURCE,
+    &FACT_SOURCE,
+    &CORE_SOURCE,
+    &RAW_SOURCE,
+];
+
+struct SearchCandidate {
+    hit: SpotlightHit,
+    body: String,
+    extra: String,
+}
+
+impl SearchSource {
+    fn match_sql(&self, q: &SearchQuery, args: &mut SqlArgs) -> String {
+        let hay = format!(
+            "ifnull({}, '') || ' ' || ifnull({}, '') || ' ' || ifnull({}, '')",
+            self.title, self.body, self.extra
+        );
+        let all: Vec<String> = q.tokens.iter().map(|t| args.contains(&hay, t)).collect();
+        format!("({})", all.join(" AND "))
+    }
+
+    /// SQL twin of [`SearchQuery::score`], used to pick which matches to load. It sees raw
+    /// line breaks, so a phrase wrapped across lines only gets its bonus in Rust.
+    fn rank_sql(&self, q: &SearchQuery, args: &mut SqlArgs) -> String {
+        let mut any_phrase = |expr: &str| {
+            let any: Vec<String> = q.phrases.iter().map(|p| args.contains(expr, p)).collect();
+            format!("({})", any.join(" OR "))
+        };
+        let in_title = any_phrase(self.title);
+        let in_body = any_phrase(self.body);
+        let tokens: Vec<String> = q
+            .tokens
+            .iter()
+            .map(|t| args.contains(self.title, t))
+            .collect();
+        format!(
+            "(120 * {in_title} + 70 * {in_body} + 45 * ({}) + 10 * ({}))",
+            tokens.join(" AND "),
+            self.active_fact
+        )
+    }
+
+    /// Rowids of every match, best first.
+    fn matching_rowids(&self, conn: &Connection, q: &SearchQuery) -> Result<Vec<i64>> {
+        let mut args = SqlArgs::default();
+        let matches = self.match_sql(q, &mut args);
+        let rank = self.rank_sql(q, &mut args);
+        let sql = format!(
+            "SELECT rowid FROM {} WHERE {} AND {matches} ORDER BY {rank} DESC, {} DESC, {}",
+            self.table, self.filter, self.occurred_at, self.id
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let ids = stmt
+            .query_map(params_from_iter(args.0), |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        Ok(ids)
+    }
+
+    /// Extra candidates when matches overflow [`CANDIDATE_CAP`]: FTS5 phrase-prefix hits,
+    /// which also find phrases wrapped across lines. Optional, so any FTS5 error is ignored.
+    fn fts_rowids(&self, conn: &Connection, q: &SearchQuery) -> Vec<i64> {
+        let Some(fts) = self.fts else {
+            return Vec::new();
+        };
+        let phrase = q.phrases.last().map(String::as_str).unwrap_or_default();
+        if !phrase.chars().all(|c| c.is_alphanumeric() || c == ' ') || !has_table(conn, fts) {
+            return Vec::new();
+        }
+        let sql = format!(
+            "SELECT t.rowid FROM {fts} f JOIN {} t ON t.id = f.id
+             WHERE {fts} MATCH ?1 ORDER BY f.rank LIMIT ?2",
+            self.table
+        );
+        let Ok(mut stmt) = conn.prepare(&sql) else {
+            return Vec::new();
+        };
+        stmt.query_map(
+            params![format!("\"{phrase}\"*"), CANDIDATE_CAP as i64],
+            |r| r.get(0),
+        )
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    fn load_candidates(
+        &self,
+        conn: &Connection,
+        q: &SearchQuery,
+        ids: &[i64],
+        out: &mut Vec<SearchCandidate>,
+    ) -> Result<()> {
+        let mut picked: Vec<i64> = ids.iter().take(CANDIDATE_CAP).copied().collect();
+        if ids.len() > CANDIDATE_CAP {
+            // Stemming can return rows without the literal text; keep verified matches only.
+            let mut verified: HashSet<i64> = ids[CANDIDATE_CAP..].iter().copied().collect();
+            let extra = self.fts_rowids(conn, q);
+            picked.extend(extra.into_iter().filter(|id| verified.remove(id)));
+        }
+        let sql = format!(
+            "SELECT {}, {}, {}, {}, {}, {}, {}, {}, {} FROM {} WHERE rowid = ?1",
+            self.id,
+            self.title,
+            self.body,
+            self.extra,
+            self.author,
+            self.date,
+            self.occurred_at,
+            self.meta,
+            self.active_fact,
+            self.table
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        for rowid in picked {
+            out.push(stmt.query_row(params![rowid], |r| {
+                let title: String = r.get(1)?;
+                let body: String = r.get(2)?;
+                let score = q.score(&title, &body, r.get(8)?);
+                Ok(SearchCandidate {
+                    hit: SpotlightHit {
+                        kind: self.kind.to_string(),
+                        id: r.get(0)?,
+                        title,
+                        excerpt: String::new(),
+                        author_agent: r.get(4)?,
+                        date: r.get(5)?,
+                        occurred_at: r.get(6)?,
+                        meta: r.get(7)?,
+                        score,
+                    },
+                    body,
+                    extra: r.get(3)?,
+                })
+            })?);
+        }
+        Ok(())
+    }
+}
+
+impl SearchCandidate {
+    fn into_hit(mut self, q: &SearchQuery) -> SpotlightHit {
+        let hit_in = |text: &str| q.any_token_in(&fold_text(text));
+        // The title is already on screen, so a title-only match shows how the body opens.
+        let text = if hit_in(&self.body) {
+            self.body.as_str()
+        } else if hit_in(&self.hit.title) || !hit_in(&self.extra) {
+            strip_raw_boilerplate(&self.body)
+        } else {
+            self.extra.as_str()
+        };
+        self.hit.excerpt = extract_match_excerpt(text, &q.phrases[0], &q.tokens, EXCERPT_CHARS);
+        self.hit
+    }
+}
+
+const EXCERPT_CHARS: usize = 180;
+
+/// Up to `max_chars` of `text` centered on the phrase `ql`, else on the longest token found,
+/// else the opening. `ql` and `tokens` must already be case-folded.
+fn extract_match_excerpt(text: &str, ql: &str, tokens: &[String], max_chars: usize) -> String {
+    let flat = collapse_ws(text);
+    let folded = fold_text(&flat);
+    let joined = tokens.join(" ");
+    let mut by_length: Vec<&str> = tokens.iter().map(String::as_str).collect();
+    by_length.sort_by_key(|t| std::cmp::Reverse(t.chars().count()));
+
+    let found = [ql, joined.as_str()]
+        .into_iter()
+        .chain(by_length)
+        .filter(|needle| !needle.is_empty())
+        .find_map(|needle| folded.find(needle).map(|at| (at, needle)));
+    // `fold_text` maps char to char, so char indices (unlike byte offsets) carry over.
+    let (match_start, match_len) = found.map_or((0, 0), |(at, needle)| {
+        (folded[..at].chars().count(), needle.chars().count())
+    });
+
+    let total = flat.chars().count();
+    let lead = max_chars.saturating_sub(match_len) / 2;
+    let start = match_start
+        .saturating_sub(lead)
+        .min(total.saturating_sub(max_chars));
+    let window: String = flat.chars().skip(start).take(max_chars).collect();
+    let prefix = if start > 0 { "…" } else { "" };
+    let suffix = if start + max_chars < total { "…" } else { "" };
+    format!("{prefix}{}{suffix}", window.trim())
+}
+
+/// Skip the harness boilerplate that opens many raw turns (delegation headers, sender
+/// notes, instruction blocks) so previews start at the first line that is unique to the turn.
+/// Returns the whole text when nothing else is left.
+fn strip_raw_boilerplate(content: &str) -> &str {
+    let mut rest = content.trim();
+    while let Some(next) = strip_boilerplate_prefix(rest) {
+        rest = next.trim();
+    }
+    if rest.is_empty() {
+        content.trim()
+    } else {
+        rest
+    }
+}
+
+/// Remove one leading boilerplate element; the result is always shorter than `s`.
+fn strip_boilerplate_prefix(s: &str) -> Option<&str> {
+    let first_line = s.lines().next().unwrap_or_default();
+    if s.starts_with("[T3 Code: ") {
+        return first_line.find(".]").map(|i| &s[i + 2..]);
+    }
+    if s.starts_with("Delegated task node:") {
+        return ["completed", "failed", "cancelled", "interrupted"]
+            .iter()
+            .filter_map(|status| {
+                let marker = format!("[{status}]:");
+                first_line.find(&marker).map(|i| i + marker.len())
+            })
+            .min()
+            .map(|end| &s[end..]);
+    }
+    if s.starts_with("Act as ") {
+        const TAIL: &str = "sub-agent for this task";
+        return first_line
+            .find(TAIL)
+            .map(|i| s[i + TAIL.len()..].trim_start_matches('.'));
+    }
+
+    // Leading XML-style wrapper.
+    let inner = s.strip_prefix('<')?;
+    let name_len = inner
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .filter(|n| *n > 0)?;
+    let name = inner[..name_len].to_ascii_lowercase();
+    let body = &inner[inner.find('>')? + 1..];
+    let close = format!("</{name}>");
+    let close_at = || body.to_ascii_lowercase().find(&close);
+    match name.as_str() {
+        "user_request" | "user_query" => Some(match close_at() {
+            Some(i) if !body[..i].trim().is_empty() => &body[..i],
+            Some(i) => &body[i + close.len()..],
+            None => body,
+        }),
+        "task-notification" => {
+            let start = body.find("<summary>")? + "<summary>".len();
+            let len = body[start..].find("</summary>")?;
+            Some(&body[start..start + len])
+        }
+        n if n.ends_with("instructions")
+            || matches!(n, "system-reminder" | "environment_context") =>
+        {
+            Some(match close_at() {
+                Some(i) => &body[i + close.len()..],
+                None => body,
+            })
+        }
+        _ => None,
+    }
+}
+
 fn has_column(conn: &Connection, table: &str, col: &str) -> bool {
     let sql = format!("PRAGMA table_info({table})");
     let Ok(mut stmt) = conn.prepare(&sql) else {
@@ -2512,7 +3055,12 @@ fn infer_harness_from_raw(cid: &str, model: &str) -> Option<&'static str> {
         return Some("omp");
     }
     let ml = model.to_ascii_lowercase();
-    if ml.contains("gemini") || ml.contains("neon") {
+    if ml.contains("gemini")
+        || ml.contains("neon")
+        || ml
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|t| matches!(t, "helium" | "titanium" | "carbon" | "argon" | "hydrogen"))
+    {
         return Some("agy");
     }
     if ml.contains("claude")
@@ -2537,7 +3085,7 @@ fn infer_harness_from_raw(cid: &str, model: &str) -> Option<&'static str> {
 
 fn default_harness_for_agent(agent_id: &str) -> Option<&'static str> {
     match agent_id {
-        "neon" | "gemini" => Some("agy"),
+        "neon" | "gemini" | "helium" | "titanium" | "carbon" | "argon" | "hydrogen" => Some("agy"),
         "opus" | "mythos" | "sonnet" | "haiku" | "claude" => Some("claude"),
         "astra" | "sol" | "codex" => Some("codex"),
         "grok" => Some("grok"),
@@ -2780,7 +3328,10 @@ mod tests {
                 end_date TEXT NOT NULL,
                 level TEXT NOT NULL,
                 summary TEXT NOT NULL,
-                archived INTEGER NOT NULL DEFAULT 0
+                archived INTEGER NOT NULL DEFAULT 0,
+                start_date TEXT NOT NULL,
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL
             );
             CREATE TABLE facts (
                 id TEXT PRIMARY KEY,
@@ -3160,5 +3711,538 @@ harness = "agy"
         assert!(is_kiroku_mcp_wired("claude", &wired));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `(kind, id, haystack)` for every seeded row: the soak test's independent oracle.
+    type Seeded = Vec<(&'static str, String, String)>;
+
+    const DEEP_PHRASE: &str = "the Obsidian Lantern protocol";
+
+    fn seed_search_store(db: &Path, rows_per_kind: usize) -> Seeded {
+        init_base_v3(db);
+        let mut conn = Connection::open(db).unwrap();
+        conn.execute_batch(
+            "DELETE FROM episodes; DELETE FROM facts;
+             CREATE VIRTUAL TABLE raw_index_fts USING fts5(
+                 id UNINDEXED, thread_title, content, local_date, role,
+                 tokenize='porter unicode61');",
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        let mut seeded: Seeded = Vec::new();
+
+        const WORDS: [&str; 16] = [
+            "Kiroku",
+            "sub-agent",
+            "chain-v2",
+            "v1.4.4",
+            "running",
+            "100%",
+            "foo_bar",
+            "fooXbar",
+            "/Users/test/config.toml",
+            "記録エンジン",
+            "École",
+            "AND",
+            "NOT",
+            "render()",
+            "\"quoted\"",
+            "it's",
+        ];
+        let filler = "Lorem ipsum dolor sit amet. ".repeat(80); // > 2,000 chars
+        for i in 0..rows_per_kind {
+            let w = |k: usize| WORDS[(i * (2 * k + 1) + i / 16 + k) % WORDS.len()];
+            let title = format!("Item {i} {} {}", w(0), w(1));
+            let mut body = format!("{} then {}\nand {} plus {}", w(2), w(3), w(4), w(5));
+            if i % 50 == 7 {
+                body = format!("{filler}{DEEP_PHRASE} {} {filler}", w(2));
+            }
+            let day = format!("2026-12-{:02}", i % 28 + 1);
+            let at = format!("{day}T{:02}:00:00Z", i % 24);
+            let agent = ["neon", "opus", "helium"][i % 3];
+
+            let id = format!("ep-{i}");
+            let archived = i64::from(i % 40 == 39);
+            tx.execute(
+                "INSERT INTO episodes VALUES (?1,?2,?3,?4,?5,?6,'engineering','high',NULL,0,?7,'[\"tagged\"]','[]','[\"Proj\"]')",
+                params![id, at, day, title, body, agent, archived],
+            )
+            .unwrap();
+            if archived == 0 {
+                let hay = format!(
+                    "{title} {body} [\"tagged\"] [] [\"Proj\"] engineering  {agent} {day} {id}"
+                );
+                seeded.push(("episode", id, hay));
+            }
+
+            let id = format!("ch-{i}");
+            tx.execute(
+                "INSERT INTO chapters VALUES (?1,?2,?3,?4,'week',?5,0,?4,'[\"arc\"]',?6)",
+                params![id, title, agent, day, body, at],
+            )
+            .unwrap();
+            let hay = format!("{title} {body} [\"arc\"] week {agent} {day} {day} {id}");
+            seeded.push(("chapter", id, hay));
+
+            let id = format!("fact-{i}");
+            let retired = (i % 5 == 0).then_some(at.as_str());
+            tx.execute(
+                "INSERT INTO facts VALUES (?1,?2,?3,?4,'group',?5,1.0,?6,?7,NULL,NULL,'noted',?6)",
+                params![id, w(0), "status", body, agent, at, retired],
+            )
+            .unwrap();
+            let hay = format!("{}.status {body} — noted group {agent} {day} {id}", w(0));
+            seeded.push(("fact", id, hay));
+
+            let section = format!("section_{i}");
+            tx.execute(
+                "INSERT INTO core_memory VALUES (?1,?2,?3,1,?4)",
+                params![agent, section, body, at],
+            )
+            .unwrap();
+            let id = format!("{agent}:{section}");
+            seeded.push(("core", id.clone(), format!("{section} {body} {id}")));
+
+            let id = format!("raw-{i}");
+            tx.execute(
+                "INSERT INTO raw_index VALUES (?1,'conv',?2,'user',?3,?4,?5,'ws/Repo',?6,'gemini-4-helium','direct',?7,?8)",
+                params![id, i as i64, day, at, title, agent, body, body.len() as i64],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO raw_index_fts VALUES (?1,?2,?3,?4,'user')",
+                params![id, title, body, day],
+            )
+            .unwrap();
+            let hay = format!("{title} {body} ws/Repo {agent} gemini-4-helium");
+            seeded.push(("raw", id, hay));
+        }
+        tx.commit().unwrap();
+        seeded
+    }
+
+    fn expected_ids(seeded: &Seeded, kind: &str, needles: &[&str]) -> BTreeSet<String> {
+        seeded
+            .iter()
+            .filter(|(k, _, hay)| {
+                let hay = hay.to_lowercase();
+                *k == kind && needles.iter().all(|n| hay.contains(&n.to_lowercase()))
+            })
+            .map(|(_, id, _)| id.clone())
+            .collect()
+    }
+
+    const KINDS: [&str; 5] = ["episode", "chapter", "fact", "core", "raw"];
+
+    #[test]
+    fn test_spotlight_search_soak_phrases_partials_and_all_sources() {
+        let dir = temp_dir("soak");
+        let db = dir.join("chronicle.db");
+        // 140 rows per kind stays under the candidate cap, so hits must equal the oracle exactly.
+        let seeded = seed_search_store(&db, 140);
+        let store = DesktopStore::new(db.clone());
+
+        // (query as typed, substrings the oracle requires)
+        let queries: Vec<(&str, Vec<&str>)> = vec![
+            ("kiroku", vec!["kiroku"]),
+            ("KIROKU", vec!["kiroku"]),
+            ("kiro", vec!["kiro"]),
+            ("iroku", vec!["iroku"]),
+            ("sub-ag", vec!["sub-ag"]),
+            ("sub-agent", vec!["sub-agent"]),
+            ("SUB-AGENT", vec!["sub-agent"]),
+            ("-agent", vec!["-agent"]),
+            ("v1.4.4", vec!["v1.4.4"]),
+            ("v1.4", vec!["v1.4"]),
+            ("1.4.", vec!["1.4."]),
+            ("chain-v2", vec!["chain-v2"]),
+            ("chain-v", vec!["chain-v"]),
+            ("ain-v2", vec!["ain-v2"]),
+            ("running", vec!["running"]),
+            ("runn", vec!["runn"]),
+            ("runs", vec!["runs"]),
+            ("100%", vec!["100%"]),
+            ("%", vec!["%"]),
+            ("_", vec!["_"]),
+            ("foo_bar", vec!["foo_bar"]),
+            ("foo%bar", vec!["foo%bar"]),
+            ("fooxbar", vec!["fooxbar"]),
+            ("foo", vec!["foo"]),
+            ("AND", vec!["and"]),
+            ("OR", vec!["or"]),
+            ("NOT", vec!["not"]),
+            ("NOT kiroku", vec!["not", "kiroku"]),
+            ("kiroku AND", vec!["kiroku", "and"]),
+            ("NEAR(kiroku running)", vec!["near(kiroku", "running)"]),
+            ("()", vec!["()"]),
+            ("(", vec!["("]),
+            ("*", vec!["*"]),
+            ("kiro*", vec!["kiro*"]),
+            ("title:kiroku", vec!["title:kiroku"]),
+            ("^kiroku", vec!["^kiroku"]),
+            ("render()", vec!["render()"]),
+            ("\"", vec!["\""]),
+            ("\"foo\"", vec!["foo"]),
+            ("\"quoted\"", vec!["quoted"]),
+            ("\"kiroku", vec!["kiroku"]),
+            ("“sub-agent”", vec!["sub-agent"]),
+            ("it's", vec!["it's"]),
+            ("'; DROP TABLE episodes; --", vec!["';", "drop", "table"]),
+            ("/Users/test/config.toml", vec!["/users/test/config.toml"]),
+            ("test/config", vec!["test/config"]),
+            ("\\", vec!["\\"]),
+            ("記録", vec!["記録"]),
+            ("録エンジ", vec!["録エンジ"]),
+            ("école", vec!["école"]),
+            ("ÉCOLE", vec!["école"]),
+            ("éCoLe kiroku", vec!["école", "kiroku"]),
+            ("running kiroku", vec!["running", "kiroku"]),
+            ("  kiroku \n\t running  ", vec!["running", "kiroku"]),
+            ("plus kiroku item", vec!["plus", "kiroku", "item"]),
+            ("lantern obsidian", vec!["lantern", "obsidian"]),
+            ("obsidian lantern", vec!["obsidian", "lantern"]),
+            ("lantern proto", vec!["lantern", "proto"]),
+            ("helium", vec!["helium"]),
+            ("tagged proj", vec!["tagged", "proj"]),
+            ("retired", vec!["retired"]),
+            ("ws/repo", vec!["ws/repo"]),
+            ("zzz-no-such-thing", vec!["zzz-no-such-thing"]),
+            ("🦀", vec!["🦀"]),
+            ("İ", vec!["İ"]),
+            ("nul\0byte", vec!["nul\0byte"]),
+        ];
+        assert!(queries.len() >= 50);
+
+        let mut productive = 0;
+        let mut baseline: Vec<String> = Vec::new();
+        for (query, needles) in &queries {
+            let all = store.spotlight_search(query, None, 150).unwrap();
+            baseline.push(serde_json::to_string(&all.hits).unwrap());
+            assert_eq!(all.counts.len(), 5);
+            let mut total = 0;
+            for kind in KINDS {
+                let want = expected_ids(&seeded, kind, needles);
+                let got = store.spotlight_search(query, Some(kind), 150).unwrap();
+                assert_eq!(got.counts, all.counts, "counts ignore the kind filter");
+                assert_eq!(got.counts[kind], want.len(), "{query:?} {kind} count");
+                assert!(got.hits.iter().all(|h| h.kind == kind));
+                let ids: BTreeSet<String> = got.hits.iter().map(|h| h.id.clone()).collect();
+                assert_eq!(ids.len(), got.hits.len(), "{query:?} {kind} duplicates");
+                assert_eq!(ids, want, "{query:?} {kind} ids");
+                total += want.len();
+            }
+            assert_eq!(all.total, total);
+            assert_eq!(all.hits.len(), total.min(150));
+            assert!(
+                all.hits.windows(2).all(|w| {
+                    (w[0].score, &w[0].occurred_at) >= (w[1].score, &w[1].occurred_at)
+                })
+            );
+            productive += usize::from(total > 0);
+
+            // The feed uses the same predicate.
+            let feed: BTreeSet<String> = store
+                .list_episodes(Some(query), None, None, None, 250)
+                .unwrap()
+                .into_iter()
+                .map(|e| e.id)
+                .collect();
+            assert_eq!(feed, expected_ids(&seeded, "episode", needles), "{query:?}");
+        }
+        assert!(productive >= 40, "only {productive} queries matched rows");
+
+        // Repeats are byte-identical, with or without the optional FTS table.
+        for round in 0..3 {
+            if round == 2 {
+                let conn = Connection::open(&db).unwrap();
+                conn.execute_batch("DROP TABLE raw_index_fts").unwrap();
+            }
+            for ((query, _), want) in queries.iter().zip(&baseline) {
+                let again = store.spotlight_search(query, None, 150).unwrap();
+                assert_eq!(&serde_json::to_string(&again.hits).unwrap(), want);
+            }
+        }
+
+        // Blank queries are empty, not "everything"; unknown kinds mean no filter.
+        for blank in ["", "   ", "\n\t"] {
+            let r = store.spotlight_search(blank, None, 60).unwrap();
+            assert_eq!((r.total, r.hits.len(), r.counts.len()), (0, 0, 5));
+        }
+        let any = store.spotlight_search("kiroku", Some("all"), 60).unwrap();
+        assert_eq!(any.hits.len(), 60);
+        assert_eq!(
+            store
+                .spotlight_search("kiroku", None, 0)
+                .unwrap()
+                .hits
+                .len(),
+            1
+        );
+
+        // A pasted wall of text neither panics nor trips SQLite's expression limits.
+        let wall: String = (0..5000).map(|i| format!("wörd{i} ")).collect();
+        assert_eq!(store.spotlight_search(&wall, None, 60).unwrap().total, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_spotlight_ranking_and_deep_excerpts() {
+        let dir = temp_dir("rank");
+        let db = dir.join("chronicle.db");
+        seed_search_store(&db, 200);
+        let conn = Connection::open(&db).unwrap();
+        // Older than every other match, and its only full phrase is wrapped across lines.
+        conn.execute_batch(
+            "INSERT INTO raw_index VALUES ('raw-wrapped','c',0,'user','2026-01-01',
+                 '2026-01-01T00:00:00Z','Old','ws','neon','m','direct',
+                 'before plus' || char(10) || 'item zebra',1);
+             INSERT INTO raw_index_fts VALUES ('raw-wrapped','Old',
+                 'before plus' || char(10) || 'item zebra','2026-01-01','user');
+             INSERT INTO raw_index VALUES ('raw-title','c',1,'user','2026-01-01',
+                 '2026-01-01T00:00:00Z','Plus Item heading','ws','neon','m','direct','x',1);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 160)
+             INSERT INTO raw_index SELECT 'pony-' || i,'p',i,'user','2026-01-02',
+                 '2026-01-02T00:00:00Z','P','ws','neon','m','direct','ponies ' || i,1 FROM n;
+             INSERT INTO raw_index VALUES ('raw-stem','p',0,'user','2026-01-02',
+                 '2026-01-02T00:00:00Z','P','ws','neon','m','direct','pony',1);
+             INSERT INTO raw_index_fts SELECT id,thread_title,content,local_date,role
+                 FROM raw_index WHERE conversation_id = 'p';",
+        )
+        .unwrap();
+        drop(conn);
+        let store = DesktopStore::new(db);
+
+        // More raw matches than the candidate cap: counts stay exact and the best old rows
+        // still surface instead of being cut off by recency.
+        let r = store
+            .spotlight_search("plus item", Some("raw"), 150)
+            .unwrap();
+        assert!(r.counts["raw"] > CANDIDATE_CAP);
+        assert_eq!(r.hits.len(), 150);
+        assert_eq!((r.hits[0].id.as_str(), r.hits[0].score), ("raw-title", 165));
+        assert_eq!(
+            (r.hits[1].id.as_str(), r.hits[1].score),
+            ("raw-wrapped", 70)
+        );
+
+        // Porter stems `pony` and `ponies` alike; only rows with the literal text count, once each.
+        let r = store.spotlight_search("ponies", Some("raw"), 150).unwrap();
+        assert_eq!((r.counts["raw"], r.hits.len()), (160, 150));
+        let ids: BTreeSet<&str> = r.hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids.len(), 150);
+        assert!(!ids.contains("raw-stem"));
+
+        // Active facts outrank otherwise equal retired ones and are labelled apart.
+        let r = store.spotlight_search("status", Some("fact"), 150).unwrap();
+        for h in &r.hits {
+            let retired = h.meta == "group · retired";
+            assert_eq!(h.score, if retired { 165 } else { 175 }, "{}", h.meta);
+        }
+
+        // A match 2,000+ chars deep is inside the excerpt, away from its edges.
+        for kind in KINDS {
+            let r = store
+                .spotlight_search("OBSIDIAN lantern", Some(kind), 150)
+                .unwrap();
+            assert!(!r.hits.is_empty(), "{kind}");
+            for h in &r.hits {
+                let at = h.excerpt.find("Obsidian Lantern").expect(kind);
+                assert!(
+                    (40..140).contains(&at),
+                    "{kind} not centered: {}",
+                    h.excerpt
+                );
+                assert!(h.excerpt.starts_with('…') && h.excerpt.ends_with('…'));
+                assert!(h.excerpt.chars().count() <= EXCERPT_CHARS + 2);
+            }
+        }
+
+        // Lowercasing `İ` or `ẞ` can change byte lengths; excerpts must stay aligned.
+        let text = format!("{}needle 記録 {}", "İẞ 🦀 ".repeat(300), "尾 ".repeat(300));
+        for q in ["needle", "記録", "needle 記録", "録 needle"] {
+            let sq = SearchQuery::parse(q).unwrap();
+            let ex = extract_match_excerpt(&text, &sq.phrases[0], &sq.tokens, 40);
+            assert!(ex.contains("needle 記録"), "{q}: {ex}");
+        }
+        let one = |t: &str, q: &str| {
+            let sq = SearchQuery::parse(q).unwrap();
+            extract_match_excerpt(t, &sq.phrases[0], &sq.tokens, 20)
+        };
+        assert_eq!(one("short\n\n  text", "text"), "short text");
+        assert_eq!(one("", "text"), "");
+        assert_eq!(
+            one(&"ab".repeat(50), &"ab".repeat(30)),
+            format!("{}…", "ab".repeat(10))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_overview_vocab_chapter_detail_and_gemini_rigs() {
+        let dir = temp_dir("vocab");
+        let db = dir.join("chronicle.db");
+        init_base_v3(&db);
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            r#"
+            INSERT INTO episodes VALUES ('e2','2026-12-20T10:00:00Z','2026-12-20','T','N','neon',
+                'creative','low',NULL,0,0,'[]','[]','["LaiN64", "kiroku", " "]');
+            INSERT INTO episodes VALUES ('e3','2026-12-20T10:00:00Z','2026-12-20','T','N','neon',
+                '','low',NULL,0,0,'[]','[]','not json');
+            INSERT INTO episodes VALUES ('e4','2026-12-20T10:00:00Z','2026-12-20','T','N','neon',
+                'hidden','low',NULL,0,1,'[]','[]','["Hidden"]');
+            INSERT INTO chapters VALUES ('ch-1','Era I','opus','2026-12-20','era','Full summary',
+                0,'2026-12-01','["arc","era"]','2026-12-21T00:00:00Z');
+            "#,
+        )
+        .unwrap();
+        drop(conn);
+        let store = DesktopStore::new(db);
+
+        let ov = store.overview().unwrap();
+        assert_eq!(ov.known_projects, ["LaiN64", "kiroku"]);
+        assert_eq!(ov.known_categories.len(), STOCK_CATEGORIES.len() + 1);
+        assert!(ov.known_categories.contains(&"creative".to_string()));
+        assert!(ov.known_categories.is_sorted());
+
+        let ch = store.chapter_detail("ch-1").unwrap();
+        assert_eq!((ch.title.as_str(), ch.level.as_str()), ("Era I", "era"));
+        assert_eq!(
+            (ch.start_date.as_str(), ch.end_date.as_str()),
+            ("2026-12-01", "2026-12-20")
+        );
+        assert_eq!(ch.summary, "Full summary");
+        assert_eq!(ch.tags, ["arc", "era"]);
+        assert!(store.chapter_detail("nope").is_err());
+
+        for rig in ["helium", "titanium", "carbon", "argon", "hydrogen"] {
+            assert_eq!(default_harness_for_agent(rig), Some("agy"));
+            assert_eq!(
+                infer_harness_from_raw("t3:x", &format!("G4-{rig}")),
+                Some("agy")
+            );
+        }
+        assert_eq!(infer_harness_from_raw("t3:x", "jargon-model"), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_raw_snippets_skip_boilerplate() {
+        let cases = [
+            (
+                "[T3 Code: the agent in T3 thread \"mcp:launch:ab\" sent this message, not the user.]\n\nAct as the implementation sub-agent for this task.\n\nYou are implementing X.",
+                "You are implementing X.",
+            ),
+            (
+                "Delegated task node:delegated-task:command%3Amcp (Audit (2dd44ac) [v2]) in child thread thread:x [completed]:\n## Verdict: GO",
+                "## Verdict: GO",
+            ),
+            (
+                "Delegated task node:n (T) in child thread thread:x [failed]:\nTimed out",
+                "Timed out",
+            ),
+            (
+                "<t3_code_instructions>\nlots <b>of</b> rules\n</t3_code_instructions>\n<USER_REQUEST>\nFix the bug\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>",
+                "Fix the bug",
+            ),
+            ("<user_request>truncated inp", "truncated inp"),
+            (
+                "<task-notification>\n<task-id>b0</task-id>\n<summary>Build done</summary>\n</task-notification>",
+                "Build done",
+            ),
+            // Nothing meaningful left: keep the original rather than an empty preview.
+            (
+                "Act as the research sub-agent for this task.",
+                "Act as the research sub-agent for this task.",
+            ),
+            // Ordinary text is untouched.
+            (
+                "Act as design gremlin? Say less~",
+                "Act as design gremlin? Say less~",
+            ),
+            ("<div>記録</div>", "<div>記録</div>"),
+            ("a < b", "a < b"),
+            ("<", "<"),
+            ("", ""),
+        ];
+        for (raw, want) in cases {
+            assert_eq!(strip_raw_boilerplate(raw), want);
+        }
+
+        let dir = temp_dir("snippets");
+        let db = dir.join("chronicle.db");
+        init_base_v3(&db);
+        let conn = Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO raw_index VALUES ('r','c',0,'user','2026-12-22','2026-12-22T00:00:00Z',
+                'Act as…','ws','opus','m','direct',?1,1)",
+            params![cases[0].0],
+        )
+        .unwrap();
+        drop(conn);
+        let store = DesktopStore::new(db);
+        for q in [None, Some("implementing act"), Some("sub-ag")] {
+            let rows = store.list_raw_turns(q, 10).unwrap();
+            assert_eq!(rows.len(), 1, "{q:?}");
+            assert_eq!(rows[0].snippet, "You are implementing X.");
+        }
+        assert!(store.list_raw_turns(Some("sub%ag"), 10).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Read-only probe of a real chronicle:
+    /// `KIROKU_SOAK_DB=…/chronicle.db cargo test -- --ignored --nocapture live_store`
+    #[test]
+    #[ignore = "needs KIROKU_SOAK_DB"]
+    fn test_spotlight_live_store_smoke() {
+        let db = PathBuf::from(std::env::var("KIROKU_SOAK_DB").expect("KIROKU_SOAK_DB"));
+        let store = DesktopStore::new(db);
+        for q in [
+            "kiroku",
+            "kiro",
+            "sub-ag",
+            "v1.4.4",
+            "chain-v2",
+            "\"sub-agent\"",
+            "100%",
+            "foo_bar",
+            "AND",
+            "()",
+            "/Users/",
+            "記録",
+            "opus audit",
+            "running",
+            "a",
+            "conditional go",
+            "é",
+        ] {
+            let started = std::time::Instant::now();
+            let r = store.spotlight_search(q, None, 60).unwrap();
+            let ms = started.elapsed().as_millis();
+            println!("{q:>14} {ms:>5} ms total={:<6} {:?}", r.total, r.counts);
+            assert_eq!(r.hits.len(), r.total.min(60));
+            for kind in KINDS {
+                let k = store.spotlight_search(q, Some(kind), 150).unwrap();
+                assert!(k.hits.len() >= k.counts[kind].min(150));
+                let sq = SearchQuery::parse(q).unwrap();
+                for h in &k.hits {
+                    let shown = fold_text(&format!("{} {}", h.title, h.excerpt));
+                    assert!(sq.any_token_in(&shown), "{q} {kind} {}", h.id);
+                }
+            }
+        }
+        println!(
+            "projects={:?}",
+            store.overview().unwrap().known_projects.len()
+        );
+        for t in store
+            .list_raw_turns(Some("sent this message, not the user Act as sub-agent"), 12)
+            .unwrap()
+        {
+            println!("- {}", truncate_chars(&t.snippet, 110));
+        }
     }
 }

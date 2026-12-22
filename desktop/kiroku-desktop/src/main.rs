@@ -1,9 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use kiroku_desktop_data::{
-    AgentIdentity, CausalGraph, CoreSectionRow, DesktopStore, EpisodeRow, FactRow, HubNode,
-    ItemEvidenceDetails, OpsSnapshot, OverviewStats, RawTurnRow, RedactedConfigSnapshot,
-    RigorSnapshot,
+    AgentIdentity, CausalGraph, ChapterDetail, CoreSectionRow, DesktopStore, EpisodeRow, FactRow,
+    HubNode, ItemEvidenceDetails, OpsSnapshot, OverviewStats, RawTurnRow, RedactedConfigSnapshot,
+    RigorSnapshot, SpotlightResponse,
 };
 use tauri::State;
 
@@ -93,6 +93,25 @@ fn get_raw_turn_content(state: State<'_, AppState>, id: String) -> Result<String
     state.store.raw_turn_content(&id).map_err(|e| e.to_string())
 }
 
+// `async` runs the full-chronicle scan off the main thread, so typing never blocks the window.
+#[tauri::command(async)]
+fn spotlight_search(
+    state: State<'_, AppState>,
+    query: String,
+    kind: Option<String>,
+    limit: Option<usize>,
+) -> Result<SpotlightResponse, String> {
+    state
+        .store
+        .spotlight_search(&query, kind.as_deref(), limit.unwrap_or(60))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_chapter_detail(state: State<'_, AppState>, id: String) -> Result<ChapterDetail, String> {
+    state.store.chapter_detail(&id).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn get_config_redacted(state: State<'_, AppState>) -> Result<RedactedConfigSnapshot, String> {
     state
@@ -152,6 +171,8 @@ fn main() {
             get_ops_snapshot,
             list_raw_turns,
             get_raw_turn_content,
+            spotlight_search,
+            get_chapter_detail,
             get_config_redacted,
             get_rigor_snapshot,
             get_item_evidence,

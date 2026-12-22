@@ -13,11 +13,21 @@
     group: '#e6edf8',
     user: '#3ee8a8',
     raw_index: '#9eb0cc',
+    helium: '#fff59a',
+    titanium: '#b6cfed',
+    carbon: '#c98f4e',
+    hydrogen: '#ff8793',
+    argon: '#efa8fa',
+    sonnet: '#ffc9a8',
+    haiku: '#a3ffe0',
+    codex: '#7fdc62',
+    claude: '#f0956c',
+    gemini: '#6f9dff',
   };
 
   const LINEAGE_COLORS_LIGHT = {
     neon: '#005f7d',
-    opus: '#9a5400',
+    opus: '#8f4e00',
     mythos: '#7b1394',
     grok: '#366000',
     savant: '#b32d0c',
@@ -27,7 +37,68 @@
     group: '#1e293b',
     user: '#046c4e',
     raw_index: '#334155',
+    helium: '#5a5200',
+    titanium: '#3a5a7d',
+    carbon: '#634018',
+    hydrogen: '#9c1c30',
+    argon: '#8a2f9e',
+    sonnet: '#80402f',
+    haiku: '#00564f',
+    codex: '#0f4d14',
+    claude: '#9a3f14',
+    gemini: '#1b4cc0',
   };
+
+  // ---- GENERATED LINEAGE COLOURS ----
+  // Any other lineage hashes (FNV-1a) onto a golden-angle hue plus a saturation/lightness tier.
+  // Equal HSL lightness is not equal contrast (blue is dark, yellow is bright), so the lightness
+  // range starts wherever the hue clears WCAG AA on the least favourable surface it can sit on.
+  const AA_CONTRAST = 4.5;
+  const WORST_SURFACE = { dark: '#242e42', light: '#d8d3c5' }; // --surface-hover in style.css
+
+  function fnv1a(str) {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < str.length; i++) h = Math.imul(h ^ str.charCodeAt(i), 0x01000193) >>> 0;
+    return h;
+  }
+
+  // Hex rather than hsl(): canvas, SVG and `${color}66` alpha suffixes all consume this string.
+  function hslToHex(h, s, l) {
+    const a = (s / 100) * Math.min(l / 100, 1 - l / 100);
+    const channel = (n) => {
+      const k = (n + h / 30) % 12;
+      const v = l / 100 - a * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+      return Math.round(v * 255).toString(16).padStart(2, '0');
+    };
+    return `#${channel(0)}${channel(8)}${channel(4)}`;
+  }
+
+  function luminance(hex) {
+    const [r, g, b] = [1, 3, 5].map((i) => {
+      const c = parseInt(hex.slice(i, i + 2), 16) / 255;
+      return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  }
+
+  function contrast(hexA, hexB) {
+    const a = luminance(hexA), b = luminance(hexB);
+    return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+  }
+
+  function generatedColor(agent, theme) {
+    const h = fnv1a(agent);
+    const light = theme === 'light';
+    const hue = ((h & 0xfff) * 137.50776) % 360;
+    const satPart = ((h >>> 12) & 0x3ff) / 0x3ff;
+    const lumPart = ((h >>> 22) & 0x3ff) / 0x3ff;
+    const sat = light ? 68 + satPart * 18 : 74 + satPart * 16;
+    const step = light ? -0.5 : 0.5;
+    let edge = light ? 40 : 62; // the end of the range nearest the background
+    while (contrast(hslToHex(hue, sat, edge), WORST_SURFACE[theme]) < AA_CONTRAST && edge > 4 && edge < 96) edge += step;
+    // Spread away from the background, so hues that hit the same limit still differ in tone
+    return hslToHex(hue, sat, edge + Math.sign(step) * lumPart * 10);
+  }
 
   // Canvas and SVG cannot use var(), so resolve the CSS tokens once per theme.
   const tokenCache = {};
@@ -88,7 +159,10 @@
     rawViewMode: 'formatted',
     rawContentCache: {},
     selectedEpistemicStatus: 'all',
-    searchQuery: '',
+    pinnedItem: null,
+    lineagesExpanded: false,
+    scopeFilter: '',
+    pinnedFact: null,
     hubs: [],
     graph: null,
     graphAllMode: false,
@@ -99,6 +173,7 @@
     projected3d: [],
     evidenceOverlay: false,
     evidenceOverlayTouched: false,
+    agentPickerOpen: false,
     coreSections: [],
     selectedScope: null,
     facts: [],
@@ -118,9 +193,14 @@
   };
 
   const $ = (id) => document.getElementById(id);
+  const generatedColors = new Map();
   const colorFor = (agent) => {
     const map = state.theme === 'light' ? LINEAGE_COLORS_LIGHT : LINEAGE_COLORS_DARK;
-    return map[(agent || '').toLowerCase()] || (state.theme === 'light' ? '#475569' : '#9eb0cc');
+    const id = (agent || 'raw_index').trim().toLowerCase();
+    if (Object.hasOwn(map, id)) return map[id];
+    const key = `${state.theme}:${id}`;
+    if (!generatedColors.has(key)) generatedColors.set(key, generatedColor(id, state.theme));
+    return generatedColors.get(key);
   };
 
   function el(tag, className, text) {
@@ -154,10 +234,32 @@
     return host;
   }
 
-  function fmtStamp(iso) {
-    const m = /^(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d)(?::\d\d)?(?:\.\d+)?(.*)$/.exec(iso || '');
-    if (!m) return iso || '—';
-    return `${m[1]} ${m[2]}${m[3] ? ` ${m[3] === 'Z' ? 'UTC' : m[3]}` : ''}`;
+  // ---- LOCAL TIMESTAMPS (SYSTEM TIMEZONE) ----
+  const STAMP_FORMAT = new Intl.DateTimeFormat('en-US', {
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+    hourCycle: 'h23', timeZoneName: 'short',
+  });
+
+  // `mode`: 'full' = date, time and zone; 'minute' = date and time; 'date' = local calendar date.
+  function fmtStamp(iso, mode = 'full') {
+    const raw = String(iso || '').trim();
+    if (!raw) return '—';
+    if (/^\d{4}-\d\d-\d\d$/.test(raw)) return raw; // already a calendar date; parsing it would shift a day
+    const zoned = /(?:Z|[+-]\d\d:?\d\d)$/i.test(raw);
+    const at = new Date(zoned ? raw.replace(' ', 'T') : `${raw.replace(' ', 'T')}Z`); // the store writes UTC
+    if (Number.isNaN(at.getTime())) return raw;
+    const p = {};
+    STAMP_FORMAT.formatToParts(at).forEach(({ type, value }) => { p[type] = value; });
+    const date = `${p.year}-${p.month}-${p.day}`;
+    if (mode === 'date') return date;
+    return `${date} ${p.hour}:${p.minute}${mode === 'full' ? ` ${p.timeZoneName}` : ''}`;
+  }
+
+  // The stored UTC string stays one hover away.
+  function stampEl(iso, mode = 'full', cls = 'mono-dim') {
+    const node = el('span', `${cls} stamp`.trim(), fmtStamp(iso, mode));
+    if (iso) node.title = String(iso);
+    return node;
   }
 
   // ---- OFFICIAL PROVIDER / HARNESS MONOCHROME SVG MARKS (24x24) ----
@@ -1117,7 +1219,7 @@
         renderCausalGraph2D();
       }
     } else if (viewName === 'memory') {
-      if (!state.coreSections.length) loadMemoryAndFacts().catch(reportFault('MEMORY LOAD FAILED'));
+      if (opts.load !== false && !state.coreSections.length) loadMemoryAndFacts().catch(reportFault('MEMORY LOAD FAILED'));
     } else if (viewName === 'dreaming') {
       renderDreaming();
     } else if (viewName === 'ops') {
@@ -1144,10 +1246,7 @@
     if (cfgR.v && !computeConfigDiffs().length) {
       state.configOriginal = cfgR.v;
       state.configDraft = JSON.parse(JSON.stringify(cfgR.v));
-      renderSmartPath($('cfg-path-label'), cfgR.v.config_path);
-      $('cfg-source-label').textContent = cfgR.v.config_error
-        ? 'CONFIG SOURCE · PARSE ERROR'
-        : cfgR.v.exists ? 'CONFIG SOURCE' : 'CONFIG SOURCE · NOT FOUND';
+      renderConfigPath(cfgR.v);
     }
     if (ovR.err) throw ovR.err;
 
@@ -1178,7 +1277,8 @@
     $('db-meta').textContent = `SQLITE · ${ov.db_size_mb} MB`;
     $('chain-head').textContent = sealed ? `#${ov.latest_chain_head}` : '—';
     $('scopes-meta').textContent = `${ov.chain_scopes} ${ov.chain_scopes === 1 ? 'scope' : 'scopes'}`;
-    $('latest-date').textContent = (ov.latest_occurred_at || '').slice(0, 10) || 'no episodes';
+    $('latest-date').textContent = ov.latest_occurred_at ? fmtStamp(ov.latest_occurred_at, 'date') : 'no episodes';
+    $('latest-date').title = ov.latest_occurred_at || '';
     $('footer-rss').textContent = `RAM ${ov.rss_mb} MB`;
 
     const online = !!(state.ops && state.ops.daemon_socket_present);
@@ -1205,6 +1305,7 @@
       mountStatusFilterSelect();
       state.hubs = [];
       state.coreSections = [];
+      state.pinnedFact = null;
       const center = state.graph && state.graph.center_id;
       state.graph = null;
       readerKey += ':stale'; // re-render the open item but keep its scroll position
@@ -1270,9 +1371,10 @@
   function renderHatchBar(lineages) {
     const bar = $('lineage-hatch-bar');
     clear(bar);
+    bar.classList.toggle('dense', lineages.length > 40);
     lineages.forEach((l) => {
       const seg = el('div', 'hatch-seg');
-      seg.style.width = `${Math.max(1.5, l.pct)}%`;
+      seg.style.flexGrow = String(Math.max(0.4, l.pct));
       seg.style.background = colorFor(l.agent_id);
       seg.style.color = colorFor(l.agent_id);
       seg.style.opacity = state.selectedAuthor && state.selectedAuthor !== l.agent_id ? '0.22' : '0.92';
@@ -1282,13 +1384,24 @@
     });
   }
 
+  const LINEAGE_PREVIEW = 8;
   function renderLineageBars(lineages) {
     const host = $('lineage-bars');
     clear(host);
     const maxEp = Math.max(1, ...lineages.map((l) => l.episodes));
+    const more = $('btn-lineage-more');
+    more.classList.toggle('hidden', lineages.length <= LINEAGE_PREVIEW);
+    more.textContent = state.lineagesExpanded ? 'COLLAPSE' : `SHOW ALL ${lineages.length}`;
+    more.setAttribute('aria-expanded', String(state.lineagesExpanded));
     if (!lineages.length) { host.appendChild(el('div', 'empty-state', 'No lineages recorded yet.')); return; }
-    lineages.forEach((l) => {
+    const ranked = [...lineages].sort((a, b) => b.episodes - a.episodes);
+    // The filtered lineage stays visible even when it ranks below the preview
+    const shown = state.lineagesExpanded
+      ? ranked
+      : ranked.filter((l, i) => i < LINEAGE_PREVIEW || l.agent_id === state.selectedAuthor);
+    shown.forEach((l) => {
       const row = el('div', 'lbar-row' + (state.selectedAuthor === l.agent_id ? ' selected' : ''));
+      row.dataset.agent = l.agent_id;
       const identWrap = el('span', 'lbar-ident');
       identWrap.appendChild(makeAgentAvatar(l.agent_id, { size: 20 }));
       const name = el('span', 'lbar-name', l.agent_id);
@@ -1312,15 +1425,18 @@
   function setAuthorFilter(agentId) {
     state.selectedAuthor = agentId;
     const btn = $('filter-status');
-    btn.textContent = agentId ? `${agentId.toUpperCase()} ×` : 'ALL LINEAGES';
-    btn.disabled = !agentId;
-    btn.title = agentId ? 'Clear lineage filter' : '';
+    btn.textContent = agentId ? `FILTER: ${agentId.toUpperCase()} ×` : '';
+    btn.classList.toggle('hidden', !agentId);
+    state.pinnedItem = null;
     if (state.overview) {
+      const bars = $('lineage-bars');
       const focused = document.activeElement && document.activeElement.closest('.lbar-row');
-      const idx = focused ? [...$('lineage-bars').children].indexOf(focused) : -1;
+      const scroll = bars.scrollTop;
       renderLineageBars(state.overview.lineages);
       renderHatchBar(state.overview.lineages);
-      if (idx >= 0) $('lineage-bars').children[idx].focus();
+      bars.scrollTop = scroll;
+      const again = focused && [...bars.children].find((n) => n.dataset.agent === focused.dataset.agent);
+      if (again) again.focus({ preventScroll: true });
     }
     return loadFeed();
   }
@@ -1331,14 +1447,13 @@
   const RAW_LIMIT = 120;
   let feedSeq = 0;
   async function loadFeed() {
-    const seq = ++feedSeq; // a slow earlier search must not overwrite a newer one
+    const seq = ++feedSeq; // a slow earlier load must not overwrite a newer one
     const raw = state.feedMode === 'raw';
-    const query = state.searchQuery.trim() || null;
     try {
       const rows = raw
-        ? await invoke('list_raw_turns', { query, limit: RAW_LIMIT })
+        ? await invoke('list_raw_turns', { query: null, limit: RAW_LIMIT })
         : await invoke('list_episodes', {
-          query,
+          query: null,
           author: state.selectedAuthor,
           category: null,
           epistemicStatus: state.selectedEpistemicStatus !== 'all' ? state.selectedEpistemicStatus : null,
@@ -1353,37 +1468,47 @@
   }
 
   // list_raw_turns takes no author argument, so the lineage filter applies to the fetched turns.
-  const visibleRows = () => (state.feedMode === 'raw'
+  const fetchedRows = () => (state.feedMode === 'raw'
     ? state.rawTurns.filter((rt) => !state.selectedAuthor || rt.author_agent === state.selectedAuthor)
     : state.episodes);
+
+  // The feed only holds the latest page. An item opened from search that falls outside it is
+  // pinned on top, so selection, j/k and re-renders treat it like any other row.
+  function visibleRows() {
+    const rows = fetchedRows();
+    const pin = state.pinnedItem;
+    if (!pin || pin.mode !== state.feedMode || rows.some((r) => r.id === pin.item.id)) return rows;
+    return [pin.item, ...rows];
+  }
 
   function renderFeed() {
     const raw = state.feedMode === 'raw';
     const rows = visibleRows();
-    const fetched = raw ? state.rawTurns.length : rows.length;
+    const shown = fetchedRows().length;
+    const fetched = raw ? state.rawTurns.length : shown;
     const capped = fetched === (raw ? RAW_LIMIT : EPISODE_LIMIT);
-    const scope = `${state.searchQuery.trim() && !raw ? 'top' : 'latest'} ${fetched}`;
+    const scope = `latest ${fetched}`;
     const noun = raw ? 'turns' : 'episodes';
-    $('feed-count').textContent = rows.length !== fetched
-      ? `${rows.length} of ${capped ? scope : fetched}`
-      : capped ? scope : `${rows.length} ${rows.length === 1 ? noun.slice(0, -1) : noun}`;
+    $('feed-count').textContent = shown !== fetched
+      ? `${shown} of ${capped ? scope : fetched}`
+      : capped ? scope : `${shown} ${shown === 1 ? noun.slice(0, -1) : noun}`;
     $('ep-status-filter').classList.toggle('hidden', raw || !(state.overview && state.overview.rigor_tagged_count > 0));
 
     const list = $('episode-list');
     clear(list);
     if (!rows.length) {
-      const filtered = state.searchQuery.trim() || state.selectedAuthor || (!raw && state.selectedEpistemicStatus !== 'all');
+      const filtered = state.selectedAuthor || (!raw && state.selectedEpistemicStatus !== 'all');
       const msg = filtered ? `No ${noun} match the current filters.` : `No ${noun} recorded yet.`;
       list.appendChild(el('div', 'empty-state', msg));
       showReaderEmpty();
       return;
     }
-    rows.forEach((r) => list.appendChild(raw ? makeRawRow(r) : makeEpisodeRow(r)));
+    rows.forEach((r) => list.appendChild(raw ? makeRawRow(r) : r.isChapter ? makeChapterRow(r) : makeEpisodeRow(r)));
     const prev = raw ? state.selectedRaw : state.selectedEpisode;
     selectRow((prev && rows.find((r) => r.id === prev.id)) || rows[0]);
   }
 
-  function makeFeedRow(item, avatar, title, metaNodes, rightNodes) {
+  function makeFeedRow(item, avatar, title, metaNodes, rightNodes, preview) {
     const row = el('div', 'ep-row');
     row.dataset.id = item.id;
     row.style.borderLeftColor = colorFor(item.author_agent);
@@ -1392,21 +1517,45 @@
     titleEl.title = title;
     const meta = el('div', 'ep-meta');
     meta.append(...metaNodes);
-    mid.append(titleEl, meta);
+    mid.appendChild(titleEl);
+    if (preview) mid.appendChild(el('div', 'ep-preview', preview));
+    mid.appendChild(meta);
     const right = el('div', 'ep-right');
     right.append(...rightNodes);
+    if (state.pinnedItem && state.pinnedItem.item === item) right.prepend(el('span', 'link-pill', 'SEARCH'));
     row.append(avatar, mid, right);
     return actionable(row, () => selectRow(item));
   }
 
   function makeRawRow(rt) {
-    const who = rt.role === 'user' ? 'user' : rt.author_agent;
+    const human = rt.role === 'user';
+    const preview = (rt.snippet || '').replace(/\s+/g, ' ').trim();
     return makeFeedRow(
       rt,
-      makeAgentAvatar(who, { size: 34 }),
+      makeAgentAvatar(human ? 'user' : rt.author_agent, { size: 34 }),
       rt.thread_title || rt.conversation_id,
-      [rt.local_date, rt.workspace, rt.model_name || rt.author_agent].filter(Boolean).map((t) => el('span', '', t)),
-      [el('span', 'tag-chip', `${fmtNum(rt.char_count)} ch`)]
+      [
+        el('span', 'ep-hash', `#${rt.step_index}`),
+        stampEl(rt.occurred_at, 'minute', ''),
+        ...(human ? [el('span', 'user-tag', 'USER')] : []),
+        ...[rt.workspace, rt.model_name || rt.author_agent].filter(Boolean).map((t) => el('span', '', t)),
+      ],
+      rt.char_count ? [el('span', 'tag-chip', `${fmtNum(rt.char_count)} ch`)] : [],
+      preview
+    );
+  }
+
+  const chapterSpan = (ch) => (ch.start_date && ch.end_date && ch.start_date !== ch.end_date
+    ? `${ch.start_date} → ${ch.end_date}`
+    : ch.start_date || ch.end_date || '—');
+
+  function makeChapterRow(ch) {
+    return makeFeedRow(
+      ch,
+      makeAgentAvatar(ch.author_agent, { size: 34 }),
+      ch.title,
+      [el('span', '', chapterSpan(ch)), el('span', 'ep-cat-tag', `${ch.level || ''} chapter`.trim())],
+      []
     );
   }
 
@@ -1419,7 +1568,7 @@
       makeAgentAvatar(ep.author_agent, { size: 34 }),
       ep.title,
       [
-        el('span', '', ep.local_date),
+        stampEl(ep.occurred_at, 'minute', ''),
         el('span', 'ep-cat-tag', ep.category),
         el('span', 'ep-hash', `#${ep.id.slice(-6)}`),
         ...rigorBadges(ep),
@@ -1450,15 +1599,17 @@
       n.classList.toggle('active', on);
       n.tabIndex = on ? 0 : -1;
     });
-    const itemKey = `${raw ? 'raw' : 'ep'}:${item.id}`;
+    const itemKey = `${raw ? 'raw' : item.isChapter ? 'ch' : 'ep'}:${item.id}`;
     const key = `${itemKey}:${state.theme}`;
     if (key === readerKey) return;
     const body = $('reader-body');
     const keepScroll = readerKey.startsWith(`${itemKey}:`) ? body.scrollTop : 0;
     readerKey = key;
-    $('reader-kicker-title').textContent = raw ? 'RAW TRANSCRIPT TURN' : 'EPISODE READER';
+    $('reader-kicker-title').textContent = raw ? 'RAW TRANSCRIPT TURN' : item.isChapter ? 'CHAPTER READER' : 'EPISODE READER';
     clear(body);
-    if (raw) renderRawTurn(body, item); else renderEpisode(body, item);
+    if (raw) renderRawTurn(body, item);
+    else if (item.isChapter) renderChapter(body, item);
+    else renderEpisode(body, item);
     body.scrollTop = keepScroll;
     syncReaderActions();
   }
@@ -1478,14 +1629,14 @@
     const raw = state.feedMode === 'raw';
     const item = readerItem();
     $('btn-copy-id').disabled = !item;
-    $('btn-open-graph').classList.toggle('hidden', raw);
+    $('btn-open-graph').classList.toggle('hidden', raw || !!(item && item.isChapter));
     $('btn-open-graph').disabled = !item || !(item.link_count > 0);
     $('btn-open-graph').title = $('btn-open-graph').disabled ? 'This episode has no causal links' : 'Inspect causal graph (g)';
   }
 
   function openSelectedInGraph() {
     const ep = state.feedMode === 'raw' ? null : state.selectedEpisode;
-    if (!ep) return;
+    if (!ep || ep.isChapter) return;
     if (!(ep.link_count > 0)) { showToast('THIS EPISODE HAS NO CAUSAL LINKS'); return; }
     switchView('graph', { load: false });
     loadGraph(ep.id, true);
@@ -1495,7 +1646,7 @@
     const grid = el('div', 'reader-meta-grid');
     cells.forEach(([k, v]) => {
       const box = el('div');
-      box.append(el('span', 'meta-k', k), appendBreakable(el('span', 'meta-v'), v || '—'));
+      box.append(el('span', 'meta-k', k), v instanceof Node ? v : appendBreakable(el('span', 'meta-v'), v || '—'));
       grid.appendChild(box);
     });
     return grid;
@@ -1559,8 +1710,9 @@
     const kicker = el('div', 'reader-kicker');
     kicker.append(
       makeAgentAvatar(rt.role === 'user' ? 'user' : rt.author_agent, { size: 28, cornerBadge: true }),
-      makeLineageChip(rt.author_agent),
-      el('span', 'mono-bright', rt.role.toUpperCase()), el('span', 'dot-sep', '·'), el('span', 'mono-dim', fmtStamp(rt.occurred_at))
+      makeLineageChip(rt.role === 'user' ? 'user' : rt.author_agent),
+      ...(rt.role === 'user' ? [el('span', 'mono-dim', `→ ${rt.author_agent.toUpperCase()}`)] : []),
+      el('span', 'dot-sep', '·'), stampEl(rt.occurred_at)
     );
     header.append(kicker, el('h2', 'reader-title', rt.thread_title || 'Untitled Thread'), makeMetaGrid([
       ['CONVERSATION', rt.conversation_id],
@@ -1569,7 +1721,7 @@
     ]));
 
     const toolbar = el('div', 'raw-toolbar');
-    const charMeta = el('span', 'mono-dim', `${fmtNum(rt.char_count)} chars`);
+    const charMeta = el('span', 'mono-dim', rt.char_count ? `${fmtNum(rt.char_count)} chars` : '');
     const controls = el('div', 'reader-actions');
     const seg = el('div', 'seg-toggle');
     const btnFmt = el('button', 'seg-btn' + (state.rawViewMode === 'formatted' ? ' active' : ''), 'FORMATTED');
@@ -1601,19 +1753,17 @@
     }
 
     renderRawContentInto(contentHost, rt.snippet);
-    if (rt.char_count > rt.snippet.length) {
-      const loadingNote = el('div', 'mono-dim', `Loading full ${fmtNum(rt.char_count)} characters...`);
-      loadingNote.style.marginTop = '8px';
-      contentHost.appendChild(loadingNote);
-    }
+    const loadingNote = el('div', 'mono-dim raw-loading', 'Loading full turn…');
+    contentHost.appendChild(loadingNote);
 
     const targetId = rt.id;
     invoke('get_raw_turn_content', { id: targetId }).then((full) => {
       state.rawContentCache[targetId] = full;
       if (state.feedMode !== 'raw' || !state.selectedRaw || state.selectedRaw.id !== targetId) return;
       resolvedText = full;
+      charMeta.textContent = `${fmtNum([...full].length)} chars`;
       renderRawContentInto(contentHost, full);
-    }).catch(() => {});
+    }).catch((err) => { loadingNote.textContent = `Full turn unavailable, preview shown: ${errText(err)}`; });
   }
 
   function renderEpisode(body, ep) {
@@ -1621,14 +1771,14 @@
     const kicker = el('div', 'reader-kicker');
     kicker.append(
       makeAgentAvatar(ep.author_agent, { size: 30, cornerBadge: true }),
-      makeLineageChip(ep.author_agent), el('span', 'mono-dim', ep.local_date), el('span', 'dot-sep', '·'),
+      makeLineageChip(ep.author_agent),
       el('span', 'mono-bright', ep.category.toUpperCase()), el('span', 'dot-sep', '·'),
       el('span', 'mono-dim', `SIG:${ep.significance.toUpperCase()}`),
       ...rigorBadges(ep)
     );
     header.append(kicker, el('h2', 'reader-title', ep.title), makeMetaGrid([
       ['EPISODE ID', ep.id],
-      ['OCCURRED AT', fmtStamp(ep.occurred_at)],
+      ['OCCURRED AT', stampEl(ep.occurred_at, 'full', 'meta-v')],
       ['MOOD', ep.mood],
     ]));
 
@@ -1648,6 +1798,26 @@
     invoke('get_item_evidence', { itemType: 'episode', itemId: ep.id }).then((details) => {
       if (evidenceHost.isConnected) renderReaderEvidencePanel(evidenceHost, ep, details);
     }).catch(reportFault('EVIDENCE LOAD FAILED'));
+  }
+
+  function renderChapter(body, ch) {
+    const header = el('div', 'reader-header');
+    const kicker = el('div', 'reader-kicker');
+    kicker.append(
+      makeAgentAvatar(ch.author_agent, { size: 30, cornerBadge: true }),
+      makeLineageChip(ch.author_agent), el('span', 'mono-bright', `${ch.level || ''} chapter`.trim().toUpperCase())
+    );
+    header.append(kicker, el('h2', 'reader-title', ch.title), makeMetaGrid([
+      ['CHAPTER ID', ch.id],
+      ['SPAN', el('span', 'meta-v', chapterSpan(ch))],
+      ['WRITTEN', stampEl(ch.created_at, 'full', 'meta-v')],
+    ]));
+    if (ch.tags.length) {
+      const chips = el('div', 'chip-row');
+      ch.tags.forEach((t) => chips.appendChild(el('span', 'tag-chip', `#${t}`)));
+      header.appendChild(chips);
+    }
+    body.append(header, renderSafeMarkdown(ch.summary));
   }
 
   function renderReaderEvidencePanel(host, ep, details) {
@@ -1721,7 +1891,7 @@
         }
         const actor = el('span', 'mono-strong', `${tr.actor_agent.toUpperCase()} · ${parts.join(' | ') || 'updated'}`);
         actor.style.color = colorFor(tr.actor_agent);
-        top.append(actor, el('span', 'mono-dim', fmtStamp(tr.transitioned_at)));
+        top.append(actor, stampEl(tr.transitioned_at));
         row.appendChild(top);
         if (tr.reason) row.appendChild(el('div', 'mono-dim', tr.reason));
         if (tr.evidence_ref) row.appendChild(el('div', 'mono-bright', `ref: ${tr.evidence_ref}`));
@@ -2150,30 +2320,46 @@
   // ---- MEMORY & CORE ----
   async function loadMemoryAndFacts() {
     state.coreSections = await invoke('list_core_sections');
-    const scopes = [...new Set(state.coreSections.map((s) => s.scope))];
+    const scopes = coreScopes();
     if (!scopes.includes(state.selectedScope)) {
       const preferred = state.configOriginal && state.configOriginal.default_agent_id;
       state.selectedScope = scopes.includes(preferred) ? preferred : scopes[0] || null;
     }
-    renderCoreTabs(scopes);
+    renderCoreTabs();
     renderCoreSections();
     await loadFacts();
   }
 
-  function renderCoreTabs(scopes) {
+  const coreScopes = () => [...new Set(state.coreSections.map((s) => s.scope))];
+  const SCOPE_FILTER_MIN = 10;
+
+  function renderCoreTabs() {
     const host = $('core-scope-tabs');
     clear(host);
-    scopes.forEach((sc) => {
+    const scopes = coreScopes();
+    const filterable = scopes.length > SCOPE_FILTER_MIN;
+    $('scope-filter').classList.toggle('hidden', !filterable);
+    if (!filterable) state.scopeFilter = '';
+    if ($('scope-filter-input').value !== state.scopeFilter) $('scope-filter-input').value = state.scopeFilter;
+    const q = state.scopeFilter.trim().toLowerCase();
+    const shown = scopes.filter((sc) => sc.toLowerCase().includes(q));
+    $('scope-filter-count').textContent = q ? `${shown.length} of ${scopes.length}` : `${scopes.length} scopes`;
+    if (scopes.length && !shown.length) { host.appendChild(el('span', 'mono-dim', 'No matching scope.')); return; }
+    shown.forEach((sc) => {
       const btn = el('button', 'scope-tab' + (sc === state.selectedScope ? ' active' : ''));
+      btn.type = 'button';
+      btn.dataset.scope = sc;
       btn.append(makeAgentAvatar(sc, { size: 17 }), el('span', '', sc));
-      btn.addEventListener('click', () => {
-        state.selectedScope = sc;
-        [...host.children].forEach((b) => b.classList.toggle('active', b === btn));
-        renderCoreSections();
-        $('core-sections').scrollTop = 0;
-      });
+      btn.addEventListener('click', () => selectScope(sc));
       host.appendChild(btn);
     });
+  }
+
+  function selectScope(sc) {
+    state.selectedScope = sc;
+    [...$('core-scope-tabs').children].forEach((b) => b.classList.toggle('active', b.dataset.scope === sc));
+    renderCoreSections();
+    $('core-sections').scrollTop = 0;
   }
 
   function renderCoreSections() {
@@ -2182,9 +2368,10 @@
     if (!state.coreSections.length) { host.appendChild(el('div', 'empty-state', 'No core memory sections yet.')); return; }
     state.coreSections.filter((s) => s.scope === state.selectedScope).forEach((s) => {
       const card = el('div', 'core-card');
+      card.dataset.section = s.section;
       card.style.borderLeft = `4px solid ${colorFor(s.scope)}`;
       const head = el('div', 'core-card-head');
-      head.append(el('span', 'mono-strong', `${s.section} · v${s.version}`), el('span', 'mono-dim', fmtStamp(s.updated_at)));
+      head.append(el('span', 'mono-strong', `${s.section} · v${s.version}`), stampEl(s.updated_at));
       const bodyEl = el('div', 'core-card-body');
       bodyEl.appendChild(renderSafeMarkdown(s.content));
       card.append(head, bodyEl);
@@ -2201,28 +2388,46 @@
   }
 
   function mountRetiredToggle() {
+    clear($('toggle-retired-facts'));
     const t = makeToggle(state.includeRetiredFacts, (v) => {
       state.includeRetiredFacts = v;
+      state.pinnedFact = null;
       loadFacts().catch(reportFault('FACT LOAD FAILED'));
     });
     t.setAttribute('aria-label', 'Show retired facts');
     $('toggle-retired-facts').appendChild(t);
   }
 
+  // list_facts returns one page, so a search hit past it is shown from the hit itself.
+  function makeFactHitCard(hit) {
+    const card = el('div', 'fact-card' + (/ retired$/.test(hit.meta || '') ? ' retired' : ''));
+    card.dataset.id = hit.id;
+    card.style.borderLeft = `4px solid ${colorFor(hit.author_agent)}`;
+    const spo = el('div', 'fact-spo');
+    spo.appendChild(el('span', 'fact-subj', hit.title));
+    const meta = el('div', 'ep-meta');
+    meta.append(el('span', 'link-pill', 'SEARCH'), el('span', '', `by:${hit.author_agent}`), stampEl(hit.occurred_at || hit.date, 'date', ''));
+    card.append(spo, el('div', 'fact-hit-body', hit.excerpt), meta);
+    return card;
+  }
+
   const FACT_LIMIT = 200; // fixed in list_facts
   function renderFacts() {
     const host = $('fact-list');
     clear(host);
-    if (!state.facts.length) { host.appendChild(el('div', 'empty-state', 'No facts recorded yet.')); return; }
+    const pin = state.pinnedFact;
+    if (pin && !state.facts.some((f) => f.id === pin.id)) host.appendChild(makeFactHitCard(pin));
+    else if (!state.facts.length) { host.appendChild(el('div', 'empty-state', 'No facts recorded yet.')); return; }
     state.facts.forEach((f) => {
       const card = el('div', 'fact-card' + (f.is_active ? '' : ' retired'));
+      card.dataset.id = f.id;
       card.style.borderLeft = `4px solid ${f.is_active ? colorFor(f.author_agent) : 'var(--border-bright)'}`;
       const spo = el('div', 'fact-spo');
       spo.append(el('span', 'fact-subj', f.subject), el('span', 'fact-pred', f.predicate), el('span', 'fact-obj', `= ${f.object}`));
       const meta = el('div', 'ep-meta');
       if (!f.is_active) meta.appendChild(el('span', 'epi-pill', f.superseded_by ? 'SUPERSEDED' : 'EXPIRED'));
-      const until = f.valid_to ? ` → ${f.valid_to.slice(0, 10)}` : '';
-      meta.append(el('span', '', `scope:${f.scope}`), el('span', '', `by:${f.author_agent}`), el('span', '', `${f.valid_from.slice(0, 10)}${until}`));
+      meta.append(el('span', '', `scope:${f.scope}`), el('span', '', `by:${f.author_agent}`), stampEl(f.valid_from, 'date', ''));
+      if (f.valid_to) meta.append(el('span', '', '→'), stampEl(f.valid_to, 'date', ''));
       if (f.confidence < 1) meta.appendChild(el('span', '', `conf:${Math.round(f.confidence * 100)}%`));
       card.append(spo, meta);
       if (rigorBadges(f).length || f.evidence_basis) {
@@ -2267,7 +2472,7 @@
         el('span', 'mono-dim', `#${h.head_seq}`),
         hashEl,
         el('span', 'link-pill', h.algo.toUpperCase()),
-        el('span', 'mono-dim seal-time', h.updated_at.slice(0, 16).replace('T', ' '))
+        stampEl(h.updated_at, 'full', 'mono-dim seal-time')
       );
       tbl.appendChild(row);
     });
@@ -2293,6 +2498,169 @@
     $('dream-rigor-mode').textContent = state.rigorSnap ? `SCHEMA ${state.rigorSnap.has_schema ? 'v4' : 'v3'}` : '';
   }
 
+  const STOCK_CATEGORIES = ['engineering', 'research', 'group_event', 'self_model', 'relational', 'creative'];
+  const uniqueValues = (list) => [...new Map(list.filter(Boolean).map((v) => [v.toLowerCase(), v])).values()];
+
+  function categorySuggestions() {
+    const known = (state.overview && state.overview.known_categories) || [];
+    return uniqueValues([...STOCK_CATEGORIES, ...known]);
+  }
+
+  function projectSuggestions() {
+    const known = (state.overview && state.overview.known_projects) || [];
+    return uniqueValues(known);
+  }
+
+  // ---- SLEEP AGENTS: ADD / REMOVE ----
+  // The harness values `[[sleep.agents]]` accepts (rust/src/config.rs).
+  const SLEEP_HARNESSES = ['agy', 'claude', 'codex', 'opencode', 'grok', 'hermes', 'omp', 'pi', 'cursor'];
+  const NON_AGENTS = new Set(['group', 'user', 'raw_index', 'default', '']);
+  const sameAgent = (a, b) => (a || '').toLowerCase() === (b || '').toLowerCase();
+
+  function addSleepAgent(agentId, harness) {
+    const id = agentId.trim().toLowerCase();
+    const ident = agentIdentityFor(id);
+    // Undoing a staged removal restores the entry exactly, so it leaves no diff behind
+    const original = (state.configOriginal.sleep_agents || []).find((sa) => sameAgent(sa.agent_id, id));
+    state.configDraft.sleep_agents.push(original && (!harness || harness === original.harness)
+      ? JSON.parse(JSON.stringify(original))
+      : {
+        agent_id: id,
+        harness,
+        model: 'default',
+        profile: harness === 'hermes' ? (ident && ident.profile) || null : null,
+        tool_policy: 'kiroku_only',
+        allow_web: false,
+        allow_unrestricted_tools: false,
+        single_pass: false,
+        dream_on_idle: false,
+        workdir: null,
+        agenda: null,
+      });
+    state.agentPickerOpen = false;
+    renderDreaming();
+    const card = [...document.querySelectorAll('.dream-agent-card')].find((n) => n.dataset.agent === id);
+    if (card) flashNode(card);
+  }
+
+  function removeSleepAgent(sa) {
+    const list = state.configDraft.sleep_agents;
+    list.splice(list.indexOf(sa), 1);
+    renderDreaming();
+    $('btn-add-agent').focus({ preventScroll: true });
+  }
+
+  function makeAgentPicker() {
+    const listed = new Set(state.configDraft.sleep_agents.map((sa) => (sa.agent_id || '').toLowerCase()));
+    const lineages = ((state.overview && state.overview.lineages) || []).map((l) => l.agent_id);
+    const found = uniqueValues([...lineages, ...Object.keys(state.agentIdentities)])
+      .map((id) => id.toLowerCase())
+      .filter((id) => !listed.has(id) && !NON_AGENTS.has(id));
+
+    const panel = el('div', 'agent-picker');
+    const list = el('div', 'agent-picker-list');
+    const customId = el('input', 'tact-input');
+    let harness = '';
+    const addBtn = el('button', 'mini-btn', 'ADD');
+    const harnessHost = el('div', 'agent-picker-harness');
+    const harnessSelect = () => {
+      clear(harnessHost);
+      harnessHost.appendChild(labelControl(makeSelect(
+        [{ value: '', label: 'HARNESS…' }, ...SLEEP_HARNESSES.map((h) => ({ value: h, label: h }))],
+        harness,
+        (v) => { harness = v; sync(); },
+        { searchable: false }
+      ), 'Harness for the new agent'));
+    };
+    const idOk = () => /^[a-z0-9][a-z0-9_.-]*$/i.test(customId.value.trim());
+    function sync() {
+      const id = customId.value.trim().toLowerCase();
+      const dup = listed.has(id);
+      addBtn.disabled = !idOk() || dup || NON_AGENTS.has(id) || !harness;
+      addBtn.title = dup ? `${id} is already listed` : !id ? 'Enter an agent id' : !idOk() || NON_AGENTS.has(id) ? 'Not a usable agent id' : !harness ? 'Pick a harness' : '';
+    }
+
+    const renderList = (q) => {
+      clear(list);
+      const rows = found.filter((id) => {
+        const ident = agentIdentityFor(id);
+        return matchesWords(searchable(`${id} ${(ident && ident.display_name) || ''} ${(ident && ident.harness) || ''}`), q);
+      });
+      rows.forEach((id) => {
+        const ident = agentIdentityFor(id);
+        const detected = ((ident && ident.harness) || '').toLowerCase();
+        const usable = SLEEP_HARNESSES.includes(detected);
+        const row = el('button', 'agent-picker-row');
+        row.type = 'button';
+        const name = el('span', 'mono-strong', id.toUpperCase());
+        name.style.color = colorFor(id);
+        const label = el('span', 'lbar-ident');
+        label.append(makeAgentAvatar(id, { size: 22 }), name);
+        if (ident && ident.display_name && !sameAgent(ident.display_name, id)) label.appendChild(el('span', 'mono-dim', ident.display_name));
+        row.append(label, el('span', 'mono-dim', usable ? detected : 'pick harness'));
+        row.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (usable) { addSleepAgent(id, detected); return; }
+          customId.value = id;
+          sync();
+          harnessHost.querySelector('.cselect-trigger').focus();
+        });
+        list.appendChild(row);
+      });
+      if (!rows.length) list.appendChild(el('div', 'cselect-none', found.length ? 'No match.' : 'Every known agent is already listed.'));
+    };
+
+    if (found.length > SELECT_FILTER_MIN) {
+      const filter = el('input', 'cselect-filter');
+      filter.type = 'text';
+      filter.placeholder = `Filter ${found.length} agents…`;
+      filter.autocomplete = 'off';
+      filter.spellcheck = false;
+      filter.setAttribute('aria-label', 'Filter agents');
+      filter.addEventListener('input', () => renderList(filter.value.trim()));
+      panel.appendChild(filter);
+    }
+
+    const foot = el('div', 'agent-picker-foot');
+    customId.type = 'text';
+    customId.placeholder = 'Custom agent id';
+    customId.autocomplete = 'off';
+    customId.spellcheck = false;
+    customId.setAttribute('aria-label', 'Custom agent id');
+    addBtn.type = 'button';
+    const submit = () => { if (!addBtn.disabled) addSleepAgent(customId.value, harness); };
+    addBtn.addEventListener('click', submit);
+    customId.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); submit(); } });
+    customId.addEventListener('input', () => {
+      const known = agentIdentityFor(customId.value.trim());
+      const detected = ((known && known.harness) || '').toLowerCase();
+      if (SLEEP_HARNESSES.includes(detected) && detected !== harness) { harness = detected; harnessSelect(); }
+      sync();
+    });
+    foot.append(customId, harnessHost, addBtn);
+
+    panel.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || activeDropdownCloser) return;
+      e.stopPropagation();
+      state.agentPickerOpen = false;
+      renderDreaming();
+      $('btn-add-agent').focus({ preventScroll: true });
+    });
+
+    harnessSelect();
+    sync();
+    renderList('');
+    panel.append(list, foot);
+    return panel;
+  }
+
+  // Scroll to a node and mark it long enough to be found.
+  function flashNode(node) {
+    node.scrollIntoView({ block: 'center' });
+    node.classList.add('flash');
+    setTimeout(() => node.classList.remove('flash'), 1800);
+  }
+
   function renderDreaming() {
     closeActiveDropdown();
     const d = state.configDraft;
@@ -2303,6 +2671,7 @@
 
     // LEFT COLUMN: Sleep Consolidation Cadence + Per-Agent Tool Permissions
     const leftHost = $('dream-sleep-host');
+    const keepScroll = [leftHost.scrollTop, $('dream-rigor-host').scrollTop];
     clear(leftHost);
 
     const gCadence = el('div', 'cfg-group');
@@ -2337,12 +2706,27 @@
     }
 
     const gAgents = el('div', 'cfg-group');
-    gAgents.appendChild(makeGroupTitle('AGENT PERMISSIONS (`[[sleep.agents]]`)'));
+    const agentsHead = makeGroupTitle('AGENT PERMISSIONS (`[[sleep.agents]]`)');
+    agentsHead.classList.add('with-action');
+    const btnAdd = el('button', 'mini-btn', state.agentPickerOpen ? 'CLOSE' : '+ ADD AGENT');
+    btnAdd.type = 'button';
+    btnAdd.id = 'btn-add-agent';
+    btnAdd.setAttribute('aria-expanded', String(!!state.agentPickerOpen));
+    btnAdd.addEventListener('click', () => {
+      state.agentPickerOpen = !state.agentPickerOpen;
+      renderDreaming();
+      const target = state.agentPickerOpen ? document.querySelector('.agent-picker input') : $('btn-add-agent');
+      target.focus({ preventScroll: true });
+    });
+    agentsHead.appendChild(btnAdd);
+    gAgents.appendChild(agentsHead);
+    if (state.agentPickerOpen) gAgents.appendChild(makeAgentPicker());
     if (!d.sleep_agents.length) {
       gAgents.appendChild(el('div', 'mono-dim', 'No [[sleep.agents]] entries in config.toml. Unlisted lineages spend no quota.'));
     } else {
       d.sleep_agents.forEach((sa) => {
         const card = el('div', 'dream-agent-card');
+        card.dataset.agent = (sa.agent_id || '').toLowerCase();
         card.style.borderLeft = `4px solid ${colorFor(sa.agent_id)}`;
 
         const head = el('div', 'dream-agent-head');
@@ -2350,8 +2734,16 @@
         idBox.appendChild(makeAgentAvatar(sa.agent_id, { size: 34, harness: sa.harness, cornerBadge: true }));
         const agName = el('span', 'mono-strong', sa.agent_id.toUpperCase());
         agName.style.color = colorFor(sa.agent_id);
-        idBox.append(agName, el('span', 'mono-dim', [sa.harness, sa.model].filter(Boolean).join(' · ')));
-        if (sa.profile) idBox.appendChild(el('span', 'link-pill', `profile:${sa.profile}`));
+        const isHermes = ['hermes', 'hermes-agent'].includes((sa.harness || '').trim().toLowerCase());
+        const runtime = el('span', 'mono-dim');
+        const syncRuntime = () => {
+          // With a named Hermes profile the profile picks the model, so "default" says nothing
+          const model = isHermes && sa.profile && sa.model === 'default' ? '' : sa.model;
+          const stray = !isHermes && sa.profile ? `profile ${sa.profile}` : ''; // only Hermes gets the editable field
+          runtime.textContent = [sa.harness, model, stray].filter(Boolean).join(' · ');
+        };
+        syncRuntime();
+        idBox.append(agName, runtime);
 
         const polSel = makeSelect(
           [
@@ -2366,7 +2758,29 @@
           }
         );
         labelControl(polSel, `Tool policy for ${sa.agent_id}`);
-        head.append(idBox, polSel);
+        const btnRemove = el('button', 'mini-btn danger', 'REMOVE');
+        btnRemove.type = 'button';
+        btnRemove.setAttribute('aria-label', `Remove ${sa.agent_id} from sleep agents`);
+        btnRemove.addEventListener('click', () => removeSleepAgent(sa));
+        const headActions = el('div', 'dream-agent-actions');
+        headActions.append(polSel, btnRemove);
+        head.append(idBox, headActions);
+
+        let hermesRow = null;
+        if (isHermes) {
+          hermesRow = el('label', 'hermes-profile');
+          const kicker = el('span', 'hermes-kicker');
+          kicker.append(makeHarnessSvg('hermes', 'hermes-crest'), document.createTextNode('HERMES PROFILE'));
+          const profInp = el('input', 'hermes-profile-input');
+          profInp.type = 'text';
+          profInp.value = sa.profile || '';
+          profInp.placeholder = 'default';
+          profInp.autocomplete = 'off';
+          profInp.spellcheck = false;
+          profInp.setAttribute('aria-label', `Hermes profile for ${sa.agent_id}`);
+          profInp.addEventListener('input', () => { sa.profile = profInp.value.trim() || null; syncRuntime(); renderSettingsDiff(); });
+          hermesRow.append(kicker, profInp);
+        }
 
         const perms = el('div', 'dream-perm-grid');
         const addPerm = (label, field, warn) => {
@@ -2408,7 +2822,7 @@
         agWrap.appendChild(agInp);
 
         fields.append(wdWrap, agWrap);
-        card.append(head, perms, fields);
+        card.append(head, ...(hermesRow ? [hermesRow] : []), perms, fields);
         gAgents.appendChild(card);
       });
     }
@@ -2479,7 +2893,9 @@
           const left = el('span', 'mono-strong', `${kindLabel} · ${c.agent_id.toUpperCase()}`);
           left.style.color = colorFor(c.agent_id);
           leftWrap.appendChild(left);
-          chead.append(leftWrap, el('span', c.status === 'open' ? 'inv-pill-sm' : 'mono-dim', c.status.toUpperCase()));
+          const right = el('span', 'lbar-ident');
+          right.append(stampEl(c.created_at), el('span', c.status === 'open' ? 'inv-pill-sm' : 'mono-dim', c.status.toUpperCase()));
+          chead.append(leftWrap, right);
           card.append(chead, el('div', 'cue-summary', c.summary));
           clist.appendChild(card);
         });
@@ -2513,22 +2929,16 @@
     );
     gR1.appendChild(makeRow('Fact Scope (`rigor.fact_scope`)', 'Soul boundary always exempts personal, relational, creative, self_model, and user facts.', selFactScope));
 
-    const catInp = el('input', 'tact-input');
-    catInp.value = (d.rigor_categories || []).join(', ');
-    catInp.addEventListener('input', (e) => {
-      d.rigor_categories = e.target.value.split(',').map((s) => s.trim()).filter(Boolean);
-      renderSettingsDiff();
-    });
-    gR1.appendChild(makeRow('Empirical Categories (`rigor.categories`)', 'Comma-separated categories where rigor applies when mode != off.', catInp));
-
-    const projInp = el('input', 'tact-input');
-    projInp.value = (d.rigor_projects || []).join(', ');
-    projInp.placeholder = 'all matching categories';
-    projInp.addEventListener('input', (e) => {
-      d.rigor_projects = e.target.value.split(',').map((s) => s.trim()).filter(Boolean);
-      renderSettingsDiff();
-    });
-    gR1.appendChild(makeRow('Project Allowlist (`rigor.projects`)', 'Optional comma-separated projects (blank = all projects in configured categories).', projInp));
+    gR1.appendChild(makeRow(
+      'Empirical Categories (`rigor.categories`)',
+      'Categories where rigor applies when mode is not `off`.',
+      makeTagAutocomplete(d.rigor_categories || [], categorySuggestions(), 'Add a category…', (v) => { d.rigor_categories = v; })
+    ));
+    gR1.appendChild(makeRow(
+      'Project Allowlist (`rigor.projects`)',
+      'Limits rigor to these projects. Empty covers every project in the categories above.',
+      makeTagAutocomplete(d.rigor_projects || [], projectSuggestions(), 'All projects', (v) => { d.rigor_projects = v; })
+    ));
 
     const gR2 = el('div', 'cfg-group');
     gR2.appendChild(makeGroupTitle('PRIOR ART, GATES & SLEEP DISCOVERY'));
@@ -2550,6 +2960,7 @@
     ));
 
     rightHost.append(statusBanner, gR1, gR2);
+    [leftHost.scrollTop, rightHost.scrollTop] = keepScroll;
     renderSettingsDiff();
   }
 
@@ -2632,12 +3043,15 @@
     $('wiz-code-preview').textContent = `${p.note ? `# ${p.note}\n` : ''}${p.command}\n\n${p.config}`;
   }
 
-  function renderSmartPath(host, fullPath) {
-    clear(host);
-    host.title = fullPath;
-    const cutAt = fullPath.lastIndexOf('/') + 1;
-    appendBreakable(host, fullPath.slice(0, cutAt));
-    host.appendChild(appendBreakable(el('span', 'cfg-path-file'), fullPath.slice(cutAt)));
+  function renderConfigPath(cfg) {
+    const full = cfg.config_path || '';
+    const parts = full.split(/[\\/]/).filter(Boolean);
+    $('cfg-path-label').textContent = parts.length > 2 ? `…/${parts.slice(-2).join('/')}` : full || '—';
+    $('btn-cfg-path').title = full ? `${full}\nClick to copy` : '';
+    $('btn-cfg-path').disabled = !full;
+    const fault = cfg.config_error ? 'PARSE ERROR' : cfg.exists ? '' : 'NOT FOUND';
+    $('cfg-path-status').textContent = fault;
+    $('cfg-path-status').classList.toggle('hidden', !fault);
   }
 
   // ---- CUSTOM ZERO-RADIUS TACTICAL DROPDOWN (NO NATIVE OS POPUP!) ----
@@ -2650,8 +3064,55 @@
     }
   }
 
-  function makeSelect(options, currentVal, onChange) {
+  // Menus are portaled to <body>: flush with either trigger edge, and anchored by their bottom
+  // edge when they open upward so live filtering cannot detach them from the trigger.
+  function placeMenu(menu, anchor) {
+    const r = anchor.getBoundingClientRect();
+    menu.style.minWidth = `${Math.max(150, Math.round(r.width))}px`;
+    document.body.appendChild(menu);
+    const { offsetWidth: mw, offsetHeight: mh } = menu;
+    const leftPx = r.left + mw + 8 > window.innerWidth ? r.right - mw : r.left;
+    menu.style.left = `${Math.max(8, Math.round(leftPx))}px`;
+    if (r.bottom + mh + 11 > window.innerHeight && r.top > mh + 11) {
+      menu.style.bottom = `${Math.round(window.innerHeight - r.top + 3)}px`;
+    } else {
+      menu.style.top = `${Math.round(r.bottom + 3)}px`;
+    }
+    menu.style.width = `${mw}px`; // hold the width while filtering
+  }
+
+  function makeOptionLead(opt) {
+    if (opt.agentId) return makeAgentAvatar(opt.agentId, { size: 18 });
+    if (!opt.color) return null;
+    const dot = el('span', 'cselect-dot');
+    dot.style.background = opt.color;
+    dot.style.boxShadow = `0 0 8px ${opt.color}`;
+    return dot;
+  }
+
+  function makeOptionRow(opt, active) {
+    const btn = el('button', 'cselect-opt' + (active ? ' active' : ''));
+    btn.type = 'button';
+    btn.tabIndex = -1;
+    btn.setAttribute('role', 'option');
+    btn.setAttribute('aria-selected', String(!!active));
+    const left = el('span', 'cselect-opt-left');
+    const lead = makeOptionLead(opt);
+    if (lead) left.appendChild(lead);
+    left.appendChild(el('span', '', opt.label));
+    if (opt.sub) left.appendChild(el('span', 'cselect-sub', opt.sub));
+    btn.append(left, el('span', 'cselect-check', '▪'));
+    return btn;
+  }
+
+  // "new york" has to find America/New_York.
+  const searchable = (text) => String(text || '').toLowerCase().replace(/[_/\s]+/g, ' ');
+  const matchesWords = (haystack, query) => searchable(query).split(' ').filter(Boolean).every((w) => haystack.includes(w));
+
+  const SELECT_FILTER_MIN = 8;
+  function makeSelect(options, currentVal, onChange, opts = {}) {
     let val = currentVal;
+    const filterable = opts.searchable !== undefined ? opts.searchable : options.length > SELECT_FILTER_MIN;
     const wrap = el('div', 'cselect');
     const trigger = el('button', 'cselect-trigger');
     trigger.type = 'button';
@@ -2668,23 +3129,19 @@
       clear(valWrap);
       const cur = options.find((o) => o.value === val) || options[0];
       if (!cur) return;
-      if (cur.agentId) {
-        valWrap.appendChild(makeAgentAvatar(cur.agentId, { size: 18 }));
-      } else if (cur.color) {
-        const dot = el('span', 'cselect-dot');
-        dot.style.background = cur.color;
-        dot.style.boxShadow = `0 0 8px ${cur.color}`;
-        valWrap.appendChild(dot);
-      }
-      valWrap.appendChild(el('span', '', cur.label)); // the sub-label only matters while choosing
+      const lead = makeOptionLead(cur);
+      if (lead) valWrap.appendChild(lead);
+      valWrap.appendChild(el('span', 'cselect-val-text', cur.label)); // the sub-label only matters while choosing
     };
     renderTrigger();
 
     let menu = null;
-    let focusIdx = Math.max(0, options.findIndex((o) => o.value === val));
+    let list = null;
+    let shown = options;
+    let focusIdx = 0;
 
     const close = () => {
-      if (menu) { menu.remove(); menu = null; }
+      if (menu) { menu.remove(); menu = null; list = null; }
       wrap.classList.remove('open');
       trigger.setAttribute('aria-expanded', 'false');
       if (activeDropdownCloser === close) activeDropdownCloser = null;
@@ -2698,83 +3155,214 @@
       trigger.focus();
     };
 
-    const open = () => {
+    const setFocus = (idx, scroll) => {
+      focusIdx = idx;
+      [...list.children].forEach((b, i) => b.classList.toggle('focused', i === idx));
+      if (scroll && shown[idx]) list.children[idx].scrollIntoView({ block: 'nearest' });
+    };
+
+    const renderList = (query) => {
+      shown = query ? options.filter((o) => matchesWords(searchable(`${o.label} ${o.sub || ''}`), query)) : options;
+      clear(list);
+      shown.forEach((opt, idx) => {
+        const btn = makeOptionRow(opt, opt.value === val);
+        btn.addEventListener('mousemove', () => { if (focusIdx !== idx) setFocus(idx); });
+        btn.addEventListener('click', () => choose(opt.value));
+        list.appendChild(btn);
+      });
+      if (!shown.length) { list.appendChild(el('div', 'cselect-none', 'No match.')); return; }
+      setFocus(query ? 0 : Math.max(0, shown.findIndex((o) => o.value === val)), true);
+    };
+
+    const onKey = (e) => {
+      const typing = e.currentTarget !== trigger;
+      if (e.isComposing) return;
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (!menu) { open(); return; }
+        if (shown.length) setFocus((focusIdx + (e.key === 'ArrowDown' ? 1 : -1) + shown.length) % shown.length, true);
+      } else if (e.key === 'Enter' || (e.key === ' ' && !typing)) {
+        e.preventDefault();
+        if (!menu) open();
+        else if (shown[focusIdx]) choose(shown[focusIdx].value);
+      } else if (e.key === 'Escape' && menu) {
+        e.preventDefault();
+        e.stopPropagation();
+        close();
+        trigger.focus();
+      } else if (e.key === 'Tab' && menu) {
+        close();
+        trigger.focus(); // Tab then continues from the control, not from the removed menu
+      }
+    };
+
+    function open() {
       if (menu) { close(); return; }
       closeActiveDropdown();
       trigger.focus(); // WebKit does not focus buttons on click, and the arrow keys need it
       wrap.classList.add('open');
       trigger.setAttribute('aria-expanded', 'true');
-      focusIdx = Math.max(0, options.findIndex((o) => o.value === val));
 
       menu = el('div', 'cselect-menu');
-      menu.setAttribute('role', 'listbox');
-      const r = trigger.getBoundingClientRect();
-      menu.style.minWidth = `${Math.max(150, Math.round(r.width))}px`;
-
-      const optEls = options.map((opt, idx) => {
-        const btn = el('button', 'cselect-opt' + (opt.value === val ? ' active' : '') + (idx === focusIdx ? ' focused' : ''));
-        btn.type = 'button';
-        btn.tabIndex = -1;
-        btn.setAttribute('role', 'option');
-        btn.setAttribute('aria-selected', String(opt.value === val));
-        const left = el('span', 'cselect-opt-left');
-        if (opt.agentId) {
-          left.appendChild(makeAgentAvatar(opt.agentId, { size: 18 }));
-        } else if (opt.color) {
-          const dot = el('span', 'cselect-dot');
-          dot.style.background = opt.color;
-          dot.style.boxShadow = `0 0 8px ${opt.color}`;
-          left.appendChild(dot);
-        }
-        left.appendChild(el('span', '', opt.label));
-        if (opt.sub) left.appendChild(el('span', 'cselect-sub', opt.sub));
-        const chk = el('span', 'cselect-check', '▪');
-        btn.append(left, chk);
-        btn.addEventListener('mouseenter', () => {
-          focusIdx = idx;
-          optEls.forEach((b, i) => b.classList.toggle('focused', i === focusIdx));
-        });
-        btn.addEventListener('click', (e) => { e.stopPropagation(); choose(opt.value); });
-        menu.appendChild(btn);
-        return btn;
-      });
-      document.body.appendChild(menu);
-      const { offsetWidth: mw, offsetHeight: mh } = menu;
-      const leftPx = r.left + mw + 8 > window.innerWidth ? r.right - mw : r.left; // flush with either trigger edge
-      menu.style.left = `${Math.max(8, Math.round(leftPx))}px`;
-      const openUp = r.bottom + mh + 11 > window.innerHeight && r.top > mh + 11;
-      menu.style.top = `${Math.round(openUp ? r.top - mh - 3 : r.bottom + 3)}px`;
-      optEls[focusIdx].scrollIntoView({ block: 'nearest' });
+      list = el('div', 'cselect-list');
+      list.setAttribute('role', 'listbox');
+      let filter = null;
+      if (filterable) {
+        filter = el('input', 'cselect-filter');
+        filter.type = 'text';
+        filter.placeholder = 'Filter…';
+        filter.autocomplete = 'off';
+        filter.spellcheck = false;
+        filter.setAttribute('aria-label', 'Filter options');
+        filter.addEventListener('input', () => renderList(filter.value.trim()));
+        filter.addEventListener('keydown', onKey);
+        menu.appendChild(filter);
+      }
+      menu.appendChild(list);
+      renderList('');
+      placeMenu(menu, trigger);
+      setFocus(focusIdx, true);
+      if (filter) filter.focus({ preventScroll: true });
       activeDropdownCloser = close;
-    };
+    }
 
     trigger.addEventListener('click', (e) => { e.stopPropagation(); open(); });
-    trigger.addEventListener('keydown', (e) => {
+    trigger.addEventListener('keydown', onKey);
+
+    return wrap;
+  }
+
+  // Pill list with a portaled suggestion menu. `suggestions` is a list of strings.
+  // Enter or Tab commits the highlighted row; free text is always offered as its own row.
+  function makeTagAutocomplete(values, suggestions, placeholder, onChange) {
+    const items = [...values];
+    const has = (v) => items.some((x) => x.toLowerCase() === v.toLowerCase());
+    const wrap = el('div', 'tag-combo');
+    const inp = el('input', 'tag-combo-input');
+    inp.type = 'text';
+    inp.autocomplete = 'off';
+    inp.spellcheck = false;
+    inp.setAttribute('role', 'combobox');
+    inp.setAttribute('aria-expanded', 'false');
+    wrap.appendChild(inp);
+
+    let menu = null;
+    let rows = [];
+    let idx = -1;
+
+    const close = () => {
+      if (menu) { menu.remove(); menu = null; }
+      rows = [];
+      idx = -1;
+      inp.setAttribute('aria-expanded', 'false');
+      if (activeDropdownCloser === close) activeDropdownCloser = null;
+    };
+
+    const renderPills = () => {
+      wrap.querySelectorAll('.tag-pill').forEach((n) => n.remove());
+      items.forEach((v) => {
+        const pill = el('span', 'tag-pill');
+        const x = el('button', 'tag-pill-x', '×');
+        x.type = 'button';
+        x.setAttribute('aria-label', `Remove ${v}`);
+        x.addEventListener('click', () => { close(); items.splice(items.indexOf(v), 1); changed(); });
+        pill.append(el('span', '', v), x);
+        wrap.insertBefore(pill, inp);
+      });
+      inp.placeholder = items.length ? '' : placeholder;
+    };
+
+    function changed() {
+      renderPills();
+      onChange([...items]);
+      renderSettingsDiff();
+      inp.focus({ preventScroll: true });
+    }
+
+    const commit = (text) => {
+      const fresh = text.split(',').map((t) => t.trim()).filter((t) => t && !has(t)); // a pasted list still works
+      inp.value = '';
+      close();
+      if (fresh.length) { items.push(...fresh); changed(); }
+    };
+
+    const setIdx = (next) => {
+      idx = next;
+      rows.forEach((row, i) => row.node.classList.toggle('focused', i === idx));
+      if (rows[idx]) rows[idx].node.scrollIntoView({ block: 'nearest' });
+    };
+
+    const open = () => {
+      const typed = inp.value.trim();
+      const q = typed.toLowerCase();
+      const pool = suggestions
+        .filter((sg) => !has(sg) && matchesWords(searchable(sg), q))
+        .sort((a, b) => Number(b.toLowerCase().startsWith(q)) - Number(a.toLowerCase().startsWith(q)));
+      const choices = pool.map((sg) => ({ label: sg, value: sg }));
+      if (typed && !has(typed) && !choices.some((c) => c.value.toLowerCase() === q)) {
+        choices.push({ label: `+ ${typed}`, sub: 'NEW', value: typed });
+      }
+      if (activeDropdownCloser !== close) closeActiveDropdown();
+      close();
+      if (!choices.length) return;
+      menu = el('div', 'cselect-menu');
+      const list = el('div', 'cselect-list');
+      list.setAttribute('role', 'listbox');
+      rows = choices.map((c, i) => {
+        const node = makeOptionRow(c, false);
+        node.addEventListener('mousemove', () => { if (idx !== i) setIdx(i); });
+        node.addEventListener('click', () => commit(c.value));
+        list.appendChild(node);
+        return { node, value: c.value };
+      });
+      menu.appendChild(list);
+      menu.addEventListener('mousedown', (e) => e.preventDefault()); // keep the caret in the input
+      placeMenu(menu, wrap);
+      inp.setAttribute('aria-expanded', 'true');
+      activeDropdownCloser = close;
+      setIdx(typed ? 0 : -1);
+    };
+
+    inp.addEventListener('input', open);
+    wrap.addEventListener('click', (e) => {
+      if (e.target !== wrap && e.target !== inp) return;
+      inp.focus({ preventScroll: true }); // a scroll would close the menu again
+      if (!menu) open();
+    });
+    inp.addEventListener('blur', close);
+    inp.addEventListener('keydown', (e) => {
+      if (e.isComposing) return;
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
-        if (!menu) { open(); return; }
-        focusIdx = (focusIdx + (e.key === 'ArrowDown' ? 1 : -1) + options.length) % options.length;
-        Array.from(menu.children).forEach((b, i) => b.classList.toggle('focused', i === focusIdx));
-        if (menu.children[focusIdx]) menu.children[focusIdx].scrollIntoView({ block: 'nearest' });
-      } else if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
         if (!menu) open();
-        else if (options[focusIdx]) choose(options[focusIdx].value);
+        if (!rows.length) return;
+        const step = e.key === 'ArrowDown' ? 1 : -1;
+        setIdx(idx < 0 ? (step > 0 ? 0 : rows.length - 1) : (idx + step + rows.length) % rows.length);
+      } else if (e.key === 'Enter' || e.key === 'Tab') {
+        const picked = rows[idx] ? rows[idx].value : inp.value.trim();
+        if (!picked) return; // an empty input never traps Tab
+        e.preventDefault();
+        commit(picked);
+      } else if (e.key === 'Backspace' && !inp.value && items.length) {
+        e.preventDefault();
+        close();
+        items.pop();
+        changed();
       } else if (e.key === 'Escape' && menu) {
         e.preventDefault();
         e.stopPropagation();
         close();
-      } else if (e.key === 'Tab' && menu) {
-        close();
       }
     });
 
+    renderPills();
     return wrap;
   }
 
   // The menu is fixed to the viewport, so it would drift off its trigger if the pane scrolled.
   document.addEventListener('scroll', (e) => {
-    if (!(e.target instanceof Element && e.target.classList.contains('cselect-menu'))) closeActiveDropdown();
+    // Text fields scroll themselves while typing; that moves nothing the menu is anchored to
+    if (!(e.target instanceof Element && e.target.closest('.cselect-menu, input'))) closeActiveDropdown();
   }, true);
 
   function mountStatusFilterSelect() {
@@ -2793,7 +3381,7 @@
         { value: 'closed', label: 'CLOSED', color: epistemicColor('closed') },
       ],
       state.selectedEpistemicStatus,
-      (nextVal) => { state.selectedEpistemicStatus = nextVal; loadFeed(); }
+      (nextVal) => { state.selectedEpistemicStatus = nextVal; state.pinnedItem = null; loadFeed(); }
     ));
   }
 
@@ -2837,6 +3425,7 @@
     if (state.overview && Array.isArray(state.overview.lineages)) {
       state.overview.lineages.forEach((l) => pushAgent(l.agent_id));
     }
+    Object.keys(state.agentIdentities).forEach(pushAgent);
     ['neon', 'opus', 'mythos', 'grok', 'savant', 'astra', 'default'].forEach(pushAgent);
     mount.appendChild(makeSelect(opts, state.wizardAgent, (nextVal) => {
       state.wizardAgent = nextVal;
@@ -2923,6 +3512,23 @@
     return row;
   }
 
+  const COMMON_ZONES = [
+    'Africa/Cairo', 'Africa/Johannesburg', 'Africa/Lagos', 'America/Anchorage', 'America/Chicago', 'America/Denver',
+    'America/Halifax', 'America/Los_Angeles', 'America/Mexico_City', 'America/New_York', 'America/Phoenix',
+    'America/Sao_Paulo', 'America/Toronto', 'America/Vancouver', 'Asia/Dubai', 'Asia/Hong_Kong', 'Asia/Jakarta',
+    'Asia/Kolkata', 'Asia/Seoul', 'Asia/Shanghai', 'Asia/Singapore', 'Asia/Tokyo', 'Australia/Perth',
+    'Australia/Sydney', 'Europe/Amsterdam', 'Europe/Berlin', 'Europe/Istanbul', 'Europe/London', 'Europe/Madrid',
+    'Europe/Moscow', 'Europe/Paris', 'Europe/Rome', 'Europe/Stockholm', 'Pacific/Auckland', 'Pacific/Honolulu',
+  ];
+
+  function timezoneOptions(current) {
+    const system = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+    let zones = COMMON_ZONES;
+    try { zones = Intl.supportedValuesOf('timeZone'); } catch (_) { /* older WebKit */ }
+    const rest = [...new Set([current, 'UTC', ...zones])].filter((z) => z && z !== system);
+    return [{ value: system, label: system, sub: 'SYSTEM' }, ...rest.map((z) => ({ value: z, label: z }))];
+  }
+
   function renderSettingsPanel() {
     closeActiveDropdown();
     const d = state.configDraft;
@@ -2947,9 +3553,11 @@
       defAg.addEventListener('input', (e) => { d.default_agent_id = e.target.value; renderSettingsDiff(); });
       g1.appendChild(makeRow('Default Lineage (`defaults.agent_id`)', 'Fallback identity when KIROKU_AGENT_ID is unset.', defAg));
 
-      const tz = el('input', 'tact-input'); tz.value = d.timezone;
-      tz.addEventListener('input', (e) => { d.timezone = e.target.value; renderSettingsDiff(); });
-      g1.appendChild(makeRow('Local Timezone (`defaults.timezone`)', 'IANA timezone for local_date bucketing & daily chapters.', tz));
+      g1.appendChild(makeRow(
+        'Local Timezone (`defaults.timezone`)',
+        'IANA timezone for local_date bucketing & daily chapters.',
+        makeSelect(timezoneOptions(d.timezone), d.timezone, (v) => { d.timezone = v; renderSettingsDiff(); }, { searchable: true })
+      ));
 
       g1.appendChild(makeRow(
         'Boot Brief Byte Budget',
@@ -3026,6 +3634,31 @@
     }
   }
 
+  const SLEEP_AGENT_FIELDS = [
+    ['harness', (sa) => sa.harness || null],
+    ['model', (sa) => (sa.model && sa.model !== 'default' ? sa.model : null)],
+    ['profile', (sa) => sa.profile || null],
+    ['tool_policy', (sa) => sa.tool_policy || 'kiroku_only'],
+    ['dream_on_idle', (sa) => !!sa.dream_on_idle],
+    ['allow_web', (sa) => !!sa.allow_web],
+    ['allow_unrestricted_tools', (sa) => !!sa.allow_unrestricted_tools],
+    ['single_pass', (sa) => !!sa.single_pass],
+    ['workdir', (sa) => sa.workdir || null],
+    ['agenda', (sa) => sa.agenda || null],
+  ];
+
+  // Keyed by agent_id; a config that lists one id twice keeps both, the second as "id (2)".
+  function sleepAgentsById(list) {
+    const map = new Map();
+    (list || []).forEach((sa) => {
+      const id = (sa.agent_id || '').toLowerCase();
+      let key = id;
+      for (let n = 2; map.has(key); n++) key = `${id} (${n})`;
+      map.set(key, sa);
+    });
+    return map;
+  }
+
   function computeConfigDiffs() {
     const orig = state.configOriginal, d = state.configDraft;
     if (!orig || !d) return [];
@@ -3060,18 +3693,14 @@
       ['[rigor] eureka_wake_sleep', orig.rigor_eureka_wake_sleep, d.rigor_eureka_wake_sleep],
       ['[rigor] entropy_min_samples', orig.rigor_entropy_min_samples, d.rigor_entropy_min_samples],
     ];
-    (d.sleep_agents || []).forEach((sa, idx) => {
-      const oa = (orig.sleep_agents || [])[idx];
-      if (!oa) return;
-      const pfx = `[sleep.agents.${sa.agent_id}]`;
-      fields.push([`${pfx} tool_policy`, oa.tool_policy, sa.tool_policy]);
-      fields.push([`${pfx} dream_on_idle`, !!oa.dream_on_idle, !!sa.dream_on_idle]);
-      fields.push([`${pfx} allow_web`, !!oa.allow_web, !!sa.allow_web]);
-      fields.push([`${pfx} allow_unrestricted_tools`, !!oa.allow_unrestricted_tools, !!sa.allow_unrestricted_tools]);
-      fields.push([`${pfx} single_pass`, !!oa.single_pass, !!sa.single_pass]);
-      fields.push([`${pfx} workdir`, oa.workdir || null, sa.workdir || null]);
-      fields.push([`${pfx} agenda`, oa.agenda || null, sa.agenda || null]);
+    const before = sleepAgentsById(orig.sleep_agents), after = sleepAgentsById(d.sleep_agents);
+    after.forEach((sa, key) => {
+      const oa = before.get(key);
+      const pfx = `[sleep.agents.${key}]`;
+      if (!oa) { fields.push([`${pfx} +`, null, sa]); return; }
+      SLEEP_AGENT_FIELDS.forEach(([name, read]) => fields.push([`${pfx} ${name}`, read(oa), read(sa)]));
     });
+    before.forEach((oa, key) => { if (!after.has(key)) fields.push([`[sleep.agents.${key}] -`, oa, null]); });
     return fields.filter(([, a, b]) => JSON.stringify(a) !== JSON.stringify(b));
   }
 
@@ -3107,6 +3736,19 @@
     if (!diffs.length) { host.appendChild(el('div', 'diff-ctx', baseline)); return; }
     host.appendChild(el('div', 'diff-ctx', `${diffs.length} staged, not saved. Desktop cannot write config.toml yet.`));
     groupConfigDiffs(diffs).forEach(({ head, agent, rows }) => {
+      const whole = rows.find(([k]) => k === '+' || k === '-');
+      if (whole) {
+        const [sign, a, b] = whole;
+        const cls = sign === '+' ? 'diff-add' : 'diff-del';
+        const sa = b || a;
+        host.appendChild(el('div', `diff-sec ${cls}`, `${sign} ${head} ${agent}`));
+        host.appendChild(el('div', cls, `${sign} agent_id = ${JSON.stringify(sa.agent_id)}`));
+        SLEEP_AGENT_FIELDS.forEach(([name, read]) => {
+          const v = read(sa);
+          if (v) host.appendChild(el('div', cls, `${sign} ${name} = ${JSON.stringify(v)}`));
+        });
+        return;
+      }
       host.appendChild(el('div', 'diff-sec', agent ? `${head}  # ${agent}` : head));
       rows.forEach(([k, a, b]) => {
         if (a !== null) host.appendChild(el('div', 'diff-del', `- ${k} = ${JSON.stringify(a)}`));
@@ -3154,7 +3796,7 @@
       { label: 'Dreaming · Sleep, Permissions & Rigor', hint: '4', run: () => switchView('dreaming') },
       { label: 'Ops · Seal Heads & MCP Wiring', hint: '5', run: () => switchView('ops') },
       { label: 'Settings · config.toml', hint: '6', run: () => switchView('settings') },
-      { label: 'Search Chronicle', hint: '/', run: () => { switchView('chronicle'); focusSearch(); } },
+      { label: 'Search Everything', hint: '/', run: () => openSpotlight() },
       { label: 'Show Episodes', hint: 'FEED', run: () => { switchView('chronicle'); setFeedMode('episodes'); } },
       { label: 'Show Raw Transcripts', hint: 'FEED', run: () => { switchView('chronicle'); setFeedMode('raw'); } },
       { label: `Switch to ${state.theme === 'dark' ? 'Archival Paper Light' : 'Gunmetal Dark'} Theme`, hint: 'THEME', run: toggleTheme },
@@ -3177,6 +3819,7 @@
   const cmdkOpen = () => !$('cmdk-backdrop').classList.contains('hidden');
 
   function openCmdk() {
+    closeSpotlight();
     closeActiveDropdown();
     $('tray-popover').classList.add('hidden');
     cmdkReturnFocus = document.activeElement;
@@ -3216,7 +3859,277 @@
     host.scrollTop = 0;
   }
 
-  function focusSearch() { $('search-input').focus(); $('search-input').select(); }
+  // ---- SPOTLIGHT: ONE SEARCH ACROSS EVERY TIER ----
+  const SPOT_KINDS = [
+    [null, 'ALL', null], ['episode', 'EPISODES', 'EPISODE'], ['chapter', 'CHAPTERS', 'CHAPTER'],
+    ['fact', 'FACTS', 'FACT'], ['core', 'CORE', 'CORE'], ['raw', 'RAW', 'RAW'],
+  ];
+  const SPOT_LIMIT = 60;
+  const spot = { kind: null, hits: [], counts: null, rows: [], idx: 0, seq: 0, timer: null, ranQuery: '', returnFocus: null };
+  const spotOpen = () => !$('spotlight-backdrop').classList.contains('hidden');
+  const spotQuery = () => $('spotlight-input').value.trim();
+
+  function openSpotlight(text) {
+    const inp = $('spotlight-input');
+    if (!spotOpen()) {
+      closeActiveDropdown();
+      closeCmdk();
+      $('tray-popover').classList.add('hidden');
+      const from = document.activeElement;
+      spot.returnFocus = from && from !== $('search-input') ? from : null;
+      $('spotlight-backdrop').classList.remove('hidden');
+    }
+    if (text !== undefined) inp.value = text;
+    inp.focus();
+    if (text === undefined) inp.select();
+    onSpotInput();
+  }
+
+  function closeSpotlight(restoreFocus = true) {
+    if (!spotOpen()) return;
+    clearTimeout(spot.timer);
+    spot.seq++; // whatever is in flight no longer has anywhere to land
+    $('spotlight-backdrop').classList.add('hidden');
+    $('spotlight-input').blur();
+    if (restoreFocus && spot.returnFocus && spot.returnFocus.isConnected && spot.returnFocus !== document.body) spot.returnFocus.focus();
+  }
+
+  function onSpotInput() {
+    $('search-input').value = $('spotlight-input').value;
+    $('btn-spotlight-clear').classList.toggle('hidden', !$('spotlight-input').value);
+    clearTimeout(spot.timer);
+    spot.seq++; // typing invalidates the running search right away, not after the debounce
+    if (!spotQuery()) {
+      Object.assign(spot, { hits: [], counts: null, ranQuery: '' });
+      renderSpotKinds();
+      renderSpotHits();
+      return;
+    }
+    spot.timer = setTimeout(runSpotSearch, 90);
+  }
+
+  async function runSpotSearch() {
+    clearTimeout(spot.timer);
+    const seq = ++spot.seq;
+    const query = spotQuery();
+    if (!query) return;
+    try {
+      const res = await invoke('spotlight_search', { query, kind: spot.kind, limit: SPOT_LIMIT });
+      if (seq !== spot.seq) return;
+      Object.assign(spot, { hits: res.hits || [], counts: res.counts || {}, ranQuery: query });
+      renderSpotKinds();
+      renderSpotHits();
+    } catch (err) {
+      if (seq !== spot.seq) return;
+      Object.assign(spot, { hits: [], counts: null, ranQuery: query });
+      renderSpotKinds();
+      renderSpotHits(`Search failed: ${errText(err)}`);
+    }
+  }
+
+  const spotCount = (kind) => (kind
+    ? Number(spot.counts[kind] || 0)
+    : SPOT_KINDS.reduce((n, [k]) => n + (k ? Number(spot.counts[k] || 0) : 0), 0));
+
+  function renderSpotKinds() {
+    const host = $('spotlight-kinds');
+    clear(host);
+    SPOT_KINDS.forEach(([kind, label]) => {
+      const on = spot.kind === kind;
+      const btn = el('button', 'spot-kind' + (on ? ' active' : ''), label);
+      btn.type = 'button';
+      btn.tabIndex = -1;
+      btn.setAttribute('aria-pressed', String(on));
+      if (spot.counts) {
+        btn.appendChild(el('span', 'spot-kind-n', `(${fmtNum(spotCount(kind))})`));
+        if (!spotCount(kind)) btn.classList.add('zero');
+      }
+      btn.addEventListener('mousedown', (e) => e.preventDefault()); // the caret stays in the search field
+      btn.addEventListener('click', () => setSpotKind(kind));
+      host.appendChild(btn);
+    });
+  }
+
+  function setSpotKind(kind) {
+    spot.kind = kind;
+    renderSpotKinds();
+    runSpotSearch();
+  }
+
+  // The store matches every whitespace-separated word literally, so mark exactly those.
+  function spotTerms(query) {
+    const words = query.split(/\s+/).map((w) => w.replace(/^["“”]+|["“”]+$/g, '') || w).filter(Boolean);
+    return [...new Set(words.map((w) => w.toLowerCase()))].sort((a, b) => b.length - a.length);
+  }
+  const termRegex = (terms) => (terms.length
+    ? new RegExp(`(${terms.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})`, 'giu')
+    : null);
+
+  function appendHighlighted(host, text, re) {
+    if (!re) { host.appendChild(document.createTextNode(text)); return host; }
+    text.split(re).forEach((part, i) => { // split with one capture group alternates plain, match, plain…
+      if (part) host.appendChild(i % 2 ? el('mark', 'hl', part) : document.createTextNode(part));
+    });
+    return host;
+  }
+
+  function renderSpotHits(fault) {
+    const host = $('spotlight-list');
+    clear(host);
+    spot.rows = [];
+    $('spotlight-input').removeAttribute('aria-activedescendant');
+    const total = spot.counts ? spotCount(spot.kind) : 0;
+    $('spotlight-total').textContent = spot.hits.length && total > spot.hits.length ? `TOP ${spot.hits.length} OF ${fmtNum(total)}` : '';
+    if (fault || !spot.hits.length) {
+      const idle = 'Searches episodes, chapters, facts, core memory and raw turns.';
+      const box = el('div', 'spot-empty' + (fault ? ' fault' : ''), fault || (spot.ranQuery ? `Nothing matches “${spot.ranQuery}”.` : idle));
+      host.appendChild(box);
+      return;
+    }
+    const re = termRegex(spotTerms(spot.ranQuery));
+    spot.rows = spot.hits.map((hit, i) => {
+      const row = el('div', 'spot-hit');
+      row.id = `spot-hit-${i}`;
+      row.setAttribute('role', 'option');
+      const pill = el('span', `spot-pill kind-${hit.kind}`, (SPOT_KINDS.find(([k]) => k === hit.kind) || [])[2] || String(hit.kind).toUpperCase());
+      const main = el('div', 'spot-main');
+      main.appendChild(appendHighlighted(el('div', 'spot-title'), hit.title || hit.id, re));
+      if (hit.excerpt) main.appendChild(appendHighlighted(el('div', 'spot-excerpt'), hit.excerpt, re));
+      const foot = el('div', 'ep-meta');
+      const who = el('span', 'spot-agent', hit.author_agent);
+      who.style.color = colorFor(hit.author_agent);
+      foot.appendChild(who);
+      if (hit.occurred_at || hit.date) foot.appendChild(stampEl(hit.occurred_at || hit.date, 'full', ''));
+      if (hit.meta && hit.meta !== hit.author_agent) foot.appendChild(el('span', 'spot-extra', hit.meta));
+      main.appendChild(foot);
+      row.append(pill, makeAgentAvatar(hit.author_agent, { size: 26 }), main);
+      row.addEventListener('mousemove', () => { if (spot.idx !== i) highlightSpot(i); });
+      row.addEventListener('mousedown', (e) => e.preventDefault());
+      row.addEventListener('click', () => openSpotHit(hit));
+      host.appendChild(row);
+      return row;
+    });
+    host.scrollTop = 0;
+    highlightSpot(0);
+  }
+
+  function highlightSpot(idx, scroll) {
+    spot.idx = idx;
+    spot.rows.forEach((row, i) => { row.classList.toggle('active', i === idx); row.setAttribute('aria-selected', String(i === idx)); });
+    if (!spot.rows[idx]) return;
+    $('spotlight-input').setAttribute('aria-activedescendant', spot.rows[idx].id);
+    if (scroll) spot.rows[idx].scrollIntoView({ block: 'nearest' });
+  }
+
+  // ---- OPENING A SEARCH HIT IN ITS HOME VIEW ----
+  let openSeq = 0;
+  async function openSpotHit(hit) {
+    const seq = ++openSeq;
+    const live = () => seq === openSeq; // opening another hit supersedes this one
+    closeSpotlight(false);
+    try {
+      if (hit.kind === 'fact') await openFactHit(hit, live);
+      else if (hit.kind === 'core') await openCoreHit(hit, live);
+      else await openReaderHit(hit, live);
+    } catch (err) {
+      if (live()) reportFault('COULD NOT OPEN HIT')(err);
+    }
+  }
+
+  async function openReaderHit(hit, live) {
+    const load = { episode: findEpisode, chapter: findChapter, raw: findRawTurn }[hit.kind];
+    if (!load) throw new Error(`unknown result kind ${hit.kind}`);
+    const item = await load(hit);
+    if (!live()) return;
+    switchView('chronicle');
+    if (state.selectedAuthor && state.selectedAuthor !== item.author_agent) setAuthorFilter(null);
+    if (state.selectedEpistemicStatus !== 'all') { state.selectedEpistemicStatus = 'all'; mountStatusFilterSelect(); }
+    const mode = hit.kind === 'raw' ? 'raw' : 'episodes';
+    if (state.feedMode !== mode) setFeedMode(mode);
+    state.pinnedItem = { mode, item };
+    if (mode === 'raw') state.selectedRaw = item; else state.selectedEpisode = item;
+    await loadFeed();
+    const row = [...$('episode-list').children].find((n) => n.dataset.id === item.id);
+    if (row && live()) { row.scrollIntoView({ block: 'nearest' }); row.focus({ preventScroll: true }); }
+  }
+
+  // No command fetches one episode by id, but the id is part of what list_episodes searches.
+  async function findEpisode(hit) {
+    const known = state.episodes.find((e) => e.id === hit.id);
+    if (known) return known;
+    for (const query of [hit.id, hit.title]) {
+      const rows = await invoke('list_episodes', { query, author: hit.author_agent, category: null, epistemicStatus: null, limit: 250 });
+      const found = rows.find((e) => e.id === hit.id);
+      if (found) return found;
+    }
+    throw new Error(`episode ${hit.id} is not readable`);
+  }
+
+  async function findChapter(hit) {
+    const ch = await invoke('get_chapter_detail', { id: hit.id });
+    return { ...ch, tags: Array.isArray(ch.tags) ? ch.tags : [], isChapter: true };
+  }
+
+  // Threads repeat titles, but the excerpt is a literal slice of the turn, which singles it out.
+  async function findRawTurn(hit) {
+    const known = state.rawTurns.find((rt) => rt.id === hit.id);
+    if (known) return known;
+    const slice = (hit.excerpt || '').replace(/^…\S*\s/, '').replace(/\s\S*…$/, '');
+    for (const query of [slice, hit.title].filter(Boolean)) {
+      const rows = await invoke('list_raw_turns', { query, limit: 150 });
+      const found = rows.find((rt) => rt.id === hit.id);
+      if (found) return found;
+    }
+    // Still not in reach: the hit plus its id (`conversation:step`) is enough for the reader
+    const cut = hit.id.lastIndexOf(':');
+    return {
+      id: hit.id,
+      conversation_id: cut > 0 ? hit.id.slice(0, cut) : hit.id,
+      step_index: cut > 0 ? hit.id.slice(cut + 1) : '—',
+      role: '',
+      local_date: hit.date,
+      occurred_at: hit.occurred_at,
+      thread_title: hit.title,
+      workspace: hit.meta,
+      author_agent: hit.author_agent,
+      model_name: '',
+      thread_kind: '',
+      snippet: hit.excerpt || '',
+      char_count: 0,
+    };
+  }
+
+  async function openFactHit(hit, live) {
+    switchView('memory', { load: false });
+    state.pinnedFact = null;
+    await loadMemoryAndFacts();
+    if (!live()) return;
+    if (!state.includeRetiredFacts && !state.facts.some((f) => f.id === hit.id)) {
+      state.includeRetiredFacts = true;
+      mountRetiredToggle();
+      await loadFacts();
+      if (!live()) return;
+    }
+    if (!state.facts.some((f) => f.id === hit.id)) { state.pinnedFact = hit; renderFacts(); }
+    const card = [...$('fact-list').children].find((n) => n.dataset.id === hit.id);
+    if (card) flashNode(card);
+  }
+
+  async function openCoreHit(hit, live) {
+    switchView('memory', { load: false });
+    await loadMemoryAndFacts();
+    if (!live()) return;
+    const section = state.coreSections.find((s) => `${s.scope}:${s.section}` === hit.id);
+    if (!section) throw new Error(`core section ${hit.id} is no longer present`);
+    state.scopeFilter = '';
+    state.selectedScope = section.scope;
+    renderCoreTabs();
+    renderCoreSections();
+    const tab = [...$('core-scope-tabs').children].find((n) => n.dataset.scope === section.scope);
+    if (tab) tab.scrollIntoView({ block: 'nearest' });
+    const card = [...$('core-sections').children].find((n) => n.dataset.section === section.section);
+    if (card) flashNode(card);
+  }
 
   function applyTheme(theme) {
     state.theme = theme;
@@ -3237,7 +4150,7 @@
     renderSparkline((state.ops && state.ops.activity_30d) || []);
     renderFeed();
     if (state.coreSections.length) {
-      renderCoreTabs([...new Set(state.coreSections.map((s) => s.scope))]);
+      renderCoreTabs();
       renderCoreSections();
     }
     if (state.facts.length) renderFacts();
@@ -3254,6 +4167,7 @@
 
   function setFeedMode(mode) {
     state.feedMode = mode;
+    state.pinnedItem = null;
     [['subtab-episodes', 'episodes'], ['subtab-raw', 'raw']].forEach(([id, m]) => {
       $(id).classList.toggle('active', mode === m);
       $(id).setAttribute('aria-pressed', String(mode === m));
@@ -3263,22 +4177,51 @@
   }
 
   // ---- WIRE EVENTS ----
-  let searchTimer = null;
-  $('search-input').addEventListener('input', (e) => {
-    state.searchQuery = e.target.value;
-    clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => { if (state.view !== 'chronicle') switchView('chronicle'); loadFeed(); }, 90);
-  });
+  // The top bar field is a doorway: typing or clicking continues in Spotlight with the same text.
+  $('search-input').addEventListener('input', (e) => { if (!e.isComposing) openSpotlight(e.target.value); });
+  $('search-input').addEventListener('compositionend', (e) => openSpotlight(e.target.value));
+  $('search-input').addEventListener('click', () => openSpotlight());
   $('search-input').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') { e.preventDefault(); e.target.blur(); } // hands over to j/k
-    else if (e.key === 'Escape' && e.target.value) {
-      e.stopPropagation();
-      e.target.value = '';
-      state.searchQuery = '';
-      clearTimeout(searchTimer);
-      loadFeed();
+    if (e.isComposing) return;
+    if (e.key === 'Enter' || e.key === 'ArrowDown') { e.preventDefault(); openSpotlight(); }
+  });
+  $('spotlight-input').addEventListener('input', onSpotInput);
+  $('spotlight-input').addEventListener('keydown', (e) => {
+    if (e.isComposing) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (spot.rows.length) highlightSpot((spot.idx + (e.key === 'ArrowDown' ? 1 : -1) + spot.rows.length) % spot.rows.length, true);
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      // Results on screen may belong to an earlier query while a newer one is pending
+      if (spot.ranQuery !== spotQuery()) runSpotSearch();
+      else if (spot.hits[spot.idx]) openSpotHit(spot.hits[spot.idx]);
+    } else if (e.key === 'Tab') { // the dialog is modal, so Tab walks its scopes
+      e.preventDefault();
+      const at = SPOT_KINDS.findIndex(([k]) => k === spot.kind);
+      setSpotKind(SPOT_KINDS[(at + (e.shiftKey ? -1 : 1) + SPOT_KINDS.length) % SPOT_KINDS.length][0]);
     }
   });
+  $('btn-spotlight-clear').addEventListener('click', () => { $('spotlight-input').value = ''; onSpotInput(); $('spotlight-input').focus(); });
+  $('spotlight-backdrop').addEventListener('click', (e) => { if (e.target === $('spotlight-backdrop')) closeSpotlight(); });
+
+  $('btn-lineage-more').addEventListener('click', () => {
+    state.lineagesExpanded = !state.lineagesExpanded;
+    renderLineageBars(state.overview.lineages);
+    $('lineage-bars').scrollTop = 0;
+  });
+  $('scope-filter-input').addEventListener('input', (e) => { state.scopeFilter = e.target.value; renderCoreTabs(); });
+  $('scope-filter-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      const first = $('core-scope-tabs').querySelector('.scope-tab');
+      if (first) { e.preventDefault(); selectScope(first.dataset.scope); }
+    } else if (e.key === 'Escape' && state.scopeFilter) {
+      e.stopPropagation();
+      state.scopeFilter = '';
+      renderCoreTabs();
+    }
+  });
+  $('btn-cfg-path').addEventListener('click', () => copyText(state.configOriginal.config_path, 'CONFIG PATH'));
   $('filter-status').addEventListener('click', () => setAuthorFilter(null));
 
   document.querySelectorAll('.nav-tab').forEach((btn) => btn.addEventListener('click', () => switchView(btn.dataset.view)));
@@ -3300,7 +4243,7 @@
     $('tray-popover').classList.toggle('hidden');
   });
   document.addEventListener('click', (e) => {
-    closeActiveDropdown();
+    if (!(e.target instanceof Element && e.target.closest('.cselect-menu, .tag-combo'))) closeActiveDropdown();
     const pop = $('tray-popover');
     if (!pop.classList.contains('hidden') && !pop.contains(e.target)) {
       pop.classList.add('hidden');
@@ -3351,18 +4294,24 @@
       if (cmdkOpen()) closeCmdk(); else openCmdk();
       return;
     }
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f') {
+      e.preventDefault();
+      openSpotlight();
+      return;
+    }
     if (e.metaKey || e.ctrlKey || e.altKey) return; // leave OS and WebKit shortcuts alone
     const inInput = document.activeElement && document.activeElement.tagName === 'INPUT';
-    if (e.key === '/' && !inInput) { e.preventDefault(); focusSearch(); return; }
+    if (e.key === '/' && !inInput) { e.preventDefault(); openSpotlight(); return; }
     if (e.key === 'Escape') { // peel one layer at a time
       const tray = $('tray-popover');
       if (activeDropdownCloser) closeActiveDropdown();
       else if (cmdkOpen()) closeCmdk();
+      else if (spotOpen()) closeSpotlight();
       else if (!tray.classList.contains('hidden')) tray.classList.add('hidden');
       else if (inInput) document.activeElement.blur();
       return;
     }
-    if (inInput) return;
+    if (inInput || cmdkOpen() || spotOpen()) return;
     const inFeed = $('episode-list').contains(document.activeElement);
     if (e.key === '1') switchView('chronicle');
     else if (e.key === '2') switchView('graph');
@@ -3398,6 +4347,7 @@
     wireGraphControls();
     mountRetiredToggle();
     requestAnimationFrame(tickAnimations);
+    renderSpotKinds();
     await refreshAll();
     state.bootElapsedMs = Math.round(performance.now() - state.t0);
   })();

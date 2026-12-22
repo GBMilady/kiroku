@@ -17,7 +17,7 @@
 
       <div class="search-wrap">
         <span class="search-icon">⌕</span>
-        <input id="search-input" type="text" placeholder="Search episodes, raw turns, tags..." aria-label="Search chronicle" autocomplete="off" spellcheck="false" />
+        <input id="search-input" type="text" placeholder="Search all memory…" aria-label="Search all memory" autocomplete="off" spellcheck="false" />
         <kbd class="kbd-hint">/</kbd>
       </div>
 
@@ -155,7 +155,10 @@
           <div class="pane pane-left">
             <div class="pane-head">
               <span class="pane-title">LINEAGE DISTRIBUTION</span>
-              <button class="filter-status" id="filter-status" type="button" disabled>ALL LINEAGES</button>
+              <div class="reader-actions">
+                <button class="filter-status hidden" id="filter-status" type="button" title="Clear lineage filter"></button>
+                <button class="mini-btn hidden" id="btn-lineage-more" type="button" aria-controls="lineage-bars"></button>
+              </div>
             </div>
             <div class="lineage-bars" id="lineage-bars"></div>
 
@@ -177,7 +180,7 @@
               <span class="pane-title" id="reader-kicker-title">EPISODE READER</span>
               <div class="reader-actions">
                 <button class="mini-btn" id="btn-open-graph" title="Inspect causal graph (g)">◈ GRAPH [G]</button>
-                <button class="mini-btn" id="btn-copy-id" title="Copy episode ID">COPY ID</button>
+                <button class="mini-btn" id="btn-copy-id" title="Copy ID">COPY ID</button>
               </div>
             </div>
             <div class="reader-body" id="reader-body">
@@ -239,6 +242,11 @@
             <div class="pane-head">
               <span class="pane-title">TIER 1 CORE MEMORY</span>
               <span class="mono-dim">VOICE-ISOLATED</span>
+            </div>
+            <div class="scope-filter hidden" id="scope-filter">
+              <span class="search-icon">⌕</span>
+              <input id="scope-filter-input" type="text" placeholder="Filter scopes…" aria-label="Filter scopes" autocomplete="off" spellcheck="false" />
+              <span class="mono-dim" id="scope-filter-count"></span>
             </div>
             <div class="scope-tabs" id="core-scope-tabs"></div>
             <div class="core-sections" id="core-sections"></div>
@@ -343,11 +351,10 @@
             <button class="set-nav-btn" data-sec="security">Security &amp; Integrity</button>
             <button class="set-nav-jump" id="btn-settings-to-dreaming">Sleep, Permissions &amp; Rigor ↗</button>
 
-            <div class="settings-nav-foot">
-              <div class="meta-k" id="cfg-source-label">CONFIG SOURCE</div>
-              <div class="mono-dim cfg-path-wrap" id="cfg-path-label">--</div>
-              <div class="cfg-badge-note">Secrets are redacted in Rust before reaching the UI.</div>
-            </div>
+            <button class="cfg-path-btn" id="btn-cfg-path" type="button" disabled>
+              <span class="cfg-path-text" id="cfg-path-label">—</span>
+              <span class="cfg-path-fault hidden" id="cfg-path-status"></span>
+            </button>
           </aside>
 
           <div class="settings-main" id="settings-main"></div>
@@ -406,6 +413,26 @@
         <kbd class="kbd-hint">ESC</kbd>
       </div>
       <div class="cmdk-list" id="cmdk-list" role="listbox"></div>
+    </div>
+  </div>
+
+  <!-- SPOTLIGHT: SEARCH ACROSS EVERY MEMORY TIER -->
+  <div class="modal-backdrop hidden" id="spotlight-backdrop">
+    <div class="spotlight-modal hud-frame" role="dialog" aria-modal="true" aria-label="Search all memory">
+      <div class="hud-corner tl"></div><div class="hud-corner tr"></div>
+      <div class="hud-corner bl"></div><div class="hud-corner br"></div>
+      <div class="cmdk-input-row">
+        <span class="search-icon">⌕</span>
+        <input id="spotlight-input" type="text" placeholder="Search all memory…" aria-label="Search all memory" role="combobox" aria-expanded="true" aria-controls="spotlight-list" autocomplete="off" spellcheck="false" />
+        <button class="mini-btn hidden" id="btn-spotlight-clear" type="button">CLEAR</button>
+        <kbd class="kbd-hint">ESC</kbd>
+      </div>
+      <div class="spot-kinds" id="spotlight-kinds" role="group" aria-label="Result type"></div>
+      <div class="spot-list" id="spotlight-list" role="listbox" aria-label="Results"></div>
+      <div class="spot-foot">
+        <span>↑↓ SELECT · ↵ OPEN · TAB SCOPE</span>
+        <span id="spotlight-total"></span>
+      </div>
     </div>
   </div>
 
