@@ -7,18 +7,24 @@ use kiroku_desktop_data::{
     FactRow, HubNode, InitRequest, InitResult, ItemEvidenceDetails, OpsSnapshot, OverviewStats,
     RawTurnRow, RedactedConfigSnapshot, RigorSnapshot, SetupStatusSnapshot, SpotlightResponse,
 };
-use tauri::State;
+use tauri::{Manager, State};
 
 struct AppState {
     store: DesktopStore,
 }
 
 #[tauri::command]
+fn show_main_window(window: tauri::WebviewWindow) {
+    let _ = window.show();
+    let _ = window.set_focus();
+}
+
+#[tauri::command(async)]
 fn get_overview(state: State<'_, AppState>) -> Result<OverviewStats, String> {
     state.store.overview().map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_episodes(
     state: State<'_, AppState>,
     query: Option<String>,
@@ -39,12 +45,12 @@ fn list_episodes(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_top_hubs(state: State<'_, AppState>) -> Result<Vec<HubNode>, String> {
     state.store.top_hubs(12).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_causal_graph(
     state: State<'_, AppState>,
     center_id: Option<String>,
@@ -55,17 +61,17 @@ fn get_causal_graph(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_full_graph(state: State<'_, AppState>) -> Result<CausalGraph, String> {
     state.store.full_constellation().map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_core_sections(state: State<'_, AppState>) -> Result<Vec<CoreSectionRow>, String> {
     state.store.list_core_sections().map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_facts(state: State<'_, AppState>, include_retired: bool) -> Result<Vec<FactRow>, String> {
     state
         .store
@@ -73,12 +79,12 @@ fn list_facts(state: State<'_, AppState>, include_retired: bool) -> Result<Vec<F
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_ops_snapshot(state: State<'_, AppState>) -> Result<OpsSnapshot, String> {
     state.store.ops_snapshot().map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_raw_turns(
     state: State<'_, AppState>,
     query: Option<String>,
@@ -90,7 +96,7 @@ fn list_raw_turns(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_raw_turn_content(state: State<'_, AppState>, id: String) -> Result<String, String> {
     state.store.raw_turn_content(&id).map_err(|e| e.to_string())
 }
@@ -109,12 +115,12 @@ fn spotlight_search(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_chapter_detail(state: State<'_, AppState>, id: String) -> Result<ChapterDetail, String> {
     state.store.chapter_detail(&id).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_config_redacted(state: State<'_, AppState>) -> Result<RedactedConfigSnapshot, String> {
     state
         .store
@@ -122,12 +128,12 @@ fn get_config_redacted(state: State<'_, AppState>) -> Result<RedactedConfigSnaps
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_rigor_snapshot(state: State<'_, AppState>) -> Result<RigorSnapshot, String> {
     state.store.rigor_snapshot().map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_item_evidence(
     state: State<'_, AppState>,
     item_type: String,
@@ -139,7 +145,7 @@ fn get_item_evidence(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_agent_identities(state: State<'_, AppState>) -> Result<Vec<AgentIdentity>, String> {
     state.store.agent_identities().map_err(|e| e.to_string())
 }
@@ -255,7 +261,21 @@ fn main() {
     let store = DesktopStore::open_default();
     tauri::Builder::default()
         .manage(AppState { store })
+        .setup(|app| {
+            // Safety fallback: never leave the main window hidden if frontend startup stalls.
+            if let Some(win) = app.get_webview_window("main") {
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(2500));
+                    if !win.is_visible().unwrap_or(true) {
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                    }
+                });
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
+            show_main_window,
             get_overview,
             list_episodes,
             get_top_hubs,

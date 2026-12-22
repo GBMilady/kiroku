@@ -6842,11 +6842,27 @@
     try { if (localStorage.getItem('kiroku.theme') === 'light') applyTheme('light'); } catch (_) { /* storage disabled */ }
     wireGraphControls();
     mountRetiredToggle();
+    renderSpotKinds();
+
+    // Start data hydration off the main thread immediately while preparing Frame 1 of the 3D splash.
+    const hydrate = refreshAll();
+
     drawBootSplash3D(performance.now());
     requestAnimationFrame(tickAnimations);
-    renderSpotKinds();
+
+    // Wait up to two painted frames (capped at 90ms in case macOS throttles rAF while hidden)
+    // so WKWebView has laid out and painted Frame 1 before the OS window appears.
+    await Promise.race([
+      new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+      new Promise((resolve) => setTimeout(resolve, 90)),
+    ]);
+    bootSplash.startedAt = performance.now();
+    drawBootSplash3D(bootSplash.startedAt);
+    try { await invoke('show_main_window'); } catch (_) { /* browser / headless harness */ }
+    bootSplash.startedAt = performance.now();
+
     try {
-      await refreshAll();
+      await hydrate;
     } finally {
       state.bootElapsedMs = Math.round(performance.now() - state.t0);
       bootSplash.dataReady = true;
