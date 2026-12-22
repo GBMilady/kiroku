@@ -205,6 +205,9 @@
     sleepConsole: null,
     opsConsole: null,
     buildInfo: { title: 'KIROKU', detail: '', channel: 'release', debug_tools: false },
+    indexProgress: null,
+    localIndexing: null,
+    previewIndexing: false,
     updateInfo: null,
     updateInstalling: false,
     updateInstallResult: null,
@@ -1794,8 +1797,8 @@
   // ---- OVERVIEW + 30-DAY SPARKLINE ----
   async function loadOverview() {
     const settle = (cmd) => invoke(cmd).then((v) => ({ v }), (err) => ({ err }));
-    const [ovR, opsR, buildR, cfgR, rigorR, idR] = await Promise.all([
-      'get_overview', 'get_ops_snapshot', 'get_build_label', 'get_config_redacted', 'get_rigor_snapshot', 'get_agent_identities',
+    const [ovR, opsR, buildR, cfgR, rigorR, idR, idxR] = await Promise.all([
+      'get_overview', 'get_ops_snapshot', 'get_build_label', 'get_config_redacted', 'get_rigor_snapshot', 'get_agent_identities', 'get_index_progress',
     ].map(settle));
 
     if (buildR.v) {
@@ -1803,6 +1806,11 @@
       $('footer-build-top').textContent = buildR.v.title || 'KIROKU';
       $('footer-build-sub').textContent = buildR.v.detail || '';
       $('footer-build-sub').classList.toggle('hidden', !buildR.v.detail);
+    }
+    if (idxR.v) {
+      state.indexProgress = idxR.v;
+      renderIndexProgress();
+      syncIndexPoller();
     }
     // Never replace the config underneath staged edits
     if (cfgR.v && !computeConfigDiffs().length) {
@@ -4100,6 +4108,7 @@
     s.busy = s.backfillEmbed
       ? 'Extracting transcripts, indexing raw turns & computing ONNX embeddings…'
       : 'Extracting transcripts & generating per-lineage backfill briefs…';
+    setLocalIndexing(s.backfillEmbed ? 'INDEXING & EMBEDDING' : 'INDEXING TRANSCRIPTS', true);
     renderSetupWizard();
     try {
       const res = await invoke('run_backfill_prepare', {
@@ -4116,6 +4125,7 @@
     } catch (err) {
       reportFault('BACKFILL PREPARE FAILED')(err);
     } finally {
+      setLocalIndexing(null);
       s.busy = null;
       renderSetupWizard();
     }
@@ -6060,6 +6070,7 @@
       return;
     }
     state.embedderDownloading = model.preset;
+    setLocalIndexing(`LOADING ${shortEmbedderModel(model.model_id)}`, true);
     renderSettingsPanel();
     showToast(`Downloading ${model.model_id} (~${model.approx_disk_mb} MB)…`);
     try {
@@ -6076,9 +6087,11 @@
       if (res.needs_reembed) {
         await copyText('kiroku embed-missing --rechunk', res.summary);
       }
+      refreshIndexProgress();
     } catch (err) {
       reportFault('MODEL DOWNLOAD FAILED')(err);
     } finally {
+      setLocalIndexing(null);
       state.embedderDownloading = null;
       if (state.view === 'settings') { renderSettingsPanel(); renderSettingsDiff(); }
     }
@@ -7325,6 +7338,14 @@
     ];
     if (isDebugToolsEnabled()) {
       items.push({ label: 'Preview Update Available Modal', hint: 'DEV', run: () => previewUpdateModal() });
+      items.push({
+        label: `${state.previewIndexing ? 'Disable' : 'Preview'} Indexing Progress Meter`,
+        hint: 'DEV',
+        run: () => {
+          state.previewIndexing = !state.previewIndexing;
+          renderIndexProgress();
+        },
+      });
     }
     if (state.selectedAuthor) items.push({ label: 'Clear Lineage Filter', hint: 'LINEAGE', run: () => { switchView('chronicle'); setAuthorFilter(null); } });
     ((state.overview && state.overview.lineages) || []).forEach((l) => {
@@ -7380,6 +7401,176 @@
     host.scrollTop = 0;
   }
 
+  // ---- EMBEDDING / INDEXING PROGRESS METER ----
+  let indexPollTimer = null;
+  let indexPollInFlight = false;
+
+  function shortEmbedderModel(model) {
+    if (!model) return '';
+    const parts = String(model).split('/');
+    return parts[parts.length - 1] || String(model);
+  }
+
+  function fmtIndexPercent(pct, missing) {
+    const clamped = Math.max(0, Math.min(100, Number(pct || 0)));
+    if (missing > 0 && clamped >= 99.95) return '99.9%';
+    if (clamped >= 10) return `${clamped.toFixed(1)}%`;
+    return `${clamped.toFixed(1)}%`;
+  }
+
+  function setLocalIndexing(label, indeterminate = true) {
+    state.localIndexing = label ? { label, indeterminate: Boolean(indeterminate) } : null;
+    renderIndexProgress();
+    syncIndexPoller();
+  }
+
+  function effectiveIndexProgress() {
+    if (state.previewIndexing && isDebugToolsEnabled()) {
+      return {
+        active: true,
+        live: true,
+        indeterminate: false,
+        label: 'EMBEDDING',
+        model: 'bge-base-en-v1.5',
+        embedded: 14820,
+        total: 22825,
+        missing: 8005,
+        percent: (14820 / 22825) * 100,
+        deltas: ['EP 12', 'FACT 4', 'RAW 7,989'],
+      };
+    }
+    const p = state.indexProgress;
+    const local = state.localIndexing;
+    if (!local && (!p || !p.active)) return null;
+
+    const total = p ? Number(p.total_items || 0) : 0;
+    const embedded = p ? Number(p.embedded_items || 0) : 0;
+    const missing = p ? Number(p.missing_items || 0) : 0;
+    const lockActive = Boolean(p && p.embed_lock_active);
+    const live = Boolean(local || lockActive);
+    const indeterminate = Boolean(local && local.indeterminate && missing === 0);
+    const percent = indeterminate ? 34 : (p ? Number(p.percent || 0) : 0);
+    const label = local
+      ? local.label
+      : lockActive
+        ? 'EMBEDDING'
+        : 'INDEXING';
+    const deltas = [];
+    if (p && Array.isArray(p.scopes)) {
+      const shortMap = { episodes: 'EP', chapters: 'CH', facts: 'FACT', raw_index: 'RAW' };
+      p.scopes.forEach((sc) => {
+        const rem = Math.max(0, Number(sc.total || 0) - Number(sc.embedded || 0));
+        if (rem > 0) deltas.push(`${shortMap[sc.scope] || sc.label} ${fmtNum(rem)}`);
+      });
+    }
+    return {
+      active: true,
+      live,
+      indeterminate,
+      label,
+      model: shortEmbedderModel(p && p.model),
+      embedded,
+      total,
+      missing,
+      percent,
+      deltas,
+    };
+  }
+
+  function renderIndexProgress() {
+    const wrap = $('search-wrap');
+    const pill = $('search-idx-pill');
+    const pillPct = $('search-idx-pct');
+    const rail = $('search-idx-rail');
+    const railFill = $('search-idx-fill');
+    const spotBar = $('spot-idx-bar');
+    const spotLabel = $('spot-idx-label');
+    const spotModel = $('spot-idx-model');
+    const spotCounts = $('spot-idx-counts');
+    const spotPct = $('spot-idx-pct');
+    const spotFill = $('spot-idx-fill');
+    if (!wrap || !pill || !rail || !spotBar) return;
+
+    const info = effectiveIndexProgress();
+    if (!info) {
+      wrap.classList.remove('indexing', 'idx-live', 'idx-indeterminate');
+      pill.classList.add('hidden');
+      rail.classList.add('hidden');
+      spotBar.classList.add('hidden');
+      spotBar.classList.remove('idx-live', 'idx-indeterminate');
+      return;
+    }
+
+    const pctText = info.indeterminate ? 'LIVE' : fmtIndexPercent(info.percent, info.missing);
+    const widthCss = info.indeterminate ? '34%' : `${Math.max(2, Math.min(100, info.percent)).toFixed(2)}%`;
+
+    wrap.classList.add('indexing');
+    wrap.classList.toggle('idx-live', info.live);
+    wrap.classList.toggle('idx-indeterminate', info.indeterminate);
+    pill.classList.remove('hidden');
+    rail.classList.remove('hidden');
+    pillPct.textContent = pctText;
+    railFill.style.width = widthCss;
+
+    const tipBits = [
+      info.label,
+      info.total > 0 ? `${fmtNum(info.embedded)} / ${fmtNum(info.total)} embedded` : null,
+      info.missing > 0 ? `${fmtNum(info.missing)} remaining` : null,
+      info.model || null,
+    ].filter(Boolean);
+    pill.title = tipBits.join(' · ');
+
+    spotBar.classList.remove('hidden');
+    spotBar.classList.toggle('idx-live', info.live);
+    spotBar.classList.toggle('idx-indeterminate', info.indeterminate);
+    spotLabel.textContent = info.label;
+    spotModel.textContent = info.model || '';
+    const countBits = [];
+    if (info.total > 0) countBits.push(`${fmtNum(info.embedded)} / ${fmtNum(info.total)}`);
+    if (info.missing > 0) countBits.push(`${fmtNum(info.missing)} left`);
+    if (info.deltas.length && info.deltas.length <= 3) countBits.push(info.deltas.join(' · '));
+    spotCounts.textContent = countBits.join(' · ');
+    spotPct.textContent = pctText;
+    spotFill.style.width = widthCss;
+  }
+
+  async function refreshIndexProgress() {
+    if (indexPollInFlight) return;
+    indexPollInFlight = true;
+    try {
+      const prog = await invoke('get_index_progress');
+      state.indexProgress = prog;
+      renderIndexProgress();
+      syncIndexPoller();
+    } catch (_) {
+      /* ignore transient poll error */
+    } finally {
+      indexPollInFlight = false;
+    }
+  }
+
+  let indexPollIntervalMs = 0;
+
+  function syncIndexPoller() {
+    const fast = Boolean(
+      state.localIndexing
+      || (state.indexProgress && state.indexProgress.embed_lock_active)
+    );
+    const slow = Boolean(!fast && state.indexProgress && state.indexProgress.active);
+    const targetMs = fast ? 1500 : slow ? 8000 : 0;
+    if (targetMs === indexPollIntervalMs) return;
+    if (indexPollTimer) {
+      clearInterval(indexPollTimer);
+      indexPollTimer = null;
+    }
+    indexPollIntervalMs = targetMs;
+    if (targetMs > 0) {
+      indexPollTimer = setInterval(() => {
+        if (!bootSplash.active) refreshIndexProgress();
+      }, targetMs);
+    }
+  }
+
   // ---- SPOTLIGHT: ONE SEARCH ACROSS EVERY TIER ----
   const SPOT_KINDS = [
     [null, 'ALL', null], ['episode', 'EPISODES', 'EPISODE'], ['chapter', 'CHAPTERS', 'CHAPTER'],
@@ -7403,6 +7594,8 @@
     if (text !== undefined) inp.value = text;
     inp.focus();
     if (text === undefined) inp.select();
+    renderIndexProgress();
+    refreshIndexProgress();
     onSpotInput();
   }
 
@@ -7762,6 +7955,10 @@
   $('subtab-chapters').addEventListener('click', () => setFeedMode('chapters'));
   $('subtab-raw').addEventListener('click', () => setFeedMode('raw'));
   $('btn-theme').addEventListener('click', toggleTheme);
+  $('search-idx-pill').addEventListener('click', (e) => {
+    e.stopPropagation();
+    openSpotlight();
+  });
   $('btn-cmdk').addEventListener('click', openCmdk);
   $('btn-tray').addEventListener('click', (e) => {
     e.stopPropagation();
@@ -8277,7 +8474,10 @@
       if (payload.kind === 'chronicle_changed') {
         clearTimeout(liveRefreshTimer);
         liveRefreshTimer = setTimeout(() => {
-          if (!bootSplash.active) refreshAll();
+          if (!bootSplash.active) {
+            refreshAll();
+            refreshIndexProgress();
+          }
         }, 420);
       } else if (payload.kind === 'daemon_status' && state.view === 'ops') {
         renderOps();

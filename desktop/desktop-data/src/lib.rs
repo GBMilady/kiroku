@@ -520,6 +520,28 @@ pub struct LiveEvent {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexScopeProgress {
+    pub scope: String,
+    pub label: String,
+    pub embedded: i64,
+    pub total: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexProgressSnapshot {
+    pub embeddings_enabled: bool,
+    pub backend: String,
+    pub model: String,
+    pub embed_lock_active: bool,
+    pub total_items: i64,
+    pub embedded_items: i64,
+    pub missing_items: i64,
+    pub percent: f64,
+    pub active: bool,
+    pub scopes: Vec<IndexScopeProgress>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateAssetInfo {
     pub name: String,
     pub download_url: String,
@@ -1029,6 +1051,106 @@ impl DesktopStore {
             rigor_open_cues,
             known_categories: categories.into_iter().collect(),
             known_projects: projects.into_iter().collect(),
+        })
+    }
+
+    pub fn get_index_progress(&self) -> Result<IndexProgressSnapshot> {
+        let data_dir = self.data_dir();
+        let embed_lock_active = is_embed_lock_active(data_dir);
+        let (backend, raw_model, expected_dims) = read_embedder_progress_config(data_dir);
+        let embeddings_enabled = !matches!(
+            backend.trim().to_ascii_lowercase().as_str(),
+            "none" | "disabled" | "off" | "fts"
+        );
+        let model = resolve_canonical_embedder_model(&raw_model);
+
+        let conn = self.conn()?;
+        let has_embeddings = has_table(&conn, "embeddings");
+        let has_chunk_ix = has_embeddings && has_column(&conn, "embeddings", "chunk_ix");
+
+        let scope_defs = [
+            ("episodes", "EPISODES", "episodes"),
+            ("chapters", "CHAPTERS", "chapters"),
+            ("facts", "FACTS", "facts"),
+            ("raw_index", "RAW", "raw_index"),
+        ];
+
+        let mut scopes = Vec::with_capacity(scope_defs.len());
+        let mut total_items: i64 = 0;
+        let mut embedded_items: i64 = 0;
+
+        for (scope, label, tbl) in scope_defs {
+            if !has_table(&conn, tbl) {
+                scopes.push(IndexScopeProgress {
+                    scope: scope.into(),
+                    label: label.into(),
+                    embedded: 0,
+                    total: 0,
+                });
+                continue;
+            }
+            let total: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {tbl}"), [], |r| r.get(0))
+                .unwrap_or(0)
+                .max(0);
+
+            let embedded: i64 = if !embeddings_enabled || !has_embeddings || total == 0 {
+                0
+            } else if has_chunk_ix {
+                let sql = format!(
+                    "SELECT COUNT(*) FROM {tbl} t \
+                     INNER JOIN embeddings e \
+                       ON e.item_type = ?1 AND e.item_id = t.id AND e.chunk_ix = 0 \
+                     WHERE e.model = ?2 AND (?3 = 0 OR e.dims = ?3)"
+                );
+                conn.query_row(&sql, params![scope, model, expected_dims], |r| r.get(0))
+                    .unwrap_or(0)
+                    .clamp(0, total)
+            } else {
+                let sql = format!(
+                    "SELECT COUNT(DISTINCT e.item_id) FROM {tbl} t \
+                     INNER JOIN embeddings e \
+                       ON e.item_type = ?1 AND e.item_id = t.id \
+                     WHERE e.model = ?2 AND (?3 = 0 OR e.dims = ?3)"
+                );
+                conn.query_row(&sql, params![scope, model, expected_dims], |r| r.get(0))
+                    .unwrap_or(0)
+                    .clamp(0, total)
+            };
+
+            total_items += total;
+            embedded_items += embedded;
+            scopes.push(IndexScopeProgress {
+                scope: scope.into(),
+                label: label.into(),
+                embedded,
+                total,
+            });
+        }
+
+        let missing_items = if embeddings_enabled {
+            (total_items - embedded_items).max(0)
+        } else {
+            0
+        };
+        let percent = if !embeddings_enabled || total_items == 0 {
+            100.0
+        } else {
+            ((embedded_items as f64) * 100.0 / (total_items as f64)).clamp(0.0, 100.0)
+        };
+        let active = embed_lock_active || (embeddings_enabled && missing_items > 0);
+
+        Ok(IndexProgressSnapshot {
+            embeddings_enabled,
+            backend,
+            model,
+            embed_lock_active,
+            total_items,
+            embedded_items,
+            missing_items,
+            percent,
+            active,
+            scopes,
         })
     }
 
@@ -7218,6 +7340,84 @@ fn has_table(conn: &Connection, table: &str) -> bool {
     .unwrap_or(false)
 }
 
+fn read_embedder_progress_config(data_dir: &Path) -> (String, String, i64) {
+    let cfg_path = data_dir.join("config.toml");
+    let raw = std::fs::read_to_string(&cfg_path).unwrap_or_default();
+    let parsed = toml::from_str::<toml::Value>(&raw).ok();
+    let emb = parsed.as_ref().and_then(|v| v.get("embedder"));
+    let backend = emb
+        .and_then(|t| t.get("backend"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("onnx")
+        .to_string();
+    let model = emb
+        .and_then(|t| t.get("model"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("BAAI/bge-base-en-v1.5")
+        .to_string();
+    let dims = emb
+        .and_then(|t| t.get("dims"))
+        .and_then(|v| v.as_integer())
+        .unwrap_or(0)
+        .max(0);
+    (backend, model, dims)
+}
+
+fn resolve_canonical_embedder_model(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "BAAI/bge-base-en-v1.5".into();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for m in BUILTIN_ONNX_MODELS {
+        if m.preset.eq_ignore_ascii_case(&lower) || m.model_id.eq_ignore_ascii_case(trimmed) {
+            return m.model_id.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn is_embed_lock_active(data_dir: &Path) -> bool {
+    let lock_path = data_dir.join(".embed_missing.lock");
+    if !lock_path.exists() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let Ok(file) = std::fs::OpenOptions::new().read(true).open(&lock_path) else {
+            return false;
+        };
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            unsafe {
+                let _ = libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+            }
+            return false;
+        }
+        let err = std::io::Error::last_os_error();
+        err.raw_os_error() == Some(libc::EWOULDBLOCK)
+            || err.kind() == std::io::ErrorKind::WouldBlock
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&lock_path)
+        {
+            Ok(_) => false,
+            Err(e) => matches!(e.raw_os_error(), Some(32) | Some(33)),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
 fn is_evidence_rel(rel: &str) -> bool {
     matches!(
         rel,
@@ -8868,6 +9068,88 @@ old-alias = "neon"
                 .and_then(|v| v.as_str()),
             Some("neon")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_index_progress_counts_exact_and_ignores_orphans() {
+        let dir = std::env::temp_dir().join(format!("kiroku-idx-prog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("chronicle.db");
+        init_base_v3(&db);
+
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS embeddings (
+                item_type TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                chunk_ix INTEGER NOT NULL DEFAULT 0,
+                model TEXT NOT NULL,
+                dims INTEGER NOT NULL,
+                vector BLOB NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (item_type, item_id, chunk_ix)
+            );
+             INSERT INTO episodes(id, occurred_at, local_date, title, narrative, author_agent, category, significance) VALUES
+               ('ep-2', '2026-12-22T02:00:00Z', '2026-12-22', 'B', 'body b', 'neon', 'engineering', 'normal');
+             INSERT INTO raw_index(id, conversation_id, step_index, role, local_date, occurred_at, thread_title, workspace, author_agent, model_name, thread_kind, content, char_count) VALUES
+               ('r-1', 'c1', 0, 'user', '2026-12-22', '2026-12-22T01:00:00Z', 'T', 'Kiroku', 'neon', 'gemini-4-neon', 'agy', 'hello', 5),
+               ('r-2', 'c1', 1, 'assistant', '2026-12-22', '2026-12-22T02:00:00Z', 'T', 'Kiroku', 'neon', 'gemini-4-neon', 'agy', 'world', 5);
+             INSERT INTO embeddings(item_type, item_id, chunk_ix, model, dims, vector, updated_at) VALUES
+               ('episodes', 'ep-v3-1', 0, 'BAAI/bge-base-en-v1.5', 768, X'00', '2026-12-22T01:00:00Z'),
+               ('episodes', 'ep-v3-1', 1, 'BAAI/bge-base-en-v1.5', 768, X'00', '2026-12-22T01:00:00Z'),
+               ('raw_index', 'r-1', 0, 'BAAI/bge-base-en-v1.5', 768, X'00', '2026-12-22T01:00:00Z'),
+               ('raw_index', 'r-orphan', 0, 'BAAI/bge-base-en-v1.5', 768, X'00', '2026-12-22T01:00:00Z'),
+               ('episodes', 'ep-2', 0, 'BAAI/bge-small-en-v1.5', 384, X'00', '2026-12-22T01:00:00Z');",
+        )
+        .unwrap();
+        drop(conn);
+
+        // Total live rows: 2 episodes (ep-v3-1, ep-2) + 1 fact (fact-v3-1) + 2 raw_index (r-1, r-2) = 5.
+        // Embedded under BAAI/bge-base-en-v1.5 (chunk_ix = 0, ignoring r-orphan & chunk_ix=1 & bge-small): 2.
+        let store = DesktopStore::new(db);
+        let prog = store.get_index_progress().unwrap();
+        assert!(prog.embeddings_enabled);
+        assert!(prog.active);
+        assert!(!prog.embed_lock_active);
+        assert_eq!(prog.total_items, 5);
+        assert_eq!(prog.embedded_items, 2);
+        assert_eq!(prog.missing_items, 3);
+        assert!((prog.percent - 40.0).abs() < 0.01);
+
+        // Disabled backend hides backlog meter when no lock is held
+        std::fs::write(dir.join("config.toml"), "[embedder]\nbackend = \"none\"\n").unwrap();
+        let disabled = store.get_index_progress().unwrap();
+        assert!(!disabled.embeddings_enabled);
+        assert!(!disabled.active);
+        assert_eq!(disabled.missing_items, 0);
+
+        // Non-blocking lock probe detects an actively held `.embed_missing.lock` on Unix
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let lp = dir.join(".embed_missing.lock");
+            let f = std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&lp)
+                .unwrap();
+            let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            assert_eq!(rc, 0);
+            let locked = store.get_index_progress().unwrap();
+            assert!(locked.embed_lock_active);
+            assert!(locked.active);
+            unsafe {
+                let _ = libc::flock(f.as_raw_fd(), libc::LOCK_UN);
+            }
+            drop(f);
+            let unlocked = store.get_index_progress().unwrap();
+            assert!(!unlocked.embed_lock_active);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

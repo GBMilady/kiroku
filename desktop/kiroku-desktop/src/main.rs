@@ -5,9 +5,10 @@ use kiroku_desktop_data::{
     BackfillRunRequest, BackfillRunResult, CausalGraph, ChainVerifyResult, ChapterDetail,
     CliActionResult, ConfigSaveRequest, ConfigSaveResult, CoreSectionRow, CustomMcpApplyRequest,
     DaemonControlResult, DesktopStore, EmbedderCatalogSnapshot, EmbedderDownloadResult, EpisodeRow,
-    FactRow, HubNode, InitRequest, InitResult, ItemEvidenceDetails, OpsSnapshot, OverviewStats,
-    PostUpdateReconcileResult, PostUpdateState, RawTurnRow, RedactedConfigSnapshot, RigorSnapshot,
-    SetupStatusSnapshot, SpotlightResponse, open_verified_github_url, run_live_event_loop,
+    FactRow, HubNode, IndexProgressSnapshot, InitRequest, InitResult, ItemEvidenceDetails,
+    OpsSnapshot, OverviewStats, PostUpdateReconcileResult, PostUpdateState, RawTurnRow,
+    RedactedConfigSnapshot, RigorSnapshot, SetupStatusSnapshot, SpotlightResponse,
+    open_verified_github_url, run_live_event_loop,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,6 +38,11 @@ fn set_window_theme(window: tauri::WebviewWindow, theme: String) {
 #[tauri::command(async)]
 fn get_overview(state: State<'_, AppState>) -> Result<OverviewStats, String> {
     state.store.overview().map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn get_index_progress(state: State<'_, AppState>) -> Result<IndexProgressSnapshot, String> {
+    state.store.get_index_progress().map_err(|e| e.to_string())
 }
 
 #[tauri::command(async)]
@@ -590,6 +596,7 @@ fn main() {
             show_main_window,
             set_window_theme,
             get_overview,
+            get_index_progress,
             list_episodes,
             list_chapters,
             get_top_hubs,

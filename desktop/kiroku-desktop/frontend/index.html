@@ -40,10 +40,17 @@
         <span class="brand-name">KIROKU</span>
       </div>
 
-      <div class="search-wrap">
+      <div class="search-wrap" id="search-wrap">
         <span class="search-icon">⌕</span>
         <input id="search-input" type="text" placeholder="Search all memory…" aria-label="Search all memory" autocomplete="off" spellcheck="false" />
+        <button id="search-idx-pill" class="search-idx-pill hidden" type="button" tabindex="-1" aria-live="polite" title="Embedding &amp; indexing progress">
+          <span class="idx-dot" aria-hidden="true"></span>
+          <span id="search-idx-pct">0%</span>
+        </button>
         <kbd class="kbd-hint">/</kbd>
+        <div class="search-idx-rail hidden" id="search-idx-rail" aria-hidden="true">
+          <div class="search-idx-fill" id="search-idx-fill"></div>
+        </div>
       </div>
 
       <div class="top-actions">
@@ -480,6 +487,22 @@
         <input id="spotlight-input" type="text" placeholder="Search all memory…" aria-label="Search all memory" role="combobox" aria-expanded="true" aria-controls="spotlight-list" autocomplete="off" spellcheck="false" />
         <button class="mini-btn hidden" id="btn-spotlight-clear" type="button">CLEAR</button>
         <kbd class="kbd-hint">ESC</kbd>
+      </div>
+      <div class="spot-idx-bar hidden" id="spot-idx-bar" role="status" aria-live="polite">
+        <div class="spot-idx-top">
+          <div class="spot-idx-left">
+            <span class="idx-dot" aria-hidden="true"></span>
+            <span class="spot-idx-label" id="spot-idx-label">EMBEDDING</span>
+            <span class="spot-idx-model" id="spot-idx-model"></span>
+          </div>
+          <div class="spot-idx-right">
+            <span class="spot-idx-counts" id="spot-idx-counts"></span>
+            <span class="spot-idx-pct" id="spot-idx-pct"></span>
+          </div>
+        </div>
+        <div class="spot-idx-track" aria-hidden="true">
+          <div class="spot-idx-fill" id="spot-idx-fill"></div>
+        </div>
       </div>
       <div class="spot-kinds" id="spotlight-kinds" role="group" aria-label="Result type"></div>
       <div class="spot-list" id="spotlight-list" role="listbox" aria-label="Results"></div>
