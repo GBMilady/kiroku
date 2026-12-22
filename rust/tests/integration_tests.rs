@@ -16347,8 +16347,11 @@ fn test_v144_p2_setup_hardening_symlinks_modes_markers_hooks_yaml_and_plugins() 
         hook_target["status"], "customized",
         "sync-harnesses from store_b must preserve store_a's hook as customized: {sync_b}"
     );
+    let settings_doc: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&settings_link).unwrap()).unwrap();
     assert!(
-        fs::read_to_string(&settings_link)
+        settings_doc["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+            .as_str()
             .unwrap()
             .contains(&store_a.to_string_lossy().to_string())
     );
