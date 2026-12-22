@@ -9554,16 +9554,52 @@
     $('avatar-crop-stage').classList.remove('dragging');
   }
 
-  function openAvatarPicker(agentId) {
+  function loadAvatarDataUriForCrop(agentId, dataUri, fileName) {
+    const img = new Image();
+    img.onload = () => {
+      if (!img.naturalWidth || !img.naturalHeight) {
+        showToast('Could not read image dimensions.', true);
+        return;
+      }
+      avatarCrop.agentId = agentId;
+      avatarCrop.img = img;
+      avatarCrop.fileName = fileName || 'image';
+      avatarCrop.baseScale = Math.max(AVATAR_CROP_SIZE / img.naturalWidth, AVATAR_CROP_SIZE / img.naturalHeight);
+      avatarCrop.zoom = 1;
+      avatarCrop.panX = 0;
+      avatarCrop.panY = 0;
+      avatarCrop.saving = false;
+      $('avatar-crop-agent').textContent = agentId.toUpperCase();
+      if ($('avatar-crop-src')) $('avatar-crop-src').textContent = `${img.naturalWidth}×${img.naturalHeight}`;
+      $('avatar-crop-save').disabled = false;
+      $('avatar-crop-save').textContent = 'SAVE AVATAR';
+      closeActiveDropdown();
+      closeCmdk();
+      closeSpotlight();
+      $('avatar-crop-backdrop').classList.remove('hidden');
+      renderAvatarCropEditor();
+    };
+    img.onerror = () => showToast('Failed to decode selected image.', true);
+    img.src = dataUri;
+  }
+
+  async function openAvatarPicker(agentId) {
     avatarCrop.pendingAgentId = agentId;
-    const inp = $('avatar-file-input');
-    inp.value = '';
-    inp.click();
+    try {
+      const picked = await invoke('pick_avatar_image_file');
+      if (picked && picked.data_uri) {
+        loadAvatarDataUriForCrop(agentId, picked.data_uri, picked.file_name);
+      }
+    } catch (err) {
+      reportFault('AVATAR PICK FAILED')(err);
+    }
   }
 
   function loadAvatarFileForCrop(agentId, file) {
     if (!file) return;
-    if (!file.type || !/^image\/(png|jpeg|webp|gif)$/i.test(file.type)) {
+    const extOk = /\.(png|jpe?g|webp|gif)$/i.test(file.name || '');
+    const mimeOk = /^image\/(png|jpeg|webp|gif)$/i.test(file.type || '');
+    if (!mimeOk && !extOk) {
       showToast('Choose a PNG, JPEG, WebP, or GIF image.', true);
       return;
     }
@@ -9572,34 +9608,7 @@
       return;
     }
     const reader = new FileReader();
-    reader.onload = () => {
-      const img = new Image();
-      img.onload = () => {
-        if (!img.naturalWidth || !img.naturalHeight) {
-          showToast('Could not read image dimensions.', true);
-          return;
-        }
-        avatarCrop.agentId = agentId;
-        avatarCrop.img = img;
-        avatarCrop.fileName = file.name || 'image';
-        avatarCrop.baseScale = Math.max(AVATAR_CROP_SIZE / img.naturalWidth, AVATAR_CROP_SIZE / img.naturalHeight);
-        avatarCrop.zoom = 1;
-        avatarCrop.panX = 0;
-        avatarCrop.panY = 0;
-        avatarCrop.saving = false;
-        $('avatar-crop-agent').textContent = agentId.toUpperCase();
-        $('avatar-crop-spec').textContent = `256 × 256 PNG · src ${img.naturalWidth}×${img.naturalHeight}`;
-        $('avatar-crop-save').disabled = false;
-        $('avatar-crop-save').textContent = 'SAVE AVATAR';
-        closeActiveDropdown();
-        closeCmdk();
-        closeSpotlight();
-        $('avatar-crop-backdrop').classList.remove('hidden');
-        renderAvatarCropEditor();
-      };
-      img.onerror = () => showToast('Failed to decode selected image.', true);
-      img.src = reader.result;
-    };
+    reader.onload = () => loadAvatarDataUriForCrop(agentId, reader.result, file.name);
     reader.onerror = () => showToast('Failed to read selected file.', true);
     reader.readAsDataURL(file);
   }

@@ -532,6 +532,12 @@ pub struct AvatarSaveResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PickedAvatarImage {
+    pub file_name: String,
+    pub data_uri: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexScopeProgress {
     pub scope: String,
     pub label: String,
@@ -7707,6 +7713,47 @@ fn decode_base64_strict(input: &str) -> Result<Vec<u8>> {
         }
     }
     Ok(out)
+}
+
+pub fn read_avatar_source_image(path: &Path) -> Result<PickedAvatarImage> {
+    let meta =
+        std::fs::metadata(path).with_context(|| format!("failed to inspect {}", path.display()))?;
+    if !meta.is_file() || meta.len() == 0 {
+        anyhow::bail!("Selected path is not a readable image file.");
+    }
+    if meta.len() > 12 * 1024 * 1024 {
+        anyhow::bail!("Source image exceeds the 12 MiB limit.");
+    }
+    let bytes =
+        std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let mime = detect_raster_image_mime(&bytes).ok_or_else(|| {
+        anyhow::anyhow!("Unsupported image format. Choose a PNG, JPEG, WebP, or GIF image.")
+    })?;
+    let file_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "avatar".to_string());
+    let data_uri = format!("data:{mime};base64,{}", encode_base64(&bytes));
+    Ok(PickedAvatarImage {
+        file_name,
+        data_uri,
+    })
+}
+
+fn detect_raster_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    None
 }
 
 fn read_avatar_data_uri(path: &Path) -> Option<String> {

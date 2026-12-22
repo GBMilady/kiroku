@@ -647,19 +647,37 @@
           <span class="meta-k">LIVE PREVIEWS</span>
           <div class="avatar-prev-stack">
             <div class="avatar-prev-item">
-              <canvas id="avatar-prev-64" width="64" height="64" class="avatar-prev-canvas"></canvas>
-              <span class="mono-dim">64 PX</span>
+              <div class="avatar-prev-slot">
+                <canvas id="avatar-prev-64" width="64" height="64" class="avatar-prev-canvas"></canvas>
+              </div>
+              <div class="avatar-prev-meta">
+                <span class="avatar-prev-dim">64 × 64</span>
+                <span class="avatar-prev-role">PROFILE</span>
+              </div>
             </div>
             <div class="avatar-prev-item">
-              <canvas id="avatar-prev-36" width="36" height="36" class="avatar-prev-canvas"></canvas>
-              <span class="mono-dim">36 PX</span>
+              <div class="avatar-prev-slot">
+                <canvas id="avatar-prev-36" width="36" height="36" class="avatar-prev-canvas"></canvas>
+              </div>
+              <div class="avatar-prev-meta">
+                <span class="avatar-prev-dim">36 × 36</span>
+                <span class="avatar-prev-role">SETTINGS</span>
+              </div>
             </div>
             <div class="avatar-prev-item">
-              <canvas id="avatar-prev-24" width="24" height="24" class="avatar-prev-canvas"></canvas>
-              <span class="mono-dim">24 PX</span>
+              <div class="avatar-prev-slot">
+                <canvas id="avatar-prev-24" width="24" height="24" class="avatar-prev-canvas"></canvas>
+              </div>
+              <div class="avatar-prev-meta">
+                <span class="avatar-prev-dim">24 × 24</span>
+                <span class="avatar-prev-role">FEED</span>
+              </div>
             </div>
           </div>
-          <div class="avatar-crop-spec" id="avatar-crop-spec">256 × 256 PNG</div>
+          <div class="avatar-crop-spec">
+            <div class="avatar-spec-row"><span class="meta-k">OUT</span><span class="mono-bright">256×256 PNG</span></div>
+            <div class="avatar-spec-row"><span class="meta-k">SRC</span><span class="mono-dim" id="avatar-crop-src">—</span></div>
+          </div>
         </div>
       </div>
       <div class="setup-foot">
@@ -673,7 +691,7 @@
       </div>
     </div>
   </div>
-  <input id="avatar-file-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" class="hidden" />
+  <input id="avatar-file-input" type="file" accept=".png,.jpg,.jpeg,.webp,.gif,image/png,image/jpeg,image/webp,image/gif" class="hidden" />
 
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
 

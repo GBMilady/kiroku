@@ -7,9 +7,9 @@ use kiroku_desktop_data::{
     CoreSectionRow, CustomMcpApplyRequest, DaemonControlResult, DesktopStore,
     EmbedderCatalogSnapshot, EmbedderDownloadResult, EpisodeRow, FactRow, HubNode,
     IndexProgressSnapshot, InitRequest, InitResult, ItemEvidenceDetails, OpsSnapshot,
-    OverviewStats, PostUpdateReconcileResult, PostUpdateState, RawTurnRow, RedactedConfigSnapshot,
-    RigorSnapshot, SetupStatusSnapshot, SpotlightResponse, open_verified_github_url,
-    run_live_event_loop,
+    OverviewStats, PickedAvatarImage, PostUpdateReconcileResult, PostUpdateState, RawTurnRow,
+    RedactedConfigSnapshot, RigorSnapshot, SetupStatusSnapshot, SpotlightResponse,
+    open_verified_github_url, read_avatar_source_image, run_live_event_loop,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -191,6 +191,27 @@ fn get_item_evidence(
 #[tauri::command(async)]
 fn get_agent_identities(state: State<'_, AppState>) -> Result<Vec<AgentIdentity>, String> {
     state.store.agent_identities().map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+async fn pick_avatar_image_file(
+    window: tauri::WebviewWindow,
+) -> Result<Option<PickedAvatarImage>, String> {
+    let picked = rfd::AsyncFileDialog::new()
+        .set_title("Choose Avatar Image")
+        .add_filter(
+            "Images (PNG, JPG, WebP, GIF)",
+            &["png", "jpg", "jpeg", "webp", "gif"],
+        )
+        .set_parent(&window)
+        .pick_file()
+        .await;
+    let Some(handle) = picked else {
+        return Ok(None);
+    };
+    read_avatar_source_image(handle.path())
+        .map(Some)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command(async)]
@@ -644,6 +665,7 @@ fn main() {
             get_rigor_snapshot,
             get_item_evidence,
             get_agent_identities,
+            pick_avatar_image_file,
             save_agent_avatar,
             remove_agent_avatar,
             get_embedder_catalog,

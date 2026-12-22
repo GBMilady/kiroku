@@ -1302,19 +1302,49 @@ button:disabled { cursor: not-allowed; }
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding: 12px;
+  padding: 13px 14px;
   border: 1px solid var(--border);
   background: var(--bg);
 }
 .avatar-prev-stack {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 11px;
 }
 .avatar-prev-item {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+}
+.avatar-prev-slot {
+  width: 64px;
   display: flex;
   align-items: center;
-  gap: 10px;
+  justify-content: center;
+}
+.avatar-prev-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.avatar-prev-dim {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+.avatar-prev-role {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  color: var(--text-muted);
+  white-space: nowrap;
 }
 .avatar-prev-canvas {
   display: block;
@@ -1324,12 +1354,21 @@ button:disabled { cursor: not-allowed; }
 }
 .avatar-crop-spec {
   margin-top: 2px;
-  padding-top: 8px;
+  padding-top: 10px;
   border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.avatar-spec-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   font-family: var(--mono);
   font-size: 10.5px;
-  color: var(--text-dim);
-  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .setup-foot .mini-btn,
