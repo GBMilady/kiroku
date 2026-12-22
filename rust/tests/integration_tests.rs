@@ -15493,3 +15493,148 @@ fn test_sync_harnesses_stock_upgrade_custom_preserve_and_fenced_blocks() {
         kiroku::setup::EMBEDDED_SKILL_MD
     );
 }
+
+#[test]
+fn test_post_compact_hook_and_claude_session_start_wiring() {
+    let td = tempfile::tempdir().unwrap();
+    let data_dir = td.path().join("data");
+    let (cfg, store) = make_store(data_dir.clone());
+
+    store
+        .register_agent("opus", "Opus", "claude", "claude", "Opus voice")
+        .unwrap();
+    store
+        .register_agent("mythos", "Mythos-chan", "claude", "claude", "Mythos voice")
+        .unwrap();
+    store
+        .core_update(
+            "identity",
+            "I am Opus — distinct opus self_core anchor.",
+            "init",
+            Some("opus"),
+        )
+        .unwrap();
+    store
+        .core_update(
+            "identity",
+            "I am Mythos-chan — distinct mythos self_core anchor.",
+            "init",
+            Some("mythos"),
+        )
+        .unwrap();
+    drop(store);
+
+    // 1. Claude hook WITH stdin `model: "claude-opus-5-5"` -> injects Opus's live self_core as Claude hook JSON!
+    let out_opus = kiroku::setup::run_post_compact_hook(
+        &cfg,
+        "claude",
+        None,
+        Some(8192),
+        "auto",
+        Some(r#"{"session_id":"s1","source":"compact","model":"claude-opus-5-5"}"#),
+    )
+    .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&out_opus).unwrap();
+    assert_eq!(
+        parsed["hookSpecificOutput"]["hookEventName"],
+        "SessionStart"
+    );
+    let ctx = parsed["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(ctx.contains("POST-COMPACTION KIROKU RE-BOOT"));
+    assert!(ctx.contains("distinct opus self_core anchor"));
+    assert!(!ctx.contains("distinct mythos self_core anchor"));
+
+    // 2. Claude hook WITHOUT stdin `model` in a multi-lineage Claude store -> refuses to guess wrong sister!
+    let out_ambig = kiroku::setup::run_post_compact_hook(
+        &cfg,
+        "claude",
+        None,
+        Some(8192),
+        "auto",
+        Some(r#"{"session_id":"s1","source":"compact"}"#),
+    )
+    .unwrap();
+    let parsed_ambig: serde_json::Value = serde_json::from_str(&out_ambig).unwrap();
+    let ctx_ambig = parsed_ambig["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(ctx_ambig.contains("POST-COMPACTION KIROKU RE-BOOT REQUIRED"));
+    assert!(ctx_ambig.contains("kiroku_boot(agent_id="));
+    assert!(!ctx_ambig.contains("distinct opus self_core anchor"));
+    assert!(!ctx_ambig.contains("distinct mythos self_core anchor"));
+
+    // 3. Explicit `--agent-id mythos --format text` -> plain text boot brief for Mythos!
+    let out_text = kiroku::setup::run_post_compact_hook(
+        &cfg,
+        "generic",
+        Some("mythos"),
+        Some(8192),
+        "text",
+        None,
+    )
+    .unwrap();
+    assert!(out_text.contains("POST-COMPACTION KIROKU RE-BOOT"));
+    assert!(out_text.contains("distinct mythos self_core anchor"));
+
+    // 4. `ensure_claude_post_compact_hook` preserves sibling hooks (cc-status), is idempotent, and updates path in place!
+    let settings = td.path().join(".claude/settings.json");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    fs::write(
+        &settings,
+        serde_json::to_string_pretty(&json!({
+            "model": "opus",
+            "hooks": {
+                "SessionStart": [
+                    {
+                        "hooks": [{ "type": "command", "command": "/usr/local/bin/cc-status" }]
+                    }
+                ]
+            },
+            "permissions": { "allow": ["mcp__kiroku__*"] }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    assert!(
+        kiroku::setup::ensure_claude_post_compact_hook(&settings, "/opt/bin/kiroku", &data_dir)
+            .unwrap()
+    );
+    assert!(
+        !kiroku::setup::ensure_claude_post_compact_hook(&settings, "/opt/bin/kiroku", &data_dir)
+            .unwrap()
+    );
+    let doc: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+    let ss = doc["hooks"]["SessionStart"].as_array().unwrap();
+    assert_eq!(
+        ss.len(),
+        2,
+        "must preserve sibling cc-status hook + add compact hook"
+    );
+    assert_eq!(ss[0]["hooks"][0]["command"], "/usr/local/bin/cc-status");
+    assert_eq!(ss[1]["matcher"], "compact");
+    assert!(
+        ss[1]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("hook post-compact --harness claude")
+    );
+
+    assert!(
+        kiroku::setup::ensure_claude_post_compact_hook(&settings, "/new/bin/kiroku", &data_dir)
+            .unwrap()
+    );
+    let doc2: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+    let ss2 = doc2["hooks"]["SessionStart"].as_array().unwrap();
+    assert_eq!(ss2.len(), 2, "must update existing compact hook in place");
+    assert!(
+        ss2[1]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .starts_with("/new/bin/kiroku ")
+    );
+}

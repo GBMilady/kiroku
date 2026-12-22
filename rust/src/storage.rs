@@ -1163,9 +1163,10 @@ impl ChronicleStore {
         integrity_key: Option<&[u8]>,
         allow_keyed_genesis: bool,
     ) -> Result<()> {
-        // Always ensure baseline + integrity tables exist idempotently
+        // Always ensure baseline + integrity tables and additive v1.4.3 episode privacy columns exist idempotently
         conn.execute_batch(BASE_SCHEMA_SQL)?;
         conn.execute_batch(crate::integrity::INTEGRITY_SCHEMA_SQL)?;
+        Self::ensure_episode_privacy_columns(conn)?;
 
         if from_ver < 1 {
             Self::migrate_v2(conn)?;
@@ -1479,6 +1480,20 @@ impl ChronicleStore {
             .query_map([], |r| r.get::<_, String>(1))?
             .collect::<std::result::Result<HashSet<_>, _>>()?;
         Ok(cols)
+    }
+
+    fn ensure_episode_privacy_columns(conn: &Connection) -> Result<()> {
+        let ep_cols = Self::table_columns(conn, "episodes")?;
+        for (col, ddl) in [
+            ("discreet", "INTEGER NOT NULL DEFAULT 0"),
+            ("discreet_challenged_by", "TEXT"),
+            ("discreet_challenge_reason", "TEXT"),
+        ] {
+            if !ep_cols.contains(col) {
+                conn.execute(&format!("ALTER TABLE episodes ADD COLUMN {col} {ddl}"), [])?;
+            }
+        }
+        Ok(())
     }
 
     fn migrate_v2(conn: &Connection) -> Result<()> {

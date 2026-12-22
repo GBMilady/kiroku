@@ -152,9 +152,12 @@ kiroku install-mcp --harness claude --agent-id opus --apply
 # (makes "Kiroku (記録)" appear directly in Agents -> <profile> -> Memory & Context -> Memory provider)
 kiroku install-hermes-plugin --profile default --apply
 
-# Keep installed stock SKILL.md, Hermes plugins, and fenced <!-- kiroku:protocol:begin --> blocks in sync across upgrades
+# Keep installed stock SKILL.md, Hermes plugins, Claude post-compaction hooks, and fenced <!-- kiroku:protocol:begin --> blocks in sync across upgrades
 # (also runs automatically on `kiroku daemon` startup when `[updates] auto_sync_harnesses = true`; preserves customized skills)
 kiroku sync-harnesses --apply
+
+# Deterministic post-compaction re-anchor helper (auto-wired into Claude Code `SessionStart[compact]` hook)
+kiroku hook post-compact --harness claude
 ```
 
 Drop [skills/kiroku/SKILL.md](skills/kiroku/SKILL.md) into your harness skills directory and add the 5-line Turn-1 Boot block from [BOOTSTRAP.md](BOOTSTRAP.md#step-4-install-the-skill--turn-1-boot-instructions) to your global rules (`CLAUDE.md`, `GEMINI.md`, `AGENTS.md`).

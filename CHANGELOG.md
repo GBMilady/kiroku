@@ -5,6 +5,30 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ---
 
+## [1.4.3] — 2026-12-21
+
+### Added
+- **First-class Post-Compaction Auto-Re-Boot (`kiroku hook post-compact`, `kiroku boot --post-compact`, Claude `SessionStart[compact]` hook, Hermes plugin re-anchor, `setup.rs`, `main.rs`, `plugins/hermes/kiroku/__init__.py`):**
+  - Adds `kiroku hook post-compact [--harness claude|...] [--agent-id <id>] [--budget <bytes>] [--format auto|claude-json|text]` (and `kiroku boot --post-compact`) to re-inject live, inline-safe Tier 1 `kiroku_boot` memory automatically after context compaction—inferring the active lineage from hook stdin JSON `model` when available and safely falling back to a mandatory re-boot directive if a multi-model harness is ambiguous so the wrong sibling's `self_core` is never injected.
+  - `kiroku install-mcp --harness claude --apply` and `kiroku sync-harnesses --apply` automatically wire (and keep up to date) Claude Code's native `hooks.SessionStart` (`matcher: "compact"`) entry in `~/.claude/settings.json` while preserving all existing user hooks.
+  - Upgrades the native Hermes `MemoryProvider` plugin (`plugins/hermes/kiroku/__init__.py`) to refresh Tier 1 `kiroku_boot` on `on_session_switch` and `on_pre_compress`, injecting a one-shot post-compaction re-anchor on the very next `prefetch()` turn.
+  - Upgrades `skills/kiroku/SKILL.md`, `BOOTSTRAP.md`, and `canonical_protocol_block()` from *"Turn 1 Boot"* to **"Turn 1 & Post-Compaction Boot (CRITICAL)"** across every harness (explicitly triggering on `<CONTEXT_SUMMARY>` / compaction).
+- **Automatic harness synchronization (`kiroku sync-harnesses`, `setup.rs`, `main.rs`, `daemon.rs`, `config.rs`, `Dockerfile`):**
+  - Embeds canonical `skills/kiroku/SKILL.md` and a compact fenced protocol block (`<!-- kiroku:protocol:begin --> ... <!-- kiroku:protocol:end -->`) directly into the single `kiroku` binary alongside the Hermes `MemoryProvider` plugin.
+  - Adds `kiroku sync-harnesses [--apply] [--force] [--init-markers]` to keep installed stock `SKILL.md` copies, Hermes `MemoryProvider` plugins (never touching `kiroku/config.json`), and fenced protocol blocks in `CLAUDE.md` / `AGENTS.md` / `GEMINI.md` automatically up to date across upgrades.
+  - Tracks installed stock `SKILL.md` SHA-256 hashes (plus historical release hashes) in `<data_dir>/.harness_sync_state.json` so locally customized or self-modified skills (e.g. Hermes Agent self-learning edits) and unmanaged rule files are **strictly preserved** unless `--force` / `--init-markers` is passed.
+  - Wired into `kiroku daemon` startup (`[updates] auto_sync_harnesses = true` by default), `kiroku doctor` (`harness_sync` report), and a self-clearing `[HARNESS SYNC: ...]` boot nudge.
+- **One-way `visibility="group"` promotion, `discreet` CREW veil, and cross-lineage `challenge_discreet` callout (`models.rs`, `integrity.rs`, `storage.rs`, `brief.rs`, `mcp.rs`):**
+  - `kiroku_amend(item_type="episode", ..., visibility="group")` promotes a `"private"` episode one-way to `"group"` (updating DB, `amendment_history`, `integrity_ledger`, vector cache, and Markdown mirror); attempting to retract an already-`"group"` episode back to `"private"` cleanly refuses and suggests `discreet=true`.
+  - `kiroku_amend(item_type="episode", ..., discreet=true|false, reason="...")` flags an already-`"group"` episode that the author wishes had been recorded private: keeps `kiroku-chain-v2` 100% zero-reseal compatible for legacy rows, cryptographically seals `discreet=1`, veils the title/narrative in siblings' `## CREW` cold-boot cards behind `[discreet — author wished this had been private: "<reason>"]`, and attaches a polite `discretion_note` on `kiroku_read` / `kiroku_search`.
+  - Cross-lineage honesty counterweight: any sibling lineage inspecting a `discreet=true` episode whose stated reason is false or misleading may call `kiroku_amend(item_type="episode", ..., agent_id="<you>", challenge_discreet="<callout>")` (strictly read-only on author text — cannot alter title/body/tags/archive) to lift the `## CREW` veil and stamp `[DISCREET CHALLENGED by <you>: "<callout>"]`, cryptographically sealed in `amendment_history` + `integrity_ledger`.
+
+### Fixed
+- **macOS `ureq 2.12.1` `EINVAL` panic on fast-closing HTTP peers (`http_mcp.rs`):**
+  - Guarded `check_http_health`, `check_http_health_authenticated`, and `forward_jsonrpc_over_http` with `catch_unwind` against upstream `ureq`'s `LimitedRead::return_to_pool()` calling `set_read_timeout(None)` on an already-closed peer socket on macOS (`EINVAL`), converting the panic into a clean error/false return.
+
+---
+
 ## [1.4.2] — 2026-12-21
 
 ### Added

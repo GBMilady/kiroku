@@ -49,6 +49,25 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum HookAction {
+    /// Emit a fast, inline-safe post-compaction Tier 1 Kiroku re-boot payload (reads optional hook JSON from stdin)
+    PostCompact {
+        /// Target harness format (`claude`, `codex`, `opencode`, `gemini`, `antigravity`, `generic`)
+        #[arg(long, default_value = "generic")]
+        harness: String,
+        /// Explicit agent/lineage identity (overrides stdin model inference)
+        #[arg(long)]
+        agent_id: Option<String>,
+        /// Optional soft byte budget (default: min(config.brief_budget_bytes, 8192))
+        #[arg(long)]
+        budget: Option<usize>,
+        /// Output format: `auto` (claude-json for --harness claude, text otherwise), `claude-json`, or `text`
+        #[arg(long, default_value = "auto")]
+        format: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum AliasAction {
     /// List default agent_id, [aliases], and [workspace_aliases] from config.toml
     List,
@@ -297,6 +316,15 @@ enum Commands {
         /// Boot stage for `brief` output: `full` (default Stage 1) or `context` (Stage 2 multi-harness continuation)
         #[arg(long, default_value = "full")]
         stage: String,
+        /// Format as an explicit post-compaction re-anchor brief (inline-safe <=8 KiB default)
+        #[arg(long)]
+        post_compact: bool,
+    },
+
+    /// Harness lifecycle hooks (e.g. deterministic post-compaction Tier 1 re-boot)
+    Hook {
+        #[command(subcommand)]
+        action: HookAction,
     },
 
     /// Run hybrid/FTS/semantic search
@@ -742,47 +770,91 @@ fn main() -> Result<()> {
             facts,
             budget,
             stage,
+            post_compact,
         } => {
-            let eff_budget = budget.unwrap_or(cfg.brief_budget_bytes).clamp(
-                kiroku::config::MIN_BRIEF_BUDGET_BYTES,
-                kiroku::config::MAX_BRIEF_BUDGET_BYTES,
-            );
-            let store = ChronicleStore::open(cfg)?;
-            let is_stage2 = matches!(
-                stage.trim().to_lowercase().as_str(),
-                "context" | "stage2" | "2"
-            );
-            let eff_eps = if format == "brief" {
-                episodes.max(6)
+            if post_compact {
+                let out = kiroku::setup::run_post_compact_hook(
+                    &cfg,
+                    "generic",
+                    cli.agent.as_deref(),
+                    budget,
+                    "text",
+                    None,
+                )?;
+                println!("{out}");
             } else {
-                episodes
-            };
-            let eff_grp = if format == "brief" {
-                group_episodes.max(4)
-            } else {
-                group_episodes
-            };
-            let eff_chs = if format == "brief" {
-                chapters.max(4)
-            } else {
-                chapters
-            };
-            let eff_facts = if format == "brief" {
-                facts.max(16)
-            } else {
-                facts
-            };
-            let payload = store.boot(cli.agent.as_deref(), eff_eps, eff_grp, eff_chs, eff_facts)?;
-            if format == "brief" {
-                if is_stage2 {
-                    println!("{}", render_boot_stage2(&payload, eff_budget));
+                let eff_budget = budget.unwrap_or(cfg.brief_budget_bytes).clamp(
+                    kiroku::config::MIN_BRIEF_BUDGET_BYTES,
+                    kiroku::config::MAX_BRIEF_BUDGET_BYTES,
+                );
+                let store = ChronicleStore::open(cfg)?;
+                let is_stage2 = matches!(
+                    stage.trim().to_lowercase().as_str(),
+                    "context" | "stage2" | "2"
+                );
+                let eff_eps = if format == "brief" {
+                    episodes.max(6)
                 } else {
-                    println!("{}", render_boot_brief(&payload, eff_budget));
+                    episodes
+                };
+                let eff_grp = if format == "brief" {
+                    group_episodes.max(4)
+                } else {
+                    group_episodes
+                };
+                let eff_chs = if format == "brief" {
+                    chapters.max(4)
+                } else {
+                    chapters
+                };
+                let eff_facts = if format == "brief" {
+                    facts.max(16)
+                } else {
+                    facts
+                };
+                let payload =
+                    store.boot(cli.agent.as_deref(), eff_eps, eff_grp, eff_chs, eff_facts)?;
+                if format == "brief" {
+                    if is_stage2 {
+                        println!("{}", render_boot_stage2(&payload, eff_budget));
+                    } else {
+                        println!("{}", render_boot_brief(&payload, eff_budget));
+                    }
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&payload)?);
                 }
-            } else {
-                println!("{}", serde_json::to_string_pretty(&payload)?);
             }
         }
+        Commands::Hook { action } => match action {
+            HookAction::PostCompact {
+                harness,
+                agent_id,
+                budget,
+                format,
+            } => {
+                use std::io::{IsTerminal, Read};
+                let stdin_json = if !std::io::stdin().is_terminal() {
+                    let mut buf = String::new();
+                    let _ = std::io::stdin().take(65_536).read_to_string(&mut buf);
+                    if buf.trim().is_empty() {
+                        None
+                    } else {
+                        Some(buf)
+                    }
+                } else {
+                    None
+                };
+                let out = kiroku::setup::run_post_compact_hook(
+                    &cfg,
+                    &harness,
+                    agent_id.as_deref().or(cli.agent.as_deref()),
+                    budget,
+                    &format,
+                    stdin_json.as_deref(),
+                )?;
+                println!("{out}");
+            }
+        },
         Commands::Search {
             query,
             scopes,
