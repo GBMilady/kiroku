@@ -533,6 +533,8 @@ pub struct AppUpdateInfo {
     pub latest_version: Option<String>,
     pub tag_name: Option<String>,
     pub update_available: bool,
+    #[serde(default)]
+    pub is_dev_ahead: bool,
     pub release_name: Option<String>,
     pub published_at: Option<String>,
     pub changelog_md: Option<String>,
@@ -4268,6 +4270,7 @@ impl DesktopStore {
                 latest_version: None,
                 tag_name: None,
                 update_available: false,
+                is_dev_ahead: false,
                 release_name: None,
                 published_at: None,
                 changelog_md: None,
@@ -4296,6 +4299,10 @@ impl DesktopStore {
                 .latest_version
                 .as_deref()
                 .is_some_and(|l| is_newer_semver(l, &current));
+            cached.is_dev_ahead = cached
+                .latest_version
+                .as_deref()
+                .is_some_and(|l| is_newer_semver(&current, l));
             return Ok(cached);
         }
 
@@ -4325,6 +4332,7 @@ impl DesktopStore {
                     latest_version: None,
                     tag_name: None,
                     update_available: false,
+                    is_dev_ahead: false,
                     release_name: None,
                     published_at: None,
                     changelog_md: None,
@@ -4342,6 +4350,7 @@ impl DesktopStore {
                 latest_version: None,
                 tag_name: None,
                 update_available: false,
+                is_dev_ahead: false,
                 release_name: None,
                 published_at: None,
                 changelog_md: None,
@@ -5141,6 +5150,9 @@ fn parse_github_release_json(
     let update_available = latest
         .as_deref()
         .is_some_and(|l| is_newer_semver(l, current));
+    let is_dev_ahead = latest
+        .as_deref()
+        .is_some_and(|l| is_newer_semver(current, l));
     let assets = body
         .get("assets")
         .and_then(|v| v.as_array())
@@ -5153,6 +5165,7 @@ fn parse_github_release_json(
         latest_version: latest,
         tag_name,
         update_available,
+        is_dev_ahead,
         release_name: body
             .get("name")
             .and_then(|v| v.as_str())
@@ -6185,9 +6198,17 @@ fn locate_kiroku_binary(data_dir: &Path) -> Option<PathBuf> {
         "kiroku"
     };
     let mut candidates: Vec<PathBuf> = Vec::new();
+    // 1. Explicit developer / power-user override
     if let Some(env_bin) = std::env::var_os("KIROKU_BIN") {
         candidates.push(PathBuf::from(env_bin));
     }
+    // 2. Bundled Tauri sidecar shipped alongside Kiroku Chronicle (Desktop + Daemon in lockstep!)
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        candidates.push(exe_dir.join(bin_name));
+    }
+    // 3. Standalone CLI / Daemon install locations
     if let Some(parent) = data_dir.parent() {
         candidates.push(parent.join("bin").join(bin_name));
     }
@@ -8786,11 +8807,22 @@ old-alias = "neon"
         });
         let info = parse_github_release_json(&fake_rel, "GBMilady/kiroku", "1.5.0", None);
         assert!(info.update_available);
+        assert!(!info.is_dev_ahead);
         assert_eq!(info.latest_version.as_deref(), Some("9.9.0"));
         assert_eq!(
             info.changelog_md.as_deref(),
             Some("## Highlights\n- New updater")
         );
+
+        let same_rel = serde_json::json!({ "tag_name": "v1.5.0", "name": "v1.5.0", "body": "" });
+        let same_info = parse_github_release_json(&same_rel, "GBMilady/kiroku", "1.5.0", None);
+        assert!(!same_info.update_available);
+        assert!(!same_info.is_dev_ahead);
+
+        let older_rel = serde_json::json!({ "tag_name": "v1.4.4", "name": "v1.4.4", "body": "" });
+        let dev_info = parse_github_release_json(&older_rel, "GBMilady/kiroku", "1.5.0", None);
+        assert!(!dev_info.update_available);
+        assert!(dev_info.is_dev_ahead);
 
         // Post-update state seeds silently on fresh install, then triggers on version upgrade!
         let dir = std::env::temp_dir().join(format!("kiroku-upd-test-{}", std::process::id()));

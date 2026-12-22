@@ -207,6 +207,7 @@
     updateInfo: null,
     updateInstalling: false,
     updateInstallResult: null,
+    updateShowNotes: false,
     postUpdateState: null,
     postUpdateBusy: false,
     postUpdateResult: null,
@@ -7821,37 +7822,61 @@
   function renderUpdateModal() {
     const info = state.updateInfo;
     if (!info) return;
+    const isAvail = Boolean(info.update_available && info.latest_version);
+    const isDev = !isAvail && Boolean(info.is_dev_ahead);
     const targetVer = info.latest_version || info.current_version;
-    $('update-modal-title').textContent = info.update_available ? 'UPDATE AVAILABLE' : 'UP TO DATE';
-    $('update-modal-meta-right').textContent = info.published_at ? fmtStamp(info.published_at, 'date') : '';
+    const pubDate = info.published_at ? fmtStamp(info.published_at, 'date') : '';
+
+    $('update-modal-title').textContent = isAvail
+      ? 'UPDATE AVAILABLE'
+      : isDev
+        ? 'DEV BUILD'
+        : 'UP TO DATE';
+    $('update-modal-meta-right').textContent = '';
 
     const body = $('update-modal-body');
     const leftActs = $('update-foot-left');
     const rightActs = $('update-foot-actions');
     clear(body); clear(leftActs); clear(rightActs);
 
-    // Clean single-row release header (no orphan line wraps, no redundant top bubble)
-    const hero = el('div', 'upd-hero');
+    // Clean, unambiguous 3-state hero bar
+    const hero = el('div', 'upd-hero' + (isDev ? ' dev' : ''));
     const hLeft = el('div', 'upd-hero-left');
-    hLeft.appendChild(el('div', 'upd-hero-title', info.release_name || `Kiroku v${targetVer}`));
-    const subBits = [];
-    if (info.installer_asset) {
-      const mb = info.installer_asset.size_bytes > 0
-        ? ` (${(info.installer_asset.size_bytes / (1024 * 1024)).toFixed(1)} MB)`
-        : '';
-      subBits.push(`${info.installer_asset.name}${mb}`);
+    if (isAvail) {
+      hLeft.appendChild(el('div', 'upd-hero-title', info.release_name || `Kiroku v${targetVer}`));
+      const subBits = [];
+      if (pubDate) subBits.push(`Published ${pubDate}`);
+      if (info.installer_asset) {
+        const mb = info.installer_asset.size_bytes > 0
+          ? ` (${(info.installer_asset.size_bytes / (1024 * 1024)).toFixed(1)} MB)`
+          : '';
+        subBits.push(`${info.installer_asset.name}${mb}`);
+      }
+      if (subBits.length) hLeft.appendChild(el('div', 'upd-hero-sub', subBits.join(' · ')));
+      hero.append(hLeft, el('span', 'upd-ver-badge', `v${info.current_version} → v${targetVer}`));
+    } else if (isDev) {
+      hLeft.appendChild(el('div', 'upd-hero-title', `Running v${info.current_version}`));
+      const latestDesc = info.latest_version
+        ? `Ahead of latest public release (v${info.latest_version}${pubDate ? ` · ${pubDate}` : ''})`
+        : 'Running local development build';
+      hLeft.appendChild(el('div', 'upd-hero-sub', latestDesc));
+      hero.append(hLeft, el('span', 'upd-ver-badge dev', 'DEV'));
+    } else {
+      hLeft.appendChild(el('div', 'upd-hero-title', `Kiroku Chronicle v${info.current_version}`));
+      hLeft.appendChild(el('div', 'upd-hero-sub', `Latest public release${pubDate ? ` · Published ${pubDate}` : ''}`));
+      hero.append(hLeft, el('span', 'upd-ver-badge', 'LATEST ✓'));
     }
-    if (info.cli_version && info.cli_version !== info.current_version) {
-      subBits.push(`Daemon v${info.cli_version}`);
-    }
-    if (subBits.length) hLeft.appendChild(el('div', 'upd-hero-sub', subBits.join(' · ')));
-    const verBadge = el(
-      'span',
-      'upd-ver-badge',
-      info.update_available ? `v${info.current_version} → v${targetVer}` : `v${info.current_version}`
-    );
-    hero.append(hLeft, verBadge);
     body.appendChild(hero);
+
+    // Explicitly explain daemon skew only when running an unbundled/older server binary
+    if (!isAvail && info.cli_version && info.cli_version !== info.current_version) {
+      const skew = el('div', 'upd-skew-banner');
+      skew.append(
+        el('span', 'mono-strong', 'DAEMON SKEW'),
+        el('span', '', `Installed daemon: v${info.cli_version} (desktop is v${info.current_version})`)
+      );
+      body.appendChild(skew);
+    }
 
     if (info.error) {
       const errBox = el('div', 'ops-console fault');
@@ -7859,11 +7884,18 @@
       body.appendChild(errBox);
     }
 
-    const logBox = el('div', 'upd-changelog');
-    logBox.appendChild(renderSafeMarkdown(
-      info.changelog_md || 'No release notes published for this tag yet.'
-    ));
-    body.appendChild(logBox);
+    // Show full Markdown changelog automatically when an update is available,
+    // and keep Up-To-Date / Dev dialogs crisp & compact unless the user toggles release notes!
+    if (isAvail || (state.updateShowNotes && info.changelog_md)) {
+      if (!isAvail && info.latest_version) {
+        body.appendChild(el('div', 'meta-k', `RELEASE NOTES · v${info.latest_version}`));
+      }
+      const logBox = el('div', 'upd-changelog');
+      logBox.appendChild(renderSafeMarkdown(
+        info.changelog_md || 'No release notes published for this tag yet.'
+      ));
+      body.appendChild(logBox);
+    }
 
     if (state.updateInstallResult) {
       const res = state.updateInstallResult;
@@ -7871,19 +7903,28 @@
     }
 
     if (info.release_url) {
-      const ghBtn = el('button', 'mini-btn', 'GITHUB RELEASE ↗');
+      const ghBtn = el('button', 'mini-btn', isDev ? 'GITHUB RELEASES ↗' : 'GITHUB RELEASE ↗');
       ghBtn.type = 'button';
       ghBtn.addEventListener('click', () => invoke('open_github_release_url', { url: info.release_url }).catch(reportFault('OPEN URL FAILED')));
       leftActs.appendChild(ghBtn);
     }
+    if (!isAvail && info.changelog_md) {
+      const notesBtn = el('button', 'mini-btn', state.updateShowNotes ? 'HIDE NOTES' : (isDev ? `v${targetVer} NOTES` : 'RELEASE NOTES'));
+      notesBtn.type = 'button';
+      notesBtn.addEventListener('click', () => {
+        state.updateShowNotes = !state.updateShowNotes;
+        renderUpdateModal();
+      });
+      leftActs.appendChild(notesBtn);
+    }
 
-    const cancelBtn = el('button', 'mini-btn', state.updateInstallResult ? 'CLOSE' : 'CANCEL');
-    cancelBtn.type = 'button';
-    cancelBtn.disabled = state.updateInstalling;
-    cancelBtn.addEventListener('click', closeUpdateModal);
-    rightActs.appendChild(cancelBtn);
+    const closeBtn = el('button', isAvail ? 'mini-btn' : 'inv-btn', isAvail && !state.updateInstallResult ? 'CANCEL' : 'CLOSE');
+    closeBtn.type = 'button';
+    closeBtn.disabled = state.updateInstalling;
+    closeBtn.addEventListener('click', closeUpdateModal);
+    rightActs.appendChild(closeBtn);
 
-    if (info.update_available && info.tag_name) {
+    if (isAvail && info.tag_name) {
       const instBtn = el('button', 'inv-btn', state.updateInstalling ? 'INSTALLING…' : 'INSTALL UPDATE');
       instBtn.type = 'button';
       instBtn.disabled = state.updateInstalling;
@@ -7899,6 +7940,7 @@
   }
 
   function openUpdateModal() {
+    state.updateShowNotes = false;
     closeActiveDropdown();
     closeCmdk();
     closeSpotlight();

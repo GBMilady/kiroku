@@ -2006,6 +2006,7 @@ mark.hl { background: rgb(var(--cyan-rgb) / 0.2); color: var(--white); font-weig
   border-left: 3px solid var(--emerald);
   background: var(--bg);
 }
+.upd-hero.dev { border-left-color: var(--cyan); }
 .upd-hero-left { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .upd-hero-title { font-family: var(--display); font-size: 15px; font-weight: 900; color: var(--white); letter-spacing: 0.04em; }
 .upd-hero-sub { font-family: var(--mono); font-size: 11px; color: var(--text-dim); }
@@ -2023,6 +2024,11 @@ mark.hl { background: rgb(var(--cyan-rgb) / 0.2); color: var(--white); font-weig
   letter-spacing: 0.08em;
   white-space: nowrap;
   flex-shrink: 0;
+}
+.upd-ver-badge.dev {
+  border-color: var(--cyan);
+  background: rgb(var(--cyan-rgb) / 0.14);
+  color: var(--cyan);
 }
 .update-modal-body {
   padding: 16px 20px;
