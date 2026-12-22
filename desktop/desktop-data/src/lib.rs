@@ -329,6 +329,66 @@ pub struct SleepAgentPreview {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmbedderModelSpecInfo {
+    pub preset: String,
+    pub model_id: String,
+    pub hf_repo: String,
+    pub dir_slug: String,
+    pub license: String,
+    pub dims: usize,
+    pub native_dims: usize,
+    pub mrl_dims: Vec<usize>,
+    pub min_similarity: f64,
+    pub approx_disk_mb: u64,
+    pub approx_daemon_rss_mb: u64,
+    pub summary: String,
+    pub init_command: String,
+    pub installed: bool,
+    pub disk_bytes: u64,
+    pub recommended_en: bool,
+    pub recommended_cjk: bool,
+    pub feasible: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HardwareProbeSummary {
+    pub os: String,
+    pub arch: String,
+    pub logical_cores: usize,
+    pub perf_cores: usize,
+    pub total_ram_mb: Option<u64>,
+    pub available_ram_mb: Option<u64>,
+    pub wired_ram_mb: Option<u64>,
+    pub disk_free_mb: Option<u64>,
+    pub gpu_hint: Option<String>,
+    pub simd: Vec<String>,
+    pub local_llm_processes: Vec<String>,
+    pub local_http_endpoints: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmbedderCatalogSnapshot {
+    pub hardware: HardwareProbeSummary,
+    pub recommended_en: String,
+    pub recommended_cjk: String,
+    pub heavy_feasible: bool,
+    pub http_available: bool,
+    pub rationale: String,
+    pub kiroku_bin: Option<String>,
+    pub models: Vec<EmbedderModelSpecInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmbedderDownloadResult {
+    pub preset: String,
+    pub model_id: String,
+    pub installed: bool,
+    pub daemon_reloaded: bool,
+    pub needs_reembed: bool,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupDestPreview {
     pub path: String,
     pub mounted: bool,
@@ -1629,9 +1689,9 @@ impl DesktopStore {
 
     pub fn list_raw_turns(&self, query: Option<&str>, limit: usize) -> Result<Vec<RawTurnRow>> {
         let conn = self.conn()?;
+        let lim = limit.clamp(1, 150);
         let q = query.map(str::trim).filter(|s| !s.is_empty());
         let mut args = SqlArgs::default();
-        args.bind(limit.clamp(1, 150) as i64);
         let match_clause = match q.and_then(SearchQuery::parse) {
             Some(sq) => format!("WHERE {}", RAW_SOURCE.match_sql(&sq, &mut args)),
             None => String::new(),
@@ -1642,31 +1702,51 @@ impl DesktopStore {
                     content, char_count
              FROM raw_index
              {match_clause}
-             ORDER BY occurred_at DESC
-             LIMIT ?1"
+             ORDER BY occurred_at DESC, rowid DESC"
         );
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(params_from_iter(args.0), |r| {
-                let content: String = r.get(11)?;
-                Ok(RawTurnRow {
-                    id: r.get(0)?,
-                    conversation_id: r.get(1)?,
-                    step_index: r.get(2)?,
-                    role: r.get(3)?,
-                    local_date: r.get(4)?,
-                    occurred_at: r.get(5)?,
-                    thread_title: r.get(6)?,
-                    workspace: r.get(7)?,
-                    author_agent: r.get(8)?,
-                    model_name: r.get(9)?,
-                    thread_kind: r.get(10)?,
-                    snippet: truncate_chars(strip_raw_boilerplate(&content), 260),
-                    char_count: r.get(12)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        let mut raw_rows = stmt.query(params_from_iter(args.0))?;
+        let mut seen: HashSet<(String, String, String, String)> = HashSet::new();
+        let mut out: Vec<RawTurnRow> = Vec::with_capacity(lim);
+        while let Some(r) = raw_rows.next()? {
+            let conversation_id: String = r.get(1)?;
+            let role: String = r.get(3)?;
+            let occurred_at: String = r.get(5)?;
+            let content: String = r.get(11)?;
+            if !seen.insert((
+                conversation_id.clone(),
+                occurred_at.clone(),
+                role.clone(),
+                content.clone(),
+            )) {
+                continue;
+            }
+            let workspace_raw: String = r.get(7)?;
+            let workspace = if workspace_raw.trim().eq_ignore_ascii_case("unknown") {
+                String::new()
+            } else {
+                workspace_raw
+            };
+            out.push(RawTurnRow {
+                id: r.get(0)?,
+                conversation_id,
+                step_index: r.get(2)?,
+                role,
+                local_date: r.get(4)?,
+                occurred_at,
+                thread_title: r.get(6)?,
+                workspace,
+                author_agent: r.get(8)?,
+                model_name: r.get(9)?,
+                thread_kind: r.get(10)?,
+                snippet: truncate_chars(strip_raw_boilerplate(&content), 260),
+                char_count: r.get(12)?,
+            });
+            if out.len() >= lim {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     pub fn raw_turn_content(&self, id: &str) -> Result<String> {
@@ -2278,6 +2358,418 @@ impl DesktopStore {
             reconsider_if: None,
         }
     }
+
+    /// Return the curated ONNX embedding model catalog enriched with live hardware-probe
+    /// recommendations (delegated to `kiroku init --recommend` when installed, with graceful
+    /// offline fallback) and exact on-disk model installation state.
+    pub fn embedder_catalog(&self) -> Result<EmbedderCatalogSnapshot> {
+        let data_dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+        let kiroku_bin = locate_kiroku_binary(data_dir);
+        let probe: Option<serde_json::Value> = kiroku_bin.as_ref().and_then(|bin| {
+            let out = std::process::Command::new(bin)
+                .arg("--data-dir")
+                .arg(data_dir)
+                .args(["init", "--recommend"])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            serde_json::from_slice(&out.stdout).ok()
+        });
+
+        let hw_val = probe.as_ref().and_then(|v| v.get("hardware"));
+        let rec_val = probe.as_ref().and_then(|v| v.get("recommendation"));
+        let cat_val = probe
+            .as_ref()
+            .and_then(|v| v.get("catalog"))
+            .and_then(|v| v.as_array());
+
+        let logical_cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let hardware = HardwareProbeSummary {
+            os: hw_val
+                .and_then(|h| h.get("os"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(std::env::consts::OS)
+                .to_string(),
+            arch: hw_val
+                .and_then(|h| h.get("arch"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(std::env::consts::ARCH)
+                .to_string(),
+            logical_cores: hw_val
+                .and_then(|h| h.get("logical_cores"))
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(logical_cores),
+            perf_cores: hw_val
+                .and_then(|h| h.get("perf_cores"))
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(logical_cores),
+            total_ram_mb: hw_val
+                .and_then(|h| h.get("total_ram_mb"))
+                .and_then(|v| v.as_u64()),
+            available_ram_mb: hw_val
+                .and_then(|h| h.get("available_ram_mb"))
+                .and_then(|v| v.as_u64()),
+            wired_ram_mb: hw_val
+                .and_then(|h| h.get("wired_ram_mb"))
+                .and_then(|v| v.as_u64()),
+            disk_free_mb: hw_val
+                .and_then(|h| h.get("disk_free_mb"))
+                .and_then(|v| v.as_u64()),
+            gpu_hint: hw_val
+                .and_then(|h| h.get("gpu_hint"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            simd: hw_val
+                .and_then(|h| h.get("simd"))
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            local_llm_processes: hw_val
+                .and_then(|h| h.get("local_llm_processes"))
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            local_http_endpoints: hw_val
+                .and_then(|h| h.get("local_http_endpoints"))
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| {
+                            x.get("embeddings_url")
+                                .and_then(|u| u.as_str())
+                                .or_else(|| x.as_str())
+                                .map(str::to_string)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
+
+        let recommended_en = rec_val
+            .and_then(|r| r.get("english_primary"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("balanced")
+            .to_string();
+        let recommended_cjk = rec_val
+            .and_then(|r| r.get("multilingual_or_cjk"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("multilingual")
+            .to_string();
+        let heavy_feasible = rec_val
+            .and_then(|r| r.get("heavy_feasible"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let http_available = rec_val
+            .and_then(|r| r.get("http_available"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(!hardware.local_http_endpoints.is_empty());
+        let rationale = rec_val
+            .and_then(|r| r.get("rationale"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("Default desktop profile: `balanced` (bge-base int8, 110 MB disk, ~420 MB RSS) for English-primary stores, or `multilingual` (Arctic v2 @ MRL 256D) for Japanese/CJK stores.")
+            .to_string();
+
+        let models_root = data_dir.join("models");
+        let models = BUILTIN_ONNX_MODELS
+            .iter()
+            .map(|spec| {
+                let probed = cat_val.and_then(|arr| {
+                    arr.iter().find(|entry| {
+                        entry
+                            .get("preset")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|p| p.eq_ignore_ascii_case(spec.preset))
+                    })
+                });
+                let mdir = models_root.join(spec.dir_slug);
+                let installed = mdir.join(spec.onnx_local_name).is_file()
+                    && mdir.join("tokenizer.json").is_file();
+                let disk_bytes = if installed { dir_size_bytes(&mdir) } else { 0 };
+                let feasible = match spec.preset {
+                    "heavy" => heavy_feasible,
+                    "multilingual" => {
+                        recommended_cjk == "multilingual"
+                            || hardware.available_ram_mb.is_none_or(|a| a >= 2048)
+                    }
+                    _ => true,
+                };
+                EmbedderModelSpecInfo {
+                    preset: spec.preset.to_string(),
+                    model_id: probed
+                        .and_then(|p| p.get("model_id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(spec.model_id)
+                        .to_string(),
+                    hf_repo: probed
+                        .and_then(|p| p.get("hf_repo"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(spec.hf_repo)
+                        .to_string(),
+                    dir_slug: spec.dir_slug.to_string(),
+                    license: probed
+                        .and_then(|p| p.get("license"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(spec.license)
+                        .to_string(),
+                    dims: probed
+                        .and_then(|p| p.get("dims"))
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as usize)
+                        .unwrap_or(spec.dims),
+                    native_dims: probed
+                        .and_then(|p| p.get("native_dims"))
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as usize)
+                        .unwrap_or(spec.native_dims),
+                    mrl_dims: probed
+                        .and_then(|p| p.get("mrl_dims"))
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|x| x.as_u64().map(|n| n as usize))
+                                .collect()
+                        })
+                        .unwrap_or_else(|| spec.mrl_dims.to_vec()),
+                    min_similarity: probed
+                        .and_then(|p| p.get("min_similarity"))
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(spec.min_similarity),
+                    approx_disk_mb: probed
+                        .and_then(|p| p.get("approx_disk_mb"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(spec.approx_disk_mb),
+                    approx_daemon_rss_mb: probed
+                        .and_then(|p| p.get("approx_daemon_rss_mb"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(spec.approx_daemon_rss_mb),
+                    summary: probed
+                        .and_then(|p| p.get("summary"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(spec.summary)
+                        .to_string(),
+                    init_command: format!("kiroku init --embed-model {}", spec.preset),
+                    installed,
+                    disk_bytes,
+                    recommended_en: recommended_en.eq_ignore_ascii_case(spec.preset),
+                    recommended_cjk: recommended_cjk.eq_ignore_ascii_case(spec.preset),
+                    feasible,
+                }
+            })
+            .collect();
+
+        Ok(EmbedderCatalogSnapshot {
+            hardware,
+            recommended_en,
+            recommended_cjk,
+            heavy_feasible,
+            http_available,
+            rationale,
+            kiroku_bin: kiroku_bin.map(|p| p.to_string_lossy().into_owned()),
+            models,
+        })
+    }
+
+    /// Download and activate a canonical ONNX embedding model preset via the installed
+    /// `kiroku` CLI (`kiroku init --embed-model <preset>`), enforcing SHA-256 verification.
+    pub fn download_embedder_model(&self, preset: &str) -> Result<EmbedderDownloadResult> {
+        let norm = preset.trim().to_ascii_lowercase();
+        let spec = BUILTIN_ONNX_MODELS
+            .iter()
+            .find(|m| m.preset == norm)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Unsupported embedder preset {preset:?}. Allowed: balanced, fast, multilingual, heavy"
+                )
+            })?;
+        let data_dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+        let bin = locate_kiroku_binary(data_dir).ok_or_else(|| {
+            anyhow::anyhow!(
+                "kiroku CLI binary not found; run `kiroku init --embed-model {}` in a terminal to download {}",
+                spec.preset,
+                spec.model_id
+            )
+        })?;
+        let out = std::process::Command::new(&bin)
+            .arg("--data-dir")
+            .arg(data_dir)
+            .args(["init", "--embed-model", spec.preset])
+            .output()
+            .with_context(|| format!("failed to launch {}", bin.display()))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            anyhow::bail!("kiroku init --embed-model {} failed: {detail}", spec.preset);
+        }
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        let mdir = data_dir.join("models").join(spec.dir_slug);
+        let installed =
+            mdir.join(spec.onnx_local_name).is_file() && mdir.join("tokenizer.json").is_file();
+        let daemon_reloaded = parsed
+            .get("daemon_reloaded")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let needs_reembed = parsed
+            .get("next_steps")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str())
+                    .any(|s| s.contains("embed-missing"))
+            });
+        let summary = if needs_reembed {
+            format!(
+                "{} ready. Run `kiroku embed-missing --rechunk` to re-index existing turns.",
+                spec.model_id
+            )
+        } else {
+            format!("{} downloaded & activated.", spec.model_id)
+        };
+        Ok(EmbedderDownloadResult {
+            preset: spec.preset.to_string(),
+            model_id: spec.model_id.to_string(),
+            installed,
+            daemon_reloaded,
+            needs_reembed,
+            summary,
+        })
+    }
+}
+
+struct BuiltinOnnxModel {
+    preset: &'static str,
+    model_id: &'static str,
+    hf_repo: &'static str,
+    dir_slug: &'static str,
+    onnx_local_name: &'static str,
+    license: &'static str,
+    dims: usize,
+    native_dims: usize,
+    mrl_dims: &'static [usize],
+    min_similarity: f64,
+    approx_disk_mb: u64,
+    approx_daemon_rss_mb: u64,
+    summary: &'static str,
+}
+
+const BUILTIN_ONNX_MODELS: &[BuiltinOnnxModel] = &[
+    BuiltinOnnxModel {
+        preset: "balanced",
+        model_id: "BAAI/bge-base-en-v1.5",
+        hf_repo: "Xenova/bge-base-en-v1.5",
+        dir_slug: "bge-base-en-v1.5-onnx-int8",
+        onnx_local_name: "model_int8.onnx",
+        license: "MIT",
+        dims: 768,
+        native_dims: 768,
+        mrl_dims: &[768],
+        min_similarity: 0.58,
+        approx_disk_mb: 110,
+        approx_daemon_rss_mb: 420,
+        summary: "Default English tier: #1 EN/fuzzy recall, lower RAM & faster queries than bge-small",
+    },
+    BuiltinOnnxModel {
+        preset: "fast",
+        model_id: "BAAI/bge-small-en-v1.5",
+        hf_repo: "Qdrant/bge-small-en-v1.5-onnx-Q",
+        dir_slug: "bge-small-en-v1.5-onnx-Q",
+        onnx_local_name: "model_optimized.onnx",
+        license: "MIT",
+        dims: 384,
+        native_dims: 384,
+        mrl_dims: &[384],
+        min_similarity: 0.62,
+        approx_disk_mb: 67,
+        approx_daemon_rss_mb: 450,
+        summary: "Smallest disk download (67 MB, 384D) & legacy v1.3 fallback for constrained/headless machines",
+    },
+    BuiltinOnnxModel {
+        preset: "multilingual",
+        model_id: "Snowflake/snowflake-arctic-embed-m-v2.0",
+        hf_repo: "Snowflake/snowflake-arctic-embed-m-v2.0",
+        dir_slug: "snowflake-arctic-embed-m-v2.0-onnx-int8",
+        onnx_local_name: "model_int8.onnx",
+        license: "Apache-2.0",
+        dims: 256,
+        native_dims: 768,
+        mrl_dims: &[256, 768],
+        min_similarity: 0.32,
+        approx_disk_mb: 328,
+        approx_daemon_rss_mb: 1025,
+        summary: "Multilingual/CJK tier: MRL 256D default (tiny 6.5 MB/25K int8 slab), strong EN+JA cross-lingual",
+    },
+    BuiltinOnnxModel {
+        preset: "heavy",
+        model_id: "BAAI/bge-m3",
+        hf_repo: "Xenova/bge-m3",
+        dir_slug: "bge-m3-onnx-int8",
+        onnx_local_name: "model_int8.onnx",
+        license: "MIT",
+        dims: 1024,
+        native_dims: 1024,
+        mrl_dims: &[1024],
+        min_similarity: 0.30,
+        approx_disk_mb: 586,
+        approx_daemon_rss_mb: 2800,
+        summary: "Heavyweight 100+ language 1024D tier for >=32 GB free-RAM workstations (prefer HTTP/GPU when available)",
+    },
+];
+
+fn locate_kiroku_binary(data_dir: &Path) -> Option<PathBuf> {
+    let bin_name = if cfg!(windows) {
+        "kiroku.exe"
+    } else {
+        "kiroku"
+    };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(env_bin) = std::env::var_os("KIROKU_BIN") {
+        candidates.push(PathBuf::from(env_bin));
+    }
+    if let Some(parent) = data_dir.parent() {
+        candidates.push(parent.join("bin").join(bin_name));
+    }
+    if let Some(home) = user_home_dir() {
+        candidates.push(home.join("Kiroku").join("bin").join(bin_name));
+        candidates.push(home.join(".local").join("bin").join(bin_name));
+        candidates.push(home.join(".cargo").join("bin").join(bin_name));
+    }
+    #[cfg(unix)]
+    {
+        candidates.push(PathBuf::from("/opt/homebrew/bin").join(bin_name));
+        candidates.push(PathBuf::from("/usr/local/bin").join(bin_name));
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            candidates.push(dir.join(bin_name));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn dir_size_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter_map(|e| e.metadata().ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .sum()
 }
 
 const STOCK_CATEGORIES: [&str; 10] = [
@@ -2427,6 +2919,8 @@ impl SqlArgs {
 /// together form the haystack; `extra` is matched but only shown when nothing else hit.
 struct SearchSource {
     kind: &'static str,
+    tier_boost: i64,
+    dedup_group: Option<&'static str>,
     table: &'static str,
     filter: &'static str,
     fts: Option<&'static str>,
@@ -2443,6 +2937,8 @@ struct SearchSource {
 
 const EPISODE_SOURCE: SearchSource = SearchSource {
     kind: "episode",
+    tier_boost: 40,
+    dedup_group: None,
     table: "episodes",
     filter: "archived = 0",
     fts: None,
@@ -2460,6 +2956,8 @@ const EPISODE_SOURCE: SearchSource = SearchSource {
 
 const CHAPTER_SOURCE: SearchSource = SearchSource {
     kind: "chapter",
+    tier_boost: 35,
+    dedup_group: None,
     table: "chapters",
     filter: "archived = 0",
     fts: None,
@@ -2477,6 +2975,8 @@ const CHAPTER_SOURCE: SearchSource = SearchSource {
 
 const FACT_SOURCE: SearchSource = SearchSource {
     kind: "fact",
+    tier_boost: 30,
+    dedup_group: None,
     table: "facts",
     filter: "1",
     fts: None,
@@ -2494,6 +2994,8 @@ const FACT_SOURCE: SearchSource = SearchSource {
 
 const CORE_SOURCE: SearchSource = SearchSource {
     kind: "core",
+    tier_boost: 45,
+    dedup_group: None,
     table: "core_memory",
     filter: "1",
     fts: None,
@@ -2510,6 +3012,8 @@ const CORE_SOURCE: SearchSource = SearchSource {
 
 const RAW_SOURCE: SearchSource = SearchSource {
     kind: "raw",
+    tier_boost: 0,
+    dedup_group: Some("conversation_id, occurred_at, role, content"),
     table: "raw_index",
     filter: "1",
     fts: Some("raw_index_fts"),
@@ -2520,7 +3024,7 @@ const RAW_SOURCE: SearchSource = SearchSource {
     author: "author_agent",
     date: "local_date",
     occurred_at: "occurred_at",
-    meta: "workspace",
+    meta: "CASE WHEN lower(trim(ifnull(workspace, ''))) IN ('', 'unknown') THEN '' ELSE workspace END",
     active_fact: "0",
 };
 
@@ -2569,15 +3073,24 @@ impl SearchSource {
         )
     }
 
-    /// Rowids of every match, best first.
+    /// Rowids of every match, best first. When `dedup_group` is set, identical re-ingested
+    /// raw turns collapse to the newest rowid so counts and hits stay duplicate-free.
     fn matching_rowids(&self, conn: &Connection, q: &SearchQuery) -> Result<Vec<i64>> {
         let mut args = SqlArgs::default();
         let matches = self.match_sql(q, &mut args);
         let rank = self.rank_sql(q, &mut args);
-        let sql = format!(
-            "SELECT rowid FROM {} WHERE {} AND {matches} ORDER BY {rank} DESC, {} DESC, {}",
-            self.table, self.filter, self.occurred_at, self.id
-        );
+        let sql = match self.dedup_group {
+            Some(group) => format!(
+                "SELECT max(rowid) FROM {} WHERE {} AND {matches}
+                 GROUP BY {group}
+                 ORDER BY max({rank}) DESC, {} DESC, max({})",
+                self.table, self.filter, self.occurred_at, self.id
+            ),
+            None => format!(
+                "SELECT rowid FROM {} WHERE {} AND {matches} ORDER BY {rank} DESC, {} DESC, {}",
+                self.table, self.filter, self.occurred_at, self.id
+            ),
+        };
         let mut stmt = conn.prepare(&sql)?;
         let ids = stmt
             .query_map(params_from_iter(args.0), |r| r.get(0))?
@@ -2643,7 +3156,7 @@ impl SearchSource {
             out.push(stmt.query_row(params![rowid], |r| {
                 let title: String = r.get(1)?;
                 let body: String = r.get(2)?;
-                let score = q.score(&title, &body, r.get(8)?);
+                let score = q.score(&title, &body, r.get(8)?) + self.tier_boost;
                 Ok(SearchCandidate {
                     hit: SpotlightHit {
                         kind: self.kind.to_string(),
@@ -4037,7 +4550,7 @@ harness = "agy"
         let r = store.spotlight_search("status", Some("fact"), 150).unwrap();
         for h in &r.hits {
             let retired = h.meta == "group · retired";
-            assert_eq!(h.score, if retired { 165 } else { 175 }, "{}", h.meta);
+            assert_eq!(h.score, if retired { 195 } else { 205 }, "{}", h.meta);
         }
 
         // A match 2,000+ chars deep is inside the excerpt, away from its edges.
@@ -4190,6 +4703,127 @@ harness = "agy"
             assert_eq!(rows[0].snippet, "You are implementing X.");
         }
         assert!(store.list_raw_turns(Some("sub%ag"), 10).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_spotlight_dedup_tier_boost_and_unknown_workspace() {
+        let dir = temp_dir("dedup_tier");
+        let db = dir.join("chronicle.db");
+        init_base_v3(&db);
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            r#"
+            DELETE FROM episodes;
+            DELETE FROM facts;
+            INSERT INTO episodes VALUES (
+                'ep-signal', '2026-12-20T10:00:00Z', '2026-12-20', 'Signal Architecture',
+                'Contains uniquemarker inside curated narrative.', 'neon', 'engineering',
+                'high', NULL, 0, 0, '[]', '[]', '[]'
+            );
+            INSERT INTO chapters VALUES (
+                'ch-signal', 'Signal Era', 'neon', '2026-12-20', 'week',
+                'Contains uniquemarker inside chapter summary.', 0, '2026-12-15',
+                '[]', '2026-12-20T12:00:00Z'
+            );
+            -- Two Hermes compaction twins with identical (conversation_id, occurred_at, role, content)
+            INSERT INTO raw_index VALUES (
+                'hermes:leona:conv1:12937', 'hermes:leona:conv1', 12937, 'assistant',
+                '2026-12-22', '2026-12-22T05:10:16Z', 'Warm casual greeting', 'unknown',
+                'leona', 'hermes', 'direct', 'Contains uniquemarker in raw chat turn.', 40
+            );
+            INSERT INTO raw_index VALUES (
+                'hermes:leona:conv1:13086', 'hermes:leona:conv1', 13086, 'assistant',
+                '2026-12-22', '2026-12-22T05:10:16Z', 'Warm casual greeting', 'UNKNOWN',
+                'leona', 'hermes', 'direct', 'Contains uniquemarker in raw chat turn.', 40
+            );
+            INSERT INTO raw_index VALUES (
+                'raw-real-ws', 'conv2', 1, 'user',
+                '2026-12-22', '2026-12-22T05:11:00Z', 'Real Thread', 'LainProject',
+                'neon', 'gemini-4-neon', 'direct', 'Contains uniquemarker in real workspace.', 42
+            );
+            "#,
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = DesktopStore::new(db);
+
+        // Spotlight deduplicates the twin raw rows in both counts and hits, suppresses "unknown"
+        // workspace, and ranks curated episode + chapter ahead of newer body-matching raw turns.
+        let r = store.spotlight_search("uniquemarker", None, 60).unwrap();
+        assert_eq!(r.counts["episode"], 1);
+        assert_eq!(r.counts["chapter"], 1);
+        assert_eq!(r.counts["raw"], 2);
+        assert_eq!(r.total, 4);
+        assert_eq!(r.hits.len(), 4);
+        assert_eq!(r.hits[0].kind, "episode");
+        assert_eq!(r.hits[1].kind, "chapter");
+        assert_eq!(r.hits[2].kind, "raw");
+        assert_eq!(r.hits[3].kind, "raw");
+
+        let leona_hit = r
+            .hits
+            .iter()
+            .find(|h| h.author_agent == "leona")
+            .expect("deduped leona raw hit");
+        assert_eq!(leona_hit.id, "hermes:leona:conv1:13086");
+        assert_eq!(leona_hit.meta, "");
+
+        let real_hit = r
+            .hits
+            .iter()
+            .find(|h| h.id == "raw-real-ws")
+            .expect("real workspace hit");
+        assert_eq!(real_hit.meta, "LainProject");
+
+        // Raw transcript feed also deduplicates twins and strips "unknown" workspace.
+        let raw_rows = store.list_raw_turns(None, 20).unwrap();
+        assert_eq!(raw_rows.len(), 2);
+        let leona_row = raw_rows
+            .iter()
+            .find(|rt| rt.author_agent == "leona")
+            .expect("leona raw row");
+        assert_eq!(leona_row.id, "hermes:leona:conv1:13086");
+        assert_eq!(leona_row.workspace, "");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_embedder_catalog_disk_detection_and_allowlist() {
+        let dir = temp_dir("embedder_cat");
+        let db = dir.join("chronicle.db");
+        init_base_v3(&db);
+        let mdir = dir.join("models").join("bge-base-en-v1.5-onnx-int8");
+        std::fs::create_dir_all(&mdir).unwrap();
+        std::fs::write(mdir.join("model_int8.onnx"), vec![0u8; 4096]).unwrap();
+        std::fs::write(mdir.join("tokenizer.json"), b"{}").unwrap();
+
+        let store = DesktopStore::new(db);
+        let cat = store.embedder_catalog().unwrap();
+        assert_eq!(cat.models.len(), 4);
+        let balanced = cat
+            .models
+            .iter()
+            .find(|m| m.preset == "balanced")
+            .expect("balanced preset");
+        assert!(balanced.installed);
+        assert_eq!(balanced.disk_bytes, 4098);
+        let multi = cat
+            .models
+            .iter()
+            .find(|m| m.preset == "multilingual")
+            .expect("multilingual preset");
+        assert!(!multi.installed);
+        assert_eq!(multi.disk_bytes, 0);
+
+        // Strict preset allowlist rejects arbitrary/injection strings before any subprocess launch.
+        let err = store
+            .download_embedder_model("balanced; rm -rf /")
+            .unwrap_err();
+        assert!(err.to_string().contains("Unsupported embedder preset"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

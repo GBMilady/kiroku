@@ -186,6 +186,9 @@
     includeRetiredFacts: true,
     configOriginal: null,
     configDraft: null,
+    embedderCatalog: null,
+    embedderLoading: false,
+    embedderDownloading: null,
     settingsSection: 'general',
     theme: 'dark',
     time: 0,
@@ -1225,6 +1228,9 @@
     } else if (viewName === 'ops') {
       renderOps();
     } else if (viewName === 'settings') {
+      if (state.settingsSection === 'watcher' && !state.embedderCatalog && !state.embedderLoading) {
+        loadEmbedderCatalog();
+      }
       renderSettingsPanel();
       renderSettingsDiff();
     }
@@ -1527,6 +1533,8 @@
     return actionable(row, () => selectRow(item));
   }
 
+  const cleanWorkspace = (ws) => (!ws || /^unknown$/i.test(String(ws).trim()) ? '' : String(ws).trim());
+
   function makeRawRow(rt) {
     const human = rt.role === 'user';
     const preview = (rt.snippet || '').replace(/\s+/g, ' ').trim();
@@ -1538,7 +1546,7 @@
         el('span', 'ep-hash', `#${rt.step_index}`),
         stampEl(rt.occurred_at, 'minute', ''),
         ...(human ? [el('span', 'user-tag', 'USER')] : []),
-        ...[rt.workspace, rt.model_name || rt.author_agent].filter(Boolean).map((t) => el('span', '', t)),
+        ...[cleanWorkspace(rt.workspace), rt.model_name || rt.author_agent].filter(Boolean).map((t) => el('span', '', t)),
       ],
       rt.char_count ? [el('span', 'tag-chip', `${fmtNum(rt.char_count)} ch`)] : [],
       preview
@@ -1716,7 +1724,7 @@
     );
     header.append(kicker, el('h2', 'reader-title', rt.thread_title || 'Untitled Thread'), makeMetaGrid([
       ['CONVERSATION', rt.conversation_id],
-      ['WORKSPACE / KIND', [rt.workspace, rt.thread_kind].filter(Boolean).join(' · ')],
+      ['WORKSPACE / KIND', [cleanWorkspace(rt.workspace), rt.thread_kind].filter(Boolean).join(' · ')],
       ['MODEL / STEP', `${rt.model_name || '—'} · #${rt.step_index}`],
     ]));
 
@@ -3529,6 +3537,230 @@
     return [{ value: system, label: system, sub: 'SYSTEM' }, ...rest.map((z) => ({ value: z, label: z }))];
   }
 
+  function defaultLineageOptions(current) {
+    const lineages = ((state.overview && state.overview.lineages) || []).map((l) => l.agent_id);
+    const sleepIds = ((state.configDraft && state.configDraft.sleep_agents) || []).map((sa) => sa.agent_id);
+    const ids = uniqueValues([current, ...lineages, ...sleepIds, ...Object.keys(state.agentIdentities)])
+      .map((id) => String(id || '').trim())
+      .filter((id) => id && !NON_AGENTS.has(id.toLowerCase()));
+    return ids.map((id) => {
+      const ident = agentIdentityFor(id);
+      const sub = ident && ident.display_name && !sameAgent(ident.display_name, id)
+        ? ident.display_name
+        : (ident && ident.harness) || '';
+      return { value: id, label: id.toUpperCase(), sub, agentId: id };
+    });
+  }
+
+  function fmtGb(mb) {
+    if (mb === null || mb === undefined) return '—';
+    return mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${mb} MB`;
+  }
+
+  async function loadEmbedderCatalog(force = false) {
+    if (state.embedderLoading) return;
+    if (state.embedderCatalog && !force) return;
+    state.embedderLoading = true;
+    try {
+      state.embedderCatalog = await invoke('get_embedder_catalog');
+    } catch (err) {
+      reportFault('HARDWARE PROBE FAILED')(err);
+    } finally {
+      state.embedderLoading = false;
+      if (state.view === 'settings' && state.settingsSection === 'watcher') renderSettingsPanel();
+    }
+  }
+
+  async function downloadEmbedderModel(model) {
+    if (state.embedderDownloading) return;
+    if (!state.embedderCatalog || !state.embedderCatalog.kiroku_bin) {
+      await copyText(model.init_command, `Copied: ${model.init_command}`);
+      return;
+    }
+    state.embedderDownloading = model.preset;
+    renderSettingsPanel();
+    toast(`Downloading ${model.model_id} (~${model.approx_disk_mb} MB)…`);
+    try {
+      const res = await invoke('download_embedder_model', { preset: model.preset });
+      const [cfg, cat] = await Promise.all([
+        invoke('get_config_redacted'),
+        invoke('get_embedder_catalog'),
+      ]);
+      state.embedderCatalog = cat;
+      state.configOriginal = cfg;
+      state.configDraft = JSON.parse(JSON.stringify(cfg));
+      renderConfigPath(cfg);
+      toast(res.summary);
+      if (res.needs_reembed) {
+        await copyText('kiroku embed-missing --rechunk', res.summary);
+      }
+    } catch (err) {
+      reportFault('MODEL DOWNLOAD FAILED')(err);
+    } finally {
+      state.embedderDownloading = null;
+      if (state.view === 'settings') { renderSettingsPanel(); renderSettingsDiff(); }
+    }
+  }
+
+  function embedderSelectOptions(d, cat) {
+    const models = (cat && cat.models) || [
+      { preset: 'balanced', model_id: 'BAAI/bge-base-en-v1.5', dims: 768, installed: false, recommended_en: true },
+      { preset: 'fast', model_id: 'BAAI/bge-small-en-v1.5', dims: 384, installed: false },
+      { preset: 'multilingual', model_id: 'Snowflake/snowflake-arctic-embed-m-v2.0', dims: 256, installed: false },
+      { preset: 'heavy', model_id: 'BAAI/bge-m3', dims: 1024, installed: false },
+    ];
+    const opts = models.map((m) => {
+      const tags = [];
+      if (m.recommended_en) tags.push('REC');
+      else if (m.recommended_cjk) tags.push('CJK');
+      tags.push(m.installed ? 'ON DISK' : `${m.approx_disk_mb || '?'} MB`);
+      return {
+        value: `onnx:${m.model_id}`,
+        label: m.model_id,
+        sub: `${m.preset.toUpperCase()} · ${m.dims}D · ${tags.join(' · ')}`,
+        color: m.installed ? token('emerald') : m.recommended_en ? token('cyan') : token('text-muted'),
+      };
+    });
+    if (d.embedder_backend === 'onnx' && d.embedder_model && !opts.some((o) => o.value.toLowerCase() === `onnx:${d.embedder_model.toLowerCase()}`)) {
+      opts.unshift({ value: `onnx:${d.embedder_model}`, label: d.embedder_model, sub: 'CUSTOM ONNX', color: token('cyan') });
+    }
+    opts.push(
+      { value: 'http:', label: 'HTTP / OpenAI-Compatible Endpoint', sub: 'LOCAL GPU / REMOTE', color: token('amber') },
+      { value: 'none:', label: 'FTS5 Only (No Embeddings)', sub: '0 MB RAM · LEXICAL', color: token('text-muted') }
+    );
+    return opts;
+  }
+
+  function currentEmbedderChoice(d) {
+    const b = (d.embedder_backend || 'onnx').toLowerCase();
+    if (b === 'http' || b === 'openai') return 'http:';
+    if (b === 'none' || b === 'disabled') return 'none:';
+    return `onnx:${d.embedder_model || 'BAAI/bge-base-en-v1.5'}`;
+  }
+
+  function renderEmbedderSection(d, g2) {
+    const cat = state.embedderCatalog;
+    if (!cat && !state.embedderLoading) loadEmbedderCatalog();
+
+    const selM = makeSelect(
+      embedderSelectOptions(d, cat),
+      currentEmbedderChoice(d),
+      (nextVal) => {
+        if (nextVal === 'http:') {
+          d.embedder_backend = 'http';
+        } else if (nextVal === 'none:') {
+          d.embedder_backend = 'none';
+        } else if (nextVal.startsWith('onnx:')) {
+          d.embedder_backend = 'onnx';
+          d.embedder_model = nextVal.slice(5);
+        }
+        renderSettingsPanel();
+        renderSettingsDiff();
+      },
+      { searchable: false }
+    );
+    g2.appendChild(makeRow(
+      'Active Embedding Model (`embedder.model`)',
+      `${(d.embedder_backend || 'onnx').toUpperCase()} backend · switching models requires re-embedding existing turns.`,
+      selM
+    ));
+
+    if (cat) {
+      const hw = cat.hardware;
+      const hwCard = el('div', 'hw-probe-card');
+      const hwTop = el('div', 'hw-probe-head');
+      const hwTitle = el('span', 'mono-strong', `HARDWARE PROBE · ${(hw.gpu_hint || `${hw.os}/${hw.arch}`).toUpperCase()}`);
+      const btnRefresh = el('button', 'mini-btn', state.embedderLoading ? 'PROBING…' : 'RE-PROBE');
+      btnRefresh.type = 'button';
+      btnRefresh.disabled = state.embedderLoading;
+      btnRefresh.addEventListener('click', () => loadEmbedderCatalog(true));
+      hwTop.append(hwTitle, btnRefresh);
+
+      const metrics = el('div', 'hw-probe-metrics');
+      const pills = [
+        `${hw.perf_cores}P/${hw.logical_cores}T`,
+        hw.total_ram_mb ? `RAM ${fmtGb(hw.total_ram_mb)}` : null,
+        hw.available_ram_mb !== null ? `FREE ${fmtGb(hw.available_ram_mb)}` : null,
+        hw.wired_ram_mb ? `WIRED ${fmtGb(hw.wired_ram_mb)}` : null,
+        hw.disk_free_mb !== null ? `DISK FREE ${fmtGb(hw.disk_free_mb)}` : null,
+      ].filter(Boolean);
+      pills.forEach((p) => metrics.appendChild(el('span', 'tag-chip', p)));
+      (hw.local_llm_processes || []).forEach((proc) => {
+        const p = el('span', 'embed-warn-pill', `LOCAL LLM: ${proc.toUpperCase()}`);
+        metrics.appendChild(p);
+      });
+
+      const rat = el('div', 'hw-probe-rationale');
+      appendInlineMd(rat, cat.rationale);
+      hwCard.append(hwTop, metrics, rat);
+      g2.appendChild(hwCard);
+
+      const list = el('div', 'embed-model-list');
+      cat.models.forEach((m) => {
+        const isSelected = (d.embedder_backend || 'onnx').toLowerCase() === 'onnx'
+          && (d.embedder_model || '').toLowerCase() === m.model_id.toLowerCase();
+        const isBusy = state.embedderDownloading === m.preset;
+        const row = el('div', 'embed-model-row' + (isSelected ? ' selected' : ''));
+
+        const info = el('div', 'embed-model-info');
+        const head = el('div', 'embed-model-head');
+        head.append(
+          el('span', 'embed-preset', m.preset.toUpperCase()),
+          el('span', 'mono-strong', m.model_id)
+        );
+        const badges = el('span', 'embed-badges');
+        if (m.recommended_en) badges.appendChild(el('span', 'link-pill', 'RECOMMENDED'));
+        else if (m.recommended_cjk) badges.appendChild(el('span', 'pin-pill', 'CJK REC'));
+        if (m.installed) {
+          const mb = m.disk_bytes > 0 ? ` · ${Math.round(m.disk_bytes / (1024 * 1024))} MB` : '';
+          badges.appendChild(el('span', 'wired-pill', `INSTALLED ✓${mb}`));
+        }
+        if (!m.feasible) badges.appendChild(el('span', 'embed-warn-pill', 'TIGHT RAM'));
+        head.appendChild(badges);
+
+        const specs = el('div', 'embed-model-meta',
+          `${m.dims}D${m.native_dims !== m.dims ? ` (MRL/${m.native_dims}D)` : ''} · ${m.approx_disk_mb} MB disk · ~${m.approx_daemon_rss_mb} MB RAM · ${m.license}`
+        );
+        const sum = el('div', 'cfg-desc', m.summary);
+        info.append(head, specs, sum);
+
+        const act = el('div', 'embed-model-actions');
+        if (m.installed) {
+          if (isSelected) {
+            act.appendChild(el('span', 'wired-pill', 'ACTIVE'));
+          } else {
+            const btnSel = el('button', 'mini-btn', 'SELECT');
+            btnSel.type = 'button';
+            btnSel.addEventListener('click', () => {
+              d.embedder_backend = 'onnx';
+              d.embedder_model = m.model_id;
+              renderSettingsPanel();
+              renderSettingsDiff();
+            });
+            act.appendChild(btnSel);
+          }
+        } else {
+          const label = isBusy
+            ? 'DOWNLOADING…'
+            : cat.kiroku_bin
+              ? `DOWNLOAD & APPLY (${m.approx_disk_mb} MB)`
+              : `COPY CLI (${m.approx_disk_mb} MB)`;
+          const btnDl = el('button', 'mini-btn' + (m.recommended_en ? ' accent' : ''), label);
+          btnDl.type = 'button';
+          btnDl.disabled = Boolean(state.embedderDownloading);
+          btnDl.addEventListener('click', () => downloadEmbedderModel(m));
+          act.appendChild(btnDl);
+        }
+
+        row.append(info, act);
+        list.appendChild(row);
+      });
+      g2.appendChild(list);
+    } else {
+      g2.appendChild(el('div', 'mono-dim', state.embedderLoading ? 'Probing system hardware & ONNX catalog…' : 'Hardware probe unavailable.'));
+    }
+  }
+
   function renderSettingsPanel() {
     closeActiveDropdown();
     const d = state.configDraft;
@@ -3549,9 +3781,11 @@
     if (state.settingsSection === 'general') {
       const g1 = el('div', 'cfg-group');
       g1.appendChild(makeGroupTitle('DEFAULTS & USER IDENTITY'));
-      const defAg = el('input', 'tact-input'); defAg.value = d.default_agent_id;
-      defAg.addEventListener('input', (e) => { d.default_agent_id = e.target.value; renderSettingsDiff(); });
-      g1.appendChild(makeRow('Default Lineage (`defaults.agent_id`)', 'Fallback identity when KIROKU_AGENT_ID is unset.', defAg));
+      g1.appendChild(makeRow(
+        'Default Lineage (`defaults.agent_id`)',
+        'Fallback identity when KIROKU_AGENT_ID is unset.',
+        makeSelect(defaultLineageOptions(d.default_agent_id), d.default_agent_id, (v) => { d.default_agent_id = v; renderSettingsDiff(); }, { searchable: true })
+      ));
 
       g1.appendChild(makeRow(
         'Local Timezone (`defaults.timezone`)',
@@ -3597,7 +3831,7 @@
         (nextVal) => { d.vector_cache_quant = nextVal; renderSettingsDiff(); }
       );
       g2.appendChild(makeRow('In-RAM Vector Cache Quantization', '`auto` switches to 4×-compact int8 above 50,000 chunks.', selQ));
-      g2.appendChild(makeRow('Active Embedding Model', `${d.embedder_backend.toUpperCase()} backend`, el('span', 'tag-chip', d.embedder_model)));
+      renderEmbedderSection(d, g2);
       g2.appendChild(makeRow('Cross-Encoder Reranker (`[reranker]`)', d.reranker_url || 'No HTTP reranker URL configured', makeToggle(d.reranker_enabled, (v) => { d.reranker_enabled = v; })));
       host.append(g1, g2);
     } else if (state.settingsSection === 'backup') {
@@ -3669,6 +3903,8 @@
       ['[watcher] enabled', orig.watcher_enabled, d.watcher_enabled],
       ['[watcher] interval_secs', orig.watcher_interval_secs, d.watcher_interval_secs],
       ['[watcher] embed_new_turns', orig.watcher_embed_new_turns, d.watcher_embed_new_turns],
+      ['[embedder] backend', orig.embedder_backend, d.embedder_backend],
+      ['[embedder] model', orig.embedder_model, d.embedder_model],
       ['[search] vector_cache_quant', orig.vector_cache_quant, d.vector_cache_quant],
       ['[reranker] enabled', orig.reranker_enabled, d.reranker_enabled],
       ['[sleep] enabled', orig.sleep_enabled, d.sleep_enabled],
@@ -4000,7 +4236,8 @@
       who.style.color = colorFor(hit.author_agent);
       foot.appendChild(who);
       if (hit.occurred_at || hit.date) foot.appendChild(stampEl(hit.occurred_at || hit.date, 'full', ''));
-      if (hit.meta && hit.meta !== hit.author_agent) foot.appendChild(el('span', 'spot-extra', hit.meta));
+      const extra = hit.kind === 'raw' ? cleanWorkspace(hit.meta) : hit.meta;
+      if (extra && extra !== hit.author_agent) foot.appendChild(el('span', 'spot-extra', extra));
       main.appendChild(foot);
       row.append(pill, makeAgentAvatar(hit.author_agent, { size: 26 }), main);
       row.addEventListener('mousemove', () => { if (spot.idx !== i) highlightSpot(i); });
