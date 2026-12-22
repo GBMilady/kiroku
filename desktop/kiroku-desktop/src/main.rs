@@ -506,6 +506,7 @@ struct AutostartStatus {
     daemon_bin_resolved: Option<String>,
 }
 
+#[cfg(target_os = "macos")]
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
