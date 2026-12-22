@@ -895,9 +895,11 @@ button:disabled { cursor: not-allowed; }
 }
 
 .inv-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  height: 32px; padding: 0 14px; line-height: 1;
   background: var(--inv-bg); color: var(--inv-fg); border: 1px solid var(--inv-bg);
-  padding: 7px 13px; font-family: var(--mono); font-size: 11px; font-weight: 900;
-  letter-spacing: 0.08em; cursor: pointer; transition: all 120ms ease;
+  font-family: var(--mono); font-size: 11px; font-weight: 900;
+  letter-spacing: 0.08em; cursor: pointer; transition: all 120ms ease; white-space: nowrap;
 }
 .inv-btn:not(:disabled):hover {
   background: var(--cyan); border-color: var(--cyan); color: var(--on-accent);
@@ -905,6 +907,43 @@ button:disabled { cursor: not-allowed; }
 }
 .inv-btn:disabled { background: transparent; border: 1px dashed var(--border-bright); color: var(--text-muted); }
 .full-w { width: 100%; }
+
+/* Uniform action-bar button heights across all modal footers & fault panels */
+.setup-foot .mini-btn,
+.setup-foot .inv-btn,
+.fault-card .mini-btn,
+.fault-card .inv-btn {
+  height: 34px;
+  padding: 0 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  line-height: 1;
+  white-space: nowrap;
+}
+.fallback-preview-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 15px;
+  border: 1px solid var(--border-bright);
+  background: var(--bg);
+}
+.fallback-preview-ident {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.fallback-preview-name {
+  font-family: var(--display);
+  font-size: 16px;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  line-height: 1;
+}
 
 .reader-body { flex: 1; overflow-y: auto; padding: 20px 26px; -webkit-user-select: text; user-select: text; }
 .reader-header { border-bottom: 1px solid var(--border-bright); padding-bottom: 15px; margin-bottom: 18px; }
@@ -1899,55 +1938,71 @@ mark.hl { background: rgb(var(--cyan-rgb) / 0.2); color: var(--white); font-weig
 
 /* UPDATE & POST-UPDATE MODALS */
 .update-modal {
-  width: 720px;
+  width: 740px;
   max-width: 94vw;
-  max-height: calc(100vh - 120px);
+  max-height: calc(100vh - 110px);
   display: flex;
   flex-direction: column;
   background: var(--surface);
   border: 1px solid var(--cyan);
   box-shadow: 0 28px 84px var(--shade), 0 0 34px rgb(var(--cyan-rgb) / 0.22);
 }
+.upd-hero {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 15px;
+  border: 1px solid var(--border-bright);
+  border-left: 3px solid var(--emerald);
+  background: var(--bg);
+}
+.upd-hero-left { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.upd-hero-title { font-family: var(--display); font-size: 15px; font-weight: 900; color: var(--white); letter-spacing: 0.04em; }
+.upd-hero-sub { font-family: var(--mono); font-size: 11px; color: var(--text-dim); }
 .upd-ver-badge {
   display: inline-flex;
   align-items: center;
-  padding: 3px 9px;
+  height: 26px;
+  padding: 0 10px;
   border: 1px solid var(--emerald);
   background: rgb(var(--emerald-rgb) / 0.14);
   color: var(--emerald);
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 800;
   letter-spacing: 0.08em;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 .update-modal-body {
-  padding: 18px 20px;
+  padding: 16px 20px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 14px;
-}
-.upd-meta-strip {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
   gap: 12px;
-  padding: 9px 12px;
-  border: 1px solid var(--border-bright);
-  background: var(--bg);
+}
+.upd-skew-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 13px;
+  border: 1px solid var(--amber);
+  border-left: 3px solid var(--amber);
+  background: rgb(var(--amber-rgb) / 0.08);
   font-family: var(--mono);
-  font-size: 11px;
-  color: var(--text-dim);
+  font-size: 11.5px;
+  color: var(--text);
 }
 .upd-changelog {
   border: 1px solid var(--border-bright);
   background: var(--bg);
-  padding: 16px 18px;
-  max-height: 310px;
+  padding: 18px 20px;
+  max-height: 440px;
   overflow-y: auto;
   font-size: 13.5px;
-  line-height: 1.6;
+  line-height: 1.62;
   color: var(--text);
 }
 .upd-changelog h1, .upd-changelog h2, .upd-changelog h3 {

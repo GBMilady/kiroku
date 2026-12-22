@@ -1721,11 +1721,13 @@
     if (bootSplash.active) {
       drawBootSplash3D(now);
     }
+    if (!bootSplash.active && setupOpen() && state.setup.step === 'choose') {
+      drawSetupChoiceCanvases();
+    }
     // Ambient hero canvas at 30fps (paused while splash is opaque to keep startup 60fps silky!)
     if ((!bootSplash.active || bootSplash.exiting) && now - lastHeroFrame >= 32) {
       lastHeroFrame = now;
       drawHero3DTerrain();
-      if (setupOpen() && state.setup.step === 'choose') drawSetupChoiceCanvases();
     }
     if (!bootSplash.active && state.view === 'graph' && (state.graph3dMode || state.graphAllMode)) {
       draw3DConstellation(motion);
@@ -3189,7 +3191,7 @@
       if (!res.ok) {
         state.opsConsole = {
           title: `FORENSIC TAMPER DIFF · ${res.anomaly_count} ANOMAL${res.anomaly_count === 1 ? 'Y' : 'IES'} (READ-ONLY)`,
-          body: res.forensic_diff || res.anomalies.join('\n') || 'Tamper detected; run `kiroku verify --diff` in CLI for full output.',
+          body: res.forensic_diff || res.anomalies.join('\n') || 'Tamper detected; run `kiroku verify --diff` in a terminal for full output.',
           tone: 'fault',
           isDiff: true,
         };
@@ -3384,7 +3386,7 @@
       '## Local Environment Context',
       `- Data directory: \`${(st && st.data_dir) || '~/.local/share/kiroku'}\``,
       `- Store status: ${existing ? `existing chronicle (${fmtNum(st.episodes)} episodes, ${fmtNum(st.raw_turns)} raw turns)` : 'fresh installation (not yet initialized)'}`,
-      `- CLI binary: \`${(st && st.kiroku_bin) || 'not yet installed — install prebuilt release or build from rust/'}\``,
+      `- Kiroku server binary: \`${(st && st.kiroku_bin) || 'not yet installed — install prebuilt release or build from rust/'}\``,
       detected.length ? `- Detected harnesses: ${detected.join(', ')}` : '- Harnesses: probe my machine for Claude Code, Antigravity/T3, Codex, Cursor, OpenCode, Grok, Hermes Agent, and Pi/OMP.',
       '',
       '## Steps',
@@ -3396,144 +3398,386 @@
     ].join('\n');
   }
 
+  // Precomputed 4D Tesseract (16 vertices, 32 edges) for the Human Setup tactical calibration deck
+  const SETUP_TESSERACT = (() => {
+    const verts = [];
+    for (let i = 0; i < 16; i++) {
+      verts.push([
+        i & 1 ? 1 : -1,
+        i & 2 ? 1 : -1,
+        i & 4 ? 1 : -1,
+        i & 8 ? 1 : -1,
+      ]);
+    }
+    const edges = [];
+    for (let i = 0; i < 16; i++) {
+      for (let bit = 0; bit < 4; bit++) {
+        const j = i ^ (1 << bit);
+        if (j > i) edges.push([i, j, bit === 3]);
+      }
+    }
+    return { verts, edges };
+  })();
+
   function drawSetupChoiceCanvases() {
     const isLight = state.theme === 'light';
-    const t = state.time;
+    const t = reduceMotion.matches ? 0.9 : state.time;
 
-    // Left 3D canvas: rotating icosahedral / orbital neural prism (Autonomous Setup)
+    const rot3 = (vx, vy, vz, ax, ay, az) => {
+      const cy = Math.cos(ay), sy = Math.sin(ay);
+      const x1 = vx * cy - vz * sy;
+      const z1 = vx * sy + vz * cy;
+      const cx1 = Math.cos(ax), sx1 = Math.sin(ax);
+      const y2 = vy * cx1 - z1 * sx1;
+      const z2 = vy * sx1 + z1 * cx1;
+      const cz = Math.cos(az), sz = Math.sin(az);
+      return [x1 * cz - y2 * sz, x1 * sz + y2 * cz, z2];
+    };
+
+    // LEFT 3D CANVAS — AUTONOMOUS SETUP:
+    // Startup-grade cyber-mil holographic core (RESEED halftone wave + 3 true-3D gyroscopic reticle rings
+    // with degree ticks & racing telemetry packets + dual-pass bloom geodesic icosahedron + inner octahedron)
     const cAuto = $('setup-canvas-auto');
     if (cAuto) {
       const rect = cAuto.getBoundingClientRect();
       if (rect.width > 0 && rect.height > 0) {
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        const w = Math.round(rect.width * dpr), h = Math.round(rect.height * dpr);
-        if (cAuto.width !== w || cAuto.height !== h) { cAuto.width = w; cAuto.height = h; }
+        const pw = Math.round(rect.width * dpr), ph = Math.round(rect.height * dpr);
+        if (cAuto.width !== pw || cAuto.height !== ph) { cAuto.width = pw; cAuto.height = ph; }
         const ctx = cAuto.getContext('2d');
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        const cw = rect.width, ch = rect.height;
-        ctx.clearRect(0, 0, cw, ch);
+        const w = rect.width, h = rect.height;
+        ctx.clearRect(0, 0, w, h);
 
-        const cx = cw * 0.5, cy = ch * 0.52, scale = Math.min(cw, ch) * 0.34;
-        const phi = (1 + Math.sqrt(5)) / 2;
-        const rawVerts = [
-          [-1, phi, 0], [1, phi, 0], [-1, -phi, 0], [1, -phi, 0],
-          [0, -1, phi], [0, 1, phi], [0, -1, -phi], [0, 1, -phi],
-          [phi, 0, -1], [phi, 0, 1], [-phi, 0, -1], [-phi, 0, 1],
-        ];
-        const ay = t * 0.55, ax = 0.42 + Math.sin(t * 0.35) * 0.18;
-        const proj = rawVerts.map(([x, y, z]) => {
-          const x1 = x * Math.cos(ay) - z * Math.sin(ay);
-          const z1 = x * Math.sin(ay) + z * Math.cos(ay);
-          const y2 = y * Math.cos(ax) - z1 * Math.sin(ax);
-          const z2 = y * Math.sin(ax) + z1 * Math.cos(ax);
-          const p = 3.6 / (4.4 - z2);
-          return [cx + x1 * scale * 0.55 * p, cy + y2 * scale * 0.55 * p, z2];
-        });
+        const cx = w * 0.5, cy = h * 0.50;
+        const R = Math.min(w, h) * 0.34;
+        const scanX = ((t * 0.34) % 1.45) - 0.22;
 
-        const cyan = token('cyan');
-        const mag = token('magenta');
-        // Outer orbital rings
-        ctx.save();
-        ctx.strokeStyle = isLight ? 'rgba(0,111,148,0.22)' : 'rgba(56,232,255,0.22)';
-        ctx.lineWidth = 1;
-        for (let ring = 0; ring < 2; ring++) {
-          ctx.beginPath();
-          ctx.ellipse(cx, cy, scale * (1.08 + ring * 0.24), scale * (0.38 + ring * 0.14), (ring ? -0.35 : 0.32) + Math.sin(t * 0.4) * 0.08, 0, Math.PI * 2);
-          ctx.stroke();
-        }
-        // Icosahedron edges
-        ctx.strokeStyle = cyan;
-        ctx.lineWidth = 1.15;
-        ctx.beginPath();
-        for (let i = 0; i < rawVerts.length; i++) {
-          for (let j = i + 1; j < rawVerts.length; j++) {
-            const dx = rawVerts[i][0] - rawVerts[j][0];
-            const dy = rawVerts[i][1] - rawVerts[j][1];
-            const dz = rawVerts[i][2] - rawVerts[j][2];
-            if (dx * dx + dy * dy + dz * dz < 4.5) {
-              ctx.moveTo(proj[i][0], proj[i][1]);
-              ctx.lineTo(proj[j][0], proj[j][1]);
-            }
+        // Layer 1: RESEED halftone dot-matrix wave ribbon
+        const dotCols = Math.ceil(w / 14);
+        const dotRows = Math.ceil(h / 11);
+        const dimD = [], hiD = [];
+        for (let x = 0; x < dotCols; x++) {
+          const nx = x / Math.max(1, dotCols);
+          const sb = Math.exp(-Math.pow((nx - scanX) / 0.09, 2));
+          for (let y = 0; y < dotRows; y++) {
+            const ny = y / Math.max(1, dotRows);
+            const wv = Math.sin(nx * 6.5 + ny * 2.1 + t * 0.85) * 0.52 + Math.cos(nx * 12.0 - t * 0.5) * 0.48;
+            const env = Math.exp(-Math.pow((ny - (0.50 + wv * 0.18)) / 0.24, 2));
+            if (env < 0.26) continue;
+            const px = x * 14 + 4, py = y * 11 + 4;
+            if (sb > 0.36 || env > 0.82) hiD.push(px, py); else dimD.push(px, py);
           }
         }
-        ctx.globalAlpha = isLight ? 0.65 : 0.55;
+        ctx.fillStyle = isLight ? 'rgba(17,21,29,0.11)' : 'rgba(190,215,248,0.12)';
+        for (let i = 0; i < dimD.length; i += 2) ctx.fillRect(dimD[i], dimD[i + 1], 1.4, 1.4);
+        ctx.fillStyle = isLight ? 'rgba(0,100,130,0.42)' : 'rgba(24,236,255,0.44)';
+        for (let i = 0; i < hiD.length; i += 2) ctx.fillRect(hiD[i], hiD[i + 1], 2.0, 2.0);
+
+        const fov = 480, camD = 420;
+        const proj = (x, y, z) => {
+          const s = fov / Math.max(90, camD + z);
+          return { sx: cx + x * s, sy: cy + y * s, z, s };
+        };
+
+        // Tactical axis hairlines + micro corner brackets
+        ctx.save();
+        ctx.strokeStyle = isLight ? 'rgba(0,100,130,0.16)' : 'rgba(24,236,255,0.16)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(16, cy); ctx.lineTo(cx - R * 1.42, cy);
+        ctx.moveTo(cx + R * 1.42, cy); ctx.lineTo(w - 16, cy);
+        ctx.moveTo(cx, 12); ctx.lineTo(cx, cy - R * 1.18);
+        ctx.moveTo(cx, cy + R * 1.18); ctx.lineTo(cx, h - 12);
         ctx.stroke();
-        // Glowing nodes
-        ctx.globalAlpha = 1;
-        proj.forEach(([x, y, z], idx) => {
-          const r = 2.2 + (z + 2) * 0.65;
-          ctx.fillStyle = idx % 4 === 0 ? mag : cyan;
+
+        // 3 True-3D Gyroscopic Reticle Rings
+        const drawRing = (rad, ax, ay, az, color, lw, dash, ticks) => {
+          ctx.save();
           ctx.beginPath();
-          ctx.arc(x, y, Math.max(1.5, r), 0, Math.PI * 2);
-          ctx.fill();
+          if (dash) ctx.setLineDash(dash);
+          for (let i = 0; i <= 64; i++) {
+            const a = (i / 64) * Math.PI * 2;
+            const [rx, ry, rz] = rot3(Math.cos(a) * rad, 0, Math.sin(a) * rad, ax, ay, az);
+            const p = proj(rx, ry, rz);
+            if (i === 0) ctx.moveTo(p.sx, p.sy); else ctx.lineTo(p.sx, p.sy);
+          }
+          ctx.strokeStyle = color; ctx.lineWidth = lw; ctx.stroke();
+          ctx.setLineDash([]);
+          if (ticks) {
+            ctx.beginPath();
+            for (let i = 0; i < 24; i++) {
+              const a = (i / 24) * Math.PI * 2;
+              const ext = i % 6 === 0 ? 1.09 : 1.04;
+              const [x1, y1, z1] = rot3(Math.cos(a) * rad, 0, Math.sin(a) * rad, ax, ay, az);
+              const [x2, y2, z2] = rot3(Math.cos(a) * rad * ext, 0, Math.sin(a) * rad * ext, ax, ay, az);
+              const p1 = proj(x1, y1, z1), p2 = proj(x2, y2, z2);
+              ctx.moveTo(p1.sx, p1.sy); ctx.lineTo(p2.sx, p2.sy);
+            }
+            ctx.strokeStyle = color; ctx.lineWidth = 1; ctx.stroke();
+          }
+          ctx.restore();
+        };
+
+        drawRing(R * 1.30, 0.34 + Math.sin(t * 0.42) * 0.08, t * 0.42, 0.14,
+          isLight ? 'rgba(0,100,130,0.40)' : 'rgba(24,236,255,0.44)', 1.2, null, true);
+        drawRing(R * 1.12, 1.05 + Math.cos(t * 0.36) * 0.12, -t * 0.56, -0.40,
+          isLight ? 'rgba(154,27,181,0.40)' : 'rgba(234,94,255,0.46)', 1.1, [4, 5], false);
+        drawRing(R * 1.48, -0.52, t * 0.24 + 0.8, 0.48,
+          isLight ? 'rgba(143,78,0,0.28)' : 'rgba(255,190,59,0.28)', 0.9, [3, 8], false);
+
+        // Racing luminous telemetry packets on the inclined ring
+        for (let i = 0; i < 4; i++) {
+          const a = t * 1.65 + i * Math.PI * 0.5;
+          const [rx, ry, rz] = rot3(Math.cos(a) * R * 1.12, 0, Math.sin(a) * R * 1.12,
+            1.05 + Math.cos(t * 0.36) * 0.12, -t * 0.56, -0.40);
+          const p = proj(rx, ry, rz);
+          ctx.fillStyle = isLight ? '#006482' : '#ffffff';
+          ctx.fillRect(p.sx - 2, p.sy - 2, 4, 4);
+        }
+
+        // Outer Geodesic Icosahedron with depth-split front/back dual-pass bloom
+        const icoP = BOOT_ICO.verts.map(([vx, vy, vz]) => {
+          const [rx, ry, rz] = rot3(vx * R * 0.82, vy * R * 0.82, vz * R * 0.82, t * 0.42 + 0.35, t * 0.66, t * 0.18);
+          return proj(rx, ry, rz);
+        });
+        const backP = new Path2D(), frontP = new Path2D();
+        BOOT_ICO.edges.forEach(([i, j]) => {
+          const a = icoP[i], b = icoP[j];
+          const tgt = (a.z + b.z) * 0.5 < 0 ? frontP : backP;
+          tgt.moveTo(a.sx, a.sy); tgt.lineTo(b.sx, b.sy);
+        });
+        ctx.strokeStyle = isLight ? 'rgba(0,100,130,0.20)' : 'rgba(24,236,255,0.18)';
+        ctx.lineWidth = 0.85; ctx.stroke(backP);
+        if (!isLight) {
+          ctx.strokeStyle = 'rgba(24,236,255,0.22)'; ctx.lineWidth = 4.2; ctx.stroke(frontP);
+        }
+        ctx.strokeStyle = isLight ? 'rgba(0,100,130,0.78)' : 'rgba(24,236,255,0.88)';
+        ctx.lineWidth = 1.35; ctx.stroke(frontP);
+
+        // Hard-edged vertex diamonds + crosshairs on closest peaks
+        icoP.forEach((p, idx) => {
+          const front = p.z < 0;
+          const sz = front ? 3.8 : 2.0;
+          const isMag = idx % 4 === 0;
+          ctx.fillStyle = isLight
+            ? (isMag ? (front ? '#9a1bb5' : 'rgba(154,27,181,0.35)') : (front ? '#006482' : 'rgba(0,100,130,0.35)'))
+            : (isMag ? (front ? '#ea5eff' : 'rgba(234,94,255,0.35)') : (front ? '#9ef7ff' : 'rgba(24,236,255,0.32)'));
+          ctx.fillRect(p.sx - sz * 0.5, p.sy - sz * 0.5, sz, sz);
+          if (front && isMag) {
+            ctx.fillRect(p.sx - 6, p.sy - 0.5, 12, 1);
+            ctx.fillRect(p.sx - 0.5, p.sy - 6, 1, 12);
+          }
+        });
+
+        // Counter-rotating Magenta Inner Octahedron
+        const octP = BOOT_ICO.octVerts.map(([vx, vy, vz]) => {
+          const [rx, ry, rz] = rot3(vx * R * 0.42, vy * R * 0.42, vz * R * 0.42, -t * 0.72, -t * 0.94, t * 0.34);
+          return proj(rx, ry, rz);
+        });
+        ctx.beginPath();
+        BOOT_ICO.octEdges.forEach(([i, j]) => { ctx.moveTo(octP[i].sx, octP[i].sy); ctx.lineTo(octP[j].sx, octP[j].sy); });
+        if (!isLight) { ctx.strokeStyle = 'rgba(234,94,255,0.22)'; ctx.lineWidth = 3.8; ctx.stroke(); }
+        ctx.strokeStyle = isLight ? 'rgba(154,27,181,0.68)' : 'rgba(234,94,255,0.82)';
+        ctx.lineWidth = 1.2; ctx.stroke();
+
+        // Orbiting 3D constellation squares
+        BOOT_ICO.dust.slice(0, 24).forEach((d) => {
+          const ang = d.a + t * d.spd * 1.4;
+          const p = proj(Math.cos(ang) * R * d.r * 0.95, d.y * R * 0.78, Math.sin(ang) * R * d.r * 0.95);
+          const sz = p.z < 0 ? 2.4 : 1.5;
+          ctx.fillStyle = isLight
+            ? (d.accent ? 'rgba(154,27,181,0.45)' : 'rgba(0,100,130,0.34)')
+            : (d.accent ? 'rgba(234,94,255,0.64)' : 'rgba(24,236,255,0.48)');
+          ctx.fillRect(p.sx - sz * 0.5, p.sy - sz * 0.5, sz, sz);
         });
         ctx.restore();
       }
     }
 
-    // Right 3D canvas: tactical wireframe perspective grid + floating calibration cube (Human Setup)
+    // RIGHT 3D CANVAS — HUMAN SETUP:
+    // Forward-gliding 3D topographic wireframe terrain with emerald radar bloom wavefront +
+    // rotating 4D Tesseract (Hypercube) projected 4D -> 3D -> 2D + orbital calibration ring!
     const cHuman = $('setup-canvas-human');
     if (cHuman) {
       const rect = cHuman.getBoundingClientRect();
       if (rect.width > 0 && rect.height > 0) {
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        const w = Math.round(rect.width * dpr), h = Math.round(rect.height * dpr);
-        if (cHuman.width !== w || cHuman.height !== h) { cHuman.width = w; cHuman.height = h; }
+        const pw = Math.round(rect.width * dpr), ph = Math.round(rect.height * dpr);
+        if (cHuman.width !== pw || cHuman.height !== ph) { cHuman.width = pw; cHuman.height = ph; }
         const ctx = cHuman.getContext('2d');
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        const cw = rect.width, ch = rect.height;
-        ctx.clearRect(0, 0, cw, ch);
+        const w = rect.width, h = rect.height;
+        ctx.clearRect(0, 0, w, h);
 
-        const cx = cw * 0.5, cy = ch * 0.52;
-        const em = token('emerald');
-        const amb = token('amber');
-        // Perspective tactical floor grid
+        const cx = w * 0.5, horizonY = h * 0.56;
+        const waveZ = (t * 0.68) % 1.0;
+
+        // Layer 1: Forward-gliding 3D topographic wireframe terrain (emerald + amber peaks)
+        const cols = 24, rows = 13;
+        const spanX = w * 2.1, stepX = spanX / (cols - 1);
+        const depthStep = 32;
+        const scrollZ = (t * 58) % depthStep;
+        const fovT = w * 0.62;
+        const camY = 92;
+        const tiltX = 0.24;
+        const cosX = Math.cos(tiltX), sinX = Math.sin(tiltX);
+
+        const gridPts = [];
+        for (let r = 0; r < rows; r++) {
+          const rowNorm = r / (rows - 1);
+          const vz = (rows - 1 - r) * depthStep + 85 - scrollZ;
+          const phaseZ = vz + Math.floor((t * 58) / depthStep) * depthStep;
+          const pulse = Math.exp(-Math.pow((rowNorm - waveZ) / 0.11, 2));
+          const row = [];
+          for (let c = 0; c < cols; c++) {
+            const vx = (c - (cols - 1) * 0.5) * stepX;
+            const centerDip = 1 - Math.exp(-Math.pow(vx / (spanX * 0.22), 2)) * 0.65;
+            const ridge = (
+              Math.sin(vx * 0.018 + t * 0.9) * 16
+              + Math.cos(phaseZ * 0.025 - t * 0.6) * 14
+            ) * centerDip;
+            const vy = camY - ridge;
+            const ry = vy * cosX - vz * sinX;
+            const rz = Math.max(55, vy * sinX + vz * cosX);
+            const sc = fovT / rz;
+            row.push({
+              sx: cx + vx * sc,
+              sy: horizonY + ry * sc,
+              elev: Math.max(0, Math.min(1, (ridge + 26) / 56)),
+              pulse,
+            });
+          }
+          gridPts.push(row);
+        }
+
         ctx.save();
-        ctx.strokeStyle = isLight ? 'rgba(13,122,74,0.2)' : 'rgba(52,211,153,0.2)';
-        ctx.lineWidth = 1;
-        const horizon = ch * 0.58;
-        for (let i = -5; i <= 5; i++) {
+        for (let r = 0; r < rows; r++) {
+          const alpha = 0.08 + Math.pow(r / rows, 1.25) * 0.36;
+          ctx.lineWidth = r % 3 === 0 ? 1.15 : 0.75;
           ctx.beginPath();
-          ctx.moveTo(cx + i * 16, horizon);
-          ctx.lineTo(cx + i * 54, ch + 8);
+          for (let c = 0; c < cols; c++) {
+            const p = gridPts[r][c];
+            if (c === 0) ctx.moveTo(p.sx, p.sy); else ctx.lineTo(p.sx, p.sy);
+          }
+          ctx.strokeStyle = isLight
+            ? `rgba(4,106,77,${(alpha * 0.85).toFixed(3)})`
+            : `rgba(62,232,168,${alpha.toFixed(3)})`;
           ctx.stroke();
+
+          if (gridPts[r][0].pulse > 0.34) {
+            if (!isLight) {
+              ctx.lineWidth = 4.0;
+              ctx.strokeStyle = `rgba(62,232,168,${(gridPts[r][0].pulse * 0.22).toFixed(3)})`;
+              ctx.stroke();
+            }
+            ctx.lineWidth = 1.5;
+            ctx.strokeStyle = isLight ? 'rgba(4,106,77,0.75)' : 'rgba(170,255,220,0.88)';
+            ctx.stroke();
+          }
         }
-        const phase = (t * 0.45) % 1;
-        for (let r = 0; r < 6; r++) {
-          const f = (r + phase) / 6;
-          const y = horizon + f * f * (ch - horizon + 8);
-          ctx.beginPath();
-          ctx.moveTo(0, y);
-          ctx.lineTo(cw, y);
-          ctx.stroke();
+        ctx.lineWidth = 0.7;
+        ctx.strokeStyle = isLight ? 'rgba(17,21,29,0.08)' : 'rgba(160,230,205,0.11)';
+        ctx.beginPath();
+        for (let c = 0; c < cols; c += 2) {
+          for (let r = 0; r < rows; r++) {
+            const p = gridPts[r][c];
+            if (r === 0) ctx.moveTo(p.sx, p.sy); else ctx.lineTo(p.sx, p.sy);
+          }
+        }
+        ctx.stroke();
+
+        // Summit amber glints when radar wavefront sweeps over ridges
+        for (let r = 2; r < rows; r++) {
+          for (let c = 0; c < cols; c++) {
+            const p = gridPts[r][c];
+            if (p.elev < 0.62 && p.pulse < 0.55) continue;
+            const sz = p.pulse > 0.55 ? 3.0 : 2.0;
+            ctx.fillStyle = isLight
+              ? (p.elev > 0.78 ? 'rgba(143,78,0,0.75)' : 'rgba(4,106,77,0.65)')
+              : (p.elev > 0.78 ? 'rgba(255,190,59,0.88)' : 'rgba(62,232,168,0.80)');
+            ctx.fillRect(p.sx - sz * 0.5, p.sy - sz * 0.5, sz, sz);
+          }
         }
 
-        // Rotating 3D wireframe cube + inner reticle
-        const s = Math.min(cw, ch) * 0.24;
-        const ay = -t * 0.45, ax = 0.52;
-        const cube = [
-          [-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],
-          [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1],
-        ].map(([x, y, z]) => {
-          const x1 = x * Math.cos(ay) - z * Math.sin(ay);
-          const z1 = x * Math.sin(ay) + z * Math.cos(ay);
-          const y2 = y * Math.cos(ax) - z1 * Math.sin(ax);
-          const z2 = y * Math.sin(ax) + z1 * Math.cos(ax);
-          const p = 3.4 / (4.4 - z2);
-          return [cx + x1 * s * p, cy * 0.88 + y2 * s * p];
-        });
-        const edges = [
-          [0, 1], [1, 2], [2, 3], [3, 0],
-          [4, 5], [5, 6], [6, 7], [7, 4],
-          [0, 4], [1, 5], [2, 6], [3, 7],
-        ];
-        ctx.strokeStyle = em;
-        ctx.lineWidth = 1.3;
+        // Layer 2: Horizontal calibration reticle ring hovering under the 4D Tesseract
+        const coreY = h * 0.44;
+        const tScale = Math.min(w, h) * 0.25;
+        const projH = (x, y, z) => {
+          const s = 440 / Math.max(90, 410 + z);
+          return { sx: cx + x * s, sy: coreY + y * s, z, s };
+        };
         ctx.beginPath();
-        edges.forEach(([a, b]) => { ctx.moveTo(cube[a][0], cube[a][1]); ctx.lineTo(cube[b][0], cube[b][1]); });
-        ctx.stroke();
-        ctx.fillStyle = amb;
-        cube.forEach(([x, y]) => { ctx.fillRect(x - 2, y - 2, 4, 4); });
+        ctx.setLineDash([4, 5]);
+        for (let i = 0; i <= 60; i++) {
+          const a = (i / 60) * Math.PI * 2;
+          const [rx, ry, rz] = rot3(Math.cos(a) * tScale * 1.48, 0, Math.sin(a) * tScale * 1.48, 0.42, -t * 0.35, 0.08);
+          const p = projH(rx, ry + tScale * 0.62, rz);
+          if (i === 0) ctx.moveTo(p.sx, p.sy); else ctx.lineTo(p.sx, p.sy);
+        }
+        ctx.strokeStyle = isLight ? 'rgba(143,78,0,0.42)' : 'rgba(255,190,59,0.42)';
+        ctx.lineWidth = 1.1; ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Layer 3: True 4D Rotating Tesseract (XW + YW + XZ rotation -> 4D perspective -> 3D perspective!)
+        const aXW = t * 0.64;
+        const aYW = t * 0.41;
+        const aXZ = -t * 0.38;
+        const cXW = Math.cos(aXW), sXW = Math.sin(aXW);
+        const cYW = Math.cos(aYW), sYW = Math.sin(aYW);
+        const cXZ = Math.cos(aXZ), sXZ = Math.sin(aXZ);
+
+        const tessP = SETUP_TESSERACT.verts.map(([x, y, z, w4]) => {
+          // 4D XW rotation
+          const x1 = x * cXW - w4 * sXW;
+          const w1 = x * sXW + w4 * cXW;
+          // 4D YW rotation
+          const y2 = y * cYW - w1 * sYW;
+          const w2 = y * sYW + w1 * cYW;
+          // 3D XZ rotation
+          const x3 = x1 * cXZ - z * sXZ;
+          const z3 = x1 * sXZ + z * cXZ;
+          // Perspective 4D -> 3D
+          const p4 = 1.95 / (2.95 - w2);
+          const [rx, ry, rz] = rot3(x3 * p4 * tScale, y2 * p4 * tScale, z3 * p4 * tScale, 0.38, 0.18, 0);
+          return { ...projH(rx, ry, rz), w2 };
+        });
+
+        const backEdges = new Path2D();
+        const frontEdges = new Path2D();
+        const wStruts = new Path2D();
+        SETUP_TESSERACT.edges.forEach(([i, j, isW]) => {
+          const a = tessP[i], b = tessP[j];
+          const tgt = isW ? wStruts : ((a.z + b.z) * 0.5 < 0 ? frontEdges : backEdges);
+          tgt.moveTo(a.sx, a.sy); tgt.lineTo(b.sx, b.sy);
+        });
+
+        ctx.strokeStyle = isLight ? 'rgba(4,106,77,0.24)' : 'rgba(62,232,168,0.22)';
+        ctx.lineWidth = 0.9; ctx.stroke(backEdges);
+
+        // 4D W-dimension struts in glowing amber!
+        if (!isLight) { ctx.strokeStyle = 'rgba(255,190,59,0.18)'; ctx.lineWidth = 3.6; ctx.stroke(wStruts); }
+        ctx.strokeStyle = isLight ? 'rgba(143,78,0,0.68)' : 'rgba(255,190,59,0.76)';
+        ctx.lineWidth = 1.15; ctx.stroke(wStruts);
+
+        // Front 3D faces in glowing emerald!
+        if (!isLight) { ctx.strokeStyle = 'rgba(62,232,168,0.22)'; ctx.lineWidth = 4.2; ctx.stroke(frontEdges); }
+        ctx.strokeStyle = isLight ? 'rgba(4,106,77,0.85)' : 'rgba(62,232,168,0.92)';
+        ctx.lineWidth = 1.45; ctx.stroke(frontEdges);
+
+        // Hard-edged vertex nodes + crosshairs on near W-vertices
+        tessP.forEach((p) => {
+          const near = p.w2 > 0;
+          const sz = near ? 3.8 : 2.2;
+          ctx.fillStyle = isLight
+            ? (near ? '#8f4e00' : 'rgba(4,106,77,0.60)')
+            : (near ? '#ffbe3b' : 'rgba(170,255,220,0.70)');
+          ctx.fillRect(p.sx - sz * 0.5, p.sy - sz * 0.5, sz, sz);
+          if (near && p.z < 0) {
+            ctx.fillRect(p.sx - 5.5, p.sy - 0.5, 11, 1);
+            ctx.fillRect(p.sx - 0.5, p.sy - 5.5, 1, 11);
+          }
+        });
         ctx.restore();
       }
     }
@@ -3711,8 +3955,8 @@
       const warn = el('div', 'rigor-status-banner');
       warn.style.borderLeftColor = 'var(--orange)';
       const desc = el('div', 'mono-dim');
-      appendInlineMd(desc, 'Install the `kiroku` CLI binary into `~/Kiroku/bin`, `~/.local/bin`, or `PATH` to run init, MCP apply, and backfill from Chronicle.');
-      warn.append(el('div', 'mono-strong', 'KIROKU CLI BINARY NOT FOUND'), desc);
+      appendInlineMd(desc, 'Install the `kiroku` server binary into `~/Kiroku/bin`, `~/.local/bin`, or `PATH` to run init, MCP apply, and backfill from Chronicle.');
+      warn.append(el('div', 'mono-strong', 'KIROKU SERVER BINARY NOT FOUND'), desc);
       body.appendChild(warn);
     }
 
@@ -3734,7 +3978,7 @@
       canvasAuto.id = 'setup-canvas-auto';
       const autoBody = el('div', 'setup-choice-body');
       const autoHead = el('div', 'setup-choice-head');
-      autoHead.append(el('span', 'setup-choice-title', 'AUTONOMOUS SETUP'), el('span', 'embed-tag rec', 'RECOMMENDED'));
+      autoHead.append(el('span', 'setup-choice-title', 'AUTONOMOUS SETUP'));
       autoBody.append(
         autoHead,
         el('div', 'cfg-desc', 'Hand BOOTSTRAP.md + a tailored handoff prompt to your primary AI agent (Claude Code, Antigravity, Codex, Hermes, OpenCode…).'),
@@ -3749,7 +3993,7 @@
       canvasHuman.id = 'setup-canvas-human';
       const humanBody = el('div', 'setup-choice-body');
       const humanHead = el('div', 'setup-choice-head');
-      humanHead.append(el('span', 'setup-choice-title', 'HUMAN SETUP'), el('span', 'embed-tag cjk', 'GUIDED 4 STEPS'));
+      humanHead.append(el('span', 'setup-choice-title', 'HUMAN SETUP'));
       humanBody.append(
         humanHead,
         el('div', 'cfg-desc', 'Configure store & embeddings, wire harnesses / Hermes plugin, and inspect model → lineage backfill mappings visually.'),
@@ -4190,11 +4434,12 @@
         makeSelect(baseOpts, currentVal, (v) => { d.agent_id = v; renderSetupWizard(); }, { searchable: true })
       ));
       const activeName = (d.agent_id || 'default').toUpperCase();
-      const summary = el('div', 'drive-row');
-      const left = el('div', 'lbar-ident');
-      const nm = el('span', 'mono-strong', activeName);
+      const summary = el('div', 'fallback-preview-row');
+      summary.style.borderLeft = `3px solid ${colorFor(d.agent_id || 'default')}`;
+      const left = el('div', 'fallback-preview-ident');
+      const nm = el('span', 'fallback-preview-name', activeName);
       nm.style.color = colorFor(d.agent_id || 'default');
-      left.append(makeAgentAvatar(d.agent_id || 'default', { size: 22 }), nm, el('span', 'mono-dim', 'active fallback identity'));
+      left.append(makeAgentAvatar(d.agent_id || 'default', { size: 30 }), nm, el('span', 'mono-dim', 'active fallback identity'));
       const changed = Boolean(cfg && cfg.default_agent_id !== d.agent_id);
       summary.append(left, el('span', changed ? 'embed-tag rec' : 'wired-pill', changed ? 'UNSAVED' : 'SAVED ✓'));
       g.appendChild(summary);
@@ -5503,7 +5748,7 @@
             ? 'DOWNLOADING…'
             : cat.kiroku_bin
               ? `DOWNLOAD & APPLY (${m.approx_disk_mb} MB)`
-              : `COPY CLI (${m.approx_disk_mb} MB)`;
+              : `COPY CMD (${m.approx_disk_mb} MB)`;
           const btnDl = el('button', 'mini-btn' + (m.recommended_en ? ' accent' : ''), label);
           btnDl.type = 'button';
           btnDl.disabled = Boolean(state.embedderDownloading);
@@ -7116,29 +7361,36 @@
     const info = state.updateInfo;
     if (!info) return;
     const targetVer = info.latest_version || info.current_version;
-    $('update-modal-title').textContent = info.update_available ? 'UPDATE AVAILABLE' : 'KIROKU CHRONICLE UP TO DATE';
-    $('update-modal-versions').textContent = info.update_available
-      ? `v${info.current_version} → v${targetVer}`
-      : `v${info.current_version}`;
+    $('update-modal-title').textContent = info.update_available ? 'UPDATE AVAILABLE' : 'UP TO DATE';
+    $('update-modal-meta-right').textContent = info.published_at ? fmtStamp(info.published_at, 'date') : '';
 
     const body = $('update-modal-body');
     const leftActs = $('update-foot-left');
     const rightActs = $('update-foot-actions');
     clear(body); clear(leftActs); clear(rightActs);
 
-    const meta = el('div', 'upd-meta-strip');
-    if (info.release_name) meta.appendChild(el('span', 'mono-strong', info.release_name));
-    if (info.published_at) meta.append(el('span', 'dot-sep', '·'), stampEl(info.published_at, 'date', ''));
+    // Clean single-row release header (no orphan line wraps, no redundant top bubble)
+    const hero = el('div', 'upd-hero');
+    const hLeft = el('div', 'upd-hero-left');
+    hLeft.appendChild(el('div', 'upd-hero-title', info.release_name || `Kiroku v${targetVer}`));
+    const subBits = [];
     if (info.installer_asset) {
       const mb = info.installer_asset.size_bytes > 0
         ? ` (${(info.installer_asset.size_bytes / (1024 * 1024)).toFixed(1)} MB)`
         : '';
-      meta.append(el('span', 'dot-sep', '·'), el('span', 'mono-bright', `${info.installer_asset.name}${mb}`));
+      subBits.push(`${info.installer_asset.name}${mb}`);
     }
-    if (info.cli_version) {
-      meta.append(el('span', 'dot-sep', '·'), el('span', '', `CLI v${info.cli_version}`));
+    if (info.cli_version && info.cli_version !== info.current_version) {
+      subBits.push(`Daemon v${info.cli_version}`);
     }
-    if (meta.childNodes.length) body.appendChild(meta);
+    if (subBits.length) hLeft.appendChild(el('div', 'upd-hero-sub', subBits.join(' · ')));
+    const verBadge = el(
+      'span',
+      'upd-ver-badge',
+      info.update_available ? `v${info.current_version} → v${targetVer}` : `v${info.current_version}`
+    );
+    hero.append(hLeft, verBadge);
+    body.appendChild(hero);
 
     if (info.error) {
       const errBox = el('div', 'ops-console fault');
@@ -7154,15 +7406,7 @@
 
     if (state.updateInstallResult) {
       const res = state.updateInstallResult;
-      body.appendChild(el('div', 'mono-strong', res.summary));
       if (res.steps && res.steps.length) body.appendChild(renderReconcileSteps(res.steps));
-    } else if (info.update_available) {
-      const planSteps = [
-        { id: 'b', label: 'Pre-update WAL backup & rollback safety', status: 'pending', detail: 'Snapshots chronicle before touching binaries; schema upgrades also auto-snapshot under backups/pre-migration/.' },
-        { id: 'd', label: info.installer_asset ? `Download & SHA-256 verify ${info.installer_asset.name}` : 'Open verified GitHub Release', status: 'pending', detail: info.installer_asset ? 'Verifies SHA256SUMS, drains & stops daemon cleanly, then launches native OS installer.' : 'No native desktop bundle attached to this tag yet — opens the verified GitHub Release page.' },
-        { id: 'p', label: 'Rigorous post-update verification on relaunch', status: 'pending', detail: 'Restarts daemon on new binary, runs kiroku doctor + chain verify, and syncs harness skills/plugins.' },
-      ];
-      body.appendChild(renderReconcileSteps(planSteps));
     }
 
     if (info.release_url) {
@@ -7178,11 +7422,17 @@
     cancelBtn.addEventListener('click', closeUpdateModal);
     rightActs.appendChild(cancelBtn);
 
-    if (info.update_available && info.tag_name && !info.isPreview) {
-      const instBtn = el('button', 'inv-btn', state.updateInstalling ? 'INSTALLING UPDATE…' : 'INSTALL UPDATE');
+    if (info.update_available && info.tag_name) {
+      const instBtn = el('button', 'inv-btn', state.updateInstalling ? 'INSTALLING…' : 'INSTALL UPDATE');
       instBtn.type = 'button';
       instBtn.disabled = state.updateInstalling;
-      instBtn.addEventListener('click', () => runInstallAppUpdate(info.tag_name));
+      instBtn.addEventListener('click', () => {
+        if (info.isPreview) {
+          showToast(`Preview mode — ${info.tag_name} is not a published GitHub release yet.`);
+          return;
+        }
+        runInstallAppUpdate(info.tag_name);
+      });
       rightActs.appendChild(instBtn);
     }
   }
@@ -7282,18 +7532,16 @@
     clear(body); clear(acts);
 
     if (st.cli_version && st.cli_version !== st.to_version) {
-      const skew = el('div', 'upd-meta-strip');
-      skew.style.borderColor = 'var(--amber)';
+      const skew = el('div', 'upd-skew-banner');
       skew.append(
-        el('span', 'mono-strong', 'VERSION SKEW DETECTED'),
-        el('span', '', `Desktop v${st.to_version} · CLI v${st.cli_version} — update the CLI binary so daemon/subscribe & schema features stay in sync.`)
+        el('span', 'mono-strong', 'VERSION SKEW'),
+        el('span', '', `Desktop v${st.to_version} · Daemon v${st.cli_version} — update the Kiroku server binary so live IPC & schema features stay in sync.`)
       );
       body.appendChild(skew);
     }
 
     if (state.postUpdateResult) {
       const res = state.postUpdateResult;
-      $('post-update-status').textContent = res.summary;
       body.appendChild(renderReconcileSteps(res.steps || []));
       if (res.forensic_diff) {
         const fHost = el('div', 'ops-console fault');
@@ -7301,12 +7549,11 @@
         body.appendChild(fHost);
       }
     } else {
-      $('post-update-status').textContent = state.postUpdateBusy ? 'RUNNING POST-UPDATE CHECKS…' : 'READY TO VERIFY UPGRADE';
       body.appendChild(renderReconcileSteps([
         { id: 'daemon', label: 'Daemon binary & live IPC socket', status: 'pending', detail: 'Restarts shared daemon cleanly so live socket push & latest MCP tools are active.' },
-        { id: 'doctor', label: 'Store, schema & ONNX health', status: 'pending', detail: 'Runs kiroku doctor to verify SQLite WAL, migrations, models, and locks.' },
-        { id: 'integrity', label: 'Cryptographic seal chains', status: 'pending', detail: 'Runs kiroku verify --skip-raw across every lineage (read-only; forensic diff on anomaly).' },
-        { id: 'harnesses', label: 'Harness skills, plugins & protocol', status: 'pending', detail: 'Runs kiroku sync-harnesses --apply --init-markers while preserving custom skills.' },
+        { id: 'doctor', label: 'Store, schema & ONNX health', status: 'pending', detail: 'Checks SQLite WAL, migrations, embeddings, backups, and locks.' },
+        { id: 'integrity', label: 'Cryptographic seal chains', status: 'pending', detail: 'Verifies every per-lineage hash chain (read-only; forensic diff on anomaly).' },
+        { id: 'harnesses', label: 'Harness skills, plugins & protocol', status: 'pending', detail: 'Syncs stock SKILL.md, Hermes plugins, and fenced protocol blocks while preserving custom skills.' },
       ]));
     }
 
@@ -7321,7 +7568,7 @@
     rerunBtn.disabled = state.postUpdateBusy;
     rerunBtn.addEventListener('click', () => runPostUpdateReconcile());
 
-    const doneBtn = el('button', 'inv-btn', 'DONE — ALL CLEAR');
+    const doneBtn = el('button', 'inv-btn', 'DONE');
     doneBtn.type = 'button';
     doneBtn.disabled = state.postUpdateBusy;
     doneBtn.addEventListener('click', () => closePostUpdateModal(true));
@@ -7369,9 +7616,7 @@
   }
 
   $('btn-update-avail').addEventListener('click', () => openUpdateModal());
-  $('btn-update-close').addEventListener('click', closeUpdateModal);
   $('update-backdrop').addEventListener('click', (e) => { if (e.target === $('update-backdrop')) closeUpdateModal(); });
-  $('btn-post-update-close').addEventListener('click', () => closePostUpdateModal(true));
   $('post-update-backdrop').addEventListener('click', (e) => { if (e.target === $('post-update-backdrop')) closePostUpdateModal(true); });
 
   $('btn-ops-update').addEventListener('click', () => checkAppUpdateAndOpen(true));

@@ -3130,7 +3130,7 @@ impl DesktopStore {
         let data_dir = self.path.parent().unwrap_or_else(|| Path::new("."));
         let bin = locate_kiroku_binary(data_dir).ok_or_else(|| {
             anyhow::anyhow!(
-                "kiroku CLI binary not found; run `kiroku init --embed-model {}` in a terminal to download {}",
+                "kiroku server binary not found; run `kiroku init --embed-model {}` in a terminal to download {}",
                 spec.preset,
                 spec.model_id
             )
@@ -4533,7 +4533,7 @@ impl DesktopStore {
                 id: "doctor".into(),
                 label: "Store, schema & ONNX health".into(),
                 status: if doc.ok { "ok" } else { "warn" }.into(),
-                detail: doc.detail.unwrap_or(doc.summary),
+                detail: summarize_doctor_output(doc.detail.as_deref().unwrap_or(&doc.summary)),
             }),
             Err(e) => steps.push(ReconcileStep {
                 id: "doctor".into(),
@@ -4580,7 +4580,9 @@ impl DesktopStore {
                 id: "harnesses".into(),
                 label: "Harness skills, plugins & protocol".into(),
                 status: if sync.ok { "ok" } else { "warn" }.into(),
-                detail: sync.detail.unwrap_or(sync.summary),
+                detail: summarize_sync_harnesses_output(
+                    sync.detail.as_deref().unwrap_or(&sync.summary),
+                ),
             }),
             Err(e) => steps.push(ReconcileStep {
                 id: "harnesses".into(),
@@ -4615,6 +4617,124 @@ impl DesktopStore {
         let _ = std::fs::remove_file(data_dir.join(".desktop_pending_update.json"));
         Ok(())
     }
+}
+
+fn summarize_doctor_output(raw: &str) -> String {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return raw.lines().take(3).collect::<Vec<_>>().join(" · ");
+    };
+    let mut parts: Vec<String> = Vec::new();
+    let db_ok = v
+        .pointer("/database/integrity_check")
+        .and_then(|x| x.as_str())
+        .unwrap_or("ok");
+    let schema = v
+        .pointer("/database/schema_version")
+        .or_else(|| v.pointer("/database/binary_supports_schema"))
+        .and_then(|x| x.as_u64());
+    parts.push(match schema {
+        Some(sv) => format!("SQLite {db_ok} (v{sv})"),
+        None => format!("SQLite {db_ok}"),
+    });
+    if let Some(miss) = v
+        .pointer("/database/missing_embeddings")
+        .and_then(|x| x.as_object())
+    {
+        let total_miss: u64 = miss.values().filter_map(|x| x.as_u64()).sum();
+        parts.push(if total_miss == 0 {
+            "embeddings 100%".into()
+        } else {
+            format!("{total_miss} missing embeddings")
+        });
+    }
+    if let Some(chron) = v.pointer("/backups/chronicle").and_then(|x| x.as_object())
+        && !chron.is_empty()
+    {
+        let mounted = chron
+            .values()
+            .filter(|b| b.get("currently_mounted").and_then(|x| x.as_bool()) == Some(true))
+            .count();
+        parts.push(format!("{mounted}/{} backup drives online", chron.len()));
+    }
+    if let Some(vaults) = v
+        .pointer("/backups/offsite_vault")
+        .and_then(|x| x.as_object())
+        && !vaults.is_empty()
+    {
+        let ok_v = vaults
+            .values()
+            .filter(|x| x.get("last_status").and_then(|s| s.as_str()) == Some("ok"))
+            .count();
+        parts.push(format!("vault {ok_v}/{} ok", vaults.len()));
+    }
+    if let Some(pid) = v.pointer("/daemon/pid").and_then(|x| x.as_str()) {
+        let mode = v
+            .pointer("/daemon/socket_mode")
+            .and_then(|x| x.as_str())
+            .map(|m| format!(" · {m}"))
+            .unwrap_or_default();
+        parts.push(format!("daemon PID {pid}{mode}"));
+    }
+    let mut line = parts.join(" · ");
+    if let Some(warns) = v.get("warnings").and_then(|x| x.as_array()) {
+        let w_items: Vec<&str> = warns.iter().filter_map(|x| x.as_str()).take(3).collect();
+        if !w_items.is_empty() {
+            line.push_str(&format!("\nWarnings: {}", w_items.join("; ")));
+        }
+    }
+    line
+}
+
+fn summarize_sync_harnesses_output(raw: &str) -> String {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return raw.lines().take(3).collect::<Vec<_>>().join(" · ");
+    };
+    let up_to_date = v
+        .get("up_to_date_count")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let updated = v.get("updated_count").and_then(|x| x.as_u64()).unwrap_or(0);
+    let outdated = v
+        .get("outdated_count")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let customized = v
+        .get("customized_count")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+
+    let mut parts = vec![format!("{up_to_date} up to date")];
+    if updated > 0 {
+        parts.push(format!("{updated} updated"));
+    }
+    if outdated > 0 {
+        parts.push(format!("{outdated} outdated"));
+    }
+    if customized > 0 {
+        let names: Vec<String> = v
+            .get("targets")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter(|t| t.get("status").and_then(|s| s.as_str()) == Some("customized"))
+                    .filter_map(|t| {
+                        t.get("harness")
+                            .and_then(|h| h.as_str())
+                            .map(str::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if names.is_empty() {
+            parts.push(format!("{customized} customized preserved"));
+        } else {
+            parts.push(format!(
+                "{customized} customized preserved ({})",
+                names.join(", ")
+            ));
+        }
+    }
+    parts.join(" · ")
 }
 
 fn now_unix_secs() -> u64 {
@@ -5115,7 +5235,7 @@ pub fn run_live_event_loop<F>(
 fn require_kiroku_binary(data_dir: &Path) -> Result<PathBuf> {
     locate_kiroku_binary(data_dir).ok_or_else(|| {
         anyhow::anyhow!(
-            "kiroku CLI binary not found (checked {}/bin, ~/.local/bin, PATH)",
+            "kiroku server binary not found (checked {}/bin, ~/.local/bin, PATH)",
             data_dir.parent().unwrap_or(data_dir).display()
         )
     })
@@ -5757,7 +5877,7 @@ fn spawn_detached_daemon(data_dir: &Path) -> (bool, Option<String>, Option<Strin
         return (
             false,
             None,
-            Some("kiroku CLI binary was not found to start the daemon.".to_string()),
+            Some("kiroku server binary was not found to start the daemon.".to_string()),
         );
     };
 
@@ -5800,7 +5920,7 @@ fn spawn_detached_daemon(data_dir: &Path) -> (bool, Option<String>, Option<Strin
         return (false, None, Some(format!("Failed to start daemon: {e}")));
     }
 
-    for _ in 0..90 {
+    for _ in 0..140 {
         let (alive, pid) = probe_daemon_live(data_dir);
         if alive {
             return (true, pid, None);
