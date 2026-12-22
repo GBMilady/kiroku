@@ -1197,6 +1197,502 @@
     });
   }
 
+  // ---- FULL-WINDOW CYBER-MIL 3D STARTUP SPLASH (GEODESIC CORE + DUAL TOPOGRAPHIC TERRAIN + GYRO RINGS) ----
+  const BOOT_ICO = (() => {
+    const phi = (1 + Math.sqrt(5)) / 2;
+    const raw = [
+      [-1, phi, 0], [1, phi, 0], [-1, -phi, 0], [1, -phi, 0],
+      [0, -1, phi], [0, 1, phi], [0, -1, -phi], [0, 1, -phi],
+      [phi, 0, -1], [phi, 0, 1], [-phi, 0, -1], [-phi, 0, 1],
+    ];
+    const verts = raw.map(([x, y, z]) => {
+      const m = Math.hypot(x, y, z);
+      return [x / m, y / m, z / m];
+    });
+    const edges = [];
+    for (let i = 0; i < verts.length; i++) {
+      for (let j = i + 1; j < verts.length; j++) {
+        const d = Math.hypot(verts[i][0] - verts[j][0], verts[i][1] - verts[j][1], verts[i][2] - verts[j][2]);
+        if (d < 1.15) edges.push([i, j]);
+      }
+    }
+    const octVerts = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+    const octEdges = [
+      [0, 2], [0, 3], [0, 4], [0, 5],
+      [1, 2], [1, 3], [1, 4], [1, 5],
+      [2, 4], [4, 3], [3, 5], [5, 2],
+    ];
+    const dust = Array.from({ length: 44 }, (_, i) => {
+      const a = i * 2.399963229728653;
+      const r = 1.25 + (i % 7) * 0.24;
+      const y = ((i * 0.6180339887) % 1 - 0.5) * 1.45;
+      const spd = (i % 2 === 0 ? 1 : -1) * (0.14 + (i % 5) * 0.05);
+      return { a, r, y, spd, accent: i % 5 === 0 };
+    });
+    return { verts, edges, octVerts, octEdges, dust };
+  })();
+
+  const bootSplash = {
+    active: true,
+    exiting: false,
+    dataReady: false,
+    startedAt: performance.now(),
+    exitingAt: 0,
+    minDurationMs: 1280,
+    drawnStatic: false,
+    finishTimer: null,
+  };
+
+  function bootEaseOutCubic(u) {
+    const c = Math.max(0, Math.min(1, u));
+    return 1 - Math.pow(1 - c, 3);
+  }
+
+  function dismissBootSplash(immediate = false) {
+    if (!bootSplash.active || bootSplash.exiting) return;
+    const elSplash = $('boot-splash');
+    if (!elSplash) { bootSplash.active = false; return; }
+    const elapsed = performance.now() - bootSplash.startedAt;
+    const wait = immediate || reduceMotion.matches
+      ? 0
+      : Math.max(0, bootSplash.minDurationMs - elapsed);
+    if (wait > 0) {
+      clearTimeout(bootSplash.finishTimer);
+      bootSplash.finishTimer = setTimeout(() => dismissBootSplash(true), wait);
+      return;
+    }
+    clearTimeout(bootSplash.finishTimer);
+    bootSplash.exiting = true;
+    bootSplash.exitingAt = performance.now();
+    const bar = $('boot-bar');
+    if (bar) bar.style.width = '100%';
+    elSplash.classList.add('exiting');
+    setTimeout(() => {
+      bootSplash.active = false;
+      bootSplash.exiting = false;
+      elSplash.classList.add('hidden');
+      elSplash.classList.remove('exiting');
+    }, reduceMotion.matches ? 40 : 360);
+  }
+
+  function replayBootSplash() {
+    const elSplash = $('boot-splash');
+    if (!elSplash) return;
+    clearTimeout(bootSplash.finishTimer);
+    bootSplash.active = true;
+    bootSplash.exiting = false;
+    bootSplash.dataReady = true;
+    bootSplash.startedAt = performance.now();
+    bootSplash.exitingAt = 0;
+    bootSplash.drawnStatic = false;
+    const bar = $('boot-bar');
+    if (bar) bar.style.width = '0%';
+    elSplash.classList.remove('hidden', 'exiting');
+    bootSplash.finishTimer = setTimeout(() => dismissBootSplash(true), reduceMotion.matches ? 400 : 1650);
+  }
+
+  function drawBootSplash3D(now) {
+    if (!bootSplash.active) return;
+    const canvas = $('boot-canvas');
+    if (!canvas) return;
+    if (reduceMotion.matches && bootSplash.drawnStatic) return;
+    bootSplash.drawnStatic = true;
+
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.max(1, window.innerWidth);
+    const h = Math.max(1, window.innerHeight);
+    if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
+      canvas.width = Math.floor(w * dpr);
+      canvas.height = Math.floor(h * dpr);
+    }
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    const isLight = state.theme === 'light';
+    const elapsedMs = Math.max(0, now - bootSplash.startedAt);
+    const t = reduceMotion.matches ? 0.85 : elapsedMs / 1000;
+    const intro = reduceMotion.matches ? 1 : bootEaseOutCubic(elapsedMs / 520);
+    const exitFrac = bootSplash.exiting
+      ? bootEaseOutCubic((now - bootSplash.exitingAt) / 340)
+      : 0;
+
+    // Update lean lock-on scan bar smoothly while booting
+    const bar = $('boot-bar');
+    if (bar && !bootSplash.exiting) {
+      const targetPct = bootSplash.dataReady
+        ? Math.min(98, 22 + (elapsedMs / bootSplash.minDurationMs) * 76)
+        : Math.min(82, 16 + (1 - Math.exp(-elapsedMs / 650)) * 66);
+      bar.style.width = `${targetPct.toFixed(1)}%`;
+    }
+
+    const cx = w * 0.5;
+    const horizonY = h * 0.50;
+    const scanX = ((t * 0.28) % 1.45) - 0.22;
+    const waveZ = (t * 0.72) % 1.0;
+
+    // LAYER 1: Crisp horizon halftone dot-matrix ribbon (echoing hero header RESEED DNA)
+    const dotStepX = 16;
+    const dotStepY = 12;
+    const bandTop = Math.floor((horizonY - h * 0.16) / dotStepY);
+    const bandBot = Math.ceil((horizonY + h * 0.16) / dotStepY);
+    const dotCols = Math.ceil(w / dotStepX);
+    const dimDots = [];
+    const hiDots = [];
+    for (let x = 0; x < dotCols; x++) {
+      const nx = x / Math.max(1, dotCols);
+      const scanBoost = Math.exp(-Math.pow((nx - scanX) / 0.085, 2));
+      for (let y = bandTop; y <= bandBot; y++) {
+        const py = y * dotStepY;
+        const ny = (py - horizonY) / (h * 0.16);
+        const wave = Math.sin(nx * 7.4 + ny * 1.9 + t * 0.9) * 0.52
+          + Math.cos(nx * 14.0 - ny * 3.2 - t * 0.55) * 0.48;
+        const env = Math.exp(-Math.pow((ny - wave * 0.34) / 0.44, 2));
+        if (env < 0.24) continue;
+        const px = x * dotStepX + 4;
+        if (scanBoost > 0.38 || env > 0.80) hiDots.push(px, py);
+        else dimDots.push(px, py);
+      }
+    }
+    ctx.fillStyle = isLight ? 'rgba(17, 21, 29, 0.12)' : 'rgba(190, 215, 248, 0.14)';
+    for (let i = 0; i < dimDots.length; i += 2) ctx.fillRect(dimDots[i], dimDots[i + 1], 1.5, 1.5);
+    ctx.fillStyle = isLight ? 'rgba(0, 100, 130, 0.42)' : 'rgba(24, 236, 255, 0.46)';
+    for (let i = 0; i < hiDots.length; i += 2) ctx.fillRect(hiDots[i], hiDots[i + 1], 2.2, 2.2);
+
+    // LAYER 2: Deep forward-gliding 3D topographic wireframe deck (floor + faint upper canopy echo)
+    const cols = Math.max(36, Math.min(62, Math.ceil(w / 28)));
+    const rows = 22;
+    const worldSpanX = Math.max(2100, w * 2.15);
+    const stepX = worldSpanX / (cols - 1);
+    const depthStep = 46;
+    const scrollZ = (t * 88) % depthStep;
+    const fov = Math.max(520, w * 0.42) * (1 + exitFrac * 0.24);
+    const camY = 178;
+    const tiltX = 0.22;
+    const cosX = Math.cos(tiltX), sinX = Math.sin(tiltX);
+    const yawSway = Math.sin(t * 0.28) * 0.04;
+    const cosY = Math.cos(yawSway), sinY = Math.sin(yawSway);
+
+    const floorPts = [];
+    const ceilPts = [];
+    for (let r = 0; r < rows; r++) {
+      const fRow = [];
+      const cRow = [];
+      const rowNorm = r / (rows - 1); // 0 = far horizon, 1 = near foreground
+      const vzWorld = (rows - 1 - r) * depthStep + 135 - scrollZ;
+      const worldPhaseZ = vzWorld + Math.floor((t * 88) / depthStep) * depthStep;
+      const pulseZ = Math.exp(-Math.pow((rowNorm - waveZ) / 0.095, 2));
+
+      for (let c = 0; c < cols; c++) {
+        const vx = (c - (cols - 1) * 0.5) * stepX;
+        const centerClear = 1 - Math.exp(-Math.pow(vx / (worldSpanX * 0.19), 2)) * 0.68;
+        const ridge = (
+          Math.sin(vx * 0.0095 + t * 0.85) * 34
+          + Math.cos(worldPhaseZ * 0.0155 - t * 0.55) * 28
+          + Math.sin((vx * 0.65 - worldPhaseZ * 0.85) * 0.008) * 22
+        ) * centerClear * intro;
+
+        const vyFloor = camY - ridge;
+        const rx = vx * cosY - vzWorld * sinY;
+        const rz1 = vx * sinY + vzWorld * cosY;
+        const ryF = vyFloor * cosX - rz1 * sinX;
+        const rzF = Math.max(70, vyFloor * sinX + rz1 * cosX);
+        const scF = fov / rzF;
+        const sxF = cx + rx * scF;
+        const syF = horizonY + ryF * scF + h * 0.04;
+        const elev = Math.max(0, Math.min(1, (ridge + 60) / 128));
+        const scan = Math.max(pulseZ, Math.exp(-Math.pow(((sxF / w) - scanX) / 0.075, 2)) * 0.85);
+        fRow.push({ sx: sxF, sy: syF, elev, scan, rowNorm });
+
+        // Subtle inverted high-altitude ceiling canopy (every other row needed visually, full matrix cheap)
+        const vyCeil = -(camY * 1.18) + ridge * 0.58;
+        const ryC = vyCeil * cosX - rz1 * sinX;
+        const rzC = Math.max(70, vyCeil * sinX + rz1 * cosX);
+        const scC = fov / rzC;
+        cRow.push({ sx: cx + rx * scC, sy: horizonY + ryC * scC - h * 0.05 });
+      }
+      floorPts.push(fRow);
+      ceilPts.push(cRow);
+    }
+
+    // Draw subtle upper atmospheric canopy contours (every 2nd row for lean elegance)
+    ctx.lineWidth = 0.8;
+    for (let r = 0; r < rows; r += 2) {
+      const fade = (0.04 + (r / rows) * 0.11) * intro;
+      ctx.beginPath();
+      for (let c = 0; c < cols; c++) {
+        const p = ceilPts[r][c];
+        if (c === 0) ctx.moveTo(p.sx, p.sy); else ctx.lineTo(p.sx, p.sy);
+      }
+      ctx.strokeStyle = isLight
+        ? `rgba(0, 100, 130, ${(fade * 0.85).toFixed(3)})`
+        : `rgba(24, 236, 255, ${fade.toFixed(3)})`;
+      ctx.stroke();
+    }
+
+    // Draw lower topographic wireframe contours + dual-pass radar-pulse bloom
+    for (let r = 0; r < rows; r++) {
+      const fade = (0.07 + Math.pow(r / rows, 1.3) * 0.38) * intro;
+      ctx.lineWidth = r % 3 === 0 ? 1.25 : 0.85;
+      ctx.beginPath();
+      for (let c = 0; c < cols; c++) {
+        const p = floorPts[r][c];
+        if (c === 0) ctx.moveTo(p.sx, p.sy); else ctx.lineTo(p.sx, p.sy);
+      }
+      ctx.strokeStyle = isLight
+        ? `rgba(0, 100, 130, ${(fade * 0.78).toFixed(3)})`
+        : `rgba(24, 236, 255, ${(fade * 0.86).toFixed(3)})`;
+      ctx.stroke();
+
+      ctx.beginPath();
+      let hasPulse = false;
+      for (let c = 0; c < cols - 1; c++) {
+        const p1 = floorPts[r][c], p2 = floorPts[r][c + 1];
+        if (Math.max(p1.scan, p2.scan) < 0.36) continue;
+        hasPulse = true;
+        ctx.moveTo(p1.sx, p1.sy);
+        ctx.lineTo(p2.sx, p2.sy);
+      }
+      if (hasPulse) {
+        if (!isLight) {
+          ctx.lineWidth = 4.6;
+          ctx.strokeStyle = `rgba(24, 236, 255, ${(0.18 * intro).toFixed(3)})`;
+          ctx.stroke();
+        }
+        ctx.lineWidth = 1.65;
+        ctx.strokeStyle = isLight ? 'rgba(0, 100, 130, 0.72)' : 'rgba(155, 250, 255, 0.90)';
+        ctx.stroke();
+      }
+    }
+
+    // Cross-grid depth struts
+    ctx.lineWidth = 0.8;
+    ctx.strokeStyle = isLight ? 'rgba(17, 21, 29, 0.08)' : `rgba(170, 205, 255, ${(0.11 * intro).toFixed(3)})`;
+    ctx.beginPath();
+    for (let c = 0; c < cols; c += 2) {
+      for (let r = 0; r < rows; r++) {
+        const p = floorPts[r][c];
+        if (r === 0) ctx.moveTo(p.sx, p.sy); else ctx.lineTo(p.sx, p.sy);
+      }
+    }
+    ctx.stroke();
+
+    // Elevation summit glints + crosshairs when radar wavefront sweeps over peaks
+    for (let r = 2; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const p = floorPts[r][c];
+        const intensity = Math.max(p.elev - 0.56, 0) * 1.45 + p.scan * 0.75;
+        if (intensity < 0.36) continue;
+        const a = Math.min(0.95, intensity) * intro;
+        const isMag = p.elev > 0.80 && (c + r) % 3 === 0;
+        ctx.fillStyle = isLight
+          ? (isMag ? `rgba(154, 27, 181, ${a.toFixed(3)})` : `rgba(0, 100, 130, ${a.toFixed(3)})`)
+          : (isMag ? `rgba(234, 94, 255, ${a.toFixed(3)})` : `rgba(24, 236, 255, ${a.toFixed(3)})`);
+        const sz = p.scan > 0.55 ? 3.4 : 2.2;
+        ctx.fillRect(p.sx - sz * 0.5, p.sy - sz * 0.5, sz, sz);
+        if (p.scan > 0.65 && p.elev > 0.54) {
+          ctx.fillRect(p.sx - 6, p.sy - 0.5, 12, 1);
+          ctx.fillRect(p.sx - 0.5, p.sy - 6, 1, 12);
+        }
+      }
+    }
+
+    // LAYER 3: Central 3D Holographic Core (Gyroscopic Reticle Rings + Nested Icosahedron & Octahedron)
+    const coreScale = Math.min(w, h) * 0.255 * (0.76 + 0.24 * intro + exitFrac * 0.22);
+    const coreY = h * 0.49;
+    const coreFov = 760;
+    const coreDist = 660;
+    const projectCore = (x, y, z) => {
+      const s = coreFov / Math.max(120, coreDist + z);
+      return { sx: cx + x * s, sy: coreY + y * s, z, s };
+    };
+    const rot3 = (vx, vy, vz, ax, ay, az) => {
+      const cy = Math.cos(ay), sy = Math.sin(ay);
+      const x1 = vx * cy - vz * sy;
+      const z1 = vx * sy + vz * cy;
+      const cx1 = Math.cos(ax), sx1 = Math.sin(ax);
+      const y2 = vy * cx1 - z1 * sx1;
+      const z2 = vy * sx1 + z1 * cx1;
+      const cz = Math.cos(az), sz = Math.sin(az);
+      return [x1 * cz - y2 * sz, x1 * sz + y2 * cz, z2];
+    };
+
+    // Subtle tactical axis hairlines framing the core
+    ctx.save();
+    ctx.strokeStyle = isLight ? 'rgba(0, 100, 130, 0.14)' : 'rgba(24, 236, 255, 0.14)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(cx - coreScale * 1.95, coreY); ctx.lineTo(cx - coreScale * 1.32, coreY);
+    ctx.moveTo(cx + coreScale * 1.32, coreY); ctx.lineTo(cx + coreScale * 1.95, coreY);
+    ctx.moveTo(cx, coreY - coreScale * 1.48); ctx.lineTo(cx, coreY - coreScale * 1.15);
+    ctx.moveTo(cx, coreY + coreScale * 1.15); ctx.lineTo(cx, coreY + coreScale * 1.48);
+    ctx.stroke();
+
+    // 3 Gyroscopic 3D Orbital Rings
+    const drawGyroRing = (rad, ax, ay, az, color, width, dash, ticks) => {
+      ctx.save();
+      ctx.beginPath();
+      if (dash) ctx.setLineDash(dash);
+      const segs = 80;
+      for (let i = 0; i <= segs; i++) {
+        const a = (i / segs) * Math.PI * 2;
+        const [rx, ry, rz] = rot3(Math.cos(a) * rad, 0, Math.sin(a) * rad, ax, ay, az);
+        const p = projectCore(rx, ry, rz);
+        if (i === 0) ctx.moveTo(p.sx, p.sy); else ctx.lineTo(p.sx, p.sy);
+      }
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.stroke();
+      ctx.setLineDash([]);
+      if (ticks) {
+        ctx.beginPath();
+        for (let i = 0; i < 24; i++) {
+          const a = (i / 24) * Math.PI * 2;
+          const len = i % 6 === 0 ? 1.07 : 1.03;
+          const [x1, y1, z1] = rot3(Math.cos(a) * rad, 0, Math.sin(a) * rad, ax, ay, az);
+          const [x2, y2, z2] = rot3(Math.cos(a) * rad * len, 0, Math.sin(a) * rad * len, ax, ay, az);
+          const p1 = projectCore(x1, y1, z1);
+          const p2 = projectCore(x2, y2, z2);
+          ctx.moveTo(p1.sx, p1.sy); ctx.lineTo(p2.sx, p2.sy);
+        }
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.1;
+        ctx.stroke();
+      }
+      ctx.restore();
+    };
+
+    const spinBoost = exitFrac * 1.6;
+    drawGyroRing(
+      coreScale * 1.38,
+      0.32 + Math.sin(t * 0.4) * 0.08,
+      t * 0.34 + spinBoost,
+      0.16,
+      isLight ? 'rgba(0, 100, 130, 0.34)' : 'rgba(24, 236, 255, 0.36)',
+      1.2,
+      null,
+      true,
+    );
+    drawGyroRing(
+      coreScale * 1.18,
+      1.04 + Math.cos(t * 0.35) * 0.12,
+      -t * 0.48 - spinBoost,
+      -0.42,
+      isLight ? 'rgba(154, 27, 181, 0.34)' : 'rgba(234, 94, 255, 0.38)',
+      1.1,
+      [5, 6],
+      false,
+    );
+    drawGyroRing(
+      coreScale * 1.56,
+      -0.58,
+      t * 0.22 + 0.9,
+      0.52,
+      isLight ? 'rgba(143, 78, 0, 0.26)' : 'rgba(255, 190, 59, 0.26)',
+      0.95,
+      [3, 9],
+      false,
+    );
+
+    // Orbiting telemetry packets racing on the inclined gyro ring
+    for (let i = 0; i < 4; i++) {
+      const a = t * 1.45 + i * (Math.PI * 0.5);
+      const [rx, ry, rz] = rot3(
+        Math.cos(a) * coreScale * 1.18,
+        0,
+        Math.sin(a) * coreScale * 1.18,
+        1.04 + Math.cos(t * 0.35) * 0.12,
+        -t * 0.48 - spinBoost,
+        -0.42,
+      );
+      const p = projectCore(rx, ry, rz);
+      ctx.fillStyle = isLight ? '#006482' : '#ffffff';
+      ctx.fillRect(p.sx - 2, p.sy - 2, 4, 4);
+    }
+
+    // Outer Wireframe Geodesic Icosahedron
+    const icoProj = BOOT_ICO.verts.map(([vx, vy, vz]) => {
+      const [rx, ry, rz] = rot3(
+        vx * coreScale * 0.88,
+        vy * coreScale * 0.88,
+        vz * coreScale * 0.88,
+        t * 0.38 + 0.4,
+        t * 0.58 + spinBoost,
+        t * 0.16,
+      );
+      return projectCore(rx, ry, rz);
+    });
+
+    const backPath = new Path2D();
+    const frontPath = new Path2D();
+    BOOT_ICO.edges.forEach(([i, j]) => {
+      const a = icoProj[i], b = icoProj[j];
+      const target = (a.z + b.z) * 0.5 < 0 ? frontPath : backPath;
+      target.moveTo(a.sx, a.sy);
+      target.lineTo(b.sx, b.sy);
+    });
+    ctx.strokeStyle = isLight ? 'rgba(0, 100, 130, 0.18)' : 'rgba(24, 236, 255, 0.16)';
+    ctx.lineWidth = 0.9;
+    ctx.stroke(backPath);
+    if (!isLight) {
+      ctx.strokeStyle = 'rgba(24, 236, 255, 0.18)';
+      ctx.lineWidth = 4.2;
+      ctx.stroke(frontPath);
+    }
+    ctx.strokeStyle = isLight ? 'rgba(0, 100, 130, 0.62)' : 'rgba(24, 236, 255, 0.72)';
+    ctx.lineWidth = 1.35;
+    ctx.stroke(frontPath);
+
+    // Icosahedron vertex diamonds
+    icoProj.forEach((p) => {
+      const front = p.z < 0;
+      const r = front ? 3.2 : 1.9;
+      ctx.fillStyle = isLight
+        ? (front ? 'rgba(0, 100, 130, 0.85)' : 'rgba(0, 100, 130, 0.30)')
+        : (front ? 'rgba(180, 252, 255, 0.92)' : 'rgba(24, 236, 255, 0.30)');
+      ctx.fillRect(p.sx - r * 0.5, p.sy - r * 0.5, r, r);
+    });
+
+    // Counter-Rotating Inner Octahedron Core
+    const octProj = BOOT_ICO.octVerts.map(([vx, vy, vz]) => {
+      const [rx, ry, rz] = rot3(
+        vx * coreScale * 0.46,
+        vy * coreScale * 0.46,
+        vz * coreScale * 0.46,
+        -t * 0.62,
+        -t * 0.86 - spinBoost,
+        t * 0.32,
+      );
+      return projectCore(rx, ry, rz);
+    });
+    ctx.beginPath();
+    BOOT_ICO.octEdges.forEach(([i, j]) => {
+      ctx.moveTo(octProj[i].sx, octProj[i].sy);
+      ctx.lineTo(octProj[j].sx, octProj[j].sy);
+    });
+    if (!isLight) {
+      ctx.strokeStyle = 'rgba(234, 94, 255, 0.18)';
+      ctx.lineWidth = 3.8;
+      ctx.stroke();
+    }
+    ctx.strokeStyle = isLight ? 'rgba(154, 27, 181, 0.52)' : 'rgba(234, 94, 255, 0.68)';
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+
+    // 3D Orbital Constellation Dust (hard-edged tactical squares)
+    BOOT_ICO.dust.forEach((d) => {
+      const ang = d.a + t * d.spd;
+      const rad = coreScale * d.r;
+      const p = projectCore(Math.cos(ang) * rad, d.y * coreScale, Math.sin(ang) * rad);
+      const sz = p.z < 0 ? 2.4 : 1.5;
+      ctx.fillStyle = isLight
+        ? (d.accent ? 'rgba(154, 27, 181, 0.45)' : 'rgba(0, 100, 130, 0.34)')
+        : (d.accent ? 'rgba(234, 94, 255, 0.62)' : 'rgba(24, 236, 255, 0.46)');
+      ctx.fillRect(p.sx - sz * 0.5, p.sy - sz * 0.5, sz, sz);
+    });
+    ctx.restore();
+  }
+
   let lastFrame = 0;
   let lastHeroFrame = -Infinity;
   function tickAnimations(now) {
@@ -1205,13 +1701,16 @@
     lastFrame = now;
     const motion = reduceMotion.matches ? 0 : dt;
     state.time += motion;
-    // Ambient hero canvas at 30fps
-    if (now - lastHeroFrame >= 32) {
+    if (bootSplash.active) {
+      drawBootSplash3D(now);
+    }
+    // Ambient hero canvas at 30fps (paused while splash is opaque to keep startup 60fps silky!)
+    if ((!bootSplash.active || bootSplash.exiting) && now - lastHeroFrame >= 32) {
       lastHeroFrame = now;
       drawHero3DTerrain();
       if (setupOpen() && state.setup.step === 'choose') drawSetupChoiceCanvases();
     }
-    if (state.view === 'graph' && (state.graph3dMode || state.graphAllMode)) {
+    if (!bootSplash.active && state.view === 'graph' && (state.graph3dMode || state.graphAllMode)) {
       draw3DConstellation(motion);
     }
     requestAnimationFrame(tickAnimations);
@@ -5768,6 +6267,7 @@
       { label: `Graph: Switch to ${state.graph3dMode ? '2D' : '3D'}`, hint: 'GRAPH', run: () => { switchView('graph'); state._setGraphDim(!state.graph3dMode); } },
       { label: 'Graph: Toggle Evidence Layer', hint: 'GRAPH', run: () => { switchView('graph'); $('btn-evidence-mode').click(); } },
       { label: 'Refresh Snapshot', hint: 'DATA', run: refreshAll },
+      { label: 'Replay Startup Sequence', hint: 'INTRO', run: replayBootSplash },
       { label: 'Daemon Status', hint: 'TRAY', run: () => $('tray-popover').classList.remove('hidden') },
     ];
     if (state.selectedAuthor) items.push({ label: 'Clear Lineage Filter', hint: 'LINEAGE', run: () => { switchView('chronicle'); setAuthorFilter(null); } });
@@ -6272,7 +6772,18 @@
   $('refresh-btn').addEventListener('click', refreshAll);
   $('btn-fault-retry').addEventListener('click', refreshAll);
 
+  $('boot-splash').addEventListener('click', () => {
+    if (performance.now() - bootSplash.startedAt > 220) dismissBootSplash(true);
+  });
+
   window.addEventListener('keydown', (e) => {
+    if (bootSplash.active && !bootSplash.exiting && (e.key === 'Escape' || e.key === 'Enter' || e.key === ' ')) {
+      if (performance.now() - bootSplash.startedAt > 220) {
+        e.preventDefault();
+        dismissBootSplash(true);
+        return;
+      }
+    }
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       if (cmdkOpen()) closeCmdk(); else openCmdk();
@@ -6331,9 +6842,15 @@
     try { if (localStorage.getItem('kiroku.theme') === 'light') applyTheme('light'); } catch (_) { /* storage disabled */ }
     wireGraphControls();
     mountRetiredToggle();
+    drawBootSplash3D(performance.now());
     requestAnimationFrame(tickAnimations);
     renderSpotKinds();
-    await refreshAll();
-    state.bootElapsedMs = Math.round(performance.now() - state.t0);
+    try {
+      await refreshAll();
+    } finally {
+      state.bootElapsedMs = Math.round(performance.now() - state.t0);
+      bootSplash.dataReady = true;
+      dismissBootSplash(false);
+    }
   })();
 })();
