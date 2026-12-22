@@ -55,21 +55,35 @@ def resolve_kiroku_bin(configured: str = "") -> Optional[str]:
 
 
 def resolve_socket_path(data_dir: Path) -> Path:
-    marker = data_dir / ".socket_path"
-    try:
-        if marker.is_file():
-            saved = marker.read_text(encoding="utf-8").strip()
-            if saved:
-                p = Path(saved)
-                if p.exists():
-                    return p
-    except OSError:
-        pass
+    # Rust daemon writes `.daemon_socket`; keep `.socket_path` as legacy fallback.
+    for marker_name in (".daemon_socket", ".socket_path"):
+        marker = data_dir / marker_name
+        try:
+            if marker.is_file():
+                saved = marker.read_text(encoding="utf-8").strip()
+                if saved:
+                    p = Path(saved)
+                    if p.exists():
+                        return p
+        except OSError:
+            pass
     for name in ("chronicle.sock", "kiroku.sock"):
         cand = data_dir / name
         if cand.exists():
             return cand
     return data_dir / "chronicle.sock"
+
+
+def _is_loopback_http_url(url: str) -> bool:
+    parsed = urllib.parse.urlsplit(url)
+    host = (parsed.hostname or "").strip().lower()
+    if host in ("127.0.0.1", "localhost", "::1"):
+        return True
+    # Cover any IPv4 127.0.0.0/8 loopback address
+    parts = host.split(".")
+    if len(parts) == 4 and parts[0] == "127" and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
+        return True
+    return False
 
 
 def _normalize_http_target(url: str) -> str:
@@ -147,9 +161,18 @@ class KirokuClient:
             return "unix"
         return "stdio"
 
-    def _spawn_daemon_if_needed(self) -> Optional[Path]:
+    def _can_connect_unix(self, sock_path: Path) -> bool:
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                probe.settimeout(0.25)
+                probe.connect(str(sock_path))
+            return True
+        except OSError:
+            return False
+
+    def _spawn_daemon_if_needed(self, *, force_respawn: bool = False) -> Optional[Path]:
         sock = resolve_socket_path(self.data_dir)
-        if sock.exists():
+        if not force_respawn and sock.exists() and self._can_connect_unix(sock):
             return sock
         binary = resolve_kiroku_bin(self.kiroku_bin)
         if not binary:
@@ -169,7 +192,7 @@ class KirokuClient:
         deadline = time.monotonic() + 6.0
         while time.monotonic() < deadline:
             sock = resolve_socket_path(self.data_dir)
-            if sock.exists():
+            if sock.exists() and self._can_connect_unix(sock):
                 return sock
             time.sleep(0.08)
         return None
@@ -191,39 +214,64 @@ class KirokuClient:
         }
         payload = (json.dumps(envelope, separators=(",", ":")) + "\n").encode("utf-8")
 
+        # Phase 1: connect (safe to respawn daemon & retry once on stale socket BEFORE sending).
+        conn: Optional[socket.socket] = None
+        last_connect_err: Optional[OSError] = None
         for attempt in range(2):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
-                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-                    conn.settimeout(self.timeout_secs)
-                    conn.connect(str(sock_path))
-                    conn.sendall(payload)
-                    chunks: list[bytes] = []
-                    while True:
-                        chunk = conn.recv(65536)
-                        if not chunk:
-                            break
-                        chunks.append(chunk)
-                        if b"\n" in chunk:
-                            break
-                raw = b"".join(chunks).split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
-                if not raw:
-                    raise KirokuClientError("Empty reply from Kiroku daemon")
-                reply = json.loads(raw)
-                resp = reply.get("response")
-                if not isinstance(resp, dict):
-                    raise KirokuClientError(f"Unexpected daemon reply: {raw[:200]}")
-                return resp
+                s.settimeout(self.timeout_secs)
+                s.connect(str(sock_path))
+                conn = s
+                break
             except OSError as exc:
-                if attempt == 0:
-                    spawned = self._spawn_daemon_if_needed()
+                s.close()
+                last_connect_err = exc
+                if attempt == 0 and isinstance(exc, (ConnectionRefusedError, FileNotFoundError)):
+                    spawned = self._spawn_daemon_if_needed(force_respawn=True)
                     if spawned is not None:
                         sock_path = spawned
                         continue
-                raise KirokuClientError(f"Kiroku Unix socket error ({sock_path}): {exc}") from exc
-        raise KirokuClientError("Kiroku Unix socket retry exhausted")
+                break
+        if conn is None:
+            raise KirokuClientError(f"Kiroku Unix socket connect error ({sock_path}): {last_connect_err}") from last_connect_err
+
+        # Phase 2: send & receive (NEVER retry after sendall to avoid duplicating non-idempotent writes!).
+        try:
+            with conn:
+                conn.sendall(payload)
+                chunks: list[bytes] = []
+                while True:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    if b"\n" in chunk:
+                        break
+        except OSError as exc:
+            raise KirokuClientError(f"Kiroku Unix socket I/O error ({sock_path}): {exc}") from exc
+
+        raw = b"".join(chunks).split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+        if not raw:
+            raise KirokuClientError("Empty reply from Kiroku daemon")
+        reply = json.loads(raw)
+        resp = reply.get("response")
+        if not isinstance(resp, dict):
+            raise KirokuClientError(f"Unexpected daemon reply: {raw[:200]}")
+        return resp
 
     def _call_http(self, request: dict[str, Any]) -> dict[str, Any]:
         url = self.http_url or "http://127.0.0.1:47717/mcp"
+        parsed_url = urllib.parse.urlsplit(url)
+        scheme = (parsed_url.scheme or "").lower()
+        if scheme not in ("http", "https"):
+            raise KirokuClientError(f"Unsupported Kiroku HTTP URL scheme: {scheme!r}")
+        if scheme == "http" and not _is_loopback_http_url(url):
+            allow_insecure = os.environ.get("KIROKU_ALLOW_INSECURE_HTTP", "").strip().lower() in ("1", "true", "yes")
+            if not allow_insecure:
+                raise KirokuClientError(
+                    f"Refusing cleartext http:// for non-loopback Kiroku URL ({url}); use https://, loopback, or set KIROKU_ALLOW_INSECURE_HTTP=1."
+                )
         token = self._effective_http_token()
         if not token:
             raise KirokuClientError(
@@ -248,7 +296,8 @@ class KirokuClient:
             headers["X-Kiroku-Thread-Id"] = self.thread_id
 
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-        opener = urllib.request.build_opener(_NoRedirectHandler())
+        # Bypass ambient HTTP(S)_PROXY env vars and refuse redirects so HMAC traffic cannot be redirected or proxied.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
         try:
             with opener.open(req, timeout=self.timeout_secs) as resp:
                 status = int(resp.status)

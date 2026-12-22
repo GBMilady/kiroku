@@ -64,9 +64,13 @@ pub struct Episode {
     #[serde(default)]
     pub discreet: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discreet_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discreet_challenged_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discreet_challenge_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promoted_from_private_amend_id: Option<i64>,
     pub thread_id: Option<String>,
     pub tags: Vec<String>,
     pub people: Vec<String>,
@@ -84,11 +88,17 @@ impl Episode {
         if let (Some(caller), Some(obj)) = (caller_agent, v.as_object_mut()) {
             let persp = perspective_for(&self.author_agent, caller);
             obj.insert("perspective".to_string(), Value::String(persp.to_string()));
-            if self.discreet && self.discreet_challenged_by.is_none() && persp == "other" {
+            if !self.discreet {
+                obj.remove("discreet_challenged_by");
+                obj.remove("discreet_challenge_reason");
+            } else if self.discreet_challenged_by.is_none() && persp == "other" {
                 obj.insert(
                     "discretion_note".to_string(),
                     Value::String(DISCREET_COURTESY_NOTE.to_string()),
                 );
+            }
+            if persp == "other" {
+                obj.remove("promoted_from_private_amend_id");
             }
         }
         v
