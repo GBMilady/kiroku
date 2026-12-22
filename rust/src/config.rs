@@ -230,6 +230,8 @@ pub struct FileConfig {
     #[serde(default)]
     pub backup: BackupSection,
     #[serde(default)]
+    pub markdown: MarkdownSection,
+    #[serde(default)]
     pub updates: UpdatesSection,
     #[serde(default)]
     pub paths: PathsSection,
@@ -682,6 +684,12 @@ pub struct BackupSection {
     /// Include redacted transcript replays in `vault_dir` (default true).
     #[serde(default = "default_backup_true")]
     pub vault_replays: bool,
+    /// Include the plaintext `markdown/` mirror inside offsite vault syncs (default true; also requires `[markdown] enabled = true`).
+    #[serde(default = "default_backup_true")]
+    pub include_markdown: bool,
+    /// Enforce owner-only Unix permissions (`0o700` dirs / `0o600` files) on backup snapshots, transcript replays, and vault files (default true).
+    #[serde(default = "default_backup_true")]
+    pub restrict_permissions: bool,
 }
 
 fn default_backup_true() -> bool {
@@ -711,6 +719,42 @@ impl Default for BackupSection {
             vault_dir: None,
             vault_push: true,
             vault_replays: true,
+            include_markdown: true,
+            restrict_permissions: true,
+        }
+    }
+}
+
+/// Plaintext Markdown mirror controls (`[markdown]`).
+/// Defaults mirror shared group/user memory only while excluding private episodes,
+/// per-lineage `agents/<id>/CORE.md` self-core files, and agent-scoped private facts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarkdownSection {
+    /// Enable the plaintext Markdown mirror under `<data_dir>/markdown` (default: true).
+    #[serde(default = "default_markdown_true")]
+    pub enabled: bool,
+    /// Mirror `visibility = "private"` episodes into `markdown/episodes/...` (default: false).
+    #[serde(default)]
+    pub include_private_episodes: bool,
+    /// Mirror per-lineage self-core files into `markdown/agents/<id>/CORE.md` (default: false).
+    #[serde(default)]
+    pub include_self_core: bool,
+    /// Mirror agent-scoped private facts (`scope != "group" && scope != "user"`) into `markdown/FACTS.md` (default: false).
+    #[serde(default)]
+    pub include_private_facts: bool,
+}
+
+fn default_markdown_true() -> bool {
+    true
+}
+
+impl Default for MarkdownSection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            include_private_episodes: false,
+            include_self_core: false,
+            include_private_facts: false,
         }
     }
 }
@@ -1438,6 +1482,7 @@ pub struct ChronicleConfig {
     pub watcher: WatcherSection,
     pub sleep: SleepSection,
     pub backup: BackupSection,
+    pub markdown: MarkdownSection,
     pub updates: UpdatesSection,
     /// Optional HMAC-SHA256 secret key (from `KIROKU_INTEGRITY_KEY`, `KIROKU_INTEGRITY_KEY_FILE`, or `[integrity] key_file`).
     pub integrity_key: Option<Vec<u8>>,
@@ -1911,6 +1956,7 @@ impl ChronicleConfig {
             watcher,
             sleep,
             backup,
+            markdown: file_cfg.markdown,
             updates,
             integrity_key,
             integrity_key_error,
@@ -1971,6 +2017,7 @@ impl ChronicleConfig {
             },
             sleep: SleepSection::default(),
             backup: BackupSection::default(),
+            markdown: MarkdownSection::default(),
             updates: UpdatesSection {
                 check_enabled: false,
                 check_interval_hours: 24,

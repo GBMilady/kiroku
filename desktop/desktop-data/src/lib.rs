@@ -672,12 +672,18 @@ pub struct RedactedConfigSnapshot {
     pub sleep_idle_mins: i64,
     pub sleep_timeout_secs: i64,
     pub sleep_agents: Vec<SleepAgentPreview>,
+    pub markdown_enabled: bool,
+    pub markdown_include_private_episodes: bool,
+    pub markdown_include_self_core: bool,
+    pub markdown_include_private_facts: bool,
     pub backup_enabled: bool,
     pub backup_interval_hours: i64,
     pub backup_keep_daily: i64,
     pub backup_keep_weekly: i64,
     pub backup_include_slim: bool,
     pub backup_include_transcripts: bool,
+    pub backup_include_markdown: bool,
+    pub backup_restrict_permissions: bool,
     pub backup_dests: Vec<BackupDestPreview>,
     pub backup_dests_configured: Vec<String>,
     pub backup_transcript_dests: Vec<String>,
@@ -2594,12 +2600,22 @@ impl DesktopStore {
             sleep_idle_mins: get_i64("sleep", "idle_mins", 15),
             sleep_timeout_secs: get_i64("sleep", "timeout_secs", 300),
             sleep_agents,
+            markdown_enabled: get_bool("markdown", "enabled", true),
+            markdown_include_private_episodes: get_bool(
+                "markdown",
+                "include_private_episodes",
+                false,
+            ),
+            markdown_include_self_core: get_bool("markdown", "include_self_core", false),
+            markdown_include_private_facts: get_bool("markdown", "include_private_facts", false),
             backup_enabled: get_bool("backup", "enabled", false),
             backup_interval_hours: get_i64("backup", "interval_hours", 6),
             backup_keep_daily: get_i64("backup", "keep_daily", 14),
             backup_keep_weekly: get_i64("backup", "keep_weekly", 4),
             backup_include_slim: get_bool("backup", "include_slim", false),
             backup_include_transcripts: get_bool("backup", "include_transcripts", false),
+            backup_include_markdown: get_bool("backup", "include_markdown", true),
+            backup_restrict_permissions: get_bool("backup", "restrict_permissions", true),
             backup_dests,
             backup_dests_configured,
             backup_transcript_dests: get_str_vec("backup", "transcript_dest"),
@@ -4029,6 +4045,34 @@ impl DesktopStore {
         Ok(CliActionResult {
             ok: true,
             summary: "WAL-safe backup snapshot complete".to_string(),
+            detail: (!detail.is_empty()).then_some(detail),
+        })
+    }
+
+    /// Regenerate and prune `<data_dir>/markdown/` via `kiroku sync-markdown`.
+    pub fn run_sync_markdown(&self) -> Result<CliActionResult> {
+        let data_dir = self.data_dir();
+        let bin = locate_kiroku_binary(data_dir).ok_or_else(|| {
+            anyhow::anyhow!(
+                "kiroku server binary not found (checked {}/bin, ~/.local/bin, PATH)",
+                data_dir.parent().unwrap_or(data_dir).display()
+            )
+        })?;
+        let out = std::process::Command::new(&bin)
+            .env("KIROKU_DATA_DIR", data_dir)
+            .arg("--data-dir")
+            .arg(data_dir)
+            .arg("sync-markdown")
+            .output()
+            .with_context(|| format!("failed to launch {}", bin.display()))?;
+        if !out.status.success() {
+            anyhow::bail!("kiroku sync-markdown failed: {}", cli_error_detail(&out));
+        }
+        let detail = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let summary = summarize_sync_markdown_output(&detail);
+        Ok(CliActionResult {
+            ok: true,
+            summary,
             detail: (!detail.is_empty()).then_some(detail),
         })
     }
@@ -5585,6 +5629,58 @@ fn cli_error_detail(out: &std::process::Output) -> String {
     }
 }
 
+fn summarize_sync_markdown_output(stdout: &str) -> String {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(stdout) else {
+        return "Markdown mirror synced".to_string();
+    };
+    let obj = val.get("synced").unwrap_or(&val);
+    let disabled = obj.get("enabled").and_then(|v| v.as_bool()) == Some(false)
+        || obj.get("disabled").and_then(|v| v.as_bool()) == Some(true);
+    let pruned = obj
+        .get("pruned")
+        .or_else(|| obj.get("pruned_files"))
+        .or_else(|| obj.get("removed"))
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_array().map(|a| a.len() as u64))
+                .or_else(|| {
+                    v.as_object()
+                        .map(|m| m.values().filter_map(|x| x.as_u64()).sum())
+                })
+        });
+    if disabled {
+        return match pruned {
+            Some(p) => format!(
+                "Markdown mirror disabled · pruned {p} file{}",
+                if p == 1 { "" } else { "s" }
+            ),
+            None => "Markdown mirror disabled".to_string(),
+        };
+    }
+    let mut parts = Vec::new();
+    if let Some(n) = obj.get("episodes").and_then(|v| v.as_u64()) {
+        parts.push(format!("{n} episodes"));
+    }
+    if let Some(n) = obj.get("chapters").and_then(|v| v.as_u64()) {
+        parts.push(format!("{n} chapters"));
+    }
+    if let Some(n) = obj.get("core_scopes").and_then(|v| v.as_u64()) {
+        parts.push(format!("{n} core"));
+    }
+    if let Some(n) = obj.get("facts").and_then(|v| v.as_u64()) {
+        parts.push(format!("{n} facts"));
+    }
+    match (parts.is_empty(), pruned) {
+        (false, Some(p)) => format!("Markdown synced: {} · pruned {p}", parts.join(", ")),
+        (false, None) => format!("Markdown synced: {}", parts.join(", ")),
+        (true, Some(p)) => format!(
+            "Markdown mirror synced · pruned {p} file{}",
+            if p == 1 { "" } else { "s" }
+        ),
+        (true, None) => "Markdown mirror synced".to_string(),
+    }
+}
+
 fn load_existing_backfill_prompts(data_dir: &Path) -> Vec<BackfillPromptItem> {
     let prompts_dir = data_dir.join("extracted").join("backfill_prompts");
     let digests_dir = data_dir.join("extracted").join("backfill_digests");
@@ -5940,8 +6036,18 @@ fn apply_validated_config_change(
             toml_edit::value(n)
         }
         (
+            "markdown",
+            "enabled" | "include_private_episodes" | "include_self_core" | "include_private_facts",
+        ) => toml_edit::value(json_as_bool(val, &field)?),
+        (
             "backup",
-            "enabled" | "include_slim" | "include_transcripts" | "vault_push" | "vault_replays",
+            "enabled"
+            | "include_slim"
+            | "include_transcripts"
+            | "include_markdown"
+            | "restrict_permissions"
+            | "vault_push"
+            | "vault_replays",
         ) => toml_edit::value(json_as_bool(val, &field)?),
         ("backup", "interval_hours") => {
             let n = json_as_i64(val, &field)?;
@@ -8620,6 +8726,12 @@ t3_userdata_dir = "~/.t3/userdata"
 antigravity_dirs = ["~/.gemini/antigravity"]
 extra_transcript_dirs = ["~/exports"]
 
+[markdown]
+enabled = false
+include_private_episodes = true
+include_self_core = true
+include_private_facts = true
+
 [backup]
 enabled = true
 interval_hours = 6
@@ -8627,6 +8739,8 @@ dest = ["~/backups"]
 transcript_dest = ["~/replays"]
 keep_daily = 21
 keep_weekly = 6
+include_markdown = false
+restrict_permissions = false
 vault_dir = "~/vault"
 vault_push = false
 vault_replays = false
@@ -8672,8 +8786,14 @@ allowed_origins = ["http://localhost:3000"]
         );
         assert_eq!(cfg.paths_hermes_state_db.as_deref(), Some("/dev/null"));
         assert_eq!(cfg.paths_antigravity_dirs, vec!["~/.gemini/antigravity"]);
+        assert!(!cfg.markdown_enabled);
+        assert!(cfg.markdown_include_private_episodes);
+        assert!(cfg.markdown_include_self_core);
+        assert!(cfg.markdown_include_private_facts);
         assert_eq!(cfg.backup_dests_configured, vec!["~/backups"]);
         assert_eq!(cfg.backup_transcript_dests, vec!["~/replays"]);
+        assert!(!cfg.backup_include_markdown);
+        assert!(!cfg.backup_restrict_permissions);
         assert!(!cfg.backup_vault_replays);
         assert!(!cfg.updates_check_enabled);
         assert_eq!(cfg.updates_check_interval_hours, 48);
@@ -8711,6 +8831,12 @@ old-alias = "neon"
         let store = DesktopStore::new(db);
         let snap = store.read_config_redacted().unwrap();
         assert!(!snap.config_sha256.is_empty());
+        assert!(snap.markdown_enabled);
+        assert!(!snap.markdown_include_private_episodes);
+        assert!(!snap.markdown_include_self_core);
+        assert!(!snap.markdown_include_private_facts);
+        assert!(snap.backup_include_markdown);
+        assert!(snap.backup_restrict_permissions);
 
         // 1. Stale SHA rejected before writing.
         let stale = store.save_config_patch(&ConfigSaveRequest {
@@ -8765,6 +8891,36 @@ old-alias = "neon"
                         key: "gemini-4-helium".into(),
                         value: Some(serde_json::json!("helium")),
                     },
+                    ConfigChange {
+                        section: "markdown".into(),
+                        key: "enabled".into(),
+                        value: Some(serde_json::json!(false)),
+                    },
+                    ConfigChange {
+                        section: "markdown".into(),
+                        key: "include_private_episodes".into(),
+                        value: Some(serde_json::json!(true)),
+                    },
+                    ConfigChange {
+                        section: "markdown".into(),
+                        key: "include_self_core".into(),
+                        value: Some(serde_json::json!(true)),
+                    },
+                    ConfigChange {
+                        section: "markdown".into(),
+                        key: "include_private_facts".into(),
+                        value: Some(serde_json::json!(true)),
+                    },
+                    ConfigChange {
+                        section: "backup".into(),
+                        key: "include_markdown".into(),
+                        value: Some(serde_json::json!(false)),
+                    },
+                    ConfigChange {
+                        section: "backup".into(),
+                        key: "restrict_permissions".into(),
+                        value: Some(serde_json::json!(false)),
+                    },
                 ],
                 sleep_agents: Some(vec![SleepAgentPreview {
                     agent_id: "neon".into(),
@@ -8782,7 +8938,7 @@ old-alias = "neon"
                 reload_daemon: false,
             })
             .unwrap();
-        assert_eq!(res.applied_changes, 4);
+        assert_eq!(res.applied_changes, 10);
         assert!(res.backup_path.is_some());
         assert!(dir.join("config.toml.bak").is_file());
 
@@ -8793,10 +8949,23 @@ old-alias = "neon"
         assert!(!written.contains("old-alias"));
         assert!(written.contains("gemini-4-helium = \"helium\""));
         assert!(written.contains("[[sleep.agents]]"));
+        assert!(written.contains("[markdown]"));
+        assert!(written.contains("include_private_episodes = true"));
+        assert!(written.contains("include_self_core = true"));
+        assert!(written.contains("include_private_facts = true"));
+        assert!(written.contains("[backup]"));
+        assert!(written.contains("include_markdown = false"));
+        assert!(written.contains("restrict_permissions = false"));
 
         let after = store.read_config_redacted().unwrap();
         assert_eq!(after.config_sha256, res.new_sha256);
         assert_eq!(after.timezone, "America/New_York");
+        assert!(!after.markdown_enabled);
+        assert!(after.markdown_include_private_episodes);
+        assert!(after.markdown_include_self_core);
+        assert!(after.markdown_include_private_facts);
+        assert!(!after.backup_include_markdown);
+        assert!(!after.backup_restrict_permissions);
         assert_eq!(after.sleep_agents.len(), 1);
         assert_eq!(after.sleep_agents[0].tool_policy, "read_only");
         assert!(after.sleep_agents[0].dream_on_idle);

@@ -120,6 +120,7 @@ Confirm `"ok": true`, `"database.integrity_check": "ok"`, `"daemon.watcher_enabl
 - **`[paths]`**: optional overrides or extra transcript roots (`t3_userdata_dir`, `antigravity_dirs`, `claude_projects_dir`, `opencode_db_path`, `hermes_state_db`, `hermes_sources`, `hermes_profiles`, `codex_sessions_dir`, `grok_sessions_dir`, `cursor_dir`, `pi_omp_dirs`, `extra_transcript_dirs`) if any harness stores logs in a non-default location on macOS, Linux, WSL2, Docker, or Windows.
   - **Hermes Agent profiles & isolation:** Kiroku respects `$HERMES_HOME` (default `~/.hermes`), opens **only** `state.db` read-only (never `.env` or `auth.json`), preserves persistent `hidden = 1, archived = 0` rooms (like `Bot Chat`) and `TranscriptView.DISPLAY` auto-compressed history (`active = 0, compacted = 1`, excluding rolled-back `0/0` rows, synthetic `_compressed_summary` rows, and carried-tail duplicate `message_uid`s), and **never** auto-globs `~/.hermes/profiles/*`. Opt into specific named profiles explicitly via `hermes_profiles = ["coder"]` (namespaced as `hermes:<profile>:<root_sid>`). Unattended sources (`cron`, `photon`, `tool`) and chat-platform bridges stay excluded unless listed in `hermes_sources`; `kiroku_sleep` runs are always skipped even under `["*"]`.
   - **Excluding / isolating a harness:** Because `[watcher]` automatically scans every detected local harness on its default path, any harness you want kept separate from your shared Kiroku store must be explicitly opted out in `[paths]`—set `hermes_sources = []` for Hermes (disables both default and opted-in profiles), or point another harness's path key to a nonexistent sentinel (e.g. `codex_sessions_dir = "/nonexistent"`, `opencode_db_path = "/nonexistent"`), then restart `kiroku daemon` so the change takes effect. Check `kiroku doctor` (`transcript_sources`) to verify which harnesses are active.
+- **`[markdown]`**: controls the one-way plaintext derivative mirror at `<data_dir>/markdown/` (`enabled = true` default). Mirrors shared surfaces (`CORE_GROUP.md`, `USER.md`, `visibility = "group"` episodes, chapters, group/user `FACTS.md`) while keeping private data SQLite-only by default (`include_private_episodes = false`, `include_self_core = false`, `include_private_facts = false`). Enforces `0700` dirs / `0600` files on Unix; run `kiroku sync-markdown` after changing toggles to regenerate and prune stale `.md` files.
 - **`[http]`**: optional MCP Streamable HTTP listener (`enabled`, `bind = "127.0.0.1:47717"`, `token_file`, `allowed_origins`)—enabled by default on native Windows for shared-daemon RAM savings, and opt-in on macOS/Linux/Docker (`kiroku daemon --http`, `kiroku http-token`, `kiroku install-mcp --http`, `kiroku mcp --remote <url>`) for Tailscale/remote sharing or zero-shim HTTP harnesses.
 
 ---
@@ -380,10 +381,17 @@ dest = ["~/.local/share/kiroku/backups", "/Volumes/MyExternalDrive/kiroku-backup
 keep_daily = 14
 keep_weekly = 4
 include_slim = true
-# include_transcripts = true
+include_markdown = true             # mirror markdown/ into offsite Git vault (false prunes vault/markdown)
+restrict_permissions = true         # enforce 0700 dirs / 0600 files on Unix (use FileVault/LUKS/BitLocker on exFAT/FAT32/NTFS)
+# include_transcripts = true        # RAW, unredacted harness logs/DBs for lossless DR (keep destinations private & encrypted)
 # transcript_dest = ["/Volumes/MyExternalDrive/kiroku-backups"]
-# vault_dir = "~/.local/share/kiroku/vault"
+# vault_dir = "~/.local/share/kiroku/vault"   # unencrypted Git vault — remote MUST be private; non-loopback http:// refused
+# vault_replays = true              # export secret-redacted JSONL replays into vault/transcript-replays/
+# vault_push = true
 ```
+
+- **Raw vs. redacted transcript backups:** `include_transcripts` copies **raw, unredacted** harness logs/DBs for lossless DR (secrets typed in chat remain intact—keep destinations private and volume-encrypted), whereas `vault_replays` exports **secret-redacted** JSONL replays via `extract_all_harnesses`.
+- **Offsite Git vault privacy:** `vault_dir` / `vault_push` commits **unencrypted** `snapshots/chronicle-slim.db.gz` (all semantic SQLite tables including private episodes, `self_core`, and `integrity_ledger`), `MANIFEST.json`, optional `markdown/` (controlled by `include_markdown`), and optional `transcript-replays/` into immutable Git history. Always point `vault_dir` at a **private** remote (cleartext non-loopback `http://` pushes are refused), and see [SECURITY.md](SECURITY.md) for the full threat model and non-POSIX external-volume caveats.
 
 Or run on demand anytime (uses `[backup]` defaults from `config.toml` when flags are omitted):
 

@@ -186,6 +186,58 @@ fn set_file_mtime(dst: &Path, src_meta: &fs::Metadata) {
 #[cfg(not(unix))]
 fn set_file_mtime(_dst: &Path, _src_meta: &fs::Metadata) {}
 
+/// Recursively tighten permissions under `root` (`0o700` for dirs, `0o600` for regular files)
+/// on Unix while skipping symlinks and `.git` internals. No-op on non-Unix platforms.
+#[cfg(unix)]
+fn restrict_tree_permissions(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = fs::symlink_metadata(root) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    if meta.is_file() {
+        let _ = fs::set_permissions(root, fs::Permissions::from_mode(0o600));
+        return;
+    }
+    if !meta.is_dir() {
+        return;
+    }
+    if root.file_name().and_then(|s| s.to_str()) == Some(".git") {
+        return;
+    }
+    let _ = fs::set_permissions(root, fs::Permissions::from_mode(0o700));
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.file_name().and_then(|s| s.to_str()) == Some(".git") {
+            continue;
+        }
+        restrict_tree_permissions(&p);
+    }
+}
+
+#[cfg(not(unix))]
+fn restrict_tree_permissions(_root: &Path) {}
+
+/// Return true if `remote_url` uses cleartext `http://` targeting a non-loopback host.
+fn is_cleartext_non_loopback_http_url(remote_url: &str) -> bool {
+    let lower = remote_url.trim().to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if host_port == "[::1]" || host_port.starts_with("[::1]:") {
+        return false;
+    }
+    let host = host_port.split(':').next().unwrap_or("");
+    !matches!(host, "127.0.0.1" | "localhost")
+}
+
 fn atomic_copy(src: &Path, dst: &Path) -> Result<()> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
@@ -982,6 +1034,9 @@ pub fn backup_transcript_replays(
             let mf_tmp = tr_root.join(format!(".MANIFEST.json.tmp.{}", std::process::id()));
             fs::write(&mf_tmp, serde_json::to_string_pretty(&manifest)?)?;
             fs::rename(&mf_tmp, tr_root.join("MANIFEST.json"))?;
+            if config.backup.restrict_permissions {
+                restrict_tree_permissions(&tr_root);
+            }
             Ok((total_files, total_copied, total_bytes))
         })();
 
@@ -1101,7 +1156,16 @@ pub fn sync_offsite_vault(
     let created_at = now_utc_iso();
     let stamp = utc_stamp();
 
-    let md_files = sync_dir_clean(&config.markdown_dir(), &vault.join("markdown"))?;
+    let include_md = config.markdown.enabled && config.backup.include_markdown;
+    let vault_md = vault.join("markdown");
+    let md_files = if include_md {
+        sync_dir_clean(&config.markdown_dir(), &vault_md)?
+    } else {
+        if vault_md.exists() {
+            let _ = fs::remove_dir_all(&vault_md);
+        }
+        0
+    };
     let snap_dir = vault.join("snapshots");
     fs::create_dir_all(&snap_dir)?;
 
@@ -1163,10 +1227,22 @@ pub fn sync_offsite_vault(
         "db_counts": snap_info["counts"],
         "artifacts": artifacts,
     });
-    fs::write(
-        vault.join("MANIFEST.json"),
-        serde_json::to_string_pretty(&manifest)?,
-    )?;
+    let manifest_path = vault.join("MANIFEST.json");
+    fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
+
+    if config.backup.restrict_permissions {
+        if vault_md.exists() {
+            restrict_tree_permissions(&vault_md);
+        }
+        if snap_dir.exists() {
+            restrict_tree_permissions(&snap_dir);
+        }
+        let replays_dir = vault.join("transcript-replays");
+        if replays_dir.exists() {
+            restrict_tree_permissions(&replays_dir);
+        }
+        restrict_tree_permissions(&manifest_path);
+    }
 
     let git = |args: &[&str]| -> Result<std::process::Output> {
         let out = Command::new("git")
@@ -1176,7 +1252,13 @@ pub fn sync_offsite_vault(
         Ok(out)
     };
 
-    let mut stage_paths = vec!["MANIFEST.json", "markdown"];
+    let mut stage_paths = vec!["MANIFEST.json"];
+    if include_md && vault_md.exists() {
+        stage_paths.push("markdown");
+    }
+    if vault.join("snapshots").exists() {
+        stage_paths.push("snapshots");
+    }
     if vault.join("chronicle.db.gz").exists() {
         stage_paths.push("chronicle.db.gz");
     }
@@ -1186,9 +1268,12 @@ pub fn sync_offsite_vault(
     if vault.join("transcript-replays").exists() {
         stage_paths.push("transcript-replays");
     }
-    let mut add_args = vec!["add", "--"];
+    let mut add_args = vec!["add", "-A", "--"];
     add_args.extend(stage_paths);
     let _ = git(&add_args)?;
+    if !include_md {
+        let _ = git(&["rm", "-rf", "--ignore-unmatch", "--", "markdown"]);
+    }
     let st_out = git(&["status", "--porcelain"])?;
     let mut committed = false;
     if !String::from_utf8_lossy(&st_out.stdout).trim().is_empty() {
@@ -1223,11 +1308,23 @@ pub fn sync_offsite_vault(
             .map(str::to_string)
             .collect();
         if let Some(first) = remotes.first() {
-            let p_out = git(&["push", "-u", first, "HEAD"])?;
-            if p_out.status.success() {
-                pushed = true;
+            let remote_url = git(&["remote", "get-url", first])
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default();
+            if is_cleartext_non_loopback_http_url(&remote_url) {
+                push_error = Some(
+                    "Refused to push plaintext vault over cleartext http:// remote; use https:// or ssh://"
+                        .to_string(),
+                );
             } else {
-                push_error = Some(String::from_utf8_lossy(&p_out.stderr).trim().to_string());
+                let p_out = git(&["push", "-u", first, "HEAD"])?;
+                if p_out.status.success() {
+                    pushed = true;
+                } else {
+                    push_error = Some(String::from_utf8_lossy(&p_out.stderr).trim().to_string());
+                }
             }
         }
     }
@@ -1649,7 +1746,17 @@ pub fn run_scheduled_backup(config: &ChronicleConfig) -> Result<Value> {
             if let Some(arr) = v.get("destinations").and_then(Value::as_array) {
                 for item in arr {
                     match item.get("status").and_then(Value::as_str) {
-                        Some("ok") => {}
+                        Some("ok") => {
+                            if config.backup.restrict_permissions
+                                && let Some(dst) = item.get("destination").and_then(Value::as_str)
+                            {
+                                let snap_path = Path::new(dst);
+                                restrict_tree_permissions(snap_path);
+                                if let Some(chron_dir) = snap_path.parent() {
+                                    restrict_tree_permissions(chron_dir);
+                                }
+                            }
+                        }
                         Some("skipped_unmounted") => had_partial = true,
                         _ => had_error = true,
                     }

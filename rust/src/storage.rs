@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -113,6 +113,103 @@ fn fact_embed_parts(
 /// Char-safe `YYYY-MM-DD` prefix extraction (never slices mid-UTF-8 codepoint).
 fn date_prefix(ts: &str) -> String {
     ts.chars().take(10).collect()
+}
+
+fn ensure_private_dir(path: &Path) -> Result<()> {
+    fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn write_private_file(path: &Path, content: &str) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(content.as_bytes())?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, content)?;
+    }
+    Ok(())
+}
+
+fn collect_markdown_files(root: &Path) -> HashSet<PathBuf> {
+    fn walk(cur: &Path, out: &mut HashSet<PathBuf>) {
+        let Ok(entries) = fs::read_dir(cur) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let p = entry.path();
+            if ft.is_dir() {
+                walk(&p, out);
+            } else if ft.is_file() && p.extension().and_then(|s| s.to_str()) == Some("md") {
+                out.insert(p);
+            }
+        }
+    }
+    let mut out = HashSet::new();
+    if root.exists() {
+        walk(root, &mut out);
+    }
+    out
+}
+
+fn prune_stale_markdown(root: &Path, keep: &HashSet<PathBuf>) -> usize {
+    fn walk(cur: &Path, is_root: bool, keep: &HashSet<PathBuf>) -> usize {
+        let Ok(entries) = fs::read_dir(cur) else {
+            return 0;
+        };
+        let mut pruned = 0usize;
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let p = entry.path();
+            if ft.is_dir() {
+                pruned += walk(&p, false, keep);
+                if fs::read_dir(&p)
+                    .map(|mut it| it.next().is_none())
+                    .unwrap_or(false)
+                {
+                    let _ = fs::remove_dir(&p);
+                }
+            } else if ft.is_file()
+                && p.extension().and_then(|s| s.to_str()) == Some("md")
+                && !keep.contains(&p)
+                && fs::remove_file(&p).is_ok()
+            {
+                pruned += 1;
+            }
+        }
+        let _ = is_root;
+        pruned
+    }
+    if !root.exists() {
+        return 0;
+    }
+    walk(root, true, keep)
 }
 
 fn assert_not_reserved_lineage(agent: &str, role: &str) -> Result<()> {
@@ -2256,19 +2353,33 @@ impl ChronicleStore {
         sections: &[CoreSection],
         authors: &HashMap<String, String>,
     ) -> Result<PathBuf> {
+        if !self.config.markdown.enabled {
+            return Ok(PathBuf::new());
+        }
+        let md_root = self.config.markdown_dir();
+        if scope != GROUP_SCOPE && scope != USER_SCOPE && !self.config.markdown.include_self_core {
+            let existing = md_root.join("agents").join(scope).join("CORE.md");
+            if existing.exists() {
+                let _ = fs::remove_file(&existing);
+            }
+            return Ok(PathBuf::new());
+        }
+        ensure_private_dir(&md_root)?;
         let (title, out) = if scope == GROUP_SCOPE {
             (
                 "# Shared Group Core Memory (Tier 1 — Neutral Crew Context)".to_string(),
-                self.config.markdown_dir().join("CORE_GROUP.md"),
+                md_root.join("CORE_GROUP.md"),
             )
         } else if scope == USER_SCOPE {
             (
                 "# User Memory — Shared Crew Recall (Neutral, Grounded)".to_string(),
-                self.config.markdown_dir().join("USER.md"),
+                md_root.join("USER.md"),
             )
         } else {
-            let agent_dir = self.config.markdown_dir().join("agents").join(scope);
-            fs::create_dir_all(&agent_dir)?;
+            let agents_dir = md_root.join("agents");
+            ensure_private_dir(&agents_dir)?;
+            let agent_dir = agents_dir.join(scope);
+            ensure_private_dir(&agent_dir)?;
             (
                 format!("# Core Memory — `{scope}` (Tier 1 — Self-Scoped Always-Hot State)"),
                 agent_dir.join("CORE.md"),
@@ -2310,7 +2421,7 @@ impl ChronicleStore {
             lines.push(s.content.clone());
             lines.push(String::new());
         }
-        fs::write(&out, lines.join("\n"))?;
+        write_private_file(&out, &lines.join("\n"))?;
         Ok(out)
     }
 
@@ -2791,14 +2902,24 @@ impl ChronicleStore {
     }
 
     fn write_episode_markdown(&self, ep: &Episode) -> Result<PathBuf> {
-        let ep_dir = self
-            .config
-            .markdown_dir()
-            .join("episodes")
-            .join(&ep.local_date)
-            .join(&ep.author_agent);
-        fs::create_dir_all(&ep_dir)?;
+        if !self.config.markdown.enabled {
+            return Ok(PathBuf::new());
+        }
+        let md_root = self.config.markdown_dir();
+        let episodes_dir = md_root.join("episodes");
+        let date_dir = episodes_dir.join(&ep.local_date);
+        let ep_dir = date_dir.join(&ep.author_agent);
         let out = ep_dir.join(format!("{}.md", ep.id));
+        if ep.visibility == "private" && !self.config.markdown.include_private_episodes {
+            if out.exists() {
+                let _ = fs::remove_file(&out);
+            }
+            return Ok(PathBuf::new());
+        }
+        ensure_private_dir(&md_root)?;
+        ensure_private_dir(&episodes_dir)?;
+        ensure_private_dir(&date_dir)?;
+        ensure_private_dir(&ep_dir)?;
         let mut lines = vec![
             "---".to_string(),
             format!("id: {}", ep.id),
@@ -2852,7 +2973,7 @@ impl ChronicleStore {
             ep.narrative.clone(),
             String::new(),
         ]);
-        fs::write(&out, lines.join("\n"))?;
+        write_private_file(&out, &lines.join("\n"))?;
         Ok(out)
     }
 
@@ -3356,8 +3477,15 @@ impl ChronicleStore {
     }
 
     fn write_chapter_markdown(&self, ch: &Chapter) -> Result<PathBuf> {
-        let ch_dir = self.config.markdown_dir().join("chapters").join(&ch.level);
-        fs::create_dir_all(&ch_dir)?;
+        if !self.config.markdown.enabled {
+            return Ok(PathBuf::new());
+        }
+        let md_root = self.config.markdown_dir();
+        let chapters_dir = md_root.join("chapters");
+        let ch_dir = chapters_dir.join(&ch.level);
+        ensure_private_dir(&md_root)?;
+        ensure_private_dir(&chapters_dir)?;
+        ensure_private_dir(&ch_dir)?;
         let out = ch_dir.join(format!("{}.md", ch.id));
         let mut lines = vec![
             "---".to_string(),
@@ -3385,7 +3513,7 @@ impl ChronicleStore {
             lines.push(format!("- `{eid}`"));
         }
         lines.push(String::new());
-        fs::write(&out, lines.join("\n"))?;
+        write_private_file(&out, &lines.join("\n"))?;
         Ok(out)
     }
 
@@ -4677,20 +4805,33 @@ impl ChronicleStore {
     }
 
     fn write_facts_markdown(&self, active: &[Fact]) -> Result<PathBuf> {
-        let out = self.config.markdown_dir().join("FACTS.md");
+        if !self.config.markdown.enabled {
+            return Ok(PathBuf::new());
+        }
+        let md_root = self.config.markdown_dir();
+        ensure_private_dir(&md_root)?;
+        let out = md_root.join("FACTS.md");
+        let filtered: Vec<&Fact> = active
+            .iter()
+            .filter(|f| {
+                f.scope == GROUP_SCOPE
+                    || f.scope == USER_SCOPE
+                    || self.config.markdown.include_private_facts
+            })
+            .collect();
         let mut lines = vec![
             "# Active Bi-Temporal Facts Ledger (Tier 3)".to_string(),
             String::new(),
             format!(
                 "_Updated: {} · Active facts: {}_",
                 now_utc_iso(),
-                active.len()
+                filtered.len()
             ),
             String::new(),
             "| Scope | Author | Subject | Predicate | Value | Valid From | Notes |".to_string(),
             "|---|---|---|---|---|---|---|".to_string(),
         ];
-        for f in active {
+        for f in filtered {
             lines.push(format!(
                 "| `{}` | `{}` | {} | `{}` | {} | `{}` | {} |",
                 f.scope,
@@ -4703,7 +4844,7 @@ impl ChronicleStore {
             ));
         }
         lines.push(String::new());
-        fs::write(&out, lines.join("\n"))?;
+        write_private_file(&out, &lines.join("\n"))?;
         Ok(out)
     }
 
@@ -9543,10 +9684,23 @@ impl ChronicleStore {
     }
 
     pub fn sync_markdown_all(&self) -> Result<Value> {
-        let legacy = self.config.markdown_dir().join("CORE.md");
+        let md_dir = self.config.markdown_dir();
+        let legacy = md_dir.join("CORE.md");
         if legacy.exists() {
             let _ = fs::remove_file(&legacy);
         }
+        if !self.config.markdown.enabled {
+            let pruned = prune_stale_markdown(&md_dir, &HashSet::new());
+            return Ok(json!({
+                "enabled": false,
+                "core_scopes": 0,
+                "episodes": 0,
+                "chapters": 0,
+                "pruned_files": pruned,
+            }));
+        }
+        ensure_private_dir(&md_dir)?;
+        let existing_before = collect_markdown_files(&md_dir);
         let (scopes_data, eps, chs, active_facts) = {
             let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
             let mut s_stmt = conn.prepare("SELECT DISTINCT scope FROM core_memory")?;
@@ -9577,23 +9731,49 @@ impl ChronicleStore {
                         .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            let active_facts = Self::list_facts_conn(&conn, None, None, None, None, false, 500)?;
+            let active_facts = Self::list_facts_conn(&conn, None, None, None, None, false, 10_000)?;
             (scopes_data, eps, chs, active_facts)
         };
+        let mut written: HashSet<PathBuf> = HashSet::new();
+        let mut core_written = 0usize;
+        let mut ep_written = 0usize;
+        let mut ch_written = 0usize;
         for (sc, secs, authors) in &scopes_data {
-            self.write_core_markdown_with_authors(sc, secs, authors)?;
+            let p = self.write_core_markdown_with_authors(sc, secs, authors)?;
+            if !p.as_os_str().is_empty() {
+                written.insert(p);
+                core_written += 1;
+            }
         }
         for ep in &eps {
-            self.write_episode_markdown(ep)?;
+            let p = self.write_episode_markdown(ep)?;
+            if !p.as_os_str().is_empty() {
+                written.insert(p);
+                ep_written += 1;
+            }
         }
         for ch in &chs {
-            self.write_chapter_markdown(ch)?;
+            let p = self.write_chapter_markdown(ch)?;
+            if !p.as_os_str().is_empty() {
+                written.insert(p);
+                ch_written += 1;
+            }
         }
-        self.write_facts_markdown(&active_facts)?;
+        let facts_p = self.write_facts_markdown(&active_facts)?;
+        if !facts_p.as_os_str().is_empty() {
+            written.insert(facts_p);
+        }
+        let _ = prune_stale_markdown(&md_dir, &written);
+        let pruned = existing_before
+            .iter()
+            .filter(|p| !written.contains(*p) && !p.exists())
+            .count();
         Ok(json!({
-            "core_scopes": scopes_data.len(),
-            "episodes": eps.len(),
-            "chapters": chs.len(),
+            "enabled": true,
+            "core_scopes": core_written,
+            "episodes": ep_written,
+            "chapters": ch_written,
+            "pruned_files": pruned,
         }))
     }
 

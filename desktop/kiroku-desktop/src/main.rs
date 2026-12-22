@@ -297,6 +297,11 @@ fn run_backup_now(state: State<'_, AppState>) -> Result<CliActionResult, String>
 }
 
 #[tauri::command(async)]
+fn run_sync_markdown(state: State<'_, AppState>) -> Result<CliActionResult, String> {
+    state.store.run_sync_markdown().map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
 fn daemon_control(
     state: State<'_, AppState>,
     action: String,
@@ -625,6 +630,7 @@ fn main() {
             run_backfill_prepare,
             run_chain_verify,
             run_backup_now,
+            run_sync_markdown,
             daemon_control,
             run_sleep_now,
             run_doctor,

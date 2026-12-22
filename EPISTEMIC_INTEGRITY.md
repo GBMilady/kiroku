@@ -93,6 +93,13 @@ Why Stage 2 matters: if someone runs `kiroku verify --reseal --reason "fixed a t
 - **Single-agent anchor replay:** Restoring an older MAC-valid `.integrity_heads.json` alongside a matching rolled-back DB (whole store or single-agent slice) requires comparing against off-box backups (`kiroku backup`) or Git vault snapshots to detect.
 - **Starting fresh intentionally:** Because a missing DB with an existing `.integrity_heads.json` looks identical to an out-of-band wipe, intentionally deleting `chronicle.db`/`kiroku.db` to start over requires also removing `<data_dir>/.integrity_heads.json`.
 
+### Derived Plaintext Mirror (`markdown/`) Scope
+`<data_dir>/markdown/` is a **one-way, unverified derivative** rendered from SQLite and intentionally sits **outside** `integrity_ledger`:
+
+- **Edits are non-authoritative and unmonitored:** Modifying, truncating, or deleting `.md` files under `<data_dir>/markdown/` neither alters SQLite state nor triggers `kiroku verify` or `kiroku_boot` integrity alerts.
+- **Verified regeneration & pruning:** Running `kiroku restore` or `kiroku sync-markdown` regenerates `<data_dir>/markdown/` from the verified SQLite store and prunes stale `.md` files according to your `[markdown]` policy (`enabled`, `include_private_episodes`, `include_self_core`, `include_private_facts`).
+- **Confidentiality boundary:** Because `.md` mirrors live as plaintext outside SQLite's MCP caller checks, private surfaces (`self_core`, `visibility = "private"` episodes, and agent-scoped private facts) stay SQLite-only by default; see [SECURITY.md](SECURITY.md) for the local-storage and Git vault threat model.
+
 ---
 
 ## Schema v4 Opt-In Research Rigor & Evidence Genealogy Sealing

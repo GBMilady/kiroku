@@ -17686,3 +17686,349 @@ fn test_v146_issue22_hermes_gateway_sleep_omits_source_and_extractor_excludes_on
         .collect();
     assert_eq!(all_cids, direct_cids);
 }
+
+#[test]
+fn test_markdown_mirror_privacy_acl_and_vault_hardening() {
+    let td = tempfile::tempdir().unwrap();
+    let data_dir = td.path().join("data");
+    let cfg_default = ChronicleConfig::for_test(data_dir.clone());
+    assert!(cfg_default.markdown.enabled);
+    assert!(!cfg_default.markdown.include_private_episodes);
+    assert!(!cfg_default.markdown.include_self_core);
+    assert!(!cfg_default.markdown.include_private_facts);
+    assert!(cfg_default.backup.include_markdown);
+    assert!(cfg_default.backup.restrict_permissions);
+
+    let store = ChronicleStore::open(cfg_default.clone()).unwrap();
+    store
+        .register_agent("alpha", "Alpha", "gemini", "test", "alpha voice")
+        .unwrap();
+
+    // 1. Default `[markdown]` config: shared group/user core + group episode + group fact ARE mirrored
+    //    with strict 0o600/0o700 Unix modes; private episode, self-core, and agent-scoped private fact are EXCLUDED.
+    store
+        .core_update_checked(
+            "project_overview",
+            "Shared group core context.",
+            "init",
+            Some("group"),
+            Some("alpha"),
+        )
+        .unwrap();
+    store
+        .core_update_checked(
+            "summary",
+            "Shared neutral user profile.",
+            "init",
+            Some("user"),
+            Some("alpha"),
+        )
+        .unwrap();
+    store
+        .core_update_checked(
+            "identity",
+            "Private self-core secret diary.",
+            "init",
+            Some("alpha"),
+            Some("alpha"),
+        )
+        .unwrap();
+
+    let ep_group = store
+        .record_episode(
+            "Public Team Milestone",
+            "Shared engineering progress visible to the crew.",
+            RecordEpisodeOpts {
+                occurred_at: Some("2026-12-20T10:00:00Z"),
+                author_agent: Some("alpha"),
+                visibility: "group",
+                category: "engineering",
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let ep_private = store
+        .record_episode(
+            "Private Reflection",
+            "Strictly self-only intimate reflection.",
+            RecordEpisodeOpts {
+                occurred_at: Some("2026-12-20T11:00:00Z"),
+                author_agent: Some("alpha"),
+                visibility: "private",
+                category: "relational",
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    store
+        .fact_set(
+            "kiroku",
+            "storage",
+            "SQLite WAL",
+            "group",
+            Some("alpha"),
+            None,
+            None,
+            None,
+            1.0,
+            "shared fact",
+            true,
+            false,
+        )
+        .unwrap();
+    store
+        .fact_set(
+            "alpha_journal",
+            "secret_note",
+            "PRIVATE_FACT_SENTINEL",
+            "alpha",
+            Some("alpha"),
+            None,
+            None,
+            None,
+            1.0,
+            "private agent fact",
+            true,
+            false,
+        )
+        .unwrap();
+
+    let md_dir = cfg_default.markdown_dir();
+    let core_group_md = md_dir.join("CORE_GROUP.md");
+    let user_md = md_dir.join("USER.md");
+    let self_core_md = md_dir.join("agents").join("alpha").join("CORE.md");
+    let facts_md = md_dir.join("FACTS.md");
+    let ep_group_md = md_dir
+        .join("episodes")
+        .join(&ep_group.local_date)
+        .join("alpha")
+        .join(format!("{}.md", ep_group.id));
+    let ep_private_md = md_dir
+        .join("episodes")
+        .join(&ep_private.local_date)
+        .join("alpha")
+        .join(format!("{}.md", ep_private.id));
+
+    assert!(core_group_md.is_file(), "CORE_GROUP.md should be mirrored");
+    assert!(user_md.is_file(), "USER.md should be mirrored");
+    assert!(ep_group_md.is_file(), "group episode should be mirrored");
+    assert!(facts_md.is_file(), "FACTS.md should be mirrored");
+    assert!(
+        !self_core_md.exists(),
+        "agents/alpha/CORE.md must be excluded by default"
+    );
+    assert!(
+        !ep_private_md.exists(),
+        "private episode must be excluded by default"
+    );
+    let facts_txt_default = fs::read_to_string(&facts_md).unwrap();
+    assert!(facts_txt_default.contains("SQLite WAL"));
+    assert!(
+        !facts_txt_default.contains("PRIVATE_FACT_SENTINEL"),
+        "private agent-scoped fact must be excluded from FACTS.md by default"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for f in [&core_group_md, &user_md, &facts_md, &ep_group_md] {
+            let mode = fs::metadata(f).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "expected 0o600 on {}", f.display());
+        }
+        for d in [
+            md_dir.clone(),
+            md_dir.join("episodes"),
+            md_dir.join("episodes").join(&ep_group.local_date),
+            md_dir
+                .join("episodes")
+                .join(&ep_group.local_date)
+                .join("alpha"),
+        ] {
+            let mode = fs::metadata(&d).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "expected 0o700 on {}", d.display());
+        }
+    }
+    drop(store);
+
+    // 2. Opt into private mirroring -> all private artifacts appear; then opt back out + sync_markdown_all() -> pruned!
+    let mut cfg_opt_in = ChronicleConfig::for_test(data_dir.clone());
+    cfg_opt_in.markdown.include_private_episodes = true;
+    cfg_opt_in.markdown.include_self_core = true;
+    cfg_opt_in.markdown.include_private_facts = true;
+    let store_opt_in = ChronicleStore::open(cfg_opt_in).unwrap();
+    let sync_in = store_opt_in.sync_markdown_all().unwrap();
+    assert_eq!(sync_in["enabled"], true);
+    assert!(
+        self_core_md.is_file(),
+        "self-core should mirror when opted in"
+    );
+    assert!(
+        ep_private_md.is_file(),
+        "private episode should mirror when opted in"
+    );
+    let facts_txt_in = fs::read_to_string(&facts_md).unwrap();
+    assert!(
+        facts_txt_in.contains("PRIVATE_FACT_SENTINEL"),
+        "private fact should appear in FACTS.md when opted in"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&self_core_md).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&ep_private_md).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(md_dir.join("agents"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+    drop(store_opt_in);
+
+    // Flip back to default (false) and call sync_markdown_all() -> previously mirrored private files are scrubbed!
+    let store_opt_out = ChronicleStore::open(cfg_default.clone()).unwrap();
+    let sync_out = store_opt_out.sync_markdown_all().unwrap();
+    assert_eq!(sync_out["enabled"], true);
+    assert!(
+        sync_out["pruned_files"].as_u64().unwrap() >= 2,
+        "expected >= 2 pruned files, got {sync_out}"
+    );
+    assert!(
+        !self_core_md.exists(),
+        "self-core must be pruned on opt-out"
+    );
+    assert!(
+        !ep_private_md.exists(),
+        "private episode must be pruned on opt-out"
+    );
+    let facts_txt_out = fs::read_to_string(&facts_md).unwrap();
+    assert!(!facts_txt_out.contains("PRIVATE_FACT_SENTINEL"));
+    assert!(core_group_md.is_file());
+    assert!(ep_group_md.is_file());
+    drop(store_opt_out);
+
+    // 3. Disabling `markdown.enabled = false` + `sync_markdown_all()` prunes ALL `.md` files.
+    let mut cfg_disabled = ChronicleConfig::for_test(data_dir.clone());
+    cfg_disabled.markdown.enabled = false;
+    let store_disabled = ChronicleStore::open(cfg_disabled).unwrap();
+    let sync_dis = store_disabled.sync_markdown_all().unwrap();
+    assert_eq!(sync_dis["enabled"], false);
+    assert_eq!(sync_dis["core_scopes"], 0);
+    assert_eq!(sync_dis["episodes"], 0);
+    assert_eq!(sync_dis["chapters"], 0);
+    assert!(
+        sync_dis["pruned_files"].as_u64().unwrap() >= 4,
+        "expected >= 4 pruned .md files when disabling mirror, got {sync_dis}"
+    );
+    assert!(!core_group_md.exists());
+    assert!(!user_md.exists());
+    assert!(!facts_md.exists());
+    assert!(!ep_group_md.exists());
+    drop(store_disabled);
+
+    // Re-enable default markdown mirror so vault test can verify both include_markdown=true & false.
+    let store_re = ChronicleStore::open(cfg_default.clone()).unwrap();
+    store_re.sync_markdown_all().unwrap();
+    drop(store_re);
+
+    // 4. `sync_offsite_vault`: commits `snapshots/chronicle-slim.db.gz`, respects `backup.include_markdown`,
+    //    refuses cleartext `http://` push, and enforces 0o600/0o700 permissions on Unix.
+    let vault_dir = td.path().join("vault");
+    fs::create_dir_all(&vault_dir).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&vault_dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    run_git(&["init"]);
+    run_git(&["config", "user.name", "Kiroku Test"]);
+    run_git(&["config", "user.email", "test@kiroku.local"]);
+
+    let v1 = kiroku::backup::sync_offsite_vault(&cfg_default, &vault_dir, false, false).unwrap();
+    assert_eq!(v1["committed"], true);
+    let tree1 = run_git(&["ls-tree", "-r", "--name-only", "HEAD"]);
+    assert!(
+        tree1.lines().any(|l| l == "snapshots/chronicle-slim.db.gz"),
+        "HEAD must commit snapshots/chronicle-slim.db.gz; got:\n{tree1}"
+    );
+    assert!(
+        tree1.lines().any(|l| l == "markdown/CORE_GROUP.md"),
+        "HEAD should include markdown/ when backup.include_markdown=true; got:\n{tree1}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(vault_dir.join("MANIFEST.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(vault_dir.join("snapshots").join("chronicle-slim.db.gz"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(vault_dir.join("snapshots"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+
+    // Flip `backup.include_markdown = false`: removes `markdown/` from vault & HEAD while keeping slim snapshot.
+    let mut cfg_no_md = cfg_default.clone();
+    cfg_no_md.backup.include_markdown = false;
+    let v2 = kiroku::backup::sync_offsite_vault(&cfg_no_md, &vault_dir, false, false).unwrap();
+    assert_eq!(v2["committed"], true);
+    assert!(!vault_dir.join("markdown").exists());
+    let tree2 = run_git(&["ls-tree", "-r", "--name-only", "HEAD"]);
+    assert!(
+        !tree2.lines().any(|l| l.starts_with("markdown/")),
+        "HEAD must not contain markdown/ when backup.include_markdown=false; got:\n{tree2}"
+    );
+    assert!(
+        tree2.lines().any(|l| l == "snapshots/chronicle-slim.db.gz"),
+        "HEAD must still contain snapshots/chronicle-slim.db.gz; got:\n{tree2}"
+    );
+
+    // Cleartext `http://` remote guardrail: refuse to push over non-loopback http://.
+    run_git(&["remote", "add", "origin", "http://example.com/repo.git"]);
+    let v3 = kiroku::backup::sync_offsite_vault(&cfg_no_md, &vault_dir, true, false).unwrap();
+    assert_eq!(v3["pushed"], false);
+    assert_eq!(v3["push_pending"], true);
+    assert_eq!(
+        v3["push_error"].as_str(),
+        Some(
+            "Refused to push plaintext vault over cleartext http:// remote; use https:// or ssh://"
+        )
+    );
+}

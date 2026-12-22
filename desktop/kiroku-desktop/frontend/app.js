@@ -6808,6 +6808,74 @@
 
       host.append(g1, g2, gSearch, gRerank);
     } else if (state.settingsSection === 'backup') {
+      const makeWarnNote = (lead, body) => {
+        const note = el('div', 'cfg-warn-note');
+        note.append(el('span', 'cfg-warn-head', lead), document.createTextNode(` · ${body}`));
+        return note;
+      };
+      const makeDisabledRow = (label, desc, control, disabled) => {
+        if (disabled) {
+          control.disabled = true;
+          control.setAttribute('aria-disabled', 'true');
+        }
+        const row = makeRow(label, desc, control);
+        if (disabled) row.classList.add('is-disabled');
+        return row;
+      };
+
+      const gMd = el('div', 'cfg-group');
+      gMd.appendChild(makeGroupTitle('MARKDOWN MIRROR (`[markdown]`)'));
+      const mdOff = !d.markdown_enabled;
+      gMd.appendChild(makeRow(
+        'Plaintext Markdown Mirror (`markdown.enabled`)',
+        'Mirrors human-readable `.md` files under `<data_dir>/markdown/` (0700/0600 on Unix).',
+        makeToggle(d.markdown_enabled, (v) => { d.markdown_enabled = v; renderSettingsPanel(); })
+      ));
+      gMd.appendChild(makeDisabledRow(
+        'Mirror Private Episodes (`markdown.include_private_episodes`)',
+        'Includes `visibility="private"` episodes in plaintext markdown.',
+        makeToggle(d.markdown_include_private_episodes, (v) => { d.markdown_include_private_episodes = v; renderSettingsPanel(); }),
+        mdOff
+      ));
+      gMd.appendChild(makeDisabledRow(
+        'Mirror Agent self_core (`markdown.include_self_core`)',
+        'Writes per-agent `agents/<id>/CORE.md` in plaintext.',
+        makeToggle(d.markdown_include_self_core, (v) => { d.markdown_include_self_core = v; renderSettingsPanel(); }),
+        mdOff
+      ));
+      gMd.appendChild(makeDisabledRow(
+        'Mirror Private Agent Facts (`markdown.include_private_facts`)',
+        'Includes agent-scoped private facts in `markdown/FACTS.md`.',
+        makeToggle(d.markdown_include_private_facts, (v) => { d.markdown_include_private_facts = v; renderSettingsPanel(); }),
+        mdOff
+      ));
+      if (d.markdown_enabled && (d.markdown_include_private_episodes || d.markdown_include_self_core || d.markdown_include_private_facts)) {
+        gMd.appendChild(makeWarnNote(
+          'PLAINTEXT PRIVACY BOUNDARY',
+          'Private markdown files on disk bypass MCP caller isolation for local tools, OS indexers, and sleep agents with read_only / autonomous filesystem access.'
+        ));
+      }
+      const syncMdBtn = el('button', 'mini-btn', 'SYNC MARKDOWN NOW');
+      syncMdBtn.type = 'button';
+      syncMdBtn.addEventListener('click', async () => {
+        syncMdBtn.disabled = true;
+        syncMdBtn.textContent = 'SYNCING…';
+        try {
+          const res = await invoke('run_sync_markdown');
+          showToast(res.summary || 'Markdown mirror synced', !res.ok);
+        } catch (err) {
+          reportFault('Markdown sync failed')(err);
+        } finally {
+          syncMdBtn.disabled = false;
+          syncMdBtn.textContent = 'SYNC MARKDOWN NOW';
+        }
+      });
+      gMd.appendChild(makeRow(
+        'Sync & Prune Markdown Mirror',
+        'Regenerates & prunes `<data_dir>/markdown/` from saved `config.toml`.',
+        syncMdBtn
+      ));
+
       const g1 = el('div', 'cfg-group');
       g1.appendChild(makeGroupTitle('3-2-1 WAL-SAFE BACKUPS (`[backup]`)'));
       g1.appendChild(makeRow('Scheduled Backups Enabled', 'Native in-daemon backup scheduler (zero cron/launchd glue).', makeToggle(d.backup_enabled, (v) => { d.backup_enabled = v; })));
@@ -6815,7 +6883,9 @@
       g1.appendChild(makeRow('Daily Retention (`backup.keep_daily`)', 'Daily snapshots retained per destination.', makeStepper(d.backup_keep_daily || 14, { min: 1, max: 365, step: 1, unit: 'd' }, (v) => { d.backup_keep_daily = v; })));
       g1.appendChild(makeRow('Weekly Retention (`backup.keep_weekly`)', 'Weekly snapshots retained per destination.', makeStepper(d.backup_keep_weekly || 4, { min: 0, max: 52, step: 1, unit: 'w' }, (v) => { d.backup_keep_weekly = v; })));
       g1.appendChild(makeRow('Include Slim DB Snapshot (`backup.include_slim`)', 'Writes compact `chronicle-slim.db.gz` without raw transcripts/vectors.', makeToggle(d.backup_include_slim, (v) => { d.backup_include_slim = v; })));
-      g1.appendChild(makeRow('Mirror Raw Transcript Replays (`backup.include_transcripts`)', 'Mirrors raw conversation replays alongside DB snapshots.', makeToggle(d.backup_include_transcripts, (v) => { d.backup_include_transcripts = v; })));
+      g1.appendChild(makeRow('Include Markdown in Vault & Snapshots (`backup.include_markdown`)', 'Bundles the `markdown/` mirror alongside DB snapshots & Git vault commits.', makeToggle(d.backup_include_markdown, (v) => { d.backup_include_markdown = v; })));
+      g1.appendChild(makeRow('Restrict Backup Permissions 0700/0600 (`backup.restrict_permissions`)', 'Enforces owner-only Unix permissions on backup snapshots, replays & vault artifacts.', makeToggle(d.backup_restrict_permissions, (v) => { d.backup_restrict_permissions = v; })));
+      g1.appendChild(makeRow('Mirror Raw Transcript Replays (`backup.include_transcripts`)', 'Copies RAW unredacted harness logs/DBs for lossless DR (secrets/tokens intact — keep destination private).', makeToggle(d.backup_include_transcripts, (v) => { d.backup_include_transcripts = v; })));
 
       const mountByPath = new Map((d.backup_dests || []).map((bd) => [bd.path, bd.mounted]));
       const g2 = el('div', 'cfg-group');
@@ -6842,10 +6912,19 @@
 
       const gVault = el('div', 'cfg-group');
       gVault.appendChild(makeGroupTitle('OFFSITE GIT VAULT (`backup.vault_*`)'));
-      gVault.appendChild(makeRow('Git Vault Directory (`backup.vault_dir`)', 'Private Git repo receiving markdown exports + slim DB.', makeTextInput(d.backup_vault_dir, '~/Kiroku/data/vault', (v) => { d.backup_vault_dir = v; }, { optional: true })));
+      const vaultWarn = makeWarnNote(
+        'UNENCRYPTED GIT VAULT',
+        'Stores plaintext markdown + slim DB (all semantic tiers) in Git history. Verify the remote is private; cleartext http:// pushes are blocked.'
+      );
+      vaultWarn.hidden = !(d.backup_vault_dir && d.backup_vault_dir.trim());
+      gVault.appendChild(makeRow('Git Vault Directory (`backup.vault_dir`)', 'Private Git repo receiving markdown exports + slim DB.', makeTextInput(d.backup_vault_dir, '~/Kiroku/data/vault', (v) => {
+        d.backup_vault_dir = v;
+        vaultWarn.hidden = !(v && v.trim());
+      }, { optional: true })));
       gVault.appendChild(makeRow('Auto-Push Vault Commits (`backup.vault_push`)', 'Pushes to the configured Git remote after each snapshot commit.', makeToggle(d.backup_vault_push, (v) => { d.backup_vault_push = v; })));
       gVault.appendChild(makeRow('Include Redacted Replays in Vault (`backup.vault_replays`)', 'Mirrors secret-redacted transcripts into the Git vault.', makeToggle(d.backup_vault_replays, (v) => { d.backup_vault_replays = v; })));
-      host.append(g1, g2, gVault);
+      gVault.appendChild(vaultWarn);
+      host.append(gMd, g1, g2, gVault);
     } else if (state.settingsSection === 'security') {
       const g1 = el('div', 'cfg-group');
       g1.appendChild(makeGroupTitle('CRYPTOGRAPHIC INTEGRITY (`[integrity]`)'));
@@ -6939,11 +7018,17 @@
       ['[sleep] interval_hours', orig.sleep_interval_hours, d.sleep_interval_hours],
       ['[sleep] idle_mins', orig.sleep_idle_mins, d.sleep_idle_mins],
       ['[sleep] timeout_secs', orig.sleep_timeout_secs, d.sleep_timeout_secs],
+      ['[markdown] enabled', orig.markdown_enabled, d.markdown_enabled],
+      ['[markdown] include_private_episodes', orig.markdown_include_private_episodes, d.markdown_include_private_episodes],
+      ['[markdown] include_self_core', orig.markdown_include_self_core, d.markdown_include_self_core],
+      ['[markdown] include_private_facts', orig.markdown_include_private_facts, d.markdown_include_private_facts],
       ['[backup] enabled', orig.backup_enabled, d.backup_enabled],
       ['[backup] interval_hours', orig.backup_interval_hours, d.backup_interval_hours],
       ['[backup] keep_daily', orig.backup_keep_daily, d.backup_keep_daily],
       ['[backup] keep_weekly', orig.backup_keep_weekly, d.backup_keep_weekly],
       ['[backup] include_slim', orig.backup_include_slim, d.backup_include_slim],
+      ['[backup] include_markdown', orig.backup_include_markdown, d.backup_include_markdown],
+      ['[backup] restrict_permissions', orig.backup_restrict_permissions, d.backup_restrict_permissions],
       ['[backup] include_transcripts', orig.backup_include_transcripts, d.backup_include_transcripts],
       ['[backup] dest', orig.backup_dests_configured || [], d.backup_dests_configured || []],
       ['[backup] transcript_dest', orig.backup_transcript_dests || [], d.backup_transcript_dests || []],
@@ -7047,11 +7132,17 @@
       ['sleep', 'interval_hours', orig.sleep_interval_hours, d.sleep_interval_hours],
       ['sleep', 'idle_mins', orig.sleep_idle_mins, d.sleep_idle_mins],
       ['sleep', 'timeout_secs', orig.sleep_timeout_secs, d.sleep_timeout_secs],
+      ['markdown', 'enabled', orig.markdown_enabled, d.markdown_enabled],
+      ['markdown', 'include_private_episodes', orig.markdown_include_private_episodes, d.markdown_include_private_episodes],
+      ['markdown', 'include_self_core', orig.markdown_include_self_core, d.markdown_include_self_core],
+      ['markdown', 'include_private_facts', orig.markdown_include_private_facts, d.markdown_include_private_facts],
       ['backup', 'enabled', orig.backup_enabled, d.backup_enabled],
       ['backup', 'interval_hours', orig.backup_interval_hours, d.backup_interval_hours],
       ['backup', 'keep_daily', orig.backup_keep_daily, d.backup_keep_daily],
       ['backup', 'keep_weekly', orig.backup_keep_weekly, d.backup_keep_weekly],
       ['backup', 'include_slim', orig.backup_include_slim, d.backup_include_slim],
+      ['backup', 'include_markdown', orig.backup_include_markdown, d.backup_include_markdown],
+      ['backup', 'restrict_permissions', orig.backup_restrict_permissions, d.backup_restrict_permissions],
       ['backup', 'include_transcripts', orig.backup_include_transcripts, d.backup_include_transcripts],
       ['backup', 'dest', orig.backup_dests_configured || [], d.backup_dests_configured || []],
       ['backup', 'transcript_dest', orig.backup_transcript_dests || [], d.backup_transcript_dests || []],
