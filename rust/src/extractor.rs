@@ -215,13 +215,19 @@ pub fn infer_agent_from_model(model_name: Option<&str>, default: &str) -> String
     if m.is_empty() {
         return default.to_string();
     }
-    // Gemini lineages (default rigs: neon, argon, hydrogen, plus generic gemini)
+    // Gemini lineages (default rigs: neon, argon, hydrogen, helium, titanium, carbon, plus generic gemini)
     if has_model_token(&m, "neon") {
         "neon".to_string()
     } else if has_model_token(&m, "argon") {
         "argon".to_string()
     } else if has_model_token(&m, "hydrogen") {
         "hydrogen".to_string()
+    } else if has_model_token(&m, "helium") {
+        "helium".to_string()
+    } else if has_model_token(&m, "titanium") {
+        "titanium".to_string()
+    } else if has_model_token(&m, "carbon") {
+        "carbon".to_string()
     } else if m.contains("gemini") {
         "gemini".to_string()
     // Claude lineages
@@ -3106,4 +3112,23 @@ pub fn sleep_meta_conversation_ids(turns: &[RawTurn]) -> std::collections::HashS
         })
         .map(|t| t.conversation_id.clone())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_gemini_rig_lineage_inference() {
+        for rig in ["neon", "argon", "hydrogen", "helium", "titanium", "carbon"] {
+            for model in [format!("gemini-4-{rig}"), format!("Gemini 4 {rig} (High)")] {
+                assert_eq!(infer_agent_from_model(Some(&model), "default"), rig);
+            }
+        }
+        // Whole tokens only: a rig name inside a longer word is not a match.
+        assert_eq!(
+            infer_agent_from_model(Some("gemini-carbonara"), "default"),
+            "gemini"
+        );
+    }
 }
