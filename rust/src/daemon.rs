@@ -481,7 +481,7 @@ mod platform {
                     let _ = stream.set_nonblocking(false);
                     // 200ms read timeout lets idle client threads wake and exit cleanly in <250ms on shutdown!
                     let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
                     let st = Arc::clone(&store);
                     let sig = Arc::clone(&my_sig);
                     let active = Arc::clone(&active_clients);
@@ -675,8 +675,8 @@ mod platform {
     }
 
     fn query_daemon_version(stream: &mut UnixStream) -> Option<(String, bool)> {
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
         let env_msg = DaemonEnvelope {
             default_agent_id: "default".to_string(),
             thread_id: None,
@@ -968,8 +968,8 @@ mod platform {
                 Some((ref sig, true)) => {
                     let daemon_ver = sig.split(':').next().unwrap_or("");
                     if sig == &my_sig || crate::setup::is_newer_version(daemon_ver, my_ver) {
-                        let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
-                        let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(120)));
+                        let _ = s.set_write_timeout(Some(Duration::from_secs(15)));
                         return Ok(s);
                     }
                     drop(s);
@@ -1046,8 +1046,8 @@ mod platform {
         // on large 500 MB+ v1 stores never time out while fast boots still connect in ~25 ms!
         for _ in 0..1800 {
             if let Ok(s) = connect_verified_unix_socket(sock) {
-                let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
-                let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
+                let _ = s.set_read_timeout(Some(Duration::from_secs(120)));
+                let _ = s.set_write_timeout(Some(Duration::from_secs(15)));
                 return Ok(s);
             }
             thread::sleep(Duration::from_millis(25));
@@ -1194,11 +1194,19 @@ mod platform {
 
             let mut reply_line = String::new();
             let write_ok = stream.write_all(wire.as_bytes()).is_ok() && stream.flush().is_ok();
+            let mut timed_out = false;
             let read_ok = if write_ok {
-                reader
-                    .read_line(&mut reply_line)
-                    .map(|n| n > 0)
-                    .unwrap_or(false)
+                match reader.read_line(&mut reply_line) {
+                    Ok(n) => n > 0,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::TimedOut
+                            || e.kind() == std::io::ErrorKind::WouldBlock =>
+                    {
+                        timed_out = true;
+                        false
+                    }
+                    Err(_) => false,
+                }
             } else {
                 false
             };
@@ -1206,24 +1214,74 @@ mod platform {
             if !write_ok || !read_ok {
                 // Safe to reconnect & resend ONLY if write failed before delivery OR the request is idempotent.
                 if !write_ok || idempotent {
-                    stream = connect_or_spawn_daemon(&config)?;
-                    reader = BufReader::new(stream.try_clone()?);
-                    reply_line.clear();
-                    stream.write_all(wire.as_bytes())?;
-                    stream.flush()?;
-                    let n = reader.read_line(&mut reply_line)?;
-                    if n == 0 {
-                        break;
+                    let retry_ok = match connect_or_spawn_daemon(&config) {
+                        Ok(mut s) => {
+                            let mut r = match s.try_clone() {
+                                Ok(cloned) => BufReader::new(cloned),
+                                Err(_) => {
+                                    if let Some(id) = req_id {
+                                        let err_resp = json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "error": {
+                                                "code": -32000,
+                                                "message": "Daemon reconnect failed while cloning stream"
+                                            }
+                                        });
+                                        writeln!(
+                                            out_lock,
+                                            "{}",
+                                            serde_json::to_string(&err_resp)?
+                                        )?;
+                                        out_lock.flush()?;
+                                    }
+                                    continue;
+                                }
+                            };
+                            reply_line.clear();
+                            let ok = s.write_all(wire.as_bytes()).is_ok()
+                                && s.flush().is_ok()
+                                && r.read_line(&mut reply_line).map(|n| n > 0).unwrap_or(false);
+                            stream = s;
+                            reader = r;
+                            ok
+                        }
+                        Err(_) => false,
+                    };
+                    if !retry_ok {
+                        if let Some(id) = req_id {
+                            let msg = if timed_out {
+                                "Daemon request timed out after 120s (busy with background maintenance); retry succeeded=false"
+                            } else {
+                                "Daemon unavailable after reconnect attempt"
+                            };
+                            let err_resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {
+                                    "code": -32000,
+                                    "message": msg
+                                }
+                            });
+                            writeln!(out_lock, "{}", serde_json::to_string(&err_resp)?)?;
+                            out_lock.flush()?;
+                        }
+                        continue;
                     }
                 } else {
-                    // Mutating call disconnected mid-flight: do NOT blindly replay and risk duplicate commit!
+                    // Mutating call timed out or disconnected mid-flight: do NOT blindly replay and risk duplicate commit!
                     if let Some(id) = req_id {
+                        let msg = if timed_out {
+                            "Daemon response timed out after 120s mid-write; mutation may still have committed — inspect state before retrying"
+                        } else {
+                            "Daemon connection closed mid-write; not retried to avoid duplicate mutation"
+                        };
                         let err_resp = json!({
                             "jsonrpc": "2.0",
                             "id": id,
                             "error": {
                                 "code": -32000,
-                                "message": "Daemon connection closed mid-write; not retried to avoid duplicate mutation"
+                                "message": msg
                             }
                         });
                         writeln!(out_lock, "{}", serde_json::to_string(&err_resp)?)?;
