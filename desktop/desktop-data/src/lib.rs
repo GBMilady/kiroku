@@ -1538,7 +1538,7 @@ impl DesktopStore {
         };
         let evidence_links: i64 = conn
             .query_row(
-                "SELECT count(*) FROM causal_links WHERE rel_type IN ('observed_directly','derived_from','independently_reproduced','contradicts','supersedes')",
+                "SELECT count(*) FROM causal_links WHERE rel_type IN ('derived_from','independently_reproduced','contradicts','supersedes')",
                 [],
                 |r| r.get(0),
             )
@@ -1559,48 +1559,159 @@ impl DesktopStore {
         let mut parked = 0i64;
         let mut reopened = 0i64;
         let mut closed = 0i64;
+        let mut confirmed_with_evidence = 0i64;
 
-        let mut tally = |es: Option<String>, is: Option<String>| {
-            match es.as_deref() {
-                Some("confirmed") => confirmed += 1,
-                Some("inferred") => inferred += 1,
-                Some("speculation") => speculation += 1,
-                Some("refuted") => refuted += 1,
-                _ => {}
+        let rigor_ep_in_scope = |category: &str, projects_json: &str| -> bool {
+            let cat = category.trim().to_ascii_lowercase();
+            if !cfg
+                .rigor_categories
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(&cat))
+            {
+                return false;
             }
-            match is.as_deref() {
-                Some("parked") => parked += 1,
-                Some("reopened") => reopened += 1,
-                Some("closed") => closed += 1,
-                _ => {}
+            if cfg.rigor_projects.is_empty() {
+                return true;
             }
+            let projs: Vec<String> = serde_json::from_str(projects_json).unwrap_or_default();
+            projs.iter().any(|p| {
+                let pt = p.trim();
+                !pt.is_empty()
+                    && cfg
+                        .rigor_projects
+                        .iter()
+                        .any(|rp| rp.eq_ignore_ascii_case(pt))
+            })
+        };
+        let rigor_fact_in_scope = |scope: &str, subject: &str, predicate: &str| -> bool {
+            if cfg.rigor_fact_scope.eq_ignore_ascii_case("off") {
+                return false;
+            }
+            if !scope.trim().eq_ignore_ascii_case("group") {
+                return false;
+            }
+            let subj = subject.trim();
+            if subj.is_empty() || predicate.trim().eq_ignore_ascii_case("preference") {
+                return false;
+            }
+            if cfg.rigor_fact_scope.eq_ignore_ascii_case("projects_only")
+                || !cfg.rigor_projects.is_empty()
+            {
+                return cfg
+                    .rigor_projects
+                    .iter()
+                    .any(|rp| rp.eq_ignore_ascii_case(subj));
+            }
+            true
         };
 
+        const ENTROPY_WINDOW_PER_KIND: usize = 100;
+
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT epistemic_status, investigation_status FROM episodes
-             WHERE archived=0 AND (epistemic_status IS NOT NULL OR investigation_status IS NOT NULL)",
+            "SELECT category, projects_json, epistemic_status, investigation_status, evidence_ref
+             FROM episodes
+             WHERE archived=0 AND (epistemic_status IS NOT NULL OR investigation_status IS NOT NULL)
+             ORDER BY occurred_at DESC, id DESC",
         ) && let Ok(rows) = stmt.query_map([], |r| {
-            Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
         }) {
-            for (es, is) in rows.flatten() {
-                tally(es, is);
+            let mut ep_entropy_seen = 0usize;
+            for (cat, projs_json, es, is, ev_ref) in rows.flatten() {
+                match is.as_deref() {
+                    Some("parked") => parked += 1,
+                    Some("reopened") => reopened += 1,
+                    Some("closed") => closed += 1,
+                    _ => {}
+                }
+                if ep_entropy_seen < ENTROPY_WINDOW_PER_KIND
+                    && rigor_ep_in_scope(&cat, &projs_json)
+                    && let Some(st) = es.as_deref()
+                {
+                    match st {
+                        "confirmed" => {
+                            confirmed += 1;
+                            if ev_ref.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                                confirmed_with_evidence += 1;
+                            }
+                            ep_entropy_seen += 1;
+                        }
+                        "inferred" => {
+                            inferred += 1;
+                            ep_entropy_seen += 1;
+                        }
+                        "speculation" => {
+                            speculation += 1;
+                            ep_entropy_seen += 1;
+                        }
+                        "refuted" => {
+                            refuted += 1;
+                            ep_entropy_seen += 1;
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
         if has_column(&conn, "facts", "epistemic_status")
             && let Ok(mut stmt) = conn.prepare(
-                "SELECT epistemic_status, investigation_status FROM facts
+                "SELECT scope, subject, predicate, epistemic_status, investigation_status, evidence_ref
+                 FROM facts
                  WHERE valid_to IS NULL AND superseded_by IS NULL
-                   AND (epistemic_status IS NOT NULL OR investigation_status IS NOT NULL)",
+                   AND (epistemic_status IS NOT NULL OR investigation_status IS NOT NULL)
+                 ORDER BY recorded_at DESC, id DESC",
             )
             && let Ok(rows) = stmt.query_map([], |r| {
                 Ok((
-                    r.get::<_, Option<String>>(0)?,
-                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
                 ))
             })
         {
-            for (es, is) in rows.flatten() {
-                tally(es, is);
+            let mut fact_entropy_seen = 0usize;
+            for (scope, subj, pred, es, is, ev_ref) in rows.flatten() {
+                match is.as_deref() {
+                    Some("parked") => parked += 1,
+                    Some("reopened") => reopened += 1,
+                    Some("closed") => closed += 1,
+                    _ => {}
+                }
+                if fact_entropy_seen < ENTROPY_WINDOW_PER_KIND
+                    && rigor_fact_in_scope(&scope, &subj, &pred)
+                    && let Some(st) = es.as_deref()
+                {
+                    match st {
+                        "confirmed" => {
+                            confirmed += 1;
+                            if ev_ref.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                                confirmed_with_evidence += 1;
+                            }
+                            fact_entropy_seen += 1;
+                        }
+                        "inferred" => {
+                            inferred += 1;
+                            fact_entropy_seen += 1;
+                        }
+                        "speculation" => {
+                            speculation += 1;
+                            fact_entropy_seen += 1;
+                        }
+                        "refuted" => {
+                            refuted += 1;
+                            fact_entropy_seen += 1;
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
 
@@ -1611,7 +1722,8 @@ impl DesktopStore {
             ("refuted", refuted),
         ];
         let total_tagged = confirmed + inferred + speculation + refuted;
-        let (normalized_entropy, dominant_tag, dominant_share) = if total_tagged > 0 {
+        let (normalized_entropy, dominant_tag, dominant_share, dominant_count) = if total_tagged > 0
+        {
             let tf = total_tagged as f64;
             let mut h = 0.0f64;
             let mut dom_tag: Option<String> = None;
@@ -1626,15 +1738,24 @@ impl DesktopStore {
                     }
                 }
             }
-            let norm = ((h / (4.0f64).ln()) * 1000.0).round() / 1000.0;
-            let share = ((dom_cnt as f64 / tf) * 1000.0).round() / 1000.0;
-            (norm, dom_tag, share)
+            let norm = ((h / (4.0f64).ln()) * 10_000.0).round() / 10_000.0;
+            let share = ((dom_cnt as f64 / tf) * 10_000.0).round() / 10_000.0;
+            (norm, dom_tag, share, dom_cnt)
         } else {
-            (0.0, None, 0.0)
+            (0.0, None, 0.0, 0)
         };
+        let evidenced_confirmed_ratio =
+            if dominant_tag.as_deref() == Some("confirmed") && dominant_count > 0 {
+                (confirmed_with_evidence as f64) / (dominant_count as f64)
+            } else {
+                0.0
+            };
+        let well_evidenced_confirmed =
+            dominant_tag.as_deref() == Some("confirmed") && evidenced_confirmed_ratio >= 0.80;
         let collapsed = total_tagged >= cfg.rigor_entropy_min_samples
-            && (normalized_entropy < cfg.rigor_entropy_min_normalized
-                || dominant_share > cfg.rigor_entropy_max_dominant_share);
+            && !well_evidenced_confirmed
+            && (dominant_share >= cfg.rigor_entropy_max_dominant_share
+                || normalized_entropy < cfg.rigor_entropy_min_normalized);
 
         let mut cues: Vec<RigorCueRow> = Vec::new();
         let mut open_cues_count = 0i64;

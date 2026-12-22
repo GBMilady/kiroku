@@ -79,6 +79,73 @@ fn short_cat(cat: &str) -> &str {
     }
 }
 
+/// Compact inline rigor tag suffix (`|conf`, `|spec`, `|park`, etc.), emitted ONLY when
+/// `[rigor] mode != "off"` and the item carries a non-null status.
+fn short_rigor_suffix(item: &Value, rigor_enabled: bool) -> String {
+    if !rigor_enabled {
+        return String::new();
+    }
+    let mut s = String::new();
+    if let Some(es) = item["epistemic_status"].as_str() {
+        let tag = match es {
+            "confirmed" => "conf".to_string(),
+            "inferred" => "inf".to_string(),
+            "speculation" => "spec".to_string(),
+            "refuted" => "ref".to_string(),
+            other => flat_field(other, 16),
+        };
+        if !tag.is_empty() {
+            s.push('|');
+            s.push_str(&tag);
+        }
+    }
+    if let Some(is) = item["investigation_status"].as_str() {
+        let tag = match is {
+            "parked" => Some("park"),
+            "closed" => Some("closed"),
+            "reopened" => Some("reop"),
+            _ => None,
+        };
+        if let Some(t) = tag {
+            s.push('|');
+            s.push_str(t);
+        }
+    }
+    s
+}
+
+fn fact_rigor_badge(f: &Value, rigor_enabled: bool) -> String {
+    if !rigor_enabled {
+        return String::new();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(es) = f["epistemic_status"].as_str() {
+        let tag = match es {
+            "confirmed" => "conf".to_string(),
+            "inferred" => "inf".to_string(),
+            "speculation" => "spec".to_string(),
+            "refuted" => "ref".to_string(),
+            other => flat_field(other, 16),
+        };
+        if !tag.is_empty() {
+            parts.push(tag);
+        }
+    }
+    if let Some(is) = f["investigation_status"].as_str() {
+        match is {
+            "parked" => parts.push("park".to_string()),
+            "closed" => parts.push("closed".to_string()),
+            "reopened" => parts.push("reop".to_string()),
+            _ => {}
+        }
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", parts.join("|"))
+    }
+}
+
 /// Extract trailing 5–8 hex char handle (e.g. `ep-...-4d855a` -> `4d855a`).
 fn trailing_hex_suffix(id: &str) -> Option<&str> {
     let (_, tail) = id.rsplit_once('-')?;
@@ -161,9 +228,11 @@ fn format_crew_episode_line(
     e: &Value,
     snip_len: usize,
     suffix_counts: &HashMap<String, usize>,
+    rigor_enabled: bool,
 ) -> String {
     let id = e["id"].as_str().unwrap_or("");
     let cat = flat_field(short_cat(e["category"].as_str().unwrap_or("")), 24);
+    let rig = short_rigor_suffix(e, rigor_enabled);
     let handle = render_handle(id, suffix_counts);
     let date = flat_field(e["local_date"].as_str().unwrap_or(""), 32);
     let author = flat_field(e["author_agent"].as_str().unwrap_or(""), 48);
@@ -182,7 +251,7 @@ fn format_crew_episode_line(
                 None => format!("[DISCREET CHALLENGED by {challenger}]"),
             };
             return format!(
-                "- {date} [{author}/{cat}] {} {badge} ({handle})",
+                "- {date} [{author}/{cat}{rig}] {} {badge} ({handle})",
                 flat_field(e["title"].as_str().unwrap_or(""), 160),
             );
         }
@@ -208,7 +277,7 @@ fn format_crew_episode_line(
         String::new()
     };
     format!(
-        "- {date} [{author}/{cat}] {}{sn} ({handle})",
+        "- {date} [{author}/{cat}{rig}] {}{sn} ({handle})",
         flat_field(e["title"].as_str().unwrap_or(""), 160),
     )
 }
@@ -524,9 +593,10 @@ pub fn render_boot_two_stage(payload: &Value, soft_budget: usize) -> TwoStageBoo
                     ""
                 };
                 let cat = flat_field(short_cat(a["category"].as_str().unwrap_or("")), 24);
+                let rig = short_rigor_suffix(a, payload["rigor"].is_object());
                 let handle = render_handle(id, &suffix_counts);
                 lines.push(format!(
-                    "- {} [{cat}{rec}{pin}] {} ({handle})",
+                    "- {} [{cat}{rec}{pin}{rig}] {} ({handle})",
                     flat_field(a["local_date"].as_str().unwrap_or(""), 32),
                     flat_field(a["title"].as_str().unwrap_or(""), 160),
                 ));
@@ -558,9 +628,10 @@ pub fn render_boot_two_stage(payload: &Value, soft_budget: usize) -> TwoStageBoo
                         String::new()
                     };
                     let cat = flat_field(short_cat(e["category"].as_str().unwrap_or("")), 24);
+                    let rig = short_rigor_suffix(e, payload["rigor"].is_object());
                     let handle = render_handle(id, &suffix_counts);
                     lines.push(format!(
-                        "- {} [{cat}] {}{sn} ({handle})",
+                        "- {} [{cat}{rig}] {}{sn} ({handle})",
                         flat_field(e["local_date"].as_str().unwrap_or(""), 32),
                         flat_field(e["title"].as_str().unwrap_or(""), 160),
                     ));
@@ -582,7 +653,12 @@ pub fn render_boot_two_stage(payload: &Value, soft_budget: usize) -> TwoStageBoo
                 for e in rec_crew {
                     let id = e["id"].as_str().unwrap_or("");
                     shown_crew_ids.insert(id.to_string());
-                    lines.push(format_crew_episode_line(e, crew_snip, &suffix_counts));
+                    lines.push(format_crew_episode_line(
+                        e,
+                        crew_snip,
+                        &suffix_counts,
+                        payload["rigor"].is_object(),
+                    ));
                 }
             }
         }
@@ -603,11 +679,14 @@ pub fn render_boot_two_stage(payload: &Value, soft_budget: usize) -> TwoStageBoo
                 };
                 lines.push(String::new());
                 lines.push(format!("## FACTS{more}"));
+                let rigor_on = payload["rigor"].is_object();
                 for f in facts {
+                    let badge = fact_rigor_badge(f, rigor_on);
                     lines.push(format!(
-                        "- {}.{} = {}",
+                        "- {}.{}{} = {}",
                         flat_field(f["subject"].as_str().unwrap_or(""), 80),
                         flat_field(f["predicate"].as_str().unwrap_or(""), 80),
+                        badge,
                         clip_text(f["object"].as_str().unwrap_or(""), fact_clip),
                     ));
                 }
@@ -671,6 +750,31 @@ pub fn render_boot_two_stage(payload: &Value, soft_budget: usize) -> TwoStageBoo
             lines.push(format!(
                 "[INTEGRITY REVIEW DUE: {int_unreviewed} manual_reseal(s) unreviewed{rsn_part} · call kiroku_pending(action=\"integrity\", agent_id=\"{caller}\") to inspect verified diffs & acknowledge]"
             ));
+        }
+
+        if let Some(rig) = payload.get("rigor").filter(|v| v.is_object()) {
+            let oc = &rig["open_cues"];
+            let total_open = oc["total_open"].as_i64().unwrap_or(0);
+            if total_open > 0 {
+                let mut parts: Vec<String> = Vec::new();
+                let eu = oc["eureka_open"].as_i64().unwrap_or(0);
+                let dr = oc["drift_open"].as_i64().unwrap_or(0);
+                let ot = oc["other_open"].as_i64().unwrap_or(0);
+                if eu > 0 {
+                    parts.push(format!("{eu} eureka"));
+                }
+                if dr > 0 {
+                    parts.push(format!("{dr} drift"));
+                }
+                if ot > 0 {
+                    parts.push(format!("{ot} other"));
+                }
+                lines.push(String::new());
+                lines.push(format!(
+                    "[RIGOR CUES: {} · call kiroku_pending(action=\"rigor\", agent_id=\"{caller}\")]",
+                    parts.join(" · ")
+                ));
+            }
         }
 
         if payload["update"]["update_available"]
@@ -892,7 +996,12 @@ pub fn render_boot_two_stage(payload: &Value, soft_budget: usize) -> TwoStageBoo
             lines.push(String::new());
             lines.push("## CREW (FULL MULTI-HARNESS CONTEXT)".to_string());
             for e in rec_crew {
-                lines.push(format_crew_episode_line(e, s2_crew_snip, &suffix_counts));
+                lines.push(format_crew_episode_line(
+                    e,
+                    s2_crew_snip,
+                    &suffix_counts,
+                    payload["rigor"].is_object(),
+                ));
             }
         }
 
@@ -932,9 +1041,10 @@ pub fn render_boot_two_stage(payload: &Value, soft_budget: usize) -> TwoStageBoo
                         ""
                     };
                     let cat = flat_field(short_cat(a["category"].as_str().unwrap_or("")), 24);
+                    let rig = short_rigor_suffix(a, payload["rigor"].is_object());
                     let handle = render_handle(id, &suffix_counts);
                     lines.push(format!(
-                        "- {} [{cat}{rec}{pin}] {} ({handle})",
+                        "- {} [{cat}{rec}{pin}{rig}] {} ({handle})",
                         flat_field(a["local_date"].as_str().unwrap_or(""), 32),
                         flat_field(a["title"].as_str().unwrap_or(""), 160),
                     ));
@@ -963,9 +1073,10 @@ pub fn render_boot_two_stage(payload: &Value, soft_budget: usize) -> TwoStageBoo
                         String::new()
                     };
                     let cat = flat_field(short_cat(e["category"].as_str().unwrap_or("")), 24);
+                    let rig = short_rigor_suffix(e, payload["rigor"].is_object());
                     let handle = render_handle(e["id"].as_str().unwrap_or(""), &suffix_counts);
                     lines.push(format!(
-                        "- {} [{cat}] {}{sn} ({handle})",
+                        "- {} [{cat}{rig}] {}{sn} ({handle})",
                         flat_field(e["local_date"].as_str().unwrap_or(""), 32),
                         flat_field(e["title"].as_str().unwrap_or(""), 160),
                     ));
@@ -1004,11 +1115,14 @@ pub fn render_boot_two_stage(payload: &Value, soft_budget: usize) -> TwoStageBoo
             if !rem_facts.is_empty() {
                 lines.push(String::new());
                 lines.push(format!("## MORE FACTS ({} additional)", rem_facts.len()));
+                let rigor_on = payload["rigor"].is_object();
                 for f in rem_facts {
+                    let badge = fact_rigor_badge(f, rigor_on);
                     lines.push(format!(
-                        "- {}.{} = {}",
+                        "- {}.{}{} = {}",
                         flat_field(f["subject"].as_str().unwrap_or(""), 80),
                         flat_field(f["predicate"].as_str().unwrap_or(""), 80),
+                        badge,
                         clip_text(f["object"].as_str().unwrap_or(""), s2_fact_clip),
                     ));
                 }

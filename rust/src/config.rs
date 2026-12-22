@@ -239,6 +239,8 @@ pub struct FileConfig {
     pub http: HttpSection,
     #[serde(default)]
     pub reranker: RerankerSection,
+    #[serde(default)]
+    pub rigor: RigorSection,
 }
 
 fn default_http_bind() -> String {
@@ -338,6 +340,128 @@ impl Default for RerankerSection {
             max_doc_chars: default_reranker_max_doc_chars(),
             timeout_secs: default_reranker_timeout_secs(),
         }
+    }
+}
+
+/// Optional, opt-in Research Rigor Layer & Taste-Driven Sleep Discovery (`[rigor]`).
+/// Off by default so everyday autobiographical memory stays 100% zero-friction.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RigorSection {
+    /// `"off"` (default) | `"advisory"` | `"strict"`
+    #[serde(default = "default_rigor_mode")]
+    pub mode: String,
+    /// Episode categories where rigor applies when `mode != "off"`.
+    /// Never enforced on `relational` / `creative` / `self_model` / `group_event` unless explicitly listed.
+    #[serde(default = "default_rigor_categories")]
+    pub categories: Vec<String>,
+    /// Optional project allowlist (empty = all projects matching `categories`).
+    #[serde(default)]
+    pub projects: Vec<String>,
+    /// Fact scoping when `mode != "off"`: `"non_user_group"` (default) | `"projects_only"` | `"off"`.
+    #[serde(default = "default_rigor_fact_scope")]
+    pub fact_scope: String,
+    /// Mechanical write-time prior-art hybrid search (active when mode is `"advisory"` or `"strict"`).
+    #[serde(default = "default_rigor_true")]
+    pub prior_art_on_write: bool,
+    /// Top-k prior-art matches returned on write (default 3, clamped 1..=10).
+    #[serde(default = "default_rigor_prior_art_top_k")]
+    pub prior_art_top_k: usize,
+    /// Optional cosine similarity floor override for semantic prior-art (unset => v1.3.0 model-aware `min_similarity`).
+    #[serde(default)]
+    pub prior_art_min_similarity: Option<f32>,
+    /// Queue drift review cue if an in-scope pinned episode lacks `confirmed` status.
+    #[serde(default = "default_rigor_true")]
+    pub gate_pinned_unverified: bool,
+    /// Surface drift if a `speculation`/`inferred` claim becomes load-bearing.
+    #[serde(default = "default_rigor_true")]
+    pub gate_core_speculation: bool,
+    /// Check active empirical tracks for unverified load-bearing premises during sleep.
+    #[serde(default = "default_rigor_true")]
+    pub sleep_drift_audit: bool,
+    /// Selective cross-project reopening / Morning Eureka sweep during sleep.
+    #[serde(default = "default_rigor_true")]
+    pub sleep_eureka_sweep: bool,
+    /// Allow a freshly confirmed breakthrough matching a parked `reconsider_if` item to wake sleep
+    /// proactively (default false: hitchhike only on already-due sleep cycles = 0 idle LLM tokens).
+    #[serde(default)]
+    pub eureka_wake_sleep: bool,
+    /// Minimum tagged in-scope items before running tag-entropy collapse diagnostics (default 10).
+    #[serde(default = "default_rigor_entropy_min_samples")]
+    pub entropy_min_samples: usize,
+    /// Normalized Shannon entropy floor (0..1) below which tag collapse is flagged (default 0.35).
+    #[serde(default = "default_rigor_entropy_min_normalized")]
+    pub entropy_min_normalized: f64,
+    /// Single-tag share ceiling (0..1) above which tag collapse is flagged (default 0.85).
+    #[serde(default = "default_rigor_entropy_max_dominant_share")]
+    pub entropy_max_dominant_share: f64,
+}
+
+fn default_rigor_mode() -> String {
+    "off".to_string()
+}
+fn default_rigor_categories() -> Vec<String> {
+    vec!["engineering".to_string(), "research".to_string()]
+}
+fn default_rigor_fact_scope() -> String {
+    "non_user_group".to_string()
+}
+fn default_rigor_true() -> bool {
+    true
+}
+fn default_rigor_prior_art_top_k() -> usize {
+    3
+}
+fn default_rigor_entropy_min_samples() -> usize {
+    10
+}
+fn default_rigor_entropy_min_normalized() -> f64 {
+    0.35
+}
+fn default_rigor_entropy_max_dominant_share() -> f64 {
+    0.85
+}
+
+impl Default for RigorSection {
+    fn default() -> Self {
+        Self {
+            mode: default_rigor_mode(),
+            categories: default_rigor_categories(),
+            projects: Vec::new(),
+            fact_scope: default_rigor_fact_scope(),
+            prior_art_on_write: true,
+            prior_art_top_k: default_rigor_prior_art_top_k(),
+            prior_art_min_similarity: None,
+            gate_pinned_unverified: true,
+            gate_core_speculation: true,
+            sleep_drift_audit: true,
+            sleep_eureka_sweep: true,
+            eureka_wake_sleep: false,
+            entropy_min_samples: default_rigor_entropy_min_samples(),
+            entropy_min_normalized: default_rigor_entropy_min_normalized(),
+            entropy_max_dominant_share: default_rigor_entropy_max_dominant_share(),
+        }
+    }
+}
+
+impl RigorSection {
+    pub fn normalized_mode(&self) -> &'static str {
+        match self.mode.trim().to_ascii_lowercase().as_str() {
+            "advisory" => "advisory",
+            "strict" => "strict",
+            _ => "off",
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.normalized_mode() != "off"
+    }
+
+    pub fn is_strict(&self) -> bool {
+        self.normalized_mode() == "strict"
+    }
+
+    pub fn is_advisory(&self) -> bool {
+        self.normalized_mode() == "advisory"
     }
 }
 
@@ -1325,6 +1449,8 @@ pub struct ChronicleConfig {
     pub http_token: Option<String>,
     /// Optional reranker stage for hybrid/semantic search (disabled by default).
     pub reranker: RerankerSection,
+    /// Optional opt-in Research Rigor Layer & Taste-Driven Sleep Discovery (disabled by default).
+    pub rigor: RigorSection,
 }
 
 impl ChronicleConfig {
@@ -1682,6 +1808,62 @@ impl ChronicleConfig {
         backup.keep_daily = backup.keep_daily.max(1);
         backup.keep_weekly = backup.keep_weekly.max(1);
 
+        let mut rigor = file_cfg.rigor.clone();
+        if let Some(v) = env_kiroku("RIGOR_MODE") {
+            rigor.mode = v.trim().to_ascii_lowercase();
+        }
+        rigor.mode = rigor.normalized_mode().to_string();
+        if let Some(v) = env_kiroku("RIGOR_CATEGORIES") {
+            rigor.categories = v
+                .split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+        } else {
+            rigor.categories = rigor
+                .categories
+                .iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(v) = env_kiroku("RIGOR_PROJECTS") {
+            rigor.projects = v
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        } else {
+            rigor.projects = rigor
+                .projects
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(v) = env_kiroku("RIGOR_FACT_SCOPE") {
+            rigor.fact_scope = v.trim().to_ascii_lowercase();
+        }
+        let raw_fact_scope = rigor.fact_scope.trim().to_ascii_lowercase();
+        rigor.fact_scope = match raw_fact_scope.as_str() {
+            "" | "non_user_group" => "non_user_group".to_string(),
+            "projects_only" => "projects_only".to_string(),
+            "off" => "off".to_string(),
+            other => {
+                eprintln!(
+                    "[kiroku] warning: unrecognized [rigor].fact_scope={other:?}; expected 'non_user_group', 'projects_only', or 'off' (falling back to 'non_user_group')"
+                );
+                "non_user_group".to_string()
+            }
+        };
+        if let Some(sim) = rigor.prior_art_min_similarity {
+            rigor.prior_art_min_similarity = Some(sim.clamp(0.0, 1.0));
+        }
+        rigor.prior_art_top_k = rigor.prior_art_top_k.clamp(1, 10);
+        rigor.entropy_min_samples = rigor.entropy_min_samples.max(2);
+        rigor.entropy_min_normalized = rigor.entropy_min_normalized.clamp(0.0, 1.0);
+        rigor.entropy_max_dominant_share = rigor.entropy_max_dominant_share.clamp(0.0, 1.0);
+
         Self {
             data_dir: resolved_data,
             t3_userdata_dir,
@@ -1735,6 +1917,7 @@ impl ChronicleConfig {
             http,
             http_token,
             reranker,
+            rigor,
         }
     }
 
@@ -1799,7 +1982,65 @@ impl ChronicleConfig {
             http: HttpSection::default(),
             http_token: None,
             reranker: RerankerSection::default(),
+            rigor: RigorSection::default(),
         }
+    }
+
+    /// True when `[rigor]` is enabled and applies to an episode with `(category, projects)`.
+    pub fn rigor_applies_to_episode(&self, category: &str, projects: &[String]) -> bool {
+        if !self.rigor.is_enabled() {
+            return false;
+        }
+        let cat = category.trim().to_ascii_lowercase();
+        if !self.rigor.categories.iter().any(|c| c == &cat) {
+            return false;
+        }
+        if self.rigor.projects.is_empty() {
+            return true;
+        }
+        projects.iter().any(|p| {
+            let pt = p.trim();
+            !pt.is_empty()
+                && self
+                    .rigor
+                    .projects
+                    .iter()
+                    .any(|rp| rp.eq_ignore_ascii_case(pt))
+        })
+    }
+
+    /// True when `[rigor]` is enabled and applies to a fact with `(scope, subject, predicate)`.
+    /// Always exempts private lineage facts (`scope != "group"`), user-profile subjects matching
+    /// `[user] aliases`, and soft `preference` predicates.
+    pub fn rigor_applies_to_fact(&self, scope: &str, subject: &str, predicate: &str) -> bool {
+        if !self.rigor.is_enabled() || self.rigor.fact_scope == "off" {
+            return false;
+        }
+        if !scope.trim().eq_ignore_ascii_case(GROUP_SCOPE) {
+            return false;
+        }
+        let subj = subject.trim();
+        if subj.is_empty() {
+            return false;
+        }
+        if self
+            .user_aliases
+            .iter()
+            .any(|ua| ua.eq_ignore_ascii_case(subj))
+        {
+            return false;
+        }
+        if predicate.trim().eq_ignore_ascii_case("preference") {
+            return false;
+        }
+        if self.rigor.fact_scope == "projects_only" || !self.rigor.projects.is_empty() {
+            return self
+                .rigor
+                .projects
+                .iter()
+                .any(|rp| rp.eq_ignore_ascii_case(subj));
+        }
+        true
     }
 
     /// Resolve a Hermes profile home directory (`default` -> `self.hermes_home`,

@@ -458,7 +458,8 @@ enum Commands {
         /// Emit a ready-to-run first-person sleep-consolidation prompt to stdout (requires --agent)
         #[arg(long)]
         emit_prompt: bool,
-        /// Advance this lineage's review watermark up to settled_before (requires --agent)
+        /// Advance this lineage's review watermark to the idle cutoff, covering every settled
+        /// session whether or not it was listed (requires --agent)
         #[arg(long)]
         mark_reviewed: bool,
         /// Exit 0 if reflection is due, exit 2 if nothing is pending (zero-token gate for cron/launchd/systemd/Herdr)
@@ -966,6 +967,7 @@ fn run_cli() -> Result<()> {
                     include_superseded,
                     mode: &mode,
                     limit,
+                    ..SearchOpts::default()
                 },
             )?;
             println!("{}", serde_json::to_string_pretty(&hits)?);

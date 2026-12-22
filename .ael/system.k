@@ -39,6 +39,11 @@ ael.Requirement("hybrid_semantic_recall") {
     statement = "Kiroku searches across episodes, chapters, facts, and verbatim transcripts using FTS5 BM25 fused with curated SHA-256-pinned local ONNX (with f32/int8 RAM slab caching) or HTTP OpenAI-compatible embeddings and optional cross-encoder reranking, degrading cleanly to FTS5 when embeddings or rerankers fail."
 }
 
+ael.Requirement("research_rigor_layer") {
+    title = "Opt-in research rigor and epistemic genealogy"
+    statement = "Kiroku optionally tracks evidence links, circular corroboration, epistemic status transitions, drift audits, tag entropy, and eureka sleep cues for engineering and research memories while defaulting to off."
+}
+
 ael.Requirement("multi_harness_and_mcp_access") {
     title = "Shared daemon, MCP stdio/HTTP transports, and multi-harness extraction"
     statement = "Kiroku exposes its 11 MCP tools over stdio and loopback Streamable HTTP through a shared local daemon while continuously extracting transcripts across Antigravity, Claude Code, Codex, Cursor, OpenCode, Grok, Hermes, Pi/OMP, and T3 StateV2."
@@ -82,6 +87,20 @@ ael.Invariant("tamper_evident_chain_and_anchor") {
     statement = "Any out-of-band SQLite edit, deletion, seq renumbering, HMAC-to-SHA256 downgrade, snapshot erasure, or DB rollback breaks verification and cannot be silently laundered by subsequent normal writes."
     category = "security"
     scope = [ref.component("integrity"), ref.component("storage")]
+}
+
+ael.Invariant("v2_digest_preservation_on_v4") {
+    title = "Conditional v2+rigor1 sealing preserves v2 and v1.4.3 privacy digests"
+    statement = "Migrating from Schema v3 to v4 preserves existing v2 and v1.4.3 discreet privacy chain digests byte-for-byte; rigor fields enter the canonical hash only when non-empty and compose unambiguously with v1.4.3 privacy suffixes."
+    category = "consistency"
+    scope = [ref.component("integrity"), ref.component("storage"), ref.component("rigor")]
+}
+
+ael.Invariant("soul_boundary_exempt_from_rigor") {
+    title = "Soul boundary exempts identity and relational memories from rigor gating by default"
+    statement = "Even in strict rigor mode, self_model, relational, creative, group_event, user, and private identity/voice memories are exempt by default unless explicitly opted in via [rigor] configuration."
+    category = "safety"
+    scope = [ref.component("config"), ref.component("rigor"), ref.component("storage")]
 }
 
 ael.Invariant("transactional_consolidation_atomicity") {
@@ -131,6 +150,26 @@ ael.Decision("external_monotonic_anchor") {
     governs = [ref.component("integrity"), ref.component("backup")]
     rejected_alternatives = {
         in_db_only_heads = "Cannot detect full-file SQLite rollback to an older valid backup."
+    }
+}
+
+ael.Decision("conditional_v2_rigor1_sealing") {
+    title = "Conditionally append rigor fields only when populated"
+    statement = "Schema v4 keeps canonical v2 and v1.4.3 discreet digests unchanged for rows with empty rigor fields and extends the digest payload with episode:v2+rigor1 only when rigor metadata is present."
+    rationale = "Upgrading existing v1.3.x/v1.4.x databases to Schema v4 must not invalidate historical integrity chains or require a destructive reseal."
+    governs = [ref.component("integrity"), ref.component("rigor"), ref.component("storage")]
+    rejected_alternatives = {
+        mandatory_v4_reseal = "Breaks continuity of historical seals and looks indistinguishable from mass tampering."
+    }
+}
+
+ael.Decision("soul_boundary_exemption") {
+    title = "Exempt personal identity and relational categories from rigor enforcement by default"
+    statement = "Rigor enforcement applies to configured empirical/engineering/research claims and explicitly exempts self_model and relational memories by default."
+    rationale = "Autobiographical memory carries subjective identity and bonding history that cannot and should not require falsification citations."
+    governs = [ref.component("config"), ref.component("rigor")]
+    rejected_alternatives = {
+        uniform_strict_rigor = "Would reject personal milestones and break autobiographical voice continuity."
     }
 }
 
@@ -197,11 +236,11 @@ ael.Interface("daemon_ipc") {
 }
 
 ael.Interface("sqlite_schema") {
-    title = "Kiroku SQLite WAL schema (v1..v3)"
-    statement = "Versioned SQLite database schema covering core_memory, episodes, chapters, facts, raw_index, embeddings_v3, and integrity_ledger tables."
+    title = "Kiroku SQLite WAL schema (v1..v4)"
+    statement = "Versioned SQLite database schema covering core_memory, episodes, chapters, facts, raw_index, embeddings_v3, integrity_ledger, and v4 rigor tables."
     mechanism = "format"
     compatibility = "Forward-only versioned migrations with pre-migration backup and downgrade refusal."
-    preserves = [ref.invariant("tamper_evident_chain_and_anchor")]
+    preserves = [ref.invariant("tamper_evident_chain_and_anchor"), ref.invariant("v2_digest_preservation_on_v4")]
 }
 
 ael.Interface("integrity_anchor_format") {
@@ -213,13 +252,14 @@ ael.Interface("integrity_anchor_format") {
 
 ael.Component("config") {
     title = "Configuration and Domain Models"
-    statement = "Owns ChronicleConfig, path/alias/timezone resolution, backup/sleep/search config sections, and canonical memory data models."
+    statement = "Owns ChronicleConfig, path/alias/timezone resolution, backup/sleep/search/rigor config sections, rigor soul-boundary predicates, and canonical memory data models."
     forbids = [
         ael.Forbid(ref.component("storage")) {per = [ref.decision("pure_foundation_leaves")]}
         ael.Forbid(ref.component("mcp_server")) {per = [ref.decision("pure_foundation_leaves")]}
         ael.Forbid(ref.component("daemon")) {per = [ref.decision("pure_foundation_leaves")]}
         ael.Forbid(ref.component("backup")) {per = [ref.decision("pure_foundation_leaves")]}
     ]
+    preserves = [ref.invariant("soul_boundary_exempt_from_rigor")]
 }
 
 ael.Component("embedder") {
@@ -250,7 +290,7 @@ ael.Component("brief") {
 
 ael.Component("integrity") {
     title = "Epistemic Integrity Engine"
-    statement = "Computes canonical v2 digests, seals append-only hash chains and raw_index XOR accumulators, manages external monotonic anchors, and diffs tamper evidence."
+    statement = "Computes canonical v2 and conditional v2+rigor1 digests (composing cleanly with v1.4.3 privacy fields), seals append-only hash chains and raw_index XOR accumulators, manages external monotonic anchors, and diffs tamper evidence."
     uses = [
         ael.Use(ref.component("config")) {purpose = "Reads integrity algorithm, key, and anchor paths"}
         ael.Use(ref.component("daemon")) {purpose = "Uses cross-process file locking for atomic anchor updates"}
@@ -263,6 +303,28 @@ ael.Component("integrity") {
     satisfies = [ref.requirement("epistemic_integrity_chain")]
     preserves = [
         ref.invariant("tamper_evident_chain_and_anchor")
+        ref.invariant("v2_digest_preservation_on_v4")
+        ref.invariant("fail_closed_lineage_privacy")
+    ]
+}
+
+ael.Component("rigor") {
+    title = "Research Rigor and Genealogy Engine"
+    statement = "Validates epistemic metadata writes and transitions, detects circular corroboration in evidence graphs, audits drift and tag entropy, and generates taste-driven eureka sleep cues."
+    uses = [
+        ael.Use(ref.component("config")) {purpose = "Checks rigor mode (off/advisory/strict) and soul-boundary rules"}
+        ael.Use(ref.component("embedder")) {purpose = "Decodes stored chunk vectors for semantic eureka/drift similarity"}
+        ael.Use(ref.component("integrity")) {purpose = "Seals epistemic transition records and checks promotion boundaries"}
+    ]
+    forbids = [
+        ael.Forbid(ref.component("mcp_server")) {per = [ref.decision("soul_boundary_exemption")]}
+        ael.Forbid(ref.component("daemon")) {per = [ref.decision("soul_boundary_exemption")]}
+        ael.Forbid(ref.component("extractor")) {per = [ref.decision("soul_boundary_exemption")]}
+    ]
+    satisfies = [ref.requirement("research_rigor_layer")]
+    preserves = [
+        ref.invariant("soul_boundary_exempt_from_rigor")
+        ref.invariant("v2_digest_preservation_on_v4")
         ref.invariant("fail_closed_lineage_privacy")
     ]
 }
@@ -279,11 +341,12 @@ ael.Component("extractor") {
 
 ael.Component("storage") {
     title = "Chronicle SQLite Storage Engine"
-    statement = "Owns ChronicleStore, SQLite WAL connections, versioned v1..v3 migrations, FTS5 + f32/int8 vector + rerank search, bi-temporal facts, chapter consolidation, and RAM-cached Two-Stage Boot slabs."
+    statement = "Owns ChronicleStore, SQLite WAL connections, versioned v1..v4 migrations, FTS5 + f32/int8 vector + rerank search, bi-temporal facts, chapter consolidation, rigor wiring, and RAM-cached Two-Stage Boot slabs."
     uses = [
         ael.Use(ref.component("config")) {purpose = "Reads DB paths, scopes, and runtime configuration"}
         ael.Use(ref.component("embedder")) {purpose = "Embeds chunks and runs optional privacy-filtered reranking"}
         ael.Use(ref.component("integrity")) {purpose = "Seals every semantic/raw write transactionally and verifies chains"}
+        ael.Use(ref.component("rigor")) {purpose = "Validates opt-in rigor writes, genealogy, drift audits, and eureka cues"}
         ael.Use(ref.component("extractor")) {purpose = "Ingests extracted raw transcript turns"}
         ael.Use(ref.component("backup")) {purpose = "Creates pre-migration safety backups before schema upgrades"}
         ael.Use(ref.component("daemon")) {purpose = "Coordinates daemon lifecycle and build checks"}
@@ -294,10 +357,13 @@ ael.Component("storage") {
         ref.requirement("multilineage_autobiographical_memory")
         ref.requirement("hybrid_semantic_recall")
         ref.requirement("two_stage_boot_ceiling")
+        ref.requirement("research_rigor_layer")
     ]
     preserves = [
         ref.invariant("fail_closed_lineage_privacy")
         ref.invariant("tamper_evident_chain_and_anchor")
+        ref.invariant("v2_digest_preservation_on_v4")
+        ref.invariant("soul_boundary_exempt_from_rigor")
         ref.invariant("transactional_consolidation_atomicity")
         ref.invariant("brief_hard_inline_ceiling")
     ]
@@ -353,6 +419,7 @@ ael.Component("cli_setup") {
         ael.Use(ref.component("brief")) {purpose = "Renders CLI boot briefs"}
         ael.Use(ref.component("embedder")) {purpose = "Probes and downloads curated ONNX model assets"}
         ael.Use(ref.component("integrity")) {purpose = "Runs CLI verify/acknowledge/reseal commands"}
+        ael.Use(ref.component("rigor")) {purpose = "Reports tag-entropy and rigor diagnostics in doctor and sleep prompts"}
         ael.Use(ref.component("extractor")) {purpose = "Runs backfill preparation and lineage digests"}
         ael.Use(ref.component("backup")) {purpose = "Executes CLI backup, restore, and status commands"}
         ael.Use(ref.component("mcp_server")) {purpose = "Starts Streamable HTTP MCP server or HTTP bridge"}
@@ -394,13 +461,13 @@ ael.Component("desktop_prototype") {
 
 ael.State(ref.component("storage"), "chronicle_db") {
     title = "Chronicle SQLite WAL database"
-    statement = "Primary durable store (chronicle.db) holding core memory, episodes, chapters, facts, raw_index, embeddings_v3, and integrity_ledger tables."
+    statement = "Primary durable store (chronicle.db) holding core memory, episodes, chapters, facts, raw_index, embeddings_v3, integrity_ledger, and v4 rigor tables."
     form = "store"
     persistence = "disk"
     access = "owner_only"
     concurrency = "mvcc"
     consistency = "ACID WAL transactions; semantic mutations and integrity ledger entries commit atomically."
-    preserves = [ref.invariant("transactional_consolidation_atomicity"), ref.invariant("tamper_evident_chain_and_anchor")]
+    preserves = [ref.invariant("transactional_consolidation_atomicity"), ref.invariant("tamper_evident_chain_and_anchor"), ref.invariant("v2_digest_preservation_on_v4")]
 }
 
 ael.State(ref.component("storage"), "boot_stage2_cache") {
@@ -434,6 +501,25 @@ ael.State(ref.component("mcp_server"), "http_sessions") {
     concurrency = "mutex"
 }
 
+ael.State(ref.component("rigor"), "epistemic_claim_lifecycle") {
+    title = "Epistemic status lifecycle"
+    statement = "Tracked epistemic state of a research claim across speculation, inferred, confirmed, and refuted statuses."
+    form = "model"
+    persistence = "disk"
+    access = "shared_read"
+    concurrency = "mvcc"
+    phases = ["speculation", "inferred", "confirmed", "refuted"]
+    transitions = [
+        ael.Transition {from = "speculation", to = "inferred", via = [ref.component("rigor").operation("validate_rigor_amend_transition")], condition = "Supporting reasoning or derived evidence recorded"}
+        ael.Transition {from = "speculation", to = "confirmed", via = [ref.component("rigor").operation("validate_rigor_amend_transition")], condition = "Direct verifying evidence_ref supplied"}
+        ael.Transition {from = "inferred", to = "confirmed", via = [ref.component("rigor").operation("validate_rigor_amend_transition")], condition = "Direct verifying evidence_ref supplied"}
+        ael.Transition {from = "confirmed", to = "refuted", via = [ref.component("rigor").operation("validate_rigor_amend_transition")], condition = "Decisive counter-evidence recorded"}
+        ael.Transition {from = "inferred", to = "refuted", via = [ref.component("rigor").operation("validate_rigor_amend_transition")], condition = "Inference disproven by evidence"}
+        ael.Transition {from = "speculation", to = "refuted", via = [ref.component("rigor").operation("validate_rigor_amend_transition")], condition = "Speculation disproven by evidence"}
+        ael.Transition {from = "refuted", to = "confirmed", via = [ref.component("rigor").operation("validate_rigor_amend_transition")], condition = "Fresh confirming evidence_ref supplied; stale rival_refutation cleared"}
+    ]
+}
+
 # =============================================================================
 # Behavior — Operations and Flows
 # =============================================================================
@@ -462,21 +548,33 @@ ael.Operation(ref.component("brief"), "render_boot_two_stage") {
 
 ael.Operation(ref.component("storage"), "record_episode") {
     title = "Record attributed episode"
-    statement = "Validates lineage metadata, inserts the episode and causal links, updates FTS5/embeddings, seals the integrity chain, and bumps the boot cache."
+    statement = "Validates lineage and optional rigor metadata, inserts the episode and causal/evidence links, updates FTS5/embeddings, seals the integrity chain, and bumps the boot cache."
     writes = [ref.component("storage").state("chronicle_db"), ref.component("storage").state("boot_stage2_cache")]
-    calls = [ref.component("integrity").operation("seal_episode")]
+    calls = [
+        ref.component("rigor").operation("validate_rigor_write")
+        ref.component("integrity").operation("seal_episode")
+    ]
     effects = ael.EffectSpec {has = ["io"]}
-    satisfies = [ref.requirement("multilineage_autobiographical_memory")]
-    preserves = [ref.invariant("fail_closed_lineage_privacy"), ref.invariant("tamper_evident_chain_and_anchor")]
+    errors = {
+        rigor_rejected = "In strict mode on in-scope empirical categories, rejects missing epistemic_status or unreferenced confirmed claims without writing."
+    }
+    satisfies = [ref.requirement("multilineage_autobiographical_memory"), ref.requirement("research_rigor_layer")]
+    preserves = [
+        ref.invariant("fail_closed_lineage_privacy")
+        ref.invariant("tamper_evident_chain_and_anchor")
+        ref.invariant("soul_boundary_exempt_from_rigor")
+        ref.invariant("v2_digest_preservation_on_v4")
+    ]
 }
 
 ael.Operation(ref.component("storage"), "fact_set") {
     title = "Set or supersede bi-temporal fact"
-    statement = "Upserts a bi-temporal fact, closes superseded valid_until ranges, checks privacy-safe collision hints, and seals the mutation."
+    statement = "Upserts a bi-temporal fact, validates optional rigor metadata, closes superseded valid_until ranges, checks privacy-safe collision hints, and seals the mutation."
     writes = [ref.component("storage").state("chronicle_db"), ref.component("storage").state("boot_stage2_cache")]
+    calls = [ref.component("rigor").operation("validate_rigor_write")]
     effects = ael.EffectSpec {has = ["io"]}
-    satisfies = [ref.requirement("multilineage_autobiographical_memory")]
-    preserves = [ref.invariant("fail_closed_lineage_privacy")]
+    satisfies = [ref.requirement("multilineage_autobiographical_memory"), ref.requirement("research_rigor_layer")]
+    preserves = [ref.invariant("fail_closed_lineage_privacy"), ref.invariant("soul_boundary_exempt_from_rigor")]
 }
 
 ael.Operation(ref.component("storage"), "consolidate_chapter") {
@@ -529,11 +627,11 @@ ael.Operation(ref.component("integrity"), "verify_integrity") {
 
 ael.Operation(ref.component("integrity"), "seal_episode") {
     title = "Seal episode into hash chain"
-    statement = "Computes canonical v2 content digest, compresses forensic snapshot_gz, appends integrity_ledger entry, and updates the external anchor."
+    statement = "Computes canonical v2 or conditional v2+rigor1 content digest (including optional v1.4.3 privacy fields), compresses forensic snapshot_gz, appends integrity_ledger entry, and updates the external anchor."
     writes = [ref.component("integrity").state("integrity_anchor")]
     effects = ael.EffectSpec {has = ["io"]}
     satisfies = [ref.requirement("epistemic_integrity_chain")]
-    preserves = [ref.invariant("tamper_evident_chain_and_anchor")]
+    preserves = [ref.invariant("tamper_evident_chain_and_anchor"), ref.invariant("v2_digest_preservation_on_v4")]
 }
 
 ael.Operation(ref.component("integrity"), "acknowledge_integrity") {
@@ -543,6 +641,22 @@ ael.Operation(ref.component("integrity"), "acknowledge_integrity") {
     effects = ael.EffectSpec {has = ["io"]}
     satisfies = [ref.requirement("epistemic_integrity_chain")]
     preserves = [ref.invariant("tamper_evident_chain_and_anchor")]
+}
+
+ael.Operation(ref.component("rigor"), "validate_rigor_write") {
+    title = "Validate rigor metadata on write"
+    statement = "Checks epistemic status and evidence references according to off/advisory/strict mode while exempting soul-boundary categories."
+    effects = ael.EffectSpec {forbids = ["io", "blocking"]}
+    satisfies = [ref.requirement("research_rigor_layer")]
+    preserves = [ref.invariant("soul_boundary_exempt_from_rigor")]
+}
+
+ael.Operation(ref.component("rigor"), "validate_rigor_amend_transition") {
+    title = "Validate epistemic status transition on amend"
+    statement = "Validates epistemic and investigation status transitions, blocking stale evidence reuse on refuted->confirmed promotions and evidence stripping on confirmed claims."
+    effects = ael.EffectSpec {forbids = ["io", "blocking"]}
+    satisfies = [ref.requirement("research_rigor_layer")]
+    preserves = [ref.invariant("soul_boundary_exempt_from_rigor")]
 }
 
 ael.Operation(ref.component("mcp_server"), "handle_jsonrpc_message") {
@@ -690,6 +804,10 @@ impl.Bind(ref.component("integrity")) {
     owns = [impl.glob("rust/src/integrity.rs", "Hash-chain sealing, forensic snapshots, and external monotonic anchor")]
 }
 
+impl.Bind(ref.component("rigor")) {
+    owns = [impl.glob("rust/src/rigor.rs", "Research rigor validation, evidence genealogy, and drift/eureka cues")]
+}
+
 impl.Bind(ref.component("extractor")) {
     owns = [impl.glob("rust/src/extractor.rs", "Multi-harness transcript extraction and lineage attribution")]
 }
@@ -757,6 +875,7 @@ impl.Bind(ref.invariant("fail_closed_lineage_privacy")) {
         impl.symbol("test_reranker_disabled_by_default_and_never_sees_private_items")
         impl.symbol("test_fact_set_sibling_predicate_echo_and_privacy_isolation")
         impl.symbol("test_user_boot_slot_fallback_and_read_profile_privacy")
+        impl.symbol("test_v143_privacy_rigor_combined_digests_redaction_and_discreet_isolation")
     ]
 }
 
@@ -767,6 +886,21 @@ impl.Bind(ref.invariant("tamper_evident_chain_and_anchor")) {
         impl.symbol("test_audit2_p0_p1_anchor_trust_root_downgrade_agent_restore_and_budget")
         impl.symbol("test_forensic_snapshots_lying_reseal_suppression_and_3stage_recovery")
         impl.symbol("test_mythos_opus_p0_p1_raw_chain_seq_mac_decoy_and_cross_lineage")
+    ]
+}
+
+impl.Bind(ref.invariant("v2_digest_preservation_on_v4")) {
+    verified_by = [
+        impl.symbol("test_v3_to_v4_migration_preserves_v2_digests_and_downgrade_guard")
+        impl.symbol("test_rigor_integrity_tamper_option_c_and_transitions")
+        impl.symbol("test_v143_privacy_rigor_combined_digests_redaction_and_discreet_isolation")
+    ]
+}
+
+impl.Bind(ref.invariant("soul_boundary_exempt_from_rigor")) {
+    verified_by = [
+        impl.symbol("test_rigor_modes_off_advisory_strict_and_soul_boundary")
+        impl.symbol("test_config_toml_rigor_section_parses_and_defaults_off")
     ]
 }
 
@@ -846,12 +980,30 @@ impl.Bind(ref.component("integrity").operation("verify_integrity")) {
 
 impl.Bind(ref.component("integrity").operation("seal_episode")) {
     code = [impl.symbol("seal_episode_by_id", file="rust/src/integrity.rs")]
-    verified_by = [impl.symbol("test_epistemic_integrity_hash_chain_hmac_tamper_and_v1_migration")]
+    verified_by = [
+        impl.symbol("test_epistemic_integrity_hash_chain_hmac_tamper_and_v1_migration")
+        impl.symbol("test_rigor_integrity_tamper_option_c_and_transitions")
+        impl.symbol("test_v143_privacy_rigor_combined_digests_redaction_and_discreet_isolation")
+    ]
 }
 
 impl.Bind(ref.component("integrity").operation("acknowledge_integrity")) {
     code = [impl.symbol("acknowledge_integrity", file="rust/src/integrity.rs")]
     verified_by = [impl.symbol("test_forensic_snapshots_lying_reseal_suppression_and_3stage_recovery")]
+}
+
+impl.Bind(ref.component("rigor").operation("validate_rigor_write")) {
+    code = [impl.symbol("validate_rigor_write", file="rust/src/rigor.rs")]
+    verified_by = [impl.symbol("test_rigor_modes_off_advisory_strict_and_soul_boundary")]
+}
+
+impl.Bind(ref.component("rigor").operation("validate_rigor_amend_transition")) {
+    code = [impl.symbol("validate_rigor_amend_transition", file="rust/src/rigor.rs")]
+    verified_by = [
+        impl.symbol("test_rigor_integrity_tamper_option_c_and_transitions")
+        impl.symbol("test_evidence_genealogy_circular_corroboration_and_search_filters")
+        impl.symbol("test_opus_audit_p1_1_cycle_dag_p1_2_fact_confidence_and_p2_guards")
+    ]
 }
 
 impl.Bind(ref.component("mcp_server").operation("handle_jsonrpc_message")) {
