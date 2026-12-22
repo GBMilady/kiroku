@@ -7980,7 +7980,7 @@
         out.push({
           group: 'DIRECT DIAL',
           label: `Choose & Crop Avatar → ${hit.toUpperCase()}`,
-          sub: 'Settings › Lineages & Avatars › 1:1 Square Editor',
+          sub: 'Settings › Lineages / Avatars › 1:1 Square Editor',
           val: '256×256',
           valTone: 'accent',
           hint: 'AVATAR',
@@ -8076,7 +8076,7 @@
       {
         group: 'SETTINGS',
         label: 'Lineage Definitions, Model Aliases & Avatars',
-        sub: 'Lineages & Avatars · [aliases], [avatars]',
+        sub: 'Lineages / Avatars · [aliases], [avatars]',
         keywords: 'lineages agents aliases avatars pfp icon photo picture crop roster',
         hint: 'SECTION',
         run: () => jumpToSetting('lineages', 'LINEAGE DEFINITIONS'),
@@ -8084,7 +8084,7 @@
       {
         group: 'SETTINGS',
         label: 'Create New Lineage Definition',
-        sub: 'Lineages & Avatars › + New Lineage',
+        sub: 'Lineages / Avatars › + New Lineage',
         keywords: 'new lineage add agent register model alias create',
         hint: 'ACTION',
         run: () => {
@@ -8095,7 +8095,7 @@
       {
         group: 'SETTINGS',
         label: 'Workspace Aliases',
-        sub: 'Lineages & Avatars · [workspace_aliases]',
+        sub: 'Lineages / Avatars · [workspace_aliases]',
         val: d ? `${(d.workspace_aliases || []).length} rules` : '',
         keywords: 'workspace repo project folder rename map alias',
         hint: 'SETTING',
@@ -8114,7 +8114,7 @@
       {
         group: 'SETTINGS',
         label: 'Multi-Harness Orchestrators (T3 Code & Herdr)',
-        sub: 'Harnesses & Paths · paths.t3_userdata_dir / extra_transcript_dirs',
+        sub: 'Harnesses / Paths · paths.t3_userdata_dir / extra_transcript_dirs',
         keywords: 'orchestrator t3 code herdr hc userdata statev2 panes extra transcripts',
         hint: 'SECTION',
         run: () => jumpToSetting('paths', 't3_userdata_dir'),
@@ -8122,7 +8122,7 @@
       {
         group: 'SETTINGS',
         label: 'Hermes Agent Ingestion & Profiles',
-        sub: 'Harnesses & Paths · paths.hermes_profiles / hermes_sources',
+        sub: 'Harnesses / Paths · paths.hermes_profiles / hermes_sources',
         val: d ? `${(d.paths_hermes_profiles || []).length} profiles` : '',
         keywords: 'hermes profiles sources state.db allowlist leona',
         hint: 'DIAL',
@@ -8131,7 +8131,7 @@
       {
         group: 'SETTINGS',
         label: 'Direct Harness Transcript & Install Paths',
-        sub: 'Harnesses & Paths · [paths]',
+        sub: 'Harnesses / Paths · [paths]',
         keywords: 'paths directories folders antigravity claude opencode codex grok cursor pi omp',
         hint: 'SECTION',
         run: () => jumpToSetting('paths', 'DIRECT HARNESS'),
@@ -8139,7 +8139,7 @@
       {
         group: 'SETTINGS',
         label: 'Background Transcript Watcher',
-        sub: 'Watcher & Embedder · watcher.enabled / interval_secs',
+        sub: 'Watcher / Embedder · watcher.enabled / interval_secs',
         val: d ? (d.watcher_enabled ? `ON · ${d.watcher_interval_secs}s` : 'OFF') : '',
         valTone: d ? onTone(d.watcher_enabled) : '',
         keywords: 'watcher daemon poll interval auto index transcripts raw',
@@ -8149,7 +8149,7 @@
       {
         group: 'SETTINGS',
         label: 'ONNX Embedding Model & Hardware Catalog',
-        sub: 'Watcher & Embedder · embedder.model',
+        sub: 'Watcher / Embedder · embedder.model',
         val: d ? shortEmbedderModel(d.embedder_model) : '',
         valTone: 'accent',
         keywords: 'onnx embedder model bge arctic download hardware ram gpu semantic vectors dims chunk',
@@ -8159,7 +8159,7 @@
       {
         group: 'SETTINGS',
         label: 'HTTP Embedder Endpoint & Reranker',
-        sub: 'Watcher & Embedder · embedder.http_url / reranker',
+        sub: 'Watcher / Embedder · embedder.http_url / reranker',
         val: d ? (d.reranker_enabled ? 'RERANK ON' : d.embedder_backend.toUpperCase()) : '',
         keywords: 'http embedder openai ollama llama reranker rrf cross-encoder api endpoint',
         hint: 'DIAL',
@@ -8168,7 +8168,7 @@
       {
         group: 'SETTINGS',
         label: 'Vector Cache Quantization & Recency Decay',
-        sub: 'Watcher & Embedder · search.vector_cache_quant / recency_weight',
+        sub: 'Watcher / Embedder · search.vector_cache_quant / recency_weight',
         val: d ? `${String(d.vector_cache_quant || 'auto').toUpperCase()}` : '',
         keywords: 'quantization int8 f16 f32 ram memory search recency decay half life ranking',
         hint: 'DIAL',
@@ -8177,7 +8177,7 @@
       {
         group: 'SETTINGS',
         label: 'Plaintext Markdown Mirror & Privacy Scope',
-        sub: 'Mirror & Backups · [markdown]',
+        sub: 'Mirror / Backups · [markdown]',
         val: d ? onOff(d.markdown_enabled) : '',
         valTone: d ? onTone(d.markdown_enabled) : '',
         keywords: 'markdown mirror md obsidian plaintext private episodes self_core facts privacy leak acl',
@@ -8187,7 +8187,7 @@
       {
         group: 'SETTINGS',
         label: 'Scheduled 3-2-1 Backups, Retention & Drives',
-        sub: 'Mirror & Backups · [backup]',
+        sub: 'Mirror / Backups · [backup]',
         val: d ? (d.backup_enabled ? `ON · ${d.backup_interval_hours}h` : 'OFF') : '',
         valTone: d ? onTone(d.backup_enabled) : '',
         keywords: 'backup schedule retention daily weekly slim drives external nvme lacie dest',
@@ -8197,7 +8197,7 @@
       {
         group: 'SETTINGS',
         label: 'Restrict Backup Permissions (0700 / 0600)',
-        sub: 'Mirror & Backups · backup.restrict_permissions',
+        sub: 'Mirror / Backups · backup.restrict_permissions',
         val: d ? onOff(d.backup_restrict_permissions) : '',
         valTone: d ? onTone(d.backup_restrict_permissions) : '',
         keywords: 'chmod acl permissions 0600 0700 umask security local storage',
@@ -8207,7 +8207,7 @@
       {
         group: 'SETTINGS',
         label: 'Raw Transcript Replay Mirroring',
-        sub: 'Mirror & Backups · backup.include_transcripts',
+        sub: 'Mirror / Backups · backup.include_transcripts',
         val: d ? onOff(d.backup_include_transcripts) : '',
         valTone: d ? (d.backup_include_transcripts ? 'warn' : '') : '',
         keywords: 'transcripts replays raw unredacted logs mirror dr',
@@ -8217,7 +8217,7 @@
       {
         group: 'SETTINGS',
         label: 'Offsite Git Vault Sync & Auto-Push',
-        sub: 'Mirror & Backups · backup.vault_dir / vault_push',
+        sub: 'Mirror / Backups · backup.vault_dir / vault_push',
         val: d && d.backup_vault_dir ? (d.backup_vault_push ? 'PUSH ON' : 'LOCAL ONLY') : 'UNSET',
         valTone: d && d.backup_vault_dir ? 'warn' : '',
         keywords: 'vault git github offsite remote push private repo replays',
@@ -8227,7 +8227,7 @@
       {
         group: 'SETTINGS',
         label: 'Keyed HMAC-SHA256 Integrity Key',
-        sub: 'Security & Network · integrity.key_file',
+        sub: 'Security / Network · integrity.key_file',
         val: d ? (d.integrity_hmac_configured ? 'HMAC' : 'SHA256') : '',
         valTone: d && d.integrity_hmac_configured ? 'on' : '',
         keywords: 'hmac integrity key seal cryptographic tamper security sha256',
@@ -8237,7 +8237,7 @@
       {
         group: 'SETTINGS',
         label: 'Streamable HTTP MCP Server & CORS Origins',
-        sub: 'Security & Network · [http]',
+        sub: 'Security / Network · [http]',
         val: d ? (d.http_enabled ? d.http_bind : 'OFF') : '',
         valTone: d && d.http_enabled ? 'warn' : '',
         keywords: 'http remote server bind port tailscale wireguard cors allowed_origins network lan token',
@@ -8314,7 +8314,7 @@
       ...(((state.overview && state.overview.lineages) || []).map((l) => ({
         group: 'LINEAGES',
         label: `Lineage & Avatar: ${l.agent_id}`,
-        sub: 'Lineages & Avatars · Aliases & 1:1 Cropper',
+        sub: 'Lineages / Avatars · Aliases & 1:1 Cropper',
         keywords: `lineage agent avatar pfp alias ${l.agent_id} ${l.display_name || ''}`,
         hint: 'AGENT',
         run: () => jumpToSetting('lineages', l.agent_id),
@@ -8486,7 +8486,7 @@
       items.push({
         group: 'LINEAGES',
         label: `Filter Chronicle: ${l.agent_id}${name}`,
-        sub: `01 Chronicle · ${fmtNum(l.episodes)} episodes`,
+        sub: `01 Chronicle · ${fmtNum(l.episodes)} ${l.episodes === 1 ? 'episode' : 'episodes'}`,
         val: `${fmtNum(l.episodes)} EP`,
         keywords: `filter lineage agent episodes ${l.agent_id} ${l.display_name || ''}`,
         hint: 'FILTER',
@@ -8503,7 +8503,7 @@
       items.push({
         group: 'LINEAGES',
         label: `Change & Crop Avatar: ${l.agent_id}${name}`,
-        sub: 'Lineages & Avatars · 1:1 Square Editor',
+        sub: 'Lineages / Avatars · 1:1 Square Editor',
         keywords: `avatar pfp icon photo image crop picture ${l.agent_id} ${l.display_name || ''}`,
         hint: 'AVATAR',
         run: () => { jumpToSetting('lineages', l.agent_id); openAvatarPicker(l.agent_id); },
@@ -8540,12 +8540,158 @@
     if (cmdkRows[idx]) $('cmdk-input').setAttribute('aria-activedescendant', cmdkRows[idx].id);
   }
 
-  function isSubsequence(needle, hay) {
-    let i = 0;
-    for (let j = 0; j < hay.length && i < needle.length; j++) {
-      if (hay[j] === needle[i]) i++;
+  const SEMANTIC_SYNONYMS = {
+    pfp: ['avatar', 'crop'],
+    picture: ['avatar', 'crop'],
+    photo: ['avatar', 'crop'],
+    portrait: ['avatar', 'crop'],
+    face: ['avatar'],
+    icon: ['avatar'],
+    hotkeys: ['keybind', 'shortcut'],
+    hotkey: ['keybind', 'shortcut'],
+    shortcuts: ['keybind'],
+    shortcut: ['keybind'],
+    bindings: ['keybind'],
+    binding: ['keybind'],
+    remap: ['keybind', 'alias'],
+    rebind: ['keybind'],
+    clock: ['timezone'],
+    time: ['timezone', 'interval'],
+    date: ['timezone'],
+    utc: ['timezone'],
+    est: ['timezone'],
+    pst: ['timezone'],
+    gmt: ['timezone'],
+    appearance: ['theme'],
+    color: ['theme'],
+    colour: ['theme'],
+    skin: ['theme'],
+    obsidian: ['markdown'],
+    notes: ['markdown'],
+    export: ['markdown', 'backup'],
+    md: ['markdown'],
+    crypto: ['hmac', 'integrity'],
+    tamper: ['integrity', 'hmac', 'verify'],
+    sign: ['hmac', 'integrity'],
+    signing: ['hmac', 'integrity'],
+    hash: ['integrity', 'sha256'],
+    tailscale: ['http'],
+    wireguard: ['http'],
+    lan: ['http'],
+    remote: ['http', 'vault'],
+    port: ['http', 'bind'],
+    cors: ['http', 'allowed_origins'],
+    drive: ['backup', 'dest'],
+    drives: ['backup', 'dest'],
+    usb: ['backup', 'dest'],
+    disk: ['backup', 'dest'],
+    volume: ['backup', 'dest'],
+    snapshot: ['backup'],
+    archive: ['backup'],
+    offline: ['updates', 'airgap'],
+    airgap: ['updates'],
+    upgrade: ['update'],
+    version: ['update'],
+    dream: ['sleep', 'dreaming'],
+    overnight: ['sleep'],
+    reflect: ['sleep'],
+    consolidate: ['sleep'],
+    cron: ['sleep', 'backup'],
+    schedule: ['sleep', 'backup'],
+    sandbox: ['sleep', 'permissions'],
+    permissions: ['sleep', 'restrict_permissions'],
+    chmod: ['restrict_permissions'],
+    umask: ['restrict_permissions'],
+    epistemic: ['rigor'],
+    scientific: ['rigor'],
+    claims: ['rigor'],
+    evidence: ['rigor'],
+    contradictions: ['rigor'],
+    onnx: ['embedder'],
+    vector: ['embedder', 'vector_cache_quant'],
+    vectors: ['embedder', 'vector_cache_quant'],
+    semantic: ['embedder', 'search'],
+    bge: ['embedder'],
+    nomic: ['embedder'],
+    rerank: ['reranker'],
+    tokens: ['budget'],
+    context: ['budget'],
+    cap: ['budget'],
+    cliff: ['budget'],
+    agent: ['lineage', 'agents'],
+    agents: ['lineage', 'agents'],
+    persona: ['lineage'],
+    identity: ['lineage'],
+    roster: ['lineage'],
+    folder: ['paths'],
+    folders: ['paths'],
+    dir: ['paths'],
+    directory: ['paths'],
+    install: ['paths', 'harness'],
+    server: ['daemon', 'http'],
+    service: ['daemon'],
+    socket: ['daemon'],
+  };
+
+  function damerauDist(a, b, maxD) {
+    const la = a.length;
+    const lb = b.length;
+    if (Math.abs(la - lb) > maxD) return maxD + 1;
+    const dp = Array.from({ length: la + 1 }, () => new Array(lb + 1).fill(0));
+    for (let i = 0; i <= la; i++) dp[i][0] = i;
+    for (let j = 0; j <= lb; j++) dp[0][j] = j;
+    for (let i = 1; i <= la; i++) {
+      let rowMin = maxD + 1;
+      for (let j = 1; j <= lb; j++) {
+        const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+        let v = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);
+        if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+          v = Math.min(v, dp[i - 2][j - 2] + 1);
+        }
+        dp[i][j] = v;
+        if (v < rowMin) rowMin = v;
+      }
+      if (rowMin > maxD) return maxD + 1;
     }
-    return i === needle.length;
+    return dp[la][lb];
+  }
+
+  function tokenizeField(s) {
+    return (s || '').toLowerCase().split(/[\s·›:/_,()[\].\-&]+/).filter(Boolean);
+  }
+
+  function scoreSingleToken(w, lbl, sub, kw, val, hint, lblToks, kwToks, allToks, acronym) {
+    if (lbl.startsWith(w)) return 62;
+    const esc = w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (new RegExp(`(^|[\\s·›:/_()-])${esc}`).test(lbl)) return 52;
+    if (lblToks.includes(w)) return 50;
+    if (kwToks.includes(w)) return 46;
+    if (lbl.includes(w)) return 38;
+    if (kwToks.some((t) => t.startsWith(w))) return 34;
+    if (sub.includes(w) || val.includes(w) || hint.includes(w)) return 26;
+    if (kw.includes(w)) return 24;
+
+    // Semantic synonym expansion (e.g., pfp -> avatar, obsidian -> markdown, tailscale -> http)
+    const syns = SEMANTIC_SYNONYMS[w];
+    if (syns) {
+      for (const s of syns) {
+        if (lblToks.includes(s) || kwToks.includes(s) || lbl.includes(s) || kw.includes(s)) return 28;
+      }
+    }
+
+    // Word-initial acronym on label (e.g., "bbb" -> Boot Brief Budget)
+    if (w.length >= 2 && w.length <= 5 && acronym.startsWith(w)) return 20;
+
+    // Tight typo tolerance on individual tokens only (never across concatenated sentences!)
+    if (w.length >= 4) {
+      const maxD = w.length >= 7 ? 2 : 1;
+      for (const tok of allToks) {
+        if (tok.length < 4) continue;
+        const d = damerauDist(w, tok, maxD);
+        if (d <= maxD) return d === 1 ? 18 : 12;
+      }
+    }
+    return 0;
   }
 
   function scoreCommand(item, words, rawLow) {
@@ -8556,20 +8702,33 @@
     const kw = (item.keywords || '').toLowerCase();
     const val = (item.val || '').toLowerCase();
     const hint = (item.hint || '').toLowerCase();
-    const hay = `${lbl} ${sub} ${kw} ${val} ${hint}`;
+    const lblToks = tokenizeField(lbl);
+    const kwToks = tokenizeField(kw);
+    const allToks = [...new Set([...lblToks, ...kwToks, ...tokenizeField(sub), ...tokenizeField(val)])];
+    const acronym = lblToks.map((t) => t[0]).join('');
+
     let score = 0;
     if (lbl.startsWith(rawLow)) score += 120;
-    else if (lbl.includes(rawLow)) score += 85;
+    else if (lbl.includes(rawLow)) score += 90;
+
     for (const w of words) {
-      if (lbl.startsWith(w)) score += 60;
-      else if (new RegExp(`(^|[\\s·›:/_-])${w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`).test(lbl)) score += 48;
-      else if (lbl.includes(w)) score += 36;
-      else if (kw.split(/\s+/).some((k) => k === w)) score += 42;
-      else if (kw.split(/\s+/).some((k) => k.startsWith(w))) score += 30;
-      else if (sub.includes(w) || val.includes(w) || hint.includes(w)) score += 22;
-      else if (w.length >= 2 && isSubsequence(w, lbl.replace(/\s+/g, ''))) score += 12;
-      else if (w.length >= 3 && isSubsequence(w, hay.replace(/\s+/g, ''))) score += 6;
-      else return 0;
+      let ws = scoreSingleToken(w, lbl, sub, kw, val, hint, lblToks, kwToks, allToks, acronym);
+      // Compound token (e.g., "neon-chan" or "self_core"): match only if EVERY sub-part matches cleanly
+      if (ws === 0 && /[-_/.:]/.test(w)) {
+        const parts = w.split(/[-_/.:]+/).filter(Boolean);
+        if (parts.length > 1) {
+          let sum = 0;
+          let allOk = true;
+          for (const p of parts) {
+            const ps = scoreSingleToken(p, lbl, sub, kw, val, hint, lblToks, kwToks, allToks, acronym);
+            if (ps === 0) { allOk = false; break; }
+            sum += ps;
+          }
+          if (allOk) ws = Math.round(sum / parts.length);
+        }
+      }
+      if (ws === 0) return 0;
+      score += ws;
     }
     return score;
   }
