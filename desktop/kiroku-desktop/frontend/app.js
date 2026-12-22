@@ -4147,7 +4147,6 @@
       gUpd.appendChild(makeRow('Check GitHub Releases (`updates.check_enabled`)', 'Background release check cached locally; never blocks MCP calls.', makeToggle(d.updates_check_enabled, (v) => { d.updates_check_enabled = v; })));
       gUpd.appendChild(makeRow('Check Interval (`updates.check_interval_hours`)', 'Minimum hours between remote release checks.', makeStepper(d.updates_check_interval_hours, { min: 1, max: 168, step: 1, unit: 'h' }, (v) => { d.updates_check_interval_hours = v; })));
       gUpd.appendChild(makeRow('Auto-Sync Harness Skills & Plugins (`updates.auto_sync_harnesses`)', 'Refreshes stock SKILL.md, Hermes MemoryProvider, and fenced protocol blocks on daemon start.', makeToggle(d.updates_auto_sync_harnesses, (v) => { d.updates_auto_sync_harnesses = v; })));
-      gUpd.appendChild(makeRow('Release Repository (`updates.repo`)', 'GitHub `owner/repo` slug checked for releases.', makeTextInput(d.updates_repo, 'GBMilady/kiroku', (v) => { d.updates_repo = v; })));
 
       host.append(g1, renderLineageRegistry(d), renderWorkspaceRouting(d), gUpd);
     } else if (state.settingsSection === 'paths') {
@@ -4419,7 +4418,6 @@
       ['[paths] extra_transcript_dirs', orig.paths_extra_transcript_dirs || [], d.paths_extra_transcript_dirs || []],
       ['[updates] check_enabled', orig.updates_check_enabled, d.updates_check_enabled],
       ['[updates] check_interval_hours', orig.updates_check_interval_hours, d.updates_check_interval_hours],
-      ['[updates] repo', orig.updates_repo, d.updates_repo],
       ['[updates] auto_sync_harnesses', orig.updates_auto_sync_harnesses, d.updates_auto_sync_harnesses],
       ['[integrity] key_file', orig.integrity_key_file || null, d.integrity_key_file || null],
       ['[http] enabled', orig.http_enabled, d.http_enabled],
