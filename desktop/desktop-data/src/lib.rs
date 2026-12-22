@@ -3140,6 +3140,7 @@ impl DesktopStore {
     }
 
     /// Wire MCP config & auto-allow rules for a specific harness (or `all`) via `kiroku install-mcp --apply`.
+    /// For `hermes`, uses Kiroku's native Hermes `MemoryProvider` plugin route (`kiroku install-hermes-plugin --apply`).
     pub fn apply_harness_mcp(
         &self,
         harness: &str,
@@ -3174,6 +3175,73 @@ impl DesktopStore {
             anyhow::bail!("invalid agent_id {agent_id:?}");
         }
         let budget_clamped = budget.clamp(2048, 49_152);
+
+        if h_norm == "hermes" {
+            let cfg = self.read_config_redacted().ok();
+            let configured_profiles: Vec<String> = cfg
+                .as_ref()
+                .map(|c| c.paths_hermes_profiles.clone())
+                .unwrap_or_default();
+            let mut details = Vec::new();
+            if !configured_profiles.is_empty() {
+                for prof in &configured_profiles {
+                    let p = prof.trim();
+                    if p.is_empty() || !is_safe_slug(p) {
+                        continue;
+                    }
+                    let out = std::process::Command::new(&bin)
+                        .arg("--data-dir")
+                        .arg(data_dir)
+                        .args([
+                            "install-hermes-plugin",
+                            "--profile",
+                            p,
+                            "--budget",
+                            &budget_clamped.to_string(),
+                            "--apply",
+                        ])
+                        .output()
+                        .with_context(|| format!("failed to launch {}", bin.display()))?;
+                    if !out.status.success() {
+                        anyhow::bail!(
+                            "install-hermes-plugin (--profile {p}) failed: {}",
+                            cli_error_detail(&out)
+                        );
+                    }
+                    details.push(String::from_utf8_lossy(&out.stdout).trim().to_string());
+                }
+                return Ok(CliActionResult {
+                    ok: true,
+                    summary: format!(
+                        "Installed native Hermes MemoryProvider plugin for profile(s): {}",
+                        configured_profiles.join(", ")
+                    ),
+                    detail: Some(details.join("\n")),
+                });
+            }
+            let out = std::process::Command::new(&bin)
+                .arg("--data-dir")
+                .arg(data_dir)
+                .args([
+                    "install-hermes-plugin",
+                    "--all-profiles",
+                    "--budget",
+                    &budget_clamped.to_string(),
+                    "--apply",
+                ])
+                .output()
+                .with_context(|| format!("failed to launch {}", bin.display()))?;
+            if !out.status.success() {
+                anyhow::bail!("install-hermes-plugin failed: {}", cli_error_detail(&out));
+            }
+            let detail = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return Ok(CliActionResult {
+                ok: true,
+                summary: "Installed native Hermes MemoryProvider plugin".to_string(),
+                detail: (!detail.is_empty()).then_some(detail),
+            });
+        }
+
         let out = std::process::Command::new(&bin)
             .arg("--data-dir")
             .arg(data_dir)
@@ -4952,16 +5020,56 @@ fn is_kiroku_mcp_wired(slug: &str, cfg_path: &Path) -> bool {
             }
             false
         }
-        "hermes" => raw.lines().any(|l| {
-            let t = l.trim();
-            t.starts_with("kiroku:")
-                || t == "memory_provider: kiroku"
-                || t == "provider: kiroku"
-                || t.contains("kiroku")
-                    && (t.contains("memory_provider") || t.contains("mcp_servers"))
-        }),
+        "hermes" => {
+            // Native Hermes MemoryProvider plugin route: check root & named profiles for
+            // `plugins/kiroku/plugin.yaml`, `kiroku/config.json`, or `memory.provider: kiroku`.
+            if let Some(hermes_root) = cfg_path.parent() {
+                if has_hermes_kiroku_plugin(hermes_root) {
+                    return true;
+                }
+                let profiles_dir = hermes_root.join("profiles");
+                if let Ok(entries) = std::fs::read_dir(&profiles_dir) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.is_dir() && has_hermes_kiroku_plugin(&p) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            hermes_yaml_has_kiroku(&raw)
+        }
         _ => false,
     }
+}
+
+fn has_hermes_kiroku_plugin(profile_dir: &Path) -> bool {
+    if profile_dir
+        .join("plugins")
+        .join("kiroku")
+        .join("plugin.yaml")
+        .is_file()
+        || profile_dir.join("kiroku").join("config.json").is_file()
+    {
+        return true;
+    }
+    if let Ok(raw) = std::fs::read_to_string(profile_dir.join("config.yaml")) {
+        return hermes_yaml_has_kiroku(&raw);
+    }
+    false
+}
+
+fn hermes_yaml_has_kiroku(raw: &str) -> bool {
+    raw.lines().any(|l| {
+        let t = l.trim();
+        t.starts_with("kiroku:")
+            || t == "memory_provider: kiroku"
+            || t == "provider: kiroku"
+            || t == "provider: \"kiroku\""
+            || t == "provider: 'kiroku'"
+            || (t.contains("kiroku")
+                && (t.contains("memory_provider") || t.contains("mcp_servers")))
+    })
 }
 
 #[cfg(unix)]
@@ -5751,6 +5859,21 @@ harness = "agy"
         )
         .unwrap();
         assert!(is_kiroku_mcp_wired("claude", &wired));
+
+        // Native Hermes MemoryProvider plugin detection checks named profile plugins too
+        let hermes_root = dir.join(".hermes");
+        let leona_plugin = hermes_root
+            .join("profiles")
+            .join("leona")
+            .join("plugins")
+            .join("kiroku");
+        std::fs::create_dir_all(&leona_plugin).unwrap();
+        std::fs::write(hermes_root.join("config.yaml"), "model: default\n").unwrap();
+        std::fs::write(leona_plugin.join("plugin.yaml"), "name: kiroku\n").unwrap();
+        assert!(is_kiroku_mcp_wired(
+            "hermes",
+            &hermes_root.join("config.yaml")
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

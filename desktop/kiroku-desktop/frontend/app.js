@@ -204,6 +204,8 @@
       backfillTarget: '',
       backfillEmbed: false,
       expandedPrompt: null,
+      remapModel: null,
+      showAllModels: false,
       initDraft: null,
     },
     lineageCreatorOpen: false,
@@ -2874,9 +2876,14 @@
             el('span', 'mono-dim', h.detected ? 'detected' : 'not found')
           );
           const right = el('div', 'drive-row-actions');
-          right.appendChild(el('span', h.mcp_wired ? 'wired-pill' : 'pin-pill', h.mcp_wired ? 'WIRED ✓' : 'NOT WIRED'));
+          const isHermes = h.slug === 'hermes';
+          right.appendChild(el('span', h.mcp_wired ? 'wired-pill' : 'pin-pill',
+            h.mcp_wired ? (isHermes ? 'PLUGIN ✓' : 'WIRED ✓') : 'NOT WIRED'));
           if (APPLY_HARNESSES.has(h.slug)) {
-            const btn = el('button', 'mini-btn', h.mcp_wired ? 'RE-APPLY' : 'APPLY MCP');
+            const btnLabel = isHermes
+              ? (h.mcp_wired ? 'SYNC PLUGIN' : 'INSTALL PLUGIN')
+              : (h.mcp_wired ? 'RE-APPLY' : 'APPLY MCP');
+            const btn = el('button', 'mini-btn', btnLabel);
             btn.type = 'button';
             btn.disabled = Boolean(s.busy) || !st.kiroku_bin;
             btn.addEventListener('click', () => applySelectedHarnessMcp(h.slug));
@@ -2911,38 +2918,116 @@
 
       if (s.discover) {
         const disc = s.discover;
+        const HARNESS_ICON_MAP = {
+          antigravity: 'agy',
+          t3_statev2: 'agy',
+          claude_code: 'claude',
+          codex: 'codex',
+          hermes: 'hermes',
+          opencode: 'opencode',
+          grok: 'grok',
+          cursor: 'cursor',
+          pi_omp: 'omp',
+        };
         const chips = el('div', 'chip-row');
         chips.appendChild(el('span', 'wired-pill', `${fmtNum(disc.total_turns)} TOTAL TURNS`));
-        disc.harnesses.forEach(([h, n]) => chips.appendChild(el('span', 'tag-chip', `${h}: ${fmtNum(n)}`)));
+        disc.harnesses.forEach(([h, n]) => {
+          const chip = el('span', 'tag-chip harness-turn-chip');
+          const iconSlug = HARNESS_ICON_MAP[h];
+          if (iconSlug) chip.appendChild(makeAgentAvatar(iconSlug, { size: 15, harness: iconSlug }));
+          chip.appendChild(el('span', '', `${h.replace(/_/g, ' ')}: ${fmtNum(n)}`));
+          chips.appendChild(chip);
+        });
         gScan.appendChild(chips);
+
+        if (disc.by_agent && disc.by_agent.length) {
+          const lbar = el('div', 'chip-row');
+          disc.by_agent.forEach(([ag, n]) => {
+            const c = colorFor(ag);
+            const chip = el('span', 'tag-chip lineage-turn-chip');
+            chip.style.borderColor = c;
+            const lbl = el('span', 'mono-strong', ag.toUpperCase());
+            lbl.style.color = c;
+            chip.append(makeAgentAvatar(ag, { size: 16 }), lbl, el('span', 'mono-dim', fmtNum(n)));
+            lbar.appendChild(chip);
+          });
+          gScan.appendChild(lbar);
+        }
 
         if (disc.models_discovered.length) {
           const mlist = el('div', 'model-map-list');
-          disc.models_discovered.slice(0, 16).forEach((m) => {
+          const shownModels = s.showAllModels ? disc.models_discovered : disc.models_discovered.slice(0, 12);
+          shownModels.forEach((m) => {
+            const linColor = colorFor(m.resolved_lineage);
             const row = el('div', 'model-map-row' + (m.is_fallback ? ' fallback' : ''));
+            row.style.borderLeft = `3px solid ${m.is_fallback ? 'var(--orange)' : linColor}`;
+
             const left = el('div', 'model-map-left');
+            const wsList = (m.workspaces || []).filter((w) => w && !/^unknown$/i.test(w)).slice(0, 3);
+            const subText = `${fmtNum(m.turns)} turns · ${m.sessions} sess${wsList.length ? ` · ${wsList.join(', ')}` : ''}`;
             left.append(
               el('span', 'mono-strong', m.model_name || '(unknown model)'),
-              el('span', 'mono-dim', `${fmtNum(m.turns)} turns · ${m.sessions} sess`)
+              el('span', 'mono-dim', subText)
             );
+
             const right = el('div', 'drive-row-actions');
-            const arrow = el('span', 'mono-dim', '→');
-            const badge = el('span', m.is_fallback ? 'embed-tag warn' : 'embed-tag rec',
-              m.is_fallback ? `FALLBACK (${m.resolved_lineage})` : m.resolved_lineage.toUpperCase());
-            right.append(arrow, badge);
-            if (m.is_fallback && m.model_name) {
-              const inp = el('input', 'tact-input map-mini-inp');
-              inp.placeholder = 'lineage…';
-              const btnMap = el('button', 'mini-btn', 'MAP');
-              btnMap.type = 'button';
-              btnMap.disabled = Boolean(s.busy);
-              btnMap.addEventListener('click', () => quickMapModelAlias(m.model_name, inp.value));
-              right.append(inp, btnMap);
+            const linChip = el('span', 'lineage-target-pill');
+            linChip.style.borderColor = linColor;
+            const linName = el('span', 'mono-strong', (m.resolved_lineage || 'default').toUpperCase());
+            linName.style.color = linColor;
+            linChip.append(makeAgentAvatar(m.resolved_lineage, { size: 18 }), linName);
+            right.append(el('span', 'mono-dim', '→'), linChip);
+            if (m.is_fallback) right.appendChild(el('span', 'embed-tag warn', 'FALLBACK'));
+
+            const isEditing = s.remapModel === m.model_name;
+            if (m.model_name) {
+              const btnToggle = el('button', 'mini-btn' + (m.is_fallback ? ' accent' : ''), isEditing ? 'CANCEL' : 'REMAP');
+              btnToggle.type = 'button';
+              btnToggle.disabled = Boolean(s.busy);
+              btnToggle.addEventListener('click', () => {
+                s.remapModel = isEditing ? null : m.model_name;
+                renderSetupWizard();
+              });
+              right.appendChild(btnToggle);
             }
             row.append(left, right);
+
+            if (isEditing && m.model_name) {
+              const editor = el('div', 'model-remap-bar');
+              const existingOpts = defaultLineageOptions(m.resolved_lineage);
+              let picked = m.resolved_lineage || 'neon';
+              const sel = makeSelect(existingOpts, picked, (v) => { picked = v; customInp.value = ''; }, { searchable: true });
+              const customInp = el('input', 'tact-input map-mini-inp');
+              customInp.placeholder = 'or new lineage…';
+              const btnSave = el('button', 'mini-btn accent', 'SAVE ALIAS');
+              btnSave.type = 'button';
+              btnSave.disabled = Boolean(s.busy);
+              const commit = () => {
+                const tgt = (customInp.value.trim() || picked || '').trim();
+                if (!tgt) return;
+                s.remapModel = null;
+                quickMapModelAlias(m.model_name, tgt);
+              };
+              btnSave.addEventListener('click', commit);
+              customInp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); commit(); } });
+              editor.append(el('span', 'meta-k', 'ROUTE TO'), sel, customInp, btnSave);
+              row.appendChild(editor);
+            }
+
             mlist.appendChild(row);
           });
           gScan.appendChild(mlist);
+          if (disc.models_discovered.length > 12) {
+            const btnMore = el('button', 'mini-btn', s.showAllModels
+              ? 'SHOW TOP 12 MODELS'
+              : `SHOW ALL ${disc.models_discovered.length} DISCOVERED MODELS`);
+            btnMore.type = 'button';
+            btnMore.addEventListener('click', () => {
+              s.showAllModels = !s.showAllModels;
+              renderSetupWizard();
+            });
+            gScan.appendChild(btnMore);
+          }
         }
       } else {
         gScan.appendChild(el('div', 'mono-dim', 'Run a read-only scan across Antigravity, Claude Code, Codex, OpenCode, Grok, Hermes, Cursor, T3 & OMP to verify model → lineage routing before extracting.'));
@@ -2975,9 +3060,17 @@
         makeToggle(s.backfillEmbed, (v) => { s.backfillEmbed = v; })
       ));
 
-      const prompts = (s.backfillResult && s.backfillResult.prompts) || st.existing_prompts || [];
+      const freshRun = Boolean(s.backfillResult && s.backfillResult.prompts);
+      const prompts = freshRun ? s.backfillResult.prompts : (st.existing_prompts || []);
       const gPrompts = el('div', 'cfg-group');
-      gPrompts.appendChild(makeGroupTitle(`STEP 3 · HAND EACH LINEAGE ITS SELF-AUTHORING BRIEF (${prompts.length})`));
+      gPrompts.appendChild(makeGroupTitle(
+        freshRun
+          ? `STEP 3 · GENERATED SELF-AUTHORING BRIEFS (${prompts.length})`
+          : `STEP 3 · SAVED BRIEFS ON DISK (${prompts.length})`
+      ));
+      if (!freshRun && prompts.length) {
+        gPrompts.appendChild(el('div', 'mono-dim', 'Previously generated briefs found on disk. Click EXTRACT & GENERATE BRIEFS below to generate fresh briefs for all discovered lineages.'));
+      }
       if (!prompts.length) {
         const em = el('div', 'mono-dim');
         appendInlineMd(em, 'Click EXTRACT & GENERATE BRIEFS below to create per-lineage digests and prompts under `<data_dir>/extracted/backfill_prompts/`.');
@@ -3515,7 +3608,7 @@
       const top = el('div', 'hero-card-row');
       const badges = el('div'); badges.style.display = 'flex'; badges.style.gap = '5px';
       badges.appendChild(h.mcp_wired
-        ? el('span', 'wired-pill', 'WIRED ✓')
+        ? el('span', 'wired-pill', h.slug === 'hermes' ? 'PLUGIN ✓' : 'WIRED ✓')
         : el('span', h.detected ? 'inv-pill-sm muted' : 'mono-dim', h.detected ? 'NOT WIRED' : 'ABSENT'));
       const nameWrap = el('span', 'harness-ident');
       nameWrap.append(makeHarnessBadge(h.slug, 20), el('span', 'mono-strong', h.name));
@@ -3540,10 +3633,18 @@
     const q = JSON.stringify;
     if (h.slug === 'hermes') {
       const ident = agentIdentityFor(agent);
+      const prof = (ident && ident.profile)
+        || (state.configOriginal && state.configOriginal.paths_hermes_profiles && state.configOriginal.paths_hermes_profiles[0])
+        || 'default';
       return {
-        command: `${base} --profile ${(ident && ident.profile) || 'default'} --budget ${budget} --apply`,
-        config: ['mcp_servers:', '  kiroku:', '    command: "kiroku"', '    args:', '      - "mcp"', '    env:',
-          ...Object.entries(env).map(([k, v]) => `      ${k}: ${q(v)}`)].join('\n'),
+        command: `kiroku install-hermes-plugin --profile ${prof} --budget ${budget} --apply`,
+        note: 'native Hermes MemoryProvider plugin route (select "Kiroku (記録)" in Hermes Memory settings)',
+        config: [
+          `# Native plugin installed to ~/.hermes/profiles/${prof}/plugins/kiroku/`,
+          `# Profile config seeded at ~/.hermes/profiles/${prof}/kiroku/config.json`,
+          'memory:',
+          '  provider: kiroku',
+        ].join('\n'),
       };
     }
     if (h.slug === 'codex' || h.slug === 'grok') {
@@ -3584,7 +3685,10 @@
     if (applyBtn) {
       const canApply = APPLY_HARNESSES.has(h.slug);
       applyBtn.disabled = !canApply;
-      applyBtn.title = canApply ? `Run kiroku install-mcp --harness ${h.slug} --apply` : `${h.name} requires pasting the generated config snippet`;
+      applyBtn.textContent = h.slug === 'hermes' ? (h.mcp_wired ? 'SYNC PLUGIN' : 'INSTALL PLUGIN') : 'APPLY MCP';
+      applyBtn.title = h.slug === 'hermes'
+        ? 'Run kiroku install-hermes-plugin --apply'
+        : canApply ? `Run kiroku install-mcp --harness ${h.slug} --apply` : `${h.name} requires pasting the generated config snippet`;
     }
   }
 
