@@ -2,6 +2,11 @@
 name = "kiroku-desktop"
 version = "1.5.0"
 edition = "2024"
+default-run = "kiroku-chronicle"
+
+[[bin]]
+name = "kiroku-chronicle"
+path = "src/main.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -12,4 +17,4 @@ kiroku-desktop-data = { path = "../desktop-data" }
 rfd = "0.15"
 serde = { workspace = true }
 serde_json = { workspace = true }
-tauri = { version = "2", features = ["tray-icon"] }
+tauri = { version = "2", features = ["tray-icon", "image-png"] }

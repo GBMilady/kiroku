@@ -246,6 +246,16 @@
     embedderAdvOpen: false,
     settingsSection: 'general',
     theme: 'dark',
+    themePref: 'system', // 'system' | 'dark' | 'light'
+    osAppTheme: 'dark',
+    osTrayTheme: 'dark',
+    trayStyle: 'monochrome', // 'monochrome' | 'colored'
+    trayMode: 'system', // 'system' | 'dark' | 'light'
+    platform: 'macos',
+    autostart: null,
+    autostartBusy: { app: false, daemon: false },
+    previewBadge: null, // dev-only preview: null | 'update' | 'alert'
+    lastBadgeKey: '',
     time: 0,
     t0: performance.now(),
   };
@@ -1892,6 +1902,7 @@
       if (state.view === 'dreaming') renderDreaming();
       if (state.view === 'settings') { renderSettingsPanel(); renderSettingsDiff(); }
       await Promise.all(jobs);
+      syncSystemBadge();
     } catch (err) {
       if (state.overview) {
         reportFault('REFRESH FAILED')(err);
@@ -3399,6 +3410,7 @@
     try {
       const res = await invoke('run_chain_verify', { skipRaw });
       state.verifyResult = res;
+      syncSystemBadge();
       if (state.view === 'ops') renderOps();
       if (!res.ok) {
         openReportModal({
@@ -6853,13 +6865,124 @@
         makeTagAutocomplete(d.user_aliases || [], ['user'], 'Add user alias…', (next) => { d.user_aliases = next; })
       ));
 
+      const gSys = el('div', 'cfg-group');
+      gSys.appendChild(makeGroupTitle('APPEARANCE, MENU BAR & LOGIN STARTUP'));
+
+      const makeSegPick = (options, activeVal, onSelect) => {
+        const box = el('div', 'seg-pick');
+        box.setAttribute('role', 'group');
+        options.forEach(([val, lbl]) => {
+          const btn = el('button', 'seg-pick-btn' + (activeVal === val ? ' active' : ''), lbl);
+          btn.type = 'button';
+          btn.setAttribute('aria-pressed', String(activeVal === val));
+          btn.addEventListener('click', () => onSelect(val));
+          box.appendChild(btn);
+        });
+        return box;
+      };
+
+      const themeCtrl = el('div', 'sys-ctrl-wrap');
+      themeCtrl.appendChild(makeSegPick(
+        [['system', 'SYSTEM'], ['dark', 'DARK'], ['light', 'LIGHT']],
+        state.themePref,
+        (mode) => setThemePreference(mode)
+      ));
+      if (state.themePref === 'system') {
+        themeCtrl.appendChild(el('span', 'sys-os-pill', `OS · ${state.osAppTheme.toUpperCase()}`));
+      }
+      gSys.appendChild(makeRow(
+        'UI Theme Mode',
+        'Sync automatically with OS appearance or lock to Gunmetal Dark / Archival Paper Light.',
+        themeCtrl
+      ));
+
+      const trayBarDark = state.trayMode === 'dark' || (state.trayMode === 'system' && state.osTrayTheme === 'dark');
+      const trayBracketColor = state.trayStyle === 'colored'
+        ? (trayBarDark ? '#22d3ee' : '#0284c7')
+        : (trayBarDark ? '#f8fafc' : '#0f172a');
+      const trayGlyphColor = trayBarDark ? '#f8fafc' : '#0f172a';
+      const activeBadge = computeSystemBadge().kind;
+      const trayPreview = el('span', `tray-preview-strip ${trayBarDark ? 'dark-bar' : 'light-bar'}`);
+      trayPreview.title = `${state.trayStyle} · ${state.trayMode}${state.trayMode === 'system' ? ` (OS ${state.osTrayTheme})` : ''}`;
+      const pSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      pSvg.setAttribute('viewBox', '0 0 24 24');
+      pSvg.setAttribute('width', '18');
+      pSvg.setAttribute('height', '18');
+      const addPath = (dAttr, fill) => {
+        const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+        p.setAttribute('d', dAttr);
+        p.setAttribute('fill', fill);
+        pSvg.appendChild(p);
+      };
+      addPath('M2 2h6v2H4v4H2V2zm14 0h6v6h-2V4h-4V2zM2 16h2v4h4v2H2v-6zm18 0h2v6h-6v-2h4v-4z', trayBracketColor);
+      const tNode = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+      tNode.setAttribute('x', '12');
+      tNode.setAttribute('y', '16.5');
+      tNode.setAttribute('text-anchor', 'middle');
+      tNode.setAttribute('font-size', '12.5');
+      tNode.setAttribute('font-weight', '800');
+      tNode.setAttribute('fill', trayGlyphColor);
+      tNode.textContent = '記';
+      pSvg.appendChild(tNode);
+      if (activeBadge !== 'none') {
+        const dot = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+        dot.setAttribute('cx', '19.5');
+        dot.setAttribute('cy', '4.5');
+        dot.setAttribute('r', '3.3');
+        dot.setAttribute('fill', activeBadge === 'alert' ? '#f97316' : (trayBarDark ? '#22d3ee' : '#0284c7'));
+        dot.setAttribute('stroke', trayBarDark ? '#141923' : '#e8ecf2');
+        dot.setAttribute('stroke-width', '1.4');
+        pSvg.appendChild(dot);
+      }
+      trayPreview.appendChild(pSvg);
+
+      const trayCtrl = el('div', 'sys-ctrl-wrap');
+      trayCtrl.append(
+        trayPreview,
+        makeSegPick(
+          [['monochrome', 'MONOCHROME'], ['colored', 'COLORED']],
+          state.trayStyle,
+          (style) => setTrayAppearance(style, state.trayMode)
+        ),
+        makeSegPick(
+          [['system', 'SYSTEM'], ['dark', 'DARK'], ['light', 'LIGHT']],
+          state.trayMode,
+          (mode) => setTrayAppearance(state.trayStyle, mode)
+        )
+      );
+      const barName = state.platform === 'macos' ? 'Menu Bar' : 'System Tray';
+      gSys.appendChild(makeRow(
+        `${barName} Icon`,
+        'Style (monochrome / colored) & contrast target (system / dark bar / light bar); shows status & update dot.',
+        trayCtrl
+      ));
+
+      const as = state.autostart;
+      const appSwitch = makeToggle(Boolean(as && as.app_enabled), (v) => toggleAutostart('app', v));
+      if (state.autostartBusy.app) appSwitch.disabled = true;
+      gSys.appendChild(makeRow(
+        'Automatically Launch Kiroku Chronicle',
+        as ? `${as.app_mechanism} · starts desktop companion on OS login.` : 'Starts Kiroku Chronicle automatically when you sign in.',
+        appSwitch
+      ));
+
+      const daemonSwitch = makeToggle(Boolean(as && as.daemon_enabled), (v) => toggleAutostart('daemon', v));
+      if (state.autostartBusy.daemon) daemonSwitch.disabled = true;
+      gSys.appendChild(makeRow(
+        'Automatically Launch Kiroku Daemon',
+        as
+          ? `${as.daemon_mechanism} · keeps background watcher, sleep & live socket running on OS login.`
+          : 'Starts the Kiroku background server automatically on OS login.',
+        daemonSwitch
+      ));
+
       const gUpd = el('div', 'cfg-group');
       gUpd.appendChild(makeGroupTitle('UPDATES & HARNESS SYNC (`[updates]`)'));
       gUpd.appendChild(makeRow('Check GitHub Releases (`updates.check_enabled`)', 'Background release check cached locally; never blocks MCP calls.', makeToggle(d.updates_check_enabled, (v) => { d.updates_check_enabled = v; })));
       gUpd.appendChild(makeRow('Check Interval (`updates.check_interval_hours`)', 'Minimum hours between remote release checks.', makeStepper(d.updates_check_interval_hours, { min: 1, max: 168, step: 1, unit: 'h' }, (v) => { d.updates_check_interval_hours = v; })));
       gUpd.appendChild(makeRow('Auto-Sync Harness Skills & Plugins (`updates.auto_sync_harnesses`)', 'Refreshes stock SKILL.md, Hermes MemoryProvider, and fenced protocol blocks on daemon start.', makeToggle(d.updates_auto_sync_harnesses, (v) => { d.updates_auto_sync_harnesses = v; })));
 
-      host.append(g1, gUpd);
+      host.append(gSys, g1, gUpd);
     } else if (state.settingsSection === 'lineages') {
       host.append(renderLineageRegistry(d), renderWorkspaceRouting(d));
     } else if (state.settingsSection === 'keybinds') {
@@ -7921,28 +8044,64 @@
       });
     }
 
-    // Direct Theme shortcuts: "light", "dark", "paper", "gunmetal"
-    if (/^(?:theme\s+)?(light|paper)$/.test(low) && state.theme !== 'light') {
+    // Direct Theme shortcuts: "system", "light", "dark", "paper", "gunmetal"
+    if (/^(?:theme\s+)?(system|auto)$/.test(low) && state.themePref !== 'system') {
       out.push({
         group: 'DIRECT DIAL',
-        label: 'Switch Theme → Archival Paper Light',
+        label: 'Switch UI Theme → System Sync',
+        sub: `Appearance · Follow OS (${state.osAppTheme.toUpperCase()})`,
+        val: 'SYSTEM',
+        valTone: 'accent',
+        hint: 'THEME',
+        priority: 175,
+        run: () => setThemePreference('system'),
+      });
+    } else if (/^(?:theme\s+)?(light|paper)$/.test(low) && state.themePref !== 'light') {
+      out.push({
+        group: 'DIRECT DIAL',
+        label: 'Switch UI Theme → Archival Paper Light',
         sub: 'Appearance · Light Mode',
         val: 'LIGHT',
         valTone: 'accent',
         hint: 'THEME',
         priority: 175,
-        run: () => applyTheme('light'),
+        run: () => setThemePreference('light'),
       });
-    } else if (/^(?:theme\s+)?(dark|gunmetal)$/.test(low) && state.theme !== 'dark') {
+    } else if (/^(?:theme\s+)?(dark|gunmetal)$/.test(low) && state.themePref !== 'dark') {
       out.push({
         group: 'DIRECT DIAL',
-        label: 'Switch Theme → Gunmetal Dark',
+        label: 'Switch UI Theme → Gunmetal Dark',
         sub: 'Appearance · Dark Mode',
         val: 'DARK',
         valTone: 'accent',
         hint: 'THEME',
         priority: 175,
-        run: () => applyTheme('dark'),
+        run: () => setThemePreference('dark'),
+      });
+    }
+
+    // Direct Menu Bar / Tray icon shortcuts: "tray mono", "tray color"
+    if (/^(?:tray|menubar|menu bar)\s+(mono|monochrome)$/.test(low)) {
+      out.push({
+        group: 'DIRECT DIAL',
+        label: 'Set Menu Bar / Tray Icon → Monochrome',
+        sub: `Appearance · Tone: ${state.trayMode.toUpperCase()}`,
+        val: 'MONO',
+        valTone: 'accent',
+        hint: 'TRAY',
+        priority: 172,
+        run: () => setTrayAppearance('monochrome', state.trayMode),
+      });
+    } else if (/^(?:tray|menubar|menu bar)\s+(color|colored)$/.test(low)) {
+      out.push({
+        group: 'DIRECT DIAL',
+        label: 'Set Menu Bar / Tray Icon → Colored',
+        sub: `Appearance · Tone: ${state.trayMode.toUpperCase()}`,
+        val: 'COLOR',
+        valTone: 'accent',
+        hint: 'TRAY',
+        priority: 172,
+        run: () => setTrayAppearance('colored', state.trayMode),
       });
     }
 
@@ -8026,6 +8185,45 @@
     const onOff = (b) => (b ? 'ON' : 'OFF');
     const onTone = (b) => (b ? 'on' : '');
     const items = [
+      {
+        group: 'SETTINGS',
+        label: 'UI Theme Mode (System / Dark / Light)',
+        sub: 'General · Appearance & OS Sync',
+        val: state.themePref.toUpperCase(),
+        valTone: state.themePref === 'system' ? 'accent' : '',
+        keywords: 'theme dark light system sync auto appearance paper gunmetal os',
+        hint: 'DIAL',
+        run: () => jumpToSetting('general', 'UI Theme Mode'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Menu Bar / System Tray Icon Style & Tone',
+        sub: 'General · Monochrome / Colored · System / Dark / Light',
+        val: `${state.trayStyle === 'colored' ? 'COLOR' : 'MONO'} · ${state.trayMode.toUpperCase()}`,
+        keywords: 'menubar menu bar tray icon monochrome colored light dark system badge dot dock',
+        hint: 'DIAL',
+        run: () => jumpToSetting('general', 'Icon'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Automatically Launch Kiroku Chronicle at Login',
+        sub: 'General · OS Login Startup (LaunchAgent / Run / XDG)',
+        val: state.autostart ? onOff(state.autostart.app_enabled) : '',
+        valTone: state.autostart ? onTone(state.autostart.app_enabled) : '',
+        keywords: 'autostart launch login boot startup app desktop chronicle',
+        hint: 'OS',
+        run: () => jumpToSetting('general', 'Automatically Launch Kiroku Chronicle'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Automatically Launch Kiroku Daemon at Login',
+        sub: 'General · Background Server Login Service (launchd / Run / systemd)',
+        val: state.autostart ? onOff(state.autostart.daemon_enabled) : '',
+        valTone: state.autostart ? onTone(state.autostart.daemon_enabled) : '',
+        keywords: 'autostart launch login boot startup daemon server service launchd systemd',
+        hint: 'OS',
+        run: () => jumpToSetting('general', 'Automatically Launch Kiroku Daemon'),
+      },
       {
         group: 'SETTINGS',
         label: 'Default Fallback Lineage',
@@ -8419,7 +8617,7 @@
       }] : []),
       { group: 'ACTIONS', label: 'Check for App Updates', sub: 'Compare running build against GitHub Releases', keywords: 'update upgrade version release changelog', hint: 'UPDATE', run: () => checkAppUpdateAndOpen(true) },
       { group: 'ACTIONS', label: 'Run Post-Update Verification', sub: 'Daemon restart, doctor, verify & harness sync', keywords: 'post update reconcile upgrade verify', hint: 'UPDATE', run: () => openPostUpdateModal(true) },
-      { group: 'ACTIONS', label: `Switch to ${state.theme === 'dark' ? 'Archival Paper Light' : 'Gunmetal Dark'} Theme`, sub: 'Appearance · Dark / Light mode toggle', val: state.theme.toUpperCase(), keywords: 'theme dark light paper gunmetal appearance color', hint: 'THEME', run: toggleTheme },
+      { group: 'ACTIONS', label: `Cycle UI Theme (${state.themePref.toUpperCase()})`, sub: 'Appearance · System Sync / Gunmetal Dark / Archival Paper Light', val: state.themePref.toUpperCase(), keywords: 'theme dark light system sync paper gunmetal appearance color', hint: 'THEME', run: toggleTheme },
       { group: 'ACTIONS', label: `Graph: Switch to ${state.graph3dMode ? '2D' : '3D'}`, sub: '02 Graph · Toggle 2D focus vs 3D orbital view', val: state.graph3dMode ? '3D' : '2D', keywords: 'graph 2d 3d dimension nebula orbit', hint: 'GRAPH', run: () => { switchView('graph'); state._setGraphDim(!state.graph3dMode); } },
       { group: 'ACTIONS', label: 'Graph: Toggle Evidence Layer', sub: '02 Graph · Show/hide Schema v4 evidence genealogy edges', keywords: 'evidence rigor genealogy contradictions supersedes', hint: 'GRAPH', run: () => { switchView('graph'); $('btn-evidence-mode').click(); } },
       { group: 'ACTIONS', label: 'Refresh Snapshot', sub: 'Reload database, config & daemon telemetry', keywords: 'reload refresh sync', hint: 'DATA', run: refreshAll },
@@ -8466,6 +8664,21 @@
         run: () => {
           state.previewIndexing = !state.previewIndexing;
           renderIndexProgress();
+        },
+      });
+      items.push({
+        group: 'DEV TOOLS',
+        label: `Preview Menu Bar & Dock Dot (${state.previewBadge ? state.previewBadge.toUpperCase() : 'OFF'})`,
+        sub: 'Dev-only · Cycle Update (cyan) / Alert (amber) / Off notification dot',
+        val: state.previewBadge ? state.previewBadge.toUpperCase() : 'OFF',
+        valTone: state.previewBadge ? 'accent' : '',
+        keywords: 'dev preview badge dot notification dock menubar tray update alert',
+        hint: 'DEV',
+        run: () => {
+          state.previewBadge = state.previewBadge === null ? 'update' : state.previewBadge === 'update' ? 'alert' : null;
+          syncSystemBadge(true);
+          if (state.view === 'settings' && state.settingsSection === 'general') renderSettingsPanel();
+          showToast(`Notification dot preview: ${state.previewBadge || 'live'}`);
         },
       });
     }
@@ -8628,6 +8841,14 @@
     dir: ['paths'],
     directory: ['paths'],
     install: ['paths', 'harness'],
+    menubar: ['tray', 'icon'],
+    tray: ['icon', 'menubar'],
+    dock: ['badge', 'dot'],
+    badge: ['dot', 'icon'],
+    autostart: ['launch', 'login'],
+    login: ['launch', 'autostart'],
+    startup: ['launch', 'autostart'],
+    boot: ['launch', 'budget'],
     server: ['daemon', 'http'],
     service: ['daemon'],
     socket: ['daemon'],
@@ -9304,18 +9525,44 @@
     if (card) flashNode(card);
   }
 
-  function applyTheme(theme) {
-    state.theme = theme;
-    document.documentElement.setAttribute('data-theme', theme);
-    try { invoke('set_window_theme', { theme }).catch(() => {}); } catch (_) { /* browser / headless */ }
+  function resolveEffectiveTheme(pref) {
+    if (pref === 'dark' || pref === 'light') return pref;
+    if (state.osAppTheme === 'light' || state.osAppTheme === 'dark') return state.osAppTheme;
+    return (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) ? 'light' : 'dark';
   }
 
-  // Lineage colours are baked into nodes, so every loaded surface is redrawn from state,
-  // including hidden ones; otherwise they keep the old palette when reopened.
-  function toggleTheme() {
-    closeActiveDropdown();
-    applyTheme(state.theme === 'dark' ? 'light' : 'dark');
-    try { localStorage.setItem('kiroku.theme', state.theme); } catch (_) { /* storage disabled */ }
+  function syncThemeButtonIcon() {
+    const btn = $('btn-theme');
+    const svg = $('icon-theme-svg');
+    if (!btn || !svg) return;
+    const pref = state.themePref;
+    const modeLabel = pref === 'system'
+      ? `System Sync (${state.theme === 'dark' ? 'Dark' : 'Light'})`
+      : pref === 'light' ? 'Archival Paper Light' : 'Gunmetal Dark';
+    btn.title = `Theme: ${modeLabel} — click to cycle`;
+    btn.setAttribute('aria-label', `Theme: ${modeLabel}`);
+    clear(svg);
+    const ns = 'http://www.w3.org/2000/svg';
+    const add = (tag, attrs) => {
+      const node = document.createElementNS(ns, tag);
+      Object.entries(attrs).forEach(([k, v]) => node.setAttribute(k, String(v)));
+      svg.appendChild(node);
+    };
+    if (pref === 'system') {
+      add('circle', { cx: 12, cy: 12, r: 9 });
+      add('path', { d: 'M12 3a9 9 0 0 0 0 18z', fill: 'currentColor', stroke: 'none' });
+    } else if (pref === 'light') {
+      add('path', { d: 'M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z' });
+    } else {
+      add('circle', { cx: 12, cy: 12, r: 5 });
+      [
+        [12, 2, 12, 4], [12, 20, 12, 22], [4.22, 4.22, 5.64, 5.64], [18.36, 18.36, 19.78, 19.78],
+        [2, 12, 4, 12], [20, 12, 22, 12], [4.22, 19.78, 5.64, 18.36], [18.36, 5.64, 19.78, 4.22],
+      ].forEach(([x1, y1, x2, y2]) => add('line', { x1, y1, x2, y2 }));
+    }
+  }
+
+  function redrawThemedSurfaces() {
     if (!state.overview) return;
     mountWizardControls();
     mountStatusFilterSelect();
@@ -9337,6 +9584,121 @@
     renderOps();
     if (state.view === 'dreaming') renderDreaming();
     if (state.view === 'settings') renderSettingsPanel();
+  }
+
+  function applyTheme(theme) {
+    const resolved = theme === 'light' ? 'light' : 'dark';
+    const changed = state.theme !== resolved;
+    state.theme = resolved;
+    document.documentElement.setAttribute('data-theme', resolved);
+    syncThemeButtonIcon();
+    return changed;
+  }
+
+  function setThemePreference(pref, { persist = true } = {}) {
+    const norm = (pref === 'dark' || pref === 'light' || pref === 'system') ? pref : 'system';
+    state.themePref = norm;
+    try { localStorage.setItem('kiroku.theme', norm); } catch (_) { /* storage disabled */ }
+    const changed = applyTheme(resolveEffectiveTheme(norm));
+    if (persist) {
+      try {
+        invoke('set_appearance_prefs', {
+          uiTheme: norm,
+          trayStyle: state.trayStyle,
+          trayMode: state.trayMode,
+        }).then((snap) => {
+          if (snap) {
+            state.osAppTheme = snap.os_app_theme || state.osAppTheme;
+            state.osTrayTheme = snap.os_tray_theme || state.osTrayTheme;
+            if (state.themePref === 'system' && applyTheme(resolveEffectiveTheme('system'))) {
+              redrawThemedSurfaces();
+            }
+          }
+        }).catch(() => {
+          try { invoke('set_window_theme', { theme: norm }).catch(() => {}); } catch (_) { /* ignore */ }
+        });
+      } catch (_) { /* browser / headless */ }
+    }
+    if (changed) redrawThemedSurfaces();
+    else if (state.view === 'settings' && state.settingsSection === 'general') renderSettingsPanel();
+  }
+
+  function setTrayAppearance(style, mode) {
+    state.trayStyle = style === 'colored' ? 'colored' : 'monochrome';
+    state.trayMode = (mode === 'dark' || mode === 'light' || mode === 'system') ? mode : 'system';
+    try {
+      invoke('set_appearance_prefs', {
+        uiTheme: state.themePref,
+        trayStyle: state.trayStyle,
+        trayMode: state.trayMode,
+      }).then((snap) => {
+        if (snap) {
+          state.osAppTheme = snap.os_app_theme || state.osAppTheme;
+          state.osTrayTheme = snap.os_tray_theme || state.osTrayTheme;
+        }
+        if (state.view === 'settings' && state.settingsSection === 'general') renderSettingsPanel();
+      }).catch(() => {});
+    } catch (_) { /* browser / headless */ }
+    if (state.view === 'settings' && state.settingsSection === 'general') renderSettingsPanel();
+  }
+
+  async function toggleAutostart(target, enabled) {
+    state.autostartBusy[target] = true;
+    if (state.view === 'settings' && state.settingsSection === 'general') renderSettingsPanel();
+    try {
+      const next = await invoke('set_autostart_enabled', { target, enabled });
+      state.autostart = next;
+      const label = target === 'app' ? 'Kiroku Chronicle' : 'Kiroku Daemon';
+      showToast(`${label} login auto-launch ${enabled ? 'enabled' : 'disabled'}`);
+    } catch (err) {
+      reportFault('AUTO-LAUNCH UPDATE FAILED')(err);
+    } finally {
+      state.autostartBusy[target] = false;
+      if (state.view === 'settings' && state.settingsSection === 'general') renderSettingsPanel();
+    }
+  }
+
+  function computeSystemBadge() {
+    if (state.previewBadge === 'alert') {
+      return { kind: 'alert', tooltip: 'Kiroku Chronicle — System Alert (Preview)' };
+    }
+    if (state.previewBadge === 'update') {
+      return { kind: 'update', tooltip: 'Kiroku Chronicle — Update Available (Preview)' };
+    }
+    if (state.configOriginal && state.configOriginal.parse_error) {
+      return { kind: 'alert', tooltip: 'Kiroku Chronicle — config.toml parse error' };
+    }
+    if (state.verifyResult && state.verifyResult.ok === false) {
+      return { kind: 'alert', tooltip: 'Kiroku Chronicle — Integrity verification alert' };
+    }
+    if (state.ops && !state.ops.daemon_socket_present) {
+      return { kind: 'alert', tooltip: 'Kiroku Chronicle — Daemon offline' };
+    }
+    if (state.updateInfo && state.updateInfo.update_available && state.updateInfo.latest_version) {
+      return { kind: 'update', tooltip: `Kiroku Chronicle — Update v${state.updateInfo.latest_version} available` };
+    }
+    if (state.postUpdateState && state.postUpdateState.needs_reconcile) {
+      return { kind: 'update', tooltip: 'Kiroku Chronicle — Post-update verification pending' };
+    }
+    return { kind: 'none', tooltip: 'Kiroku Chronicle' };
+  }
+
+  function syncSystemBadge(force = false) {
+    const next = computeSystemBadge();
+    const key = `${next.kind}|${next.tooltip}`;
+    if (!force && key === state.lastBadgeKey) return;
+    state.lastBadgeKey = key;
+    try {
+      invoke('set_status_badge', { kind: next.kind, tooltip: next.tooltip }).catch(() => {});
+    } catch (_) { /* browser / headless */ }
+  }
+
+  // Lineage colours are baked into nodes, so every loaded surface is redrawn from state,
+  // including hidden ones; otherwise they keep the old palette when reopened.
+  function toggleTheme() {
+    closeActiveDropdown();
+    const next = state.themePref === 'system' ? 'dark' : state.themePref === 'dark' ? 'light' : 'system';
+    setThemePreference(next);
   }
 
   function setFeedMode(mode) {
@@ -9472,10 +9834,12 @@
     const info = state.updateInfo;
     if (!btn || !info || !info.update_available || !info.latest_version) {
       if (btn) btn.classList.add('hidden');
+      syncSystemBadge();
       return;
     }
     $('update-pill-text').textContent = `v${info.current_version} → v${info.latest_version}`;
     btn.classList.remove('hidden');
+    syncSystemBadge();
   }
 
   function renderReconcileSteps(steps) {
@@ -10337,6 +10701,7 @@
         state.ops.daemon_pid = payload.daemon_pid || null;
       }
       syncFooterDaemon(Boolean(payload.daemon_online), payload.daemon_pid || null);
+      syncSystemBadge();
       renderTrayPopover();
       if (payload.kind === 'chronicle_changed') {
         clearTimeout(liveRefreshTimer);
@@ -10356,6 +10721,17 @@
       else if (payload === 'verify_chain') { switchView('ops'); runChainVerify({ skipRaw: true }); }
       else if (payload === 'run_backup') runBackupNow();
     }).catch(() => {});
+
+    tauriEv.listen('kiroku-os-theme-changed', ({ payload }) => {
+      if (!payload) return;
+      if (payload.os_app_theme) state.osAppTheme = payload.os_app_theme;
+      if (payload.os_tray_theme) state.osTrayTheme = payload.os_tray_theme;
+      if (state.themePref === 'system' && applyTheme(resolveEffectiveTheme('system'))) {
+        redrawThemedSurfaces();
+      } else if (state.view === 'settings' && state.settingsSection === 'general') {
+        renderSettingsPanel();
+      }
+    }).catch(() => {});
   }
 
   (async function boot() {
@@ -10363,11 +10739,42 @@
     syncKeybindHints();
     syncSettingsNavBadges();
     try {
-      const savedTheme = localStorage.getItem('kiroku.theme') === 'light' ? 'light' : 'dark';
-      applyTheme(savedTheme);
+      const saved = localStorage.getItem('kiroku.theme');
+      state.themePref = (saved === 'light' || saved === 'dark' || saved === 'system') ? saved : 'system';
     } catch (_) {
-      applyTheme('dark');
+      state.themePref = 'system';
     }
+    if (window.matchMedia) {
+      const mq = window.matchMedia('(prefers-color-scheme: dark)');
+      state.osAppTheme = mq.matches ? 'dark' : 'light';
+      state.osTrayTheme = state.osAppTheme;
+      const onMqChange = (ev) => {
+        state.osAppTheme = ev.matches ? 'dark' : 'light';
+        if (state.themePref === 'system' && applyTheme(resolveEffectiveTheme('system'))) {
+          redrawThemedSurfaces();
+        }
+      };
+      if (typeof mq.addEventListener === 'function') mq.addEventListener('change', onMqChange);
+    }
+    applyTheme(resolveEffectiveTheme(state.themePref));
+
+    // Hydrate native OS appearance prefs & login auto-launch status from Rust
+    invoke('get_appearance_prefs').then((snap) => {
+      if (!snap) return;
+      state.themePref = snap.ui_theme || state.themePref;
+      state.trayStyle = snap.tray_style || 'monochrome';
+      state.trayMode = snap.tray_mode || 'system';
+      state.osAppTheme = snap.os_app_theme || state.osAppTheme;
+      state.osTrayTheme = snap.os_tray_theme || state.osTrayTheme;
+      state.platform = snap.platform || 'macos';
+      if (applyTheme(resolveEffectiveTheme(state.themePref))) redrawThemedSurfaces();
+      else if (state.view === 'settings' && state.settingsSection === 'general') renderSettingsPanel();
+    }).catch(() => {});
+    invoke('get_autostart_status').then((st) => {
+      if (!st) return;
+      state.autostart = st;
+      if (state.view === 'settings' && state.settingsSection === 'general') renderSettingsPanel();
+    }).catch(() => {});
     wireGraphControls();
     mountRetiredToggle();
     renderSpotKinds();
@@ -10462,6 +10869,7 @@
         try {
           const post = await invoke('check_post_update_state');
           state.postUpdateState = post;
+          syncSystemBadge();
           if (post && post.needs_reconcile && !setupOpen()) {
             $('post-update-backdrop').classList.remove('hidden');
             renderPostUpdateModal();

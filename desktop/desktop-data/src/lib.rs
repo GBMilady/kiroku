@@ -891,6 +891,10 @@ impl DesktopStore {
         probe_daemon_live(self.data_dir())
     }
 
+    pub fn resolve_kiroku_binary(&self) -> Option<PathBuf> {
+        locate_kiroku_binary(self.data_dir())
+    }
+
     pub fn open_default() -> Self {
         Self::new(resolve_db_path())
     }
