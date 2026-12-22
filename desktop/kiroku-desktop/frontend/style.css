@@ -131,7 +131,7 @@ html, body {
 /* One focus treatment for every control. Text fields draw their own ring on the wrapper. */
 :focus { outline: none; }
 :focus-visible { outline: 2px solid var(--cyan); outline-offset: 1px; }
-.search-wrap input:focus-visible, .cmdk-input-row input:focus-visible,
+.search-wrap input:focus-visible, .cmdk-input-row input:focus-visible, .set-search-wrap input:focus-visible,
 .tact-input:focus-visible, .step-input:focus-visible, .scope-filter input:focus-visible, .cselect-filter:focus-visible,
 .tag-combo-input:focus-visible, .hermes-profile-input:focus-visible { outline: none; }
 .ep-row:focus-visible, .hub-item:focus-visible, .lbar-row:focus-visible,
@@ -1901,25 +1901,187 @@ button:disabled { cursor: not-allowed; }
 }
 
 /* SETTINGS GUI */
-.settings-layout { display: grid; grid-template-columns: 245px minmax(0, 1fr) 325px; height: 100%; }
-.settings-nav { border-right: 1px solid var(--border); display: flex; flex-direction: column; background: var(--surface); }
+.settings-layout { display: grid; grid-template-columns: 262px minmax(0, 1fr) 325px; height: 100%; }
+.settings-nav {
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  min-height: 0;
+}
+.set-search-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 10px 12px 8px;
+  padding: 0 9px;
+  height: 32px;
+  border: 1px solid var(--border-bright);
+  background: var(--bg);
+  flex-shrink: 0;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+.set-search-wrap:focus-within {
+  border-color: var(--cyan);
+  box-shadow: 0 0 0 1px rgb(var(--cyan-rgb) / 0.25);
+}
+.set-search-wrap .search-icon { margin-right: 0; font-size: 14px; }
+.set-search-wrap input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--white);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  outline: none;
+}
+.set-search-clear {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid var(--border-bright);
+  background: var(--surface-2);
+  color: var(--text-dim);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.set-search-clear:hover { border-color: var(--cyan); color: var(--cyan); }
+.set-nav-tree {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  padding-bottom: 10px;
+}
+.set-nav-group {
+  padding: 12px 14px 5px;
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  color: var(--text-muted);
+  text-transform: uppercase;
+}
+.set-nav-group:first-child { padding-top: 6px; }
 .set-nav-btn {
-  text-align: left; padding: 12px 15px; background: transparent; border: none;
-  border-bottom: 1px solid var(--border); border-left: 3px solid transparent;
-  color: var(--text-dim); font-family: var(--mono); font-size: 12px; font-weight: 700; cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  text-align: left;
+  padding: 9px 14px;
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid var(--border);
+  border-left: 3px solid transparent;
+  color: var(--text-dim);
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 110ms ease, color 110ms ease, border-color 110ms ease;
+}
+.set-nav-label { overflow: hidden; text-overflow: ellipsis; }
+.set-nav-dot {
+  width: 6px;
+  height: 6px;
+  background: var(--amber);
+  box-shadow: 0 0 8px rgb(var(--amber-rgb) / 0.75);
+  flex-shrink: 0;
+}
+.set-nav-badge {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 800;
+  padding: 1px 5px;
+  border: 1px solid rgb(var(--cyan-rgb) / 0.5);
+  background: rgb(var(--cyan-rgb) / 0.12);
+  color: var(--cyan);
+  flex-shrink: 0;
 }
 .set-nav-btn:hover { background: var(--surface-2); color: var(--white); }
 .set-nav-btn.active {
-  border-left-color: var(--cyan); background: var(--surface-2); color: var(--cyan);
+  border-left-color: var(--cyan);
+  background: var(--surface-2);
+  color: var(--cyan);
   box-shadow: inset 3px 0 14px -6px var(--cyan);
 }
 .set-nav-jump {
-  margin: 12px 15px 0; padding: 9px 11px; text-align: left;
-  background: var(--cyan-soft); border: 1px solid var(--cyan); color: var(--cyan);
-  font-family: var(--mono); font-size: 11px; font-weight: 800; letter-spacing: 0.05em;
-  cursor: pointer; transition: all 110ms ease;
+  margin: 4px 12px 0;
+  padding: 9px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  text-align: left;
+  white-space: nowrap;
+  background: var(--cyan-soft);
+  border: 1px solid var(--cyan);
+  color: var(--cyan);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  transition: all 110ms ease;
 }
 .set-nav-jump:hover { background: var(--cyan); color: var(--on-accent); }
+.set-search-results {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+}
+.set-search-item {
+  padding: 9px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  border-bottom: 1px solid var(--border);
+  border-left: 3px solid transparent;
+  cursor: pointer;
+  text-align: left;
+  background: transparent;
+  transition: background 100ms ease, border-color 100ms ease;
+}
+.set-search-item:hover,
+.set-search-item.active {
+  background: var(--cyan-soft);
+  border-left-color: var(--cyan);
+}
+.set-search-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.set-search-lbl {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--white);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.set-search-item.active .set-search-lbl { color: var(--cyan); }
+.set-search-sub {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .cfg-path-btn {
   margin-top: auto; padding: 11px 15px; width: 100%; min-width: 0; flex-shrink: 0;
   display: flex; align-items: center; justify-content: space-between; gap: 8px;

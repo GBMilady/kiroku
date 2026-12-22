@@ -405,12 +405,55 @@
       <section class="view" id="view-settings">
         <div class="settings-layout">
           <aside class="settings-nav">
-            <button class="set-nav-btn active" data-sec="general">General &amp; Lineages</button>
-            <button class="set-nav-btn" data-sec="paths">Harness Paths</button>
-            <button class="set-nav-btn" data-sec="watcher">Watcher &amp; Embedder</button>
-            <button class="set-nav-btn" data-sec="backup">3-2-1 Backups &amp; Drives</button>
-            <button class="set-nav-btn" data-sec="security">Security &amp; Integrity</button>
-            <button class="set-nav-jump" id="btn-settings-to-dreaming">Sleep, Permissions &amp; Rigor ↗</button>
+            <div class="set-search-wrap">
+              <span class="search-icon" aria-hidden="true">⌕</span>
+              <input id="settings-search" type="text" placeholder="Quick-find setting…" aria-label="Quick-find setting" autocomplete="off" spellcheck="false" />
+              <button class="set-search-clear hidden" id="btn-settings-search-clear" type="button" aria-label="Clear filter">×</button>
+            </div>
+
+            <div class="set-search-results hidden" id="settings-search-results" role="listbox" aria-label="Matching settings"></div>
+
+            <div class="set-nav-tree" id="settings-nav-tree">
+              <div class="set-nav-group">CORE</div>
+              <button class="set-nav-btn active" data-sec="general" type="button">
+                <span class="set-nav-label">General</span>
+                <span class="set-nav-dot hidden" data-dirty-sec="general" aria-hidden="true"></span>
+              </button>
+              <button class="set-nav-btn" data-sec="lineages" type="button">
+                <span class="set-nav-label">Lineages &amp; Avatars</span>
+                <span class="set-nav-dot hidden" data-dirty-sec="lineages" aria-hidden="true"></span>
+              </button>
+              <button class="set-nav-btn" data-sec="keybinds" type="button">
+                <span class="set-nav-label">Keybinds</span>
+                <span class="set-nav-badge hidden" id="set-nav-keybind-cnt"></span>
+              </button>
+
+              <div class="set-nav-group">INGESTION &amp; SEARCH</div>
+              <button class="set-nav-btn" data-sec="paths" type="button">
+                <span class="set-nav-label">Harnesses &amp; Paths</span>
+                <span class="set-nav-dot hidden" data-dirty-sec="paths" aria-hidden="true"></span>
+              </button>
+              <button class="set-nav-btn" data-sec="watcher" type="button">
+                <span class="set-nav-label">Watcher &amp; Embedder</span>
+                <span class="set-nav-dot hidden" data-dirty-sec="watcher" aria-hidden="true"></span>
+              </button>
+
+              <div class="set-nav-group">PROTECTION</div>
+              <button class="set-nav-btn" data-sec="backup" type="button">
+                <span class="set-nav-label">Mirror &amp; Backups</span>
+                <span class="set-nav-dot hidden" data-dirty-sec="backup" aria-hidden="true"></span>
+              </button>
+              <button class="set-nav-btn" data-sec="security" type="button">
+                <span class="set-nav-label">Security &amp; Network</span>
+                <span class="set-nav-dot hidden" data-dirty-sec="security" aria-hidden="true"></span>
+              </button>
+
+              <div class="set-nav-group">AUTONOMY</div>
+              <button class="set-nav-jump" id="btn-settings-to-dreaming" type="button">
+                <span>Dreaming &amp; Rigor</span>
+                <span aria-hidden="true">↗</span>
+              </button>
+            </div>
 
             <button class="cfg-path-btn" id="btn-cfg-path" type="button" disabled>
               <span class="cfg-path-text" id="cfg-path-label">—</span>

@@ -5146,6 +5146,7 @@
     const rig = state.rigorSnap;
 
     syncDreamHeader();
+    syncSettingsNavBadges();
 
     // LEFT COLUMN: Sleep Consolidation Cadence + Per-Agent Tool Permissions
     const leftHost = $('dream-sleep-host');
@@ -6858,7 +6859,11 @@
       gUpd.appendChild(makeRow('Check Interval (`updates.check_interval_hours`)', 'Minimum hours between remote release checks.', makeStepper(d.updates_check_interval_hours, { min: 1, max: 168, step: 1, unit: 'h' }, (v) => { d.updates_check_interval_hours = v; })));
       gUpd.appendChild(makeRow('Auto-Sync Harness Skills & Plugins (`updates.auto_sync_harnesses`)', 'Refreshes stock SKILL.md, Hermes MemoryProvider, and fenced protocol blocks on daemon start.', makeToggle(d.updates_auto_sync_harnesses, (v) => { d.updates_auto_sync_harnesses = v; })));
 
-      host.append(g1, renderKeybindsGroup(), renderLineageRegistry(d), renderWorkspaceRouting(d), gUpd);
+      host.append(g1, gUpd);
+    } else if (state.settingsSection === 'lineages') {
+      host.append(renderLineageRegistry(d), renderWorkspaceRouting(d));
+    } else if (state.settingsSection === 'keybinds') {
+      host.append(renderKeybindsGroup());
     } else if (state.settingsSection === 'paths') {
       const gHermes = el('div', 'cfg-group');
       gHermes.appendChild(makeGroupTitle('HERMES AGENT INGESTION (`[paths]`)'));
@@ -7473,6 +7478,7 @@
     if (!diffs.length) state.pendingElevatedConfirm = false;
 
     syncDreamHeader();
+    syncSettingsNavBadges();
     const sum = $('dream-diff-summary');
     sum.textContent = state.configSaving
       ? 'SAVING & RELOADING…'
@@ -7697,7 +7703,8 @@
     else keybindOverrides[id] = combo;
     persistKeybinds();
     syncKeybindHints();
-    if (state.view === 'settings' && state.settingsSection === 'general') renderSettingsPanel();
+    syncSettingsNavBadges();
+    if (state.view === 'settings' && state.settingsSection === 'keybinds') renderSettingsPanel();
     if (conflictLabel) {
       showToast(`Bound "${def.label}" to ${formatKeybind(combo)} (unbound conflicting "${conflictLabel}")`);
     } else if (combo) {
@@ -7720,6 +7727,7 @@
       keybindOverrides = {};
       persistKeybinds();
       syncKeybindHints();
+      syncSettingsNavBadges();
       renderSettingsPanel();
       showToast('Restored all keyboard shortcuts to defaults');
     });
@@ -7774,12 +7782,21 @@
     requestAnimationFrame(() => {
       const host = $('settings-main');
       if (!host) return;
-      const candidates = host.querySelectorAll('.cfg-row, .lineage-reg-card, .cfg-group, .model-card');
+      const leafCandidates = host.querySelectorAll('.cfg-row, .lineage-reg-card, .model-card');
+      const groupCandidates = host.querySelectorAll('.cfg-group');
       let hit = null;
-      for (const node of candidates) {
+      for (const node of leafCandidates) {
         if ((node.textContent || '').toLowerCase().includes(needle)) {
           hit = node;
           break;
+        }
+      }
+      if (!hit) {
+        for (const node of groupCandidates) {
+          if ((node.textContent || '').toLowerCase().includes(needle)) {
+            hit = node;
+            break;
+          }
         }
       }
       if (hit) flashBeacon(hit);
@@ -7793,13 +7810,24 @@
     requestAnimationFrame(() => {
       const view = $('view-dreaming');
       if (!view) return;
-      const candidates = view.querySelectorAll('.cfg-row, .dream-agent-card, .cfg-group, .rigor-status-banner');
-      for (const node of candidates) {
+      const leafCandidates = view.querySelectorAll('.cfg-row, .dream-agent-card, .rigor-status-banner');
+      const groupCandidates = view.querySelectorAll('.cfg-group');
+      let hit = null;
+      for (const node of leafCandidates) {
         if ((node.textContent || '').toLowerCase().includes(needle)) {
-          flashBeacon(node);
+          hit = node;
           break;
         }
       }
+      if (!hit) {
+        for (const node of groupCandidates) {
+          if ((node.textContent || '').toLowerCase().includes(needle)) {
+            hit = node;
+            break;
+          }
+        }
+      }
+      if (hit) flashBeacon(hit);
     });
   }
 
@@ -7841,7 +7869,7 @@
           out.push({
             group: 'DIRECT DIAL',
             label: `Stage Boot Brief Budget → ${fmtNum(bytes)} B (${Math.round(bytes / 1024)} KiB)`,
-            sub: 'Settings › General & Lineages · boot.brief_budget_bytes',
+            sub: 'Settings › General · boot.brief_budget_bytes',
             val: `${bytes} B`,
             valTone: 'accent',
             hint: 'STAGE',
@@ -7927,7 +7955,7 @@
         out.push({
           group: 'DIRECT DIAL',
           label: `Stage Timezone → ${z.value}`,
-          sub: 'Settings › General & Lineages · defaults.timezone',
+          sub: 'Settings › General · defaults.timezone',
           val: z.sub || 'IANA',
           valTone: 'accent',
           hint: 'STAGE',
@@ -7952,13 +7980,13 @@
         out.push({
           group: 'DIRECT DIAL',
           label: `Choose & Crop Avatar → ${hit.toUpperCase()}`,
-          sub: 'Settings › General & Lineages › 1:1 Square Editor',
+          sub: 'Settings › Lineages & Avatars › 1:1 Square Editor',
           val: '256×256',
           valTone: 'accent',
           hint: 'AVATAR',
           priority: 178,
           run: () => {
-            jumpToSetting('general', hit);
+            jumpToSetting('lineages', hit);
             openAvatarPicker(hit);
           },
         });
@@ -7993,10 +8021,366 @@
     return out;
   }
 
-  function commandItems() {
+  function buildSettingsCatalog() {
     const d = state.configDraft || state.configOriginal;
     const onOff = (b) => (b ? 'ON' : 'OFF');
     const onTone = (b) => (b ? 'on' : '');
+    const items = [
+      {
+        group: 'SETTINGS',
+        label: 'Default Fallback Lineage',
+        sub: 'General · defaults.agent_id',
+        val: d ? String(d.default_agent_id || 'default').toUpperCase() : '',
+        keywords: 'default fallback lineage agent identity who',
+        hint: 'DIAL',
+        run: () => jumpToSetting('general', 'defaults.agent_id'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Local Timezone',
+        sub: 'General · defaults.timezone',
+        val: d ? d.timezone : '',
+        keywords: 'timezone tz clock utc est date region local_date',
+        hint: 'DIAL',
+        run: () => jumpToSetting('general', 'defaults.timezone'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Boot Brief Byte Budget',
+        sub: 'General · boot.brief_budget_bytes',
+        val: d ? `${fmtNum(d.boot_brief_budget_bytes)} B` : '',
+        valTone: 'accent',
+        keywords: 'budget brief boot bytes tokens context cap cliff 8k 16k 32k',
+        hint: 'DIAL',
+        run: () => jumpToSetting('general', 'boot.brief_budget_bytes'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'User Aliases',
+        sub: 'General · user.aliases',
+        val: d ? `${(d.user_aliases || []).length} set` : '',
+        keywords: 'user aliases nickname human senpai name',
+        hint: 'SETTING',
+        run: () => jumpToSetting('general', 'user.aliases'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Updates & Harness Skill Auto-Sync',
+        sub: 'General · updates.check_enabled / auto_sync_harnesses',
+        val: d ? onOff(d.updates_check_enabled) : '',
+        valTone: d ? onTone(d.updates_check_enabled) : '',
+        keywords: 'updates airgap offline github release check interval sync skills plugins',
+        hint: 'DIAL',
+        run: () => jumpToSetting('general', 'updates.check_enabled'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Lineage Definitions, Model Aliases & Avatars',
+        sub: 'Lineages & Avatars · [aliases], [avatars]',
+        keywords: 'lineages agents aliases avatars pfp icon photo picture crop roster',
+        hint: 'SECTION',
+        run: () => jumpToSetting('lineages', 'LINEAGE DEFINITIONS'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Create New Lineage Definition',
+        sub: 'Lineages & Avatars › + New Lineage',
+        keywords: 'new lineage add agent register model alias create',
+        hint: 'ACTION',
+        run: () => {
+          state.lineageCreatorOpen = true;
+          jumpToSetting('lineages', 'LINEAGE DEFINITIONS');
+        },
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Workspace Aliases',
+        sub: 'Lineages & Avatars · [workspace_aliases]',
+        val: d ? `${(d.workspace_aliases || []).length} rules` : '',
+        keywords: 'workspace repo project folder rename map alias',
+        hint: 'SETTING',
+        run: () => jumpToSetting('lineages', 'workspace_aliases'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Keyboard Shortcuts & Custom Keybinds',
+        sub: 'Keybinds · Local UI Hotkeys',
+        val: Object.keys(keybindOverrides).length ? `${Object.keys(keybindOverrides).length} custom` : 'DEFAULT',
+        valTone: Object.keys(keybindOverrides).length ? 'accent' : '',
+        keywords: 'keybinds shortcuts hotkeys remap rebind keys keyboard',
+        hint: 'KEYS',
+        run: () => jumpToSetting('keybinds', 'KEYBOARD SHORTCUTS'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Multi-Harness Orchestrators (T3 Code & Herdr)',
+        sub: 'Harnesses & Paths · paths.t3_userdata_dir / extra_transcript_dirs',
+        keywords: 'orchestrator t3 code herdr hc userdata statev2 panes extra transcripts',
+        hint: 'SECTION',
+        run: () => jumpToSetting('paths', 't3_userdata_dir'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Hermes Agent Ingestion & Profiles',
+        sub: 'Harnesses & Paths · paths.hermes_profiles / hermes_sources',
+        val: d ? `${(d.paths_hermes_profiles || []).length} profiles` : '',
+        keywords: 'hermes profiles sources state.db allowlist leona',
+        hint: 'DIAL',
+        run: () => jumpToSetting('paths', 'hermes_profiles'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Direct Harness Transcript & Install Paths',
+        sub: 'Harnesses & Paths · [paths]',
+        keywords: 'paths directories folders antigravity claude opencode codex grok cursor pi omp',
+        hint: 'SECTION',
+        run: () => jumpToSetting('paths', 'DIRECT HARNESS'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Background Transcript Watcher',
+        sub: 'Watcher & Embedder · watcher.enabled / interval_secs',
+        val: d ? (d.watcher_enabled ? `ON · ${d.watcher_interval_secs}s` : 'OFF') : '',
+        valTone: d ? onTone(d.watcher_enabled) : '',
+        keywords: 'watcher daemon poll interval auto index transcripts raw',
+        hint: 'DIAL',
+        run: () => jumpToSetting('watcher', 'watcher.interval_secs'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'ONNX Embedding Model & Hardware Catalog',
+        sub: 'Watcher & Embedder · embedder.model',
+        val: d ? shortEmbedderModel(d.embedder_model) : '',
+        valTone: 'accent',
+        keywords: 'onnx embedder model bge arctic download hardware ram gpu semantic vectors dims chunk',
+        hint: 'DIAL',
+        run: () => jumpToSetting('watcher', 'EMBEDDER'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'HTTP Embedder Endpoint & Reranker',
+        sub: 'Watcher & Embedder · embedder.http_url / reranker',
+        val: d ? (d.reranker_enabled ? 'RERANK ON' : d.embedder_backend.toUpperCase()) : '',
+        keywords: 'http embedder openai ollama llama reranker rrf cross-encoder api endpoint',
+        hint: 'DIAL',
+        run: () => jumpToSetting('watcher', 'reranker.enabled'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Vector Cache Quantization & Recency Decay',
+        sub: 'Watcher & Embedder · search.vector_cache_quant / recency_weight',
+        val: d ? `${String(d.vector_cache_quant || 'auto').toUpperCase()}` : '',
+        keywords: 'quantization int8 f16 f32 ram memory search recency decay half life ranking',
+        hint: 'DIAL',
+        run: () => jumpToSetting('watcher', 'vector_cache_quant'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Plaintext Markdown Mirror & Privacy Scope',
+        sub: 'Mirror & Backups · [markdown]',
+        val: d ? onOff(d.markdown_enabled) : '',
+        valTone: d ? onTone(d.markdown_enabled) : '',
+        keywords: 'markdown mirror md obsidian plaintext private episodes self_core facts privacy leak acl',
+        hint: 'DIAL',
+        run: () => jumpToSetting('backup', 'markdown.enabled'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Scheduled 3-2-1 Backups, Retention & Drives',
+        sub: 'Mirror & Backups · [backup]',
+        val: d ? (d.backup_enabled ? `ON · ${d.backup_interval_hours}h` : 'OFF') : '',
+        valTone: d ? onTone(d.backup_enabled) : '',
+        keywords: 'backup schedule retention daily weekly slim drives external nvme lacie dest',
+        hint: 'DIAL',
+        run: () => jumpToSetting('backup', 'backup.interval_hours'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Restrict Backup Permissions (0700 / 0600)',
+        sub: 'Mirror & Backups · backup.restrict_permissions',
+        val: d ? onOff(d.backup_restrict_permissions) : '',
+        valTone: d ? onTone(d.backup_restrict_permissions) : '',
+        keywords: 'chmod acl permissions 0600 0700 umask security local storage',
+        hint: 'DIAL',
+        run: () => jumpToSetting('backup', 'backup.restrict_permissions'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Raw Transcript Replay Mirroring',
+        sub: 'Mirror & Backups · backup.include_transcripts',
+        val: d ? onOff(d.backup_include_transcripts) : '',
+        valTone: d ? (d.backup_include_transcripts ? 'warn' : '') : '',
+        keywords: 'transcripts replays raw unredacted logs mirror dr',
+        hint: 'DIAL',
+        run: () => jumpToSetting('backup', 'backup.include_transcripts'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Offsite Git Vault Sync & Auto-Push',
+        sub: 'Mirror & Backups · backup.vault_dir / vault_push',
+        val: d && d.backup_vault_dir ? (d.backup_vault_push ? 'PUSH ON' : 'LOCAL ONLY') : 'UNSET',
+        valTone: d && d.backup_vault_dir ? 'warn' : '',
+        keywords: 'vault git github offsite remote push private repo replays',
+        hint: 'DIAL',
+        run: () => jumpToSetting('backup', 'backup.vault_dir'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Keyed HMAC-SHA256 Integrity Key',
+        sub: 'Security & Network · integrity.key_file',
+        val: d ? (d.integrity_hmac_configured ? 'HMAC' : 'SHA256') : '',
+        valTone: d && d.integrity_hmac_configured ? 'on' : '',
+        keywords: 'hmac integrity key seal cryptographic tamper security sha256',
+        hint: 'DIAL',
+        run: () => jumpToSetting('security', 'integrity.key_file'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Streamable HTTP MCP Server & CORS Origins',
+        sub: 'Security & Network · [http]',
+        val: d ? (d.http_enabled ? d.http_bind : 'OFF') : '',
+        valTone: d && d.http_enabled ? 'warn' : '',
+        keywords: 'http remote server bind port tailscale wireguard cors allowed_origins network lan token',
+        hint: 'DIAL',
+        run: () => jumpToSetting('security', 'http.enabled'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Sleep Consolidation Schedule & Agent Permissions',
+        sub: '04 Dreaming · [sleep] & [[sleep.agents]]',
+        val: d ? (d.sleep_enabled ? `ON · ${d.sleep_interval_hours}h` : 'OFF') : '',
+        valTone: d ? onTone(d.sleep_enabled) : '',
+        keywords: 'sleep dreaming consolidation tool_policy kiroku_only read_only autonomous sandbox two pass agenda workdir',
+        hint: 'DREAM',
+        run: () => jumpToDreaming('sleep'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Research Rigor Mode & Scoped Categories',
+        sub: '04 Dreaming · [rigor] (off / advisory / strict)',
+        val: d ? String(d.rigor_mode || 'off').toUpperCase() : '',
+        valTone: d && d.rigor_mode !== 'off' ? 'accent' : '',
+        keywords: 'rigor epistemic mode off advisory strict schema v4 categories projects soul boundary eureka drift',
+        hint: 'DREAM',
+        run: () => jumpToDreaming('rigor.mode'),
+      },
+    ];
+    return items;
+  }
+
+  let settingsSearchRows = [];
+  let settingsSearchIdx = 0;
+
+  function highlightSettingsSearch(idx) {
+    settingsSearchIdx = idx;
+    settingsSearchRows.forEach((r, i) => {
+      r.classList.toggle('active', i === idx);
+      r.setAttribute('aria-selected', String(i === idx));
+    });
+  }
+
+  function renderSettingsSearch(q) {
+    const raw = (q || '').trim();
+    const tree = $('settings-nav-tree');
+    const host = $('settings-search-results');
+    const clearBtn = $('btn-settings-search-clear');
+    if (!tree || !host) return;
+    if (clearBtn) clearBtn.classList.toggle('hidden', !raw);
+    if (!raw) {
+      tree.classList.remove('hidden');
+      host.classList.add('hidden');
+      clear(host);
+      settingsSearchRows = [];
+      return;
+    }
+    tree.classList.add('hidden');
+    host.classList.remove('hidden');
+    clear(host);
+
+    const rawLow = raw.toLowerCase();
+    const words = rawLow.split(/\s+/).filter(Boolean);
+    const catalog = [
+      ...dynamicCommandsFor(raw).filter((c) => c.hint === 'STAGE' || c.hint === 'AVATAR'),
+      ...buildSettingsCatalog(),
+      ...KEYBIND_DEFS.map((kb) => ({
+        group: 'KEYBINDS',
+        label: `Keybind: ${kb.label}`,
+        sub: `Keybinds · ${kb.desc}`,
+        val: formatKeybind(getKeybind(kb.id)),
+        keywords: `keybind shortcut hotkey remap ${kb.id} ${kb.label} ${kb.desc}`,
+        hint: 'KEYS',
+        run: () => jumpToSetting('keybinds', kb.label),
+      })),
+      ...(((state.overview && state.overview.lineages) || []).map((l) => ({
+        group: 'LINEAGES',
+        label: `Lineage & Avatar: ${l.agent_id}`,
+        sub: 'Lineages & Avatars · Aliases & 1:1 Cropper',
+        keywords: `lineage agent avatar pfp alias ${l.agent_id} ${l.display_name || ''}`,
+        hint: 'AGENT',
+        run: () => jumpToSetting('lineages', l.agent_id),
+      }))),
+    ];
+
+    const scored = [];
+    catalog.forEach((item) => {
+      const sc = scoreCommand(item, words, rawLow);
+      if (sc > 0) scored.push({ item, score: sc });
+    });
+    scored.sort((a, b) => b.score - a.score);
+    const matches = scored.slice(0, 18).map((s) => s.item);
+
+    settingsSearchRows = matches.map((c, idx) => {
+      const btn = el('button', 'set-search-item');
+      btn.type = 'button';
+      btn.setAttribute('role', 'option');
+      const top = el('div', 'set-search-top');
+      const lbl = el('span', 'set-search-lbl');
+      appendHighlightedText(lbl, c.label, words);
+      top.appendChild(lbl);
+      if (c.val) top.appendChild(el('span', `cmdk-val${c.valTone ? ` ${c.valTone}` : ''}`, c.val));
+      const sub = el('div', 'set-search-sub');
+      appendHighlightedText(sub, c.sub || '', words);
+      btn.append(top, sub);
+      btn.addEventListener('mousemove', () => { if (settingsSearchIdx !== idx) highlightSettingsSearch(idx); });
+      btn.addEventListener('click', () => {
+        $('settings-search').value = '';
+        renderSettingsSearch('');
+        c.run();
+      });
+      host.appendChild(btn);
+      return btn;
+    });
+
+    if (!settingsSearchRows.length) {
+      host.appendChild(el('div', 'empty-state', 'No matching setting.'));
+    }
+    highlightSettingsSearch(0);
+    host.scrollTop = 0;
+  }
+
+  function syncSettingsNavBadges() {
+    const diffs = state.configOriginal && state.configDraft ? computeConfigDiffs() : [];
+    const dirtySecs = new Set();
+    diffs.forEach(([k]) => {
+      if (k.startsWith('[defaults]') || k.startsWith('[boot]') || k.startsWith('[user]') || k.startsWith('[updates]')) dirtySecs.add('general');
+      else if (k.startsWith('[aliases]') || k.startsWith('[avatars]') || k.startsWith('[workspace_aliases]')) dirtySecs.add('lineages');
+      else if (k.startsWith('[paths]')) dirtySecs.add('paths');
+      else if (k.startsWith('[watcher]') || k.startsWith('[embedder]') || k.startsWith('[reranker]') || k.startsWith('[search]')) dirtySecs.add('watcher');
+      else if (k.startsWith('[markdown]') || k.startsWith('[backup]')) dirtySecs.add('backup');
+      else if (k.startsWith('[integrity]') || k.startsWith('[http]')) dirtySecs.add('security');
+    });
+    document.querySelectorAll('[data-dirty-sec]').forEach((dot) => {
+      dot.classList.toggle('hidden', !dirtySecs.has(dot.dataset.dirtySec));
+    });
+    const kbCnt = Object.keys(keybindOverrides).length;
+    const kbBadge = $('set-nav-keybind-cnt');
+    if (kbBadge) {
+      kbBadge.textContent = String(kbCnt);
+      kbBadge.classList.toggle('hidden', kbCnt === 0);
+    }
+  }
+
+  function commandItems() {
     const online = Boolean(state.ops && state.ops.daemon_socket_present);
     const missingEmb = (state.indexProgress && state.indexProgress.missing_items) || 0;
 
@@ -8042,228 +8426,8 @@
       { group: 'ACTIONS', label: 'Replay Startup Sequence', sub: 'Play the 3D cyber-mil boot animation', keywords: 'intro splash boot animation 3d', hint: 'INTRO', run: replayBootSplash },
       { group: 'ACTIONS', label: 'Open Daemon Tray Popover', sub: 'Quick status for watcher, sleep, backups & pending cues', keywords: 'tray status menu popover workers', hint: 'TRAY', run: () => $('tray-popover').classList.remove('hidden') },
 
-      // DEEP NESTED SETTINGS (iOS / Siri-style jump + focus beacon)
-      {
-        group: 'SETTINGS',
-        label: 'Keyboard Shortcuts & Custom Keybinds',
-        sub: 'Settings › General & Lineages · Local UI Hotkeys',
-        val: Object.keys(keybindOverrides).length ? `${Object.keys(keybindOverrides).length} custom` : 'DEFAULT',
-        valTone: Object.keys(keybindOverrides).length ? 'accent' : '',
-        keywords: 'keybinds shortcuts hotkeys remap rebind keys keyboard',
-        hint: 'KEYS',
-        run: () => jumpToSetting('general', 'KEYBOARD SHORTCUTS'),
-      },
-      {
-        group: 'SETTINGS',
-        label: 'Default Fallback Lineage',
-        sub: 'Settings › General & Lineages · defaults.agent_id',
-        val: d ? String(d.default_agent_id || 'default').toUpperCase() : '',
-        keywords: 'default fallback lineage agent identity who',
-        hint: 'DIAL',
-        run: () => jumpToSetting('general', 'defaults.agent_id'),
-      },
-      {
-        group: 'SETTINGS',
-        label: 'Local Timezone',
-        sub: 'Settings › General & Lineages · defaults.timezone',
-        val: d ? d.timezone : '',
-        keywords: 'timezone tz clock utc est date region local_date',
-        hint: 'DIAL',
-        run: () => jumpToSetting('general', 'defaults.timezone'),
-      },
-      {
-        group: 'SETTINGS',
-        label: 'Boot Brief Byte Budget',
-        sub: 'Settings › General & Lineages · boot.brief_budget_bytes',
-        val: d ? `${fmtNum(d.boot_brief_budget_bytes)} B` : '',
-        valTone: 'accent',
-        keywords: 'budget brief boot bytes tokens context cap cliff 8k 16k 32k',
-        hint: 'DIAL',
-        run: () => jumpToSetting('general', 'boot.brief_budget_bytes'),
-      },
-      {
-        group: 'SETTINGS',
-        label: 'User Aliases',
-        sub: 'Settings › General & Lineages · user.aliases',
-        val: d ? `${(d.user_aliases || []).length} set` : '',
-        keywords: 'user aliases nickname human senpai name',
-        hint: 'SETTING',
-        run: () => jumpToSetting('general', 'user.aliases'),
-      },
-      {
-        group: 'SETTINGS',
-        label: 'Lineage Definitions, Model Aliases & Avatars',
-        sub: 'Settings › General & Lineages · [aliases], [avatars]',
-        keywords: 'lineages agents aliases avatars pfp icon photo picture crop roster',
-        hint: 'SETTING',
-        run: () => jumpToSetting('general', 'LINEAGE DEFINITIONS'),
-      },
-      {
-        group: 'SETTINGS',
-        label: 'Create New Lineage Definition',
-        sub: 'Settings › General & Lineages › + New Lineage',
-        keywords: 'new lineage add agent register model alias create',
-        hint: 'ACTION',
-        run: () => {
-          state.lineageCreatorOpen = true;
-          jumpToSetting('general', 'LINEAGE DEFINITIONS');
-        },
-      },
-      {
-        group: 'SETTINGS',
-        label: 'Workspace Aliases',
-        sub: 'Settings › General & Lineages · [workspace_aliases]',
-        val: d ? `${(d.workspace_aliases || []).length} rules` : '',
-        keywords: 'workspace repo project folder rename map alias',
-        hint: 'SETTING',
-        run: () => jumpToSetting('general', 'workspace_aliases'),
-      },
-      {
-        group: 'SETTINGS',
-        label: 'Harness Transcript & Install Paths',
-        sub: 'Settings › Harness Paths · [paths]',
-        keywords: 'paths directories folders antigravity t3 claude opencode hermes codex grok cursor pi extra transcripts',
-        hint: 'SECTION',
-        run: () => jumpToSetting('paths', 'HARNESS'),
-      },
-      {
-        group: 'SETTINGS',
-        label: 'Background Transcript Watcher',
-        sub: 'Settings › Watcher & Embedder · watcher.enabled / interval_secs',
-        val: d ? (d.watcher_enabled ? `ON · ${d.watcher_interval_secs}s` : 'OFF') : '',
-        valTone: d ? onTone(d.watcher_enabled) : '',
-        keywords: 'watcher daemon poll interval auto index transcripts raw',
-        hint: 'DIAL',
-        run: () => jumpToSetting('watcher', 'watcher.interval_secs'),
-      },
-      {
-        group: 'SETTINGS',
-        label: 'ONNX Embedding Model & Hardware Catalog',
-        sub: 'Settings › Watcher & Embedder · embedder.model',
-        val: d ? shortEmbedderModel(d.embedder_model) : '',
-        valTone: 'accent',
-        keywords: 'onnx embedder model bge arctic download hardware ram gpu semantic vectors dims chunk',
-        hint: 'DIAL',
-        run: () => jumpToSetting('watcher', 'EMBEDDER'),
-      },
-      {
-        group: 'SETTINGS',
-        label: 'HTTP Embedder Endpoint & Reranker',
-        sub: 'Settings › Watcher & Embedder · embedder.http_url / reranker',
-        val: d ? (d.reranker_enabled ? 'RERANK ON' : d.embedder_backend.toUpperCase()) : '',
-        keywords: 'http embedder openai ollama llama reranker rrf cross-encoder api endpoint',
-        hint: 'DIAL',
-        run: () => jumpToSetting('watcher', 'reranker.enabled'),
-      },
-      {
-        group: 'SETTINGS',
-        label: 'Vector Cache Quantization & Recency Decay',
-        sub: 'Settings › Watcher & Embedder · search.vector_cache_quant / recency_weight',
-        val: d ? `${String(d.vector_cache_quant || 'auto').toUpperCase()}` : '',
-        keywords: 'quantization int8 f16 f32 ram memory search recency decay half life ranking',
-        hint: 'DIAL',
-        run: () => jumpToSetting('watcher', 'vector_cache_quant'),
-      },
-      {
-        group: 'SETTINGS',
-        label: 'Plaintext Markdown Mirror & Privacy Scope',
-        sub: 'Settings › 3-2-1 Backups & Drives · [markdown]',
-        val: d ? onOff(d.markdown_enabled) : '',
-        valTone: d ? onTone(d.markdown_enabled) : '',
-        keywords: 'markdown mirror md obsidian plaintext private episodes self_core facts privacy leak acl',
-        hint: 'DIAL',
-        run: () => jumpToSetting('backup', 'markdown.enabled'),
-      },
-      {
-        group: 'SETTINGS',
-        label: 'Scheduled 3-2-1 Backups, Retention & Drives',
-        sub: 'Settings › 3-2-1 Backups & Drives · [backup]',
-        val: d ? (d.backup_enabled ? `ON · ${d.backup_interval_hours}h` : 'OFF') : '',
-        valTone: d ? onTone(d.backup_enabled) : '',
-        keywords: 'backup schedule retention daily weekly slim drives external nvme lacie dest',
-        hint: 'DIAL',
-        run: () => jumpToSetting('backup', 'backup.interval_hours'),
-      },
-      {
-        group: 'SETTINGS',
-        label: 'Restrict Backup Permissions (0700 / 0600)',
-        sub: 'Settings › 3-2-1 Backups & Drives · backup.restrict_permissions',
-        val: d ? onOff(d.backup_restrict_permissions) : '',
-        valTone: d ? onTone(d.backup_restrict_permissions) : '',
-        keywords: 'chmod acl permissions 0600 0700 umask security local storage',
-        hint: 'DIAL',
-        run: () => jumpToSetting('backup', 'backup.restrict_permissions'),
-      },
-      {
-        group: 'SETTINGS',
-        label: 'Raw Transcript Replay Mirroring',
-        sub: 'Settings › 3-2-1 Backups & Drives · backup.include_transcripts',
-        val: d ? onOff(d.backup_include_transcripts) : '',
-        valTone: d ? (d.backup_include_transcripts ? 'warn' : '') : '',
-        keywords: 'transcripts replays raw unredacted logs mirror dr',
-        hint: 'DIAL',
-        run: () => jumpToSetting('backup', 'backup.include_transcripts'),
-      },
-      {
-        group: 'SETTINGS',
-        label: 'Offsite Git Vault Sync & Auto-Push',
-        sub: 'Settings › 3-2-1 Backups & Drives · backup.vault_dir / vault_push',
-        val: d && d.backup_vault_dir ? (d.backup_vault_push ? 'PUSH ON' : 'LOCAL ONLY') : 'UNSET',
-        valTone: d && d.backup_vault_dir ? 'warn' : '',
-        keywords: 'vault git github offsite remote push private repo replays',
-        hint: 'DIAL',
-        run: () => jumpToSetting('backup', 'backup.vault_dir'),
-      },
-      {
-        group: 'SETTINGS',
-        label: 'Keyed HMAC-SHA256 Integrity Key',
-        sub: 'Settings › Security & Integrity · integrity.key_file',
-        val: d ? (d.integrity_hmac_configured ? 'HMAC' : 'SHA256') : '',
-        valTone: d && d.integrity_hmac_configured ? 'on' : '',
-        keywords: 'hmac integrity key seal cryptographic tamper security sha256',
-        hint: 'DIAL',
-        run: () => jumpToSetting('security', 'integrity.key_file'),
-      },
-      {
-        group: 'SETTINGS',
-        label: 'Streamable HTTP MCP Server & CORS Origins',
-        sub: 'Settings › Security & Integrity · [http]',
-        val: d ? (d.http_enabled ? d.http_bind : 'OFF') : '',
-        valTone: d && d.http_enabled ? 'warn' : '',
-        keywords: 'http remote server bind port tailscale wireguard cors allowed_origins network lan token',
-        hint: 'DIAL',
-        run: () => jumpToSetting('security', 'http.enabled'),
-      },
-      {
-        group: 'SETTINGS',
-        label: 'Passive GitHub Release Update Check',
-        sub: 'Settings › Security & Integrity · updates.check_enabled',
-        val: d ? onOff(d.updates_check_enabled) : '',
-        valTone: d ? onTone(d.updates_check_enabled) : '',
-        keywords: 'updates airgap offline github release check interval',
-        hint: 'DIAL',
-        run: () => jumpToSetting('security', 'updates.check_enabled'),
-      },
-      {
-        group: 'SETTINGS',
-        label: 'Sleep Consolidation Schedule & Agent Permissions',
-        sub: '04 Dreaming · [sleep] & [[sleep.agents]]',
-        val: d ? (d.sleep_enabled ? `ON · ${d.sleep_interval_hours}h` : 'OFF') : '',
-        valTone: d ? onTone(d.sleep_enabled) : '',
-        keywords: 'sleep dreaming consolidation tool_policy kiroku_only read_only autonomous sandbox two pass agenda workdir',
-        hint: 'DREAM',
-        run: () => jumpToDreaming('sleep'),
-      },
-      {
-        group: 'SETTINGS',
-        label: 'Research Rigor Mode & Scoped Categories',
-        sub: '04 Dreaming · [rigor] (off / advisory / strict)',
-        val: d ? String(d.rigor_mode || 'off').toUpperCase() : '',
-        valTone: d && d.rigor_mode !== 'off' ? 'accent' : '',
-        keywords: 'rigor epistemic mode off advisory strict schema v4 categories projects soul boundary eureka drift',
-        hint: 'DREAM',
-        run: () => jumpToDreaming('rigor.mode'),
-      },
+      // SHARED DEEP SETTINGS CATALOG
+      ...buildSettingsCatalog(),
     ];
 
     // Harnesses
@@ -8339,10 +8503,10 @@
       items.push({
         group: 'LINEAGES',
         label: `Change & Crop Avatar: ${l.agent_id}${name}`,
-        sub: 'Settings › General & Lineages · 1:1 Square Editor',
+        sub: 'Lineages & Avatars · 1:1 Square Editor',
         keywords: `avatar pfp icon photo image crop picture ${l.agent_id} ${l.display_name || ''}`,
         hint: 'AVATAR',
-        run: () => { jumpToSetting('general', l.agent_id); openAvatarPicker(l.agent_id); },
+        run: () => { jumpToSetting('lineages', l.agent_id); openAvatarPicker(l.agent_id); },
       });
     });
 
@@ -9082,6 +9246,28 @@
       document.querySelectorAll('.set-nav-btn').forEach((b) => b.classList.toggle('active', b === btn));
       renderSettingsPanel();
     });
+  });
+  $('settings-search').addEventListener('input', (e) => renderSettingsSearch(e.target.value));
+  $('settings-search').addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      if (!settingsSearchRows.length) return;
+      e.preventDefault();
+      highlightSettingsSearch((settingsSearchIdx + (e.key === 'ArrowDown' ? 1 : -1) + settingsSearchRows.length) % settingsSearchRows.length);
+      settingsSearchRows[settingsSearchIdx].scrollIntoView({ block: 'nearest' });
+    } else if (e.key === 'Enter' && settingsSearchRows[settingsSearchIdx]) {
+      e.preventDefault();
+      settingsSearchRows[settingsSearchIdx].click();
+    } else if (e.key === 'Escape' && $('settings-search').value) {
+      e.preventDefault();
+      e.stopPropagation();
+      $('settings-search').value = '';
+      renderSettingsSearch('');
+    }
+  });
+  $('btn-settings-search-clear').addEventListener('click', () => {
+    $('settings-search').value = '';
+    renderSettingsSearch('');
+    $('settings-search').focus();
   });
 
   $('subtab-episodes').addEventListener('click', () => setFeedMode('episodes'));
@@ -10016,6 +10202,7 @@
   (async function boot() {
     loadKeybinds();
     syncKeybindHints();
+    syncSettingsNavBadges();
     try {
       const savedTheme = localStorage.getItem('kiroku.theme') === 'light' ? 'light' : 'dark';
       applyTheme(savedTheme);
