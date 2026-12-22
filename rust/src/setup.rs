@@ -1666,7 +1666,7 @@ pub fn run_init_full(config: &ChronicleConfig, opts: InitOptions<'_>) -> Result<
 
 /// Concise capability rundown for the current binary release (surfaced in `kiroku doctor`
 /// and once per lineage in `[UPGRADED: ...]` on the first `kiroku_boot` after an upgrade).
-pub const RELEASE_HIGHLIGHTS: &str = "Post-compaction auto-reboot ('kiroku hook post-compact', Claude SessionStart[compact] & Hermes re-anchor) + 'kiroku sync-harnesses' + discreet CREW veil & challenge_discreet";
+pub const RELEASE_HIGHLIGHTS: &str = "Opus 5.6 3-round security & privacy hardening (0 P0/0 P1): opaque private IDs, ledger-backed pre-promotion history redaction, <=9.5K UTF-16 Claude compact hook + open-pipe stdin reader, symlink/0600-safe sync, hardened Hermes plugin";
 
 /// Fast (~50 ms) health check across SQLite integrity, FTS/embedding coverage, ONNX assets,
 /// live daemon state, socket permissions, and backup freshness.

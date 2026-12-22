@@ -1024,6 +1024,25 @@ pub fn call_tool(
             let item_type = str_opt(args, "item_type").unwrap_or("");
             let item_id = str_opt(args, "item_id").unwrap_or("");
             let ag = str_opt(args, "agent_id").unwrap_or(default_ag);
+            let list_strict = |key: &str| -> anyhow::Result<()> {
+                match args.get(key) {
+                    None | Some(Value::Null) => Ok(()),
+                    Some(Value::Array(a)) if a.iter().all(Value::is_string) => Ok(()),
+                    Some(_) => Err(anyhow::anyhow!("{key} must be an array of strings")),
+                }
+            };
+            // A dropped scrub field on a one-way `visibility="group"` promotion would publish private text.
+            let scrub_type_err = ["title", "body", "reason"]
+                .iter()
+                .find_map(|k| opt_str_strict(k).err())
+                .or_else(|| {
+                    ["tags", "caused_by", "linked_to"]
+                        .iter()
+                        .find_map(|k| list_strict(k).err())
+                });
+            if let Some(e) = scrub_type_err {
+                return (format!("Error: {e}"), true);
+            }
             match (
                 opt_str_strict("visibility"),
                 opt_bool_strict("discreet"),

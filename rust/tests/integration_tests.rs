@@ -16853,3 +16853,278 @@ fn test_v144_r2_audit_legacy_promotion_redaction_four_sites_stdin_timeout_and_p3
         "must NOT append a duplicate Kiroku hook when custom matcher already runs it"
     );
 }
+
+fn r3_private(store: &ChronicleStore, title: &str, id: Option<&str>) -> String {
+    store
+        .record_episode(
+            title,
+            "R3-PRIVATE-BODY",
+            RecordEpisodeOpts {
+                episode_id: id,
+                author_agent: Some("alpha"),
+                visibility: "private",
+                category: "relational",
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .id
+}
+
+/// A store whose only Claude lineage is `opus`, so guessing a lineage WOULD inject its core.
+fn r3_one_lineage_store(dir: PathBuf) -> ChronicleConfig {
+    let (one_cfg, one) = make_store(dir);
+    one.register_agent("opus", "Opus", "claude", "claude", "v")
+        .unwrap();
+    one.core_update("identity", "R3-ONLY-LINEAGE-CORE", "init", Some("opus"))
+        .unwrap();
+    drop(one);
+    one_cfg
+}
+
+#[test]
+fn test_v144_r3_rebuild_keeps_promotion_cutoff() {
+    let td = tempfile::tempdir().unwrap();
+    let (cfg, store) = make_store(td.path().join("data"));
+    // A chain rebuild (documented keyed-HMAC upgrade) must not destroy the only promotion evidence.
+    let promoted = r3_private(&store, "R3-PRIVATE-TITLE", None);
+    store
+        .amend_item_with_privacy(
+            "episode",
+            &promoted,
+            AmendOpts {
+                title: Some("Clean"),
+                body: Some("clean"),
+                reason: "promote",
+                caller_agent: Some("alpha"),
+                ..Default::default()
+            },
+            Some("group"),
+            None,
+        )
+        .unwrap();
+    rusqlite::Connection::open(cfg.db_path())
+        .unwrap()
+        .execute(
+            "UPDATE episodes SET promoted_from_private_amend_id = NULL WHERE id = ?1",
+            rusqlite::params![promoted],
+        )
+        .unwrap();
+    store.reseal_integrity(None, "keyed upgrade", true).unwrap();
+    let rd = store
+        .read_item("episode", &promoted, 1, false, Some("beta"))
+        .unwrap();
+    assert!(!rd.to_string().contains("R3-PRIVATE"), "leaked: {rd}");
+    assert_eq!(rd["pre_promotion_history_redacted"], true);
+}
+
+#[test]
+fn test_v144_r3_mistyped_scrub_aborts_promotion() {
+    let td = tempfile::tempdir().unwrap();
+    let (_cfg, store) = make_store(td.path().join("data"));
+    // A mistyped scrub field must abort a one-way promotion, not publish the private text.
+    for (field, bad) in [
+        ("body", json!(["clean"])),
+        ("title", json!({"text": "clean"})),
+        ("tags", json!("[\"ok\"]")),
+    ] {
+        let id = r3_private(&store, "R3-PRIVATE-TITLE", None);
+        let mut args = json!({
+            "item_type": "episode", "item_id": id, "agent_id": "alpha",
+            "title": "Clean", "body": "clean", "tags": ["ok"], "visibility": "group"
+        });
+        args[field] = bad;
+        let resp = handle_jsonrpc_message(
+            &store,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "kiroku_amend", "arguments": args}}),
+            &CallContext {
+                default_agent_id: "alpha".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(resp["result"]["isError"], true, "{field} accepted: {resp}");
+        assert!(
+            store
+                .read_item("episode", &id, 1, false, Some("beta"))
+                .is_err(),
+            "{field}: private episode was published"
+        );
+    }
+}
+
+#[test]
+fn test_v144_r3_sibling_write_replies_are_redacted() {
+    let td = tempfile::tempdir().unwrap();
+    let (cfg, store) = make_store(td.path().join("data"));
+    // Replies to a sibling's own writes must not echo another lineage's private episode ID.
+    let legacy = r3_private(
+        &store,
+        "r3 legacy slug",
+        Some("ep-2026-12-22-alpha-r3-legacy-slug-abc123"),
+    );
+    let public = store
+        .record_episode(
+            "Public",
+            "p",
+            RecordEpisodeOpts {
+                author_agent: Some("alpha"),
+                visibility: "group",
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .id;
+    let ch = store
+        .consolidate_chapter(
+            "day",
+            "2026-12-22",
+            "2026-12-22",
+            "Group Chapter",
+            "s",
+            &[public],
+            Some("group"),
+            Some("alpha"),
+            &[],
+            &[legacy.clone()],
+            &[legacy.clone()],
+            false,
+        )
+        .unwrap();
+    let amended = store
+        .amend_item(
+            "chapter",
+            &ch.id,
+            AmendOpts {
+                tags: Some(vec!["t".into()]),
+                reason: "tag",
+                caller_agent: Some("beta"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(!amended.to_string().contains("r3-legacy-slug"), "{amended}");
+    let set_fact = |who: &'static str| {
+        store
+            .fact_set(
+                "R3",
+                "status",
+                "ok",
+                "group",
+                Some(who),
+                None,
+                None,
+                None,
+                1.0,
+                "",
+                true,
+                false,
+            )
+            .unwrap()
+    };
+    let fid = set_fact("alpha")["fact"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    rusqlite::Connection::open(cfg.db_path())
+        .unwrap()
+        .execute(
+            "UPDATE facts SET source_episode_id = ?1 WHERE id = ?2",
+            rusqlite::params![legacy, fid],
+        )
+        .unwrap();
+    store
+        .reseal_integrity(None, "simulate a sealed pre-v1.4.4 fact", false)
+        .unwrap();
+    let again = set_fact("beta");
+    assert_eq!(again["unchanged"], true);
+    assert!(!again.to_string().contains("r3-legacy-slug"), "{again}");
+}
+
+#[test]
+fn test_v144_r3_private_and_missing_ids_look_identical() {
+    let td = tempfile::tempdir().unwrap();
+    let (_cfg, store) = make_store(td.path().join("data"));
+    let legacy = r3_private(
+        &store,
+        "r3 legacy slug",
+        Some("ep-2026-12-22-alpha-r3-legacy-slug-abc123"),
+    );
+    // A sibling cannot tell a private episode from a missing one.
+    let missing = "ep-2026-12-22-alpha-r3-legacy-slug-000000";
+    let probe = |id: &str| {
+        let consolidate = store
+            .consolidate_chapter(
+                "day",
+                "2026-12-22",
+                "2026-12-22",
+                "t",
+                "s",
+                &[id.to_string()],
+                Some("beta"),
+                None,
+                &[],
+                &[],
+                &[],
+                false,
+            )
+            .unwrap_err();
+        let amend = store
+            .amend_item(
+                "episode",
+                id,
+                AmendOpts {
+                    tags: Some(vec!["t".into()]),
+                    caller_agent: Some("beta"),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        format!("{consolidate} | {amend}").replace(id, "<id>")
+    };
+    assert_eq!(probe(&legacy), probe(missing));
+}
+
+#[test]
+fn test_v144_r3_stdin_timeout_guard_on_one_lineage_store() {
+    let td = tempfile::tempdir().unwrap();
+    let one_cfg = r3_one_lineage_store(td.path().join("one"));
+    let hook = |timed_out: bool| {
+        kiroku::setup::run_post_compact_hook_with_stdin_state(
+            &one_cfg, "claude", None, None, "auto", None, timed_out,
+        )
+        .unwrap()
+    };
+    assert!(hook(false).contains("R3-ONLY-LINEAGE-CORE"), "control");
+    assert!(!hook(true).contains("R3-ONLY-LINEAGE-CORE"));
+}
+
+#[test]
+fn test_v144_r3_unparseable_stdin_at_eof_never_guesses() {
+    let td = tempfile::tempdir().unwrap();
+    let one_cfg = r3_one_lineage_store(td.path().join("one"));
+    // Bytes that hit EOF without ever parsing are as unverifiable as a timeout (real CLI reader).
+    let pad = "x".repeat(70_000);
+    for payload in [
+        format!(r#"{{"model":"claude-sonnet-5-6","pad":"{pad}"}}"#),
+        "\u{feff}{\"model\":\"claude-sonnet-5-6\"}".to_string(),
+    ] {
+        use std::io::Write;
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_kiroku"))
+            .arg("--data-dir")
+            .arg(&one_cfg.data_dir)
+            .args(["hook", "post-compact", "--harness", "claude"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(payload.as_bytes());
+        let out = child.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("RE-BOOT REQUIRED"), "{text}");
+        assert!(!text.contains("R3-ONLY-LINEAGE-CORE"));
+    }
+}

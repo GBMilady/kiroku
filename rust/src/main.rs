@@ -891,13 +891,14 @@ fn main() -> Result<()> {
                             }
                         }
                     }
+                    let got_bytes = acc.iter().any(|b| !b.is_ascii_whitespace());
                     let parsed_text = String::from_utf8(acc).ok().filter(|s| !s.trim().is_empty());
                     let has_valid_json = parsed_text.as_deref().is_some_and(|s| {
                         serde_json::from_str::<serde_json::Value>(s.trim()).is_ok()
                     });
                     if has_valid_json {
                         (parsed_text, false)
-                    } else if timed_out {
+                    } else if timed_out || got_bytes {
                         (None, true)
                     } else {
                         (parsed_text, false)

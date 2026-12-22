@@ -2443,6 +2443,9 @@ impl ChronicleStore {
         ch: &mut Chapter,
         caller: &str,
     ) -> Result<()> {
+        if ch.author_agent == caller {
+            return Ok(());
+        }
         ch.caused_by =
             Self::filter_visible_causal_ids(conn, std::mem::take(&mut ch.caused_by), caller)?;
         ch.linked_to =
@@ -2457,6 +2460,9 @@ impl ChronicleStore {
         fact: &mut Fact,
         caller: &str,
     ) -> Result<()> {
+        if fact.author_agent == caller {
+            return Ok(());
+        }
         let Some(ref src_id) = fact.source_episode_id else {
             return Ok(());
         };
@@ -3014,15 +3020,22 @@ impl ChronicleStore {
             let mut private_ids: Vec<String> = Vec::new();
             {
                 let mut stmt = tx.prepare(&format!(
-                    "SELECT id, visibility FROM episodes WHERE id IN ({ph})"
+                    "SELECT id, visibility, author_agent FROM episodes WHERE id IN ({ph})"
                 ))?;
                 let rows = stmt
                     .query_map(params_from_iter(ch.episode_ids.iter()), |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
                     })?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
-                for (eid, vis) in rows {
+                for (eid, vis, ep_author) in rows {
                     if vis != "group" {
+                        if ep_author != ch.written_by {
+                            continue; // reported as unknown, exactly like a missing ID
+                        }
                         private_ids.push(eid.clone());
                     }
                     found.insert(eid);
@@ -3333,6 +3346,11 @@ impl ChronicleStore {
                             )?;
                             let mut refreshed = ex.clone();
                             refreshed.recorded_at = fact.recorded_at.clone();
+                            Self::redact_fact_private_source_for_caller(
+                                &tx,
+                                &mut refreshed,
+                                &author,
+                            )?;
                             tx.commit()?;
                             let _ = crate::integrity::sync_anchor_file(
                                 &conn,
@@ -3347,8 +3365,10 @@ impl ChronicleStore {
                                 "refreshed": true,
                             }));
                         }
+                        let mut shown = ex.clone();
+                        Self::redact_fact_private_source_for_caller(&tx, &mut shown, &author)?;
                         return Ok(json!({
-                            "fact": ex.to_value(Some(&author)),
+                            "fact": shown.to_value(Some(&author)),
                             "superseded_ids": [],
                             "unchanged": true,
                         }));
@@ -7874,6 +7894,9 @@ impl ChronicleStore {
                     .optional()?
                     .ok_or_else(|| anyhow!("Episode not found: {item_id}"))?;
                 if ep.author_agent != caller {
+                    if ep.visibility == "private" {
+                        return Err(anyhow!("Episode not found: {item_id}"));
+                    }
                     return Err(anyhow!(
                         "Only author '{}' may amend episode {item_id} (caller='{caller}')",
                         ep.author_agent
@@ -8073,7 +8096,7 @@ impl ChronicleStore {
         }
 
         // Chapter amend — single-lock atomic read-modify-write transaction
-        let (ch, amend_cnt) = {
+        let (ch, ch_for_caller, amend_cnt) = {
             let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
             let tx = conn.transaction()?;
             let resolved_id = Self::resolve_item_id_conn(&tx, "chapters", item_id, Some(&caller))?;
@@ -8175,7 +8198,9 @@ impl ChronicleStore {
                 self.integrity_key(),
                 crate::integrity::AnchorReset::None,
             );
-            (ch, cnt)
+            let mut ch_for_caller = ch.clone();
+            Self::redact_chapter_private_links_for_caller(&conn, &mut ch_for_caller, &caller)?;
+            (ch, ch_for_caller, cnt)
         };
 
         if opts.embed && self.embedder.is_some() {
@@ -8209,7 +8234,7 @@ impl ChronicleStore {
             "amended": true,
             "item_type": "chapter",
             "amendment_count": amend_cnt,
-            "item": ch.to_value(Some(&caller)),
+            "item": ch_for_caller.to_value(Some(&caller)),
         }))
     }
 

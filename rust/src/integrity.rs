@@ -322,6 +322,35 @@ pub(crate) fn episode_promotion_amend_id_from_ledger(
     None
 }
 
+/// Persist ledger-derived promotion cutoffs into the sealed `promoted_from_private_amend_id` column.
+/// `--force-rebuild-chain` deletes the ledger, which is the only evidence of a pre-v1.4.4
+/// `private -> group` promotion, so this MUST run before that delete (the rebuild re-digests rows).
+fn persist_legacy_promotion_cutoffs(
+    conn: &Connection,
+    scopes_filter: Option<&BTreeSet<String>>,
+) -> Result<()> {
+    let rows: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT id, author_agent FROM episodes \
+             WHERE visibility = 'group' AND promoted_from_private_amend_id IS NULL",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    for (id, author) in rows {
+        // Never touch a scope that is not being re-sealed in this rebuild.
+        if scopes_filter.is_some_and(|f| !f.contains(&author)) {
+            continue;
+        }
+        if let Some(amend_id) = episode_promotion_amend_id_from_ledger(conn, &id) {
+            conn.execute(
+                "UPDATE episodes SET promoted_from_private_amend_id = ?1 WHERE id = ?2",
+                params![amend_id, id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Derive the exact `amendment_history.id` of the most recent `discreet: 0 -> 1` transition for
 /// a pre-v1.4.4 discreet episode (`discreet_reason IS NULL`), so unrelated later amendments can
 /// never overwrite or invent a discreet veil reason.
@@ -5534,6 +5563,7 @@ pub fn reseal_integrity(
         .unwrap_or_else(|| GENESIS_PREV_HASH.to_string());
 
     if force_rebuild_chain {
+        persist_legacy_promotion_cutoffs(&tx, scopes_filter)?;
         if let Some(filter) = scopes_filter {
             for sc in filter {
                 tx.execute("DELETE FROM integrity_ledger WHERE scope = ?1", params![sc])?;
