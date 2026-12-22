@@ -2422,9 +2422,8 @@ fn ensure_json_permission_allow(settings_path: &Path, rule: &str) -> Result<bool
         .ok_or_else(|| anyhow!("permissions.allow is not an array"))?;
     if !arr.iter().any(|v| v.as_str() == Some(rule)) {
         arr.push(json!(rule));
-        let tmp = settings_path.with_extension(format!("tmp.{}", std::process::id()));
-        fs::write(&tmp, serde_json::to_string_pretty(&doc)? + "\n")?;
-        fs::rename(&tmp, settings_path)?;
+        let rendered = serde_json::to_string_pretty(&doc)? + "\n";
+        atomic_write_preserving_mode(settings_path, rendered.as_bytes())?;
         return Ok(true);
     }
     Ok(false)
@@ -2535,13 +2534,118 @@ pub fn ensure_claude_post_compact_hook(
         }));
     }
 
-    let tmp = settings_path.with_extension(format!("tmp.{}", std::process::id()));
-    fs::write(&tmp, serde_json::to_string_pretty(&doc)? + "\n")?;
-    fs::rename(&tmp, settings_path)?;
+    let rendered = serde_json::to_string_pretty(&doc)? + "\n";
+    atomic_write_preserving_mode(settings_path, rendered.as_bytes())?;
     Ok(true)
 }
 
-fn claude_post_compact_hook_status(settings_path: &Path, expected_cmd: &str) -> &'static str {
+/// Tokenize a simple POSIX/Windows hook command string (handling single & double quotes)
+/// so we can inspect `--data-dir` and custom flags without clobbering another store's hook.
+fn split_hook_command_tokens(cmd: &str) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            } else {
+                cur.push(c);
+            }
+            in_token = true;
+            continue;
+        }
+        if in_double {
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else if c == '"' {
+                in_double = false;
+            } else {
+                cur.push(c);
+            }
+            in_token = true;
+            continue;
+        }
+        match c {
+            '\'' => {
+                in_single = true;
+                in_token = true;
+            }
+            '"' => {
+                in_double = true;
+                in_token = true;
+            }
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                    in_token = true;
+                }
+            }
+            ';' | '|' | '&' | '>' | '<' | '`' | '\n' | '\r' => {
+                // Shell compound / wrapper syntax -> treat as customized.
+                return None;
+            }
+            ch if ch.is_whitespace() => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut cur));
+                    in_token = false;
+                }
+            }
+            ch => {
+                cur.push(ch);
+                in_token = true;
+            }
+        }
+    }
+    if in_single || in_double {
+        return None;
+    }
+    if in_token {
+        tokens.push(cur);
+    }
+    Some(tokens)
+}
+
+/// Inspect an existing Kiroku `hook post-compact` command and return whether it is a stock
+/// auto-managed command for `data_dir` (same canonical store, no custom flags like `--agent-id`,
+/// `--budget`, `--format`, or shell wrapping).
+fn is_stock_claude_post_compact_command_for_store(cmd: &str, data_dir: &Path) -> bool {
+    let Some(tokens) = split_hook_command_tokens(cmd) else {
+        return false;
+    };
+    // Exact stock shape: `<kiroku_bin> --data-dir <dir> hook post-compact --harness claude`
+    if tokens.len() != 7 {
+        return false;
+    }
+    if tokens[1] != "--data-dir"
+        || tokens[3] != "hook"
+        || tokens[4] != "post-compact"
+        || tokens[5] != "--harness"
+        || !tokens[6].eq_ignore_ascii_case("claude")
+    {
+        return false;
+    }
+    let existing_dir = expand_tilde(&tokens[2]);
+    let canon_existing = fs::canonicalize(&existing_dir).unwrap_or(existing_dir);
+    let canon_target = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    canon_existing == canon_target
+}
+
+/// Classify Claude Code's `hooks.SessionStart[matcher="compact"]` entry:
+/// - `"missing"`: no Kiroku post-compact hook exists yet
+/// - `"up_to_date"`: exact match with `expected_cmd`
+/// - `"outdated"`: stock Kiroku command for THIS same `data_dir` (e.g. binary path changed)
+/// - `"customized"`: points to a different `--data-dir` or carries custom flags/wrapping
+fn claude_post_compact_hook_status(
+    settings_path: &Path,
+    expected_cmd: &str,
+    data_dir: &Path,
+) -> &'static str {
     let Ok(raw) = fs::read_to_string(settings_path) else {
         return "missing";
     };
@@ -2553,7 +2657,7 @@ fn claude_post_compact_hook_status(settings_path: &Path, expected_cmd: &str) -> 
         .and_then(|h| h.get("SessionStart"))
         .and_then(Value::as_array)
     else {
-        return "outdated";
+        return "missing";
     };
     for group in arr {
         if group.get("matcher").and_then(Value::as_str) == Some("compact")
@@ -2563,22 +2667,30 @@ fn claude_post_compact_hook_status(settings_path: &Path, expected_cmd: &str) -> 
                 if let Some(cmd) = h.get("command").and_then(Value::as_str)
                     && is_kiroku_post_compact_command(cmd)
                 {
-                    return if cmd == expected_cmd {
-                        "up_to_date"
-                    } else {
+                    if cmd == expected_cmd {
+                        return "up_to_date";
+                    }
+                    return if is_stock_claude_post_compact_command_for_store(cmd, data_dir) {
                         "outdated"
+                    } else {
+                        "customized"
                     };
                 }
             }
         }
     }
-    "outdated"
+    "missing"
 }
+
+/// Hard safety ceiling for Claude Code's `SessionStart` hook stdout (Claude Code truncates
+/// hook outputs larger than 10,000 chars into a 2,000-char preview, breaking JSON wrappers).
+const CLAUDE_HOOK_MAX_OUTPUT_CHARS: usize = 9_500;
 
 /// Execute a deterministic post-compaction re-anchor hook (used by Claude Code's
 /// `SessionStart[matcher="compact"]` hook and any other harness compaction hook).
-/// Resolves lineage from explicit `agent_id`, optional hook stdin JSON `model`, or store state;
-/// refuses to guess the wrong sister's `self_core` when a multi-model Claude store is ambiguous.
+/// Resolves lineage from explicit `agent_id`, optional hook stdin JSON `model`/`cwd`, or store
+/// state; refuses to guess the wrong sister's `self_core` when a Claude store is empty or
+/// multi-lineage, never creates a missing DB on disk, and keeps Claude JSON strictly <= 9,500 chars.
 pub fn run_post_compact_hook(
     config: &ChronicleConfig,
     harness: &str,
@@ -2588,6 +2700,9 @@ pub fn run_post_compact_hook(
     stdin_json: Option<&str>,
 ) -> Result<String> {
     let harness_lc = harness.trim().to_ascii_lowercase();
+    let fmt = format.trim().to_ascii_lowercase();
+    let use_claude_json = fmt == "claude-json" || (fmt == "auto" && harness_lc == "claude");
+
     let stdin_val: Option<Value> = stdin_json
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -2601,8 +2716,31 @@ pub fn run_post_compact_hook(
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     });
+    let stdin_cwd = stdin_val.as_ref().and_then(|v| {
+        v.get("cwd")
+            .or_else(|| v.get("workspace"))
+            .or_else(|| v.get("project_dir"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    });
 
+    // Check exact full-model alias in `[aliases]` BEFORE falling back to family heuristics
+    // (so e.g. `"claude-opus-5-6" = "opus-5-6"` wins over `infer_agent_from_model` -> `"opus"`).
     let resolved_from_model = stdin_model.as_deref().and_then(|m| {
+        let m_lc = m.trim().to_ascii_lowercase();
+        if let Some((_, target)) = config
+            .agent_aliases
+            .iter()
+            .find(|(k, _)| k.trim().to_ascii_lowercase() == m_lc)
+        {
+            return Some(crate::config::normalize_agent_id_with_aliases(
+                Some(target),
+                &config.default_agent_id,
+                &config.agent_aliases,
+            ));
+        }
         let inferred = crate::extractor::infer_agent_from_model(Some(m), "");
         if inferred.trim().is_empty() {
             None
@@ -2615,12 +2753,6 @@ pub fn run_post_compact_hook(
         }
     });
 
-    let eff_budget = budget.unwrap_or(config.brief_budget_bytes.min(8192)).clamp(
-        crate::config::MIN_BRIEF_BUDGET_BYTES,
-        crate::config::MAX_BRIEF_BUDGET_BYTES,
-    );
-
-    let store = ChronicleStore::open(config.clone())?;
     let mut target_agent: Option<String> = explicit_agent
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -2633,36 +2765,73 @@ pub fn run_post_compact_hook(
         })
         .or(resolved_from_model);
 
+    // Apply `[workspace_aliases]` from hook stdin `cwd`/`workspace` (both `<ws>:<lineage>`
+    // when lineage is known, and workspace-wide `<ws>` when model was omitted).
+    if let Some(ref ws) = stdin_cwd
+        && !config.workspace_aliases.is_empty()
+    {
+        if let Some(ref ag) = target_agent {
+            target_agent = Some(config.apply_workspace_alias(ws, ag));
+        } else {
+            let sentinel = "__kiroku_unresolved__";
+            let mapped = config.apply_workspace_alias(ws, sentinel);
+            if mapped != sentinel {
+                target_agent = Some(mapped);
+            }
+        }
+    }
+
+    // Never auto-create a fresh empty SQLite DB from a hook invocation if the store does not
+    // exist yet (e.g. deleted/unmounted/throwaway data_dir).
+    if !config.db_path().is_file() {
+        let hint_agent = target_agent.as_deref().unwrap_or("<your_lineage>");
+        let directive = format!(
+            "[POST-COMPACTION KIROKU RE-BOOT REQUIRED]\n\
+             Context compaction just occurred, and no Kiroku database was found at {}.\n\
+             BEFORE replying, call `kiroku_boot(agent_id=\"{hint_agent}\")` once your Kiroku store is available so you re-anchor in your own verbatim `self_core`, `user`, `group_core`, and active facts.",
+            config.db_path().display()
+        );
+        return format_post_compact_output(&harness_lc, format, &directive);
+    }
+
+    let store = ChronicleStore::open(config.clone())?;
+
     if target_agent.is_none() {
-        let registered: Vec<String> = store
-            .list_agents()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|a| a.agent_id)
-            .collect();
+        let registered = store.list_agents().unwrap_or_default();
         if harness_lc == "claude" {
-            let claude_lineages: Vec<&String> = registered
+            let claude_lineages: Vec<String> = registered
                 .iter()
-                .filter(|id| {
+                .filter(|a| {
+                    let id = a.agent_id.to_ascii_lowercase();
+                    let fam = a.model_family.to_ascii_lowercase();
+                    let h = a.harness.to_ascii_lowercase();
                     matches!(
                         id.as_str(),
                         "opus" | "mythos" | "fable" | "sonnet" | "haiku" | "claude"
-                    )
+                    ) || fam.contains("claude")
+                        || fam.contains("anthropic")
+                        || h.contains("claude")
                 })
+                .map(|a| a.agent_id.clone())
                 .collect();
             if claude_lineages.len() == 1 {
                 target_agent = Some(claude_lineages[0].clone());
-            } else if claude_lineages.len() > 1 {
-                // Multi-model Claude setup without `model` in hook stdin: emit a crisp, zero-drift
-                // directive rather than injecting the wrong sister's `self_core`!
-                let names = claude_lineages
-                    .iter()
-                    .map(|s| s.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
+            } else {
+                // Zero OR multiple Claude lineages registered without an explicit model/agent:
+                // emit a crisp directive instead of falling back to `config.default_agent_id`
+                // (which could belong to a non-Claude sibling like `neon`!).
+                let detail = if claude_lineages.is_empty() {
+                    "no Claude lineage could be inferred from the hook payload or roster"
+                        .to_string()
+                } else {
+                    format!(
+                        "multiple Claude lineages are registered ({}) and the hook did not receive a model name",
+                        claude_lineages.join(", ")
+                    )
+                };
                 let directive = format!(
                     "[POST-COMPACTION KIROKU RE-BOOT REQUIRED]\n\
-                     Context compaction just occurred in a multi-lineage Claude environment ({names}) and the hook did not receive a model name.\n\
+                     Context compaction just occurred ({detail}).\n\
                      BEFORE replying, immediately call `kiroku_boot(agent_id=\"<your_lineage>\")` (and `stage=\"context\"` if `[STAGE 2 AVAILABLE]` appears) so you re-anchor in your own verbatim `self_core`, `user`, `group_core`, and active facts."
                 );
                 return format_post_compact_output(&harness_lc, format, &directive);
@@ -2674,14 +2843,44 @@ pub fn run_post_compact_hook(
     }
 
     let agent = target_agent.unwrap_or_else(|| config.default_agent_id.clone());
+    let default_cap = if use_claude_json { 7_000 } else { 8_192 };
+    let eff_budget = budget
+        .unwrap_or(config.brief_budget_bytes.min(default_cap))
+        .clamp(
+            crate::config::MIN_BRIEF_BUDGET_BYTES,
+            crate::config::MAX_BRIEF_BUDGET_BYTES,
+        );
+
     let payload = store.boot(Some(&agent), 6, 4, 4, 16)?;
-    let brief = crate::brief::render_boot_brief(&payload, eff_budget);
-    let body = format!(
-        "[POST-COMPACTION KIROKU RE-BOOT — live Tier 1 core memory re-anchored automatically for `{agent}`]\n\
-         If `[STAGE 2 AVAILABLE]` appears below, call `kiroku_boot(agent_id=\"{agent}\", stage=\"context\")` for full multi-harness context.\n\n\
-         {brief}"
-    );
-    format_post_compact_output(&harness_lc, format, &body)
+    let build_body = |b: usize| -> String {
+        let brief = crate::brief::render_boot_brief(&payload, b);
+        format!(
+            "[POST-COMPACTION KIROKU RE-BOOT — live Tier 1 core memory re-anchored automatically for `{agent}`]\n\
+             If `[STAGE 2 AVAILABLE]` appears below, call `kiroku_boot(agent_id=\"{agent}\", stage=\"context\")` for full multi-harness context.\n\n\
+             {brief}"
+        )
+    };
+
+    let body = build_body(eff_budget);
+    let rendered = format_post_compact_output(&harness_lc, format, &body)?;
+    if use_claude_json && rendered.chars().count() > CLAUDE_HOOK_MAX_OUTPUT_CHARS {
+        // Retry once at the minimum brief budget before falling back to a concise directive so
+        // Claude Code NEVER truncates our JSON wrapper at its 10,000-char hook output ceiling.
+        if eff_budget > crate::config::MIN_BRIEF_BUDGET_BYTES {
+            let tighter = build_body(crate::config::MIN_BRIEF_BUDGET_BYTES);
+            let tighter_rendered = format_post_compact_output(&harness_lc, format, &tighter)?;
+            if tighter_rendered.chars().count() <= CLAUDE_HOOK_MAX_OUTPUT_CHARS {
+                return Ok(tighter_rendered);
+            }
+        }
+        let directive = format!(
+            "[POST-COMPACTION KIROKU RE-BOOT REQUIRED]\n\
+             Context compaction just occurred for `{agent}`, and the inline Tier 1 boot brief exceeded Claude Code's 10,000-character hook output limit.\n\
+             BEFORE replying, immediately call `kiroku_boot(agent_id=\"{agent}\")` (and `stage=\"context\"` if `[STAGE 2 AVAILABLE]` appears) so you load your full verbatim `self_core`, `user`, `group_core`, and active facts via MCP."
+        );
+        return format_post_compact_output(&harness_lc, format, &directive);
+    }
+    Ok(rendered)
 }
 
 fn format_post_compact_output(harness_lc: &str, format: &str, body: &str) -> Result<String> {
@@ -3678,24 +3877,54 @@ pub fn upsert_hermes_mcp_server_yaml(
         out.join("\n") + "\n"
     } else {
         let mut lines: Vec<String> = existing.lines().map(str::to_string).collect();
-        // Find active top-level `mcp_servers:` key at column 0 (ignoring commented `# mcp_servers:`)
-        let section_idx = lines.iter().position(|line| {
-            if let Some(rest) = line.strip_prefix("mcp_servers:") {
-                let code = rest.split('#').next().unwrap_or("").trim();
-                code.is_empty() || code == "{}" || code == "null" || code == "~"
-            } else {
-                false
+        // Refuse YAML shapes our lightweight line editor cannot safely preserve without risking
+        // sibling-server loss: quoted `"mcp_servers":` / `'mcp_servers':`, non-empty flow mappings
+        // (`mcp_servers: { other: ... }`), duplicate top-level `mcp_servers:` keys, or anchors/merge keys.
+        let mut section_indices: Vec<usize> = Vec::new();
+        for (idx, line) in lines.iter().enumerate() {
+            let trimmed_end = line.trim_end();
+            if trimmed_end.is_empty() || trimmed_end.trim_start().starts_with('#') {
+                continue;
             }
-        });
+            if !line.starts_with(' ') && !line.starts_with('\t') {
+                if line.starts_with("\"mcp_servers\":") || line.starts_with("'mcp_servers':") {
+                    return Err(anyhow!(
+                        "Refusing to auto-edit {}: quoted `mcp_servers` key is not supported by the line editor; update it manually.",
+                        config_path.display()
+                    ));
+                }
+                if let Some(rest) = line.strip_prefix("mcp_servers:") {
+                    let code = rest.split('#').next().unwrap_or("").trim();
+                    if !(code.is_empty() || code == "{}" || code == "null" || code == "~") {
+                        return Err(anyhow!(
+                            "Refusing to auto-edit {}: `mcp_servers` uses flow/anchor syntax (`{code}`) that the line editor cannot preserve without risking sibling entries; update it manually.",
+                            config_path.display()
+                        ));
+                    }
+                    section_indices.push(idx);
+                }
+            }
+        }
+        if section_indices.len() > 1 {
+            return Err(anyhow!(
+                "Refusing to auto-edit {}: multiple top-level `mcp_servers:` keys found; deduplicate manually.",
+                config_path.display()
+            ));
+        }
+        let section_idx = section_indices.first().copied();
 
         if let Some(sec_start) = section_idx {
-            lines[sec_start] = "mcp_servers:".to_string();
-
             let mut sec_end = lines.len();
             for (idx, line) in lines.iter().enumerate().skip(sec_start + 1) {
                 let trimmed = line.trim();
                 if trimmed.is_empty() || trimmed.starts_with('#') {
                     continue;
+                }
+                if line.starts_with('\t') {
+                    return Err(anyhow!(
+                        "Refusing to auto-edit {}: tab indentation inside `mcp_servers:` is unsupported; update it manually.",
+                        config_path.display()
+                    ));
                 }
                 let indent = line.len() - line.trim_start_matches(' ').len();
                 if indent == 0 {
@@ -3704,7 +3933,53 @@ pub fn upsert_hermes_mcp_server_yaml(
                 }
             }
 
+            // Inspect all lines inside `mcp_servers:` for unsupported YAML constructs before modifying.
             let mut child_indent: Option<usize> = None;
+            for line in &lines[sec_start + 1..sec_end] {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                if line.starts_with('\t') || line.trim_start_matches(' ').starts_with('\t') {
+                    return Err(anyhow!(
+                        "Refusing to auto-edit {}: tab indentation inside `mcp_servers:` is unsupported; update it manually.",
+                        config_path.display()
+                    ));
+                }
+                let indent = line.len() - line.trim_start_matches(' ').len();
+                let code = trimmed.split(" #").next().unwrap_or(trimmed).trim();
+                if code.starts_with("<<:") {
+                    return Err(anyhow!(
+                        "Refusing to auto-edit {}: YAML merge key (`<<:`) inside `mcp_servers:` is unsupported; update it manually.",
+                        config_path.display()
+                    ));
+                }
+                let ci = *child_indent.get_or_insert(indent.max(2));
+                if indent == ci {
+                    if code.starts_with('"') || code.starts_with('\'') {
+                        return Err(anyhow!(
+                            "Refusing to auto-edit {}: quoted server key inside `mcp_servers:` (`{code}`) is unsupported; update it manually.",
+                            config_path.display()
+                        ));
+                    }
+                    if let Some((_, val_part)) = code.split_once(':') {
+                        let v = val_part.trim();
+                        if v.starts_with('{')
+                            || v.starts_with('[')
+                            || v.starts_with('&')
+                            || v.starts_with('*')
+                        {
+                            return Err(anyhow!(
+                                "Refusing to auto-edit {}: flow/anchor syntax inside `mcp_servers:` (`{code}`) is unsupported; update it manually.",
+                                config_path.display()
+                            ));
+                        }
+                    }
+                }
+            }
+
+            lines[sec_start] = "mcp_servers:".to_string();
+
             let mut existing_entry: Option<(usize, usize)> = None;
             let mut last_content_line = sec_start;
 
@@ -3762,15 +4037,13 @@ pub fn upsert_hermes_mcp_server_yaml(
         }
     };
 
-    let tmp_path =
-        config_path.with_file_name(format!(".config.yaml.kiroku.tmp.{}", std::process::id()));
-    fs::write(&tmp_path, updated)?;
+    let had_existing = config_path.exists();
+    atomic_write_preserving_mode(config_path, updated.as_bytes())?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    if !had_existing {
+        let target = fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
+        let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o600));
     }
-    fs::rename(&tmp_path, config_path)?;
     Ok(())
 }
 
@@ -3928,6 +4201,7 @@ pub const PROTOCOL_MARKER_END: &str = "<!-- kiroku:protocol:end -->";
 /// can safely distinguish unmodified older Kiroku skills from customized/self-modified skills
 /// (such as Hermes Agent self-learning edits) and never clobber user customizations.
 const KNOWN_STOCK_SKILL_SHA256S: &[&str] = &[
+    "c9d799f47f4a65f5a40dfc52981584f92b78cd05e686c88dc58f7f0d68e9bdee", // v1.4.3
     "4daf94e1071a824b83a44689b364c1acccf324328ea0e64cdbbbcc6d4849d105", // dev 9ca4ab0
     "10ece09edb2555054b7df3392836511045fcd5970960c4b0d062ab91634abbce", // v1.4.2
     "56fb254fa66a04bb96f14af96e7ad2573f2259e4fb894b778a06fc7ee17387dd", // v1.4.0..v1.4.1
@@ -3944,6 +4218,35 @@ const KNOWN_STOCK_SKILL_SHA256S: &[&str] = &[
     "d8046aa214c2063312ef52d59aa270e8099af1b442d60887f48770e65a050591",
     "36fd331521fdcddb1ebabf9607d6dc9749e4ad21c40716265526dd53683ef658",
     "206a8e657a40ff1f9448313895c1449892017fdc2f75b1c3251e971b6189846d",
+];
+
+/// SHA-256 digests of historical stock `plugins/hermes/kiroku/*` files so `sync-harnesses`
+/// never clobbers locally customized Hermes plugin files unless `--force` is passed.
+const KNOWN_STOCK_PLUGIN_SHA256S: &[(&str, &str)] = &[
+    (
+        "plugin.yaml",
+        "5386c8be56f6519e72c865dd27b067498b7c1907f5231b853ecf685170a869fc",
+    ),
+    (
+        "config_schema.py",
+        "a567d66672490e53cca555b8c4da8221dee94161ef6ecee4b8bf5b758d8b4e98",
+    ),
+    (
+        "client.py",
+        "91b10ee9964bec09836cb6e2dadaa56abe16706e20931bb0a863603bd3c824af",
+    ),
+    (
+        "__init__.py",
+        "2e1edbd8a4eb1a16839d496cc663db700cd4976c244e9c6f6298116d0bc2ef32", // v1.4.2
+    ),
+    (
+        "__init__.py",
+        "16810b27c5607d96f6a0c2f677d7cce19872ed90de588656e6eba0abd1420e9e", // v1.4.3
+    ),
+    (
+        "README.md",
+        "0bcbb4c5534a3b7148fdfc0225ad76197878a0d5f63095c3a3642d4aad44c662",
+    ),
 ];
 
 fn sha256_bytes_hex(bytes: &[u8]) -> String {
@@ -3973,51 +4276,107 @@ When the `kiroku` MCP server is available:\n\
 }
 
 /// Replace only the fenced [`PROTOCOL_MARKER_BEGIN`]..[`PROTOCOL_MARKER_END`] span inside `existing`.
-/// Returns `None` if the file does not contain valid markers (unmanaged file — never modified).
+/// Requires exact whole-line marker matches (`line.trim() == marker`), with **exactly one** begin
+/// line and **exactly one** end line where `begin < end`; otherwise returns `None` (unmanaged file,
+/// never modified so duplicate/unclosed markers or inline prose mentions can never eat user text).
 pub fn upsert_fenced_protocol_block(existing: &str, block: &str) -> Option<(String, bool)> {
-    let start = existing.find(PROTOCOL_MARKER_BEGIN)?;
-    let after_begin = start + PROTOCOL_MARKER_BEGIN.len();
-    let rel_end = existing[after_begin..].find(PROTOCOL_MARKER_END)?;
-    let end = after_begin + rel_end + PROTOCOL_MARKER_END.len();
-    let replacement = format!(
-        "{PROTOCOL_MARKER_BEGIN}\n{}\n{PROTOCOL_MARKER_END}",
-        block.trim()
-    );
+    let mut begin_spans: Vec<(usize, usize, usize)> = Vec::new();
+    let mut end_spans: Vec<(usize, usize, usize)> = Vec::new();
+    let mut offset = 0usize;
+    let mut line_idx = 0usize;
+    for raw_line in existing.split_inclusive('\n') {
+        let content_end = offset + raw_line.trim_end_matches(['\r', '\n']).len();
+        let trimmed = raw_line.trim();
+        if trimmed == PROTOCOL_MARKER_BEGIN {
+            begin_spans.push((line_idx, offset, content_end));
+        } else if trimmed == PROTOCOL_MARKER_END {
+            end_spans.push((line_idx, offset, content_end));
+        }
+        offset += raw_line.len();
+        line_idx += 1;
+    }
+    if offset < existing.len() {
+        let tail = &existing[offset..];
+        let content_end = offset + tail.trim_end_matches(['\r', '\n']).len();
+        let trimmed = tail.trim();
+        if trimmed == PROTOCOL_MARKER_BEGIN {
+            begin_spans.push((line_idx, offset, content_end));
+        } else if trimmed == PROTOCOL_MARKER_END {
+            end_spans.push((line_idx, offset, content_end));
+        }
+    }
+    if begin_spans.len() != 1 || end_spans.len() != 1 {
+        return None;
+    }
+    let (begin_idx, start_byte, _) = begin_spans[0];
+    let (end_idx, _, end_byte) = end_spans[0];
+    if begin_idx >= end_idx {
+        return None;
+    }
+    let nl = if existing.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let normalized_block = block.trim().replace("\r\n", "\n").replace('\n', nl);
+    let replacement =
+        format!("{PROTOCOL_MARKER_BEGIN}{nl}{normalized_block}{nl}{PROTOCOL_MARKER_END}");
     let mut updated = String::with_capacity(existing.len() + replacement.len());
-    updated.push_str(&existing[..start]);
+    updated.push_str(&existing[..start_byte]);
     updated.push_str(&replacement);
-    updated.push_str(&existing[end..]);
+    updated.push_str(&existing[end_byte..]);
     let changed = updated != existing;
     Some((updated, changed))
 }
 
 fn atomic_write_preserving_mode(path: &Path, bytes: &[u8]) -> Result<()> {
+    // Follow symlinks so atomic rename replaces the symlink target rather than unlinking the
+    // symlink itself (e.g. stowed dotfiles or ~/.claude/settings.json symlinks).
+    let target = if path.exists() {
+        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
     let existing_mode = {
         #[cfg(unix)]
         {
-            fs::metadata(path).ok().map(|m| m.permissions().mode())
+            fs::metadata(&target).ok().map(|m| m.permissions().mode())
         }
         #[cfg(not(unix))]
         {
-            let _ = path;
+            let _ = &target;
             None::<u32>
         }
     };
-    let parent = path
+    let parent = target
         .parent()
-        .ok_or_else(|| anyhow!("target path has no parent: {}", path.display()))?;
+        .ok_or_else(|| anyhow!("target path has no parent: {}", target.display()))?;
     fs::create_dir_all(parent)?;
     let tmp = parent.join(format!(
         ".{}.kiroku-sync-{}.tmp",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+        target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file"),
         std::process::id()
     ));
-    fs::write(&tmp, bytes)?;
     #[cfg(unix)]
-    if let Some(mode) = existing_mode {
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let create_mode = existing_mode.map(|m| m & 0o7777).unwrap_or(0o600);
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(create_mode)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(create_mode));
     }
-    fs::rename(&tmp, path)?;
+    #[cfg(not(unix))]
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, &target)?;
     Ok(())
 }
 
@@ -4031,6 +4390,8 @@ struct HarnessSyncState {
     embedded_skill_sha256: String,
     #[serde(default)]
     stock_skill_hashes: BTreeMap<String, String>,
+    #[serde(default)]
+    stock_plugin_hashes: BTreeMap<String, String>,
 }
 
 fn read_harness_sync_state(data_dir: &Path) -> HarnessSyncState {
@@ -4260,17 +4621,36 @@ pub fn run_sync_harnesses_in_home(
         }
     }
 
-    // 2. Installed Hermes MemoryProvider plugins (never touches kiroku/config.json)
+    // 2. Installed Hermes MemoryProvider plugins (never touches kiroku/config.json; preserves locally customized plugin files unless --force)
     for (harness, dir) in plugin_dirs {
-        let mut stale_files: Vec<&str> = Vec::new();
+        let mut stale_stock_files: Vec<(&str, &str)> = Vec::new();
+        let mut customized_files: Vec<&str> = Vec::new();
         for (fname, expected) in &plugin_files {
             let fp = dir.join(fname);
-            let matches = fs::read_to_string(&fp).ok().as_deref() == Some(*expected);
-            if !matches {
-                stale_files.push(fname);
+            let fp_key = fp.to_string_lossy().to_string();
+            let expected_sha = sha256_bytes_hex(expected.as_bytes());
+            if !fp.is_file() {
+                stale_stock_files.push((fname, expected));
+                continue;
+            }
+            let disk_bytes = fs::read(&fp).unwrap_or_default();
+            let disk_sha = sha256_bytes_hex(&disk_bytes);
+            if disk_sha == expected_sha {
+                state.stock_plugin_hashes.insert(fp_key, expected_sha);
+                continue;
+            }
+            let is_known_stock = state.stock_plugin_hashes.get(&fp_key).map(String::as_str)
+                == Some(disk_sha.as_str())
+                || KNOWN_STOCK_PLUGIN_SHA256S
+                    .iter()
+                    .any(|(f, h)| *f == *fname && *h == disk_sha);
+            if is_known_stock {
+                stale_stock_files.push((fname, expected));
+            } else {
+                customized_files.push(fname);
             }
         }
-        if stale_files.is_empty() {
+        if stale_stock_files.is_empty() && customized_files.is_empty() {
             up_to_date_count += 1;
             targets.push(json!({
                 "kind": "hermes_plugin",
@@ -4278,17 +4658,37 @@ pub fn run_sync_harnesses_in_home(
                 "path": dir.to_string_lossy(),
                 "status": "up_to_date",
             }));
+        } else if !customized_files.is_empty() && !(apply && force) {
+            customized_count += 1;
+            targets.push(json!({
+                "kind": "hermes_plugin",
+                "harness": harness,
+                "path": dir.to_string_lossy(),
+                "status": "customized",
+                "customized_files": customized_files,
+                "note": "Locally customized Hermes plugin file(s) preserved (pass --force with --apply to overwrite).",
+            }));
         } else if apply {
+            let mut updated_names: Vec<&str> = Vec::new();
             for (fname, expected) in &plugin_files {
-                atomic_write_preserving_mode(&dir.join(fname), expected.as_bytes())?;
+                let should_write = force || stale_stock_files.iter().any(|(f, _)| f == fname);
+                if should_write {
+                    let fp = dir.join(fname);
+                    atomic_write_preserving_mode(&fp, expected.as_bytes())?;
+                    state.stock_plugin_hashes.insert(
+                        fp.to_string_lossy().to_string(),
+                        sha256_bytes_hex(expected.as_bytes()),
+                    );
+                    updated_names.push(fname);
+                }
             }
             updated_count += 1;
             targets.push(json!({
                 "kind": "hermes_plugin",
                 "harness": harness,
                 "path": dir.to_string_lossy(),
-                "status": "updated",
-                "updated_files": stale_files,
+                "status": if !customized_files.is_empty() && force { "force_updated" } else { "updated" },
+                "updated_files": updated_names,
             }));
         } else {
             outdated_count += 1;
@@ -4297,7 +4697,7 @@ pub fn run_sync_harnesses_in_home(
                 "harness": harness,
                 "path": dir.to_string_lossy(),
                 "status": "outdated",
-                "stale_files": stale_files,
+                "stale_files": stale_stock_files.iter().map(|(f, _)| *f).collect::<Vec<_>>(),
             }));
         }
     }
@@ -4366,7 +4766,9 @@ pub fn run_sync_harnesses_in_home(
         }
     }
 
-    // 4. Claude Code native SessionStart[compact] post-compaction re-boot hook (only if Claude+Kiroku is already configured)
+    // 4. Claude Code native SessionStart[compact] post-compaction re-boot hook
+    // Only auto-install when Claude+Kiroku is configured AND this data_dir already holds a real DB
+    // (never clobber a hook pointing to a different store or carrying custom flags unless --force).
     let claude_settings = home_dir.join(".claude/settings.json");
     let claude_has_kiroku = claude_settings.is_file()
         && (fs::read_to_string(&claude_settings)
@@ -4382,38 +4784,69 @@ pub fn run_sync_harnesses_in_home(
             .and_then(|p| p.to_str().map(str::to_string))
             .unwrap_or_else(|| "kiroku".to_string());
         let expected_cmd = build_claude_post_compact_hook_command(&bin, &config.data_dir);
-        let status = claude_post_compact_hook_status(&claude_settings, &expected_cmd);
-        if status == "up_to_date" {
-            up_to_date_count += 1;
-            targets.push(json!({
-                "kind": "post_compact_hook",
-                "harness": "claude",
-                "path": claude_settings.to_string_lossy(),
-                "status": "up_to_date",
-            }));
-        } else if apply {
-            let changed =
-                ensure_claude_post_compact_hook(&claude_settings, &bin, &config.data_dir)?;
-            if changed {
-                updated_count += 1;
-            } else {
+        let status =
+            claude_post_compact_hook_status(&claude_settings, &expected_cmd, &config.data_dir);
+        match status {
+            "up_to_date" => {
                 up_to_date_count += 1;
+                targets.push(json!({
+                    "kind": "post_compact_hook",
+                    "harness": "claude",
+                    "path": claude_settings.to_string_lossy(),
+                    "status": "up_to_date",
+                }));
             }
-            targets.push(json!({
-                "kind": "post_compact_hook",
-                "harness": "claude",
-                "path": claude_settings.to_string_lossy(),
-                "status": if changed { "updated" } else { "up_to_date" },
-            }));
-        } else {
-            outdated_count += 1;
-            targets.push(json!({
-                "kind": "post_compact_hook",
-                "harness": "claude",
-                "path": claude_settings.to_string_lossy(),
-                "status": "outdated",
-                "note": "Claude Code SessionStart[compact] post-compaction re-boot hook is missing or stale.",
-            }));
+            "customized" if !(apply && force) => {
+                customized_count += 1;
+                targets.push(json!({
+                    "kind": "post_compact_hook",
+                    "harness": "claude",
+                    "path": claude_settings.to_string_lossy(),
+                    "status": "customized",
+                    "note": "Existing Claude SessionStart[compact] hook points to another data_dir or carries custom flags; preserved (pass --force with --apply to overwrite).",
+                }));
+            }
+            "missing" if !config.db_path().is_file() => {
+                unmanaged_count += 1;
+                targets.push(json!({
+                    "kind": "post_compact_hook",
+                    "harness": "claude",
+                    "path": claude_settings.to_string_lossy(),
+                    "status": "unmanaged",
+                    "note": "Skipped installing Claude SessionStart[compact] hook because no Kiroku DB exists in this data_dir yet.",
+                }));
+            }
+            _ if apply => {
+                let changed =
+                    ensure_claude_post_compact_hook(&claude_settings, &bin, &config.data_dir)?;
+                if changed {
+                    updated_count += 1;
+                } else {
+                    up_to_date_count += 1;
+                }
+                targets.push(json!({
+                    "kind": "post_compact_hook",
+                    "harness": "claude",
+                    "path": claude_settings.to_string_lossy(),
+                    "status": if status == "customized" && force {
+                        "force_updated"
+                    } else if changed {
+                        "updated"
+                    } else {
+                        "up_to_date"
+                    },
+                }));
+            }
+            _ => {
+                outdated_count += 1;
+                targets.push(json!({
+                    "kind": "post_compact_hook",
+                    "harness": "claude",
+                    "path": claude_settings.to_string_lossy(),
+                    "status": "outdated",
+                    "note": "Claude Code SessionStart[compact] post-compaction re-boot hook is missing or stale.",
+                }));
+            }
         }
     }
 

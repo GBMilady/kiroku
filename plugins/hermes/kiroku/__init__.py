@@ -67,16 +67,19 @@ _FALLBACK_TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "kiroku_timeline",
-        "description": "Browse Kiroku episodes and chapters chronologically with optional date, project, or author filters.",
+        "description": "Browse Kiroku episodes and chapters chronologically with optional date, level, category, or author filters.",
         "parameters": {
             "type": "object",
             "properties": {
                 "agent_id": {"type": "string"},
                 "author_agent": {"type": "string"},
-                "date_from": {"type": "string"},
-                "date_to": {"type": "string"},
-                "project": {"type": "string"},
+                "start_date": {"type": "string"},
+                "end_date": {"type": "string"},
+                "level": {"type": "string", "enum": ["all", "episodes", "chapters", "day", "week", "era", "arc"]},
+                "category": {"type": "string", "enum": ["self_model", "relational", "engineering", "research", "creative", "group_event"]},
                 "limit": {"type": "integer"},
+                "order": {"type": "string", "enum": ["asc", "desc"]},
+                "compact": {"type": "boolean"},
             },
         },
     },
@@ -149,33 +152,45 @@ _FALLBACK_TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "kiroku_amend",
-        "description": "Amend, pin/unpin, or archive an existing Kiroku episode or chapter.",
+        "description": "Amend, pin/unpin, promote private->group, toggle discreet, challenge a sibling's discreet veil, or soft-archive an existing Kiroku episode or chapter.",
         "parameters": {
             "type": "object",
             "properties": {
                 "item_type": {"type": "string", "enum": ["episode", "chapter"]},
                 "item_id": {"type": "string"},
                 "agent_id": {"type": "string"},
+                "title": {"type": "string"},
+                "body": {"type": "string"},
+                "tags": {"type": "array", "items": {"type": "string"}},
                 "reason": {"type": "string"},
                 "pinned": {"type": "boolean"},
-                "archived": {"type": "boolean"},
+                "visibility": {"type": "string", "enum": ["group", "private"]},
+                "discreet": {"type": "boolean"},
+                "challenge_discreet": {"type": "string"},
+                "archive": {"type": "boolean"},
             },
             "required": ["item_type", "item_id"],
         },
     },
     {
         "name": "kiroku_consolidate",
-        "description": "Consolidate underlying Kiroku episodes into a higher-level chapter (week/month/arc/era).",
+        "description": "Consolidate underlying Kiroku episodes into a higher-level chapter (day/week/era/arc).",
         "parameters": {
             "type": "object",
             "properties": {
+                "level": {"type": "string", "enum": ["day", "week", "era", "arc"]},
+                "start_date": {"type": "string"},
+                "end_date": {"type": "string"},
                 "title": {"type": "string"},
                 "summary": {"type": "string"},
-                "level": {"type": "string", "enum": ["week", "month", "arc", "era"]},
                 "episode_ids": {"type": "array", "items": {"type": "string"}},
                 "author_agent": {"type": "string"},
+                "written_by": {"type": "string"},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "caused_by": {"type": "array", "items": {"type": "string"}},
+                "linked_to": {"type": "array", "items": {"type": "string"}},
             },
-            "required": ["title", "summary", "episode_ids"],
+            "required": ["level", "start_date", "end_date", "title", "summary", "episode_ids"],
         },
     },
     {
@@ -400,10 +415,14 @@ class KirokuMemoryProvider(MemoryProvider):
         self._post_compress_pending = False
         self._refresh_boot_block()
 
-    def _refresh_boot_block(self) -> str:
-        """Fetch a fresh Tier 1 Kiroku boot brief from the local daemon."""
+    def _refresh_boot_block(self) -> tuple[str, bool]:
+        """Fetch a fresh Tier 1 Kiroku boot brief from the local daemon.
+
+        Returns `(boot_text, refreshed_live)` so callers know whether the returned
+        text came from a live daemon call or fell back to the previous cached block.
+        """
         if self._client is None:
-            return self._boot_block
+            return self._boot_block, False
         try:
             boot_text = self._client.call_tool(
                 "kiroku_boot",
@@ -420,9 +439,10 @@ class KirokuMemoryProvider(MemoryProvider):
                 except Exception:
                     pass
             self._boot_block = boot_text.strip()
+            return self._boot_block, True
         except Exception as exc:
             logger.warning("Kiroku boot failed during refresh (agent_id=%s): %s", self._agent_id, exc)
-        return self._boot_block
+            return self._boot_block, False
 
     def identity_signature(self) -> dict[str, Any]:
         s = self._effective_settings()
@@ -472,9 +492,27 @@ class KirokuMemoryProvider(MemoryProvider):
                 item_type = h.get("item_type", "item")
                 item_id = h.get("item_id", "")
                 date = h.get("date", "")
-                author = h.get("author_agent", "")
-                title = str(h.get("title", "")).strip()
-                snippet = str(h.get("snippet", "")).replace("\n", " ").strip()[:240]
+                author = str(h.get("author_agent", "") or "")
+                md = h.get("metadata") if isinstance(h.get("metadata"), dict) else {}
+                is_discreet_veiled = (
+                    bool(md.get("discreet"))
+                    and author.lower() != self._agent_id.lower()
+                    and not md.get("discreet_challenged_by")
+                )
+                if is_discreet_veiled:
+                    reason = str(md.get("discreet_reason") or "").strip()
+                    title = (
+                        f'[discreet — author wished this had been private: "{reason}"]'
+                        if reason
+                        else "[discreet — author wished this had been private]"
+                    )
+                    snippet = str(
+                        md.get("discretion_note")
+                        or "Author asked siblings to treat this discreetly; inspect via kiroku_read if needed."
+                    ).replace("\n", " ").strip()[:240]
+                else:
+                    title = str(h.get("title", "")).strip()
+                    snippet = str(h.get("snippet", "")).replace("\n", " ").strip()[:240]
                 lines.append(f"- [{item_type} {item_id} | {date} | {author}] {title}: {snippet}")
             block = "\n".join(lines)
             return block, RecallStatus(provider_label="Kiroku", count=len(hits[: self._prefetch_limit]), glyph=KIROKU_GLYPH)
@@ -505,11 +543,22 @@ class KirokuMemoryProvider(MemoryProvider):
         reanchor_prefix = ""
         if self._post_compress_pending:
             self._post_compress_pending = False
-            boot_text = self._refresh_boot_block()
-            if boot_text:
+            boot_text, refreshed_live = self._refresh_boot_block()
+            if boot_text and refreshed_live:
                 reanchor_prefix = (
                     f"[POST-COMPACTION KIROKU RE-BOOT — live Tier 1 core memory re-anchored for `{self._agent_id}`]\n"
                     f"{boot_text}"
+                )
+            elif boot_text:
+                reanchor_prefix = (
+                    f"[POST-COMPACTION KIROKU RE-BOOT — cached Tier 1 core memory for `{self._agent_id}` "
+                    f"(daemon unreachable; call `kiroku_boot(agent_id=\"{self._agent_id}\")` once available)]\n"
+                    f"{boot_text}"
+                )
+            else:
+                reanchor_prefix = (
+                    f"[POST-COMPACTION KIROKU RE-BOOT REQUIRED]\n"
+                    f"Daemon was unreachable during post-compaction refresh; call `kiroku_boot(agent_id=\"{self._agent_id}\")` before relying on memory."
                 )
 
         with self._prefetch_lock:
@@ -587,7 +636,8 @@ class KirokuMemoryProvider(MemoryProvider):
             self._last_recall_status = None
         # Refresh Tier 1 boot block on /resume, /branch, /reset, /new, and post-compression session switches
         self._refresh_boot_block()
-        if parent_session_id or rewound:
+        # Only queue a post-compaction re-anchor prefix on compression/resume/rewind — NOT on fresh `/new` (`reset=True`)
+        if (parent_session_id or rewound) and not reset:
             self._post_compress_pending = True
 
     def on_pre_compress(self, messages: list[dict[str, Any]]) -> str:

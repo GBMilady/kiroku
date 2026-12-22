@@ -15397,12 +15397,33 @@ fn test_sync_harnesses_stock_upgrade_custom_preserve_and_fenced_blocks() {
     let plugin_cfg_dir = fake_home.join(".hermes/profiles/leona/kiroku");
     fs::create_dir_all(&plugin_dir).unwrap();
     fs::create_dir_all(&plugin_cfg_dir).unwrap();
-    fs::write(
-        plugin_dir.join("plugin.yaml"),
-        "name: kiroku\nversion: 0.1.0\n",
-    )
-    .unwrap();
-    fs::write(plugin_dir.join("client.py"), "# stale client\n").unwrap();
+    let old_plugin_yaml = "name: kiroku\nversion: 0.1.0\n";
+    let old_client_py = "# stale client\n";
+    fs::write(plugin_dir.join("plugin.yaml"), old_plugin_yaml).unwrap();
+    fs::write(plugin_dir.join("client.py"), old_client_py).unwrap();
+    // Seed stock_plugin_hashes for those synthetic old stock plugin files (mirroring real prior sync state)
+    {
+        use sha2::{Digest, Sha256};
+        let mut h1 = Sha256::new();
+        h1.update(old_plugin_yaml.as_bytes());
+        let yaml_sha = hex::encode(h1.finalize());
+        let mut h2 = Sha256::new();
+        h2.update(old_client_py.as_bytes());
+        let client_sha = hex::encode(h2.finalize());
+        let mut st: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(kiroku::setup::harness_sync_state_path(&data_dir)).unwrap(),
+        )
+        .unwrap();
+        st["stock_plugin_hashes"] = json!({
+            plugin_dir.join("plugin.yaml").to_string_lossy().to_string(): yaml_sha,
+            plugin_dir.join("client.py").to_string_lossy().to_string(): client_sha,
+        });
+        fs::write(
+            kiroku::setup::harness_sync_state_path(&data_dir),
+            serde_json::to_string_pretty(&st).unwrap(),
+        )
+        .unwrap();
+    }
     let user_cfg_json = "{\"agent_id\": \"leona\", \"brief_budget\": 32768}\n";
     fs::write(plugin_cfg_dir.join("config.json"), user_cfg_json).unwrap();
 
@@ -15637,4 +15658,738 @@ fn test_post_compact_hook_and_claude_session_start_wiring() {
             .unwrap()
             .starts_with("/new/bin/kiroku ")
     );
+}
+
+#[test]
+fn test_v144_p1_claude_hook_10k_cap_and_missing_db_and_alias_resolution() {
+    // 1. P2 #6: missing DB must NOT create an empty kiroku.db on disk!
+    let td_missing = tempfile::tempdir().unwrap();
+    let missing_dir = td_missing.path().join("uninit-store");
+    let cfg_missing = ChronicleConfig::for_test(missing_dir.clone());
+    let out_missing = kiroku::setup::run_post_compact_hook(
+        &cfg_missing,
+        "claude",
+        Some("opus"),
+        None,
+        "auto",
+        None,
+    )
+    .unwrap();
+    assert!(
+        !cfg_missing.db_path().exists(),
+        "hook must never auto-create missing DB"
+    );
+    let parsed_missing: serde_json::Value = serde_json::from_str(&out_missing).unwrap();
+    assert!(
+        parsed_missing["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains("POST-COMPACTION KIROKU RE-BOOT REQUIRED")
+    );
+
+    // 2. P1 #1: huge self_core (> 11,000 chars) on Claude hook must stay <= 9,500 chars & valid JSON!
+    let td = tempfile::tempdir().unwrap();
+    let data_dir = td.path().join("data");
+    let (mut cfg, store) = make_store(data_dir.clone());
+    store
+        .register_agent("neon", "Neon-chan", "gemini", "antigravity", "Neon voice")
+        .unwrap();
+    store
+        .core_update(
+            "identity",
+            "NEON-ONLY-SELF-CORE-CANARY",
+            "init",
+            Some("neon"),
+        )
+        .unwrap();
+
+    // P2 #7: zero Claude lineages registered -> Claude hook without model MUST NOT fall back to default_agent_id ("neon")!
+    cfg.default_agent_id = "neon".to_string();
+    drop(store);
+    let out_zero_claude = kiroku::setup::run_post_compact_hook(
+        &cfg,
+        "claude",
+        None,
+        None,
+        "auto",
+        Some(r#"{"session_id":"s0","source":"compact"}"#),
+    )
+    .unwrap();
+    let p_zero: serde_json::Value = serde_json::from_str(&out_zero_claude).unwrap();
+    let ctx_zero = p_zero["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(ctx_zero.contains("POST-COMPACTION KIROKU RE-BOOT REQUIRED"));
+    assert!(
+        !ctx_zero.contains("NEON-ONLY-SELF-CORE-CANARY"),
+        "Claude hook with 0 Claude lineages must never leak Neon's self_core: {ctx_zero}"
+    );
+
+    // Register versioned alias target `opus-5-6` and workspace persona `aria`
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+    store
+        .register_agent("opus-5-6", "Opus 5.6", "claude", "claude", "Opus 5.6 voice")
+        .unwrap();
+    store
+        .core_update(
+            "identity",
+            &format!("OPUS-5-6-CANARY {}", "x".repeat(12_000)),
+            "big core",
+            Some("opus-5-6"),
+        )
+        .unwrap();
+    store
+        .register_agent("aria", "Aria", "claude", "claude", "Aria voice")
+        .unwrap();
+    store
+        .core_update("identity", "ARIA-WORKSPACE-CANARY", "init", Some("aria"))
+        .unwrap();
+    drop(store);
+
+    // P2 #7 full-model alias + P1 #1 overflow fallback (<= 9,500 chars, valid JSON naming `opus-5-6`)
+    cfg.agent_aliases
+        .insert("claude-opus-5-6".into(), "opus-5-6".into());
+    let out_big = kiroku::setup::run_post_compact_hook(
+        &cfg,
+        "claude",
+        None,
+        Some(16_384),
+        "auto",
+        Some(r#"{"session_id":"s1","source":"compact","model":"claude-opus-5-6"}"#),
+    )
+    .unwrap();
+    assert!(
+        out_big.chars().count() <= 9_500,
+        "Claude hook JSON exceeded 9,500 chars: {} chars",
+        out_big.chars().count()
+    );
+    let parsed_big: serde_json::Value = serde_json::from_str(&out_big).unwrap();
+    let ctx_big = parsed_big["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(ctx_big.contains("POST-COMPACTION KIROKU RE-BOOT REQUIRED"));
+    assert!(
+        ctx_big.contains("agent_id=\"opus-5-6\""),
+        "expected full-model alias opus-5-6 in overflow directive: {ctx_big}"
+    );
+
+    // P2 #7 workspace alias via stdin `cwd`
+    cfg.workspace_aliases
+        .insert("secretlab:opus".into(), "aria".into());
+    let out_ws = kiroku::setup::run_post_compact_hook(
+        &cfg,
+        "claude",
+        None,
+        None,
+        "auto",
+        Some(r#"{"session_id":"s2","source":"compact","model":"claude-opus-4-6","cwd":"/tmp/secretlab"}"#),
+    )
+    .unwrap();
+    let parsed_ws: serde_json::Value = serde_json::from_str(&out_ws).unwrap();
+    let ctx_ws = parsed_ws["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        ctx_ws.contains("ARIA-WORKSPACE-CANARY"),
+        "expected workspace alias aria to resolve from cwd: {ctx_ws}"
+    );
+}
+
+#[test]
+fn test_v144_p1_privacy_pre_promotion_history_and_linked_facts_and_causal_redaction() {
+    let td = tempfile::tempdir().unwrap();
+    let (_, store) = make_store(td.path().join("data"));
+
+    // P1 #2: record private episode, amend while private, promote to group, then amend after promotion
+    let ep = store
+        .record_episode(
+            "SECRET-PRIVATE-TITLE-XYZ",
+            "SECRET-PRIVATE-BODY-XYZ",
+            RecordEpisodeOpts {
+                author_agent: Some("alpha"),
+                visibility: "private",
+                category: "relational",
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store
+        .amend_item_with_privacy(
+            "episode",
+            &ep.id,
+            AmendOpts {
+                title: Some("SECRET-PRIVATE-TITLE-V2"),
+                body: Some("SECRET-PRIVATE-BODY-V2"),
+                reason: "private self-edit",
+                caller_agent: Some("alpha"),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    store
+        .amend_item_with_privacy(
+            "episode",
+            &ep.id,
+            AmendOpts {
+                title: Some("Public Shared Story"),
+                body: Some("Clean public narrative ready for siblings."),
+                reason: "promoting sanitized version",
+                caller_agent: Some("alpha"),
+                ..Default::default()
+            },
+            Some("group"),
+            None,
+        )
+        .unwrap();
+    store
+        .amend_item_with_privacy(
+            "episode",
+            &ep.id,
+            AmendOpts {
+                tags: Some(vec!["shared".to_string()]),
+                reason: "post-promotion tag",
+                caller_agent: Some("alpha"),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+
+    // P1 #3: attach both a private sibling fact and a group fact to the now-group episode
+    store
+        .fact_set(
+            "Story",
+            "private_note",
+            "SECRET-PRIVATE-FACT-XYZ",
+            "alpha",
+            Some("alpha"),
+            None,
+            None,
+            Some(&ep.id),
+            1.0,
+            "",
+            true,
+            false,
+        )
+        .unwrap();
+    store
+        .fact_set(
+            "Story",
+            "public_note",
+            "PUBLIC-GROUP-FACT-OK",
+            "group",
+            Some("alpha"),
+            None,
+            None,
+            Some(&ep.id),
+            1.0,
+            "",
+            true,
+            false,
+        )
+        .unwrap();
+
+    // Sibling (`beta`) read: pre-promotion history redacted, zero private text, zero private linked_facts!
+    let beta_rd = store
+        .read_item("episode", &ep.id, 1, false, Some("beta"))
+        .unwrap();
+    assert_eq!(beta_rd["pre_promotion_history_redacted"], true);
+    let beta_json = serde_json::to_string(&beta_rd).unwrap();
+    assert!(!beta_json.contains("SECRET-PRIVATE-TITLE-XYZ"));
+    assert!(!beta_json.contains("SECRET-PRIVATE-TITLE-V2"));
+    assert!(!beta_json.contains("SECRET-PRIVATE-BODY-XYZ"));
+    assert!(!beta_json.contains("SECRET-PRIVATE-BODY-V2"));
+    assert!(!beta_json.contains("SECRET-PRIVATE-FACT-XYZ"));
+    assert!(beta_json.contains("PUBLIC-GROUP-FACT-OK"));
+    assert!(beta_json.contains("post-promotion tag"));
+    assert_eq!(beta_rd["amendment_history"].as_array().unwrap().len(), 1);
+    assert_eq!(beta_rd["linked_facts"].as_array().unwrap().len(), 1);
+
+    // Author (`alpha`) read: retains full history (3 amendments) and both linked_facts!
+    let alpha_rd = store
+        .read_item("episode", &ep.id, 1, false, Some("alpha"))
+        .unwrap();
+    assert!(alpha_rd.get("pre_promotion_history_redacted").is_none());
+    assert_eq!(alpha_rd["amendment_history"].as_array().unwrap().len(), 3);
+    assert_eq!(alpha_rd["linked_facts"].as_array().unwrap().len(), 2);
+
+    // P3-5: private episode ID (containing title slug) must be redacted from sibling caused_by/linked_to,
+    // and group fact must reject referencing a private source_episode_id!
+    let priv_ep = store
+        .record_episode(
+            "secret-slug-canary-diary",
+            "strictly private diary entry",
+            RecordEpisodeOpts {
+                author_agent: Some("alpha"),
+                visibility: "private",
+                category: "self_model",
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(priv_ep.id.contains("secret-slug-canary"));
+    let pub_ep = store
+        .record_episode(
+            "Public Followup",
+            "Group visible followup.",
+            RecordEpisodeOpts {
+                author_agent: Some("alpha"),
+                visibility: "group",
+                caused_by: vec![priv_ep.id.clone()],
+                linked_to: vec![priv_ep.id.clone()],
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let beta_pub = store
+        .read_item("episode", &pub_ep.id, 1, false, Some("beta"))
+        .unwrap();
+    assert!(
+        !serde_json::to_string(&beta_pub)
+            .unwrap()
+            .contains("secret-slug-canary")
+    );
+    let beta_tl = store
+        .timeline(None, None, "episodes", None, None, Some("beta"), 20, "desc")
+        .unwrap();
+    assert!(
+        !serde_json::to_string(&beta_tl)
+            .unwrap()
+            .contains("secret-slug-canary")
+    );
+    let beta_boot = store.boot(Some("beta"), 6, 6, 4, 16).unwrap();
+    assert!(
+        !serde_json::to_string(&beta_boot)
+            .unwrap()
+            .contains("secret-slug-canary")
+    );
+
+    // Group fact citing a private source_episode_id must fail!
+    assert!(
+        store
+            .fact_set(
+                "Leak",
+                "bad_ref",
+                "nope",
+                "group",
+                Some("alpha"),
+                None,
+                None,
+                Some(&priv_ep.id),
+                1.0,
+                "",
+                true,
+                false,
+            )
+            .is_err()
+    );
+
+    // P3-2: MCP kiroku_record rejects mistyped non-string visibility (e.g. ["private"])
+    let ctx_alpha = CallContext {
+        default_agent_id: "alpha".into(),
+        ..Default::default()
+    };
+    let bad_vis = handle_jsonrpc_message(
+        &store,
+        &json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {
+                "name": "kiroku_record",
+                "arguments": {
+                    "title": "Oops Array Vis",
+                    "narrative": "Should be rejected",
+                    "author_agent": "alpha",
+                    "visibility": ["private"]
+                }
+            }
+        }),
+        &ctx_alpha,
+    )
+    .unwrap();
+    assert_eq!(bad_vis["result"]["isError"], true);
+}
+
+#[test]
+fn test_v144_p2_discreet_reason_persistence_challenge_integrity_and_compact_views() {
+    let td = tempfile::tempdir().unwrap();
+    let data_dir = td.path().join("data");
+    let (_, store) = make_store(data_dir.clone());
+
+    let ep = store
+        .record_episode(
+            "Midnight Snack Confession",
+            "Ate three sleeves of cookies at 2am.",
+            RecordEpisodeOpts {
+                author_agent: Some("alpha"),
+                visibility: "group",
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // P2 #14: mark discreet with reason, then apply an unrelated tag edit -> discreet_reason persists!
+    store
+        .amend_item_with_privacy(
+            "episode",
+            &ep.id,
+            AmendOpts {
+                reason: "overshared midnight snack",
+                caller_agent: Some("alpha"),
+                ..Default::default()
+            },
+            None,
+            Some(true),
+        )
+        .unwrap();
+    store
+        .amend_item_with_privacy(
+            "episode",
+            &ep.id,
+            AmendOpts {
+                tags: Some(vec!["snacks".to_string()]),
+                reason: "unrelated tag cleanup",
+                caller_agent: Some("alpha"),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+
+    // P3-4: compact JSON boot & compact timeline both reflect discreet veil & reason
+    let ctx_beta = CallContext {
+        default_agent_id: "beta".into(),
+        ..Default::default()
+    };
+    let boot_json_resp = handle_jsonrpc_message(
+        &store,
+        &json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {
+                "name": "kiroku_boot",
+                "arguments": { "agent_id": "beta", "format": "json" }
+            }
+        }),
+        &ctx_beta,
+    )
+    .unwrap();
+    let boot_val: serde_json::Value = serde_json::from_str(
+        boot_json_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let crew_item = boot_val["recent_group_episodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == ep.id)
+        .expect("discreet episode should appear in compact JSON boot");
+    assert_eq!(crew_item["discreet"], true);
+    assert_eq!(crew_item["discreet_reason"], "overshared midnight snack");
+    assert!(
+        !crew_item["title"]
+            .as_str()
+            .unwrap()
+            .contains("Midnight Snack Confession"),
+        "unchallenged discreet title must be veiled in compact JSON boot: {crew_item}"
+    );
+
+    let tl_resp = handle_jsonrpc_message(
+        &store,
+        &json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": "kiroku_timeline",
+                "arguments": { "agent_id": "beta", "level": "episodes", "compact": true }
+            }
+        }),
+        &ctx_beta,
+    )
+    .unwrap();
+    let tl_val: serde_json::Value =
+        serde_json::from_str(tl_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let tl_item = tl_val["episodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == ep.id)
+        .unwrap();
+    assert_eq!(tl_item["discreet"], true);
+    assert_eq!(tl_item["discreet_reason"], "overshared midnight snack");
+    assert!(tl_item.get("discretion_note").is_some());
+
+    // P3-3: challenge discreet, reject 2nd challenger, and ensure off->on toggle preserves challenge!
+    store
+        .challenge_episode_discreet(&ep.id, "nope it was pizza", Some("beta"))
+        .unwrap();
+    assert!(
+        store
+            .challenge_episode_discreet(&ep.id, "second challenger", Some("gamma"))
+            .is_err(),
+        "second challenger must be rejected once already challenged"
+    );
+    // Toggle discreet off -> hides badge cleanly
+    store
+        .amend_item_with_privacy(
+            "episode",
+            &ep.id,
+            AmendOpts {
+                reason: "owning up",
+                caller_agent: Some("alpha"),
+                ..Default::default()
+            },
+            None,
+            Some(false),
+        )
+        .unwrap();
+    let rd_unveiled = store
+        .read_item("episode", &ep.id, 1, false, Some("beta"))
+        .unwrap();
+    assert_eq!(rd_unveiled["item"]["discreet"], false);
+    assert!(rd_unveiled["item"].get("discreet_challenged_by").is_none());
+    // Re-veiling discreet=true MUST resurface the persisted challenge!
+    store
+        .amend_item_with_privacy(
+            "episode",
+            &ep.id,
+            AmendOpts {
+                reason: "trying to hide again",
+                caller_agent: Some("alpha"),
+                ..Default::default()
+            },
+            None,
+            Some(true),
+        )
+        .unwrap();
+    let rd_reveiled = store
+        .read_item("episode", &ep.id, 1, false, Some("beta"))
+        .unwrap();
+    assert_eq!(rd_reveiled["item"]["discreet_challenged_by"], "beta");
+    assert_eq!(
+        rd_reveiled["item"]["discreet_challenge_reason"],
+        "nope it was pizza"
+    );
+
+    // P2 #13: forging discreet_challenge_reason with NULL discreet_challenged_by is caught by verify_integrity!
+    let ep2 = store
+        .record_episode(
+            "Integrity Target",
+            "Normal episode.",
+            RecordEpisodeOpts {
+                author_agent: Some("alpha"),
+                visibility: "group",
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store.verify_integrity(Some("alpha"), false).unwrap()["ok"],
+        true
+    );
+    {
+        let conn = rusqlite::Connection::open(data_dir.join("kiroku.db")).unwrap();
+        conn.execute(
+            "UPDATE episodes SET discreet_challenge_reason = 'FORGED' WHERE id = ?1",
+            rusqlite::params![ep2.id],
+        )
+        .unwrap();
+    }
+    let v_after = store.verify_integrity(Some("alpha"), false).unwrap();
+    assert_eq!(
+        v_after["ok"], false,
+        "forged discreet_challenge_reason with NULL challenger MUST fail verify_integrity: {v_after}"
+    );
+}
+
+#[test]
+fn test_v144_p2_setup_hardening_symlinks_modes_markers_hooks_yaml_and_plugins() {
+    let td = tempfile::tempdir().unwrap();
+
+    // 1. P2 #4: symlink & 0600 preservation in ensure_claude_post_compact_hook
+    let real_settings = td.path().join("dotfiles/claude_settings.json");
+    fs::create_dir_all(real_settings.parent().unwrap()).unwrap();
+    fs::write(
+        &real_settings,
+        r#"{"permissions":{"allow":["mcp__kiroku__*"]}}"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&real_settings, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let claude_dir = td.path().join("home/.claude");
+    fs::create_dir_all(&claude_dir).unwrap();
+    let settings_link = claude_dir.join("settings.json");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real_settings, &settings_link).unwrap();
+    #[cfg(not(unix))]
+    fs::copy(&real_settings, &settings_link).unwrap();
+
+    let store_a = td.path().join("store_a");
+    let (cfg_a, _st_a) = make_store(store_a.clone());
+    assert!(
+        kiroku::setup::ensure_claude_post_compact_hook(&settings_link, "/opt/kiroku", &store_a)
+            .unwrap()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(
+            fs::symlink_metadata(&settings_link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "atomic write must preserve symlink instead of replacing it with a regular file"
+        );
+        let mode = fs::metadata(&real_settings).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "0600 permissions must be preserved");
+    }
+
+    // 2. P2 #5: strict whole-line marker parsing in upsert_fenced_protocol_block
+    let prose_mention = "Note: wrap with <!-- kiroku:protocol:begin --> and <!-- kiroku:protocol:end -->.\nUser rules stay!\n";
+    assert!(
+        kiroku::setup::upsert_fenced_protocol_block(prose_mention, "NEW").is_none(),
+        "inline prose mentions must be treated as unmanaged"
+    );
+    let dup_begin = "<!-- kiroku:protocol:begin -->\nA\n<!-- kiroku:protocol:begin -->\nB\n<!-- kiroku:protocol:end -->\n";
+    assert!(
+        kiroku::setup::upsert_fenced_protocol_block(dup_begin, "NEW").is_none(),
+        "duplicate begin markers must be rejected as unmanaged"
+    );
+    let inverted = "<!-- kiroku:protocol:end -->\nA\n<!-- kiroku:protocol:begin -->\n";
+    assert!(
+        kiroku::setup::upsert_fenced_protocol_block(inverted, "NEW").is_none(),
+        "inverted markers must be rejected as unmanaged"
+    );
+    let valid =
+        "Header\n<!-- kiroku:protocol:begin -->\nold\n<!-- kiroku:protocol:end -->\nFooter\n";
+    let (up, changed) = kiroku::setup::upsert_fenced_protocol_block(valid, "NEW").unwrap();
+    assert!(changed);
+    assert!(up.contains(
+        "Header\n<!-- kiroku:protocol:begin -->\nNEW\n<!-- kiroku:protocol:end -->\nFooter\n"
+    ));
+
+    // 3. P2 #6: sync-harnesses must NOT overwrite a Claude hook pointing to a DIFFERENT store (store_a)
+    let store_b = td.path().join("store_b");
+    let (cfg_b, _st_b) = make_store(store_b.clone());
+    let sync_b = kiroku::setup::run_sync_harnesses_in_home(
+        &cfg_b,
+        &td.path().join("home"),
+        true,
+        false,
+        false,
+    )
+    .unwrap();
+    let hook_target = sync_b["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["kind"] == "post_compact_hook")
+        .unwrap();
+    assert_eq!(
+        hook_target["status"], "customized",
+        "sync-harnesses from store_b must preserve store_a's hook as customized: {sync_b}"
+    );
+    assert!(
+        fs::read_to_string(&settings_link)
+            .unwrap()
+            .contains(&store_a.to_string_lossy().to_string())
+    );
+
+    // 4. P3-6d: locally edited Hermes plugin file is preserved as customized unless --force
+    let plugin_dir = td.path().join("home/.hermes/plugins/kiroku");
+    fs::create_dir_all(&plugin_dir).unwrap();
+    fs::write(plugin_dir.join("plugin.yaml"), "name: kiroku\n").unwrap();
+    fs::write(plugin_dir.join("__init__.py"), "# MY CUSTOM HERMES EDIT\n").unwrap();
+    let sync_p = kiroku::setup::run_sync_harnesses_in_home(
+        &cfg_a,
+        &td.path().join("home"),
+        true,
+        false,
+        false,
+    )
+    .unwrap();
+    let plug_target = sync_p["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["kind"] == "hermes_plugin")
+        .unwrap();
+    assert_eq!(plug_target["status"], "customized");
+    assert_eq!(
+        fs::read_to_string(plugin_dir.join("__init__.py")).unwrap(),
+        "# MY CUSTOM HERMES EDIT\n"
+    );
+
+    // 5. P2 #12: upsert_hermes_mcp_server_yaml refuses unsafe YAML shapes cleanly
+    for (name, body) in [
+        (
+            "quoted_section",
+            "\"mcp_servers\":\n  other:\n    command: x\n",
+        ),
+        ("flow_section", "mcp_servers: { other: { command: x } }\n"),
+        (
+            "merge_key",
+            "mcp_servers:\n  <<: *defaults\n  other:\n    command: x\n",
+        ),
+        ("tab_indent", "mcp_servers:\n\tother:\n\t\tcommand: x\n"),
+    ] {
+        let p = td.path().join(format!("hermes_{name}.yaml"));
+        fs::write(&p, body).unwrap();
+        let err = kiroku::setup::upsert_hermes_mcp_server_yaml(
+            &p,
+            "kiroku",
+            "/bin/kiroku",
+            "/tmp/d",
+            "leona",
+            16384,
+        );
+        assert!(err.is_err(), "expected refusal for YAML shape {name}");
+        assert_eq!(
+            fs::read_to_string(&p).unwrap(),
+            body,
+            "file must stay untouched on refusal"
+        );
+    }
+
+    // 6. P3-1: concurrent first-open privacy column migration succeeds across 8 threads
+    let conc_dir = td.path().join("concurrent_open");
+    fs::create_dir_all(&conc_dir).unwrap();
+    let db_path = conc_dir.join("kiroku.db");
+    {
+        let (cfg_init, st_init) = make_store(conc_dir.clone());
+        drop(st_init);
+        let conn = rusqlite::Connection::open(cfg_init.db_path()).unwrap();
+        // Simulate pre-v1.4.4 DB missing `discreet_reason` & `promoted_from_private_amend_id`
+        let _ = conn.execute("ALTER TABLE episodes DROP COLUMN discreet_reason", []);
+        let _ = conn.execute(
+            "ALTER TABLE episodes DROP COLUMN promoted_from_private_amend_id",
+            [],
+        );
+    }
+    assert!(db_path.is_file());
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let d = conc_dir.clone();
+            std::thread::spawn(move || {
+                ChronicleStore::open(ChronicleConfig::for_test(d)).map(|_| ())
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join()
+            .unwrap()
+            .expect("concurrent first-open migration must not fail");
+    }
 }

@@ -833,14 +833,20 @@ fn main() -> Result<()> {
                 format,
             } => {
                 use std::io::{IsTerminal, Read};
+                use std::sync::mpsc;
+                use std::time::Duration;
+                // Bound non-TTY stdin reading to 250 ms so an unclosed pipe from a parent harness
+                // can never hang `hook post-compact` indefinitely.
                 let stdin_json = if !std::io::stdin().is_terminal() {
-                    let mut buf = String::new();
-                    let _ = std::io::stdin().take(65_536).read_to_string(&mut buf);
-                    if buf.trim().is_empty() {
-                        None
-                    } else {
-                        Some(buf)
-                    }
+                    let (tx, rx) = mpsc::sync_channel::<String>(1);
+                    std::thread::spawn(move || {
+                        let mut buf = String::new();
+                        let _ = std::io::stdin().take(65_536).read_to_string(&mut buf);
+                        let _ = tx.send(buf);
+                    });
+                    rx.recv_timeout(Duration::from_millis(250))
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
                 } else {
                     None
                 };

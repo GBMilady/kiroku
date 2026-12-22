@@ -187,8 +187,10 @@ CREATE TABLE IF NOT EXISTS episodes (
     archived INTEGER NOT NULL DEFAULT 0,
     pinned INTEGER NOT NULL DEFAULT 0,
     discreet INTEGER NOT NULL DEFAULT 0,
+    discreet_reason TEXT,
     discreet_challenged_by TEXT,
     discreet_challenge_reason TEXT,
+    promoted_from_private_amend_id INTEGER,
     thread_id TEXT,
     tags_json TEXT NOT NULL DEFAULT '[]',
     people_json TEXT NOT NULL DEFAULT '[]',
@@ -1482,17 +1484,32 @@ impl ChronicleStore {
         Ok(cols)
     }
 
-    fn ensure_episode_privacy_columns(conn: &Connection) -> Result<()> {
+    fn ensure_episode_privacy_columns(conn: &mut Connection) -> Result<()> {
+        // Fast read-only check avoids acquiring a write lock on already-migrated stores.
         let ep_cols = Self::table_columns(conn, "episodes")?;
-        for (col, ddl) in [
+        let needed: &[(&str, &str)] = &[
             ("discreet", "INTEGER NOT NULL DEFAULT 0"),
+            ("discreet_reason", "TEXT"),
             ("discreet_challenged_by", "TEXT"),
             ("discreet_challenge_reason", "TEXT"),
-        ] {
-            if !ep_cols.contains(col) {
-                conn.execute(&format!("ALTER TABLE episodes ADD COLUMN {col} {ddl}"), [])?;
+            ("promoted_from_private_amend_id", "INTEGER"),
+        ];
+        if needed.iter().all(|(col, _)| ep_cols.contains(*col)) {
+            return Ok(());
+        }
+        // Serialize concurrent first-open schema additions via IMMEDIATE transaction (closes P3 upgrade race).
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let fresh_cols = Self::table_columns(&tx, "episodes")?;
+        for (col, ddl) in needed {
+            if !fresh_cols.contains(*col) {
+                match tx.execute(&format!("ALTER TABLE episodes ADD COLUMN {col} {ddl}"), []) {
+                    Ok(_) => {}
+                    Err(e) if e.to_string().contains("duplicate column name") => {}
+                    Err(e) => return Err(e.into()),
+                }
             }
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1507,8 +1524,10 @@ impl ChronicleStore {
             ("archived", "INTEGER NOT NULL DEFAULT 0"),
             ("pinned", "INTEGER NOT NULL DEFAULT 0"),
             ("discreet", "INTEGER NOT NULL DEFAULT 0"),
+            ("discreet_reason", "TEXT"),
             ("discreet_challenged_by", "TEXT"),
             ("discreet_challenge_reason", "TEXT"),
+            ("promoted_from_private_amend_id", "INTEGER"),
         ] {
             if !ep_cols.contains(col) {
                 conn.execute(&format!("ALTER TABLE episodes ADD COLUMN {col} {ddl}"), [])?;
@@ -2379,6 +2398,46 @@ impl ChronicleStore {
     // ------------------------------------------------------------------
     // Tier 2: Episodes & Chapters
     // ------------------------------------------------------------------
+    fn filter_visible_causal_ids(
+        conn: &Connection,
+        ids: Vec<String>,
+        caller: &str,
+    ) -> Result<Vec<String>> {
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            let ep_vis: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT visibility, author_agent FROM episodes WHERE id = ?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((vis, author)) = ep_vis
+                && vis == "private"
+                && author != caller
+            {
+                continue;
+            }
+            out.push(id);
+        }
+        Ok(out)
+    }
+
+    fn redact_private_links_for_caller(
+        conn: &Connection,
+        ep: &mut Episode,
+        caller: &str,
+    ) -> Result<()> {
+        if ep.author_agent == caller {
+            return Ok(());
+        }
+        ep.caused_by =
+            Self::filter_visible_causal_ids(conn, std::mem::take(&mut ep.caused_by), caller)?;
+        ep.linked_to =
+            Self::filter_visible_causal_ids(conn, std::mem::take(&mut ep.linked_to), caller)?;
+        Ok(())
+    }
+
     fn row_to_episode(r: &Row<'_>, conn: Option<&Connection>) -> Result<Episode> {
         let id: String = r.get("id")?;
         let (cb, lt) = match conn {
@@ -2407,11 +2466,17 @@ impl ChronicleStore {
             archived: r.get::<_, i64>("archived")? != 0,
             pinned: r.get::<_, i64>("pinned").unwrap_or(0) != 0,
             discreet: r.get::<_, i64>("discreet").unwrap_or(0) != 0,
+            discreet_reason: r
+                .get::<_, Option<String>>("discreet_reason")
+                .unwrap_or(None),
             discreet_challenged_by: r
                 .get::<_, Option<String>>("discreet_challenged_by")
                 .unwrap_or(None),
             discreet_challenge_reason: r
                 .get::<_, Option<String>>("discreet_challenge_reason")
+                .unwrap_or(None),
+            promoted_from_private_amend_id: r
+                .get::<_, Option<i64>>("promoted_from_private_amend_id")
                 .unwrap_or(None),
             thread_id: r.get("thread_id")?,
             tags: serde_json::from_str(&tags_s).unwrap_or_default(),
@@ -2551,8 +2616,10 @@ impl ChronicleStore {
             archived: false,
             pinned: opts.pinned,
             discreet: false,
+            discreet_reason: None,
             discreet_challenged_by: None,
             discreet_challenge_reason: None,
+            promoted_from_private_amend_id: None,
             thread_id: opts
                 .thread_id
                 .map(|s| s.trim().to_string())
@@ -3118,6 +3185,26 @@ impl ChronicleStore {
             slugify(subj, 16),
             slugify(pred, 16)
         );
+        let source_ep_clean = source_episode_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if resolved_scope == GROUP_SCOPE
+            && let Some(ref src_ep) = source_ep_clean
+        {
+            let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+            let vis_opt: Option<String> = conn
+                .query_row(
+                    "SELECT visibility FROM episodes WHERE id = ?1",
+                    params![src_ep],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if vis_opt.as_deref() == Some("private") {
+                return Err(anyhow!(
+                    "Cannot ground shared scope='group' fact on a visibility='private' episode (episode IDs contain title slugs visible to all lineages); reference a visibility='group' episode or use scope='{author}'"
+                ));
+            }
+        }
         let fact = Fact {
             id: fact_id.clone(),
             subject: subj.to_string(),
@@ -3130,9 +3217,7 @@ impl ChronicleStore {
             valid_to: vt,
             recorded_at: now,
             superseded_by: None,
-            source_episode_id: source_episode_id
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
+            source_episode_id: source_ep_clean,
             notes: notes.trim().to_string(),
         };
 
@@ -5145,33 +5230,34 @@ impl ChronicleStore {
         combined_core.extend(group_core.clone());
 
         let self_ep_vals: Vec<Value> = self_eps.iter().map(|e| e.to_value(Some(&caller))).collect();
-        let other_ep_vals: Vec<Value> = other_eps
-            .iter()
-            .map(|e| {
-                let mut v = e.to_value(Some(&caller));
-                if e.discreet
-                    && let Some(obj) = v.as_object_mut()
-                {
-                    let reason: Option<String> = conn
-                        .query_row(
-                            "SELECT reason FROM amendment_history \
-                             WHERE item_type = 'episode' AND item_id = ?1 \
-                             ORDER BY id DESC LIMIT 1",
-                            params![e.id],
-                            |r| r.get::<_, String>(0),
-                        )
-                        .optional()
-                        .ok()
-                        .flatten()
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty() && s != "discreet: true");
-                    if let Some(r) = reason {
-                        obj.insert("discreet_reason".into(), Value::String(r));
-                    }
+        let mut other_ep_vals: Vec<Value> = Vec::with_capacity(other_eps.len());
+        for mut e in other_eps {
+            Self::redact_private_links_for_caller(&conn, &mut e, &caller)?;
+            let mut v = e.to_value(Some(&caller));
+            // Fallback for pre-v1.4.4 discreet episodes that lacked dedicated `discreet_reason` column
+            if e.discreet
+                && e.discreet_reason.is_none()
+                && let Some(obj) = v.as_object_mut()
+            {
+                let reason: Option<String> = conn
+                    .query_row(
+                        "SELECT reason FROM amendment_history \
+                         WHERE item_type = 'episode' AND item_id = ?1 \
+                         ORDER BY id DESC LIMIT 1",
+                        params![e.id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty() && s != "discreet: true");
+                if let Some(r) = reason {
+                    obj.insert("discreet_reason".into(), Value::String(r));
                 }
-                v
-            })
-            .collect();
+            }
+            other_ep_vals.push(v);
+        }
         let anchor_vals: Vec<Value> = self_anchors
             .iter()
             .map(|e| e.to_value(Some(&caller)))
@@ -5467,10 +5553,12 @@ impl ChronicleStore {
                         .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            episodes = rows
-                .into_iter()
-                .map(|e| e.to_value(Some(&caller)))
-                .collect();
+            let mut ep_vals = Vec::with_capacity(rows.len());
+            for mut e in rows {
+                Self::redact_private_links_for_caller(&conn, &mut e, &caller)?;
+                ep_vals.push(e.to_value(Some(&caller)));
+            }
+            episodes = ep_vals;
         }
 
         if lvl != "episodes" {
@@ -6559,17 +6647,22 @@ impl ChronicleStore {
                 md.insert("thread_id".into(), json!(ep.thread_id));
                 md.insert("pinned".into(), json!(ep.pinned));
                 md.insert("discreet".into(), json!(ep.discreet));
-                if let Some(ref cb) = ep.discreet_challenged_by {
-                    md.insert("discreet_challenged_by".into(), json!(cb));
+                if let Some(ref dr) = ep.discreet_reason {
+                    md.insert("discreet_reason".into(), json!(dr));
                 }
-                if let Some(ref cr) = ep.discreet_challenge_reason {
-                    md.insert("discreet_challenge_reason".into(), json!(cr));
-                }
-                if ep.discreet && ep.discreet_challenged_by.is_none() && ep.author_agent != caller {
-                    md.insert(
-                        "discretion_note".into(),
-                        json!(crate::models::DISCREET_COURTESY_NOTE),
-                    );
+                if ep.discreet {
+                    if let Some(ref cb) = ep.discreet_challenged_by {
+                        md.insert("discreet_challenged_by".into(), json!(cb));
+                    }
+                    if let Some(ref cr) = ep.discreet_challenge_reason {
+                        md.insert("discreet_challenge_reason".into(), json!(cr));
+                    }
+                    if ep.discreet_challenged_by.is_none() && ep.author_agent != caller {
+                        md.insert(
+                            "discretion_note".into(),
+                            json!(crate::models::DISCREET_COURTESY_NOTE),
+                        );
+                    }
                 }
                 Ok(Some(SearchHit {
                     item_type: "episode".into(),
@@ -6813,7 +6906,7 @@ impl ChronicleStore {
                 let resolved_iid =
                     Self::resolve_item_id_conn(&conn, "episodes", raw_iid, Some(&caller))?;
                 let iid = resolved_iid.as_str();
-                let ep: Episode = conn
+                let mut ep: Episode = conn
                     .query_row("SELECT * FROM episodes WHERE id = ?1", params![iid], |r| {
                         Self::row_to_episode(r, Some(&conn))
                             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
@@ -6823,6 +6916,7 @@ impl ChronicleStore {
                 if ep.visibility == "private" && ep.author_agent != caller {
                     return Err(anyhow!("Episode not found: {raw_iid}"));
                 }
+                Self::redact_private_links_for_caller(&conn, &mut ep, &caller)?;
                 let mut ch_stmt = conn.prepare(
                     "SELECT c.id, c.level, c.author_agent, c.start_date, c.end_date, c.title FROM chapters c JOIN chapter_episodes ce ON ce.chapter_id = c.id WHERE ce.episode_id = ?1 ORDER BY c.start_date ASC",
                 )?;
@@ -6839,15 +6933,23 @@ impl ChronicleStore {
                     })?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 let mut f_stmt = conn.prepare(
-                    "SELECT * FROM facts WHERE source_episode_id = ?1 ORDER BY recorded_at ASC",
+                    "SELECT * FROM facts WHERE source_episode_id = ?1 AND (scope = 'group' OR scope = ?2) ORDER BY recorded_at ASC",
                 )?;
                 let linked_facts: Vec<Value> = f_stmt
-                    .query_map(params![iid], Self::row_to_fact)?
+                    .query_map(params![iid, caller], Self::row_to_fact)?
                     .collect::<std::result::Result<Vec<_>, _>>()?
                     .into_iter()
                     .map(|f| f.to_value(Some(&caller)))
                     .collect();
-                let amend_hist = Self::load_amendment_history(&conn, "episode", iid)?;
+                let mut amend_hist = Self::load_amendment_history(&conn, "episode", iid)?;
+                let mut pre_promotion_history_redacted = false;
+                if ep.author_agent != caller
+                    && let Some(promo_id) = ep.promoted_from_private_amend_id
+                {
+                    let before = amend_hist.len();
+                    amend_hist.retain(|h| h["id"].as_i64().unwrap_or(0) > promo_id);
+                    pre_promotion_history_redacted = amend_hist.len() < before;
+                }
                 let (cb, eff, lt, lf) =
                     Self::hydrate_causal_graph(&conn, "episode", &ep.id, &caller)?;
                 let (int_status, int_warn) = crate::integrity::verify_single_item(
@@ -6883,10 +6985,11 @@ impl ChronicleStore {
                         "discretion_note".into(),
                         Value::String(crate::models::DISCREET_COURTESY_NOTE.to_string()),
                     );
-                } else if let Some(ref cb) = ep.discreet_challenged_by
+                } else if ep.discreet
+                    && let Some(ref cb) = ep.discreet_challenged_by
                     && let Some(obj) = res.as_object_mut()
                 {
-                    obj.insert("discreet".into(), Value::Bool(ep.discreet));
+                    obj.insert("discreet".into(), Value::Bool(true));
                     obj.insert("discreet_challenged_by".into(), Value::String(cb.clone()));
                     if let Some(ref cr) = ep.discreet_challenge_reason {
                         obj.insert(
@@ -6894,6 +6997,9 @@ impl ChronicleStore {
                             Value::String(cr.clone()),
                         );
                     }
+                }
+                if pre_promotion_history_redacted && let Some(obj) = res.as_object_mut() {
+                    obj.insert("pre_promotion_history_redacted".into(), Value::Bool(true));
                 }
                 if let Some(w) = int_warn
                     && let Some(obj) = res.as_object_mut()
@@ -7534,6 +7640,11 @@ impl ChronicleStore {
                     "Episode {item_id} is not marked discreet=true (nothing to challenge)"
                 ));
             }
+            if let Some(ref existing_challenger) = ep.discreet_challenged_by {
+                return Err(anyhow!(
+                    "Episode {item_id} is already challenged by '{existing_challenger}' (existing challenge cannot be overwritten)"
+                ));
+            }
             crate::integrity::assert_item_unmodified_before_write(
                 &tx,
                 self.integrity_key(),
@@ -7718,6 +7829,7 @@ impl ChronicleStore {
                     ep.pinned = p;
                 }
                 let mut privacy_notes: Vec<String> = Vec::new();
+                let mut promoted_from_private = false;
                 if let Some(ref target_vis) = normalized_vis {
                     if target_vis == "private" && ep.visibility == "group" {
                         return Err(anyhow!(
@@ -7726,6 +7838,7 @@ impl ChronicleStore {
                     }
                     if target_vis == "group" && ep.visibility == "private" {
                         ep.visibility = "group".to_string();
+                        promoted_from_private = true;
                         privacy_notes.push("visibility: private -> group".to_string());
                     }
                 }
@@ -7735,12 +7848,16 @@ impl ChronicleStore {
                             "Episode is already visibility='private' (strictly self-only); discreet=true is for visibility='group' episodes"
                         ));
                     }
+                    if d {
+                        let explicit_reason = opts.reason.trim();
+                        if !explicit_reason.is_empty() && explicit_reason != "discreet: true" {
+                            ep.discreet_reason = Some(explicit_reason.to_string());
+                        }
+                    } else {
+                        ep.discreet_reason = None;
+                    }
                     if ep.discreet != d {
                         ep.discreet = d;
-                        if !d {
-                            ep.discreet_challenged_by = None;
-                            ep.discreet_challenge_reason = None;
-                        }
                         privacy_notes.push(format!("discreet: {d}"));
                     }
                 }
@@ -7756,6 +7873,9 @@ impl ChronicleStore {
                     params![ep.id, caller, prev_title, prev_body, prev_tags_json, prev_pinned, effective_reason, now],
                 )?;
                 let amend_id = tx.last_insert_rowid();
+                if promoted_from_private {
+                    ep.promoted_from_private_amend_id = Some(amend_id);
+                }
                 crate::integrity::seal_amendment_by_id(
                     &tx,
                     self.integrity_key(),
@@ -7764,7 +7884,7 @@ impl ChronicleStore {
                     &now,
                 )?;
                 tx.execute(
-                    "UPDATE episodes SET title = ?1, narrative = ?2, tags_json = ?3, archived = ?4, pinned = ?5, visibility = ?6, discreet = ?7, discreet_challenged_by = ?8, discreet_challenge_reason = ?9 WHERE id = ?10",
+                    "UPDATE episodes SET title = ?1, narrative = ?2, tags_json = ?3, archived = ?4, pinned = ?5, visibility = ?6, discreet = ?7, discreet_reason = ?8, discreet_challenged_by = ?9, discreet_challenge_reason = ?10, promoted_from_private_amend_id = ?11 WHERE id = ?12",
                     params![
                         ep.title,
                         ep.narrative,
@@ -7773,8 +7893,10 @@ impl ChronicleStore {
                         if ep.pinned { 1i64 } else { 0i64 },
                         ep.visibility,
                         if ep.discreet { 1i64 } else { 0i64 },
+                        ep.discreet_reason,
                         ep.discreet_challenged_by,
                         ep.discreet_challenge_reason,
+                        ep.promoted_from_private_amend_id,
                         ep.id,
                     ],
                 )?;
