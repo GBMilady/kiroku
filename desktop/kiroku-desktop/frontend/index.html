@@ -378,7 +378,10 @@
                 <div id="wiz-agent" class="cselect-mount"></div>
               </div>
               <div class="wizard-ctrl wizard-ctrl-fit">
-                <span class="meta-k">KIROKU_BRIEF_BUDGET</span>
+                <div class="wiz-budget-head">
+                  <span class="meta-k">KIROKU_BRIEF_BUDGET</span>
+                  <span class="wiz-budget-meta" id="wiz-budget-meta"></span>
+                </div>
                 <div id="wiz-budget"></div>
               </div>
             </div>
@@ -498,6 +501,7 @@
           <div class="spot-idx-right">
             <span class="spot-idx-counts" id="spot-idx-counts"></span>
             <span class="spot-idx-pct" id="spot-idx-pct"></span>
+            <button class="mini-btn accent spot-idx-btn hidden" id="btn-spot-embed-now" type="button">EMBED NOW</button>
           </div>
         </div>
         <div class="spot-idx-track" aria-hidden="true">
@@ -607,6 +611,64 @@
       </div>
     </div>
   </div>
+
+  <!-- AVATAR SQUARE CROP & ZOOM EDITOR MODAL -->
+  <div class="modal-backdrop hidden" id="avatar-crop-backdrop">
+    <div class="avatar-crop-modal hud-frame" role="dialog" aria-modal="true" aria-label="Crop and zoom avatar">
+      <div class="hud-corner tl"></div><div class="hud-corner tr"></div>
+      <div class="hud-corner bl"></div><div class="hud-corner br"></div>
+      <div class="setup-head">
+        <span class="pane-title">AVATAR CROP &amp; ZOOM</span>
+        <span class="mono-bright" id="avatar-crop-agent"></span>
+      </div>
+      <div class="avatar-crop-body">
+        <div class="avatar-crop-main">
+          <div class="avatar-crop-stage" id="avatar-crop-stage">
+            <canvas id="avatar-crop-canvas" width="320" height="320"></canvas>
+          </div>
+          <div class="avatar-zoom-bar">
+            <button class="step-btn" id="avatar-zoom-out" type="button" aria-label="Zoom out">−</button>
+            <div class="avatar-zoom-track" id="avatar-zoom-track" role="slider" tabindex="0" aria-label="Avatar zoom" aria-valuemin="100" aria-valuemax="400" aria-valuenow="100">
+              <div class="avatar-zoom-fill" id="avatar-zoom-fill"></div>
+              <div class="avatar-zoom-thumb" id="avatar-zoom-thumb"></div>
+            </div>
+            <button class="step-btn" id="avatar-zoom-in" type="button" aria-label="Zoom in">+</button>
+            <span class="avatar-zoom-val" id="avatar-zoom-val">1.00×</span>
+            <button class="mini-btn" id="avatar-crop-center" type="button">CENTER</button>
+          </div>
+          <div class="avatar-crop-hint">DRAG TO PAN · SCROLL TO ZOOM · 1:1 SQUARE CROP</div>
+        </div>
+        <div class="avatar-crop-side">
+          <span class="meta-k">LIVE PREVIEWS</span>
+          <div class="avatar-prev-stack">
+            <div class="avatar-prev-item">
+              <canvas id="avatar-prev-64" width="64" height="64" class="avatar-prev-canvas"></canvas>
+              <span class="mono-dim">64 PX</span>
+            </div>
+            <div class="avatar-prev-item">
+              <canvas id="avatar-prev-36" width="36" height="36" class="avatar-prev-canvas"></canvas>
+              <span class="mono-dim">36 PX</span>
+            </div>
+            <div class="avatar-prev-item">
+              <canvas id="avatar-prev-24" width="24" height="24" class="avatar-prev-canvas"></canvas>
+              <span class="mono-dim">24 PX</span>
+            </div>
+          </div>
+          <div class="avatar-crop-spec" id="avatar-crop-spec">256 × 256 PNG</div>
+        </div>
+      </div>
+      <div class="setup-foot">
+        <div class="reader-actions">
+          <button class="mini-btn" id="avatar-crop-rechoose" type="button">CHOOSE ANOTHER</button>
+        </div>
+        <div class="reader-actions">
+          <button class="mini-btn" id="avatar-crop-cancel" type="button">CANCEL</button>
+          <button class="inv-btn" id="avatar-crop-save" type="button">SAVE AVATAR</button>
+        </div>
+      </div>
+    </div>
+  </div>
+  <input id="avatar-file-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" class="hidden" />
 
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
 

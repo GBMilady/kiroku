@@ -241,6 +241,11 @@ pub struct HarnessProbe {
     pub mcp_wired: bool,
     pub config_path: String,
     pub sample_snippet: String,
+    pub default_brief_budget: i64,
+    pub max_brief_budget: i64,
+    pub wired_brief_budget: Option<i64>,
+    pub wired_agent_id: Option<String>,
+    pub agent_budgets: HashMap<String, i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -517,6 +522,13 @@ pub struct LiveEvent {
     pub source: String,
     pub daemon_online: bool,
     pub daemon_pid: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AvatarSaveResult {
+    pub agent_id: String,
+    pub path: String,
+    pub data_uri: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2230,6 +2242,12 @@ impl DesktopStore {
             .map(|(name, slug, dir_p, cfg_p, cmd)| {
                 let detected = !home.as_os_str().is_empty() && (dir_p.exists() || cfg_p.exists());
                 let mcp_wired = detected && is_kiroku_mcp_wired(slug, &cfg_p);
+                let (default_brief_budget, max_brief_budget) = harness_budget_defaults(slug);
+                let (wired_brief_budget, wired_agent_id, agent_budgets) = if detected {
+                    inspect_harness_live_config(slug, &cfg_p, &home)
+                } else {
+                    (None, None, HashMap::new())
+                };
                 HarnessProbe {
                     name: name.to_string(),
                     slug: slug.to_string(),
@@ -2237,6 +2255,11 @@ impl DesktopStore {
                     mcp_wired,
                     config_path: cfg_p.display().to_string(),
                     sample_snippet: cmd.to_string(),
+                    default_brief_budget,
+                    max_brief_budget,
+                    wired_brief_budget,
+                    wired_agent_id,
+                    agent_budgets,
                 }
             })
             .collect();
@@ -2929,6 +2952,67 @@ impl DesktopStore {
         }
 
         Ok(out)
+    }
+
+    pub fn save_agent_avatar(&self, agent_id: &str, png_base64: &str) -> Result<AvatarSaveResult> {
+        let aid = validate_avatar_agent_id(agent_id)?;
+        let raw_b64 = png_base64
+            .trim()
+            .strip_prefix("data:image/png;base64,")
+            .unwrap_or(png_base64.trim());
+        let bytes = decode_base64_strict(raw_b64)?;
+        if bytes.is_empty() || bytes.len() > 1_048_576 {
+            anyhow::bail!("Avatar PNG must be between 1 byte and 1 MiB");
+        }
+        if detect_image_mime(&bytes) != Some("image/png") {
+            anyhow::bail!("Avatar payload is not a valid PNG image");
+        }
+
+        let avatars_dir = self.data_dir().join("avatars");
+        std::fs::create_dir_all(&avatars_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&avatars_dir, std::fs::Permissions::from_mode(0o700));
+        }
+
+        let target = avatars_dir.join(format!("{aid}.png"));
+        let tmp = avatars_dir.join(format!(".{aid}.png.tmp.{}", std::process::id()));
+        std::fs::write(&tmp, &bytes)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, &target)?;
+
+        // Clean up any older non-PNG extension for this lineage so the newly cropped PNG wins cleanly.
+        for ext in ["jpg", "jpeg", "webp", "svg", "gif"] {
+            let old = avatars_dir.join(format!("{aid}.{ext}"));
+            if old.is_file() {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+
+        let data_uri = format!("data:image/png;base64,{}", encode_base64(&bytes));
+        Ok(AvatarSaveResult {
+            agent_id: aid,
+            path: target.display().to_string(),
+            data_uri,
+        })
+    }
+
+    pub fn remove_agent_avatar(&self, agent_id: &str) -> Result<bool> {
+        let aid = validate_avatar_agent_id(agent_id)?;
+        let avatars_dir = self.data_dir().join("avatars");
+        let mut removed = false;
+        for ext in ["png", "jpg", "jpeg", "webp", "svg", "gif"] {
+            let candidate = avatars_dir.join(format!("{aid}.{ext}"));
+            if candidate.is_file() && std::fs::remove_file(&candidate).is_ok() {
+                removed = true;
+            }
+        }
+        Ok(removed)
     }
 
     fn lookup_node(&self, conn: &Connection, id: &str, hop: u8, has_rigor: bool) -> GraphNode {
@@ -4070,6 +4154,41 @@ impl DesktopStore {
         }
         let detail = String::from_utf8_lossy(&out.stdout).trim().to_string();
         let summary = summarize_sync_markdown_output(&detail);
+        Ok(CliActionResult {
+            ok: true,
+            summary,
+            detail: (!detail.is_empty()).then_some(detail),
+        })
+    }
+
+    pub fn run_embed_missing(&self) -> Result<CliActionResult> {
+        let data_dir = self.data_dir();
+        let bin = locate_kiroku_binary(data_dir).ok_or_else(|| {
+            anyhow::anyhow!(
+                "kiroku server binary not found (checked {}/bin, ~/.local/bin, PATH)",
+                data_dir.parent().unwrap_or(data_dir).display()
+            )
+        })?;
+        let out = std::process::Command::new(&bin)
+            .env("KIROKU_DATA_DIR", data_dir)
+            .arg("--data-dir")
+            .arg(data_dir)
+            .arg("embed-missing")
+            .output()
+            .with_context(|| format!("failed to launch {}", bin.display()))?;
+        if !out.status.success() {
+            anyhow::bail!("kiroku embed-missing failed: {}", cli_error_detail(&out));
+        }
+        let detail = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let summary = serde_json::from_str::<serde_json::Value>(&detail)
+            .ok()
+            .and_then(|v| {
+                v.get("embedded")
+                    .or_else(|| v.get("total_embedded"))
+                    .and_then(|n| n.as_i64())
+            })
+            .map(|n| format!("Embedded {n} missing item(s)"))
+            .unwrap_or_else(|| "Missing embeddings updated".into());
         Ok(CliActionResult {
             ok: true,
             summary,
@@ -7066,6 +7185,175 @@ fn is_mount_available(dest: &Path) -> bool {
     }
 }
 
+fn harness_budget_defaults(slug: &str) -> (i64, i64) {
+    match slug {
+        "antigravity" | "agy" | "codex" => (8192, 10240),
+        "claude" | "cursor" | "opencode" | "grok" | "omp" | "pi" | "gemini" | "hermes" => {
+            (16384, 49152)
+        }
+        _ => (8192, 49152),
+    }
+}
+
+fn parse_budget_json_val(v: &serde_json::Value) -> Option<i64> {
+    v.as_i64()
+        .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        .filter(|b| (2048..=49152).contains(b))
+}
+
+fn read_hermes_kiroku_budget(cfg_path: &Path) -> Option<(Option<String>, Option<i64>)> {
+    let raw = std::fs::read_to_string(cfg_path).ok()?;
+    let val = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    let agent = val
+        .get("agent_id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let budget = val
+        .get("brief_budget")
+        .or_else(|| val.get("brief_budget_bytes"))
+        .or_else(|| val.get("budget"))
+        .or_else(|| val.get("KIROKU_BRIEF_BUDGET"))
+        .and_then(parse_budget_json_val);
+    Some((agent, budget))
+}
+
+fn inspect_harness_live_config(
+    slug: &str,
+    cfg_path: &Path,
+    home: &Path,
+) -> (Option<i64>, Option<String>, HashMap<String, i64>) {
+    let mut agent_budgets = HashMap::new();
+    if slug == "hermes" {
+        let hermes_root = home.join(".hermes");
+        let mut root_budget = None;
+        let mut root_agent = None;
+        if let Some((ag, b)) =
+            read_hermes_kiroku_budget(&hermes_root.join("kiroku").join("config.json"))
+        {
+            root_budget = b;
+            root_agent = ag.clone();
+            if let Some(bv) = b {
+                agent_budgets.insert("default".to_string(), bv);
+                if let Some(a) = ag {
+                    agent_budgets.insert(a, bv);
+                }
+            }
+        }
+        let profiles_dir = hermes_root.join("profiles");
+        if let Ok(rd) = std::fs::read_dir(&profiles_dir) {
+            for ent in rd.flatten() {
+                let pdir = ent.path();
+                if !pdir.is_dir() {
+                    continue;
+                }
+                let prof_name = ent.file_name().to_string_lossy().to_ascii_lowercase();
+                if let Some((ag, b)) =
+                    read_hermes_kiroku_budget(&pdir.join("kiroku").join("config.json"))
+                    && let Some(bv) = b
+                {
+                    agent_budgets.insert(prof_name, bv);
+                    if let Some(a) = ag {
+                        agent_budgets.insert(a, bv);
+                    }
+                    if root_budget.is_none() {
+                        root_budget = Some(bv);
+                    }
+                }
+            }
+        }
+        return (root_budget, root_agent, agent_budgets);
+    }
+
+    let Ok(raw) = std::fs::read_to_string(cfg_path) else {
+        return (None, None, agent_budgets);
+    };
+
+    if matches!(slug, "codex" | "grok") {
+        if let Ok(val) = toml::from_str::<toml::Value>(&raw)
+            && let Some(env_tbl) = val
+                .get("mcp_servers")
+                .and_then(|m| m.as_table())
+                .and_then(|t| {
+                    t.iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("kiroku"))
+                        .map(|(_, v)| v)
+                })
+                .and_then(|k| k.get("env"))
+                .and_then(|e| e.as_table())
+        {
+            let budget = env_tbl
+                .get("KIROKU_BRIEF_BUDGET")
+                .and_then(|v| {
+                    v.as_integer()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                })
+                .filter(|b| (2048..=49152).contains(b));
+            let agent = env_tbl
+                .get("KIROKU_AGENT_ID")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            if let (Some(a), Some(b)) = (agent.as_ref(), budget) {
+                agent_budgets.insert(a.clone(), b);
+            }
+            return (budget, agent, agent_budgets);
+        }
+        return (None, None, agent_budgets);
+    }
+
+    let stripped: String = if slug == "opencode" {
+        raw.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        raw
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&stripped) else {
+        return (None, None, agent_budgets);
+    };
+    fn find_kiroku(obj: &serde_json::Map<String, serde_json::Value>) -> Option<&serde_json::Value> {
+        obj.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("kiroku"))
+            .map(|(_, v)| v)
+    }
+    let entry = val
+        .get("mcpServers")
+        .and_then(|m| m.as_object())
+        .and_then(find_kiroku)
+        .or_else(|| {
+            val.get("mcp")
+                .and_then(|m| m.get("servers"))
+                .and_then(|m| m.as_object())
+                .and_then(find_kiroku)
+        })
+        .or_else(|| {
+            val.get("mcp")
+                .and_then(|m| m.as_object())
+                .and_then(find_kiroku)
+        });
+    let Some(env_obj) = entry
+        .and_then(|k| k.get("env").or_else(|| k.get("environment")))
+        .and_then(|e| e.as_object())
+    else {
+        return (None, None, agent_budgets);
+    };
+    let budget = env_obj
+        .get("KIROKU_BRIEF_BUDGET")
+        .and_then(parse_budget_json_val);
+    let agent = env_obj
+        .get("KIROKU_AGENT_ID")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    if let (Some(a), Some(b)) = (agent.as_ref(), budget) {
+        agent_budgets.insert(a.clone(), b);
+    }
+    (budget, agent, agent_budgets)
+}
+
 fn is_kiroku_mcp_wired(slug: &str, cfg_path: &Path) -> bool {
     let Ok(raw) = std::fs::read_to_string(cfg_path) else {
         return false;
@@ -7366,6 +7654,59 @@ fn find_avatar_in_dir(dir: &Path, stem: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn validate_avatar_agent_id(raw: &str) -> Result<String> {
+    let aid = raw.trim().to_ascii_lowercase();
+    if aid.is_empty() || aid.len() > 48 {
+        anyhow::bail!("Invalid agent id length for avatar");
+    }
+    if !aid
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        anyhow::bail!("Invalid characters in agent id for avatar");
+    }
+    Ok(aid)
+}
+
+fn decode_base64_strict(input: &str) -> Result<Vec<u8>> {
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.is_empty() || !clean.len().is_multiple_of(4) {
+        anyhow::bail!("Malformed base64 payload");
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    let (chunks, _) = clean.as_chunks::<4>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = (idx + 1) * 4 == clean.len();
+        let a = val(chunk[0]).ok_or_else(|| anyhow::anyhow!("Invalid base64 character"))?;
+        let b = val(chunk[1]).ok_or_else(|| anyhow::anyhow!("Invalid base64 character"))?;
+        let pad2 = chunk[2] == b'=';
+        let pad3 = chunk[3] == b'=';
+        if (pad2 && !pad3) || ((pad2 || pad3) && !is_last) {
+            anyhow::bail!("Invalid base64 padding");
+        }
+        out.push((a << 2) | (b >> 4));
+        if !pad2 {
+            let c = val(chunk[2]).ok_or_else(|| anyhow::anyhow!("Invalid base64 character"))?;
+            out.push((b << 4) | (c >> 2));
+            if !pad3 {
+                let d = val(chunk[3]).ok_or_else(|| anyhow::anyhow!("Invalid base64 character"))?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn read_avatar_data_uri(path: &Path) -> Option<String> {
@@ -9319,6 +9660,52 @@ old-alias = "neon"
             let unlocked = store.get_index_progress().unwrap();
             assert!(!unlocked.embed_lock_active);
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_save_and_remove_agent_avatar_guards() {
+        let dir = std::env::temp_dir().join(format!("kiroku-av-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = DesktopStore::new(dir.join("chronicle.db"));
+
+        // Minimal valid PNG signature + IHDR chunk bytes (magic-byte checked)
+        let mut fake_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        fake_png.extend_from_slice(&[0u8; 24]);
+        let b64 = format!("data:image/png;base64,{}", encode_base64(&fake_png));
+
+        let saved = store.save_agent_avatar("Neon", &b64).unwrap();
+        assert_eq!(saved.agent_id, "neon");
+        assert!(
+            saved.path.ends_with("avatars/neon.png") || saved.path.ends_with("avatars\\neon.png")
+        );
+        assert!(saved.data_uri.starts_with("data:image/png;base64,"));
+        assert!(dir.join("avatars").join("neon.png").is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let fmode = std::fs::metadata(dir.join("avatars").join("neon.png"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(fmode, 0o600);
+        }
+
+        // Reject path traversal & non-PNG bytes
+        assert!(store.save_agent_avatar("../evil", &b64).is_err());
+        assert!(
+            store
+                .save_agent_avatar("neon", &encode_base64(b"not a png file"))
+                .is_err()
+        );
+
+        assert!(store.remove_agent_avatar("neon").unwrap());
+        assert!(!dir.join("avatars").join("neon.png").exists());
+        assert!(!store.remove_agent_avatar("neon").unwrap());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

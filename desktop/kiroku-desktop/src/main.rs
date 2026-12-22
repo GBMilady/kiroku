@@ -1,14 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use kiroku_desktop_data::{
-    AgentIdentity, AppUpdateInfo, AppUpdateInstallResult, BackfillDiscoverSnapshot,
-    BackfillRunRequest, BackfillRunResult, CausalGraph, ChainVerifyResult, ChapterDetail,
-    CliActionResult, ConfigSaveRequest, ConfigSaveResult, CoreSectionRow, CustomMcpApplyRequest,
-    DaemonControlResult, DesktopStore, EmbedderCatalogSnapshot, EmbedderDownloadResult, EpisodeRow,
-    FactRow, HubNode, IndexProgressSnapshot, InitRequest, InitResult, ItemEvidenceDetails,
-    OpsSnapshot, OverviewStats, PostUpdateReconcileResult, PostUpdateState, RawTurnRow,
-    RedactedConfigSnapshot, RigorSnapshot, SetupStatusSnapshot, SpotlightResponse,
-    open_verified_github_url, run_live_event_loop,
+    AgentIdentity, AppUpdateInfo, AppUpdateInstallResult, AvatarSaveResult,
+    BackfillDiscoverSnapshot, BackfillRunRequest, BackfillRunResult, CausalGraph,
+    ChainVerifyResult, ChapterDetail, CliActionResult, ConfigSaveRequest, ConfigSaveResult,
+    CoreSectionRow, CustomMcpApplyRequest, DaemonControlResult, DesktopStore,
+    EmbedderCatalogSnapshot, EmbedderDownloadResult, EpisodeRow, FactRow, HubNode,
+    IndexProgressSnapshot, InitRequest, InitResult, ItemEvidenceDetails, OpsSnapshot,
+    OverviewStats, PostUpdateReconcileResult, PostUpdateState, RawTurnRow, RedactedConfigSnapshot,
+    RigorSnapshot, SetupStatusSnapshot, SpotlightResponse, open_verified_github_url,
+    run_live_event_loop,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -193,6 +194,26 @@ fn get_agent_identities(state: State<'_, AppState>) -> Result<Vec<AgentIdentity>
 }
 
 #[tauri::command(async)]
+fn save_agent_avatar(
+    state: State<'_, AppState>,
+    agent_id: String,
+    png_base64: String,
+) -> Result<AvatarSaveResult, String> {
+    state
+        .store
+        .save_agent_avatar(&agent_id, &png_base64)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn remove_agent_avatar(state: State<'_, AppState>, agent_id: String) -> Result<bool, String> {
+    state
+        .store
+        .remove_agent_avatar(&agent_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
 fn get_embedder_catalog(state: State<'_, AppState>) -> Result<EmbedderCatalogSnapshot, String> {
     state.store.embedder_catalog().map_err(|e| e.to_string())
 }
@@ -299,6 +320,11 @@ fn run_backup_now(state: State<'_, AppState>) -> Result<CliActionResult, String>
 #[tauri::command(async)]
 fn run_sync_markdown(state: State<'_, AppState>) -> Result<CliActionResult, String> {
     state.store.run_sync_markdown().map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn run_embed_missing(state: State<'_, AppState>) -> Result<CliActionResult, String> {
+    state.store.run_embed_missing().map_err(|e| e.to_string())
 }
 
 #[tauri::command(async)]
@@ -618,6 +644,8 @@ fn main() {
             get_rigor_snapshot,
             get_item_evidence,
             get_agent_identities,
+            save_agent_avatar,
+            remove_agent_avatar,
             get_embedder_catalog,
             download_embedder_model,
             save_config_patch,
@@ -631,6 +659,7 @@ fn main() {
             run_chain_verify,
             run_backup_now,
             run_sync_markdown,
+            run_embed_missing,
             daemon_control,
             run_sleep_now,
             run_doctor,

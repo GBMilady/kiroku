@@ -5466,11 +5466,89 @@
       const hp = el('div', 'mono-dim harness-path', h.config_path);
       hp.title = h.config_path;
       card.append(top, hp);
-      actionable(card, () => { state.selectedHarnessSlug = h.slug; renderHarnessWizard(); }, `Generate config for ${h.name}`);
+      actionable(card, () => {
+        state.selectedHarnessSlug = h.slug;
+        syncWizardBudgetFromContext();
+        renderHarnessWizard();
+      }, `Generate config for ${h.name}`);
       hgrid.appendChild(card);
       if (hadFocus && state.selectedHarnessSlug === h.slug) card.focus();
     });
     updateWizardPreview();
+  }
+
+  function resolveWizardBudgetContext(h, agentId) {
+    const aid = String(agentId || '').trim().toLowerCase();
+    const ident = aid ? agentIdentityFor(aid) : null;
+    const prof = ident && ident.profile ? String(ident.profile).trim().toLowerCase() : '';
+    const map = (h && h.agent_budgets) || {};
+    const defVal = (h && h.default_brief_budget) || (state.configOriginal && state.configOriginal.boot_brief_budget_bytes) || 8192;
+    const maxVal = (h && h.max_brief_budget) || 49152;
+    if (aid && map[aid]) {
+      return { value: Number(map[aid]), source: `LIVE · ${aid.toUpperCase()}`, live: true, defVal, maxVal };
+    }
+    if (prof && map[prof]) {
+      return { value: Number(map[prof]), source: `LIVE · ${prof.toUpperCase()}`, live: true, defVal, maxVal };
+    }
+    if (h && h.wired_brief_budget) {
+      return { value: Number(h.wired_brief_budget), source: 'LIVE · WIRED', live: true, defVal, maxVal };
+    }
+    // Check if the selected agent has a live budget on their own detected harness (e.g. Hermes profile)
+    if (aid && state.ops && Array.isArray(state.ops.harnesses)) {
+      const alt = state.ops.harnesses.find((x) => x.agent_budgets && (x.agent_budgets[aid] || (prof && x.agent_budgets[prof])));
+      if (alt && (!h || h.slug === alt.slug)) {
+        const bv = Number(alt.agent_budgets[aid] || alt.agent_budgets[prof]);
+        return { value: bv, source: `LIVE · ${aid.toUpperCase()}`, live: true, defVal, maxVal };
+      }
+    }
+    const recK = Math.round(defVal / 1024);
+    const maxK = Math.round(maxVal / 1024);
+    return { value: defVal, source: `REC ${recK}K · MAX ${maxK}K`, live: false, defVal, maxVal };
+  }
+
+  function renderWizardBudgetStepper(ctx) {
+    const budgetMount = $('wiz-budget');
+    if (!budgetMount) return;
+    clear(budgetMount);
+    budgetMount.appendChild(labelControl(
+      makeStepper(state.wizardBudget, { min: 2048, max: 49152, step: 1024, unit: 'B' }, (v) => {
+        state.wizardBudget = v;
+        updateWizardBudgetMeta();
+        updateWizardPreview();
+      }),
+      'Boot brief budget in bytes'
+    ));
+    updateWizardBudgetMeta(ctx);
+  }
+
+  function updateWizardBudgetMeta(ctxOverride) {
+    const metaEl = $('wiz-budget-meta');
+    if (!metaEl) return;
+    const h = selectedHarness();
+    const ctx = ctxOverride || resolveWizardBudgetContext(h, state.wizardAgent);
+    const overCliff = ctx.maxVal && state.wizardBudget > ctx.maxVal;
+    if (overCliff) {
+      metaEl.textContent = `> ${Math.round(ctx.maxVal / 1024)}K CLIFF`;
+      metaEl.className = 'wiz-budget-meta warn';
+      metaEl.title = `${h ? h.name : 'Harness'} safe ceiling is ${ctx.maxVal} B (rec ${ctx.defVal} B).`;
+    } else if (ctx.live && state.wizardBudget === ctx.value) {
+      metaEl.textContent = ctx.source;
+      metaEl.className = 'wiz-budget-meta live';
+      metaEl.title = `Live configured value on disk (${ctx.value} B; rec ${ctx.defVal} B, max ${ctx.maxVal} B).`;
+    } else {
+      const recK = Math.round(ctx.defVal / 1024);
+      const maxK = Math.round(ctx.maxVal / 1024);
+      metaEl.textContent = `REC ${recK}K · MAX ${maxK}K`;
+      metaEl.className = 'wiz-budget-meta';
+      metaEl.title = `${h ? h.name : 'Harness'} documented default ${ctx.defVal} B, ceiling ${ctx.maxVal} B.`;
+    }
+  }
+
+  function syncWizardBudgetFromContext() {
+    const h = selectedHarness();
+    const ctx = resolveWizardBudgetContext(h, state.wizardAgent);
+    state.wizardBudget = ctx.value;
+    renderWizardBudgetStepper(ctx);
   }
 
   // Mirrors the snippet shapes printed by `kiroku install-mcp` (rust/src/setup.rs).
@@ -5918,7 +5996,10 @@
     const cfg = state.configOriginal;
     if (!state.wizardAgent) {
       state.wizardAgent = ((cfg && cfg.default_agent_id) || 'default').toLowerCase();
-      state.wizardBudget = (cfg && cfg.boot_brief_budget_bytes) || 8192;
+    }
+    if (!state.selectedHarnessSlug && state.ops && Array.isArray(state.ops.harnesses)) {
+      const firstDet = state.ops.harnesses.find((h) => h.detected) || state.ops.harnesses[0];
+      if (firstDet) state.selectedHarnessSlug = firstDet.slug;
     }
     pushAgent(state.wizardAgent);
     if (state.overview && Array.isArray(state.overview.lineages)) {
@@ -5928,14 +6009,18 @@
     ['neon', 'opus', 'mythos', 'grok', 'savant', 'astra', 'default'].forEach(pushAgent);
     mount.appendChild(makeSelect(opts, state.wizardAgent, (nextVal) => {
       state.wizardAgent = nextVal;
-      updateWizardPreview();
+      const ident = agentIdentityFor(nextVal);
+      if (ident && ident.harness && state.ops && Array.isArray(state.ops.harnesses)) {
+        const matchH = state.ops.harnesses.find((x) => x.slug === ident.harness && x.detected);
+        if (matchH && matchH.agent_budgets && (matchH.agent_budgets[nextVal] || (ident.profile && matchH.agent_budgets[ident.profile]))) {
+          state.selectedHarnessSlug = matchH.slug;
+        }
+      }
+      syncWizardBudgetFromContext();
+      if (state.view === 'ops') renderHarnessWizard();
+      else updateWizardPreview();
     }));
-    const budgetMount = $('wiz-budget');
-    clear(budgetMount);
-    budgetMount.appendChild(labelControl(
-      makeStepper(state.wizardBudget, { min: 2048, max: 49152, step: 1024, unit: 'B' }, (v) => { state.wizardBudget = v; updateWizardPreview(); }),
-      'Boot brief budget in bytes'
-    ));
+    syncWizardBudgetFromContext();
   }
 
   function makeStepper(val, { min = 0, max = 999999, step = 1, unit = '' }, onChange) {
@@ -6404,9 +6489,6 @@
       const aliasInp = el('input', 'tact-input');
       aliasInp.placeholder = 'model aliases, comma-separated (e.g. gemini-4-helium, helium-chan)';
       aliasInp.autocomplete = 'off';
-      const avInp = el('input', 'tact-input');
-      avInp.placeholder = 'optional custom avatar path (e.g. ~/avatars/helium.png)';
-      avInp.autocomplete = 'off';
       const btnCreate = el('button', 'mini-btn accent', 'CREATE LINEAGE');
       btnCreate.type = 'button';
       const create = () => {
@@ -6417,17 +6499,16 @@
           nextAliases = setPairEntry(nextAliases, al.toLowerCase(), slug);
         });
         d.aliases = nextAliases;
-        if (avInp.value.trim()) d.avatars = setPairEntry(d.avatars, slug, avInp.value.trim());
         state.lineageCreatorOpen = false;
         renderSettingsPanel();
         renderSettingsDiff();
-        showToast(`Staged lineage "${slug}" in [aliases]`);
+        showToast(`Staged lineage "${slug}" — choose an avatar on its card below.`);
       };
       btnCreate.addEventListener('click', create);
-      [idInp, aliasInp, avInp].forEach((n) => n.addEventListener('keydown', (e) => {
+      [idInp, aliasInp].forEach((n) => n.addEventListener('keydown', (e) => {
         if (e.key === 'Enter') { e.preventDefault(); create(); }
       }));
-      form.append(idInp, aliasInp, avInp, btnCreate);
+      form.append(idInp, aliasInp, btnCreate);
       box.appendChild(form);
     }
 
@@ -6516,12 +6597,51 @@
 
         const avRow = el('div', 'lineage-reg-row');
         avRow.appendChild(appendKeyedLabel(el('span', 'meta-k'), 'AVATAR OVERRIDE (`[avatars]`)'));
-        avRow.appendChild(labelControl(
-          makeTextInput(entry.avatar, 'Auto-detected (Hermes / avatars dir / brand icon)', (nextPath) => {
-            d.avatars = setPairEntry(d.avatars, entry.id, nextPath);
-          }),
-          `Avatar path for ${entry.id}`
-        ));
+        const ident = agentIdentityFor(entry.id);
+        const hasSavedCustom = Boolean(entry.avatar) || Boolean(ident && ident.avatar_source === 'kiroku_avatars');
+        const picker = el('div', 'avatar-picker-row');
+        const pLeft = el('div', 'avatar-picker-left');
+        pLeft.appendChild(makeAgentAvatar(entry.id, { size: 36 }));
+        const pMeta = el('div', 'avatar-picker-meta');
+        const sourceLabel = entry.avatar
+          ? 'Custom avatar'
+          : ident && ident.avatar_source === 'kiroku_avatars'
+            ? 'Custom avatar (avatars dir)'
+            : ident && (ident.avatar_source === 'hermes_profile' || ident.avatar_source === 'hermes_default')
+              ? 'Hermes profile avatar'
+              : 'Auto-detected brand icon';
+        const subText = entry.avatar
+          ? entry.avatar.split(/[\\/]/).pop()
+          : 'PNG / JPG / WebP · click or drop image to crop 1:1';
+        pMeta.append(
+          el('span', 'avatar-picker-status', sourceLabel),
+          el('span', 'avatar-picker-sub', subText)
+        );
+        pLeft.appendChild(pMeta);
+        const pActs = el('div', 'avatar-picker-actions');
+        const btnPick = el('button', 'mini-btn accent', hasSavedCustom ? 'CHANGE IMAGE' : 'CHOOSE IMAGE');
+        btnPick.type = 'button';
+        btnPick.addEventListener('click', () => openAvatarPicker(entry.id));
+        pActs.appendChild(btnPick);
+        if (hasSavedCustom) {
+          const btnReset = el('button', 'mini-btn danger', 'RESET');
+          btnReset.type = 'button';
+          btnReset.addEventListener('click', () => resetAgentAvatar(entry.id));
+          pActs.appendChild(btnReset);
+        }
+        picker.addEventListener('dragover', (e) => {
+          e.preventDefault();
+          picker.classList.add('dragover');
+        });
+        picker.addEventListener('dragleave', () => picker.classList.remove('dragover'));
+        picker.addEventListener('drop', (e) => {
+          e.preventDefault();
+          picker.classList.remove('dragover');
+          const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+          if (file) loadAvatarFileForCrop(entry.id, file);
+        });
+        picker.append(pLeft, pActs);
+        avRow.appendChild(picker);
 
         card.append(top, aliasRow, avRow);
         listHost.appendChild(card);
@@ -7546,7 +7666,7 @@
       ? local.label
       : lockActive
         ? 'EMBEDDING'
-        : 'INDEXING';
+        : 'UNEMBEDDED';
     const deltas = [];
     if (p && Array.isArray(p.scopes)) {
       const shortMap = { episodes: 'EP', chapters: 'CH', facts: 'FACT', raw_index: 'RAW' };
@@ -7581,6 +7701,7 @@
     const spotCounts = $('spot-idx-counts');
     const spotPct = $('spot-idx-pct');
     const spotFill = $('spot-idx-fill');
+    const spotBtn = $('btn-spot-embed-now');
     if (!wrap || !pill || !rail || !spotBar) return;
 
     const info = effectiveIndexProgress();
@@ -7589,31 +7710,40 @@
       pill.classList.add('hidden');
       rail.classList.add('hidden');
       spotBar.classList.add('hidden');
-      spotBar.classList.remove('idx-live', 'idx-indeterminate');
+      spotBar.classList.remove('idx-live', 'idx-idle', 'idx-indeterminate');
+      if (spotBtn) spotBtn.classList.add('hidden');
       return;
     }
 
     const pctText = info.indeterminate ? 'LIVE' : fmtIndexPercent(info.percent, info.missing);
     const widthCss = info.indeterminate ? '34%' : `${Math.max(2, Math.min(100, info.percent)).toFixed(2)}%`;
 
-    wrap.classList.add('indexing');
-    wrap.classList.toggle('idx-live', info.live);
-    wrap.classList.toggle('idx-indeterminate', info.indeterminate);
-    pill.classList.remove('hidden');
-    rail.classList.remove('hidden');
-    pillPct.textContent = pctText;
-    railFill.style.width = widthCss;
+    // Topbar search progress meter shows ONLY while embedding/indexing is actively taking place
+    // (never leaves a stuck 99.9% bar when idle items are just waiting for `embed-missing`).
+    if (info.live) {
+      wrap.classList.add('indexing', 'idx-live');
+      wrap.classList.toggle('idx-indeterminate', info.indeterminate);
+      pill.classList.remove('hidden');
+      rail.classList.remove('hidden');
+      pillPct.textContent = pctText;
+      railFill.style.width = widthCss;
 
-    const tipBits = [
-      info.label,
-      info.total > 0 ? `${fmtNum(info.embedded)} / ${fmtNum(info.total)} embedded` : null,
-      info.missing > 0 ? `${fmtNum(info.missing)} remaining` : null,
-      info.model || null,
-    ].filter(Boolean);
-    pill.title = tipBits.join(' · ');
+      const tipBits = [
+        info.label,
+        info.total > 0 ? `${fmtNum(info.embedded)} / ${fmtNum(info.total)} embedded` : null,
+        info.missing > 0 ? `${fmtNum(info.missing)} remaining` : null,
+        info.model || null,
+      ].filter(Boolean);
+      pill.title = tipBits.join(' · ');
+    } else {
+      wrap.classList.remove('indexing', 'idx-live', 'idx-indeterminate');
+      pill.classList.add('hidden');
+      rail.classList.add('hidden');
+    }
 
     spotBar.classList.remove('hidden');
     spotBar.classList.toggle('idx-live', info.live);
+    spotBar.classList.toggle('idx-idle', !info.live);
     spotBar.classList.toggle('idx-indeterminate', info.indeterminate);
     spotLabel.textContent = info.label;
     spotModel.textContent = info.model || '';
@@ -7624,6 +7754,25 @@
     spotCounts.textContent = countBits.join(' · ');
     spotPct.textContent = pctText;
     spotFill.style.width = widthCss;
+    if (spotBtn) {
+      spotBtn.classList.toggle('hidden', info.live || info.missing <= 0);
+      spotBtn.disabled = Boolean(state.localIndexing);
+    }
+  }
+
+  async function triggerEmbedMissing() {
+    if (state.localIndexing) return;
+    setLocalIndexing('EMBEDDING', false);
+    try {
+      const res = await invoke('run_embed_missing');
+      await refreshIndexProgress();
+      showToast(res.summary, !res.ok);
+    } catch (err) {
+      reportFault('EMBED MISSING FAILED')(err);
+    } finally {
+      setLocalIndexing(null);
+      await refreshIndexProgress();
+    }
   }
 
   async function refreshIndexProgress() {
@@ -8051,6 +8200,7 @@
     e.stopPropagation();
     openSpotlight();
   });
+  $('btn-spot-embed-now').addEventListener('click', () => triggerEmbedMissing());
   $('btn-cmdk').addEventListener('click', openCmdk);
   $('btn-tray').addEventListener('click', (e) => {
     e.stopPropagation();
@@ -8417,6 +8567,348 @@
     if (autoRun) runPostUpdateReconcile();
   }
 
+  // ---- AVATAR IMAGE PICKER & SQUARE CROP / ZOOM EDITOR ----
+  const AVATAR_STAGE_SIZE = 320;
+  const AVATAR_CROP_SIZE = 256;
+  const AVATAR_CROP_INSET = (AVATAR_STAGE_SIZE - AVATAR_CROP_SIZE) / 2;
+  const AVATAR_MIN_ZOOM = 1;
+  const AVATAR_MAX_ZOOM = 4;
+
+  const avatarCrop = {
+    agentId: null,
+    img: null,
+    fileName: '',
+    baseScale: 1,
+    zoom: 1,
+    panX: 0,
+    panY: 0,
+    dragging: false,
+    dragStartX: 0,
+    dragStartY: 0,
+    panStartX: 0,
+    panStartY: 0,
+    zoomDragging: false,
+    saving: false,
+    pendingAgentId: null,
+  };
+
+  const avatarCropOpen = () => !$('avatar-crop-backdrop').classList.contains('hidden');
+
+  function clampAvatarPan() {
+    if (!avatarCrop.img) return;
+    const drawW = avatarCrop.img.naturalWidth * avatarCrop.baseScale * avatarCrop.zoom;
+    const drawH = avatarCrop.img.naturalHeight * avatarCrop.baseScale * avatarCrop.zoom;
+    const maxPanX = Math.max(0, (drawW - AVATAR_CROP_SIZE) / 2);
+    const maxPanY = Math.max(0, (drawH - AVATAR_CROP_SIZE) / 2);
+    avatarCrop.panX = Math.max(-maxPanX, Math.min(maxPanX, avatarCrop.panX));
+    avatarCrop.panY = Math.max(-maxPanY, Math.min(maxPanY, avatarCrop.panY));
+  }
+
+  function setAvatarZoom(nextZoom, anchorX = AVATAR_STAGE_SIZE / 2, anchorY = AVATAR_STAGE_SIZE / 2) {
+    if (!avatarCrop.img) return;
+    const prevZoom = avatarCrop.zoom;
+    const clamped = Math.max(AVATAR_MIN_ZOOM, Math.min(AVATAR_MAX_ZOOM, nextZoom));
+    if (Math.abs(clamped - prevZoom) < 0.0005) return;
+    const ratio = clamped / prevZoom;
+    const relX = anchorX - AVATAR_STAGE_SIZE / 2 - avatarCrop.panX;
+    const relY = anchorY - AVATAR_STAGE_SIZE / 2 - avatarCrop.panY;
+    avatarCrop.zoom = clamped;
+    avatarCrop.panX -= relX * (ratio - 1);
+    avatarCrop.panY -= relY * (ratio - 1);
+    clampAvatarPan();
+    renderAvatarCropEditor();
+  }
+
+  function computeAvatarSourceRect() {
+    const img = avatarCrop.img;
+    const totalScale = avatarCrop.baseScale * avatarCrop.zoom;
+    const cx = AVATAR_STAGE_SIZE / 2 + avatarCrop.panX;
+    const cy = AVATAR_STAGE_SIZE / 2 + avatarCrop.panY;
+    const imgLeft = cx - (img.naturalWidth * totalScale) / 2;
+    const imgTop = cy - (img.naturalHeight * totalScale) / 2;
+    const sx = (AVATAR_CROP_INSET - imgLeft) / totalScale;
+    const sy = (AVATAR_CROP_INSET - imgTop) / totalScale;
+    const sSize = AVATAR_CROP_SIZE / totalScale;
+    return { sx, sy, sSize };
+  }
+
+  function renderAvatarCropEditor() {
+    const canvas = $('avatar-crop-canvas');
+    if (!canvas || !avatarCrop.img) return;
+    const ctx = canvas.getContext('2d');
+    const img = avatarCrop.img;
+    const S = AVATAR_STAGE_SIZE;
+    const C = AVATAR_CROP_SIZE;
+    const I = AVATAR_CROP_INSET;
+
+    ctx.clearRect(0, 0, S, S);
+    ctx.fillStyle = state.theme === 'light' ? '#dedad0' : '#090d14';
+    ctx.fillRect(0, 0, S, S);
+
+    const totalScale = avatarCrop.baseScale * avatarCrop.zoom;
+    const drawW = img.naturalWidth * totalScale;
+    const drawH = img.naturalHeight * totalScale;
+    const drawX = S / 2 + avatarCrop.panX - drawW / 2;
+    const drawY = S / 2 + avatarCrop.panY - drawH / 2;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, drawX, drawY, drawW, drawH);
+
+    // Outer vignette mask outside the 1:1 crop frame
+    ctx.fillStyle = state.theme === 'light' ? 'rgba(20, 25, 34, 0.56)' : 'rgba(6, 9, 15, 0.68)';
+    ctx.fillRect(0, 0, S, I);
+    ctx.fillRect(0, I + C, S, I);
+    ctx.fillRect(0, I, I, C);
+    ctx.fillRect(I + C, I, I, C);
+
+    // Subtle rule-of-thirds grid while dragging
+    const accent = getComputedStyle(document.documentElement).getPropertyValue('--cyan').trim() || '#24d2ee';
+    if (avatarCrop.dragging) {
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(I + C / 3, I); ctx.lineTo(I + C / 3, I + C);
+      ctx.moveTo(I + (C * 2) / 3, I); ctx.lineTo(I + (C * 2) / 3, I + C);
+      ctx.moveTo(I, I + C / 3); ctx.lineTo(I + C, I + C / 3);
+      ctx.moveTo(I, I + (C * 2) / 3); ctx.lineTo(I + C, I + (C * 2) / 3);
+      ctx.stroke();
+    }
+
+    // Crisp 1px crop frame + corner brackets
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(I + 0.5, I + 0.5, C - 1, C - 1);
+    const arm = 14;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(I, I + arm); ctx.lineTo(I, I); ctx.lineTo(I + arm, I);
+    ctx.moveTo(I + C - arm, I); ctx.lineTo(I + C, I); ctx.lineTo(I + C, I + arm);
+    ctx.moveTo(I, I + C - arm); ctx.lineTo(I, I + C); ctx.lineTo(I + arm, I + C);
+    ctx.moveTo(I + C - arm, I + C); ctx.lineTo(I + C, I + C); ctx.lineTo(I + C, I + C - arm);
+    ctx.stroke();
+
+    // Update live 64 / 36 / 24 px square previews
+    const { sx, sy, sSize } = computeAvatarSourceRect();
+    [64, 36, 24].forEach((sz) => {
+      const pc = $(`avatar-prev-${sz}`);
+      if (!pc) return;
+      const pctx = pc.getContext('2d');
+      pctx.clearRect(0, 0, sz, sz);
+      pctx.imageSmoothingEnabled = true;
+      pctx.imageSmoothingQuality = 'high';
+      pctx.drawImage(img, sx, sy, sSize, sSize, 0, 0, sz, sz);
+    });
+
+    // Update custom cyber-mil zoom bar
+    const norm = (avatarCrop.zoom - AVATAR_MIN_ZOOM) / (AVATAR_MAX_ZOOM - AVATAR_MIN_ZOOM);
+    const pct = `${(norm * 100).toFixed(2)}%`;
+    $('avatar-zoom-fill').style.width = pct;
+    $('avatar-zoom-thumb').style.left = pct;
+    $('avatar-zoom-val').textContent = `${avatarCrop.zoom.toFixed(2)}×`;
+    $('avatar-zoom-track').setAttribute('aria-valuenow', String(Math.round(avatarCrop.zoom * 100)));
+  }
+
+  function closeAvatarCropper() {
+    if (avatarCrop.saving) return;
+    $('avatar-crop-backdrop').classList.add('hidden');
+    avatarCrop.img = null;
+    avatarCrop.agentId = null;
+    avatarCrop.dragging = false;
+    avatarCrop.zoomDragging = false;
+    $('avatar-crop-stage').classList.remove('dragging');
+  }
+
+  function openAvatarPicker(agentId) {
+    avatarCrop.pendingAgentId = agentId;
+    const inp = $('avatar-file-input');
+    inp.value = '';
+    inp.click();
+  }
+
+  function loadAvatarFileForCrop(agentId, file) {
+    if (!file) return;
+    if (!file.type || !/^image\/(png|jpeg|webp|gif)$/i.test(file.type)) {
+      showToast('Choose a PNG, JPEG, WebP, or GIF image.', true);
+      return;
+    }
+    if (file.size > 12 * 1024 * 1024) {
+      showToast('Source image is larger than 12 MB.', true);
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        if (!img.naturalWidth || !img.naturalHeight) {
+          showToast('Could not read image dimensions.', true);
+          return;
+        }
+        avatarCrop.agentId = agentId;
+        avatarCrop.img = img;
+        avatarCrop.fileName = file.name || 'image';
+        avatarCrop.baseScale = Math.max(AVATAR_CROP_SIZE / img.naturalWidth, AVATAR_CROP_SIZE / img.naturalHeight);
+        avatarCrop.zoom = 1;
+        avatarCrop.panX = 0;
+        avatarCrop.panY = 0;
+        avatarCrop.saving = false;
+        $('avatar-crop-agent').textContent = agentId.toUpperCase();
+        $('avatar-crop-spec').textContent = `256 × 256 PNG · src ${img.naturalWidth}×${img.naturalHeight}`;
+        $('avatar-crop-save').disabled = false;
+        $('avatar-crop-save').textContent = 'SAVE AVATAR';
+        closeActiveDropdown();
+        closeCmdk();
+        closeSpotlight();
+        $('avatar-crop-backdrop').classList.remove('hidden');
+        renderAvatarCropEditor();
+      };
+      img.onerror = () => showToast('Failed to decode selected image.', true);
+      img.src = reader.result;
+    };
+    reader.onerror = () => showToast('Failed to read selected file.', true);
+    reader.readAsDataURL(file);
+  }
+
+  async function saveCroppedAvatar() {
+    if (!avatarCrop.img || !avatarCrop.agentId || avatarCrop.saving) return;
+    avatarCrop.saving = true;
+    const saveBtn = $('avatar-crop-save');
+    saveBtn.disabled = true;
+    saveBtn.textContent = 'SAVING…';
+    try {
+      const out = document.createElement('canvas');
+      out.width = 256;
+      out.height = 256;
+      const octx = out.getContext('2d');
+      octx.imageSmoothingEnabled = true;
+      octx.imageSmoothingQuality = 'high';
+      const { sx, sy, sSize } = computeAvatarSourceRect();
+      octx.drawImage(avatarCrop.img, sx, sy, sSize, sSize, 0, 0, 256, 256);
+      const dataUrl = out.toDataURL('image/png');
+      const aid = avatarCrop.agentId;
+      const res = await invoke('save_agent_avatar', { agentId: aid, pngBase64: dataUrl });
+      if (state.configDraft) {
+        state.configDraft.avatars = setPairEntry(state.configDraft.avatars, aid, res.path);
+      }
+      const existing = state.agentIdentities[aid] || { agent_id: aid };
+      state.agentIdentities[aid] = {
+        ...existing,
+        avatar_data_uri: res.data_uri,
+        avatar_source: 'config',
+      };
+      avatarCrop.saving = false;
+      closeAvatarCropper();
+      renderSettingsPanel();
+      renderSettingsDiff();
+      if (state.overview) renderLineageBars(state.overview.lineages);
+      showToast(`Saved ${aid.toUpperCase()} avatar (click SAVE & RELOAD to pin in config.toml)`);
+    } catch (err) {
+      avatarCrop.saving = false;
+      saveBtn.disabled = false;
+      saveBtn.textContent = 'SAVE AVATAR';
+      reportFault('AVATAR SAVE FAILED')(err);
+    }
+  }
+
+  async function resetAgentAvatar(agentId) {
+    try {
+      await invoke('remove_agent_avatar', { agentId });
+      if (state.configDraft) {
+        state.configDraft.avatars = (state.configDraft.avatars || []).filter(([k]) => k.toLowerCase() !== agentId.toLowerCase());
+      }
+      const ids = await invoke('get_agent_identities');
+      state.agentIdentities = {};
+      ids.forEach((it) => { state.agentIdentities[(it.agent_id || '').toLowerCase()] = it; });
+      renderSettingsPanel();
+      renderSettingsDiff();
+      if (state.overview) renderLineageBars(state.overview.lineages);
+      showToast(`Reset ${agentId.toUpperCase()} avatar to auto-detected default`);
+    } catch (err) {
+      reportFault('AVATAR RESET FAILED')(err);
+    }
+  }
+
+  $('avatar-file-input').addEventListener('change', (e) => {
+    const file = e.target.files && e.target.files[0];
+    const targetId = avatarCrop.pendingAgentId || avatarCrop.agentId;
+    if (file && targetId) loadAvatarFileForCrop(targetId, file);
+  });
+
+  (() => {
+    const stage = $('avatar-crop-stage');
+    stage.addEventListener('pointerdown', (e) => {
+      if (!avatarCrop.img) return;
+      avatarCrop.dragging = true;
+      avatarCrop.dragStartX = e.clientX;
+      avatarCrop.dragStartY = e.clientY;
+      avatarCrop.panStartX = avatarCrop.panX;
+      avatarCrop.panStartY = avatarCrop.panY;
+      stage.classList.add('dragging');
+      stage.setPointerCapture(e.pointerId);
+      renderAvatarCropEditor();
+    });
+    stage.addEventListener('pointermove', (e) => {
+      if (!avatarCrop.dragging) return;
+      avatarCrop.panX = avatarCrop.panStartX + (e.clientX - avatarCrop.dragStartX);
+      avatarCrop.panY = avatarCrop.panStartY + (e.clientY - avatarCrop.dragStartY);
+      clampAvatarPan();
+      renderAvatarCropEditor();
+    });
+    const endDrag = () => {
+      if (!avatarCrop.dragging) return;
+      avatarCrop.dragging = false;
+      stage.classList.remove('dragging');
+      renderAvatarCropEditor();
+    };
+    stage.addEventListener('pointerup', endDrag);
+    stage.addEventListener('pointercancel', endDrag);
+    stage.addEventListener('wheel', (e) => {
+      if (!avatarCrop.img) return;
+      e.preventDefault();
+      const rect = stage.getBoundingClientRect();
+      const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+      setAvatarZoom(avatarCrop.zoom * factor, e.clientX - rect.left, e.clientY - rect.top);
+    }, { passive: false });
+
+    const track = $('avatar-zoom-track');
+    const zoomFromClientX = (clientX) => {
+      const r = track.getBoundingClientRect();
+      const norm = Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, r.width)));
+      setAvatarZoom(AVATAR_MIN_ZOOM + norm * (AVATAR_MAX_ZOOM - AVATAR_MIN_ZOOM));
+    };
+    track.addEventListener('pointerdown', (e) => {
+      avatarCrop.zoomDragging = true;
+      track.setPointerCapture(e.pointerId);
+      zoomFromClientX(e.clientX);
+    });
+    track.addEventListener('pointermove', (e) => {
+      if (avatarCrop.zoomDragging) zoomFromClientX(e.clientX);
+    });
+    const endZoom = () => { avatarCrop.zoomDragging = false; };
+    track.addEventListener('pointerup', endZoom);
+    track.addEventListener('pointercancel', endZoom);
+    track.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowRight' || e.key === 'ArrowUp') { e.preventDefault(); setAvatarZoom(avatarCrop.zoom + 0.15); }
+      else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') { e.preventDefault(); setAvatarZoom(avatarCrop.zoom - 0.15); }
+    });
+  })();
+
+  $('avatar-zoom-out').addEventListener('click', () => setAvatarZoom(avatarCrop.zoom - 0.25));
+  $('avatar-zoom-in').addEventListener('click', () => setAvatarZoom(avatarCrop.zoom + 0.25));
+  $('avatar-crop-center').addEventListener('click', () => {
+    avatarCrop.zoom = 1;
+    avatarCrop.panX = 0;
+    avatarCrop.panY = 0;
+    renderAvatarCropEditor();
+  });
+  $('avatar-crop-rechoose').addEventListener('click', () => {
+    if (avatarCrop.agentId) openAvatarPicker(avatarCrop.agentId);
+  });
+  $('avatar-crop-cancel').addEventListener('click', closeAvatarCropper);
+  $('avatar-crop-save').addEventListener('click', saveCroppedAvatar);
+  $('avatar-crop-backdrop').addEventListener('click', (e) => {
+    if (e.target === $('avatar-crop-backdrop')) closeAvatarCropper();
+  });
+
   $('btn-update-avail').addEventListener('click', () => openUpdateModal());
   $('update-backdrop').addEventListener('click', (e) => { if (e.target === $('update-backdrop')) closeUpdateModal(); });
   $('post-update-backdrop').addEventListener('click', (e) => { if (e.target === $('post-update-backdrop')) closePostUpdateModal(true); });
@@ -8505,6 +8997,7 @@
     if (e.key === 'Escape') { // peel one layer at a time
       const tray = $('tray-popover');
       if (activeDropdownCloser) closeActiveDropdown();
+      else if (avatarCropOpen()) closeAvatarCropper();
       else if (reportOpen()) closeReportModal();
       else if (updateOpen()) closeUpdateModal();
       else if (postUpdateOpen()) closePostUpdateModal(true);
@@ -8515,7 +9008,7 @@
       else if (inInput) document.activeElement.blur();
       return;
     }
-    if (inInput || cmdkOpen() || spotOpen() || setupOpen() || updateOpen() || postUpdateOpen() || reportOpen()) return;
+    if (inInput || cmdkOpen() || spotOpen() || setupOpen() || updateOpen() || postUpdateOpen() || reportOpen() || avatarCropOpen()) return;
     const inFeed = $('episode-list').contains(document.activeElement);
     if (e.key === '1') switchView('chronicle');
     else if (e.key === '2') switchView('graph');
