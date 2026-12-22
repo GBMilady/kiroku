@@ -285,8 +285,9 @@
             <div class="dream-diff-bar">
               <span class="mono-dim" id="dream-diff-summary">MATCHES LIVE CONFIG.TOML</span>
               <div class="reader-actions">
-                <button class="mini-btn" id="btn-dream-reset">RESET</button>
-                <button class="mini-btn" id="btn-dream-open-diff">INSPECT TOML DIFF →</button>
+                <button class="mini-btn" id="btn-dream-reset" type="button">RESET</button>
+                <button class="mini-btn" id="btn-dream-open-diff" type="button">DIFF →</button>
+                <button class="mini-btn accent" id="btn-dream-save" type="button" disabled>SAVE &amp; RELOAD</button>
               </div>
             </div>
           </div>
@@ -363,11 +364,15 @@
           <aside class="settings-diff">
             <div class="pane-head">
               <span class="pane-title">STAGED TOML DIFF</span>
-              <button class="mini-btn" id="btn-reset-cfg">RESET</button>
+              <div class="reader-actions">
+                <button class="mini-btn" id="btn-copy-diff" type="button" disabled>COPY</button>
+                <button class="mini-btn" id="btn-reset-cfg" type="button">RESET</button>
+              </div>
             </div>
             <div class="diff-body" id="settings-diff-body"></div>
+            <div class="diff-confirm hidden" id="settings-save-confirm"></div>
             <div class="diff-foot">
-              <button class="inv-btn full-w" id="btn-copy-diff" type="button" disabled>COPY DIFF</button>
+              <button class="inv-btn full-w" id="btn-save-cfg" type="button" disabled>SAVE &amp; RELOAD</button>
             </div>
           </aside>
         </div>

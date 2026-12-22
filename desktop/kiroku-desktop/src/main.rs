@@ -1,8 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use kiroku_desktop_data::{
-    AgentIdentity, CausalGraph, ChapterDetail, CoreSectionRow, DesktopStore,
-    EmbedderCatalogSnapshot, EmbedderDownloadResult, EpisodeRow, FactRow, HubNode,
+    AgentIdentity, CausalGraph, ChapterDetail, ConfigSaveRequest, ConfigSaveResult, CoreSectionRow,
+    DesktopStore, EmbedderCatalogSnapshot, EmbedderDownloadResult, EpisodeRow, FactRow, HubNode,
     ItemEvidenceDetails, OpsSnapshot, OverviewStats, RawTurnRow, RedactedConfigSnapshot,
     RigorSnapshot, SpotlightResponse,
 };
@@ -159,6 +159,17 @@ fn download_embedder_model(
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command(async)]
+fn save_config_patch(
+    state: State<'_, AppState>,
+    req: ConfigSaveRequest,
+) -> Result<ConfigSaveResult, String> {
+    state
+        .store
+        .save_config_patch(&req)
+        .map_err(|e| e.to_string())
+}
+
 #[derive(serde::Serialize)]
 struct BuildInfo {
     title: &'static str,
@@ -196,6 +207,7 @@ fn main() {
             get_agent_identities,
             get_embedder_catalog,
             download_embedder_model,
+            save_config_patch,
             get_build_label,
         ])
         .run(tauri::generate_context!())

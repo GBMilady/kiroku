@@ -189,6 +189,8 @@
     embedderCatalog: null,
     embedderLoading: false,
     embedderDownloading: null,
+    configSaving: false,
+    pendingElevatedConfirm: false,
     lineageCreatorOpen: false,
     lineageFilter: '',
     embedderAdvOpen: false,
@@ -3672,33 +3674,12 @@
 
     if (cat) {
       const hw = cat.hardware;
-      const hwCard = el('div', 'hw-probe-card');
-      const hwTop = el('div', 'hw-probe-head');
-      const hwTitle = el('span', 'mono-strong', `HARDWARE PROBE · ${(hw.gpu_hint || `${hw.os}/${hw.arch}`).toUpperCase()}`);
-      const btnRefresh = el('button', 'mini-btn', state.embedderLoading ? 'PROBING…' : 'RE-PROBE');
-      btnRefresh.type = 'button';
-      btnRefresh.disabled = state.embedderLoading;
-      btnRefresh.addEventListener('click', () => loadEmbedderCatalog(true));
-      hwTop.append(hwTitle, btnRefresh);
-
-      const metrics = el('div', 'hw-probe-metrics');
-      const pills = [
-        `${hw.perf_cores}P/${hw.logical_cores}T`,
+      const hwTip = [
         hw.total_ram_mb ? `RAM ${fmtGb(hw.total_ram_mb)}` : null,
-        hw.available_ram_mb !== null ? `FREE ${fmtGb(hw.available_ram_mb)}` : null,
-        hw.wired_ram_mb ? `WIRED ${fmtGb(hw.wired_ram_mb)}` : null,
-        hw.disk_free_mb !== null ? `DISK FREE ${fmtGb(hw.disk_free_mb)}` : null,
-      ].filter(Boolean);
-      pills.forEach((p) => metrics.appendChild(el('span', 'tag-chip', p)));
-      (hw.local_llm_processes || []).forEach((proc) => {
-        const p = el('span', 'embed-warn-pill', `LOCAL LLM: ${proc.toUpperCase()}`);
-        metrics.appendChild(p);
-      });
-
-      const rat = el('div', 'hw-probe-rationale');
-      appendInlineMd(rat, cat.rationale);
-      hwCard.append(hwTop, metrics, rat);
-      g2.appendChild(hwCard);
+        hw.available_ram_mb !== null ? `Free ${fmtGb(hw.available_ram_mb)}` : null,
+        (hw.local_llm_processes || []).length ? `Local LLM: ${hw.local_llm_processes.join(', ')}` : null,
+        cat.rationale ? cat.rationale.replace(/`/g, '') : null,
+      ].filter(Boolean).join(' · ');
 
       const list = el('div', 'embed-model-list');
       cat.models.forEach((m) => {
@@ -3713,15 +3694,20 @@
           el('span', 'embed-preset', m.preset.toUpperCase()),
           el('span', 'mono-strong', m.model_id)
         );
-        const badges = el('span', 'embed-badges');
-        if (m.recommended_en) badges.appendChild(el('span', 'link-pill', 'RECOMMENDED'));
-        else if (m.recommended_cjk) badges.appendChild(el('span', 'pin-pill', 'CJK REC'));
-        if (m.installed) {
-          const mb = m.disk_bytes > 0 ? ` · ${Math.round(m.disk_bytes / (1024 * 1024))} MB` : '';
-          badges.appendChild(el('span', 'wired-pill', `INSTALLED ✓${mb}`));
+        if (m.recommended_en) {
+          const tag = el('span', 'embed-tag rec', 'RECOMMENDED');
+          tag.title = hwTip;
+          head.appendChild(tag);
+        } else if (m.recommended_cjk) {
+          const tag = el('span', 'embed-tag cjk', 'CJK REC');
+          tag.title = hwTip;
+          head.appendChild(tag);
         }
-        if (!m.feasible) badges.appendChild(el('span', 'embed-warn-pill', 'TIGHT RAM'));
-        head.appendChild(badges);
+        if (!m.feasible) {
+          const tag = el('span', 'embed-tag warn', 'TIGHT RAM');
+          tag.title = hwTip;
+          head.appendChild(tag);
+        }
 
         const specs = el('div', 'embed-model-meta',
           `${m.dims}D${m.native_dims !== m.dims ? ` (MRL/${m.native_dims}D)` : ''} · ${m.approx_disk_mb} MB disk · ~${m.approx_daemon_rss_mb} MB RAM · ${m.license}`
@@ -3744,6 +3730,8 @@
             });
             act.appendChild(btnSel);
           }
+          const mb = m.disk_bytes > 0 ? ` · ${Math.round(m.disk_bytes / (1024 * 1024))} MB` : '';
+          act.appendChild(el('span', 'embed-installed', `INSTALLED ✓${mb}`));
         } else {
           const label = isBusy
             ? 'DOWNLOADING…'
@@ -3762,7 +3750,7 @@
       });
       g2.appendChild(list);
     } else {
-      g2.appendChild(el('div', 'mono-dim', state.embedderLoading ? 'Probing system hardware & ONNX catalog…' : 'Hardware probe unavailable.'));
+      g2.appendChild(el('div', 'mono-dim', state.embedderLoading ? 'Loading ONNX model catalog…' : 'Model catalog unavailable.'));
     }
   }
 
@@ -4466,22 +4454,243 @@
     });
   }
 
+  function buildConfigSaveRequest() {
+    const orig = state.configOriginal, d = state.configDraft;
+    if (!orig || !d) return null;
+    const scalarSpecs = [
+      ['defaults', 'agent_id', orig.default_agent_id, d.default_agent_id],
+      ['defaults', 'timezone', orig.timezone, d.timezone],
+      ['boot', 'brief_budget_bytes', orig.boot_brief_budget_bytes, d.boot_brief_budget_bytes],
+      ['user', 'aliases', orig.user_aliases || [], d.user_aliases || []],
+      ['watcher', 'enabled', orig.watcher_enabled, d.watcher_enabled],
+      ['watcher', 'interval_secs', orig.watcher_interval_secs, d.watcher_interval_secs],
+      ['watcher', 'embed_new_turns', orig.watcher_embed_new_turns, d.watcher_embed_new_turns],
+      ['embedder', 'backend', orig.embedder_backend, d.embedder_backend],
+      ['embedder', 'model', orig.embedder_model, d.embedder_model],
+      ['embedder', 'http_url', orig.embedder_http_url || null, d.embedder_http_url || null],
+      ['embedder', 'dims', orig.embedder_dims ?? null, d.embedder_dims ?? null],
+      ['embedder', 'min_similarity', orig.embedder_min_similarity ?? null, d.embedder_min_similarity ?? null],
+      ['embedder', 'chunk_chars', orig.embedder_chunk_chars ?? null, d.embedder_chunk_chars ?? null],
+      ['embedder', 'chunk_overlap_chars', orig.embedder_chunk_overlap_chars ?? null, d.embedder_chunk_overlap_chars ?? null],
+      ['embedder', 'query_prefix', orig.embedder_query_prefix || null, d.embedder_query_prefix || null],
+      ['embedder', 'doc_prefix', orig.embedder_doc_prefix || null, d.embedder_doc_prefix || null],
+      ['embedder', 'model_sha256', orig.embedder_model_sha256 || null, d.embedder_model_sha256 || null],
+      ['embedder', 'ort_sha256', orig.embedder_ort_sha256 || null, d.embedder_ort_sha256 || null],
+      ['search', 'vector_cache_quant', orig.vector_cache_quant, d.vector_cache_quant],
+      ['search', 'recency_weight', orig.recency_weight, d.recency_weight],
+      ['search', 'recency_half_life_days', orig.recency_half_life_days, d.recency_half_life_days],
+      ['reranker', 'enabled', orig.reranker_enabled, d.reranker_enabled],
+      ['reranker', 'url', orig.reranker_url || null, d.reranker_url || null],
+      ['reranker', 'model', orig.reranker_model || null, d.reranker_model || null],
+      ['reranker', 'candidates', orig.reranker_candidates, d.reranker_candidates],
+      ['reranker', 'max_doc_chars', orig.reranker_max_doc_chars, d.reranker_max_doc_chars],
+      ['reranker', 'timeout_secs', orig.reranker_timeout_secs, d.reranker_timeout_secs],
+      ['sleep', 'enabled', orig.sleep_enabled, d.sleep_enabled],
+      ['sleep', 'interval_hours', orig.sleep_interval_hours, d.sleep_interval_hours],
+      ['sleep', 'idle_mins', orig.sleep_idle_mins, d.sleep_idle_mins],
+      ['sleep', 'timeout_secs', orig.sleep_timeout_secs, d.sleep_timeout_secs],
+      ['backup', 'enabled', orig.backup_enabled, d.backup_enabled],
+      ['backup', 'interval_hours', orig.backup_interval_hours, d.backup_interval_hours],
+      ['backup', 'keep_daily', orig.backup_keep_daily, d.backup_keep_daily],
+      ['backup', 'keep_weekly', orig.backup_keep_weekly, d.backup_keep_weekly],
+      ['backup', 'include_slim', orig.backup_include_slim, d.backup_include_slim],
+      ['backup', 'include_transcripts', orig.backup_include_transcripts, d.backup_include_transcripts],
+      ['backup', 'dest', orig.backup_dests_configured || [], d.backup_dests_configured || []],
+      ['backup', 'transcript_dest', orig.backup_transcript_dests || [], d.backup_transcript_dests || []],
+      ['backup', 'vault_dir', orig.backup_vault_dir || null, d.backup_vault_dir || null],
+      ['backup', 'vault_push', orig.backup_vault_push, d.backup_vault_push],
+      ['backup', 'vault_replays', orig.backup_vault_replays, d.backup_vault_replays],
+      ['paths', 'hermes_profiles', orig.paths_hermes_profiles || [], d.paths_hermes_profiles || []],
+      ['paths', 'hermes_sources', orig.paths_hermes_sources ?? null, d.paths_hermes_sources ?? null],
+      ['paths', 'hermes_state_db', orig.paths_hermes_state_db || null, d.paths_hermes_state_db || null],
+      ['paths', 't3_userdata_dir', orig.paths_t3_userdata_dir || null, d.paths_t3_userdata_dir || null],
+      ['paths', 'claude_projects_dir', orig.paths_claude_projects_dir || null, d.paths_claude_projects_dir || null],
+      ['paths', 'opencode_db_path', orig.paths_opencode_db_path || null, d.paths_opencode_db_path || null],
+      ['paths', 'grok_sessions_dir', orig.paths_grok_sessions_dir || null, d.paths_grok_sessions_dir || null],
+      ['paths', 'codex_sessions_dir', orig.paths_codex_sessions_dir || null, d.paths_codex_sessions_dir || null],
+      ['paths', 'cursor_dir', orig.paths_cursor_dir || null, d.paths_cursor_dir || null],
+      ['paths', 'antigravity_dirs', orig.paths_antigravity_dirs || [], d.paths_antigravity_dirs || []],
+      ['paths', 'pi_omp_dirs', orig.paths_pi_omp_dirs || [], d.paths_pi_omp_dirs || []],
+      ['paths', 'extra_transcript_dirs', orig.paths_extra_transcript_dirs || [], d.paths_extra_transcript_dirs || []],
+      ['updates', 'check_enabled', orig.updates_check_enabled, d.updates_check_enabled],
+      ['updates', 'check_interval_hours', orig.updates_check_interval_hours, d.updates_check_interval_hours],
+      ['updates', 'auto_sync_harnesses', orig.updates_auto_sync_harnesses, d.updates_auto_sync_harnesses],
+      ['integrity', 'key_file', orig.integrity_key_file || null, d.integrity_key_file || null],
+      ['http', 'enabled', orig.http_enabled, d.http_enabled],
+      ['http', 'bind', orig.http_bind, d.http_bind],
+      ['http', 'token_file', orig.http_token_file || null, d.http_token_file || null],
+      ['http', 'allowed_origins', orig.http_allowed_origins || [], d.http_allowed_origins || []],
+      ['rigor', 'mode', orig.rigor_mode, d.rigor_mode],
+      ['rigor', 'fact_scope', orig.rigor_fact_scope, d.rigor_fact_scope],
+      ['rigor', 'categories', orig.rigor_categories || [], d.rigor_categories || []],
+      ['rigor', 'projects', orig.rigor_projects || [], d.rigor_projects || []],
+      ['rigor', 'prior_art_on_write', orig.rigor_prior_art_on_write, d.rigor_prior_art_on_write],
+      ['rigor', 'prior_art_top_k', orig.rigor_prior_art_top_k, d.rigor_prior_art_top_k],
+      ['rigor', 'gate_pinned_unverified', orig.rigor_gate_pinned_unverified, d.rigor_gate_pinned_unverified],
+      ['rigor', 'gate_core_speculation', orig.rigor_gate_core_speculation, d.rigor_gate_core_speculation],
+      ['rigor', 'sleep_drift_audit', orig.rigor_sleep_drift_audit, d.rigor_sleep_drift_audit],
+      ['rigor', 'sleep_eureka_sweep', orig.rigor_sleep_eureka_sweep, d.rigor_sleep_eureka_sweep],
+      ['rigor', 'eureka_wake_sleep', orig.rigor_eureka_wake_sleep, d.rigor_eureka_wake_sleep],
+      ['rigor', 'entropy_min_samples', orig.rigor_entropy_min_samples, d.rigor_entropy_min_samples],
+    ];
+    const changes = [];
+    scalarSpecs.forEach(([section, key, a, b]) => {
+      if (JSON.stringify(a) !== JSON.stringify(b)) changes.push({ section, key, value: b });
+    });
+    const addMapChanges = (section, beforePairs, afterPairs) => {
+      const before = new Map(beforePairs || []);
+      const after = new Map(afterPairs || []);
+      const keys = [...new Set([...before.keys(), ...after.keys()])].sort();
+      keys.forEach((key) => {
+        const a = before.has(key) ? before.get(key) : null;
+        const b = after.has(key) ? after.get(key) : null;
+        if (a !== b) changes.push({ section, key, value: b });
+      });
+    };
+    addMapChanges('aliases', orig.aliases, d.aliases);
+    addMapChanges('avatars', orig.avatars, d.avatars);
+    addMapChanges('workspace_aliases', orig.workspace_aliases, d.workspace_aliases);
+
+    const sleepChanged = JSON.stringify(orig.sleep_agents || []) !== JSON.stringify(d.sleep_agents || []);
+    return {
+      expected_sha256: orig.config_sha256 || '',
+      changes,
+      sleep_agents: sleepChanged ? (d.sleep_agents || []) : null,
+      reload_daemon: true,
+    };
+  }
+
+  function elevatedChangesIn(req) {
+    if (!req) return [];
+    const flagged = [];
+    req.changes.forEach((c) => {
+      if (c.section === 'http' || (c.section === 'integrity' && c.key === 'key_file') || (c.section === 'backup' && c.key === 'vault_push')) {
+        flagged.push(`[${c.section}].${c.key}`);
+      }
+    });
+    if (req.sleep_agents) {
+      const before = sleepAgentsById(state.configOriginal.sleep_agents);
+      const after = sleepAgentsById(req.sleep_agents);
+      const privKeys = ['tool_policy', 'allow_unrestricted_tools', 'allow_web', 'workdir', 'agenda'];
+      after.forEach((sa, key) => {
+        const oa = before.get(key);
+        const touched = !oa
+          ? (sa.tool_policy && sa.tool_policy !== 'kiroku_only') || sa.allow_unrestricted_tools || sa.allow_web || sa.workdir || sa.agenda
+          : privKeys.some((k) => JSON.stringify(oa[k] || null) !== JSON.stringify(sa[k] || null));
+        if (touched) flagged.push(`[[sleep.agents]] ${sa.agent_id}`);
+      });
+    }
+    return flagged;
+  }
+
+  async function saveStagedConfig({ confirmed = false } = {}) {
+    if (state.configSaving) return;
+    const orig = state.configOriginal;
+    if (!orig || orig.config_error) {
+      toast('Fix config.toml syntax error before saving.');
+      return;
+    }
+    const req = buildConfigSaveRequest();
+    if (!req || (!req.changes.length && !req.sleep_agents)) return;
+
+    const elevated = elevatedChangesIn(req);
+    if (elevated.length && !confirmed) {
+      state.pendingElevatedConfirm = true;
+      if (state.view !== 'settings') switchView('settings');
+      renderSettingsDiff();
+      return;
+    }
+
+    state.pendingElevatedConfirm = false;
+    state.configSaving = true;
+    renderSettingsDiff();
+    try {
+      const res = await invoke('save_config_patch', { req });
+      const [cfg, ops, rig, ids] = await Promise.all([
+        invoke('get_config_redacted'),
+        invoke('get_ops_snapshot'),
+        invoke('get_rigor_snapshot'),
+        invoke('get_agent_identities'),
+      ]);
+      state.configOriginal = cfg;
+      state.configDraft = JSON.parse(JSON.stringify(cfg));
+      state.ops = ops;
+      state.rigorSnap = rig;
+      state.agentIdentities = {};
+      ids.forEach((it) => { state.agentIdentities[(it.agent_id || '').toLowerCase()] = it; });
+      renderConfigPath(cfg);
+      if (ops) {
+        $('footer-dot').className = 'pulse-dot ' + (ops.daemon_socket_present ? 'online' : 'offline');
+        $('footer-daemon').textContent = ops.daemon_socket_present ? 'DAEMON ONLINE' : 'DAEMON OFFLINE';
+        $('footer-pid').textContent = ops.daemon_pid ? `PID ${ops.daemon_pid}` : 'PID --';
+      }
+      if (state.view === 'dreaming') renderDreaming();
+      if (state.view === 'ops') renderOps();
+      renderSettingsPanel();
+      renderSettingsDiff();
+      const reloadNote = res.daemon_reloaded
+        ? ` · Daemon reloaded${res.daemon_pid ? ` (PID ${res.daemon_pid})` : ''}`
+        : (res.warning ? ` · ${res.warning}` : '');
+      toast(`Saved ${res.applied_changes} change${res.applied_changes === 1 ? '' : 's'} to config.toml${reloadNote}`);
+    } catch (err) {
+      reportFault('CONFIG SAVE FAILED')(err);
+    } finally {
+      state.configSaving = false;
+      renderSettingsDiff();
+    }
+  }
+
   function renderSettingsDiff() {
     const orig = state.configOriginal;
     if (!orig || !state.configDraft) return;
     const diffs = computeConfigDiffs();
-    const baseline = orig.exists ? 'Matches config.toml.' : 'No config.toml found. Showing built-in defaults.';
+    const baseline = orig.exists ? 'Matches config.toml.' : 'No config.toml found. Saving will create it.';
+    const blocked = Boolean(orig.config_error);
+    const canSave = Boolean(diffs.length) && !blocked && !state.configSaving;
+    if (!diffs.length) state.pendingElevatedConfirm = false;
 
     syncDreamHeader();
     const sum = $('dream-diff-summary');
-    sum.textContent = diffs.length ? `${diffs.length} STAGED · NOT SAVED` : baseline;
+    sum.textContent = state.configSaving
+      ? 'SAVING & RELOADING…'
+      : diffs.length ? `${diffs.length} STAGED · UNSAVED` : baseline;
     sum.className = diffs.length ? 'mono-bright' : 'mono-dim';
-    ['btn-dream-reset', 'btn-dream-open-diff', 'btn-reset-cfg', 'btn-copy-diff'].forEach((id) => { $(id).disabled = !diffs.length; });
+    ['btn-dream-reset', 'btn-dream-open-diff', 'btn-reset-cfg', 'btn-copy-diff'].forEach((id) => { $(id).disabled = !diffs.length || state.configSaving; });
+    const saveBtn = $('btn-save-cfg');
+    const dreamSave = $('btn-dream-save');
+    saveBtn.disabled = !canSave;
+    saveBtn.textContent = state.configSaving ? 'SAVING & RELOADING…' : 'SAVE & RELOAD';
+    dreamSave.disabled = !canSave;
+    dreamSave.textContent = state.configSaving ? 'SAVING…' : 'SAVE & RELOAD';
+
+    const confirmBox = $('settings-save-confirm');
+    clear(confirmBox);
+    if (state.pendingElevatedConfirm && canSave) {
+      const elevated = elevatedChangesIn(buildConfigSaveRequest());
+      if (elevated.length) {
+        confirmBox.classList.remove('hidden');
+        confirmBox.appendChild(el('div', 'mono-strong', 'CONFIRM PRIVILEGE / NETWORK CHANGES'));
+        confirmBox.appendChild(el('div', 'mono-dim', elevated.join(', ')));
+        const row = el('div', 'reader-actions');
+        const btnOk = el('button', 'mini-btn accent', 'CONFIRM & SAVE');
+        btnOk.type = 'button';
+        btnOk.addEventListener('click', () => saveStagedConfig({ confirmed: true }));
+        const btnNo = el('button', 'mini-btn', 'CANCEL');
+        btnNo.type = 'button';
+        btnNo.addEventListener('click', () => { state.pendingElevatedConfirm = false; renderSettingsDiff(); });
+        row.append(btnOk, btnNo);
+        confirmBox.appendChild(row);
+      } else {
+        confirmBox.classList.add('hidden');
+      }
+    } else {
+      confirmBox.classList.add('hidden');
+    }
 
     const host = $('settings-diff-body');
     clear(host);
     if (!diffs.length) { host.appendChild(el('div', 'diff-ctx', baseline)); return; }
-    host.appendChild(el('div', 'diff-ctx', `${diffs.length} staged, not saved. Desktop cannot write config.toml yet.`));
+    host.appendChild(el('div', 'diff-ctx', `${diffs.length} staged change${diffs.length === 1 ? '' : 's'} — preserves comments, backs up config.toml.bak, reloads daemon.`));
     groupConfigDiffs(diffs).forEach(({ head, agent, rows }) => {
       const whole = rows.find(([k]) => k === '+' || k === '-');
       if (whole) {
@@ -5019,6 +5228,7 @@
   $('btn-copy-cfg').addEventListener('click', () => { const h = selectedHarness(); if (h) copyText(buildHarnessPreview(h).config, 'CONFIG'); });
   const resetConfigDraft = () => {
     if (!state.configOriginal) return;
+    state.pendingElevatedConfirm = false;
     state.configDraft = JSON.parse(JSON.stringify(state.configOriginal));
     if (state.view === 'dreaming') renderDreaming();
     renderSettingsPanel();
@@ -5027,6 +5237,8 @@
   $('btn-reset-cfg').addEventListener('click', resetConfigDraft);
   $('btn-dream-reset').addEventListener('click', resetConfigDraft);
   $('btn-dream-open-diff').addEventListener('click', () => switchView('settings'));
+  $('btn-dream-save').addEventListener('click', () => saveStagedConfig());
+  $('btn-save-cfg').addEventListener('click', () => saveStagedConfig());
   $('btn-settings-to-dreaming').addEventListener('click', () => switchView('dreaming'));
   // The diff, not a pasteable block: a second [table] in config.toml would be a parse error.
   $('btn-copy-diff').addEventListener('click', () => copyText([...$('settings-diff-body').children].map((n) => n.textContent).join('\n'), 'DIFF'));

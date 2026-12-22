@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, params, params_from_iter};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LineageCount {
@@ -395,9 +396,36 @@ pub struct BackupDestPreview {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigChange {
+    pub section: String,
+    pub key: String,
+    pub value: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigSaveRequest {
+    pub expected_sha256: String,
+    pub changes: Vec<ConfigChange>,
+    pub sleep_agents: Option<Vec<SleepAgentPreview>>,
+    pub reload_daemon: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigSaveResult {
+    pub config_path: String,
+    pub new_sha256: String,
+    pub backup_path: Option<String>,
+    pub applied_changes: usize,
+    pub daemon_reloaded: bool,
+    pub daemon_pid: Option<String>,
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RedactedConfigSnapshot {
     pub config_path: String,
     pub exists: bool,
+    pub config_sha256: String,
     pub config_error: Option<String>,
     pub default_agent_id: String,
     pub timezone: String,
@@ -1803,15 +1831,25 @@ impl DesktopStore {
         let cfg_path = data_dir.join("config.toml");
         let exists = cfg_path.exists();
         let mut config_error: Option<String> = None;
+        let mut config_sha256 = String::new();
         let val: toml::Value = if exists {
-            match std::fs::read_to_string(&cfg_path) {
-                Ok(raw) => match toml::from_str(&raw) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        config_error = Some(format!("config.toml parse error: {e}"));
-                        toml::Value::Table(toml::map::Map::new())
+            match std::fs::read(&cfg_path) {
+                Ok(bytes) => {
+                    config_sha256 = sha256_hex(&bytes);
+                    match std::str::from_utf8(&bytes) {
+                        Ok(raw) => match toml::from_str(raw) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                config_error = Some(format!("config.toml parse error: {e}"));
+                                toml::Value::Table(toml::map::Map::new())
+                            }
+                        },
+                        Err(e) => {
+                            config_error = Some(format!("config.toml is not valid UTF-8: {e}"));
+                            toml::Value::Table(toml::map::Map::new())
+                        }
                     }
-                },
+                }
                 Err(e) => {
                     config_error = Some(format!("failed to read config.toml: {e}"));
                     toml::Value::Table(toml::map::Map::new())
@@ -2013,6 +2051,7 @@ impl DesktopStore {
         Ok(RedactedConfigSnapshot {
             config_path: cfg_path.display().to_string(),
             exists,
+            config_sha256,
             config_error,
             default_agent_id: get_str("defaults", "agent_id", "default"),
             timezone: get_str("defaults", "timezone", "UTC"),
@@ -2764,6 +2803,726 @@ impl DesktopStore {
             summary,
         })
     }
+
+    /// Atomically apply an allowlisted, comment-preserving `toml_edit` patch to `config.toml`
+    /// with SHA-256 optimistic concurrency, symlink preservation, `0600` temp+fsync+rename,
+    /// backup creation, and optional graceful daemon reload.
+    pub fn save_config_patch(&self, req: &ConfigSaveRequest) -> Result<ConfigSaveResult> {
+        let data_dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(data_dir)
+            .with_context(|| format!("failed to ensure data dir {}", data_dir.display()))?;
+        let raw_cfg_path = data_dir.join("config.toml");
+        // Resolve symlinks when config.toml exists so atomic rename updates the real target
+        // rather than clobbering the user's symlink.
+        let target_path = if raw_cfg_path.exists() {
+            std::fs::canonicalize(&raw_cfg_path).unwrap_or_else(|_| raw_cfg_path.clone())
+        } else {
+            raw_cfg_path.clone()
+        };
+
+        let existing_bytes = if target_path.exists() {
+            Some(
+                std::fs::read(&target_path)
+                    .with_context(|| format!("failed to read {}", target_path.display()))?,
+            )
+        } else {
+            None
+        };
+        let actual_sha = existing_bytes
+            .as_deref()
+            .map(sha256_hex)
+            .unwrap_or_default();
+        if actual_sha != req.expected_sha256 {
+            anyhow::bail!(
+                "config.toml changed on disk since it was loaded (expected {}, found {}); refresh Settings before saving",
+                short_sha(&req.expected_sha256),
+                short_sha(&actual_sha),
+            );
+        }
+
+        let existing_text = match existing_bytes.as_deref() {
+            Some(b) => std::str::from_utf8(b)
+                .context("existing config.toml is not valid UTF-8; refusing to overwrite")?
+                .to_string(),
+            None => String::new(),
+        };
+        let mut doc: toml_edit::DocumentMut = existing_text
+            .parse()
+            .context("existing config.toml has a TOML syntax error; fix it before saving")?;
+
+        let mut applied = 0usize;
+        for ch in &req.changes {
+            apply_validated_config_change(&mut doc, ch)?;
+            applied += 1;
+        }
+        if let Some(agents) = &req.sleep_agents {
+            apply_sleep_agents_patch(&mut doc, agents)?;
+            applied += 1;
+        }
+        if applied == 0 {
+            return Ok(ConfigSaveResult {
+                config_path: target_path.display().to_string(),
+                new_sha256: actual_sha,
+                backup_path: None,
+                applied_changes: 0,
+                daemon_reloaded: false,
+                daemon_pid: None,
+                warning: None,
+            });
+        }
+
+        let mut rendered = doc.to_string();
+        if !rendered.ends_with('\n') {
+            rendered.push('\n');
+        }
+        // Final parse check against strict `toml` crate before touching disk.
+        let _: toml::Value = toml::from_str(&rendered)
+            .context("patched config.toml failed TOML validation; aborted without writing")?;
+
+        let backup_path = if let Some(prev) = &existing_bytes {
+            let bak = target_path.with_extension("toml.bak");
+            write_private_atomic(&bak, prev)?;
+            Some(bak.display().to_string())
+        } else {
+            None
+        };
+
+        write_private_atomic(&target_path, rendered.as_bytes())?;
+        let new_sha256 = sha256_hex(rendered.as_bytes());
+
+        let (daemon_reloaded, daemon_pid, warning) = if req.reload_daemon {
+            reload_daemon_after_config_save(data_dir)
+        } else {
+            (false, None, None)
+        };
+
+        Ok(ConfigSaveResult {
+            config_path: target_path.display().to_string(),
+            new_sha256,
+            backup_path,
+            applied_changes: applied,
+            daemon_reloaded,
+            daemon_pid,
+            warning,
+        })
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn short_sha(s: &str) -> &str {
+    if s.is_empty() {
+        "<absent>"
+    } else {
+        &s[..s.len().min(12)]
+    }
+}
+
+fn write_private_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config.toml");
+    let tmp = parent.join(format!(".{name}.tmp.{}.{nanos}", std::process::id()));
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_res = (|| -> Result<()> {
+        let mut f = opts
+            .open(&tmp)
+            .with_context(|| format!("failed to create temp file {}", tmp.display()))?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("failed to replace {}", target.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn ensure_table<'a>(
+    doc: &'a mut toml_edit::DocumentMut,
+    section: &str,
+) -> &'a mut toml_edit::Table {
+    if !doc.contains_key(section) || !doc[section].is_table() {
+        let mut t = toml_edit::Table::new();
+        t.set_implicit(false);
+        doc[section] = toml_edit::Item::Table(t);
+    }
+    doc[section]
+        .as_table_mut()
+        .expect("section table ensured above")
+}
+
+fn json_to_str_array(val: &serde_json::Value, field: &str) -> Result<toml_edit::Array> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("{field} must be a list of strings"))?;
+    let mut out = toml_edit::Array::new();
+    for item in arr {
+        let s = item
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("{field} entries must be strings"))?;
+        out.push(s);
+    }
+    Ok(out)
+}
+
+fn json_as_i64(val: &serde_json::Value, field: &str) -> Result<i64> {
+    val.as_i64()
+        .ok_or_else(|| anyhow::anyhow!("{field} must be an integer"))
+}
+
+fn json_as_f64(val: &serde_json::Value, field: &str) -> Result<f64> {
+    val.as_f64()
+        .filter(|n| n.is_finite())
+        .ok_or_else(|| anyhow::anyhow!("{field} must be a finite number"))
+}
+
+fn json_as_bool(val: &serde_json::Value, field: &str) -> Result<bool> {
+    val.as_bool()
+        .ok_or_else(|| anyhow::anyhow!("{field} must be a boolean"))
+}
+
+fn json_as_str<'a>(val: &'a serde_json::Value, field: &str) -> Result<&'a str> {
+    val.as_str()
+        .ok_or_else(|| anyhow::anyhow!("{field} must be a string"))
+}
+
+fn apply_validated_config_change(
+    doc: &mut toml_edit::DocumentMut,
+    ch: &ConfigChange,
+) -> Result<()> {
+    let sec = ch.section.trim();
+    let key = ch.key.trim();
+    if sec.is_empty() || key.is_empty() {
+        anyhow::bail!("config change section and key must be non-empty");
+    }
+
+    // Dynamic map sections (`[aliases]`, `[avatars]`, `[workspace_aliases]`)
+    if matches!(sec, "aliases" | "avatars" | "workspace_aliases") {
+        if key.contains('\n') || key.contains('\r') {
+            anyhow::bail!("invalid key in [{sec}]");
+        }
+        match &ch.value {
+            None => {
+                if let Some(tbl) = doc.get_mut(sec).and_then(|v| v.as_table_mut()) {
+                    tbl.remove(key);
+                }
+            }
+            Some(v) => {
+                let s = json_as_str(v, &format!("[{sec}].{key}"))?.trim();
+                if s.is_empty() {
+                    if let Some(tbl) = doc.get_mut(sec).and_then(|v| v.as_table_mut()) {
+                        tbl.remove(key);
+                    }
+                } else {
+                    ensure_table(doc, sec)[key] = toml_edit::value(s);
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let field = format!("[{sec}].{key}");
+    let Some(val) = &ch.value else {
+        // Explicit removal is allowed ONLY for optional allowlisted keys.
+        let removable = matches!(
+            (sec, key),
+            (
+                "embedder",
+                "http_url"
+                    | "dims"
+                    | "min_similarity"
+                    | "chunk_chars"
+                    | "chunk_overlap_chars"
+                    | "query_prefix"
+                    | "doc_prefix"
+                    | "model_sha256"
+                    | "ort_sha256"
+            ) | ("reranker", "url" | "model")
+                | ("backup", "vault_dir")
+                | (
+                    "paths",
+                    "t3_userdata_dir"
+                        | "claude_projects_dir"
+                        | "opencode_db_path"
+                        | "hermes_state_db"
+                        | "hermes_sources"
+                        | "grok_sessions_dir"
+                        | "codex_sessions_dir"
+                        | "cursor_dir"
+                )
+                | ("integrity", "key_file")
+                | ("http", "token_file")
+        );
+        if !removable {
+            anyhow::bail!("removing required or disallowed key {field} is not permitted");
+        }
+        if let Some(tbl) = doc.get_mut(sec).and_then(|v| v.as_table_mut()) {
+            tbl.remove(key);
+        }
+        return Ok(());
+    };
+
+    let item: toml_edit::Item = match (sec, key) {
+        ("defaults", "agent_id") => {
+            let s = json_as_str(val, &field)?.trim();
+            if s.is_empty() {
+                anyhow::bail!("{field} cannot be empty");
+            }
+            toml_edit::value(s)
+        }
+        ("defaults", "timezone") => {
+            let s = json_as_str(val, &field)?.trim();
+            if s.is_empty() {
+                anyhow::bail!("{field} cannot be empty");
+            }
+            toml_edit::value(s)
+        }
+        ("boot", "brief_budget_bytes") => {
+            let n = json_as_i64(val, &field)?;
+            if !(2048..=49_152).contains(&n) {
+                anyhow::bail!("{field} must be between 2048 and 49152");
+            }
+            toml_edit::value(n)
+        }
+        ("user", "aliases") => toml_edit::value(json_to_str_array(val, &field)?),
+        ("watcher", "enabled" | "embed_new_turns") => toml_edit::value(json_as_bool(val, &field)?),
+        ("watcher", "interval_secs") => {
+            let n = json_as_i64(val, &field)?;
+            if !(10..=86_400).contains(&n) {
+                anyhow::bail!("{field} must be between 10 and 86400");
+            }
+            toml_edit::value(n)
+        }
+        ("embedder", "backend") => {
+            let s = json_as_str(val, &field)?.trim().to_ascii_lowercase();
+            if !matches!(s.as_str(), "onnx" | "http" | "hash" | "none") {
+                anyhow::bail!("{field} must be one of onnx, http, hash, none");
+            }
+            toml_edit::value(s)
+        }
+        (
+            "embedder",
+            "model" | "http_url" | "query_prefix" | "doc_prefix" | "model_sha256" | "ort_sha256",
+        ) => toml_edit::value(json_as_str(val, &field)?),
+        ("embedder", "dims") => {
+            let n = json_as_i64(val, &field)?;
+            if !(64..=4096).contains(&n) {
+                anyhow::bail!("{field} must be between 64 and 4096");
+            }
+            toml_edit::value(n)
+        }
+        ("embedder", "min_similarity") => {
+            let f = json_as_f64(val, &field)?;
+            if !(0.0..=1.0).contains(&f) {
+                anyhow::bail!("{field} must be between 0.0 and 1.0");
+            }
+            toml_edit::value(f)
+        }
+        ("embedder", "chunk_chars") => {
+            let n = json_as_i64(val, &field)?;
+            if !(200..=16_384).contains(&n) {
+                anyhow::bail!("{field} must be between 200 and 16384");
+            }
+            toml_edit::value(n)
+        }
+        ("embedder", "chunk_overlap_chars") => {
+            let n = json_as_i64(val, &field)?;
+            if !(0..=4096).contains(&n) {
+                anyhow::bail!("{field} must be between 0 and 4096");
+            }
+            toml_edit::value(n)
+        }
+        ("search", "vector_cache_quant") => {
+            let s = json_as_str(val, &field)?.trim().to_ascii_lowercase();
+            if !matches!(s.as_str(), "auto" | "f32" | "int8") {
+                anyhow::bail!("{field} must be one of auto, f32, int8");
+            }
+            toml_edit::value(s)
+        }
+        ("search", "recency_weight") => {
+            let f = json_as_f64(val, &field)?;
+            if !(0.0..=1.0).contains(&f) {
+                anyhow::bail!("{field} must be between 0.0 and 1.0");
+            }
+            toml_edit::value(f)
+        }
+        ("search", "recency_half_life_days") => {
+            let f = json_as_f64(val, &field)?;
+            if !(1.0..=3650.0).contains(&f) {
+                anyhow::bail!("{field} must be between 1 and 3650");
+            }
+            toml_edit::value(f)
+        }
+        ("reranker", "enabled") => toml_edit::value(json_as_bool(val, &field)?),
+        ("reranker", "url" | "model") => toml_edit::value(json_as_str(val, &field)?),
+        ("reranker", "candidates") => {
+            let n = json_as_i64(val, &field)?;
+            if !(1..=500).contains(&n) {
+                anyhow::bail!("{field} must be between 1 and 500");
+            }
+            toml_edit::value(n)
+        }
+        ("reranker", "max_doc_chars") => {
+            let n = json_as_i64(val, &field)?;
+            if !(128..=32_768).contains(&n) {
+                anyhow::bail!("{field} must be between 128 and 32768");
+            }
+            toml_edit::value(n)
+        }
+        ("reranker", "timeout_secs") => {
+            let n = json_as_i64(val, &field)?;
+            if !(1..=300).contains(&n) {
+                anyhow::bail!("{field} must be between 1 and 300");
+            }
+            toml_edit::value(n)
+        }
+        ("sleep", "enabled") => toml_edit::value(json_as_bool(val, &field)?),
+        ("sleep", "interval_hours") => {
+            let n = json_as_i64(val, &field)?;
+            if !(1..=720).contains(&n) {
+                anyhow::bail!("{field} must be between 1 and 720");
+            }
+            toml_edit::value(n)
+        }
+        ("sleep", "idle_mins") => {
+            let n = json_as_i64(val, &field)?;
+            if !(1..=1440).contains(&n) {
+                anyhow::bail!("{field} must be between 1 and 1440");
+            }
+            toml_edit::value(n)
+        }
+        ("sleep", "timeout_secs") => {
+            let n = json_as_i64(val, &field)?;
+            if !(30..=3600).contains(&n) {
+                anyhow::bail!("{field} must be between 30 and 3600");
+            }
+            toml_edit::value(n)
+        }
+        (
+            "backup",
+            "enabled" | "include_slim" | "include_transcripts" | "vault_push" | "vault_replays",
+        ) => toml_edit::value(json_as_bool(val, &field)?),
+        ("backup", "interval_hours") => {
+            let n = json_as_i64(val, &field)?;
+            if !(1..=720).contains(&n) {
+                anyhow::bail!("{field} must be between 1 and 720");
+            }
+            toml_edit::value(n)
+        }
+        ("backup", "keep_daily") => {
+            let n = json_as_i64(val, &field)?;
+            if !(1..=3650).contains(&n) {
+                anyhow::bail!("{field} must be between 1 and 3650");
+            }
+            toml_edit::value(n)
+        }
+        ("backup", "keep_weekly") => {
+            let n = json_as_i64(val, &field)?;
+            if !(0..=520).contains(&n) {
+                anyhow::bail!("{field} must be between 0 and 520");
+            }
+            toml_edit::value(n)
+        }
+        ("backup", "dest" | "transcript_dest") => toml_edit::value(json_to_str_array(val, &field)?),
+        ("backup", "vault_dir") => toml_edit::value(json_as_str(val, &field)?),
+        (
+            "paths",
+            "antigravity_dirs"
+            | "hermes_sources"
+            | "hermes_profiles"
+            | "pi_omp_dirs"
+            | "extra_transcript_dirs",
+        ) => toml_edit::value(json_to_str_array(val, &field)?),
+        (
+            "paths",
+            "t3_userdata_dir"
+            | "claude_projects_dir"
+            | "opencode_db_path"
+            | "hermes_state_db"
+            | "grok_sessions_dir"
+            | "codex_sessions_dir"
+            | "cursor_dir",
+        ) => toml_edit::value(json_as_str(val, &field)?),
+        ("updates", "check_enabled" | "auto_sync_harnesses") => {
+            toml_edit::value(json_as_bool(val, &field)?)
+        }
+        ("updates", "check_interval_hours") => {
+            let n = json_as_i64(val, &field)?;
+            if !(1..=720).contains(&n) {
+                anyhow::bail!("{field} must be between 1 and 720");
+            }
+            toml_edit::value(n)
+        }
+        ("integrity", "key_file") => toml_edit::value(json_as_str(val, &field)?),
+        ("http", "enabled") => toml_edit::value(json_as_bool(val, &field)?),
+        ("http", "bind" | "token_file") => {
+            let s = json_as_str(val, &field)?.trim();
+            if key == "bind" && s.is_empty() {
+                anyhow::bail!("{field} cannot be empty");
+            }
+            toml_edit::value(s)
+        }
+        ("http", "allowed_origins") => toml_edit::value(json_to_str_array(val, &field)?),
+        ("rigor", "mode") => {
+            let s = json_as_str(val, &field)?.trim().to_ascii_lowercase();
+            if !matches!(s.as_str(), "off" | "advisory" | "strict") {
+                anyhow::bail!("{field} must be one of off, advisory, strict");
+            }
+            toml_edit::value(s)
+        }
+        ("rigor", "fact_scope") => {
+            let s = json_as_str(val, &field)?.trim().to_ascii_lowercase();
+            if !matches!(s.as_str(), "non_user_group" | "projects_only" | "all") {
+                anyhow::bail!("{field} must be one of non_user_group, projects_only, all");
+            }
+            toml_edit::value(s)
+        }
+        ("rigor", "categories" | "projects") => toml_edit::value(json_to_str_array(val, &field)?),
+        (
+            "rigor",
+            "prior_art_on_write"
+            | "gate_pinned_unverified"
+            | "gate_core_speculation"
+            | "sleep_drift_audit"
+            | "sleep_eureka_sweep"
+            | "eureka_wake_sleep",
+        ) => toml_edit::value(json_as_bool(val, &field)?),
+        ("rigor", "prior_art_top_k") => {
+            let n = json_as_i64(val, &field)?;
+            if !(1..=20).contains(&n) {
+                anyhow::bail!("{field} must be between 1 and 20");
+            }
+            toml_edit::value(n)
+        }
+        ("rigor", "entropy_min_samples") => {
+            let n = json_as_i64(val, &field)?;
+            if !(1..=1000).contains(&n) {
+                anyhow::bail!("{field} must be between 1 and 1000");
+            }
+            toml_edit::value(n)
+        }
+        _ => anyhow::bail!("key {field} is not writable from Kiroku Chronicle"),
+    };
+
+    ensure_table(doc, sec)[key] = item;
+    Ok(())
+}
+
+fn apply_sleep_agents_patch(
+    doc: &mut toml_edit::DocumentMut,
+    agents: &[SleepAgentPreview],
+) -> Result<()> {
+    let mut arr = toml_edit::ArrayOfTables::new();
+    for sa in agents {
+        let aid = sa.agent_id.trim();
+        let harness = sa.harness.trim();
+        if aid.is_empty() {
+            anyhow::bail!("[[sleep.agents]] agent_id cannot be empty");
+        }
+        if harness.is_empty() {
+            anyhow::bail!("[[sleep.agents]] harness cannot be empty for {aid}");
+        }
+        let pol = sa.tool_policy.trim();
+        if !pol.is_empty() && !matches!(pol, "kiroku_only" | "read_only" | "autonomous") {
+            anyhow::bail!("invalid tool_policy {pol:?} for sleep agent {aid}");
+        }
+        let mut tbl = toml_edit::Table::new();
+        tbl["agent_id"] = toml_edit::value(aid);
+        tbl["harness"] = toml_edit::value(harness);
+        let model = sa.model.trim();
+        if !model.is_empty() && model != "default" {
+            tbl["model"] = toml_edit::value(model);
+        }
+        if let Some(prof) = sa
+            .profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            tbl["profile"] = toml_edit::value(prof);
+        }
+        if !pol.is_empty() && pol != "kiroku_only" {
+            tbl["tool_policy"] = toml_edit::value(pol);
+        }
+        if sa.allow_unrestricted_tools {
+            tbl["allow_unrestricted_tools"] = toml_edit::value(true);
+        }
+        if sa.allow_web {
+            tbl["allow_web"] = toml_edit::value(true);
+        }
+        if sa.single_pass {
+            tbl["single_pass"] = toml_edit::value(true);
+        }
+        if sa.dream_on_idle {
+            tbl["dream_on_idle"] = toml_edit::value(true);
+        }
+        if let Some(wd) = sa
+            .workdir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            tbl["workdir"] = toml_edit::value(wd);
+        }
+        if let Some(ag) = sa
+            .agenda
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            tbl["agenda"] = toml_edit::value(ag);
+        }
+        arr.push(tbl);
+    }
+
+    let sleep_tbl = ensure_table(doc, "sleep");
+    if arr.is_empty() {
+        sleep_tbl.remove("agents");
+    } else {
+        sleep_tbl["agents"] = toml_edit::Item::ArrayOfTables(arr);
+    }
+    Ok(())
+}
+
+fn reload_daemon_after_config_save(data_dir: &Path) -> (bool, Option<String>, Option<String>) {
+    use std::time::Duration;
+
+    let (was_live, _) = probe_daemon_live(data_dir);
+    if was_live {
+        #[cfg(unix)]
+        {
+            use std::io::Write as _;
+            use std::os::unix::net::UnixStream;
+            let req = r#"{"default_agent_id":"default","thread_id":null,"request":{"jsonrpc":"2.0","id":0,"method":"daemon/shutdown"}}"#;
+            for sock in daemon_socket_candidates(data_dir) {
+                if !sock.exists() {
+                    continue;
+                }
+                if let Ok(mut stream) = UnixStream::connect(&sock) {
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                    let _ = stream.write_all(req.as_bytes());
+                    let _ = stream.write_all(b"\n");
+                    let _ = stream.flush();
+                    break;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = std::fs::write(data_dir.join(".daemon.stop"), b"reload\n");
+        }
+        for _ in 0..50 {
+            if !probe_daemon_live(data_dir).0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        #[cfg(not(unix))]
+        let _ = std::fs::remove_file(data_dir.join(".daemon.stop"));
+    }
+
+    let Some(bin) = locate_kiroku_binary(data_dir) else {
+        return (
+            false,
+            None,
+            Some(
+                "Saved config.toml, but kiroku CLI binary was not found to restart the daemon."
+                    .to_string(),
+            ),
+        );
+    };
+
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.arg("--data-dir")
+        .arg(data_dir)
+        .arg("daemon")
+        // Clear inherited env overrides so the restarted daemon reads our freshly saved config.toml.
+        .env_remove("KIROKU_EMBEDDER")
+        .env_remove("KIROKU_EMBED_MODEL")
+        .env_remove("KIROKU_TZ")
+        .env_remove("KIROKU_VECTOR_CACHE_QUANT")
+        .env_remove("NEON_CHRONICLE_EMBEDDER")
+        .env_remove("NEON_CHRONICLE_EMBED_MODEL")
+        .env_remove("NEON_CHRONICLE_TZ")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `setsid()` is async-signal-safe and detaches the daemon into its own session.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+    }
+
+    if let Err(e) = cmd.spawn() {
+        return (
+            false,
+            None,
+            Some(format!(
+                "Saved config.toml, but failed to restart daemon: {e}"
+            )),
+        );
+    }
+
+    for _ in 0..90 {
+        let (alive, pid) = probe_daemon_live(data_dir);
+        if alive {
+            return (true, pid, None);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    (
+        false,
+        None,
+        Some("Saved config.toml; daemon restart is still warming up.".to_string()),
+    )
 }
 
 struct BuiltinOnnxModel {
@@ -3555,6 +4314,24 @@ fn is_kiroku_mcp_wired(slug: &str, cfg_path: &Path) -> bool {
     }
 }
 
+#[cfg(unix)]
+fn daemon_socket_candidates(data_dir: &Path) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(env_sock) = std::env::var("KIROKU_SOCKET")
+        && !env_sock.trim().is_empty()
+    {
+        candidates.push(PathBuf::from(env_sock.trim()));
+    }
+    if let Ok(marker) = std::fs::read_to_string(data_dir.join(".daemon_socket"))
+        && !marker.trim().is_empty()
+    {
+        candidates.push(PathBuf::from(marker.trim()));
+    }
+    candidates.push(data_dir.join("kiroku.sock"));
+    candidates.push(data_dir.join("chronicle.sock"));
+    candidates
+}
+
 fn probe_daemon_live(data_dir: &Path) -> (bool, Option<String>) {
     let pid_from_file = std::fs::read_to_string(data_dir.join("chronicle.pid"))
         .or_else(|_| std::fs::read_to_string(data_dir.join("kiroku.pid")))
@@ -3568,21 +4345,7 @@ fn probe_daemon_live(data_dir: &Path) -> (bool, Option<String>) {
         use std::os::unix::net::UnixStream;
         use std::time::Duration;
 
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Ok(env_sock) = std::env::var("KIROKU_SOCKET")
-            && !env_sock.trim().is_empty()
-        {
-            candidates.push(PathBuf::from(env_sock.trim()));
-        }
-        if let Ok(marker) = std::fs::read_to_string(data_dir.join(".daemon_socket"))
-            && !marker.trim().is_empty()
-        {
-            candidates.push(PathBuf::from(marker.trim()));
-        }
-        candidates.push(data_dir.join("kiroku.sock"));
-        candidates.push(data_dir.join("chronicle.sock"));
-
-        for sock in candidates {
+        for sock in daemon_socket_candidates(data_dir) {
             if !sock.exists() {
                 continue;
             }
@@ -5063,6 +5826,125 @@ allowed_origins = ["http://localhost:3000"]
         assert_eq!(cfg.integrity_key_file.as_deref(), Some("~/.kiroku.key"));
         assert_eq!(cfg.http_token_file.as_deref(), Some("~/.http_token"));
         assert_eq!(cfg.http_allowed_origins, vec!["http://localhost:3000"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_save_config_patch_preserves_comments_enforces_concurrency_and_allowlist() {
+        let dir = temp_dir("save_cfg");
+        let db = dir.join("chronicle.db");
+        init_base_v3(&db);
+        let cfg_path = dir.join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"# Senpai's sacred top comment
+[defaults]
+agent_id = "neon" # inline comment
+timezone = "UTC"
+
+[embedder]
+backend = "onnx"
+http_api_key = "sk-keep-untouched"
+
+[aliases]
+old-alias = "neon"
+"#,
+        )
+        .unwrap();
+
+        let store = DesktopStore::new(db);
+        let snap = store.read_config_redacted().unwrap();
+        assert!(!snap.config_sha256.is_empty());
+
+        // 1. Stale SHA rejected before writing.
+        let stale = store.save_config_patch(&ConfigSaveRequest {
+            expected_sha256: "deadbeef".to_string(),
+            changes: vec![ConfigChange {
+                section: "defaults".into(),
+                key: "timezone".into(),
+                value: Some(serde_json::json!("America/New_York")),
+            }],
+            sleep_agents: None,
+            reload_daemon: false,
+        });
+        assert!(stale.unwrap_err().to_string().contains("changed on disk"));
+
+        // 2. Disallowed / secret / out-of-range keys rejected.
+        for (sec, key, val) in [
+            ("updates", "repo", serde_json::json!("evil/fork")),
+            ("embedder", "http_api_key", serde_json::json!("hacked")),
+            ("watcher", "interval_secs", serde_json::json!(2)),
+            ("search", "recency_weight", serde_json::json!(2.5)),
+        ] {
+            let err = store.save_config_patch(&ConfigSaveRequest {
+                expected_sha256: snap.config_sha256.clone(),
+                changes: vec![ConfigChange {
+                    section: sec.into(),
+                    key: key.into(),
+                    value: Some(val),
+                }],
+                sleep_agents: None,
+                reload_daemon: false,
+            });
+            assert!(err.is_err(), "expected rejection for [{sec}].{key}");
+        }
+
+        // 3. Valid patch preserves comments + untouched secret, writes backup, updates values + sleep agents.
+        let res = store
+            .save_config_patch(&ConfigSaveRequest {
+                expected_sha256: snap.config_sha256.clone(),
+                changes: vec![
+                    ConfigChange {
+                        section: "defaults".into(),
+                        key: "timezone".into(),
+                        value: Some(serde_json::json!("America/New_York")),
+                    },
+                    ConfigChange {
+                        section: "aliases".into(),
+                        key: "old-alias".into(),
+                        value: None,
+                    },
+                    ConfigChange {
+                        section: "aliases".into(),
+                        key: "gemini-4-helium".into(),
+                        value: Some(serde_json::json!("helium")),
+                    },
+                ],
+                sleep_agents: Some(vec![SleepAgentPreview {
+                    agent_id: "neon".into(),
+                    harness: "agy".into(),
+                    model: "gemini-4-neon".into(),
+                    profile: None,
+                    tool_policy: "read_only".into(),
+                    allow_web: false,
+                    allow_unrestricted_tools: false,
+                    single_pass: false,
+                    dream_on_idle: true,
+                    workdir: None,
+                    agenda: None,
+                }]),
+                reload_daemon: false,
+            })
+            .unwrap();
+        assert_eq!(res.applied_changes, 4);
+        assert!(res.backup_path.is_some());
+        assert!(dir.join("config.toml.bak").is_file());
+
+        let written = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(written.contains("# Senpai's sacred top comment"));
+        assert!(written.contains("# inline comment"));
+        assert!(written.contains("http_api_key = \"sk-keep-untouched\""));
+        assert!(!written.contains("old-alias"));
+        assert!(written.contains("gemini-4-helium = \"helium\""));
+        assert!(written.contains("[[sleep.agents]]"));
+
+        let after = store.read_config_redacted().unwrap();
+        assert_eq!(after.config_sha256, res.new_sha256);
+        assert_eq!(after.timezone, "America/New_York");
+        assert_eq!(after.sleep_agents.len(), 1);
+        assert_eq!(after.sleep_agents[0].tool_policy, "read_only");
+        assert!(after.sleep_agents[0].dream_on_idle);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
