@@ -189,6 +189,9 @@
     embedderCatalog: null,
     embedderLoading: false,
     embedderDownloading: null,
+    lineageCreatorOpen: false,
+    lineageFilter: '',
+    embedderAdvOpen: false,
     settingsSection: 'general',
     theme: 'dark',
     time: 0,
@@ -3540,7 +3543,9 @@
   function defaultLineageOptions(current) {
     const lineages = ((state.overview && state.overview.lineages) || []).map((l) => l.agent_id);
     const sleepIds = ((state.configDraft && state.configDraft.sleep_agents) || []).map((sa) => sa.agent_id);
-    const ids = uniqueValues([current, ...lineages, ...sleepIds, ...Object.keys(state.agentIdentities)])
+    const aliasTargets = ((state.configDraft && state.configDraft.aliases) || []).map(([, v]) => v);
+    const avatarIds = ((state.configDraft && state.configDraft.avatars) || []).map(([k]) => k);
+    const ids = uniqueValues([current, ...lineages, ...sleepIds, ...aliasTargets, ...avatarIds, ...Object.keys(state.agentIdentities)])
       .map((id) => String(id || '').trim())
       .filter((id) => id && !NON_AGENTS.has(id.toLowerCase()));
     return ids.map((id) => {
@@ -3761,6 +3766,338 @@
     }
   }
 
+  const STOCK_HERMES_SOURCES = ['local', 'cli', 'tui', 'webui', 'photon', 'cron', 'oneshot', 'telegram', 'bot_room', '*'];
+
+  function makeTextInput(val, placeholder, onChange, { optional = false, wide = false } = {}) {
+    const inp = el('input', 'tact-input' + (wide ? ' wide' : ''));
+    inp.type = 'text';
+    inp.autocomplete = 'off';
+    inp.spellcheck = false;
+    inp.placeholder = placeholder || '';
+    inp.value = val || '';
+    inp.addEventListener('input', () => {
+      const v = inp.value;
+      onChange(optional ? (v.trim() ? v : null) : v);
+      renderSettingsDiff();
+    });
+    return inp;
+  }
+
+  function makeOptNumInput(val, { placeholder = 'auto', min = 0, max = 100000, isFloat = false, unit = '' } = {}, onChange) {
+    const wrap = el('div', 'opt-num-wrap');
+    const inp = el('input', 'tact-input opt-num-input');
+    inp.type = 'text';
+    inp.inputMode = isFloat ? 'decimal' : 'numeric';
+    inp.autocomplete = 'off';
+    inp.placeholder = placeholder;
+    inp.value = val === null || val === undefined ? '' : String(val);
+    inp.addEventListener('change', () => {
+      const raw = inp.value.trim();
+      if (!raw) {
+        onChange(null);
+        renderSettingsDiff();
+        return;
+      }
+      const parsed = Number(raw);
+      if (!Number.isFinite(parsed)) {
+        inp.value = val === null || val === undefined ? '' : String(val);
+        return;
+      }
+      const clamped = Math.max(min, Math.min(max, isFloat ? Math.round(parsed * 1000) / 1000 : Math.round(parsed)));
+      inp.value = String(clamped);
+      onChange(clamped);
+      renderSettingsDiff();
+    });
+    wrap.appendChild(inp);
+    if (unit) wrap.appendChild(el('span', 'step-unit', unit));
+    return wrap;
+  }
+
+  function makeFloatStepper(val, { min = 0, max = 1, step = 0.05, unit = '' }, onChange) {
+    const wrap = el('div', 'tact-stepper');
+    const dec = el('button', 'step-btn', '−'); dec.type = 'button'; dec.setAttribute('aria-label', 'Decrease');
+    const inp = el('input', 'step-input'); inp.type = 'text'; inp.inputMode = 'decimal'; inp.autocomplete = 'off';
+    const inc = el('button', 'step-btn', '+'); inc.type = 'button'; inc.setAttribute('aria-label', 'Increase');
+
+    let cur = Number(val);
+    const round = (n) => Math.round(n * 100) / 100;
+    const sync = () => {
+      inp.value = cur.toFixed(step < 1 ? 2 : 0);
+      dec.disabled = cur <= min;
+      inc.disabled = cur >= max;
+    };
+    const apply = (next) => {
+      if (Number.isFinite(next)) cur = round(Math.max(min, Math.min(max, next)));
+      sync();
+      onChange(cur);
+      renderSettingsDiff();
+    };
+    dec.addEventListener('click', () => apply(cur - step));
+    inc.addEventListener('click', () => apply(cur + step));
+    inp.addEventListener('change', () => apply(Number(inp.value.trim())));
+    sync();
+
+    wrap.append(dec, inp);
+    if (unit) wrap.appendChild(el('span', 'step-unit', unit));
+    wrap.appendChild(inc);
+    return wrap;
+  }
+
+  function makePathListEditor(items, { placeholder, emptyText, statusFor }, onChange) {
+    const box = el('div', 'path-list-editor');
+    const list = [...(items || [])];
+    const render = () => {
+      clear(box);
+      if (!list.length && emptyText) {
+        const em = el('div', 'mono-dim');
+        appendInlineMd(em, emptyText);
+        box.appendChild(em);
+      }
+      list.forEach((p, idx) => {
+        const row = el('div', 'drive-row');
+        const left = appendBreakable(el('span'), p);
+        const right = el('div', 'drive-row-actions');
+        const st = statusFor ? statusFor(p) : null;
+        if (st) right.appendChild(el('span', st.cls, st.label));
+        const rm = el('button', 'mini-btn danger', '×');
+        rm.type = 'button';
+        rm.setAttribute('aria-label', `Remove ${p}`);
+        rm.addEventListener('click', () => {
+          list.splice(idx, 1);
+          onChange([...list]);
+          render();
+          renderSettingsDiff();
+        });
+        right.appendChild(rm);
+        row.append(left, right);
+        box.appendChild(row);
+      });
+      const addRow = el('div', 'inline-add-row');
+      const inp = el('input', 'tact-input');
+      inp.type = 'text';
+      inp.autocomplete = 'off';
+      inp.spellcheck = false;
+      inp.placeholder = placeholder || '/path/to/directory';
+      const btn = el('button', 'mini-btn', '+ ADD');
+      btn.type = 'button';
+      const commit = () => {
+        const next = inp.value.trim();
+        if (!next || list.includes(next)) { inp.value = ''; return; }
+        list.push(next);
+        onChange([...list]);
+        render();
+        renderSettingsDiff();
+      };
+      btn.addEventListener('click', commit);
+      inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); commit(); } });
+      addRow.append(inp, btn);
+      box.appendChild(addRow);
+    };
+    render();
+    return box;
+  }
+
+  function setPairEntry(pairs, key, value) {
+    const next = (pairs || []).filter(([k]) => k !== key);
+    if (value !== null && value !== undefined && String(value).trim() !== '') {
+      next.push([key, String(value).trim()]);
+    }
+    next.sort((a, b) => a[0].localeCompare(b[0]));
+    return next;
+  }
+
+  function renderLineageRegistry(d) {
+    const box = el('div', 'cfg-group');
+    const head = makeGroupTitle('LINEAGE DEFINITIONS, MODEL ALIASES & AVATARS (`[aliases]` / `[avatars]`)');
+    head.classList.add('with-action');
+    const btnNew = el('button', 'mini-btn', state.lineageCreatorOpen ? 'CLOSE' : '+ NEW LINEAGE');
+    btnNew.type = 'button';
+    btnNew.addEventListener('click', () => {
+      state.lineageCreatorOpen = !state.lineageCreatorOpen;
+      renderSettingsPanel();
+    });
+    head.appendChild(btnNew);
+    box.appendChild(head);
+
+    if (state.lineageCreatorOpen) {
+      const form = el('div', 'lineage-creator');
+      const idInp = el('input', 'tact-input');
+      idInp.placeholder = 'lineage id (e.g. helium, aria)';
+      idInp.autocomplete = 'off';
+      const aliasInp = el('input', 'tact-input');
+      aliasInp.placeholder = 'model aliases, comma-separated (e.g. gemini-4-helium, helium-chan)';
+      aliasInp.autocomplete = 'off';
+      const avInp = el('input', 'tact-input');
+      avInp.placeholder = 'optional custom avatar path (e.g. ~/avatars/helium.png)';
+      avInp.autocomplete = 'off';
+      const btnCreate = el('button', 'mini-btn accent', 'CREATE LINEAGE');
+      btnCreate.type = 'button';
+      const create = () => {
+        const slug = idInp.value.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^[-_]+|[-_]+$/g, '');
+        if (!slug || NON_AGENTS.has(slug)) { toast('Enter a valid lineage slug (a-z, 0-9, -, _).'); return; }
+        let nextAliases = setPairEntry(d.aliases, slug, slug);
+        aliasInp.value.split(',').map((s) => s.trim()).filter(Boolean).forEach((al) => {
+          nextAliases = setPairEntry(nextAliases, al.toLowerCase(), slug);
+        });
+        d.aliases = nextAliases;
+        if (avInp.value.trim()) d.avatars = setPairEntry(d.avatars, slug, avInp.value.trim());
+        state.lineageCreatorOpen = false;
+        renderSettingsPanel();
+        renderSettingsDiff();
+        toast(`Staged lineage "${slug}" in [aliases]`);
+      };
+      btnCreate.addEventListener('click', create);
+      [idInp, aliasInp, avInp].forEach((n) => n.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); create(); }
+      }));
+      form.append(idInp, aliasInp, avInp, btnCreate);
+      box.appendChild(form);
+    }
+
+    // Group [aliases] and [avatars] by canonical lineage ID
+    const byTarget = new Map();
+    const ensure = (id) => {
+      const k = id.toLowerCase();
+      if (!byTarget.has(k)) byTarget.set(k, { id: k, aliases: [], avatar: '' });
+      return byTarget.get(k);
+    };
+    (d.aliases || []).forEach(([k, v]) => {
+      if (!v) return;
+      ensure(v).aliases.push(k);
+    });
+    (d.avatars || []).forEach(([k, v]) => {
+      if (!k) return;
+      ensure(k).avatar = v;
+    });
+    const cards = [...byTarget.values()].sort((a, b) => a.id.localeCompare(b.id));
+
+    const listHost = el('div', 'lineage-reg-list');
+    const renderCards = () => {
+      clear(listHost);
+      const q = (state.lineageFilter || '').trim().toLowerCase();
+      const visible = q ? cards.filter((c) => c.id.includes(q) || c.aliases.some((a) => a.toLowerCase().includes(q))) : cards;
+
+      if (!visible.length) {
+        listHost.appendChild(el('div', 'mono-dim', cards.length ? 'No lineage matches that filter.' : 'No custom lineage aliases or avatars in config.toml yet. Click + NEW LINEAGE to define one.'));
+        return;
+      }
+
+      visible.forEach((entry) => {
+        const card = el('div', 'lineage-reg-card');
+        card.style.borderLeft = `3px solid ${colorFor(entry.id)}`;
+
+        const top = el('div', 'lineage-reg-head');
+        const idWrap = el('div', 'lbar-ident');
+        const name = el('span', 'mono-strong', entry.id.toUpperCase());
+        name.style.color = colorFor(entry.id);
+        idWrap.append(makeAgentAvatar(entry.id, { size: 24 }), name);
+        if (d.default_agent_id && d.default_agent_id.toLowerCase() === entry.id) {
+          idWrap.appendChild(el('span', 'link-pill', 'DEFAULT'));
+        }
+        const btnRm = el('button', 'mini-btn danger', 'REMOVE');
+        btnRm.type = 'button';
+        btnRm.setAttribute('aria-label', `Remove ${entry.id} alias and avatar rules`);
+        btnRm.addEventListener('click', () => {
+          d.aliases = (d.aliases || []).filter(([, v]) => v.toLowerCase() !== entry.id);
+          d.avatars = (d.avatars || []).filter(([k]) => k.toLowerCase() !== entry.id);
+          renderSettingsPanel();
+          renderSettingsDiff();
+        });
+        top.append(idWrap, btnRm);
+
+        const aliasRow = el('div', 'lineage-reg-row');
+        aliasRow.appendChild(el('span', 'meta-k', 'MODEL / NAME ALIASES'));
+        aliasRow.appendChild(labelControl(
+          makeTagAutocomplete(
+            entry.aliases,
+            [],
+            `Add alias → ${entry.id}…`,
+            (nextList) => {
+              let kept = (d.aliases || []).filter(([, v]) => v.toLowerCase() !== entry.id);
+              nextList.forEach((al) => { kept = setPairEntry(kept, al.toLowerCase(), entry.id); });
+              d.aliases = kept;
+            }
+          ),
+          `Aliases for ${entry.id}`
+        ));
+
+        const avRow = el('div', 'lineage-reg-row');
+        avRow.appendChild(appendKeyedLabel(el('span', 'meta-k'), 'AVATAR OVERRIDE (`[avatars]`)'));
+        avRow.appendChild(labelControl(
+          makeTextInput(entry.avatar, 'Auto-detected (Hermes / avatars dir / brand icon)', (nextPath) => {
+            d.avatars = setPairEntry(d.avatars, entry.id, nextPath);
+          }),
+          `Avatar path for ${entry.id}`
+        ));
+
+        card.append(top, aliasRow, avRow);
+        listHost.appendChild(card);
+      });
+    };
+
+    if (cards.length > 8) {
+      const filt = el('input', 'tact-input');
+      filt.placeholder = `Filter ${cards.length} configured lineages…`;
+      filt.value = state.lineageFilter;
+      filt.addEventListener('input', () => {
+        state.lineageFilter = filt.value;
+        renderCards();
+      });
+      box.appendChild(filt);
+    }
+
+    renderCards();
+    box.appendChild(listHost);
+    return box;
+  }
+
+  function renderWorkspaceRouting(d) {
+    const box = el('div', 'cfg-group');
+    box.appendChild(makeGroupTitle('WORKSPACE LINEAGE ROUTING (`[workspace_aliases]`)'));
+    const pairs = d.workspace_aliases || [];
+    if (!pairs.length) {
+      const em = el('div', 'mono-dim');
+      appendInlineMd(em, 'Map `<workspace>` or `<workspace>:<lineage>` to a canonical lineage during transcript extraction.');
+      box.appendChild(em);
+    }
+    pairs.forEach(([wsKey, target], idx) => {
+      const row = el('div', 'drive-row');
+      const left = el('div', 'ws-route-pair');
+      left.append(appendBreakable(el('span'), wsKey), el('span', 'mono-dim', '→'), el('span', 'mono-strong', target));
+      const rm = el('button', 'mini-btn danger', '×');
+      rm.type = 'button';
+      rm.setAttribute('aria-label', `Remove workspace alias ${wsKey}`);
+      rm.addEventListener('click', () => {
+        d.workspace_aliases = d.workspace_aliases.filter((_, i) => i !== idx);
+        renderSettingsPanel();
+        renderSettingsDiff();
+      });
+      row.append(left, rm);
+      box.appendChild(row);
+    });
+    const addRow = el('div', 'inline-add-row');
+    const keyInp = el('input', 'tact-input');
+    keyInp.placeholder = 'workspace or workspace:lineage (e.g. Kiroku:opus)';
+    keyInp.autocomplete = 'off';
+    const tgtOpts = defaultLineageOptions(d.default_agent_id);
+    let tgtVal = (tgtOpts[0] && tgtOpts[0].value) || d.default_agent_id || 'neon';
+    const tgtSel = makeSelect(tgtOpts, tgtVal, (v) => { tgtVal = v; }, { searchable: true });
+    const btnAdd = el('button', 'mini-btn', '+ ROUTE');
+    btnAdd.type = 'button';
+    const add = () => {
+      const k = keyInp.value.trim();
+      if (!k || !tgtVal) return;
+      d.workspace_aliases = setPairEntry(d.workspace_aliases, k, tgtVal);
+      renderSettingsPanel();
+      renderSettingsDiff();
+    };
+    btnAdd.addEventListener('click', add);
+    keyInp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); add(); } });
+    addRow.append(keyInp, tgtSel, btnAdd);
+    box.appendChild(addRow);
+    return box;
+  }
+
   function renderSettingsPanel() {
     closeActiveDropdown();
     const d = state.configDraft;
@@ -3794,23 +4131,75 @@
       ));
 
       g1.appendChild(makeRow(
-        'Boot Brief Byte Budget',
+        'Boot Brief Byte Budget (`boot.brief_budget_bytes`)',
         'Soft inline byte cap for kiroku_boot(format="brief").',
         makeStepper(d.boot_brief_budget_bytes, { min: 2048, max: 49152, step: 1024, unit: 'B' }, (v) => { d.boot_brief_budget_bytes = v; })
       ));
 
-      const aliasBox = el('div', 'cfg-group');
-      aliasBox.appendChild(el('div', 'cfg-group-title', 'USER, MODEL & WORKSPACE ALIASES'));
-      const chips = el('div', 'chip-row');
-      (d.user_aliases || []).forEach((u) => { const c = el('span', 'tag-chip', `user:${u}`); c.style.borderColor = colorFor('user'); chips.appendChild(c); });
-      (d.aliases || []).forEach(([k, v]) => chips.appendChild(el('span', 'tag-chip', `${k} → ${v}`)));
-      (d.workspace_aliases || []).forEach(([k, v]) => chips.appendChild(el('span', 'tag-chip', `ws:${k} → ${v}`)));
-      if (!chips.childElementCount) chips.appendChild(el('span', 'mono-dim', 'No aliases configured.'));
-      aliasBox.appendChild(chips);
-      host.append(g1, aliasBox);
+      g1.appendChild(makeRow(
+        'User Subject Aliases (`user.aliases`)',
+        'Case-insensitive names referring to the user in facts & profile views.',
+        makeTagAutocomplete(d.user_aliases || [], ['user'], 'Add user alias…', (next) => { d.user_aliases = next; })
+      ));
+
+      const gUpd = el('div', 'cfg-group');
+      gUpd.appendChild(makeGroupTitle('UPDATES & HARNESS SYNC (`[updates]`)'));
+      gUpd.appendChild(makeRow('Check GitHub Releases (`updates.check_enabled`)', 'Background release check cached locally; never blocks MCP calls.', makeToggle(d.updates_check_enabled, (v) => { d.updates_check_enabled = v; })));
+      gUpd.appendChild(makeRow('Check Interval (`updates.check_interval_hours`)', 'Minimum hours between remote release checks.', makeStepper(d.updates_check_interval_hours, { min: 1, max: 168, step: 1, unit: 'h' }, (v) => { d.updates_check_interval_hours = v; })));
+      gUpd.appendChild(makeRow('Auto-Sync Harness Skills & Plugins (`updates.auto_sync_harnesses`)', 'Refreshes stock SKILL.md, Hermes MemoryProvider, and fenced protocol blocks on daemon start.', makeToggle(d.updates_auto_sync_harnesses, (v) => { d.updates_auto_sync_harnesses = v; })));
+      gUpd.appendChild(makeRow('Release Repository (`updates.repo`)', 'GitHub `owner/repo` slug checked for releases.', makeTextInput(d.updates_repo, 'GBMilady/kiroku', (v) => { d.updates_repo = v; })));
+
+      host.append(g1, renderLineageRegistry(d), renderWorkspaceRouting(d), gUpd);
+    } else if (state.settingsSection === 'paths') {
+      const gHermes = el('div', 'cfg-group');
+      gHermes.appendChild(makeGroupTitle('HERMES AGENT INGESTION (`[paths]`)'));
+      gHermes.appendChild(makeRow(
+        'Named Profiles Allowlist (`paths.hermes_profiles`)',
+        'Explicit allowlist of `~/.hermes/profiles/<name>/state.db` profiles to ingest.',
+        makeTagAutocomplete(d.paths_hermes_profiles || [], [], 'Add Hermes profile…', (next) => { d.paths_hermes_profiles = next; })
+      ));
+      gHermes.appendChild(makeRow(
+        'Session Sources (`paths.hermes_sources`)',
+        'Leave empty for local interactive defaults; `*` ingests all non-sleep sources.',
+        makeTagAutocomplete(d.paths_hermes_sources || [], STOCK_HERMES_SOURCES, 'Default interactive sources…', (next) => {
+          d.paths_hermes_sources = next.length ? next : null;
+        })
+      ));
+      gHermes.appendChild(makeRow(
+        'Default Hermes State DB (`paths.hermes_state_db`)',
+        'Override `~/.hermes/state.db` (set `/dev/null` to ingest named profiles only).',
+        makeTextInput(d.paths_hermes_state_db, '~/.hermes/state.db', (v) => { d.paths_hermes_state_db = v; }, { optional: true })
+      ));
+
+      const gSingle = el('div', 'cfg-group');
+      gSingle.appendChild(makeGroupTitle('HARNESS PATH OVERRIDES (`[paths]`)'));
+      [
+        ['T3 Code Userdata (`paths.t3_userdata_dir`)', 'Default `~/.t3/userdata`.', 'paths_t3_userdata_dir', '~/.t3/userdata'],
+        ['Claude Code Projects (`paths.claude_projects_dir`)', 'Default `~/.claude/projects`.', 'paths_claude_projects_dir', '~/.claude/projects'],
+        ['OpenCode SQLite DB (`paths.opencode_db_path`)', 'Override OpenCode `opencode.db` path.', 'paths_opencode_db_path', '~/.local/share/opencode/opencode.db'],
+        ['Grok CLI Sessions (`paths.grok_sessions_dir`)', 'Default `~/.grok/sessions`.', 'paths_grok_sessions_dir', '~/.grok/sessions'],
+        ['Codex CLI Sessions (`paths.codex_sessions_dir`)', 'Default `~/.codex/sessions`.', 'paths_codex_sessions_dir', '~/.codex/sessions'],
+        ['Cursor / Grok Build User Dir (`paths.cursor_dir`)', 'Directory containing `workspaceStorage/`.', 'paths_cursor_dir', '~/Library/Application Support/Cursor/User'],
+      ].forEach(([label, desc, field, ph]) => {
+        gSingle.appendChild(makeRow(label, desc, makeTextInput(d[field], ph, (v) => { d[field] = v; }, { optional: true })));
+      });
+
+      const gMulti = el('div', 'cfg-group');
+      gMulti.appendChild(makeGroupTitle('MULTI-DIRECTORY TRANSCRIPT ROOTS (`[paths]`)'));
+      [
+        ['Antigravity Roots (`paths.antigravity_dirs`)', 'paths_antigravity_dirs', '~/.gemini/antigravity'],
+        ['Pi / Oh My Pi Dirs (`paths.pi_omp_dirs`)', 'paths_pi_omp_dirs', '~/.omp/agent/sessions'],
+        ['Extra Transcript Exports (`paths.extra_transcript_dirs`)', 'paths_extra_transcript_dirs', '~/exports/chats'],
+      ].forEach(([label, field, ph]) => {
+        const sub = el('div', 'cfg-sub-block');
+        sub.appendChild(appendKeyedLabel(el('span', 'cfg-label'), label));
+        sub.appendChild(makePathListEditor(d[field], { placeholder: ph, emptyText: 'Using auto-detected defaults.' }, (next) => { d[field] = next; }));
+        gMulti.appendChild(sub);
+      });
+      host.append(gHermes, gSingle, gMulti);
     } else if (state.settingsSection === 'watcher') {
       const g1 = el('div', 'cfg-group');
-      g1.appendChild(makeGroupTitle('BACKGROUND TRANSCRIPT WATCHER'));
+      g1.appendChild(makeGroupTitle('BACKGROUND TRANSCRIPT WATCHER (`[watcher]`)'));
       g1.appendChild(makeRow('Watcher Enabled', 'Incrementally indexes active harness transcripts inside the shared daemon.', makeToggle(d.watcher_enabled, (v) => { d.watcher_enabled = v; })));
       g1.appendChild(makeRow(
         'Poll Interval',
@@ -3820,7 +4209,36 @@
       g1.appendChild(makeRow('Embed New Turns Automatically', 'Computes local ONNX vectors for new raw turns off the request path.', makeToggle(d.watcher_embed_new_turns, (v) => { d.watcher_embed_new_turns = v; })));
 
       const g2 = el('div', 'cfg-group');
-      g2.appendChild(el('div', 'cfg-group-title', 'EMBEDDER & VECTOR CACHE'));
+      const g2Head = makeGroupTitle('EMBEDDER & MODEL CATALOG (`[embedder]`)');
+      g2Head.classList.add('with-action');
+      const btnAdv = el('button', 'mini-btn', state.embedderAdvOpen ? 'HIDE TUNING' : 'ADVANCED TUNING');
+      btnAdv.type = 'button';
+      btnAdv.addEventListener('click', () => { state.embedderAdvOpen = !state.embedderAdvOpen; renderSettingsPanel(); });
+      g2Head.appendChild(btnAdv);
+      g2.appendChild(g2Head);
+      renderEmbedderSection(d, g2);
+
+      if ((d.embedder_backend || '').toLowerCase() === 'http') {
+        g2.appendChild(makeRow(
+          'HTTP Embeddings URL (`embedder.http_url`)',
+          d.embedder_http_api_key_set ? 'API key configured (redacted; never shown in UI).' : 'OpenAI-compatible `/v1/embeddings` endpoint.',
+          makeTextInput(d.embedder_http_url, 'http://127.0.0.1:11434/v1/embeddings', (v) => { d.embedder_http_url = v; }, { optional: true })
+        ));
+      }
+
+      if (state.embedderAdvOpen) {
+        g2.appendChild(makeRow('Output Dimensions / MRL (`embedder.dims`)', 'Optional Matryoshka override (e.g. `256` or `768` for Arctic v2).', makeOptNumInput(d.embedder_dims, { placeholder: 'model default', min: 64, max: 4096, unit: 'D' }, (v) => { d.embedder_dims = v; })));
+        g2.appendChild(makeRow('Cosine Similarity Floor (`embedder.min_similarity`)', 'Minimum cosine score (`0.0–1.0`); empty uses model default.', makeOptNumInput(d.embedder_min_similarity, { placeholder: 'auto', min: 0, max: 1, isFloat: true }, (v) => { d.embedder_min_similarity = v; })));
+        g2.appendChild(makeRow('Chunk Window (`embedder.chunk_chars`)', 'Max characters per embedded chunk (default `1500`; lower for CJK).', makeOptNumInput(d.embedder_chunk_chars, { placeholder: '1500', min: 200, max: 8192, unit: 'ch' }, (v) => { d.embedder_chunk_chars = v; })));
+        g2.appendChild(makeRow('Chunk Overlap (`embedder.chunk_overlap_chars`)', 'Overlap between adjacent chunks (default 15% of window).', makeOptNumInput(d.embedder_chunk_overlap_chars, { placeholder: '15%', min: 0, max: 2048, unit: 'ch' }, (v) => { d.embedder_chunk_overlap_chars = v; })));
+        g2.appendChild(makeRow('Query Prefix (`embedder.query_prefix`)', 'Optional retrieval instruction prepended to search queries.', makeTextInput(d.embedder_query_prefix, 'model default', (v) => { d.embedder_query_prefix = v; }, { optional: true })));
+        g2.appendChild(makeRow('Document Prefix (`embedder.doc_prefix`)', 'Optional prefix prepended to indexed chunks (e.g. `search_document: `).', makeTextInput(d.embedder_doc_prefix, 'none', (v) => { d.embedder_doc_prefix = v; }, { optional: true })));
+        g2.appendChild(makeRow('Pinned ONNX SHA-256 (`embedder.model_sha256`)', 'Optional hex checksum lock for custom local ONNX models.', makeTextInput(d.embedder_model_sha256, 'built-in catalog pin', (v) => { d.embedder_model_sha256 = v; }, { optional: true })));
+        g2.appendChild(makeRow('Pinned ORT SHA-256 (`embedder.ort_sha256`)', 'Optional hex checksum lock for `libonnxruntime`.', makeTextInput(d.embedder_ort_sha256, 'built-in pin', (v) => { d.embedder_ort_sha256 = v; }, { optional: true })));
+      }
+
+      const gSearch = el('div', 'cfg-group');
+      gSearch.appendChild(makeGroupTitle('SEARCH RANKING & VECTOR CACHE (`[search]`)'));
       const selQ = makeSelect(
         [
           { value: 'auto', label: 'AUTO', sub: 'int8 > 50k' },
@@ -3830,41 +4248,76 @@
         d.vector_cache_quant,
         (nextVal) => { d.vector_cache_quant = nextVal; renderSettingsDiff(); }
       );
-      g2.appendChild(makeRow('In-RAM Vector Cache Quantization', '`auto` switches to 4×-compact int8 above 50,000 chunks.', selQ));
-      renderEmbedderSection(d, g2);
-      g2.appendChild(makeRow('Cross-Encoder Reranker (`[reranker]`)', d.reranker_url || 'No HTTP reranker URL configured', makeToggle(d.reranker_enabled, (v) => { d.reranker_enabled = v; })));
-      host.append(g1, g2);
+      gSearch.appendChild(makeRow('In-RAM Vector Cache Quantization (`search.vector_cache_quant`)', '`auto` switches to 4×-compact int8 above 50,000 chunks.', selQ));
+      gSearch.appendChild(makeRow('Recency Boost Weight (`search.recency_weight`)', '`0.00` disables decay. Pinned & self_model episodes are always exempt.', makeFloatStepper(d.recency_weight, { min: 0, max: 1, step: 0.05 }, (v) => { d.recency_weight = v; })));
+      gSearch.appendChild(makeRow('Recency Half-Life (`search.recency_half_life_days`)', 'Days for recency boost to halve when weight > 0.', makeStepper(Math.round(d.recency_half_life_days || 45), { min: 1, max: 365, step: 5, unit: 'd' }, (v) => { d.recency_half_life_days = v; })));
+
+      const gRerank = el('div', 'cfg-group');
+      gRerank.appendChild(makeGroupTitle('CROSS-ENCODER RERANKER (`[reranker]`)'));
+      gRerank.appendChild(makeRow('Reranker Enabled (`reranker.enabled`)', d.reranker_api_key_set ? 'API key configured (redacted).' : 'Re-scores top RRF candidates via `/v1/rerank`; falls back safely on timeout.', makeToggle(d.reranker_enabled, (v) => { d.reranker_enabled = v; })));
+      gRerank.appendChild(makeRow('Reranker Endpoint URL (`reranker.url`)', 'Local llama-server `--reranking`, TEI, Infinity, or Jina URL.', makeTextInput(d.reranker_url, 'http://127.0.0.1:8080/v1/rerank', (v) => { d.reranker_url = v; }, { optional: true })));
+      gRerank.appendChild(makeRow('Reranker Model (`reranker.model`)', 'Optional model identifier passed in the request payload.', makeTextInput(d.reranker_model, 'bge-reranker-v2-m3', (v) => { d.reranker_model = v; }, { optional: true })));
+      gRerank.appendChild(makeRow('RRF Candidates (`reranker.candidates`)', 'How many top RRF results to rerank (default `50`).', makeStepper(d.reranker_candidates || 50, { min: 5, max: 200, step: 5 }, (v) => { d.reranker_candidates = v; })));
+      gRerank.appendChild(makeRow('Max Document Chars (`reranker.max_doc_chars`)', 'Per-document character cap sent to reranker (default `1500`).', makeStepper(d.reranker_max_doc_chars || 1500, { min: 256, max: 8192, step: 128, unit: 'ch' }, (v) => { d.reranker_max_doc_chars = v; })));
+      gRerank.appendChild(makeRow('Timeout (`reranker.timeout_secs`)', 'Whole-request timeout before falling back to RRF order.', makeStepper(d.reranker_timeout_secs || 20, { min: 2, max: 120, step: 2, unit: 's' }, (v) => { d.reranker_timeout_secs = v; })));
+
+      host.append(g1, g2, gSearch, gRerank);
     } else if (state.settingsSection === 'backup') {
       const g1 = el('div', 'cfg-group');
-      g1.appendChild(makeGroupTitle('3-2-1 WAL-SAFE BACKUPS & EXTERNAL DRIVES'));
+      g1.appendChild(makeGroupTitle('3-2-1 WAL-SAFE BACKUPS (`[backup]`)'));
       g1.appendChild(makeRow('Scheduled Backups Enabled', 'Native in-daemon backup scheduler (zero cron/launchd glue).', makeToggle(d.backup_enabled, (v) => { d.backup_enabled = v; })));
-      g1.appendChild(makeRow(
-        'Backup Interval',
-        'How often to snapshot chronicle.db safely.',
-        makeStepper(d.backup_interval_hours, { min: 1, max: 168, step: 1, unit: 'h' }, (v) => { d.backup_interval_hours = v; })
-      ));
-      g1.appendChild(makeRow('Include Slim DB Snapshot', 'Writes compact chronicle-slim.db.gz without raw transcripts/vectors.', makeToggle(d.backup_include_slim, (v) => { d.backup_include_slim = v; })));
-      g1.appendChild(makeRow('Mirror Raw Transcript Replays', 'Mirrors raw conversation replays alongside DB snapshots.', makeToggle(d.backup_include_transcripts, (v) => { d.backup_include_transcripts = v; })));
+      g1.appendChild(makeRow('Backup Interval (`backup.interval_hours`)', 'How often to snapshot chronicle.db safely.', makeStepper(d.backup_interval_hours, { min: 1, max: 168, step: 1, unit: 'h' }, (v) => { d.backup_interval_hours = v; })));
+      g1.appendChild(makeRow('Daily Retention (`backup.keep_daily`)', 'Daily snapshots retained per destination.', makeStepper(d.backup_keep_daily || 14, { min: 1, max: 365, step: 1, unit: 'd' }, (v) => { d.backup_keep_daily = v; })));
+      g1.appendChild(makeRow('Weekly Retention (`backup.keep_weekly`)', 'Weekly snapshots retained per destination.', makeStepper(d.backup_keep_weekly || 4, { min: 0, max: 52, step: 1, unit: 'w' }, (v) => { d.backup_keep_weekly = v; })));
+      g1.appendChild(makeRow('Include Slim DB Snapshot (`backup.include_slim`)', 'Writes compact `chronicle-slim.db.gz` without raw transcripts/vectors.', makeToggle(d.backup_include_slim, (v) => { d.backup_include_slim = v; })));
+      g1.appendChild(makeRow('Mirror Raw Transcript Replays (`backup.include_transcripts`)', 'Mirrors raw conversation replays alongside DB snapshots.', makeToggle(d.backup_include_transcripts, (v) => { d.backup_include_transcripts = v; })));
 
+      const mountByPath = new Map((d.backup_dests || []).map((bd) => [bd.path, bd.mounted]));
       const g2 = el('div', 'cfg-group');
-      g2.appendChild(el('div', 'cfg-group-title', 'DESTINATION TARGETS & OFFSITE GIT VAULT'));
-      d.backup_dests.forEach((bd) => {
-        const row = el('div', 'drive-row');
-        row.append(appendBreakable(el('span'), bd.path), el('span', bd.mounted ? 'wired-pill' : 'pin-pill', bd.mounted ? 'MOUNTED ✓' : 'OFFLINE'));
-        g2.appendChild(row);
-      });
-      if (d.backup_vault_dir) {
-        const vrow = el('div', 'drive-row');
-        vrow.append(appendBreakable(el('span'), `Git vault: ${d.backup_vault_dir}`), el('span', 'link-pill', d.backup_vault_push ? 'AUTO-PUSH ON' : 'LOCAL ONLY'));
-        g2.appendChild(vrow);
-      }
-      host.append(g1, g2);
+      g2.appendChild(makeGroupTitle('DESTINATION TARGETS (`backup.dest` / `backup.transcript_dest`)'));
+      const subDest = el('div', 'cfg-sub-block');
+      subDest.appendChild(appendKeyedLabel(el('span', 'cfg-label'), 'Database Snapshot Destinations (`backup.dest`)'));
+      subDest.appendChild(makePathListEditor(
+        d.backup_dests_configured || [],
+        {
+          placeholder: '/Volumes/ExternalDrive/kiroku-backups',
+          emptyText: 'Empty uses default `<data_dir>/backups`.',
+          statusFor: (p) => (mountByPath.has(p) ? { label: mountByPath.get(p) ? 'MOUNTED ✓' : 'OFFLINE', cls: mountByPath.get(p) ? 'wired-pill' : 'pin-pill' } : null),
+        },
+        (next) => { d.backup_dests_configured = next; }
+      ));
+      const subTx = el('div', 'cfg-sub-block');
+      subTx.appendChild(appendKeyedLabel(el('span', 'cfg-label'), 'Separate Transcript Replay Destinations (`backup.transcript_dest`)'));
+      subTx.appendChild(makePathListEditor(
+        d.backup_transcript_dests || [],
+        { placeholder: '/Volumes/Archive/kiroku-replays', emptyText: 'Empty mirrors replays into `backup.dest`.' },
+        (next) => { d.backup_transcript_dests = next; }
+      ));
+      g2.append(subDest, subTx);
+
+      const gVault = el('div', 'cfg-group');
+      gVault.appendChild(makeGroupTitle('OFFSITE GIT VAULT (`backup.vault_*`)'));
+      gVault.appendChild(makeRow('Git Vault Directory (`backup.vault_dir`)', 'Private Git repo receiving markdown exports + slim DB.', makeTextInput(d.backup_vault_dir, '~/Kiroku/data/vault', (v) => { d.backup_vault_dir = v; }, { optional: true })));
+      gVault.appendChild(makeRow('Auto-Push Vault Commits (`backup.vault_push`)', 'Pushes to the configured Git remote after each snapshot commit.', makeToggle(d.backup_vault_push, (v) => { d.backup_vault_push = v; })));
+      gVault.appendChild(makeRow('Include Redacted Replays in Vault (`backup.vault_replays`)', 'Mirrors secret-redacted transcripts into the Git vault.', makeToggle(d.backup_vault_replays, (v) => { d.backup_vault_replays = v; })));
+      host.append(g1, g2, gVault);
     } else if (state.settingsSection === 'security') {
       const g1 = el('div', 'cfg-group');
-      g1.appendChild(makeGroupTitle('CRYPTOGRAPHIC INTEGRITY & TRANSPORT'));
-      g1.appendChild(makeRow('HMAC-SHA256 Keyed Chain (`integrity.key_file`)', 'Secret key material is never exposed to the UI.', el('span', d.integrity_hmac_configured ? 'wired-pill' : 'tag-chip', d.integrity_hmac_configured ? 'CONFIGURED' : 'UNKEYED SHA-256')));
-      g1.appendChild(makeRow('Streamable HTTP MCP Listener (`[http]`)', `Bind: ${d.http_bind}`, makeToggle(d.http_enabled, (v) => { d.http_enabled = v; })));
-      host.append(g1);
+      g1.appendChild(makeGroupTitle('CRYPTOGRAPHIC INTEGRITY (`[integrity]`)'));
+      g1.appendChild(makeRow('HMAC-SHA256 Status', 'Secret key material is never read or exposed to the UI.', el('span', d.integrity_hmac_configured ? 'wired-pill' : 'tag-chip', d.integrity_hmac_configured ? 'HMAC-SHA256 ACTIVE' : 'UNKEYED SHA-256')));
+      g1.appendChild(makeRow('External HMAC Key File (`integrity.key_file`)', 'Store outside `<data_dir>` (e.g. `~/.config/kiroku/hmac.key`).', makeTextInput(d.integrity_key_file, 'unset (unkeyed SHA-256)', (v) => { d.integrity_key_file = v; }, { optional: true })));
+
+      const g2 = el('div', 'cfg-group');
+      g2.appendChild(makeGroupTitle('STREAMABLE HTTP MCP LISTENER (`[http]`)'));
+      g2.appendChild(makeRow('Enable HTTP Listener (`http.enabled`)', 'Opt-in Streamable HTTP transport for Tailscale/remote & Windows shared daemon.', makeToggle(d.http_enabled, (v) => { d.http_enabled = v; })));
+      g2.appendChild(makeRow('Bind Address (`http.bind`)', 'Use `127.0.0.1:47717` for localhost or your Tailscale IP.', makeTextInput(d.http_bind, '127.0.0.1:47717', (v) => { d.http_bind = v; })));
+      g2.appendChild(makeRow('Bearer Token File Override (`http.token_file`)', 'Empty auto-generates `0600` `<data_dir>/.http_token`.', makeTextInput(d.http_token_file, '<data_dir>/.http_token', (v) => { d.http_token_file = v; }, { optional: true })));
+      g2.appendChild(makeRow(
+        'Allowed Browser Origins (`http.allowed_origins`)',
+        'Empty rejects all browser `Origin` headers (CSRF / DNS-rebinding protection).',
+        makeTagAutocomplete(d.http_allowed_origins || [], [], 'Add allowed Origin URL…', (next) => { d.http_allowed_origins = next; })
+      ));
+      host.append(g1, g2);
     }
   }
 
@@ -3893,6 +4346,19 @@
     return map;
   }
 
+  const tomlKey = (k) => (/^[A-Za-z0-9_-]+$/.test(k) ? k : JSON.stringify(k));
+
+  function pushMapDiffs(fields, table, beforePairs, afterPairs) {
+    const before = new Map(beforePairs || []);
+    const after = new Map(afterPairs || []);
+    const keys = [...new Set([...before.keys(), ...after.keys()])].sort();
+    keys.forEach((k) => {
+      const a = before.has(k) ? before.get(k) : null;
+      const b = after.has(k) ? after.get(k) : null;
+      if (a !== b) fields.push([`[${table}] ${tomlKey(k)}`, a, b]);
+    });
+  }
+
   function computeConfigDiffs() {
     const orig = state.configOriginal, d = state.configDraft;
     if (!orig || !d) return [];
@@ -3900,22 +4366,66 @@
       ['[defaults] agent_id', orig.default_agent_id, d.default_agent_id],
       ['[defaults] timezone', orig.timezone, d.timezone],
       ['[boot] brief_budget_bytes', orig.boot_brief_budget_bytes, d.boot_brief_budget_bytes],
+      ['[user] aliases', orig.user_aliases || [], d.user_aliases || []],
       ['[watcher] enabled', orig.watcher_enabled, d.watcher_enabled],
       ['[watcher] interval_secs', orig.watcher_interval_secs, d.watcher_interval_secs],
       ['[watcher] embed_new_turns', orig.watcher_embed_new_turns, d.watcher_embed_new_turns],
       ['[embedder] backend', orig.embedder_backend, d.embedder_backend],
       ['[embedder] model', orig.embedder_model, d.embedder_model],
+      ['[embedder] http_url', orig.embedder_http_url || null, d.embedder_http_url || null],
+      ['[embedder] dims', orig.embedder_dims ?? null, d.embedder_dims ?? null],
+      ['[embedder] min_similarity', orig.embedder_min_similarity ?? null, d.embedder_min_similarity ?? null],
+      ['[embedder] chunk_chars', orig.embedder_chunk_chars ?? null, d.embedder_chunk_chars ?? null],
+      ['[embedder] chunk_overlap_chars', orig.embedder_chunk_overlap_chars ?? null, d.embedder_chunk_overlap_chars ?? null],
+      ['[embedder] query_prefix', orig.embedder_query_prefix || null, d.embedder_query_prefix || null],
+      ['[embedder] doc_prefix', orig.embedder_doc_prefix || null, d.embedder_doc_prefix || null],
+      ['[embedder] model_sha256', orig.embedder_model_sha256 || null, d.embedder_model_sha256 || null],
+      ['[embedder] ort_sha256', orig.embedder_ort_sha256 || null, d.embedder_ort_sha256 || null],
       ['[search] vector_cache_quant', orig.vector_cache_quant, d.vector_cache_quant],
+      ['[search] recency_weight', orig.recency_weight, d.recency_weight],
+      ['[search] recency_half_life_days', orig.recency_half_life_days, d.recency_half_life_days],
       ['[reranker] enabled', orig.reranker_enabled, d.reranker_enabled],
+      ['[reranker] url', orig.reranker_url || null, d.reranker_url || null],
+      ['[reranker] model', orig.reranker_model || null, d.reranker_model || null],
+      ['[reranker] candidates', orig.reranker_candidates, d.reranker_candidates],
+      ['[reranker] max_doc_chars', orig.reranker_max_doc_chars, d.reranker_max_doc_chars],
+      ['[reranker] timeout_secs', orig.reranker_timeout_secs, d.reranker_timeout_secs],
       ['[sleep] enabled', orig.sleep_enabled, d.sleep_enabled],
       ['[sleep] interval_hours', orig.sleep_interval_hours, d.sleep_interval_hours],
       ['[sleep] idle_mins', orig.sleep_idle_mins, d.sleep_idle_mins],
       ['[sleep] timeout_secs', orig.sleep_timeout_secs, d.sleep_timeout_secs],
       ['[backup] enabled', orig.backup_enabled, d.backup_enabled],
       ['[backup] interval_hours', orig.backup_interval_hours, d.backup_interval_hours],
+      ['[backup] keep_daily', orig.backup_keep_daily, d.backup_keep_daily],
+      ['[backup] keep_weekly', orig.backup_keep_weekly, d.backup_keep_weekly],
       ['[backup] include_slim', orig.backup_include_slim, d.backup_include_slim],
       ['[backup] include_transcripts', orig.backup_include_transcripts, d.backup_include_transcripts],
+      ['[backup] dest', orig.backup_dests_configured || [], d.backup_dests_configured || []],
+      ['[backup] transcript_dest', orig.backup_transcript_dests || [], d.backup_transcript_dests || []],
+      ['[backup] vault_dir', orig.backup_vault_dir || null, d.backup_vault_dir || null],
+      ['[backup] vault_push', orig.backup_vault_push, d.backup_vault_push],
+      ['[backup] vault_replays', orig.backup_vault_replays, d.backup_vault_replays],
+      ['[paths] hermes_profiles', orig.paths_hermes_profiles || [], d.paths_hermes_profiles || []],
+      ['[paths] hermes_sources', orig.paths_hermes_sources ?? null, d.paths_hermes_sources ?? null],
+      ['[paths] hermes_state_db', orig.paths_hermes_state_db || null, d.paths_hermes_state_db || null],
+      ['[paths] t3_userdata_dir', orig.paths_t3_userdata_dir || null, d.paths_t3_userdata_dir || null],
+      ['[paths] claude_projects_dir', orig.paths_claude_projects_dir || null, d.paths_claude_projects_dir || null],
+      ['[paths] opencode_db_path', orig.paths_opencode_db_path || null, d.paths_opencode_db_path || null],
+      ['[paths] grok_sessions_dir', orig.paths_grok_sessions_dir || null, d.paths_grok_sessions_dir || null],
+      ['[paths] codex_sessions_dir', orig.paths_codex_sessions_dir || null, d.paths_codex_sessions_dir || null],
+      ['[paths] cursor_dir', orig.paths_cursor_dir || null, d.paths_cursor_dir || null],
+      ['[paths] antigravity_dirs', orig.paths_antigravity_dirs || [], d.paths_antigravity_dirs || []],
+      ['[paths] pi_omp_dirs', orig.paths_pi_omp_dirs || [], d.paths_pi_omp_dirs || []],
+      ['[paths] extra_transcript_dirs', orig.paths_extra_transcript_dirs || [], d.paths_extra_transcript_dirs || []],
+      ['[updates] check_enabled', orig.updates_check_enabled, d.updates_check_enabled],
+      ['[updates] check_interval_hours', orig.updates_check_interval_hours, d.updates_check_interval_hours],
+      ['[updates] repo', orig.updates_repo, d.updates_repo],
+      ['[updates] auto_sync_harnesses', orig.updates_auto_sync_harnesses, d.updates_auto_sync_harnesses],
+      ['[integrity] key_file', orig.integrity_key_file || null, d.integrity_key_file || null],
       ['[http] enabled', orig.http_enabled, d.http_enabled],
+      ['[http] bind', orig.http_bind, d.http_bind],
+      ['[http] token_file', orig.http_token_file || null, d.http_token_file || null],
+      ['[http] allowed_origins', orig.http_allowed_origins || [], d.http_allowed_origins || []],
       ['[rigor] mode', orig.rigor_mode, d.rigor_mode],
       ['[rigor] fact_scope', orig.rigor_fact_scope, d.rigor_fact_scope],
       ['[rigor] categories', orig.rigor_categories || [], d.rigor_categories || []],
@@ -3929,6 +4439,9 @@
       ['[rigor] eureka_wake_sleep', orig.rigor_eureka_wake_sleep, d.rigor_eureka_wake_sleep],
       ['[rigor] entropy_min_samples', orig.rigor_entropy_min_samples, d.rigor_entropy_min_samples],
     ];
+    pushMapDiffs(fields, 'aliases', orig.aliases, d.aliases);
+    pushMapDiffs(fields, 'avatars', orig.avatars, d.avatars);
+    pushMapDiffs(fields, 'workspace_aliases', orig.workspace_aliases, d.workspace_aliases);
     const before = sleepAgentsById(orig.sleep_agents), after = sleepAgentsById(d.sleep_agents);
     after.forEach((sa, key) => {
       const oa = before.get(key);

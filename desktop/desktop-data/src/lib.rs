@@ -404,13 +404,25 @@ pub struct RedactedConfigSnapshot {
     pub user_aliases: Vec<String>,
     pub aliases: Vec<(String, String)>,
     pub workspace_aliases: Vec<(String, String)>,
+    pub avatars: Vec<(String, String)>,
     pub watcher_enabled: bool,
     pub watcher_interval_secs: i64,
     pub watcher_embed_new_turns: bool,
     pub embedder_backend: String,
     pub embedder_model: String,
+    pub embedder_http_url: Option<String>,
+    pub embedder_http_api_key_set: bool,
+    pub embedder_dims: Option<i64>,
+    pub embedder_min_similarity: Option<f64>,
+    pub embedder_chunk_chars: Option<i64>,
+    pub embedder_chunk_overlap_chars: Option<i64>,
+    pub embedder_query_prefix: Option<String>,
+    pub embedder_doc_prefix: Option<String>,
+    pub embedder_model_sha256: Option<String>,
+    pub embedder_ort_sha256: Option<String>,
     pub vector_cache_quant: String,
     pub recency_weight: f64,
+    pub recency_half_life_days: f64,
     pub boot_brief_budget_bytes: i64,
     pub sleep_enabled: bool,
     pub sleep_interval_hours: i64,
@@ -424,13 +436,40 @@ pub struct RedactedConfigSnapshot {
     pub backup_include_slim: bool,
     pub backup_include_transcripts: bool,
     pub backup_dests: Vec<BackupDestPreview>,
+    pub backup_dests_configured: Vec<String>,
+    pub backup_transcript_dests: Vec<String>,
     pub backup_vault_dir: Option<String>,
     pub backup_vault_push: bool,
+    pub backup_vault_replays: bool,
+    pub paths_antigravity_dirs: Vec<String>,
+    pub paths_t3_userdata_dir: Option<String>,
+    pub paths_claude_projects_dir: Option<String>,
+    pub paths_opencode_db_path: Option<String>,
+    pub paths_hermes_state_db: Option<String>,
+    pub paths_hermes_sources: Option<Vec<String>>,
+    pub paths_hermes_profiles: Vec<String>,
+    pub paths_grok_sessions_dir: Option<String>,
+    pub paths_codex_sessions_dir: Option<String>,
+    pub paths_cursor_dir: Option<String>,
+    pub paths_pi_omp_dirs: Vec<String>,
+    pub paths_extra_transcript_dirs: Vec<String>,
+    pub updates_check_enabled: bool,
+    pub updates_check_interval_hours: i64,
+    pub updates_repo: String,
+    pub updates_auto_sync_harnesses: bool,
     pub http_enabled: bool,
     pub http_bind: String,
+    pub http_token_file: Option<String>,
+    pub http_allowed_origins: Vec<String>,
     pub integrity_hmac_configured: bool,
+    pub integrity_key_file: Option<String>,
     pub reranker_enabled: bool,
     pub reranker_url: Option<String>,
+    pub reranker_model: Option<String>,
+    pub reranker_api_key_set: bool,
+    pub reranker_candidates: i64,
+    pub reranker_max_doc_chars: i64,
+    pub reranker_timeout_secs: i64,
     pub rigor_mode: String,
     pub rigor_categories: Vec<String>,
     pub rigor_projects: Vec<String>,
@@ -1838,6 +1877,42 @@ impl DesktopStore {
             .unwrap_or_default();
         workspace_aliases.sort_by(|a, b| a.0.cmp(&b.0));
 
+        let mut avatars: Vec<(String, String)> = get_tbl("avatars")
+            .map(|t| {
+                t.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        avatars.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let get_opt_str = |sec: &str, key: &str| -> Option<String> {
+            get_tbl(sec)
+                .and_then(|t| t.get(key))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        };
+        let get_opt_i64 = |sec: &str, key: &str| -> Option<i64> {
+            get_tbl(sec)
+                .and_then(|t| t.get(key))
+                .and_then(|v| v.as_integer())
+        };
+        let get_opt_f64 = |sec: &str, key: &str| -> Option<f64> {
+            get_tbl(sec)
+                .and_then(|t| t.get(key))
+                .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)))
+        };
+        let get_opt_str_vec = |sec: &str, key: &str| -> Option<Vec<String>> {
+            get_tbl(sec)
+                .and_then(|t| t.get(key))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+        };
+
         let sleep_agents: Vec<SleepAgentPreview> = get_tbl("sleep")
             .and_then(|t| t.get("agents"))
             .and_then(|v| v.as_array())
@@ -1898,6 +1973,7 @@ impl DesktopStore {
         let home = user_home_dir();
 
         let raw_dests = get_str_vec("backup", "dest");
+        let backup_dests_configured = raw_dests.clone();
         let backup_dests = if raw_dests.is_empty() {
             let def_p = data_dir.join("backups");
             vec![BackupDestPreview {
@@ -1915,11 +1991,17 @@ impl DesktopStore {
                 .collect()
         };
 
-        let integrity_hmac_configured = get_tbl("integrity")
-            .and_then(|t| t.get("key_file"))
-            .and_then(|v| v.as_str())
+        let integrity_key_file = get_opt_str("integrity", "key_file")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let integrity_hmac_configured =
+            integrity_key_file.is_some() || std::env::var("KIROKU_INTEGRITY_KEY").is_ok();
+        let embedder_http_api_key_set = get_opt_str("embedder", "http_api_key")
             .is_some_and(|s| !s.trim().is_empty())
-            || std::env::var("KIROKU_INTEGRITY_KEY").is_ok();
+            || std::env::var("KIROKU_EMBED_HTTP_KEY").is_ok();
+        let reranker_api_key_set = get_opt_str("reranker", "api_key")
+            .is_some_and(|s| !s.trim().is_empty())
+            || std::env::var("KIROKU_RERANK_HTTP_KEY").is_ok();
 
         let raw_rigor_cats = get_str_vec("rigor", "categories");
         let rigor_categories = if raw_rigor_cats.is_empty() {
@@ -1937,13 +2019,26 @@ impl DesktopStore {
             user_aliases: get_str_vec("user", "aliases"),
             aliases,
             workspace_aliases,
+            avatars,
             watcher_enabled: get_bool("watcher", "enabled", true),
             watcher_interval_secs: get_i64("watcher", "interval_secs", 120),
             watcher_embed_new_turns: get_bool("watcher", "embed_new_turns", true),
             embedder_backend: get_str("embedder", "backend", "onnx"),
             embedder_model: get_str("embedder", "model", "BAAI/bge-base-en-v1.5"),
+            embedder_http_url: get_opt_str("embedder", "http_url")
+                .map(|u| sanitize_url_credentials(&u)),
+            embedder_http_api_key_set,
+            embedder_dims: get_opt_i64("embedder", "dims"),
+            embedder_min_similarity: get_opt_f64("embedder", "min_similarity"),
+            embedder_chunk_chars: get_opt_i64("embedder", "chunk_chars"),
+            embedder_chunk_overlap_chars: get_opt_i64("embedder", "chunk_overlap_chars"),
+            embedder_query_prefix: get_opt_str("embedder", "query_prefix"),
+            embedder_doc_prefix: get_opt_str("embedder", "doc_prefix"),
+            embedder_model_sha256: get_opt_str("embedder", "model_sha256"),
+            embedder_ort_sha256: get_opt_str("embedder", "ort_sha256"),
             vector_cache_quant: get_str("search", "vector_cache_quant", "auto"),
             recency_weight: get_f64("search", "recency_weight", 0.0),
+            recency_half_life_days: get_f64("search", "recency_half_life_days", 45.0),
             boot_brief_budget_bytes: get_i64("boot", "brief_budget_bytes", 8192),
             sleep_enabled: get_bool("sleep", "enabled", false),
             sleep_interval_hours: get_i64("sleep", "interval_hours", 12),
@@ -1957,19 +2052,40 @@ impl DesktopStore {
             backup_include_slim: get_bool("backup", "include_slim", false),
             backup_include_transcripts: get_bool("backup", "include_transcripts", false),
             backup_dests,
-            backup_vault_dir: get_tbl("backup")
-                .and_then(|t| t.get("vault_dir"))
-                .and_then(|v| v.as_str())
-                .map(str::to_string),
+            backup_dests_configured,
+            backup_transcript_dests: get_str_vec("backup", "transcript_dest"),
+            backup_vault_dir: get_opt_str("backup", "vault_dir"),
             backup_vault_push: get_bool("backup", "vault_push", true),
+            backup_vault_replays: get_bool("backup", "vault_replays", true),
+            paths_antigravity_dirs: get_str_vec("paths", "antigravity_dirs"),
+            paths_t3_userdata_dir: get_opt_str("paths", "t3_userdata_dir"),
+            paths_claude_projects_dir: get_opt_str("paths", "claude_projects_dir"),
+            paths_opencode_db_path: get_opt_str("paths", "opencode_db_path"),
+            paths_hermes_state_db: get_opt_str("paths", "hermes_state_db"),
+            paths_hermes_sources: get_opt_str_vec("paths", "hermes_sources"),
+            paths_hermes_profiles: get_str_vec("paths", "hermes_profiles"),
+            paths_grok_sessions_dir: get_opt_str("paths", "grok_sessions_dir"),
+            paths_codex_sessions_dir: get_opt_str("paths", "codex_sessions_dir"),
+            paths_cursor_dir: get_opt_str("paths", "cursor_dir"),
+            paths_pi_omp_dirs: get_str_vec("paths", "pi_omp_dirs"),
+            paths_extra_transcript_dirs: get_str_vec("paths", "extra_transcript_dirs"),
+            updates_check_enabled: get_bool("updates", "check_enabled", true),
+            updates_check_interval_hours: get_i64("updates", "check_interval_hours", 24),
+            updates_repo: get_str("updates", "repo", "GBMilady/kiroku"),
+            updates_auto_sync_harnesses: get_bool("updates", "auto_sync_harnesses", true),
             http_enabled: get_bool("http", "enabled", false),
             http_bind: get_str("http", "bind", "127.0.0.1:47717"),
+            http_token_file: get_opt_str("http", "token_file"),
+            http_allowed_origins: get_str_vec("http", "allowed_origins"),
             integrity_hmac_configured,
+            integrity_key_file,
             reranker_enabled: get_bool("reranker", "enabled", false),
-            reranker_url: get_tbl("reranker")
-                .and_then(|t| t.get("url"))
-                .and_then(|v| v.as_str())
-                .map(sanitize_url_credentials),
+            reranker_url: get_opt_str("reranker", "url").map(|u| sanitize_url_credentials(&u)),
+            reranker_model: get_opt_str("reranker", "model"),
+            reranker_api_key_set,
+            reranker_candidates: get_i64("reranker", "candidates", 50),
+            reranker_max_doc_chars: get_i64("reranker", "max_doc_chars", 1500),
+            reranker_timeout_secs: get_i64("reranker", "timeout_secs", 20),
             rigor_mode: get_str("rigor", "mode", "off"),
             rigor_categories,
             rigor_projects: get_str_vec("rigor", "projects"),
@@ -4823,6 +4939,130 @@ harness = "agy"
             .download_embedder_model("balanced; rm -rf /")
             .unwrap_err();
         assert!(err.to_string().contains("Unsupported embedder preset"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_config_redacted_reads_full_file_config_and_redacts_secrets() {
+        let dir = temp_dir("full_cfg");
+        let db = dir.join("chronicle.db");
+        init_base_v3(&db);
+        std::fs::write(
+            dir.join("config.toml"),
+            r#"
+[defaults]
+agent_id = "neon"
+timezone = "America/New_York"
+
+[user]
+aliases = ["user", "senpai"]
+
+[aliases]
+neon-chan = "neon"
+"deepseek/v4" = "leona"
+
+[workspace_aliases]
+"Kiroku:opus" = "opus"
+
+[avatars]
+neon = "~/avatars/neon.png"
+
+[embedder]
+backend = "http"
+model = "bge-m3"
+http_url = "https://user:topsecret@embed.local/v1/embeddings"
+http_api_key = "sk-embed-never-leak"
+dims = 256
+min_similarity = 0.35
+chunk_chars = 1200
+chunk_overlap_chars = 180
+query_prefix = "search_query: "
+doc_prefix = "search_document: "
+
+[search]
+vector_cache_quant = "int8"
+recency_weight = 0.15
+recency_half_life_days = 30.0
+
+[reranker]
+enabled = true
+url = "https://u:pw@rerank.local/v1/rerank"
+model = "bge-reranker-v2"
+api_key = "sk-rerank-never-leak"
+candidates = 40
+max_doc_chars = 1000
+timeout_secs = 15
+
+[paths]
+hermes_profiles = ["leona"]
+hermes_sources = ["local", "cli"]
+hermes_state_db = "/dev/null"
+t3_userdata_dir = "~/.t3/userdata"
+antigravity_dirs = ["~/.gemini/antigravity"]
+extra_transcript_dirs = ["~/exports"]
+
+[backup]
+enabled = true
+interval_hours = 6
+dest = ["~/backups"]
+transcript_dest = ["~/replays"]
+keep_daily = 21
+keep_weekly = 6
+vault_dir = "~/vault"
+vault_push = false
+vault_replays = false
+
+[updates]
+check_enabled = false
+check_interval_hours = 48
+repo = "GBMilady/kiroku"
+auto_sync_harnesses = false
+
+[integrity]
+key_file = "~/.kiroku.key"
+
+[http]
+enabled = true
+bind = "100.64.0.1:47717"
+token_file = "~/.http_token"
+allowed_origins = ["http://localhost:3000"]
+"#,
+        )
+        .unwrap();
+
+        let store = DesktopStore::new(db);
+        let cfg = store.read_config_redacted().unwrap();
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(!json.contains("topsecret"));
+        assert!(!json.contains("sk-embed-never-leak"));
+        assert!(!json.contains("sk-rerank-never-leak"));
+        assert!(cfg.embedder_http_api_key_set);
+        assert!(cfg.reranker_api_key_set);
+        assert_eq!(
+            cfg.avatars,
+            vec![("neon".into(), "~/avatars/neon.png".into())]
+        );
+        assert_eq!(cfg.embedder_dims, Some(256));
+        assert_eq!(cfg.recency_half_life_days, 30.0);
+        assert_eq!(cfg.reranker_candidates, 40);
+        assert_eq!(cfg.reranker_model.as_deref(), Some("bge-reranker-v2"));
+        assert_eq!(cfg.paths_hermes_profiles, vec!["leona"]);
+        assert_eq!(
+            cfg.paths_hermes_sources.as_deref(),
+            Some(&["local".to_string(), "cli".to_string()][..])
+        );
+        assert_eq!(cfg.paths_hermes_state_db.as_deref(), Some("/dev/null"));
+        assert_eq!(cfg.paths_antigravity_dirs, vec!["~/.gemini/antigravity"]);
+        assert_eq!(cfg.backup_dests_configured, vec!["~/backups"]);
+        assert_eq!(cfg.backup_transcript_dests, vec!["~/replays"]);
+        assert!(!cfg.backup_vault_replays);
+        assert!(!cfg.updates_check_enabled);
+        assert_eq!(cfg.updates_check_interval_hours, 48);
+        assert!(!cfg.updates_auto_sync_harnesses);
+        assert_eq!(cfg.integrity_key_file.as_deref(), Some("~/.kiroku.key"));
+        assert_eq!(cfg.http_token_file.as_deref(), Some("~/.http_token"));
+        assert_eq!(cfg.http_allowed_origins, vec!["http://localhost:3000"]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

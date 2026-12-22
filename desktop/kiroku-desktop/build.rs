@@ -30,7 +30,19 @@ fn main() {
     };
 
     if let Some(git_dir) = git_cmd(&["rev-parse", "--git-dir"]) {
-        println!("cargo:rerun-if-changed={git_dir}/HEAD");
+        let head_path = std::path::Path::new(&git_dir).join("HEAD");
+        println!("cargo:rerun-if-changed={}", head_path.display());
+        if let Ok(head_contents) = std::fs::read_to_string(&head_path)
+            && let Some(ref_name) = head_contents.trim().strip_prefix("ref: ")
+        {
+            let common_dir = git_cmd(&["rev-parse", "--git-common-dir"]).unwrap_or(git_dir);
+            let ref_path = std::path::Path::new(&common_dir).join(ref_name);
+            println!("cargo:rerun-if-changed={}", ref_path.display());
+            let packed = std::path::Path::new(&common_dir).join("packed-refs");
+            if packed.exists() {
+                println!("cargo:rerun-if-changed={}", packed.display());
+            }
+        }
     }
     println!("cargo:rustc-env=KIROKU_BUILD_TITLE={title}");
     println!("cargo:rustc-env=KIROKU_BUILD_DETAIL={detail}");
