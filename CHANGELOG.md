@@ -5,6 +5,21 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ---
 
+## [Unreleased] — v1.5.0 (Issue #12 Research Rigor)
+
+### Added
+- **Opt-In Research Rigor Layer & Taste-Driven Sleep Discovery (Schema v4, `rigor.rs`, `storage.rs`, `integrity.rs`, `config.rs`, `mcp.rs`, `brief.rs`, `setup.rs`):**
+  - Default `mode = "off"` keeps everyday autobiographical memory 100% zero-friction and preserves existing `kiroku-chain-v2` digests byte-for-byte via conditional `episode:v2+rigor1` / `fact:v2+rigor1` sealing (zero mandatory reseals on Schema v3 → v4 migration, including full compatibility with `v1.4.3`/`v1.4.4` `discreet`, `discreet_reason`, `challenge_discreet`, and `promoted_from_private_amend_id` privacy seals).
+  - Orthogonal `epistemic_status` (`confirmed` | `inferred` | `speculation` | `refuted`), `investigation_status` (`active` | `parked` | `closed` | `reopened`), `evidence_basis`, `evidence_ref`, `rival_refutation`, and prospective `reconsider_if` columns on `episodes` and `facts`, strictly scoped to configured empirical `categories` / `projects` / `fact_scope` while exempting `relational`, `creative`, `self_model`, `group_event`, `[user]`, and private lineage memories.
+  - Typed tamper-evident evidence genealogy links (`derived_from`, `independently_reproduced`, `contradicts`, `supersedes`) with circular-corroboration detection, sealed append-only `epistemic_transitions` ledger, mechanical write-time hybrid `prior_art` lookup, tag-entropy collapse diagnostics (`kiroku doctor` & sleep), and selective Morning Eureka / drift cues (`kiroku_pending(action="rigor" | "queue_rigor_cue" | "acknowledge_rigor")`).
+  - Added `epistemic_status` / `investigation_status` filtering and rigor schemas to the native Hermes `MemoryProvider` plugin (`plugins/hermes/kiroku/__init__.py`).
+
+### Fixed
+- **Reflection overflow watermark guard (`storage.rs`, `setup.rs`, `reflection_overflow_tests.rs`):**
+  - Bounded `settled_before` in `pending_consolidation` to the last listed session so busy lineages with more settled sessions than `limit_sessions` never silently skip unshown sessions; added bounded hermetic overflow drain passes (`SLEEP_MAX_PASSES_PER_AGENT = 3`) in `run_sleep_consolidation`.
+
+---
+
 ## [1.4.4] — 2026-12-22
 
 ### Security & Privacy Hardening (3-Round Adversarial Audit Remediation)

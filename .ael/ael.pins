@@ -40,6 +40,25 @@
           "file": "rust/tests/integration_tests.rs",
           "signature_hash": "91b335f8f9ff66786b4a4d5a401e16075a041d6d369022ba7adb4cec0173d940",
           "body_hash": "ef950316b7dce201f1b1f5c57c830dd1457616843ab97116fc6ca1c677cbe567"
+        },
+        "rust::tests::rigor_tests::test_v143_privacy_rigor_combined_digests_redaction_and_discreet_isolation": {
+          "file": "rust/tests/rigor_tests.rs",
+          "signature_hash": "8c865dc2ae1f688f6d477343cb833fc088a4546992bcaa2b66c628e558b7ee09",
+          "body_hash": "2580017b684082770e014228fb41bc7a73c0a641ff16530d4a7c8cf68efda9d8"
+        }
+      }
+    },
+    "invariant.soul_boundary_exempt_from_rigor": {
+      "verifier_symbols": {
+        "rust::tests::rigor_tests::test_config_toml_rigor_section_parses_and_defaults_off": {
+          "file": "rust/tests/rigor_tests.rs",
+          "signature_hash": "9f274067c956bf5d7bdf60ffb8da360eda576a79224ab35b570ca92b07d6b52e",
+          "body_hash": "2fcf3ee3196206fd96c48fd3651982a938f2b1673bda163d0da4e794b460dcb8"
+        },
+        "rust::tests::rigor_tests::test_rigor_modes_off_advisory_strict_and_soul_boundary": {
+          "file": "rust/tests/rigor_tests.rs",
+          "signature_hash": "a69aadacdcd1abc5e69d306d463000f1837f6bec1edea825f2d0022bcbb87873",
+          "body_hash": "67da11e9cba7991a65ea871df743df13b18d04fa858e7b4a8f049d66e03cd652"
         }
       }
     },
@@ -78,6 +97,25 @@
           "file": "rust/tests/integration_tests.rs",
           "signature_hash": "8ac6c823085da0f5b0b753a56fa8f35cf0f82ea454b1318e77410ad6d5f64b48",
           "body_hash": "dbef08ff913b7b223bfdb2df4cc324f79a09bd15b8cbaad126909c09706af9c6"
+        }
+      }
+    },
+    "invariant.v2_digest_preservation_on_v4": {
+      "verifier_symbols": {
+        "rust::tests::rigor_tests::test_rigor_integrity_tamper_option_c_and_transitions": {
+          "file": "rust/tests/rigor_tests.rs",
+          "signature_hash": "bb081d2d3e0b1d58465568a31f13461fc6ab5b5ebf931c6cb82aaa7d8e076c12",
+          "body_hash": "ae4bddfb335e35efc7b181082744a3a0911a9b94e6d3a6b708e6ea9eade1fbd3"
+        },
+        "rust::tests::rigor_tests::test_v143_privacy_rigor_combined_digests_redaction_and_discreet_isolation": {
+          "file": "rust/tests/rigor_tests.rs",
+          "signature_hash": "8c865dc2ae1f688f6d477343cb833fc088a4546992bcaa2b66c628e558b7ee09",
+          "body_hash": "2580017b684082770e014228fb41bc7a73c0a641ff16530d4a7c8cf68efda9d8"
+        },
+        "rust::tests::rigor_tests::test_v3_to_v4_migration_preserves_v2_digests_and_downgrade_guard": {
+          "file": "rust/tests/rigor_tests.rs",
+          "signature_hash": "214e7ac0a3e2297eb4500a765782c76da8f777ef35d26ee095b1bd547a63f03c",
+          "body_hash": "1559750cfe15f3fa77f5a3bbe55398e649e6610ca42a5c08d2fa654c061fe807"
         }
       }
     },
@@ -255,6 +293,16 @@
           "file": "rust/tests/integration_tests.rs",
           "signature_hash": "e23e69715a1e4c70a2a95abc3108a6f0b4faecfdd8e6c24157fe4f6fe0080d98",
           "body_hash": "1251ff5382e6f8e64d6c1fd1cba414fe3430742736d12ad332ac03f03a9d0578"
+        },
+        "rust::tests::rigor_tests::test_rigor_integrity_tamper_option_c_and_transitions": {
+          "file": "rust/tests/rigor_tests.rs",
+          "signature_hash": "bb081d2d3e0b1d58465568a31f13461fc6ab5b5ebf931c6cb82aaa7d8e076c12",
+          "body_hash": "ae4bddfb335e35efc7b181082744a3a0911a9b94e6d3a6b708e6ea9eade1fbd3"
+        },
+        "rust::tests::rigor_tests::test_v143_privacy_rigor_combined_digests_redaction_and_discreet_isolation": {
+          "file": "rust/tests/rigor_tests.rs",
+          "signature_hash": "8c865dc2ae1f688f6d477343cb833fc088a4546992bcaa2b66c628e558b7ee09",
+          "body_hash": "2580017b684082770e014228fb41bc7a73c0a641ff16530d4a7c8cf68efda9d8"
         }
       }
     },
@@ -323,6 +371,46 @@
         "scripts::e2e_release_gate::run_blackbox_e2e": {
           "file": "scripts/e2e_release_gate.py",
           "signature_hash": "f67706db7070838d541d83b93affde7612494b713a2b88c4f2796ab6c93ded1b"
+        }
+      }
+    },
+    "operation.rigor::validate_rigor_amend_transition": {
+      "signatures": {
+        "rust::src::rigor::validate_rigor_amend_transition": {
+          "file": "rust/src/rigor.rs",
+          "signature_hash": "ec8b40f0930aa5021779e00d7a8c5cf37ce8e527119f335ba8e25640b36c7100"
+        }
+      },
+      "verifier_symbols": {
+        "rust::tests::rigor_tests::test_evidence_genealogy_circular_corroboration_and_search_filters": {
+          "file": "rust/tests/rigor_tests.rs",
+          "signature_hash": "9efa8c40301eab99aa33dc0dadb4f50aebeb61a88d37bbe601177baf8467b7eb",
+          "body_hash": "47e19779cc875d627382d0f514e065efdfd9b0edb9e05fe70475725fc573b777"
+        },
+        "rust::tests::rigor_tests::test_opus_audit_p1_1_cycle_dag_p1_2_fact_confidence_and_p2_guards": {
+          "file": "rust/tests/rigor_tests.rs",
+          "signature_hash": "1deda3bd0789e376ca356a3802af2177de805d524f03934adcb7dccce10d3e04",
+          "body_hash": "8b12a92c63e0353170e5f4937be0dc165b9342a7664685059d39f841b06225bb"
+        },
+        "rust::tests::rigor_tests::test_rigor_integrity_tamper_option_c_and_transitions": {
+          "file": "rust/tests/rigor_tests.rs",
+          "signature_hash": "bb081d2d3e0b1d58465568a31f13461fc6ab5b5ebf931c6cb82aaa7d8e076c12",
+          "body_hash": "ae4bddfb335e35efc7b181082744a3a0911a9b94e6d3a6b708e6ea9eade1fbd3"
+        }
+      }
+    },
+    "operation.rigor::validate_rigor_write": {
+      "signatures": {
+        "rust::src::rigor::validate_rigor_write": {
+          "file": "rust/src/rigor.rs",
+          "signature_hash": "6de530f248686baa960b589b4cafad4d6dd9e3701c5647be857984edb45448b7"
+        }
+      },
+      "verifier_symbols": {
+        "rust::tests::rigor_tests::test_rigor_modes_off_advisory_strict_and_soul_boundary": {
+          "file": "rust/tests/rigor_tests.rs",
+          "signature_hash": "a69aadacdcd1abc5e69d306d463000f1837f6bec1edea825f2d0022bcbb87873",
+          "body_hash": "67da11e9cba7991a65ea871df743df13b18d04fa858e7b4a8f049d66e03cd652"
         }
       }
     },
