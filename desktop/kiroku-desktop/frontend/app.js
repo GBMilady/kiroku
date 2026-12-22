@@ -85,6 +85,8 @@
     selectedEpisode: null,
     selectedRaw: null,
     selectedAuthor: null,
+    rawViewMode: 'formatted',
+    rawContentCache: {},
     selectedEpistemicStatus: 'all',
     searchQuery: '',
     hubs: [],
@@ -346,35 +348,85 @@
 
   // ---- SAFE AST-LIKE MARKDOWN RENDERER (100% DOM NODES, ZERO innerHTML!) ----
   function appendInlineMd(parent, text) {
-    const re = /(`[^`]+`|\*\*[^*]+\*\*|\*(?=\S)[^*\n]*[^*\s]\*)/g;
+    const re = /(`[^`]+`|\[[^\]\n]+\]\([^)\n]+\)|\*\*[^*]+\*\*|\*(?=\S)[^*\n]*[^*\s]\*)/g;
     let last = 0, m;
     while ((m = re.exec(text)) !== null) {
       if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
       const tok = m[0];
       if (tok.startsWith('`')) parent.appendChild(el('code', '', tok.slice(1, -1)));
-      else if (tok.startsWith('**')) parent.appendChild(el('strong', '', tok.slice(2, -2)));
+      else if (tok.startsWith('[')) {
+        const split = tok.indexOf('](');
+        const label = tok.slice(1, split);
+        const href = tok.slice(split + 2, -1);
+        const linkEl = el('span', 'md-link', label);
+        linkEl.title = href;
+        parent.appendChild(linkEl);
+      } else if (tok.startsWith('**')) parent.appendChild(el('strong', '', tok.slice(2, -2)));
       else if (tok.startsWith('*')) parent.appendChild(el('em', '', tok.slice(1, -1)));
       last = m.index + tok.length;
     }
     if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
   }
 
+  function isMdTableSep(line) {
+    return /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(line || '');
+  }
+
+  function splitMdTableRow(line) {
+    let s = line.trim();
+    if (s.startsWith('|')) s = s.slice(1);
+    if (s.endsWith('|')) s = s.slice(0, -1);
+    return s.split('|').map((c) => c.trim());
+  }
+
   function renderSafeMarkdown(rawText) {
     const frag = el('div', 'reader-md');
-    const lines = String(rawText || '').split('\n');
+    const lines = String(rawText || '').replace(/\r\n/g, '\n').split('\n');
     let i = 0;
     while (i < lines.length) {
       const line = lines[i];
       if (line.trim().startsWith('```')) {
+        const lang = line.trim().slice(3).trim();
         const codeLines = [];
         i++;
         while (i < lines.length && !lines[i].trim().startsWith('```')) { codeLines.push(lines[i]); i++; }
-        frag.appendChild(el('pre', '', codeLines.join('\n')));
+        if (lang) {
+          const wrap = el('div', 'md-code-wrap');
+          wrap.append(el('div', 'md-code-lang', lang), el('pre', '', codeLines.join('\n')));
+          frag.appendChild(wrap);
+        } else {
+          frag.appendChild(el('pre', '', codeLines.join('\n')));
+        }
         i++; continue;
       }
       if (/^\s*---+\s*$/.test(line)) { frag.appendChild(el('hr')); i++; continue; }
       if (/^#{1,6}\s+/.test(line)) {
         const hd = el('h3'); appendInlineMd(hd, line.replace(/^#{1,6}\s+/, '')); frag.appendChild(hd); i++; continue;
+      }
+      if (line.includes('|') && i + 1 < lines.length && isMdTableSep(lines[i + 1])) {
+        const wrap = el('div', 'md-table-wrap');
+        const tbl = el('table', 'md-table');
+        const thead = el('thead');
+        const htr = el('tr');
+        splitMdTableRow(line).forEach((cell) => {
+          const th = el('th'); appendInlineMd(th, cell); htr.appendChild(th);
+        });
+        thead.appendChild(htr);
+        tbl.appendChild(thead);
+        const tbody = el('tbody');
+        i += 2;
+        while (i < lines.length && lines[i].trim() !== '' && lines[i].includes('|')) {
+          const tr = el('tr');
+          splitMdTableRow(lines[i]).forEach((cell) => {
+            const td = el('td'); appendInlineMd(td, cell); tr.appendChild(td);
+          });
+          tbody.appendChild(tr);
+          i++;
+        }
+        tbl.appendChild(tbody);
+        wrap.appendChild(tbl);
+        frag.appendChild(wrap);
+        continue;
       }
       if (/^\s*>/.test(line)) {
         const quoted = [];
@@ -1455,6 +1507,53 @@
     return chip;
   }
 
+  function parseDelegatedEnvelope(text) {
+    const m = /^Delegated task\s+(\S+)\s+\(([^)\n]+)\)\s+in child thread\s+(\S+)\s+\[([^\]\n]+)\]:?\s*\n?([\s\S]*)$/i.exec(text.trimStart());
+    if (!m) return null;
+    return { taskId: m[1], title: m[2].trim(), threadId: m[3], status: m[4].trim(), body: m[5] || '' };
+  }
+
+  function renderRawContentInto(host, fullText) {
+    clear(host);
+    const text = String(fullText || '');
+    if (state.rawViewMode === 'raw') {
+      host.appendChild(el('pre', 'raw-verbatim', text));
+      return;
+    }
+
+    // 1. Pure JSON payload -> pretty-printed JSON block
+    const trimmed = text.trim();
+    if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        const wrap = el('div', 'reader-md');
+        const codeWrap = el('div', 'md-code-wrap');
+        codeWrap.append(el('div', 'md-code-lang', 'JSON · PRETTIFIED'), el('pre', '', JSON.stringify(parsed, null, 2)));
+        wrap.appendChild(codeWrap);
+        host.appendChild(wrap);
+        return;
+      } catch (_) {}
+    }
+
+    // 2. Delegated task envelope -> crisp header card + Markdown body
+    const env = parseDelegatedEnvelope(text);
+    if (env) {
+      const banner = el('div', 'raw-envelope-banner');
+      const top = el('div', 'raw-envelope-top');
+      top.append(
+        el('span', 'mono-strong', `DELEGATED TASK · ${env.title}`),
+        el('span', env.status.toLowerCase() === 'completed' ? 'wired-pill' : 'pin-pill', env.status.toUpperCase())
+      );
+      banner.appendChild(top);
+      host.appendChild(banner);
+      if (env.body.trim()) host.appendChild(renderSafeMarkdown(env.body));
+      return;
+    }
+
+    // 3. Standard Markdown / prose transcript
+    host.appendChild(renderSafeMarkdown(text));
+  }
+
   function renderRawTurn(body, rt) {
     const header = el('div', 'reader-header');
     const kicker = el('div', 'reader-kicker');
@@ -1468,10 +1567,53 @@
       ['WORKSPACE / KIND', [rt.workspace, rt.thread_kind].filter(Boolean).join(' · ')],
       ['MODEL / STEP', `${rt.model_name || '—'} · #${rt.step_index}`],
     ]));
-    body.append(header, renderSafeMarkdown(rt.snippet));
-    if (rt.char_count > rt.snippet.length) {
-      body.appendChild(el('div', 'empty-state', `Preview of ${fmtNum(rt.char_count)} characters.`));
+
+    const toolbar = el('div', 'raw-toolbar');
+    const charMeta = el('span', 'mono-dim', `${fmtNum(rt.char_count)} chars`);
+    const controls = el('div', 'reader-actions');
+    const seg = el('div', 'seg-toggle');
+    const btnFmt = el('button', 'seg-btn' + (state.rawViewMode === 'formatted' ? ' active' : ''), 'FORMATTED');
+    const btnRaw = el('button', 'seg-btn' + (state.rawViewMode === 'raw' ? ' active' : ''), 'RAW');
+    btnFmt.type = 'button'; btnRaw.type = 'button';
+    seg.append(btnFmt, btnRaw);
+    const btnCopy = el('button', 'mini-btn', 'COPY TEXT');
+    btnCopy.type = 'button';
+    controls.append(seg, btnCopy);
+    toolbar.append(charMeta, controls);
+
+    const contentHost = el('div');
+    let resolvedText = state.rawContentCache[rt.id] || null;
+    const setMode = (mode) => {
+      state.rawViewMode = mode;
+      btnFmt.classList.toggle('active', mode === 'formatted');
+      btnRaw.classList.toggle('active', mode === 'raw');
+      renderRawContentInto(contentHost, resolvedText !== null ? resolvedText : rt.snippet);
+    };
+    btnFmt.addEventListener('click', () => setMode('formatted'));
+    btnRaw.addEventListener('click', () => setMode('raw'));
+    btnCopy.addEventListener('click', () => copyText(resolvedText !== null ? resolvedText : rt.snippet, 'TURN TEXT'));
+
+    body.append(header, toolbar, contentHost);
+
+    if (resolvedText !== null) {
+      renderRawContentInto(contentHost, resolvedText);
+      return;
     }
+
+    renderRawContentInto(contentHost, rt.snippet);
+    if (rt.char_count > rt.snippet.length) {
+      const loadingNote = el('div', 'mono-dim', `Loading full ${fmtNum(rt.char_count)} characters...`);
+      loadingNote.style.marginTop = '8px';
+      contentHost.appendChild(loadingNote);
+    }
+
+    const targetId = rt.id;
+    invoke('get_raw_turn_content', { id: targetId }).then((full) => {
+      state.rawContentCache[targetId] = full;
+      if (state.feedMode !== 'raw' || !state.selectedRaw || state.selectedRaw.id !== targetId) return;
+      resolvedText = full;
+      renderRawContentInto(contentHost, full);
+    }).catch(() => {});
   }
 
   function renderEpisode(body, ep) {

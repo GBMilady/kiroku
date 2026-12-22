@@ -89,6 +89,11 @@ fn list_raw_turns(
 }
 
 #[tauri::command]
+fn get_raw_turn_content(state: State<'_, AppState>, id: String) -> Result<String, String> {
+    state.store.raw_turn_content(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn get_config_redacted(state: State<'_, AppState>) -> Result<RedactedConfigSnapshot, String> {
     state
         .store
@@ -146,6 +151,7 @@ fn main() {
             list_facts,
             get_ops_snapshot,
             list_raw_turns,
+            get_raw_turn_content,
             get_config_redacted,
             get_rigor_snapshot,
             get_item_evidence,

@@ -1629,6 +1629,16 @@ impl DesktopStore {
         Ok(rows)
     }
 
+    pub fn raw_turn_content(&self, id: &str) -> Result<String> {
+        let conn = self.conn()?;
+        let content: String = conn.query_row(
+            "SELECT content FROM raw_index WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )?;
+        Ok(content)
+    }
+
     pub fn read_config_redacted(&self) -> Result<RedactedConfigSnapshot> {
         let data_dir = self.path.parent().unwrap_or_else(|| Path::new("."));
         let cfg_path = data_dir.join("config.toml");
