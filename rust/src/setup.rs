@@ -723,7 +723,121 @@ fn platform_ort_release_url() -> Option<(String, &'static str, &'static str)> {
     Some((url, ort_library_filename(), slug))
 }
 
-fn download_ort_library(lib_dir: &Path, allow_unverified: bool) -> Result<PathBuf> {
+/// Extract the real ONNX Runtime shared library from a `.tgz` archive, explicitly skipping
+/// macOS `.dSYM` debug companion bundles and verifying `expected_lib_sha` before atomic rename.
+pub fn extract_ort_from_tgz(
+    archive_path: &Path,
+    lib_dir: &Path,
+    lib_name: &str,
+    expected_lib_sha: Option<&str>,
+) -> Result<PathBuf> {
+    fs::create_dir_all(lib_dir)?;
+    let dst_lib = lib_dir.join(lib_name);
+    let f = File::open(archive_path)?;
+    let dec = GzDecoder::new(f);
+    let mut ar = Archive::new(dec);
+    for entry in ar.entries()? {
+        let mut entry = entry?;
+        let path = entry.path()?.to_path_buf();
+        if path
+            .to_string_lossy()
+            .split(['/', '\\'])
+            .any(|seg| seg.ends_with(".dSYM"))
+        {
+            continue;
+        }
+        let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        // Match libonnxruntime.dylib / libonnxruntime.1.20.1.dylib / libonnxruntime.so.1.20.1
+        let is_ort = fname == lib_name
+            || fname.starts_with("libonnxruntime.1.")
+            || fname.starts_with("libonnxruntime.so.1.");
+        if is_ort && entry.header().entry_type().is_file() {
+            let tmp = lib_dir.join(format!(".{lib_name}.tmp.{}", std::process::id()));
+            let mut out = File::create(&tmp)?;
+            io::copy(&mut entry, &mut out)?;
+            drop(out);
+            if let Some(expected) = expected_lib_sha {
+                let actual = sha256_file(&tmp)?;
+                if !actual.eq_ignore_ascii_case(expected) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(anyhow!(
+                        "SHA-256 verification failed for extracted {lib_name}: expected {expected}, got {actual}"
+                    ));
+                }
+            }
+            #[cfg(unix)]
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
+            fs::rename(&tmp, &dst_lib)?;
+            return Ok(dst_lib);
+        }
+    }
+    Err(anyhow!(
+        "Could not locate {lib_name} inside {}",
+        archive_path.display()
+    ))
+}
+
+/// Verify a bundled ONNX Runtime library against `expected_ort_sha` and atomically install it
+/// into `data_lib_dir`, self-healing any existing `<data_dir>/lib/<lib_name>` that fails checksum
+/// verification (such as the macOS `.dSYM` file shipped in v1.4.1–v1.4.4 `-full` bundles).
+/// Returns `Ok(None)` when `data_lib_dir/<lib_name>` already exists and verifies cleanly.
+pub fn install_bundled_ort_library(
+    bundled_lib: &Path,
+    data_lib_dir: &Path,
+    lib_name: &str,
+    expected_ort_sha: Option<&str>,
+) -> Result<Option<String>> {
+    let data_dylib = data_lib_dir.join(lib_name);
+    let mut existing_corrupt = false;
+    if data_dylib.is_file() {
+        if let Some(exp) = expected_ort_sha {
+            let actual = sha256_file(&data_dylib)?;
+            if actual.eq_ignore_ascii_case(exp) {
+                return Ok(None);
+            }
+            existing_corrupt = true;
+        } else {
+            return Ok(None);
+        }
+    }
+    if let Some(exp) = expected_ort_sha {
+        let actual = sha256_file(bundled_lib)?;
+        if !actual.eq_ignore_ascii_case(exp) {
+            return Err(anyhow!(
+                "Bundled ONNX Runtime library {} failed SHA-256 verification (expected {exp}, got {actual}; re-download a verified release bundle or set KIROKU_ALLOW_UNVERIFIED_ONNX=1)",
+                bundled_lib.display()
+            ));
+        }
+    }
+    fs::create_dir_all(data_lib_dir)?;
+    let tmp = data_lib_dir.join(format!(".{lib_name}.tmp.{}", std::process::id()));
+    fs::copy(bundled_lib, &tmp)?;
+    #[cfg(unix)]
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
+    fs::rename(&tmp, &data_dylib)?;
+    if let Some(prov_src) = bundled_lib
+        .parent()
+        .map(|d| d.join("onnxruntime_providers_shared.dll"))
+        .filter(|p| p.is_file())
+    {
+        let _ = fs::copy(
+            &prov_src,
+            data_lib_dir.join("onnxruntime_providers_shared.dll"),
+        );
+    }
+    let label = if existing_corrupt {
+        format!("replaced_corrupt_from_bundle ({})", data_dylib.display())
+    } else {
+        format!("copied_from_bundle ({})", data_dylib.display())
+    };
+    Ok(Some(label))
+}
+
+fn download_ort_library(
+    lib_dir: &Path,
+    allow_unverified: bool,
+    replace_corrupt: bool,
+) -> Result<PathBuf> {
     let Some((url, lib_name, slug)) = platform_ort_release_url() else {
         return Err(anyhow!(
             "Unsupported platform {}/{} for automatic ONNX Runtime download; set ORT_DYLIB_PATH manually",
@@ -747,13 +861,22 @@ fn download_ort_library(lib_dir: &Path, allow_unverified: bool) -> Result<PathBu
         if let Some(expected) = expected_lib_sha {
             let actual = sha256_file(&dst_lib)?;
             if !actual.eq_ignore_ascii_case(expected) {
-                return Err(anyhow!(
-                    "Existing ONNX Runtime library {} failed SHA-256 verification (expected {expected}, got {actual}; replace with verified v{ORT_VERSION} or set KIROKU_ALLOW_UNVERIFIED_ONNX=1)",
+                if !replace_corrupt {
+                    return Err(anyhow!(
+                        "Existing ONNX Runtime library {} failed SHA-256 verification (expected {expected}, got {actual}; replace with verified v{ORT_VERSION} or set KIROKU_ALLOW_UNVERIFIED_ONNX=1)",
+                        dst_lib.display()
+                    ));
+                }
+                eprintln!(
+                    "Existing {} failed SHA-256 verification (got {actual}); downloading verified ONNX Runtime v{ORT_VERSION}...",
                     dst_lib.display()
-                ));
+                );
+            } else {
+                return Ok(dst_lib);
             }
+        } else {
+            return Ok(dst_lib);
         }
-        return Ok(dst_lib);
     }
 
     let td = tempfile::Builder::new().prefix("kiroku-ort-").tempdir()?;
@@ -774,8 +897,8 @@ fn download_ort_library(lib_dir: &Path, allow_unverified: bool) -> Result<PathBu
         Ok(())
     };
 
-    let mut extracted = false;
     if is_zip {
+        let mut extracted = false;
         let f = File::open(&archive_path)?;
         let mut za = zip::ZipArchive::new(f)?;
         for i in 0..za.len() {
@@ -808,36 +931,14 @@ fn download_ort_library(lib_dir: &Path, allow_unverified: bool) -> Result<PathBu
                 fs::rename(&tmp, &prov_dst)?;
             }
         }
-    } else {
-        let f = File::open(&archive_path)?;
-        let dec = GzDecoder::new(f);
-        let mut ar = Archive::new(dec);
-        for entry in ar.entries()? {
-            let mut entry = entry?;
-            let path = entry.path()?.to_path_buf();
-            let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            // Match libonnxruntime.dylib / libonnxruntime.1.20.1.dylib / libonnxruntime.so.1.20.1
-            let is_ort = fname == lib_name
-                || fname.starts_with("libonnxruntime.1.")
-                || fname.starts_with("libonnxruntime.so.1.");
-            if is_ort && entry.header().entry_type().is_file() {
-                let tmp = lib_dir.join(format!(".{lib_name}.tmp.{}", std::process::id()));
-                let mut out = File::create(&tmp)?;
-                io::copy(&mut entry, &mut out)?;
-                drop(out);
-                verify_extracted_lib(&tmp)?;
-                #[cfg(unix)]
-                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
-                fs::rename(&tmp, &dst_lib)?;
-                extracted = true;
-                break;
-            }
+        if !extracted {
+            return Err(anyhow!("Could not locate {lib_name} inside {url}"));
         }
+        Ok(dst_lib)
+    } else {
+        extract_ort_from_tgz(&archive_path, lib_dir, lib_name, expected_lib_sha)
+            .with_context(|| format!("extracting {lib_name} from {url}"))
     }
-    if !extracted {
-        return Err(anyhow!("Could not locate {lib_name} inside {url}"));
-    }
-    Ok(dst_lib)
 }
 
 pub fn write_default_config_toml_with_watcher(
@@ -1522,30 +1623,38 @@ pub fn run_init_full(config: &ChronicleConfig, opts: InitOptions<'_>) -> Result<
             let lib_name = ort_library_filename();
             let data_lib_dir = config.data_dir.join("lib");
             let data_dylib = data_lib_dir.join(lib_name);
-            if !data_dylib.is_file()
-                && let Some(bundled_lib) = exe_dir
-                    .as_ref()
-                    .map(|d| d.join("lib").join(lib_name))
-                    .filter(|p| p.is_file())
-            {
-                fs::create_dir_all(&data_lib_dir)?;
-                fs::copy(&bundled_lib, &data_dylib)?;
-                #[cfg(unix)]
-                let _ = fs::set_permissions(&data_dylib, fs::Permissions::from_mode(0o755));
-                if let Some(prov_src) = exe_dir
-                    .as_ref()
-                    .map(|d| d.join("lib").join("onnxruntime_providers_shared.dll"))
-                    .filter(|p| p.is_file())
-                {
-                    let _ = fs::copy(
-                        &prov_src,
-                        data_lib_dir.join("onnxruntime_providers_shared.dll"),
-                    );
-                }
-                ort_status = format!("copied_from_bundle ({})", data_dylib.display());
+            let expected_ort_sha = if config.allow_unverified_onnx {
+                None
             } else {
+                config.ort_sha256.as_deref().or_else(|| {
+                    crate::embedder::current_platform_ort_slug().and_then(default_ort_lib_sha256)
+                })
+            };
+            let bundled_lib_opt = exe_dir
+                .as_ref()
+                .map(|d| d.join("lib").join(lib_name))
+                .filter(|p| p.is_file());
+            let mut ort_handled = false;
+            if let Some(ref bundled_lib) = bundled_lib_opt
+                && let Some(status) = install_bundled_ort_library(
+                    bundled_lib,
+                    &data_lib_dir,
+                    lib_name,
+                    expected_ort_sha,
+                )?
+            {
+                ort_status = status;
+                ort_handled = true;
+            }
+            if !ort_handled {
                 let dylib = config.ort_dylib_path();
-                if dylib.is_file() {
+                let data_dylib_corrupt = data_dylib.is_file()
+                    && expected_ort_sha.is_some_and(|exp| {
+                        sha256_file(&data_dylib)
+                            .map(|actual| !actual.eq_ignore_ascii_case(exp))
+                            .unwrap_or(true)
+                    });
+                if dylib.is_file() && !(dylib == data_dylib && data_dylib_corrupt) {
                     ort_status = format!("present ({})", dylib.display());
                 } else if platform_ort_release_url().is_none() {
                     ort_status = format!(
@@ -1562,8 +1671,17 @@ pub fn run_init_full(config: &ChronicleConfig, opts: InitOptions<'_>) -> Result<
                         env::consts::OS,
                         env::consts::ARCH
                     );
-                    let p = download_ort_library(&data_lib_dir, config.allow_unverified_onnx)?;
-                    ort_status = format!("downloaded ({})", p.display());
+                    let replace_corrupt = config.ort_sha256.is_none();
+                    let p = download_ort_library(
+                        &data_lib_dir,
+                        config.allow_unverified_onnx,
+                        replace_corrupt,
+                    )?;
+                    ort_status = if data_dylib_corrupt {
+                        format!("replaced_corrupt_downloaded ({})", p.display())
+                    } else {
+                        format!("downloaded ({})", p.display())
+                    };
                 }
             }
         }
@@ -1682,7 +1800,7 @@ pub fn run_init_full(config: &ChronicleConfig, opts: InitOptions<'_>) -> Result<
 
 /// Concise capability rundown for the current binary release (surfaced in `kiroku doctor`
 /// and once per lineage in `[UPGRADED: ...]` on the first `kiroku_boot` after an upgrade).
-pub const RELEASE_HIGHLIGHTS: &str = "Opus 5.6 3-round security & privacy hardening (0 P0/0 P1): opaque private IDs, ledger-backed pre-promotion history redaction, <=9.5K UTF-16 Claude compact hook + open-pipe stdin reader, symlink/0600-safe sync, hardened Hermes plugin";
+pub const RELEASE_HIGHLIGHTS: &str = "Fixed macOS -full bundle ORT packaging (.dSYM exclusion + release SHA-256 verification + self-healing kiroku init, #20) & Windows 8 MiB main stack + sync path normalization";
 
 /// Fast (~50 ms) health check across SQLite integrity, FTS/embedding coverage, ONNX assets,
 /// live daemon state, socket permissions, and backup freshness.
