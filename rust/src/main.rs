@@ -491,6 +491,26 @@ fn parse_path_list(cli_paths: &[String], env_suffix: &str, default: Vec<PathBuf>
 }
 
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    {
+        // Windows defaults the main thread stack to 1 MiB (vs 8 MiB on macOS/Linux), which can
+        // overflow in unoptimized debug builds during large CLI subcommand frames.
+        let handle = std::thread::Builder::new()
+            .name("kiroku-main".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(run_cli)?;
+        match handle.join() {
+            Ok(res) => res,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        run_cli()
+    }
+}
+
+fn run_cli() -> Result<()> {
     let cli = Cli::parse();
     let cfg = ChronicleConfig::from_env(cli.data_dir, cli.agent.as_deref());
 
