@@ -19,6 +19,15 @@ fn show_main_window(window: tauri::WebviewWindow) {
     let _ = window.set_focus();
 }
 
+#[tauri::command]
+fn set_window_theme(window: tauri::WebviewWindow, theme: String) {
+    let target = match theme.as_str() {
+        "light" => Some(tauri::Theme::Light),
+        _ => Some(tauri::Theme::Dark),
+    };
+    let _ = window.set_theme(target);
+}
+
 #[tauri::command(async)]
 fn get_overview(state: State<'_, AppState>) -> Result<OverviewStats, String> {
     state.store.overview().map_err(|e| e.to_string())
@@ -257,13 +266,58 @@ fn get_build_label() -> BuildInfo {
     }
 }
 
+/// Guard against the known WebKitGTK 2.42+ blank/corrupted GPU canvas bug under
+/// proprietary NVIDIA drivers on Wayland when the user hasn't explicitly configured it.
+#[cfg(target_os = "linux")]
+fn configure_linux_webkit_env() {
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_some() {
+        return;
+    }
+    let on_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some()
+        || std::env::var("XDG_SESSION_TYPE")
+            .map(|v| v.eq_ignore_ascii_case("wayland"))
+            .unwrap_or(false);
+    let has_nvidia = std::path::Path::new("/proc/driver/nvidia/version").exists();
+    if on_wayland && has_nvidia {
+        // SAFETY: Called at the start of main() before spawning any threads or initializing GTK.
+        unsafe {
+            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        }
+    }
+}
+
+fn clamp_window_to_monitor(win: &tauri::WebviewWindow) {
+    let monitor = win
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| win.primary_monitor().ok().flatten());
+    let Some(mon) = monitor else { return };
+    let scale = mon.scale_factor().max(1.0);
+    let avail_w = (mon.size().width as f64 / scale - 48.0).max(1024.0);
+    let avail_h = (mon.size().height as f64 / scale - 80.0).max(680.0);
+    // Keep the roomy 1500x980 floor / 1620x1040 launch on large displays while clamping cleanly
+    // on 1080p@125%/150% Windows & Linux laptops so the bottom tab bar never clips off-screen.
+    let min_w = 1500.0_f64.min(avail_w);
+    let min_h = 980.0_f64.min(avail_h);
+    let init_w = 1620.0_f64.min(avail_w.max(min_w));
+    let init_h = 1040.0_f64.min(avail_h.max(min_h));
+    let _ = win.set_min_size(Some(tauri::LogicalSize::new(min_w, min_h)));
+    let _ = win.set_size(tauri::LogicalSize::new(init_w, init_h));
+    let _ = win.center();
+}
+
 fn main() {
+    #[cfg(target_os = "linux")]
+    configure_linux_webkit_env();
+
     let store = DesktopStore::open_default();
     tauri::Builder::default()
         .manage(AppState { store })
         .setup(|app| {
-            // Safety fallback: never leave the main window hidden if frontend startup stalls.
             if let Some(win) = app.get_webview_window("main") {
+                clamp_window_to_monitor(&win);
+                // Safety fallback: never leave the main window hidden if frontend startup stalls.
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(2500));
                     if !win.is_visible().unwrap_or(true) {
@@ -276,6 +330,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             show_main_window,
+            set_window_theme,
             get_overview,
             list_episodes,
             get_top_hubs,

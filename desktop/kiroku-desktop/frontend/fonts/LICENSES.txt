@@ -1,0 +1,11 @@
+Embedded UI Fonts — SIL Open Font License 1.1 (OFL-1.1)
+
+1. JetBrains Mono (Variable WOFF2: jetbrains-mono-var.woff2, jetbrains-mono-ext-var.woff2)
+   Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)
+   Licensed under the SIL Open Font License, Version 1.1.
+
+2. Inter (Variable WOFF2: inter-var.woff2, inter-ext-var.woff2)
+   Copyright 2020 The Inter Project Authors (https://github.com/rsms/inter)
+   Licensed under the SIL Open Font License, Version 1.1.
+
+Full license text: https://openfontlicense.org/open-font-license-official-text/

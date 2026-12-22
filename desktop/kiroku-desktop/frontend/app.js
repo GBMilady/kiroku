@@ -1026,7 +1026,7 @@
     ctx.fillStyle = pal.packet;
     for (let i = 0; i < packets.length; i += 2) ctx.fillRect(packets[i] - 1.6, packets[i + 1] - 1.6, 3.2, 3.2);
     ctx.globalAlpha = 1;
-    ctx.font = '700 9px "SF Mono", Menlo, monospace';
+    ctx.font = '700 9px "Kiroku Mono", "SF Mono", "Cascadia Mono", Consolas, monospace';
     ctx.textAlign = 'center';
     beamLabels.forEach(([text, color, x, y]) => { ctx.fillStyle = color; ctx.fillText(text, x, y); });
     ctx.restore();
@@ -1126,9 +1126,9 @@
         ? `${n.author_agent.toUpperCase()} · ${rLabel}`
         : `${n.author_agent.toUpperCase()} · ${isFull ? n.kind.toUpperCase() : `HOP ${n.hop}`}`;
 
-      ctx.font = '700 9.5px "SF Mono", Menlo, monospace';
+      ctx.font = '700 9.5px "Kiroku Mono", "SF Mono", "Cascadia Mono", Consolas, monospace';
       const tw1 = ctx.measureText(tagText).width;
-      ctx.font = '700 11.5px -apple-system, sans-serif';
+      ctx.font = '700 11.5px "Kiroku Sans", -apple-system, "Segoe UI", system-ui, sans-serif';
       const tw2 = ctx.measureText(shortTitle).width;
       const bw = Math.max(tw1, tw2) + 18;
       const bh = 34;
@@ -1188,10 +1188,10 @@
       ctx.fillRect(placeLeft ? bx + bw - 3 : bx, by, 3, bh);
 
       ctx.fillStyle = accent;
-      ctx.font = '800 9.5px "SF Mono", Menlo, monospace';
+      ctx.font = '800 9.5px "Kiroku Mono", "SF Mono", "Cascadia Mono", Consolas, monospace';
       ctx.fillText(tagText, bx + (placeLeft ? 8 : 10), by + 13);
       ctx.fillStyle = pal.nodeTitle;
-      ctx.font = '700 11.5px -apple-system, sans-serif';
+      ctx.font = '700 11.5px "Kiroku Sans", -apple-system, "Segoe UI", system-ui, sans-serif';
       ctx.fillText(shortTitle, bx + (placeLeft ? 8 : 10), by + 27);
       ctx.restore();
     });
@@ -1301,6 +1301,7 @@
     const dpr = window.devicePixelRatio || 1;
     const w = Math.max(1, window.innerWidth);
     const h = Math.max(1, window.innerHeight);
+    if (w < 32 || h < 32) { bootSplash.drawnStatic = false; return; }
     if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
       canvas.width = Math.floor(w * dpr);
       canvas.height = Math.floor(h * dpr);
@@ -2707,11 +2708,11 @@
         filter: (n.hop === 0 && pal.bloom) ? 'url(#glow-cyan)' : 'none',
       }));
       g.appendChild(svgEl('rect', { width: 4, height: h, fill: accent }));
-      const topText = svgEl('text', { x: 11, y: 16, fill: accent, 'font-family': 'ui-monospace, Menlo, monospace', 'font-size': 10, 'font-weight': 800 });
+      const topText = svgEl('text', { x: 11, y: 16, fill: accent, 'font-family': '"Kiroku Mono", ui-monospace, Consolas, monospace', 'font-size': 10, 'font-weight': 800 });
       topText.textContent = `${n.author_agent.toUpperCase().slice(0, 14)} · HOP ${n.hop}`;
       g.appendChild(topText);
-      const titleText = svgEl('text', { x: 11, y: 33, fill: pal.nodeTitle, 'font-family': '-apple-system, sans-serif', 'font-size': 11.5, 'font-weight': 700 });
-      titleText.textContent = fitText(n.title, '700 11.5px -apple-system, sans-serif', w - 20);
+      const titleText = svgEl('text', { x: 11, y: 33, fill: pal.nodeTitle, 'font-family': '"Kiroku Sans", -apple-system, "Segoe UI", system-ui, sans-serif', 'font-size': 11.5, 'font-weight': 700 });
+      titleText.textContent = fitText(n.title, '700 11.5px "Kiroku Sans", -apple-system, "Segoe UI", system-ui, sans-serif', w - 20);
       const tip = svgEl('title');
       tip.textContent = n.title;
       g.appendChild(tip);
@@ -2719,11 +2720,11 @@
       if (rLabel) {
         const rCol = epistemicColor(n.epistemic_status || n.investigation_status);
         g.appendChild(svgEl('rect', { x: 11, y: 41, width: w - 20, height: 15, fill: pal.light ? 'rgba(0,0,0,0.04)' : 'rgba(255,255,255,0.05)', stroke: rCol, 'stroke-width': 0.9 }));
-        const rt = svgEl('text', { x: 16, y: 52, fill: rCol, 'font-family': 'ui-monospace, Menlo, monospace', 'font-size': 9, 'font-weight': 800 });
+        const rt = svgEl('text', { x: 16, y: 52, fill: rCol, 'font-family': '"Kiroku Mono", ui-monospace, Consolas, monospace', 'font-size': 9, 'font-weight': 800 });
         rt.textContent = rLabel;
         g.appendChild(rt);
       } else if (n.date) {
-        const dtText = svgEl('text', { x: 11, y: h - 7, fill: pal.nodeDate, 'font-family': 'ui-monospace, Menlo, monospace', 'font-size': 9 });
+        const dtText = svgEl('text', { x: 11, y: h - 7, fill: pal.nodeDate, 'font-family': '"Kiroku Mono", ui-monospace, Consolas, monospace', 'font-size': 9 });
         dtText.textContent = n.date;
         g.appendChild(dtText);
       }
@@ -6600,6 +6601,7 @@
   function applyTheme(theme) {
     state.theme = theme;
     document.documentElement.setAttribute('data-theme', theme);
+    try { invoke('set_window_theme', { theme }).catch(() => {}); } catch (_) { /* browser / headless */ }
   }
 
   // Lineage colours are baked into nodes, so every loaded surface is redrawn from state,
@@ -6835,11 +6837,23 @@
 
   window.addEventListener('resize', () => {
     closeActiveDropdown();
+    if (bootSplash.active) {
+      bootSplash.drawnStatic = false;
+      drawBootSplash3D(performance.now());
+    }
     if (state.view === 'graph' && !state.graph3dMode && !state.graphAllMode && state.graph) renderCausalGraph2D();
   });
 
   (async function boot() {
-    try { if (localStorage.getItem('kiroku.theme') === 'light') applyTheme('light'); } catch (_) { /* storage disabled */ }
+    if (!/Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '')) {
+      $('btn-cmdk').title = 'Command Palette (Ctrl+K)';
+    }
+    try {
+      const savedTheme = localStorage.getItem('kiroku.theme') === 'light' ? 'light' : 'dark';
+      applyTheme(savedTheme);
+    } catch (_) {
+      applyTheme('dark');
+    }
     wireGraphControls();
     mountRetiredToggle();
     renderSpotKinds();
@@ -6847,11 +6861,14 @@
     // Start data hydration off the main thread immediately while preparing Frame 1 of the 3D splash.
     const hydrate = refreshAll();
 
+    // Ensure embedded WOFF2 fonts + initial 3D frame are painted before revealing the window
+    // (capped tightly so hidden-window rAF throttling on macOS/Windows/Wayland can never stall launch).
+    const fontsReady = document.fonts && document.fonts.ready ? document.fonts.ready : Promise.resolve();
+    await Promise.race([fontsReady, new Promise((resolve) => setTimeout(resolve, 120))]);
+
     drawBootSplash3D(performance.now());
     requestAnimationFrame(tickAnimations);
 
-    // Wait up to two painted frames (capped at 90ms in case macOS throttles rAF while hidden)
-    // so WKWebView has laid out and painted Frame 1 before the OS window appears.
     await Promise.race([
       new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
       new Promise((resolve) => setTimeout(resolve, 90)),
