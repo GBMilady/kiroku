@@ -17,7 +17,7 @@
 
       <div class="search-wrap">
         <span class="search-icon">⌕</span>
-        <input id="search-input" type="text" placeholder="Search chronicle, episodes, raw turns, tags..." autocomplete="off" spellcheck="false" />
+        <input id="search-input" type="text" placeholder="Search episodes, raw turns, tags..." aria-label="Search chronicle" autocomplete="off" spellcheck="false" />
         <kbd class="kbd-hint">/</kbd>
       </div>
 
@@ -76,9 +76,9 @@
         <div class="hud-corner bl"></div><div class="hud-corner br"></div>
         <div class="spark-head">
           <span class="pane-title">30D PULSE</span>
-          <span class="mono-bright" id="spark-hover">LIVE</span>
+          <span class="mono-bright" id="spark-hover">--</span>
         </div>
-        <div class="spark-bars" id="spark-bars"></div>
+        <div class="spark-bars" id="spark-bars" role="img" aria-label="Episodes recorded per day, last 30 days"></div>
       </div>
 
       <!-- Seal Telemetry Card -->
@@ -86,10 +86,10 @@
         <div class="hud-corner tl"></div><div class="hud-corner tr"></div>
         <div class="hud-corner bl"></div><div class="hud-corner br"></div>
         <div class="hero-card-row">
-          <span class="inv-pill" id="chain-badge">CHAIN OK · SHA256</span>
-          <span class="mono-dim" id="db-meta">SQLITE RO · -- MB</span>
+          <span class="inv-pill" id="chain-badge">CHAIN --</span>
+          <span class="mono-dim" id="db-meta">SQLITE · -- MB</span>
         </div>
-        <div class="scan-track"><div class="scan-fill" id="scan-fill"></div><div class="scan-laser"></div></div>
+        <div class="scan-track"><div class="scan-fill"></div><div class="scan-laser"></div></div>
         <div class="hero-card-meta">
           <span>Head <strong id="chain-head">#--------</strong></span>
           <span class="dot-sep">·</span>
@@ -137,13 +137,25 @@
     <main class="workspace" id="workspace">
       <div class="scan-wipe" id="scan-wipe"></div>
 
+      <!-- Shown when the chronicle cannot be opened at all -->
+      <div class="fault-panel hidden" id="fault-panel" role="alert">
+        <div class="fault-card hud-frame">
+          <div class="hud-corner tl"></div><div class="hud-corner tr"></div>
+          <div class="hud-corner bl"></div><div class="hud-corner br"></div>
+          <span class="pane-title">CHRONICLE UNAVAILABLE</span>
+          <div class="fault-msg" id="fault-msg"></div>
+          <div class="mono-dim">Set KIROKU_DESKTOP_DB to point Desktop at another chronicle.db, then relaunch.</div>
+          <button class="inv-btn" id="btn-fault-retry" type="button">RETRY</button>
+        </div>
+      </div>
+
       <!-- VIEW 1: CHRONICLE + RAW TRANSCRIPTS -->
       <section class="view active" id="view-chronicle">
         <div class="split-2col">
           <div class="pane pane-left">
             <div class="pane-head">
               <span class="pane-title">LINEAGE DISTRIBUTION</span>
-              <span class="mono-bright" id="filter-status">ALL LINEAGES</span>
+              <button class="filter-status" id="filter-status" type="button" disabled>ALL LINEAGES</button>
             </div>
             <div class="lineage-bars" id="lineage-bars"></div>
 
@@ -181,22 +193,22 @@
           <aside class="graph-sidebar">
             <div class="pane-head">
               <span class="pane-title">TOP CAUSAL HUBS</span>
-              <span class="mono-dim" id="hub-count">12 hubs</span>
+              <span class="mono-dim" id="hub-count"></span>
             </div>
             <div class="hub-list" id="hub-list"></div>
 
             <div class="pane-head">
               <span class="pane-title">SELECTED NODE</span>
-              <span class="mono-bright" id="graph-hop-badge">HOP 0</span>
+              <span class="mono-bright" id="graph-hop-badge"></span>
             </div>
             <div class="node-detail" id="graph-node-detail">
-              <div class="empty-state">Drag to orbit in 3D · Scroll to zoom · Click any glowing node to inspect · Double-click to re-center.</div>
+              <div class="empty-state">Click a node to inspect it.</div>
             </div>
           </aside>
 
           <div class="graph-stage">
             <div class="graph-toolbar">
-              <span class="mono-bright" id="graph-meta">CENTER: --</span>
+              <span class="mono-bright" id="graph-meta"></span>
               <div class="graph-legend">
                 <div class="seg-toggle" role="group" aria-label="Graph dimension">
                   <button class="seg-btn" id="btn-dim-2d">2D</button>
@@ -206,14 +218,16 @@
                 <button class="mini-btn" id="btn-evidence-mode" title="Toggle epistemic status and evidence genealogy badges">▪ EVIDENCE: OFF</button>
                 <span class="leg-item"><i class="leg-line leg-caused"></i>caused_by</span>
                 <span class="leg-item"><i class="leg-line leg-linked"></i>linked_to</span>
-                <button class="mini-btn" id="btn-zoom-in">+</button>
-                <button class="mini-btn" id="btn-zoom-out">−</button>
+                <button class="mini-btn" id="btn-zoom-in" aria-label="Zoom in">+</button>
+                <button class="mini-btn" id="btn-zoom-out" aria-label="Zoom out">−</button>
                 <button class="mini-btn" id="btn-zoom-reset">RESET</button>
               </div>
             </div>
             <canvas id="causal-3d" class="causal-3d"></canvas>
             <svg id="causal-svg" class="causal-svg hidden"></svg>
-            <div class="graph-3d-hint" id="graph-3d-hint">DRAG TO ORBIT · SCROLL TO ZOOM · CLICK NODE · DOUBLE-CLICK TO RE-CENTER</div>
+            <div class="graph-ev-legend hidden" id="graph-ev-legend"></div>
+            <div class="graph-empty hidden" id="graph-empty"></div>
+            <div class="graph-3d-hint" id="graph-3d-hint"></div>
           </div>
         </div>
       </section>
@@ -233,10 +247,10 @@
           <div class="pane pane-right">
             <div class="pane-head">
               <span class="pane-title">BI-TEMPORAL FACT LEDGER</span>
-              <label class="toggle-inline">
-                <input type="checkbox" id="toggle-retired-facts" checked />
-                <span>SHOW SUPERSEDED</span>
-              </label>
+              <div class="toggle-inline">
+                <span>SHOW RETIRED</span>
+                <span id="toggle-retired-facts" class="toggle-mount"></span>
+              </div>
             </div>
             <div class="fact-list" id="fact-list"></div>
           </div>
@@ -249,15 +263,15 @@
           <div class="pane pane-left">
             <div class="pane-head">
               <span class="pane-title">SLEEP CONSOLIDATION &amp; AGENT PERMISSIONS</span>
-              <span class="mono-bright" id="dream-sleep-badge">SLEEP: --</span>
+              <span class="mono-bright" id="dream-sleep-badge"></span>
             </div>
             <div class="dream-scroll" id="dream-sleep-host"></div>
           </div>
 
           <div class="pane pane-right">
             <div class="pane-head">
-              <span class="pane-title">RESEARCH RIGOR, DISCOVERY &amp; CONFIGURATION</span>
-              <span class="mono-bright" id="dream-rigor-mode">MODE: OFF</span>
+              <span class="pane-title">RESEARCH RIGOR &amp; DISCOVERY</span>
+              <span class="mono-bright" id="dream-rigor-mode"></span>
             </div>
             <div class="dream-scroll" id="dream-rigor-host"></div>
             <div class="dream-diff-bar">
@@ -283,33 +297,35 @@
 
             <div class="pane-head">
               <span class="pane-title">DAEMON &amp; REFLECTION TELEMETRY</span>
-              <span class="mono-bright" id="ops-daemon">DAEMON: --</span>
             </div>
             <div class="telemetry-box" id="telemetry-box"></div>
           </div>
 
           <div class="pane pane-right">
             <div class="pane-head">
-              <span class="pane-title">VISUAL MCP SETUP WIZARD // ONE-CLICK HARNESS WIRING</span>
-              <span class="mono-dim">PREVIEW · NO DISK WRITES</span>
+              <span class="pane-title">MCP HARNESS WIRING</span>
+              <button class="mini-btn" id="btn-cli-path" type="button" disabled title="Needs the Desktop write channel">INSTALL CLI TO PATH</button>
             </div>
             <div class="wizard-bar">
               <div class="wizard-ctrl">
-                <label class="meta-k">TARGET LINEAGE (KIROKU_AGENT_ID)</label>
+                <span class="meta-k">KIROKU_AGENT_ID</span>
                 <div id="wiz-agent" class="cselect-mount"></div>
               </div>
-              <div class="wizard-ctrl">
-                <label class="meta-k">BOOT BRIEF BUDGET (<span id="wiz-budget-val">8,192 B</span>)</label>
-                <input id="wiz-budget" type="range" min="2048" max="49152" step="1024" value="8192" />
+              <div class="wizard-ctrl wizard-ctrl-fit">
+                <span class="meta-k">KIROKU_BRIEF_BUDGET</span>
+                <div id="wiz-budget"></div>
               </div>
-              <button class="inv-btn" id="btn-cli-path">INSTALL `kiroku` CLI TO PATH (DEMO)</button>
             </div>
             <div class="harness-grid" id="harness-grid"></div>
             <div class="pane-head">
-              <span class="pane-title">GENERATED APPLY PREVIEW</span>
-              <span class="mono-bright" id="wiz-preview-target">SELECT A HARNESS ABOVE</span>
+              <span class="pane-title">GENERATED CONFIG</span>
+              <span class="mono-bright" id="wiz-preview-target"></span>
+              <div class="reader-actions">
+                <button class="mini-btn" id="btn-copy-cmd" type="button">COPY COMMAND</button>
+                <button class="mini-btn" id="btn-copy-cfg" type="button">COPY CONFIG</button>
+              </div>
             </div>
-            <pre class="code-preview" id="wiz-code-preview">// Click any detected harness card to preview its exact MCP config & auto-allow rules.</pre>
+            <pre class="code-preview" id="wiz-code-preview"></pre>
           </div>
         </div>
       </section>
@@ -319,19 +335,18 @@
         <div class="settings-layout">
           <aside class="settings-nav">
             <div class="pane-head">
-              <span class="pane-title">CONFIG.TOML GUI</span>
-              <span class="inv-pill-sm">DEMO RO</span>
+              <span class="pane-title">CONFIG.TOML</span>
             </div>
-            <button class="set-nav-btn active" data-sec="general">01 // General &amp; Lineages</button>
-            <button class="set-nav-btn" data-sec="watcher">02 // Watcher &amp; Embedder</button>
-            <button class="set-nav-btn" data-sec="backup">03 // 3-2-1 Backups &amp; Drives</button>
-            <button class="set-nav-btn" data-sec="security">04 // Security &amp; Integrity</button>
-            <button class="set-nav-jump" id="btn-settings-to-dreaming">04 DREAMING ↗ Sleep, Permissions &amp; Rigor</button>
+            <button class="set-nav-btn active" data-sec="general">General &amp; Lineages</button>
+            <button class="set-nav-btn" data-sec="watcher">Watcher &amp; Embedder</button>
+            <button class="set-nav-btn" data-sec="backup">3-2-1 Backups &amp; Drives</button>
+            <button class="set-nav-btn" data-sec="security">Security &amp; Integrity</button>
+            <button class="set-nav-jump" id="btn-settings-to-dreaming">Sleep, Permissions &amp; Rigor ↗</button>
 
             <div class="settings-nav-foot">
-              <div class="meta-k">LIVE CONFIG SOURCE</div>
+              <div class="meta-k" id="cfg-source-label">CONFIG SOURCE</div>
               <div class="mono-dim cfg-path-wrap" id="cfg-path-label">--</div>
-              <div class="cfg-badge-note">Secrets (key_file, .http_token, API keys) are strictly redacted in Rust before reaching the UI.</div>
+              <div class="cfg-badge-note">Secrets are redacted in Rust before reaching the UI.</div>
             </div>
           </aside>
 
@@ -339,12 +354,12 @@
 
           <aside class="settings-diff">
             <div class="pane-head">
-              <span class="pane-title">STAGED TOML DIFF PREVIEW</span>
+              <span class="pane-title">STAGED TOML DIFF</span>
               <button class="mini-btn" id="btn-reset-cfg">RESET</button>
             </div>
             <div class="diff-body" id="settings-diff-body"></div>
             <div class="diff-foot">
-              <button class="inv-btn full-w" id="btn-apply-cfg">SAVE ATOMICALLY (LOCKED IN DEMO)</button>
+              <button class="inv-btn full-w" id="btn-copy-diff" type="button" disabled>COPY DIFF</button>
             </div>
           </aside>
         </div>
@@ -354,13 +369,13 @@
     <!-- Bottom Anchored Tactical Bar -->
     <footer class="bottombar">
       <div class="bottom-left">
-        <span class="pulse-dot"></span>
-        <span class="mono-strong" id="footer-daemon">DAEMON ONLINE</span>
+        <span class="pulse-dot offline" id="footer-dot"></span>
+        <span class="mono-strong" id="footer-daemon">DAEMON --</span>
         <span class="dot-sep">·</span>
         <span class="mono-dim" id="footer-pid">PID --</span>
       </div>
 
-      <nav class="bottom-nav">
+      <nav class="bottom-nav" aria-label="Views">
         <button class="nav-tab active" data-view="chronicle"><span class="tab-num">01</span> Chronicle</button>
         <button class="nav-tab" data-view="graph"><span class="tab-num">02</span> Graph</button>
         <button class="nav-tab" data-view="memory"><span class="tab-num">03</span> Memory</button>
@@ -382,15 +397,15 @@
 
   <!-- ⌘K TACTICAL COMMAND PALETTE -->
   <div class="modal-backdrop hidden" id="cmdk-backdrop">
-    <div class="cmdk-modal hud-frame">
+    <div class="cmdk-modal hud-frame" role="dialog" aria-modal="true" aria-label="Command palette">
       <div class="hud-corner tl"></div><div class="hud-corner tr"></div>
       <div class="hud-corner bl"></div><div class="hud-corner br"></div>
       <div class="cmdk-input-row">
         <span class="reticle">›</span>
-        <input id="cmdk-input" type="text" placeholder="Jump to view, filter lineage, launch 3D graph, toggle theme..." autocomplete="off" spellcheck="false" />
+        <input id="cmdk-input" type="text" placeholder="Jump to a view, lineage, or action..." aria-label="Command" role="combobox" aria-expanded="true" aria-controls="cmdk-list" autocomplete="off" spellcheck="false" />
         <kbd class="kbd-hint">ESC</kbd>
       </div>
-      <div class="cmdk-list" id="cmdk-list"></div>
+      <div class="cmdk-list" id="cmdk-list" role="listbox"></div>
     </div>
   </div>
 
@@ -400,17 +415,17 @@
     <div class="hud-corner bl"></div><div class="hud-corner br"></div>
     <div class="tray-head">
       <span class="mono-strong">KIROKU DAEMON</span>
-      <span class="inv-pill-sm" id="tray-status-pill">ONLINE</span>
+      <span class="inv-pill-sm" id="tray-status-pill">--</span>
     </div>
     <div class="tray-grid" id="tray-grid"></div>
     <div class="tray-actions">
-      <button class="mini-btn full-w" id="tray-act-verify">◈ VERIFY CHAIN INTEGRITY</button>
-      <button class="mini-btn full-w" id="tray-act-backup">↻ RUN BACKUP NOW</button>
-      <button class="mini-btn full-w" id="tray-act-watcher">⏸ PAUSE WATCHER</button>
+      <button class="mini-btn full-w" id="tray-act-seals" type="button">◈ VIEW SEAL HEADS</button>
+      <button class="mini-btn full-w" type="button" disabled title="Needs a daemon control channel">↻ RUN BACKUP NOW</button>
+      <button class="mini-btn full-w" type="button" disabled title="Needs a daemon control channel">⏸ PAUSE WATCHER</button>
     </div>
   </div>
 
-  <div class="toast hidden" id="toast"></div>
+  <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
 
   <script src="./app.js"></script>
 </body>

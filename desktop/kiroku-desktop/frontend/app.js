@@ -29,46 +29,51 @@
     raw_index: '#334155',
   };
 
+  // Canvas and SVG cannot use var(), so resolve the CSS tokens once per theme.
+  const tokenCache = {};
+  function token(name) {
+    const key = `${state.theme}:${name}`;
+    if (!tokenCache[key]) {
+      tokenCache[key] = getComputedStyle(document.documentElement).getPropertyValue(`--${name}`).trim();
+    }
+    return tokenCache[key];
+  }
+
   function themePalette() {
     const light = state.theme === 'light';
-    return light ? {
-      light: true,
-      caused: '#006d8f',
-      linked: '#b85d00',
-      nodeBg: '#ffffff',
-      nodeCenterBg: '#f0ece3',
-      nodeStroke: '#8d8679',
-      nodeTitle: '#11151d',
-      nodeDate: '#5a6374',
-      ring1: 'rgba(0, 109, 143, 0.28)',
-      ring2: 'rgba(17, 21, 29, 0.16)',
-      ring3: 'rgba(143, 25, 168, 0.20)',
-      packet: '#11151d',
-      bloom: false,
-    } : {
-      light: false,
-      caused: '#18ecff',
-      linked: '#ffbe3b',
-      nodeBg: '#131924',
-      nodeCenterBg: '#1a2335',
-      nodeStroke: '#3c4c68',
-      nodeTitle: '#f3f6fc',
-      nodeDate: '#8898b4',
-      ring1: 'rgba(24, 236, 255, 0.20)',
-      ring2: 'rgba(180, 210, 255, 0.11)',
-      ring3: 'rgba(234, 94, 255, 0.14)',
-      packet: '#ffffff',
-      bloom: true,
+    return {
+      light,
+      bloom: !light,
+      caused: token('cyan'),
+      linked: token('amber'),
+      nodeTitle: token('text'),
+      nodeDate: token('text-muted'),
+      packet: token('white'),
+      ...(light ? {
+        nodeBg: '#ffffff',
+        nodeCenterBg: '#f0ece3',
+        nodeStroke: '#8d8679',
+        ring1: 'rgba(0, 109, 143, 0.28)',
+        ring2: 'rgba(17, 21, 29, 0.16)',
+        ring3: 'rgba(143, 25, 168, 0.20)',
+      } : {
+        nodeBg: '#131924',
+        nodeCenterBg: '#1a2335',
+        nodeStroke: '#3c4c68',
+        ring1: 'rgba(24, 236, 255, 0.20)',
+        ring2: 'rgba(180, 210, 255, 0.11)',
+        ring3: 'rgba(234, 94, 255, 0.14)',
+      }),
     };
   }
 
   const VIEW_META = {
-    chronicle: { idx: '01/06', title: 'CHRONICLE', sub: 'Episodes, chapters, and raw transcripts across every lineage.' },
-    graph:     { idx: '02/06', title: 'CAUSAL GRAPH', sub: 'Causal links and evidence chains across recorded memory.' },
-    memory:    { idx: '03/06', title: 'MEMORY CORE', sub: 'Always-hot core sections and bi-temporal facts.' },
-    dreaming:  { idx: '04/06', title: 'DREAMING', sub: 'Autonomous sleep consolidation, per-agent tool permissions, and research rigor.' },
-    ops:       { idx: '05/06', title: 'OPS & MCP', sub: 'Cryptographic chain seals, daemon status, and harness setup.' },
-    settings:  { idx: '06/06', title: 'SETTINGS', sub: 'Watcher, backups, security, and staged config.toml diff.' },
+    chronicle: { title: 'CHRONICLE', sub: 'Episodes, chapters, and raw transcripts across every lineage.' },
+    graph:     { title: 'CAUSAL GRAPH', sub: 'Causal links and evidence chains across recorded memory.' },
+    memory:    { title: 'MEMORY CORE', sub: 'Always-hot core sections and bi-temporal facts.' },
+    dreaming:  { title: 'DREAMING', sub: 'Sleep consolidation, per-agent permissions, and research rigor.' },
+    ops:       { title: 'OPS & MCP', sub: 'Cryptographic chain seals, daemon status, and harness setup.' },
+    settings:  { title: 'SETTINGS', sub: 'Defaults, watcher, backups, and transport security.' },
   };
 
   const state = {
@@ -87,24 +92,26 @@
     graphAllMode: false,
     graph3dMode: true,
     graphTransform: { x: 0, y: 0, scale: 1 },
-    orbit: { yaw: 0.42, pitch: 0.32, zoom: 0.96, autoSpin: true, dragging: false, hoverId: null, selectedId: null },
+    _labelEase: new Map(),
+    orbit: { yaw: 0.42, pitch: 0.32, zoom: 0.96, dragging: false, hoverId: null, selectedId: null },
     projected3d: [],
     evidenceOverlay: false,
     evidenceOverlayTouched: false,
     coreSections: [],
-    selectedScope: 'neon',
+    selectedScope: null,
     facts: [],
     ops: null,
     rigorSnap: null,
     agentIdentities: {},
     selectedHarnessSlug: null,
-    wizardAgent: 'neon',
+    wizardAgent: null,
+    wizardBudget: 8192,
+    includeRetiredFacts: true,
     configOriginal: null,
     configDraft: null,
     settingsSection: 'general',
     theme: 'dark',
     time: 0,
-    heroMouse: { x: 0, y: 0 },
     t0: performance.now(),
   };
 
@@ -119,6 +126,36 @@
     if (className) node.className = className;
     if (text !== undefined && text !== null) node.textContent = String(text);
     return node;
+  }
+
+  const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+
+  // Give a non-button row real button semantics (Tab, Enter, Space).
+  function actionable(node, fn, label) {
+    node.tabIndex = 0;
+    node.setAttribute('role', 'button');
+    if (label) node.setAttribute('aria-label', label);
+    node.addEventListener('click', fn);
+    node.addEventListener('keydown', (e) => {
+      if (e.target === node && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); fn(e); }
+    });
+    return node;
+  }
+
+  // Break long paths and IDs after their separators instead of mid-word.
+  function appendBreakable(host, str) {
+    String(str).split(/([/_-])/).forEach((p) => {
+      if (!p) return;
+      host.appendChild(document.createTextNode(p));
+      if (p === '/' || p === '_' || p === '-') host.appendChild(document.createElement('wbr'));
+    });
+    return host;
+  }
+
+  function fmtStamp(iso) {
+    const m = /^(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d)(?::\d\d)?(?:\.\d+)?(.*)$/.exec(iso || '');
+    if (!m) return iso || '—';
+    return `${m[1]} ${m[2]}${m[3] ? ` ${m[3] === 'Z' ? 'UTC' : m[3]}` : ''}`;
   }
 
   // ---- OFFICIAL PROVIDER / HARNESS MONOCHROME SVG MARKS (24x24) ----
@@ -205,6 +242,14 @@
     if (ident && ident.avatar_source) tipParts.push(`pfp:${ident.avatar_source}`);
     box.title = tipParts.join(' · ');
 
+    const drawGlyph = () => {
+      const svg = makeHarnessSvg(k === 'qwen' ? 'qwen' : harness || k);
+      if (svg) { box.appendChild(svg); return; }
+      const mono = el('span', 'agent-avatar-mono', (k || '?').slice(0, 2));
+      mono.style.fontSize = `${Math.max(8, Math.round(size * 0.42))}px`;
+      box.appendChild(mono);
+    };
+
     if (ident && ident.avatar_data_uri) {
       box.classList.add('has-photo');
       const img = document.createElement('img');
@@ -212,6 +257,12 @@
       img.src = ident.avatar_data_uri;
       img.alt = k;
       img.decoding = 'async';
+      img.addEventListener('error', () => {
+        ident.avatar_data_uri = null;
+        box.classList.remove('has-photo');
+        clear(box);
+        drawGlyph();
+      });
       box.appendChild(img);
       if (showCornerHarness && harness && size >= 28) {
         const cornerSvg = makeHarnessSvg(harness, '');
@@ -225,16 +276,7 @@
       return box;
     }
 
-    const svgKey = k === 'qwen' ? 'qwen' : harness;
-    const svg = makeHarnessSvg(svgKey);
-    if (svg) {
-      box.appendChild(svg);
-      return box;
-    }
-
-    const mono = el('span', 'agent-avatar-mono', (k || '?').slice(0, 2));
-    mono.style.fontSize = `${Math.max(8, Math.round(size * 0.42))}px`;
-    box.appendChild(mono);
+    drawGlyph();
     return box;
   }
 
@@ -247,8 +289,8 @@
       opencode: colorFor('savant'),
       grok: colorFor('grok'),
       hermes: colorFor('leona'),
-      cursor: '#60a5fa',
-      omp: '#fbbf24',
+      cursor: token('sky'),
+      omp: token('amber'),
     };
     const box = el('span', 'agent-avatar');
     box.style.width = `${size}px`;
@@ -263,32 +305,48 @@
   function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); }
   function fmtNum(n) { return Number(n || 0).toLocaleString('en-US'); }
 
-  // Mechanical KPI odometer roll-up animation
+  // Mechanical KPI odometer: rolls from the value already on screen, not from zero.
+  const counterRuns = new WeakMap();
   function animateCounter(elNode, target) {
     const end = Number(target || 0);
-    const dur = 420;
+    const from = Number(elNode.textContent.replace(/,/g, '')) || 0;
+    const run = {};
+    counterRuns.set(elNode, run);
+    if (from === end || reduceMotion.matches) { elNode.textContent = fmtNum(end); return; }
     const tStart = performance.now();
-    function step(now) {
-      const p = Math.min(1, (now - tStart) / dur);
-      const eased = 1 - Math.pow(1 - p, 3);
-      elNode.textContent = fmtNum(Math.round(end * eased));
+    const step = (now) => {
+      if (counterRuns.get(elNode) !== run) return;
+      const p = Math.max(0, Math.min(1, (now - tStart) / 420));
+      elNode.textContent = fmtNum(Math.round(from + (end - from) * (1 - Math.pow(1 - p, 3))));
       if (p < 1) requestAnimationFrame(step);
-    }
+    };
     requestAnimationFrame(step);
   }
 
   let toastTimer = null;
-  function showToast(msg) {
+  function showToast(msg, isFault) {
     const t = $('toast');
     t.textContent = msg;
+    t.classList.toggle('fault', !!isFault);
     t.classList.remove('hidden');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => t.classList.add('hidden'), 2400);
+    toastTimer = setTimeout(() => t.classList.add('hidden'), isFault ? 6000 : 2400);
+  }
+  const errText = (err) => String((err && err.message) || err || 'unknown error');
+  const reportFault = (what) => (err) => showToast(`${what}: ${errText(err)}`, true);
+
+  async function copyText(text, label) {
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast(`COPIED ${label}`);
+    } catch (err) {
+      reportFault('COPY FAILED')(err);
+    }
   }
 
   // ---- SAFE AST-LIKE MARKDOWN RENDERER (100% DOM NODES, ZERO innerHTML!) ----
   function appendInlineMd(parent, text) {
-    const re = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*\n]+\*)/g;
+    const re = /(`[^`]+`|\*\*[^*]+\*\*|\*(?=\S)[^*\n]*[^*\s]\*)/g;
     let last = 0, m;
     while ((m = re.exec(text)) !== null) {
       if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
@@ -315,12 +373,17 @@
         i++; continue;
       }
       if (/^\s*---+\s*$/.test(line)) { frag.appendChild(el('hr')); i++; continue; }
-      if (/^#{1,3}\s+/.test(line)) { frag.appendChild(el('h3', '', line.replace(/^#{1,3}\s+/, ''))); i++; continue; }
-      if (line.trim().startsWith('> ')) {
-        const bq = el('blockquote'); appendInlineMd(bq, line.trim().slice(2)); frag.appendChild(bq); i++; continue;
+      if (/^#{1,6}\s+/.test(line)) {
+        const hd = el('h3'); appendInlineMd(hd, line.replace(/^#{1,6}\s+/, '')); frag.appendChild(hd); i++; continue;
+      }
+      if (/^\s*>/.test(line)) {
+        const quoted = [];
+        while (i < lines.length && /^\s*>/.test(lines[i])) { quoted.push(lines[i].replace(/^\s*>\s?/, '')); i++; }
+        const bq = el('blockquote'); appendInlineMd(bq, quoted.join(' ')); frag.appendChild(bq); continue;
       }
       if (/^\s*\d+\.\s+/.test(line)) {
         const ol = el('ol');
+        ol.start = parseInt(line, 10); // items split by blank lines keep their own number
         while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
           const li = el('li'); appendInlineMd(li, lines[i].replace(/^\s*\d+\.\s+/, '')); ol.appendChild(li); i++;
         }
@@ -504,33 +567,16 @@
     'supersedes',
   ]);
 
-  function epistemicColor(status) {
-    const light = state.theme === 'light';
-    switch ((status || '').toLowerCase()) {
-      case 'confirmed':   return light ? '#047857' : '#3ee8a8';
-      case 'inferred':    return light ? '#006d8f' : '#18ecff';
-      case 'speculation': return light ? '#b86800' : '#ffbe3b';
-      case 'refuted':     return light ? '#c93714' : '#ff6b47';
-      case 'parked':      return light ? '#9a1bb5' : '#ea5eff';
-      case 'reopened':    return light ? '#447300' : '#b5f244';
-      case 'closed':      return light ? '#626c7d' : '#7f8fa9';
-      case 'active':      return light ? '#0369a1' : '#52c8ff';
-      default:            return light ? '#5a6374' : '#8898b4';
-    }
-  }
-
-  function evidenceEdgeColor(relType, pal) {
-    const light = state.theme === 'light';
-    switch (relType) {
-      case 'independently_reproduced': return light ? '#047857' : '#3ee8a8';
-      case 'observed_directly':        return light ? '#006d8f' : '#18ecff';
-      case 'derived_from':             return light ? '#b86800' : '#ffbe3b';
-      case 'contradicts':              return light ? '#c93714' : '#ff6b47';
-      case 'supersedes':               return light ? '#9a1bb5' : '#ea5eff';
-      case 'caused_by':                return pal.caused;
-      default:                         return pal.linked;
-    }
-  }
+  const EPISTEMIC_TOKENS = {
+    confirmed: 'emerald', inferred: 'cyan', speculation: 'amber', refuted: 'orange',
+    parked: 'magenta', reopened: 'lime', closed: 'text-muted', active: 'sky',
+  };
+  const EVIDENCE_TOKENS = {
+    independently_reproduced: 'emerald', observed_directly: 'cyan', derived_from: 'amber',
+    contradicts: 'orange', supersedes: 'magenta', caused_by: 'cyan',
+  };
+  const epistemicColor = (status) => token(EPISTEMIC_TOKENS[(status || '').toLowerCase()] || 'text-muted');
+  const evidenceEdgeColor = (relType) => token(EVIDENCE_TOKENS[relType] || 'amber');
 
   function makeEpistemicBadge(status, isInvestigation) {
     if (!status) return null;
@@ -658,7 +704,7 @@
     };
   }
 
-  function draw3DConstellation() {
+  function draw3DConstellation(dt) {
     // Use fast GPU Canvas for ALL 3D views AND for 2D Global (620+ nodes -> zero SVG lag!)
     const useCanvas = state.graph3dMode || state.graphAllMode;
     if (state.view !== 'graph' || !useCanvas || !state.graph) return;
@@ -675,8 +721,8 @@
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
-    if (state.graph3dMode && state.orbit.autoSpin && !state.orbit.dragging && !state.orbit.hoverId) {
-      state.orbit.yaw += 0.0036;
+    if (state.graph3dMode && !state.orbit.dragging && !state.orbit.hoverId) {
+      state.orbit.yaw += dt * 0.216;
     }
 
     const gData = state.graph;
@@ -738,53 +784,71 @@
       });
     }
 
-    // 2. Draw 3D causal beams + traveling data packets (fast batched in full constellation mode!)
+    // 2. Causal beams + traveling packets. Edges sharing a style go into one path, and bloom is a
+    // wide translucent under-stroke, so there is no per-edge state change or shadowBlur.
+    const beams = new Map();
+    const packets = [];
+    const beamLabels = [];
     gData.edges.forEach((e, idx) => {
       const a = projMap.get(e.src_id);
       const b = projMap.get(e.target_id);
       if (!a || !b) return;
       const isEvidence = EVIDENCE_REL_TYPES.has(e.rel_type);
-      const isCaused = e.rel_type === 'caused_by';
-      const connected = !focusId || (e.src_id === focusId || e.target_id === focusId);
-      const col = (state.evidenceOverlay && isEvidence)
-        ? evidenceEdgeColor(e.rel_type, pal)
-        : (isCaused ? pal.caused : pal.linked);
-      const baseAlpha = isFull ? (isCaused || isEvidence ? 0.46 : 0.28) : (isCaused || isEvidence ? 0.86 : 0.65);
-      const alpha = focusId ? (connected ? 0.92 : 0.05) : baseAlpha;
+      const strong = isEvidence || e.rel_type === 'caused_by';
+      const hot = !!focusId && (e.src_id === focusId || e.target_id === focusId);
+      const connected = !focusId || hot;
+      const color = (state.evidenceOverlay && isEvidence)
+        ? evidenceEdgeColor(e.rel_type)
+        : (e.rel_type === 'caused_by' ? pal.caused : pal.linked);
+      const alpha = focusId ? (hot ? 0.92 : 0.05) : (isFull ? (strong ? 0.46 : 0.28) : (strong ? 0.86 : 0.65));
+      const width = hot ? 2.1 : (strong ? (isFull ? 1.25 : 1.9) : (isFull ? 0.85 : 1.3));
+      const dash = !strong ? '4,4' : (e.rel_type === 'contradicts' || e.rel_type === 'supersedes' ? '6,3' : '');
+      const glow = pal.bloom && strong && connected && (!isFull || hot);
+      const key = `${color}|${alpha}|${width}|${dash}|${glow}`;
+      if (!beams.has(key)) beams.set(key, { color, alpha, width, dash, glow, segs: [] });
+      beams.get(key).segs.push(a, b);
 
-      ctx.save();
-      ctx.globalAlpha = alpha;
-      ctx.strokeStyle = col;
-      ctx.lineWidth = focusId && connected ? 2.1 : (isCaused || isEvidence ? (isFull ? 1.25 : 1.9) : (isFull ? 0.85 : 1.3));
-      if (pal.bloom && (!isFull || (focusId && connected)) && (isCaused || isEvidence)) {
-        ctx.shadowColor = col;
-        ctx.shadowBlur = 10;
-      }
-      if (!isCaused && !isEvidence) ctx.setLineDash([4, 4]);
-      else if (e.rel_type === 'contradicts' || e.rel_type === 'supersedes') ctx.setLineDash([6, 3]);
-      ctx.beginPath();
-      ctx.moveTo(a.sx, a.sy);
-      ctx.lineTo(b.sx, b.sy);
-      ctx.stroke();
-
-      // Traveling packets: every edge in 2-hop, every 3rd edge (or all focused edges) in 600-node full mode!
+      // Every edge carries a packet in 2-hop mode; every third one in the full constellation
       if (connected && (!isFull || focusId || idx % 3 === 0)) {
-        const u = (state.time * (isCaused || isEvidence ? 0.48 : 0.32) + idx * 0.19) % 1;
-        const px = a.sx + (b.sx - a.sx) * u;
-        const py = a.sy + (b.sy - a.sy) * u;
-        ctx.fillStyle = pal.packet;
-        ctx.fillRect(px - 1.6, py - 1.6, 3.2, 3.2);
+        const u = (state.time * (strong ? 0.48 : 0.32) + idx * 0.19) % 1;
+        packets.push(a.sx + (b.sx - a.sx) * u, a.sy + (b.sy - a.sy) * u);
       }
-
-      if (state.evidenceOverlay && isEvidence && connected && (!isFull || focusId)) {
-        ctx.shadowBlur = 0;
-        ctx.fillStyle = col;
-        ctx.font = '700 9px "SF Mono", Menlo, monospace';
-        ctx.textAlign = 'center';
-        ctx.fillText(e.rel_type, (a.sx + b.sx) * 0.5, (a.sy + b.sy) * 0.5 - 5);
+      // Relation names only for the hovered node; the on-stage legend covers the rest
+      if (state.evidenceOverlay && isEvidence && hot) {
+        beamLabels.push([e.rel_type, color, (a.sx + b.sx) * 0.5, (a.sy + b.sy) * 0.5 - 5]);
       }
-      ctx.restore();
     });
+
+    ctx.save();
+    [...beams.values()].sort((x, y) => x.alpha - y.alpha).forEach((beam) => {
+      ctx.beginPath();
+      for (let i = 0; i < beam.segs.length; i += 2) {
+        ctx.moveTo(beam.segs[i].sx, beam.segs[i].sy);
+        ctx.lineTo(beam.segs[i + 1].sx, beam.segs[i + 1].sy);
+      }
+      ctx.strokeStyle = beam.color;
+      ctx.setLineDash(beam.dash ? beam.dash.split(',').map(Number) : []);
+      if (beam.glow) {
+        ctx.globalAlpha = beam.alpha * 0.16;
+        ctx.lineWidth = beam.width + 6;
+        ctx.stroke();
+        ctx.globalAlpha = beam.alpha * 0.24;
+        ctx.lineWidth = beam.width + 2.6;
+        ctx.stroke();
+      }
+      ctx.globalAlpha = beam.alpha;
+      ctx.lineWidth = beam.width;
+      ctx.stroke();
+    });
+    ctx.setLineDash([]);
+    ctx.globalAlpha = isFull && !focusId ? 0.5 : 0.9;
+    ctx.fillStyle = pal.packet;
+    for (let i = 0; i < packets.length; i += 2) ctx.fillRect(packets[i] - 1.6, packets[i + 1] - 1.6, 3.2, 3.2);
+    ctx.globalAlpha = 1;
+    ctx.font = '700 9px "SF Mono", Menlo, monospace';
+    ctx.textAlign = 'center';
+    beamLabels.forEach(([text, color, x, y]) => { ctx.fillStyle = color; ctx.fillText(text, x, y); });
+    ctx.restore();
 
     // 3. Depth-sort ALL nodes back-to-front (fast 60fps concentric faux-bloom for 600+ stars!)
     projectedList.sort((a, b) => b.z - a.z);
@@ -870,6 +934,8 @@
 
     // Draw queued HUD callout tags (smart left/right placement + overlap nudge in 2-hop mode!)
     const maxLabels = isFull ? 10 : 60;
+    const rank = (l) => (l.isHover ? 3 : l.isSel ? 2 : l.isCenter ? 1 : 0);
+    labelQueue.sort((a, b) => rank(a) - rank(b)); // the cap below must never drop the hovered label
     const chosen = labelQueue.slice(-maxLabels).map((entry) => {
       const { item, r, isCenter } = entry;
       const { node: n, sx, sy } = item;
@@ -877,7 +943,7 @@
       const rLabel = state.evidenceOverlay ? nodeRigorLabel(n) : '';
       const tagText = rLabel
         ? `${n.author_agent.toUpperCase()} · ${rLabel}`
-        : `${n.author_agent.toUpperCase()} · ${n.kind.toUpperCase()}${isFull ? '' : ` · H${n.hop}`}`;
+        : `${n.author_agent.toUpperCase()} · ${isFull ? n.kind.toUpperCase() : `HOP ${n.hop}`}`;
 
       ctx.font = '700 9.5px "SF Mono", Menlo, monospace';
       const tw1 = ctx.measureText(tagText).width;
@@ -891,23 +957,41 @@
       return { ...entry, shortTitle, tagText, bw, bh, placeLeft, bx, by };
     });
 
-    // Light vertical de-collision pass per side so 2-hop labels stay crisp & readable
+    // Give each tag the nearest free slot, preferring the one it already holds so tags do not
+    // flicker while orbiting. A tag with no room close to its node stays hidden until hovered.
     if (!isFull) {
-      for (const side of [true, false]) {
-        const group = chosen.filter((c) => c.placeLeft === side).sort((a, b) => a.by - b.by);
-        for (let i = 1; i < group.length; i++) {
-          const prev = group[i - 1], cur = group[i];
-          const horizOverlap = !(cur.bx + cur.bw < prev.bx - 4 || cur.bx > prev.bx + prev.bw + 4);
-          if (horizOverlap && cur.by < prev.by + prev.bh + 4) {
-            cur.by = Math.min(h - cur.bh - 4, prev.by + prev.bh + 4);
-          }
+      const floor = h - 46; // keep clear of the hint strip
+      const eased = state._labelEase;
+      const placed = [];
+      const free = (c, y) => y >= 6 && y + c.bh <= floor
+        && !placed.some((p) => c.bx < p.bx + p.bw + 6 && p.bx < c.bx + c.bw + 6 && Math.abs(y - p.slot) < c.bh + 4);
+      [...chosen].sort((a, b) => rank(b) - rank(a) || a.item.node.hop - b.item.node.hop || a.item.idx - b.item.idx).forEach((c) => {
+        const id = c.item.node.id;
+        const held = eased.get(id) || { want: 0, at: 0, alpha: 0 };
+        const reach = rank(c) ? 400 : 64;
+        const offsets = [held.want];
+        for (let d = 0; d <= reach; d += 8) offsets.push(d, -d);
+        const want = offsets.find((d) => free(c, c.by + d));
+        c.hidden = want === undefined;
+        const k = reduceMotion.matches ? 1 : Math.min(1, dt * 10);
+        if (!c.hidden) {
+          c.slot = c.by + want;
+          placed.push(c);
+          held.at = held.alpha < 0.05 ? want : held.at + (want - held.at) * k;
+          held.want = want;
         }
-      }
+        held.alpha += ((c.hidden ? 0 : 1) - held.alpha) * k;
+        eased.set(id, held);
+        c.by += held.at;
+        c.alpha = held.alpha;
+      });
     }
 
-    chosen.forEach(({ item, r, accent, isCenter, isHover, isSel, shortTitle, tagText, bw, bh, placeLeft, bx, by }) => {
+    chosen.forEach(({ item, r, accent, isCenter, isHover, isSel, shortTitle, tagText, bw, bh, placeLeft, bx, by, alpha = 1 }) => {
+      if (alpha < 0.03) return;
       const { sx, sy } = item;
       ctx.save();
+      ctx.globalAlpha = alpha;
       ctx.strokeStyle = accent;
       ctx.lineWidth = 1.2;
       ctx.beginPath();
@@ -932,23 +1016,27 @@
     });
   }
 
-  let lastHeroFrame = 0;
+  let lastFrame = 0;
+  let lastHeroFrame = -Infinity;
   function tickAnimations(now) {
-    state.time += 0.016;
-    // Ambient hero canvas at smooth 30fps (zero wasted GPU cycles!)
-    if (!lastHeroFrame || now - lastHeroFrame >= 33) {
+    // Real elapsed time, so motion runs at the same speed on 60 Hz and 120 Hz displays
+    const dt = lastFrame ? Math.min(0.05, (now - lastFrame) / 1000) : 0;
+    lastFrame = now;
+    const motion = reduceMotion.matches ? 0 : dt;
+    state.time += motion;
+    // Ambient hero canvas at 30fps
+    if (now - lastHeroFrame >= 32) {
       lastHeroFrame = now;
       drawHero3DTerrain();
     }
-    // Graph canvas at full 60-120fps when active
     if (state.view === 'graph' && (state.graph3dMode || state.graphAllMode)) {
-      draw3DConstellation();
+      draw3DConstellation(motion);
     }
     requestAnimationFrame(tickAnimations);
   }
 
   // ---- VIEW SWITCHER WITH LASER SCAN-WIPE ----
-  function switchView(viewName) {
+  function switchView(viewName, opts = {}) {
     closeActiveDropdown();
     state.view = viewName;
     const meta = VIEW_META[viewName];
@@ -962,53 +1050,63 @@
 
     document.querySelectorAll('.view').forEach((v) => v.classList.remove('active'));
     $('view-' + viewName).classList.add('active');
-    document.querySelectorAll('.nav-tab').forEach((t) => t.classList.toggle('active', t.dataset.view === viewName));
+    document.querySelectorAll('.nav-tab').forEach((t) => {
+      const on = t.dataset.view === viewName;
+      t.classList.toggle('active', on);
+      if (on) t.setAttribute('aria-current', 'page'); else t.removeAttribute('aria-current');
+    });
 
     if (viewName === 'graph') {
+      if (opts.load === false) return;
       if (!state.graph) {
-        loadGraph(state.selectedEpisode && state.selectedEpisode.link_count > 0 ? state.selectedEpisode.id : null);
+        const ep = state.selectedEpisode;
+        loadGraph(ep && ep.link_count > 0 ? ep.id : null);
       } else if (!state.graph3dMode) {
         renderCausalGraph2D();
       }
-    } else if (viewName === 'memory' && state.coreSections.length === 0) {
-      loadMemoryAndFacts();
+    } else if (viewName === 'memory') {
+      if (!state.coreSections.length) loadMemoryAndFacts().catch(reportFault('MEMORY LOAD FAILED'));
     } else if (viewName === 'dreaming') {
-      loadDreaming();
+      renderDreaming();
     } else if (viewName === 'ops') {
-      loadOps();
+      renderOps();
     } else if (viewName === 'settings') {
-      loadSettings();
+      renderSettingsPanel();
+      renderSettingsDiff();
     }
   }
 
   // ---- OVERVIEW + 30-DAY SPARKLINE ----
   async function loadOverview() {
-    const [ov, ops, buildLabel, cfg, rigorSnap, identities] = await Promise.all([
-      invoke('get_overview'),
-      invoke('get_ops_snapshot'),
-      invoke('get_build_label'),
-      invoke('get_config_redacted'),
-      invoke('get_rigor_snapshot'),
-      invoke('get_agent_identities'),
-    ]);
+    const settle = (cmd) => invoke(cmd).then((v) => ({ v }), (err) => ({ err }));
+    const [ovR, opsR, buildR, cfgR, rigorR, idR] = await Promise.all([
+      'get_overview', 'get_ops_snapshot', 'get_build_label', 'get_config_redacted', 'get_rigor_snapshot', 'get_agent_identities',
+    ].map(settle));
+
+    if (buildR.v) {
+      $('footer-build-top').textContent = buildR.v.title || 'KIROKU';
+      $('footer-build-sub').textContent = buildR.v.detail || '';
+      $('footer-build-sub').classList.toggle('hidden', !buildR.v.detail);
+    }
+    // Never replace the config underneath staged edits
+    if (cfgR.v && !computeConfigDiffs().length) {
+      state.configOriginal = cfgR.v;
+      state.configDraft = JSON.parse(JSON.stringify(cfgR.v));
+      renderSmartPath($('cfg-path-label'), cfgR.v.config_path);
+      $('cfg-source-label').textContent = cfgR.v.exists ? 'CONFIG SOURCE' : 'CONFIG SOURCE · NOT FOUND';
+    }
+    if (ovR.err) throw ovR.err;
+
+    const ov = ovR.v;
     state.overview = ov;
-    state.ops = ops;
-    state.rigorSnap = rigorSnap;
-    const idMap = {};
-    (identities || []).forEach((it) => { idMap[(it.agent_id || '').toLowerCase()] = it; });
-    state.agentIdentities = idMap;
-    const statusSel = $('ep-status-filter');
-    if (statusSel) {
-      statusSel.classList.toggle('hidden', !(ov.rigor_tagged_count > 0));
+    if (opsR.v) state.ops = opsR.v;
+    if (rigorR.v) state.rigorSnap = rigorR.v;
+    if (idR.v) {
+      state.agentIdentities = {};
+      idR.v.forEach((it) => { state.agentIdentities[(it.agent_id || '').toLowerCase()] = it; });
     }
-    if (!state.configOriginal) {
-      state.configOriginal = cfg;
-      state.configDraft = JSON.parse(JSON.stringify(cfg));
-      renderSmartPath($('cfg-path-label'), cfg.config_path);
-    }
-    $('footer-build-top').textContent = buildLabel.title || 'KIROKU';
-    $('footer-build-sub').textContent = buildLabel.detail || '';
-    $('footer-build-sub').classList.toggle('hidden', !buildLabel.detail);
+    const partial = [opsR, cfgR, rigorR, idR].find((r) => r.err);
+    if (partial) reportFault('PARTIAL SNAPSHOT')(partial.err);
 
     animateCounter($('kpi-episodes'), ov.episodes);
     animateCounter($('kpi-chapters'), ov.chapters);
@@ -1017,32 +1115,91 @@
     animateCounter($('kpi-links'), ov.causal_links);
     animateCounter($('kpi-core'), ov.core_sections);
 
-    $('chain-badge').textContent = `CHAIN OK · ${ov.latest_chain_algo.toUpperCase()}`;
+    // Desktop reads the stored head; it does not verify the chain, so it must not claim to
+    const sealed = ov.chain_scopes > 0;
+    const badge = $('chain-badge');
+    badge.textContent = sealed ? `SEALED · ${ov.latest_chain_algo.toUpperCase()}` : 'UNSEALED';
+    badge.classList.toggle('muted', !sealed);
+    badge.title = 'Latest stored seal head. Run `kiroku verify` to check the chain.';
     $('db-meta').textContent = `SQLITE · ${ov.db_size_mb} MB`;
-    $('chain-head').textContent = `#${ov.latest_chain_head}`;
-    $('scopes-meta').textContent = `${ov.chain_scopes} scopes`;
-    $('latest-date').textContent = (ov.latest_occurred_at || '').slice(0, 10);
-    $('footer-daemon').textContent = ops.daemon_socket_present ? 'DAEMON ONLINE' : 'DAEMON OFFLINE';
-    $('footer-pid').textContent = ops.daemon_pid ? `PID ${ops.daemon_pid}` : 'STANDALONE';
+    $('chain-head').textContent = sealed ? `#${ov.latest_chain_head}` : '—';
+    $('scopes-meta').textContent = `${ov.chain_scopes} ${ov.chain_scopes === 1 ? 'scope' : 'scopes'}`;
+    $('latest-date').textContent = (ov.latest_occurred_at || '').slice(0, 10) || 'no episodes';
     $('footer-rss').textContent = `RAM ${ov.rss_mb} MB`;
+
+    const online = !!(state.ops && state.ops.daemon_socket_present);
+    $('footer-daemon').textContent = online ? 'DAEMON ONLINE' : 'DAEMON OFFLINE';
+    $('footer-dot').classList.toggle('offline', !online);
+    $('footer-pid').textContent = online && state.ops.daemon_pid ? `PID ${state.ops.daemon_pid}` : 'STANDALONE';
 
     renderLineageBars(ov.lineages);
     renderHatchBar(ov.lineages);
-    renderSparkline(ops.activity_30d || []);
+    renderSparkline((state.ops && state.ops.activity_30d) || []);
     renderTrayPopover();
   }
 
-  function renderSparkline(days) {
+  // Re-read everything the user can currently see; other views reload when next opened.
+  async function refreshAll() {
+    const btn = $('refresh-btn');
+    if (btn.disabled) return;
+    btn.disabled = true;
+    btn.classList.add('busy');
+    try {
+      await loadOverview();
+      $('fault-panel').classList.add('hidden');
+      mountWizardControls();
+      mountStatusFilterSelect();
+      state.hubs = [];
+      state.coreSections = [];
+      const center = state.graph && state.graph.center_id;
+      state.graph = null;
+      readerKey += ':stale'; // re-render the open item but keep its scroll position
+      const jobs = [loadFeed()];
+      if (state.view === 'graph') jobs.push(loadGraph(center || null));
+      if (state.view === 'memory') jobs.push(loadMemoryAndFacts());
+      if (state.view === 'ops') renderOps();
+      if (state.view === 'dreaming') renderDreaming();
+      if (state.view === 'settings') { renderSettingsPanel(); renderSettingsDiff(); }
+      await Promise.all(jobs);
+    } catch (err) {
+      if (state.overview) {
+        reportFault('REFRESH FAILED')(err);
+      } else {
+        $('fault-msg').textContent = errText(err);
+        $('fault-panel').classList.remove('hidden');
+      }
+    } finally {
+      btn.disabled = false;
+      btn.classList.remove('busy');
+    }
+  }
+
+  // The store only returns days that have episodes, so lay them onto a real 30-day calendar.
+  function calendarWindow(days, span) {
+    const byDate = new Map(days.map((d) => [d.date, d]));
+    const iso = (dt) => `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+    const end = new Date();
+    end.setHours(12, 0, 0, 0);
+    const last = days.length ? days[days.length - 1].date : '';
+    if (last > iso(end)) end.setTime(new Date(`${last}T12:00:00`).getTime());
+    return Array.from({ length: span }, (_, i) => {
+      const dt = new Date(end);
+      dt.setDate(end.getDate() - (span - 1 - i));
+      return byDate.get(iso(dt)) || { date: iso(dt), total: 0, by_lineage: {} };
+    });
+  }
+
+  function renderSparkline(activity) {
     const host = $('spark-bars');
     clear(host);
-    if (!days.length) return;
+    const days = calendarWindow(activity, 30);
     const maxDay = Math.max(1, ...days.map((d) => d.total));
+    const summary = `${fmtNum(days.reduce((n, d) => n + d.total, 0))} EP`;
     days.forEach((d) => {
       const col = el('div', 'spark-col');
-      const stack = el('div', 'spark-stack');
-      stack.style.height = `${Math.max(10, Math.min(100, (d.total / maxDay) * 100))}%`;
-      const entries = Object.entries(d.by_lineage || {}).sort((a, b) => b[1] - a[1]);
-      entries.forEach(([ag, cnt]) => {
+      const stack = el('div', 'spark-stack' + (d.total ? '' : ' idle'));
+      stack.style.height = d.total ? `${Math.max(10, (d.total / maxDay) * 100)}%` : '2px';
+      Object.entries(d.by_lineage || {}).sort((a, b) => b[1] - a[1]).forEach(([ag, cnt]) => {
         const piece = el('div', 'spark-piece');
         piece.style.flexGrow = String(cnt);
         piece.style.background = colorFor(ag);
@@ -1050,10 +1207,10 @@
       });
       col.appendChild(stack);
       col.addEventListener('mouseenter', () => { $('spark-hover').textContent = `${d.date.slice(5)} · ${d.total} EP`; });
-      col.addEventListener('mouseleave', () => { $('spark-hover').textContent = `${days.length}D LIVE`; });
+      col.addEventListener('mouseleave', () => { $('spark-hover').textContent = summary; });
       host.appendChild(col);
     });
-    $('spark-hover').textContent = `${days.length}D LIVE`;
+    $('spark-hover').textContent = summary;
   }
 
   function renderHatchBar(lineages) {
@@ -1066,7 +1223,7 @@
       seg.style.color = colorFor(l.agent_id);
       seg.style.opacity = state.selectedAuthor && state.selectedAuthor !== l.agent_id ? '0.22' : '0.92';
       seg.title = `${l.agent_id}: ${l.episodes} episodes (${l.pct}%)`;
-      seg.addEventListener('click', () => toggleAuthorFilter(l.agent_id));
+      seg.addEventListener('click', () => { switchView('chronicle'); toggleAuthorFilter(l.agent_id); });
       bar.appendChild(seg);
     });
   }
@@ -1075,6 +1232,7 @@
     const host = $('lineage-bars');
     clear(host);
     const maxEp = Math.max(1, ...lineages.map((l) => l.episodes));
+    if (!lineages.length) { host.appendChild(el('div', 'empty-state', 'No lineages recorded yet.')); return; }
     lineages.forEach((l) => {
       const row = el('div', 'lbar-row' + (state.selectedAuthor === l.agent_id ? ' selected' : ''));
       const identWrap = el('span', 'lbar-ident');
@@ -1089,165 +1247,246 @@
       fill.style.boxShadow = `0 0 10px ${colorFor(l.agent_id)}66`;
       track.appendChild(fill);
       requestAnimationFrame(() => { fill.style.width = `${Math.max(3, (l.episodes / maxEp) * 100)}%`; });
-      row.append(identWrap, track, el('span', 'lbar-count', fmtNum(l.episodes)), el('span', 'lbar-pct', `${Math.round(l.pct)}%`));
-      row.addEventListener('click', () => toggleAuthorFilter(l.agent_id));
+      row.append(identWrap, track, el('span', 'lbar-count', fmtNum(l.episodes)));
+      row.title = `${l.agent_id}: ${l.pct}%`;
+      actionable(row, () => toggleAuthorFilter(l.agent_id), `Filter by ${l.agent_id}, ${l.episodes} episodes`);
+      row.setAttribute('aria-pressed', String(state.selectedAuthor === l.agent_id));
       host.appendChild(row);
     });
   }
 
-  function toggleAuthorFilter(agentId) {
-    state.selectedAuthor = state.selectedAuthor === agentId ? null : agentId;
-    $('filter-status').textContent = state.selectedAuthor
-      ? `FILTER: ${state.selectedAuthor.toUpperCase()} [CLEAR]`
-      : 'ALL LINEAGES';
+  function setAuthorFilter(agentId) {
+    state.selectedAuthor = agentId;
+    const btn = $('filter-status');
+    btn.textContent = agentId ? `${agentId.toUpperCase()} ×` : 'ALL LINEAGES';
+    btn.disabled = !agentId;
+    btn.title = agentId ? 'Clear lineage filter' : '';
     if (state.overview) {
+      const focused = document.activeElement && document.activeElement.closest('.lbar-row');
+      const idx = focused ? [...$('lineage-bars').children].indexOf(focused) : -1;
       renderLineageBars(state.overview.lineages);
       renderHatchBar(state.overview.lineages);
+      if (idx >= 0) $('lineage-bars').children[idx].focus();
     }
-    loadFeed();
+    return loadFeed();
   }
+  const toggleAuthorFilter = (agentId) => setAuthorFilter(state.selectedAuthor === agentId ? null : agentId);
 
   // ---- EPISODES & RAW TRANSCRIPTS FEED ----
+  const EPISODE_LIMIT = 150;
+  const RAW_LIMIT = 120;
+  let feedSeq = 0;
   async function loadFeed() {
-    if (state.feedMode === 'raw') {
-      const rows = await invoke('list_raw_turns', { query: state.searchQuery || null, limit: 120 });
-      state.rawTurns = rows;
-      $('feed-count').textContent = `${rows.length} raw turns`;
-      const list = $('episode-list');
-      clear(list);
-      if (!rows.length) { list.appendChild(el('div', 'empty-state', 'No matching raw turns.')); return; }
-      rows.forEach((rt) => {
-        const row = el('div', 'ep-row' + (state.selectedRaw && state.selectedRaw.id === rt.id ? ' active' : ''));
-        row.style.borderLeftColor = colorFor(rt.author_agent);
-        const av = makeAgentAvatar(rt.role === 'user' ? 'user' : rt.author_agent, {
-          size: 34,
-          color: rt.role === 'user' ? '#3ee8a8' : colorFor(rt.author_agent),
+    const seq = ++feedSeq; // a slow earlier search must not overwrite a newer one
+    const raw = state.feedMode === 'raw';
+    const query = state.searchQuery.trim() || null;
+    try {
+      const rows = raw
+        ? await invoke('list_raw_turns', { query, limit: RAW_LIMIT })
+        : await invoke('list_episodes', {
+          query,
+          author: state.selectedAuthor,
+          category: null,
+          epistemicStatus: state.selectedEpistemicStatus !== 'all' ? state.selectedEpistemicStatus : null,
+          limit: EPISODE_LIMIT,
         });
-        const mid = el('div');
-        mid.appendChild(el('div', 'ep-title', rt.thread_title || rt.conversation_id.slice(0, 24)));
-        const meta = el('div', 'ep-meta');
-        meta.append(el('span', '', rt.local_date), el('span', '', rt.workspace || 'workspace'), el('span', '', rt.model_name || rt.author_agent));
-        mid.appendChild(meta);
-        const right = el('div', 'ep-right');
-        right.appendChild(el('span', 'tag-chip', `${rt.char_count}c`));
-        row.append(av, mid, right);
-        row.addEventListener('click', () => selectRawTurn(rt));
-        list.appendChild(row);
-      });
-      selectRawTurn(rows[0]);
-      return;
+      if (seq !== feedSeq) return;
+      if (raw) state.rawTurns = rows; else state.episodes = rows;
+      renderFeed();
+    } catch (err) {
+      if (seq === feedSeq) reportFault('FEED LOAD FAILED')(err);
     }
+  }
 
-    const rows = await invoke('list_episodes', {
-      query: state.searchQuery || null,
-      author: state.selectedAuthor,
-      category: null,
-      epistemicStatus: state.selectedEpistemicStatus !== 'all' ? state.selectedEpistemicStatus : null,
-      limit: 150,
-    });
-    state.episodes = rows;
-    $('feed-count').textContent = `${rows.length} episodes`;
+  // list_raw_turns takes no author argument, so the lineage filter applies to the fetched turns.
+  const visibleRows = () => (state.feedMode === 'raw'
+    ? state.rawTurns.filter((rt) => !state.selectedAuthor || rt.author_agent === state.selectedAuthor)
+    : state.episodes);
+
+  function renderFeed() {
+    const raw = state.feedMode === 'raw';
+    const rows = visibleRows();
+    const fetched = raw ? state.rawTurns.length : rows.length;
+    const capped = fetched === (raw ? RAW_LIMIT : EPISODE_LIMIT);
+    const scope = `${state.searchQuery.trim() && !raw ? 'top' : 'latest'} ${fetched}`;
+    const noun = raw ? 'turns' : 'episodes';
+    $('feed-count').textContent = rows.length !== fetched
+      ? `${rows.length} of ${capped ? scope : fetched}`
+      : capped ? scope : `${rows.length} ${rows.length === 1 ? noun.slice(0, -1) : noun}`;
+    $('ep-status-filter').classList.toggle('hidden', raw || !(state.overview && state.overview.rigor_tagged_count > 0));
+
     const list = $('episode-list');
     clear(list);
-    if (!rows.length) { list.appendChild(el('div', 'empty-state', 'No matching episodes in current filter.')); return; }
+    if (!rows.length) {
+      const filtered = state.searchQuery.trim() || state.selectedAuthor || (!raw && state.selectedEpistemicStatus !== 'all');
+      const msg = filtered ? `No ${noun} match the current filters.` : `No ${noun} recorded yet.`;
+      list.appendChild(el('div', 'empty-state', msg));
+      showReaderEmpty();
+      return;
+    }
+    rows.forEach((r) => list.appendChild(raw ? makeRawRow(r) : makeEpisodeRow(r)));
+    const prev = raw ? state.selectedRaw : state.selectedEpisode;
+    selectRow((prev && rows.find((r) => r.id === prev.id)) || rows[0]);
+  }
 
-    rows.forEach((ep) => {
-      const row = el('div', 'ep-row' + (state.selectedEpisode && state.selectedEpisode.id === ep.id ? ' active' : ''));
-      row.style.borderLeftColor = colorFor(ep.author_agent);
-      const av = makeAgentAvatar(ep.author_agent, { size: 34 });
-      const mid = el('div');
-      mid.appendChild(el('div', 'ep-title', ep.title));
-      const meta = el('div', 'ep-meta');
-      meta.append(
+  function makeFeedRow(item, avatar, title, metaNodes, rightNodes) {
+    const row = el('div', 'ep-row');
+    row.dataset.id = item.id;
+    row.style.borderLeftColor = colorFor(item.author_agent);
+    const mid = el('div');
+    const titleEl = el('div', 'ep-title', title);
+    titleEl.title = title;
+    const meta = el('div', 'ep-meta');
+    meta.append(...metaNodes);
+    mid.append(titleEl, meta);
+    const right = el('div', 'ep-right');
+    right.append(...rightNodes);
+    row.append(avatar, mid, right);
+    return actionable(row, () => selectRow(item));
+  }
+
+  function makeRawRow(rt) {
+    const who = rt.role === 'user' ? 'user' : rt.author_agent;
+    return makeFeedRow(
+      rt,
+      makeAgentAvatar(who, { size: 34 }),
+      rt.thread_title || rt.conversation_id,
+      [rt.local_date, rt.workspace, rt.model_name || rt.author_agent].filter(Boolean).map((t) => el('span', '', t)),
+      [el('span', 'tag-chip', `${fmtNum(rt.char_count)} ch`)]
+    );
+  }
+
+  function makeEpisodeRow(ep) {
+    const right = [];
+    if (ep.link_count > 0) right.push(el('span', 'link-pill', `◈ ${ep.link_count}`));
+    if (ep.pinned) right.push(el('span', 'pin-pill', 'PIN'));
+    return makeFeedRow(
+      ep,
+      makeAgentAvatar(ep.author_agent, { size: 34 }),
+      ep.title,
+      [
         el('span', '', ep.local_date),
         el('span', 'ep-cat-tag', ep.category),
-        el('span', 'ep-hash', `#${ep.id.slice(-6)}`)
-      );
-      if (ep.epistemic_status) meta.appendChild(makeEpistemicBadge(ep.epistemic_status, false));
-      if (ep.investigation_status && ep.investigation_status !== 'active') {
-        meta.appendChild(makeEpistemicBadge(ep.investigation_status, true));
-      }
-      mid.appendChild(meta);
-      const right = el('div', 'ep-right');
-      if (ep.link_count > 0) right.appendChild(el('span', 'link-pill', `◈ ${ep.link_count}`));
-      if (ep.pinned) right.appendChild(el('span', 'pin-pill', 'PIN'));
-      row.append(av, mid, right);
-      row.addEventListener('click', () => selectEpisode(ep));
-      list.appendChild(row);
-    });
-
-    if (!state.selectedEpisode || !rows.some((r) => r.id === state.selectedEpisode.id)) selectEpisode(rows[0]);
-  }
-
-  function selectRawTurn(rt) {
-    state.selectedRaw = rt;
-    $('reader-kicker-title').textContent = 'RAW TRANSCRIPT TURN';
-    const body = $('reader-body');
-    clear(body);
-    const header = el('div', 'reader-header');
-    const kicker = el('div', 'reader-kicker');
-    kicker.appendChild(makeAgentAvatar(rt.role === 'user' ? 'user' : rt.author_agent, { size: 28, cornerBadge: true }));
-    const chip = el('span', 'lineage-chip', rt.author_agent);
-    chip.style.background = colorFor(rt.author_agent);
-    kicker.append(chip, el('span', 'mono-bright', rt.role.toUpperCase()), el('span', 'dot-sep', '·'), el('span', 'mono-dim', rt.local_date));
-    header.append(kicker, el('h2', 'reader-title', rt.thread_title || 'Untitled Thread'));
-    const grid = el('div', 'reader-meta-grid');
-    [['CONVERSATION', rt.conversation_id], ['WORKSPACE / KIND', `${rt.workspace} · ${rt.thread_kind}`], ['MODEL / STEP', `${rt.model_name || '—'} · #${rt.step_index}`]].forEach(([k, v]) => {
-      const box = el('div'); box.append(el('span', 'meta-k', k), el('span', 'meta-v', v)); grid.appendChild(box);
-    });
-    header.appendChild(grid);
-    body.append(header, renderSafeMarkdown(rt.snippet));
-  }
-
-  function selectEpisode(ep) {
-    state.selectedEpisode = ep;
-    $('reader-kicker-title').textContent = 'EPISODE READER';
-    document.querySelectorAll('.ep-row').forEach((n, idx) => {
-      n.classList.toggle('active', state.episodes[idx] && state.episodes[idx].id === ep.id);
-    });
-
-    const body = $('reader-body');
-    clear(body);
-    const header = el('div', 'reader-header');
-    const kicker = el('div', 'reader-kicker');
-    kicker.appendChild(makeAgentAvatar(ep.author_agent, { size: 30, cornerBadge: true }));
-    const lchip = el('span', 'lineage-chip', ep.author_agent);
-    lchip.style.background = colorFor(ep.author_agent);
-    kicker.append(
-      lchip, el('span', 'mono-dim', ep.local_date), el('span', 'dot-sep', '·'),
-      el('span', 'mono-bright', ep.category.toUpperCase()), el('span', 'dot-sep', '·'),
-      el('span', 'mono-dim', `SIG:${ep.significance.toUpperCase()}`)
+        el('span', 'ep-hash', `#${ep.id.slice(-6)}`),
+        ...rigorBadges(ep),
+      ],
+      right
     );
-    if (ep.epistemic_status) kicker.appendChild(makeEpistemicBadge(ep.epistemic_status, false));
-    if (ep.investigation_status && ep.investigation_status !== 'active') {
-      kicker.appendChild(makeEpistemicBadge(ep.investigation_status, true));
-    }
-    header.append(kicker, el('h2', 'reader-title', ep.title));
+  }
 
+  // `active` is the default investigation state, so it carries no information as a badge.
+  function rigorBadges(item) {
+    const out = [];
+    if (item.epistemic_status) out.push(makeEpistemicBadge(item.epistemic_status, false));
+    if (item.investigation_status && item.investigation_status !== 'active') {
+      out.push(makeEpistemicBadge(item.investigation_status, true));
+    }
+    return out;
+  }
+
+  // ---- READER ----
+  // Keyed by item + theme: a refresh that keeps the selection leaves the reader and its scroll alone.
+  let readerKey = '';
+  function selectRow(item) {
+    const raw = state.feedMode === 'raw';
+    if (raw) state.selectedRaw = item; else state.selectedEpisode = item;
+    // Roving tabindex: the feed is one Tab stop, not one per row
+    [...$('episode-list').children].forEach((n) => {
+      const on = n.dataset.id === item.id;
+      n.classList.toggle('active', on);
+      n.tabIndex = on ? 0 : -1;
+    });
+    const itemKey = `${raw ? 'raw' : 'ep'}:${item.id}`;
+    const key = `${itemKey}:${state.theme}`;
+    if (key === readerKey) return;
+    const body = $('reader-body');
+    const keepScroll = readerKey.startsWith(`${itemKey}:`) ? body.scrollTop : 0;
+    readerKey = key;
+    $('reader-kicker-title').textContent = raw ? 'RAW TRANSCRIPT TURN' : 'EPISODE READER';
+    clear(body);
+    if (raw) renderRawTurn(body, item); else renderEpisode(body, item);
+    body.scrollTop = keepScroll;
+    syncReaderActions();
+  }
+
+  function showReaderEmpty() {
+    readerKey = '';
+    if (state.feedMode === 'raw') state.selectedRaw = null; else state.selectedEpisode = null;
+    const body = $('reader-body');
+    clear(body);
+    body.appendChild(el('div', 'empty-state', 'Nothing selected.'));
+    syncReaderActions();
+  }
+
+  const readerItem = () => (state.feedMode === 'raw' ? state.selectedRaw : state.selectedEpisode);
+
+  function syncReaderActions() {
+    const raw = state.feedMode === 'raw';
+    const item = readerItem();
+    $('btn-copy-id').disabled = !item;
+    $('btn-open-graph').classList.toggle('hidden', raw);
+    $('btn-open-graph').disabled = !item || !(item.link_count > 0);
+    $('btn-open-graph').title = $('btn-open-graph').disabled ? 'This episode has no causal links' : 'Inspect causal graph (g)';
+  }
+
+  function openSelectedInGraph() {
+    const ep = state.feedMode === 'raw' ? null : state.selectedEpisode;
+    if (!ep) return;
+    if (!(ep.link_count > 0)) { showToast('THIS EPISODE HAS NO CAUSAL LINKS'); return; }
+    switchView('graph', { load: false });
+    loadGraph(ep.id, true);
+  }
+
+  function makeMetaGrid(cells) {
     const grid = el('div', 'reader-meta-grid');
-    [
-      ['EPISODE ID', ep.id, true],
-      ['OCCURRED AT', ep.occurred_at, false],
-      ['MOOD / LINKS', `${ep.mood || 'neutral'} · ${ep.link_count} causal links`, false],
-    ].forEach(([k, v, smart]) => {
+    cells.forEach(([k, v]) => {
       const box = el('div');
-      box.appendChild(el('span', 'meta-k', k));
-      const valEl = el('span', 'meta-v');
-      if (smart && v) {
-        valEl.style.wordBreak = 'normal';
-        valEl.style.overflowWrap = 'break-word';
-        String(v).split(/(-)/).forEach((p) => {
-          if (!p) return;
-          valEl.appendChild(document.createTextNode(p));
-          if (p === '-') valEl.appendChild(document.createElement('wbr'));
-        });
-      } else {
-        valEl.textContent = v || '—';
-      }
-      box.appendChild(valEl);
+      box.append(el('span', 'meta-k', k), appendBreakable(el('span', 'meta-v'), v || '—'));
       grid.appendChild(box);
     });
-    header.appendChild(grid);
+    return grid;
+  }
+
+  function makeLineageChip(agentId) {
+    const chip = el('span', 'lineage-chip', agentId);
+    chip.style.background = colorFor(agentId);
+    return chip;
+  }
+
+  function renderRawTurn(body, rt) {
+    const header = el('div', 'reader-header');
+    const kicker = el('div', 'reader-kicker');
+    kicker.append(
+      makeAgentAvatar(rt.role === 'user' ? 'user' : rt.author_agent, { size: 28, cornerBadge: true }),
+      makeLineageChip(rt.author_agent),
+      el('span', 'mono-bright', rt.role.toUpperCase()), el('span', 'dot-sep', '·'), el('span', 'mono-dim', fmtStamp(rt.occurred_at))
+    );
+    header.append(kicker, el('h2', 'reader-title', rt.thread_title || 'Untitled Thread'), makeMetaGrid([
+      ['CONVERSATION', rt.conversation_id],
+      ['WORKSPACE / KIND', [rt.workspace, rt.thread_kind].filter(Boolean).join(' · ')],
+      ['MODEL / STEP', `${rt.model_name || '—'} · #${rt.step_index}`],
+    ]));
+    body.append(header, renderSafeMarkdown(rt.snippet));
+    if (rt.char_count > rt.snippet.length) {
+      body.appendChild(el('div', 'empty-state', `Preview of ${fmtNum(rt.char_count)} characters.`));
+    }
+  }
+
+  function renderEpisode(body, ep) {
+    const header = el('div', 'reader-header');
+    const kicker = el('div', 'reader-kicker');
+    kicker.append(
+      makeAgentAvatar(ep.author_agent, { size: 30, cornerBadge: true }),
+      makeLineageChip(ep.author_agent), el('span', 'mono-dim', ep.local_date), el('span', 'dot-sep', '·'),
+      el('span', 'mono-bright', ep.category.toUpperCase()), el('span', 'dot-sep', '·'),
+      el('span', 'mono-dim', `SIG:${ep.significance.toUpperCase()}`),
+      ...rigorBadges(ep)
+    );
+    header.append(kicker, el('h2', 'reader-title', ep.title), makeMetaGrid([
+      ['EPISODE ID', ep.id],
+      ['OCCURRED AT', fmtStamp(ep.occurred_at)],
+      ['MOOD', ep.mood],
+    ]));
 
     if (ep.tags.length || ep.projects.length || ep.people.length) {
       const chips = el('div', 'chip-row');
@@ -1261,20 +1500,17 @@
     header.appendChild(evidenceHost);
     body.append(header, renderSafeMarkdown(ep.narrative));
 
-    // Hydrate real evidence metadata, genealogy edges, and epistemic transitions cleanly
-    const targetId = ep.id;
-    invoke('get_item_evidence', { itemType: 'episode', itemId: targetId }).then((details) => {
-      if (!state.selectedEpisode || state.selectedEpisode.id !== targetId) return;
-      renderReaderEvidencePanel(evidenceHost, ep, details);
-    }).catch(() => {});
+    // Hydrate evidence metadata, genealogy edges, and epistemic transitions
+    invoke('get_item_evidence', { itemType: 'episode', itemId: ep.id }).then((details) => {
+      if (evidenceHost.isConnected) renderReaderEvidencePanel(evidenceHost, ep, details);
+    }).catch(reportFault('EVIDENCE LOAD FAILED'));
   }
 
   function renderReaderEvidencePanel(host, ep, details) {
     const evEdges = (details && details.edges || []).filter((e) => EVIDENCE_REL_TYPES.has(e.rel_type));
     const transitions = (details && details.transitions) || [];
     const hasFields = Boolean(
-      ep.epistemic_status || ep.investigation_status || ep.evidence_basis
-      || ep.evidence_ref || ep.rival_refutation || ep.reconsider_if
+      ep.evidence_basis || ep.evidence_ref || ep.rival_refutation || ep.reconsider_if
     );
     if (!hasFields && !evEdges.length && !transitions.length) return;
 
@@ -1287,8 +1523,6 @@
     badges.style.display = 'flex';
     badges.style.gap = '6px';
     badges.style.flexWrap = 'wrap';
-    if (ep.epistemic_status) badges.appendChild(makeEpistemicBadge(ep.epistemic_status, false));
-    if (ep.investigation_status) badges.appendChild(makeEpistemicBadge(ep.investigation_status, true));
     if (ep.evidence_basis) badges.appendChild(el('span', 'tag-chip', `basis:${ep.evidence_basis}`));
     head.appendChild(badges);
     panel.appendChild(head);
@@ -1315,12 +1549,12 @@
         const er = el('div', 'rigor-edge-row');
         const dirTag = el('span', 'mono-dim', edge.direction === 'outgoing' ? '→' : '←');
         const relChip = el('span', 'epi-pill', edge.rel_type);
-        const col = evidenceEdgeColor(edge.rel_type, themePalette());
+        const col = evidenceEdgeColor(edge.rel_type);
         relChip.style.borderColor = col;
         relChip.style.color = col;
         er.append(dirTag, relChip, el('span', 'rigor-edge-title', edge.peer_title), el('span', 'mono-dim', edge.peer_kind));
-        er.addEventListener('click', () => {
-          switchView('graph');
+        actionable(er, () => {
+          switchView('graph', { load: false });
           loadGraph(edge.peer_id, true);
         });
         elist.appendChild(er);
@@ -1343,7 +1577,7 @@
         }
         const actor = el('span', 'mono-strong', `${tr.actor_agent.toUpperCase()} · ${parts.join(' | ') || 'updated'}`);
         actor.style.color = colorFor(tr.actor_agent);
-        top.append(actor, el('span', 'mono-dim', (tr.transitioned_at || '').slice(0, 16).replace('T', ' ')));
+        top.append(actor, el('span', 'mono-dim', fmtStamp(tr.transitioned_at)));
         row.appendChild(top);
         if (tr.reason) row.appendChild(el('div', 'mono-dim', tr.reason));
         if (tr.evidence_ref) row.appendChild(el('div', 'mono-bright', `ref: ${tr.evidence_ref}`));
@@ -1356,70 +1590,101 @@
   }
 
   // ---- GRAPH LOADING, 3D ORBIT INTERACTION & 2D FALLBACK ----
+  const EVIDENCE_BTN = () => `▪ EVIDENCE: ${state.evidenceOverlay ? 'ON' : 'OFF'}`;
+  function syncEvidenceUi() {
+    const btn = $('btn-evidence-mode');
+    btn.textContent = EVIDENCE_BTN();
+    btn.classList.toggle('active', state.evidenceOverlay);
+    btn.setAttribute('aria-pressed', String(state.evidenceOverlay));
+    const legend = $('graph-ev-legend');
+    clear(legend);
+    const present = state.evidenceOverlay && state.graph
+      ? [...EVIDENCE_REL_TYPES].filter((rel) => state.graph.edges.some((e) => e.rel_type === rel))
+      : [];
+    present.forEach((rel) => {
+      const item = el('span', 'leg-item');
+      const line = el('i', 'leg-line');
+      line.style.background = evidenceEdgeColor(rel);
+      item.append(line, document.createTextNode(rel));
+      legend.appendChild(item);
+    });
+    legend.classList.toggle('hidden', !present.length);
+  }
+
+  function setGraphNotice(text) {
+    $('graph-empty').textContent = text || '';
+    $('graph-empty').classList.toggle('hidden', !text);
+    $('graph-3d-hint').classList.toggle('hidden', !!text || !(state.graph3dMode || state.graphAllMode));
+  }
+
+  let graphSeq = 0;
   async function loadGraph(centerId, forceFocus) {
-    if (state.hubs.length === 0) {
-      state.hubs = await invoke('get_top_hubs');
-      renderHubList();
-    }
+    const seq = ++graphSeq;
     if (forceFocus === true) state.graphAllMode = false;
     else if (forceFocus === false) state.graphAllMode = true;
-
-    if (state.graphAllMode) {
-      state.graph = await invoke('get_full_graph');
-      $('btn-graph-scope').textContent = `◉ GLOBAL (${state.graph.nodes.length})`;
-      $('btn-graph-scope').classList.add('active');
-      $('graph-meta').textContent = `${state.graph.nodes.length} NODES · ${state.graph.edges.length} EDGES`;
-    } else {
-      state.graph = await invoke('get_causal_graph', { centerId: centerId || null });
-      $('btn-graph-scope').textContent = '◉ GLOBAL';
-      $('btn-graph-scope').classList.remove('active');
-      const centerNode = state.graph.nodes.find((n) => n.id === state.graph.center_id);
-      const centerTitle = centerNode
-        ? (centerNode.title.length > 34 ? centerNode.title.slice(0, 33) + '…' : centerNode.title)
-        : '';
-      $('graph-meta').textContent = `${state.graph.nodes.length} NODES · ${state.graph.edges.length} EDGES${centerTitle ? ` · ${centerTitle}` : ''}`;
+    if (!state.graph) setGraphNotice('Loading graph…');
+    try {
+      const [hubs, graph] = await Promise.all([
+        state.hubs.length ? state.hubs : invoke('get_top_hubs'),
+        state.graphAllMode ? invoke('get_full_graph') : invoke('get_causal_graph', { centerId: centerId || null }),
+      ]);
+      if (seq !== graphSeq) return;
+      state.hubs = hubs;
+      state.graph = graph;
+    } catch (err) {
+      if (seq === graphSeq) setGraphNotice(`Graph load failed: ${errText(err)}`);
+      return;
     }
 
-    state._coords3d = build3DNodeCoords(state.graph);
-    state.orbit.selectedId = state.graph.center_id;
+    const g = state.graph;
+    const centerNode = g.nodes.find((n) => n.id === g.center_id);
+    $('btn-graph-scope').classList.toggle('active', state.graphAllMode);
+    $('btn-graph-scope').setAttribute('aria-pressed', String(state.graphAllMode));
+    $('graph-meta').textContent = `${g.nodes.length} NODES · ${g.edges.length} EDGES${!state.graphAllMode && centerNode ? ` · ${centerNode.title}` : ''}`;
+    $('graph-meta').title = centerNode ? centerNode.title : '';
+
+    state._coords3d = build3DNodeCoords(g);
+    state._labelEase = new Map();
+    state.projected3d = [];
+    state.orbit.hoverId = null;
+    state.orbit.selectedId = g.center_id;
     state.graphTransform = { x: 0, y: 0, scale: 1 };
-    if (!state.evidenceOverlayTouched && state.graph.has_rigor_data) {
-      state.evidenceOverlay = true;
-    }
-    const evBtn = $('btn-evidence-mode');
-    if (evBtn) {
-      evBtn.textContent = state.evidenceOverlay ? '▪ EVIDENCE: ON' : '▪ EVIDENCE: OFF';
-      evBtn.classList.toggle('active', state.evidenceOverlay);
-    }
-    if (state._syncGraphSurface) state._syncGraphSurface();
+    if (!state.evidenceOverlayTouched && g.has_rigor_data) state.evidenceOverlay = true;
+    syncEvidenceUi();
+    state._syncGraphSurface();
+    setGraphNotice(g.nodes.length ? '' : 'No causal links recorded yet. Links appear here once episodes use caused_by or linked_to.');
     renderHubList();
-    const initialNode = state.graph.nodes.find((n) => n.id === state.graph.center_id) || state.graph.nodes[0];
+    const initialNode = centerNode || g.nodes[0];
     if (initialNode) showGraphNodeDetail(initialNode);
-    if (!state.graph3dMode && !state.graphAllMode) renderCausalGraph2D();
   }
 
   function renderHubList() {
     const host = $('hub-list');
     clear(host);
-    $('hub-count').textContent = `${state.hubs.length} hubs`;
+    $('hub-count').textContent = state.hubs.length ? `${state.hubs.length} hubs` : '';
+    if (!state.hubs.length) { host.appendChild(el('div', 'empty-state', 'No linked episodes yet.')); return; }
     state.hubs.forEach((h) => {
       const item = el('div', 'hub-item' + (state.graph && state.graph.center_id === h.id ? ' active' : ''));
       const top = el('div', 'hub-top');
       const authWrap = el('span', 'lbar-ident');
       authWrap.appendChild(makeAgentAvatar(h.author_agent, { size: 18 }));
-      const auth = el('span', '', h.author_agent.toUpperCase());
+      const auth = el('span', 'lbar-name', h.author_agent);
       auth.style.color = colorFor(h.author_agent);
       authWrap.appendChild(auth);
       top.append(authWrap, el('span', '', `${h.degree} LINKS · ${h.date}`));
-      item.append(top, el('div', 'hub-title', h.title));
-      item.addEventListener('click', () => loadGraph(h.id, true));
-      host.appendChild(item);
+      const title = el('div', 'hub-title', h.title);
+      title.title = h.title;
+      item.append(top, title);
+      host.appendChild(actionable(item, () => loadGraph(h.id, true)));
     });
   }
 
+  // In the full constellation Rust reuses `hop` as a connectivity tier, not a distance.
+  const TIER_NAMES = ['HUB', 'LINKED', 'STANDALONE'];
   function showGraphNodeDetail(n) {
     state.orbit.selectedId = n.id;
-    $('graph-hop-badge').textContent = `HOP ${n.hop} · ${n.kind.toUpperCase()}`;
+    state.graphDetailNode = n;
+    $('graph-hop-badge').textContent = `${state.graphAllMode ? TIER_NAMES[n.hop] || 'LINKED' : `HOP ${n.hop}`} · ${n.kind.toUpperCase()}`;
     const host = $('graph-node-detail');
     clear(host);
     const topRow = el('div');
@@ -1429,14 +1694,8 @@
     topRow.style.flexWrap = 'wrap';
     topRow.style.marginBottom = '6px';
     topRow.appendChild(makeAgentAvatar(n.author_agent, { size: 24, cornerBadge: false }));
-    const chip = el('span', 'lineage-chip', n.author_agent);
-    chip.style.background = colorFor(n.author_agent);
-    topRow.appendChild(chip);
-    if (n.epistemic_status) topRow.appendChild(makeEpistemicBadge(n.epistemic_status, false));
-    if (n.investigation_status && n.investigation_status !== 'active') {
-      topRow.appendChild(makeEpistemicBadge(n.investigation_status, true));
-    }
-    host.append(topRow, el('div', 'ep-title', n.title), el('div', 'mono-dim', `${n.date} · ${n.id}`));
+    topRow.append(makeLineageChip(n.author_agent), ...rigorBadges(n));
+    host.append(topRow, el('div', 'ep-title', n.title), appendBreakable(el('div', 'mono-dim'), `${n.date} · ${n.id}`));
     if (n.evidence_ref || n.reconsider_if || n.rival_refutation) {
       const box = el('div', 'fact-rigor-detail');
       if (n.evidence_ref) box.appendChild(el('div', '', `REF: ${n.evidence_ref}`));
@@ -1444,15 +1703,80 @@
       if (n.rival_refutation) box.appendChild(el('div', '', `RIVAL: ${n.rival_refutation}`));
       host.appendChild(box);
     }
-    const p = el('p', '', n.snippet || 'No summary snippet.');
+    const p = el('p', '', n.snippet);
     p.style.color = 'var(--text-dim)';
     p.style.marginTop = '8px';
     host.appendChild(p);
     if (state.graph && (n.id !== state.graph.center_id || state.graphAllMode)) {
-      const btn = el('button', 'mini-btn', 'FOCUS 2-HOP GRAPH ON THIS NODE');
+      const btn = el('button', 'mini-btn', 'FOCUS ON THIS NODE');
       btn.addEventListener('click', () => loadGraph(n.id, true));
       host.appendChild(btn);
     }
+  }
+
+  // Trim to a pixel width; character counts misjudge capitals and wide glyphs.
+  const measureCtx = document.createElement('canvas').getContext('2d');
+  function fitText(text, font, maxW) {
+    measureCtx.font = font;
+    if (measureCtx.measureText(text).width <= maxW) return text;
+    let lo = 0, hi = text.length;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (measureCtx.measureText(`${text.slice(0, mid)}…`).width <= maxW) lo = mid; else hi = mid - 1;
+    }
+    return `${text.slice(0, lo).trimEnd()}…`;
+  }
+
+  // Zoom about the middle of the stage rather than the SVG origin.
+  function graphViewportTransform() {
+    const { x, y, scale } = state.graphTransform;
+    const { cx, cy, fit } = state._svgFrame;
+    const k = scale * fit;
+    return `translate(${x + cx * (1 - k)} ${y + cy * (1 - k)}) scale(${k})`;
+  }
+  function applyGraphTransform() {
+    const vp = document.getElementById('graph-vp');
+    if (vp) vp.setAttribute('transform', graphViewportTransform());
+  }
+
+  // Focus node in the middle, neighbours in columns either side, nearest hop innermost.
+  // Cards never overlap; `fit` shrinks the whole sheet when it outgrows the stage.
+  function layoutGraph2D(gData, stageW, stageH, cardH) {
+    const COL_W = 206, ROW_H = cardH + 12, FIRST = 265;
+    const cx = stageW / 2, cy = stageH / 2;
+    const pos = new Map();
+    const perCol = Math.max(3, Math.floor((stageH - 24) / ROW_H));
+    const parentSide = new Map();
+    const sides = { '-1': [], 1: [] };
+    gData.nodes.forEach((n) => {
+      if (n.hop === 0) { pos.set(n.id, { x: cx, y: cy }); return; }
+      let side = sides['-1'].length <= sides[1].length ? -1 : 1;
+      if (n.hop >= 2) {
+        const link = gData.edges.find((e) => (e.src_id === n.id && parentSide.has(e.target_id)) || (e.target_id === n.id && parentSide.has(e.src_id)));
+        const want = link && parentSide.get(link.src_id === n.id ? link.target_id : link.src_id);
+        if (want && sides[want].length < sides[-want].length + perCol) side = want;
+      }
+      parentSide.set(n.id, side);
+      sides[side].push(n);
+    });
+    let cols = 0;
+    [-1, 1].forEach((side) => {
+      const list = sides[side]; // nodes arrive sorted by hop
+      let col = 0;
+      for (let i = 0; i < list.length; col++) {
+        const hop = list[i].hop;
+        let run = list.slice(i, i + perCol);
+        const split = run.findIndex((n) => n.hop !== hop);
+        if (split > 0) run = run.slice(0, split); // start each hop on its own column
+        const gap = Math.min(ROW_H * 1.6, (stageH - 24) / run.length);
+        run.forEach((n, r) => pos.set(n.id, { x: cx + side * (FIRST + col * COL_W), y: cy + (r - (run.length - 1) / 2) * gap }));
+        i += run.length;
+      }
+      cols = Math.max(cols, col);
+    });
+    const needW = 2 * (FIRST + Math.max(0, cols - 1) * COL_W + 96);
+    state._svgFrame = { cx, cy, fit: Math.min(1, stageW / needW) };
+    return pos;
   }
 
   function renderCausalGraph2D() {
@@ -1460,23 +1784,10 @@
     clear(svg);
     const gData = state.graph;
     if (!gData || !gData.nodes.length) return;
-
     const rect = svg.getBoundingClientRect();
-    const cx = Math.max(360, rect.width / 2);
-    const cy = Math.max(240, rect.height / 2);
-    const hop0 = gData.nodes.filter((n) => n.hop === 0);
-    const hop1 = gData.nodes.filter((n) => n.hop === 1);
-    const hop2 = gData.nodes.filter((n) => n.hop >= 2);
-    const pos = new Map();
-    hop0.forEach((n) => pos.set(n.id, { x: cx, y: cy }));
-    hop1.forEach((n, i) => {
-      const a = (i / Math.max(1, hop1.length)) * Math.PI * 2 - Math.PI / 2;
-      pos.set(n.id, { x: cx + Math.cos(a) * 215, y: cy + Math.sin(a) * 148 });
-    });
-    hop2.forEach((n, i) => {
-      const a = (i / Math.max(1, hop2.length)) * Math.PI * 2 - Math.PI / 4;
-      pos.set(n.id, { x: cx + Math.cos(a) * 380, y: cy + Math.sin(a) * 260 });
-    });
+    if (!rect.width) return;
+    const cardH = state.evidenceOverlay && gData.nodes.some(nodeRigorLabel) ? 62 : 50;
+    const pos = layoutGraph2D(gData, rect.width, rect.height, cardH);
 
     const NS = 'http://www.w3.org/2000/svg';
     const svgEl = (tag, attrs) => {
@@ -1500,9 +1811,8 @@
     defs.append(glow, makeArrow('arrow-caused', pal.caused), makeArrow('arrow-linked', pal.linked));
     svg.appendChild(defs);
 
-    const vp = svgEl('g', { id: 'graph-vp', transform: `translate(${state.graphTransform.x} ${state.graphTransform.y}) scale(${state.graphTransform.scale})` });
-    vp.appendChild(svgEl('ellipse', { cx, cy, rx: 215, ry: 148, fill: 'none', stroke: pal.ring1, 'stroke-dasharray': '4 5' }));
-    vp.appendChild(svgEl('ellipse', { cx, cy, rx: 380, ry: 260, fill: 'none', stroke: pal.ring2, 'stroke-dasharray': '2 7' }));
+    const vp = svgEl('g', { id: 'graph-vp', transform: graphViewportTransform() });
+    const halfW = (id) => (id === gData.center_id ? 105 : 84);
 
     gData.edges.forEach((e) => {
       const p1 = pos.get(e.src_id), p2 = pos.get(e.target_id);
@@ -1510,10 +1820,15 @@
       const isEvidence = EVIDENCE_REL_TYPES.has(e.rel_type);
       const isCaused = e.rel_type === 'caused_by';
       const stroke = (state.evidenceOverlay && isEvidence)
-        ? evidenceEdgeColor(e.rel_type, pal)
+        ? evidenceEdgeColor(e.rel_type)
         : (isCaused ? pal.caused : pal.linked);
-      const mx = (p1.x + p2.x) / 2, my = (p1.y + p2.y) / 2 - 18;
-      const d = `M ${p1.x} ${p1.y} Q ${mx} ${my} ${p2.x} ${p2.y}`;
+      // Leave and enter through the card edges that face each other
+      const dir = p2.x === p1.x ? 0 : Math.sign(p2.x - p1.x);
+      const x1 = p1.x + (dir || 1) * halfW(e.src_id);
+      const x2 = p2.x - (dir || -1) * halfW(e.target_id);
+      const bend = dir ? Math.max(18, Math.abs(x2 - x1) * 0.45) : 24;
+      const mx = (x1 + x2) / 2, my = (p1.y + p2.y) / 2;
+      const d = `M ${x1} ${p1.y} C ${x1 + (dir || 1) * bend} ${p1.y} ${x2 - (dir || -1) * bend} ${p2.y} ${x2} ${p2.y}`;
       vp.appendChild(svgEl('path', {
         d, fill: 'none', stroke,
         'stroke-width': isCaused || isEvidence ? 1.85 : 1.3,
@@ -1524,11 +1839,6 @@
       if ((isCaused || isEvidence) && pal.bloom) {
         vp.appendChild(svgEl('path', { d, fill: 'none', stroke, 'stroke-width': 2, 'stroke-opacity': 0.88, filter: 'url(#glow-cyan)', class: 'edge-pulse' }));
       }
-      if (state.evidenceOverlay && isEvidence) {
-        const lbl = svgEl('text', { x: mx, y: my - 4, 'text-anchor': 'middle', fill: stroke, 'font-family': 'ui-monospace, Menlo, monospace', 'font-size': 9, 'font-weight': 700 });
-        lbl.textContent = e.rel_type;
-        vp.appendChild(lbl);
-      }
     });
 
     gData.nodes.forEach((n) => {
@@ -1538,20 +1848,23 @@
       const w = n.hop === 0 ? 210 : 168;
       const h = rLabel ? (n.hop === 0 ? 74 : 62) : (n.hop === 0 ? 60 : 50);
       const accent = colorFor(n.author_agent);
-      const g = svgEl('g', { transform: `translate(${p.x - w / 2} ${p.y - h / 2})`, style: 'cursor:pointer' });
+      const g = svgEl('g', { transform: `translate(${p.x - w / 2} ${p.y - h / 2})`, class: 'graph-node' });
       g.appendChild(svgEl('rect', {
         width: w, height: h,
         fill: n.hop === 0 ? pal.nodeCenterBg : pal.nodeBg,
         stroke: n.hop === 0 ? accent : pal.nodeStroke,
         'stroke-width': n.hop === 0 ? 2 : 1.2,
-        filter: (n.hop === 0 && pal.bloom) ? 'url(#glow-cyan)' : '',
+        filter: (n.hop === 0 && pal.bloom) ? 'url(#glow-cyan)' : 'none',
       }));
       g.appendChild(svgEl('rect', { width: 4, height: h, fill: accent }));
       const topText = svgEl('text', { x: 11, y: 16, fill: accent, 'font-family': 'ui-monospace, Menlo, monospace', 'font-size': 10, 'font-weight': 800 });
-      topText.textContent = `${n.author_agent.toUpperCase()} · ${n.kind.toUpperCase()} · H${n.hop}`;
+      topText.textContent = `${n.author_agent.toUpperCase().slice(0, 14)} · HOP ${n.hop}`;
       g.appendChild(topText);
       const titleText = svgEl('text', { x: 11, y: 33, fill: pal.nodeTitle, 'font-family': '-apple-system, sans-serif', 'font-size': 11.5, 'font-weight': 700 });
-      titleText.textContent = n.title.length > 26 ? n.title.slice(0, 25) + '…' : n.title;
+      titleText.textContent = fitText(n.title, '700 11.5px -apple-system, sans-serif', w - 20);
+      const tip = svgEl('title');
+      tip.textContent = n.title;
+      g.appendChild(tip);
       g.appendChild(titleText);
       if (rLabel) {
         const rCol = epistemicColor(n.epistemic_status || n.investigation_status);
@@ -1565,7 +1878,7 @@
         g.appendChild(dtText);
       }
       g.addEventListener('click', (ev) => { ev.stopPropagation(); showGraphNodeDetail(n); });
-      g.addEventListener('dblclick', (ev) => { ev.stopPropagation(); loadGraph(n.id); });
+      g.addEventListener('dblclick', (ev) => { ev.stopPropagation(); loadGraph(n.id, true); });
       vp.appendChild(g);
     });
     svg.appendChild(vp);
@@ -1606,7 +1919,7 @@
           state.graphTransform.y += dy;
         }
       } else if (state.view === 'graph' && (state.graph3dMode || state.graphAllMode)) {
-        const hit = hitTest3D(e.clientX, e.clientY);
+        const hit = e.target === c3d ? hitTest3D(e.clientX, e.clientY) : null;
         state.orbit.hoverId = hit ? hit.id : null;
         c3d.style.cursor = hit ? 'pointer' : 'grab';
       }
@@ -1635,15 +1948,13 @@
       if (!drag2d) return;
       state.graphTransform.x = ox + (e.clientX - sx);
       state.graphTransform.y = oy + (e.clientY - sy);
-      const vp = document.getElementById('graph-vp');
-      if (vp) vp.setAttribute('transform', `translate(${state.graphTransform.x} ${state.graphTransform.y}) scale(${state.graphTransform.scale})`);
+      applyGraphTransform();
     });
     window.addEventListener('mouseup', () => { drag2d = false; });
     svg.addEventListener('wheel', (e) => {
       e.preventDefault();
       state.graphTransform.scale = Math.max(0.45, Math.min(2.4, state.graphTransform.scale * (e.deltaY < 0 ? 1.1 : 0.91)));
-      const vp = document.getElementById('graph-vp');
-      if (vp) vp.setAttribute('transform', `translate(${state.graphTransform.x} ${state.graphTransform.y}) scale(${state.graphTransform.scale})`);
+      applyGraphTransform();
     }, { passive: false });
 
     const syncGraphSurface = () => {
@@ -1651,10 +1962,11 @@
       $('btn-dim-3d').classList.toggle('active', state.graph3dMode);
       $('btn-dim-2d').classList.toggle('active', !state.graph3dMode);
       $('causal-3d').classList.toggle('hidden', !useCanvas);
-      $('graph-3d-hint').classList.toggle('hidden', !useCanvas);
+      $('graph-3d-hint').classList.toggle('hidden', !useCanvas || !(state.graph && state.graph.nodes.length));
+      $('graph-ev-legend').classList.toggle('centered', !useCanvas); // the 2D columns leave the middle free
       $('graph-3d-hint').textContent = state.graph3dMode
         ? 'DRAG TO ORBIT · SCROLL TO ZOOM · CLICK NODE · DOUBLE-CLICK TO FOCUS'
-        : 'DRAG TO PAN · SCROLL TO ZOOM · HOVER NODE TO SPOTLIGHT · DOUBLE-CLICK TO FOCUS';
+        : 'DRAG TO PAN · SCROLL TO ZOOM · CLICK NODE · DOUBLE-CLICK TO FOCUS';
       $('causal-svg').classList.toggle('hidden', useCanvas);
       if (!useCanvas) renderCausalGraph2D();
     };
@@ -1672,22 +1984,21 @@
     $('btn-dim-3d').addEventListener('click', () => setGraphDim(true));
     $('btn-zoom-in').addEventListener('click', () => {
       if (state.graph3dMode || state.graphAllMode) state.orbit.zoom = Math.min(2.4, state.orbit.zoom * 1.18);
-      else { state.graphTransform.scale = Math.min(2.4, state.graphTransform.scale * 1.18); renderCausalGraph2D(); }
+      else { state.graphTransform.scale = Math.min(2.4, state.graphTransform.scale * 1.18); applyGraphTransform(); }
     });
     $('btn-zoom-out').addEventListener('click', () => {
       if (state.graph3dMode || state.graphAllMode) state.orbit.zoom = Math.max(0.45, state.orbit.zoom * 0.85);
-      else { state.graphTransform.scale = Math.max(0.45, state.graphTransform.scale * 0.85); renderCausalGraph2D(); }
+      else { state.graphTransform.scale = Math.max(0.45, state.graphTransform.scale * 0.85); applyGraphTransform(); }
     });
     $('btn-zoom-reset').addEventListener('click', () => {
       state.orbit = { ...state.orbit, yaw: 0.42, pitch: 0.34, zoom: 0.96 };
       state.graphTransform = { x: 0, y: 0, scale: 1 };
-      if (!state.graph3dMode && !state.graphAllMode) renderCausalGraph2D();
+      if (!state.graph3dMode && !state.graphAllMode) applyGraphTransform();
     });
     $('btn-evidence-mode').addEventListener('click', () => {
       state.evidenceOverlayTouched = true;
       state.evidenceOverlay = !state.evidenceOverlay;
-      $('btn-evidence-mode').textContent = state.evidenceOverlay ? '▪ EVIDENCE: ON' : '▪ EVIDENCE: OFF';
-      $('btn-evidence-mode').classList.toggle('active', state.evidenceOverlay);
+      syncEvidenceUi();
       if (!state.graph3dMode && !state.graphAllMode) renderCausalGraph2D();
     });
   }
@@ -1696,7 +2007,10 @@
   async function loadMemoryAndFacts() {
     state.coreSections = await invoke('list_core_sections');
     const scopes = [...new Set(state.coreSections.map((s) => s.scope))];
-    if (!scopes.includes(state.selectedScope) && scopes.length) state.selectedScope = scopes[0];
+    if (!scopes.includes(state.selectedScope)) {
+      const preferred = state.configOriginal && state.configOriginal.default_agent_id;
+      state.selectedScope = scopes.includes(preferred) ? preferred : scopes[0] || null;
+    }
     renderCoreTabs(scopes);
     renderCoreSections();
     await loadFacts();
@@ -1708,7 +2022,12 @@
     scopes.forEach((sc) => {
       const btn = el('button', 'scope-tab' + (sc === state.selectedScope ? ' active' : ''));
       btn.append(makeAgentAvatar(sc, { size: 17 }), el('span', '', sc));
-      btn.addEventListener('click', () => { state.selectedScope = sc; renderCoreTabs(scopes); renderCoreSections(); });
+      btn.addEventListener('click', () => {
+        state.selectedScope = sc;
+        [...host.children].forEach((b) => b.classList.toggle('active', b === btn));
+        renderCoreSections();
+        $('core-sections').scrollTop = 0;
+      });
       host.appendChild(btn);
     });
   }
@@ -1716,39 +2035,55 @@
   function renderCoreSections() {
     const host = $('core-sections');
     clear(host);
+    if (!state.coreSections.length) { host.appendChild(el('div', 'empty-state', 'No core memory sections yet.')); return; }
     state.coreSections.filter((s) => s.scope === state.selectedScope).forEach((s) => {
       const card = el('div', 'core-card');
       card.style.borderLeft = `4px solid ${colorFor(s.scope)}`;
       const head = el('div', 'core-card-head');
-      head.append(el('span', 'mono-strong', `[${s.section}] v${s.version}`), el('span', 'mono-dim', s.updated_at.slice(0, 16).replace('T', ' ')));
-      card.append(head, el('div', 'core-card-body', s.content));
+      head.append(el('span', 'mono-strong', `${s.section} · v${s.version}`), el('span', 'mono-dim', fmtStamp(s.updated_at)));
+      const bodyEl = el('div', 'core-card-body');
+      bodyEl.appendChild(renderSafeMarkdown(s.content));
+      card.append(head, bodyEl);
       host.appendChild(card);
     });
   }
 
   async function loadFacts() {
-    const includeRetired = $('toggle-retired-facts').checked;
-    state.facts = await invoke('list_facts', { includeRetired });
+    const includeRetired = state.includeRetiredFacts;
+    const rows = await invoke('list_facts', { includeRetired });
+    if (includeRetired !== state.includeRetiredFacts) return;
+    state.facts = rows;
+    renderFacts();
+  }
+
+  function mountRetiredToggle() {
+    const t = makeToggle(state.includeRetiredFacts, (v) => {
+      state.includeRetiredFacts = v;
+      loadFacts().catch(reportFault('FACT LOAD FAILED'));
+    });
+    t.setAttribute('aria-label', 'Show retired facts');
+    $('toggle-retired-facts').appendChild(t);
+  }
+
+  const FACT_LIMIT = 200; // fixed in list_facts
+  function renderFacts() {
     const host = $('fact-list');
     clear(host);
+    if (!state.facts.length) { host.appendChild(el('div', 'empty-state', 'No facts recorded yet.')); return; }
     state.facts.forEach((f) => {
       const card = el('div', 'fact-card' + (f.is_active ? '' : ' retired'));
-      card.style.borderLeft = `4px solid ${f.is_active ? colorFor(f.author_agent) : '#5b6780'}`;
+      card.style.borderLeft = `4px solid ${f.is_active ? colorFor(f.author_agent) : 'var(--border-bright)'}`;
       const spo = el('div', 'fact-spo');
       spo.append(el('span', 'fact-subj', f.subject), el('span', 'fact-pred', f.predicate), el('span', 'fact-obj', `= ${f.object}`));
       const meta = el('div', 'ep-meta');
-      meta.append(
-        el('span', '', f.is_active ? 'ACTIVE' : 'SUPERSEDED'),
-        el('span', '', `scope:${f.scope}`), el('span', '', `by:${f.author_agent}`),
-        el('span', '', `conf:${Math.round(f.confidence * 100)}%`), el('span', '', `from:${f.valid_from.slice(0, 10)}`)
-      );
+      if (!f.is_active) meta.appendChild(el('span', 'epi-pill', f.superseded_by ? 'SUPERSEDED' : 'EXPIRED'));
+      const until = f.valid_to ? ` → ${f.valid_to.slice(0, 10)}` : '';
+      meta.append(el('span', '', `scope:${f.scope}`), el('span', '', `by:${f.author_agent}`), el('span', '', `${f.valid_from.slice(0, 10)}${until}`));
+      if (f.confidence < 1) meta.appendChild(el('span', '', `conf:${Math.round(f.confidence * 100)}%`));
       card.append(spo, meta);
-      if (f.epistemic_status || f.investigation_status || f.evidence_basis) {
+      if (rigorBadges(f).length || f.evidence_basis) {
         const rrow = el('div', 'fact-rigor-row');
-        if (f.epistemic_status) rrow.appendChild(makeEpistemicBadge(f.epistemic_status, false));
-        if (f.investigation_status && f.investigation_status !== 'active') {
-          rrow.appendChild(makeEpistemicBadge(f.investigation_status, true));
-        }
+        rrow.append(...rigorBadges(f));
         if (f.evidence_basis) rrow.appendChild(el('span', 'tag-chip', `basis:${f.evidence_basis}`));
         card.appendChild(rrow);
       }
@@ -1762,17 +2097,18 @@
       if (f.notes) { const n = el('div', 'mono-dim', f.notes); n.style.marginTop = '6px'; card.appendChild(n); }
       host.appendChild(card);
     });
+    if (state.facts.length === FACT_LIMIT) host.appendChild(el('div', 'empty-state', `Showing the first ${FACT_LIMIT} facts.`));
   }
 
   // ---- OPS & VISUAL MCP WIZARD ----
-  async function loadOps() {
-    const ops = state.ops || await invoke('get_ops_snapshot');
-    state.ops = ops;
+  function renderOps() {
+    const ops = state.ops;
+    if (!ops) return;
     $('ops-schema').textContent = `SCHEMA v${ops.schema_version}`;
-    $('ops-daemon').textContent = `${ops.pending_sessions_hint} PENDING`;
 
     const tbl = $('integrity-table');
     clear(tbl);
+    if (!ops.integrity_heads.length) tbl.appendChild(el('div', 'empty-state', 'No seal heads yet. The chain starts with the first sealed write.'));
     ops.integrity_heads.forEach((h) => {
       const row = el('div', 'seal-row');
       const scCell = el('span', 'seal-scope-cell');
@@ -1792,29 +2128,25 @@
       tbl.appendChild(row);
     });
 
-    const elapsed = state.bootElapsedMs || Math.round(performance.now() - state.t0);
-    $('telemetry-box').textContent = [
-      `SOCKET:         ${ops.daemon_socket_present ? 'chronicle.sock (connected)' : 'offline'}`,
-      `REFLECTION:     ${ops.pending_sessions_hint} settled sessions · ${ops.unconsolidated_episodes_hint} unconsolidated episodes`,
-      `COLD LOAD:      ${elapsed} ms`,
-      `DATABASE:       ${state.overview ? state.overview.db_path : '—'}`,
-    ].join('\n');
+    const box = $('telemetry-box');
+    clear(box);
+    [
+      ['SOCKET', ops.daemon_socket_present ? 'chronicle.sock present' : 'not found'],
+      ['REFLECTION', `${ops.pending_sessions_hint} settled sessions · ${ops.unconsolidated_episodes_hint} unconsolidated episodes`],
+      ['COLD LOAD', state.bootElapsedMs ? `${state.bootElapsedMs} ms` : '—'],
+      ['DATABASE', state.overview ? state.overview.db_path : '—'],
+    ].forEach(([k, v]) => box.append(el('span', 'meta-k', k), appendBreakable(el('span'), v)));
 
     renderHarnessWizard();
   }
 
   // ---- VIEW 4: DREAMING (SLEEP CONSOLIDATION, AGENT PERMISSIONS & RESEARCH RIGOR) ----
-  async function loadDreaming() {
-    if (!state.configOriginal) {
-      const cfg = await invoke('get_config_redacted');
-      state.configOriginal = cfg;
-      state.configDraft = JSON.parse(JSON.stringify(cfg));
-      renderSmartPath($('cfg-path-label'), cfg.config_path);
-    }
-    if (!state.rigorSnap) {
-      state.rigorSnap = await invoke('get_rigor_snapshot');
-    }
-    renderDreaming();
+  // Header badges only; rows and controls keep their DOM (and keyboard focus) across edits.
+  function syncDreamHeader() {
+    const d = state.configDraft;
+    if (!d) return;
+    $('dream-sleep-badge').textContent = d.sleep_enabled ? 'ACTIVE' : 'PAUSED';
+    $('dream-rigor-mode').textContent = state.rigorSnap ? `SCHEMA ${state.rigorSnap.has_schema ? 'v4' : 'v3'}` : '';
   }
 
   function renderDreaming() {
@@ -1823,44 +2155,33 @@
     if (!d) return;
     const rig = state.rigorSnap;
 
-    const sleepBadge = $('dream-sleep-badge');
-    if (sleepBadge) {
-      sleepBadge.textContent = d.sleep_enabled
-        ? `ACTIVE · EVERY ${d.sleep_interval_hours}H · ${d.sleep_agents.length} AGENTS`
-        : `PAUSED · ${d.sleep_agents.length} CONFIGURED`;
-    }
-    const modeLabel = (d.rigor_mode || (rig && rig.mode) || 'off').toUpperCase();
-    const modeBadge = $('dream-rigor-mode');
-    if (modeBadge) {
-      const sch = rig && rig.has_schema ? 'SCHEMA v4' : 'SCHEMA v3';
-      modeBadge.textContent = `MODE: ${modeLabel} · ${sch}`;
-    }
+    syncDreamHeader();
 
     // LEFT COLUMN: Sleep Consolidation Cadence + Per-Agent Tool Permissions
     const leftHost = $('dream-sleep-host');
     clear(leftHost);
 
     const gCadence = el('div', 'cfg-group');
-    gCadence.appendChild(el('div', 'cfg-group-title', 'SLEEP CONSOLIDATION & DAEMON CADENCE (`[sleep]`)'));
+    gCadence.appendChild(makeGroupTitle('SLEEP CADENCE (`[sleep]`)'));
     gCadence.appendChild(makeRow(
       'Autonomous Sleep Enabled',
-      'Runs unattended two-pass first-person consolidation inside the shared daemon.',
-      makeToggle(d.sleep_enabled, (v) => { d.sleep_enabled = v; renderDreaming(); renderSettingsDiff(); })
+      'Two-pass first-person consolidation inside the shared daemon.',
+      makeToggle(d.sleep_enabled, (v) => { d.sleep_enabled = v; })
     ));
     gCadence.appendChild(makeRow(
       'Cycle Interval (`sleep.interval_hours`)',
       'Hours between unattended sleep checks (min 1h).',
-      makeStepper(d.sleep_interval_hours, { min: 1, max: 168, step: 1, unit: 'h' }, (v) => { d.sleep_interval_hours = v; updateDreamDiffBar(); })
+      makeStepper(d.sleep_interval_hours, { min: 1, max: 168, step: 1, unit: 'h' }, (v) => { d.sleep_interval_hours = v; })
     ));
     gCadence.appendChild(makeRow(
       'Session Idle Threshold (`sleep.idle_mins`)',
       'Minutes of silence before an active transcript is considered settled.',
-      makeStepper(d.sleep_idle_mins, { min: 0, max: 240, step: 5, unit: 'm' }, (v) => { d.sleep_idle_mins = v; updateDreamDiffBar(); })
+      makeStepper(d.sleep_idle_mins, { min: 0, max: 240, step: 5, unit: 'm' }, (v) => { d.sleep_idle_mins = v; })
     ));
     gCadence.appendChild(makeRow(
       'Per-Lineage Subprocess Timeout (`sleep.timeout_secs`)',
       'Hard wall-clock cap per headless sleep pass (min 30s).',
-      makeStepper(d.sleep_timeout_secs || 300, { min: 30, max: 3600, step: 30, unit: 's' }, (v) => { d.sleep_timeout_secs = v; updateDreamDiffBar(); })
+      makeStepper(d.sleep_timeout_secs || 300, { min: 30, max: 3600, step: 30, unit: 's' }, (v) => { d.sleep_timeout_secs = v; })
     ));
     if (state.ops) {
       const qRow = el('div', 'hero-card-row');
@@ -1872,9 +2193,9 @@
     }
 
     const gAgents = el('div', 'cfg-group');
-    gAgents.appendChild(el('div', 'cfg-group-title', `AGENT PERMISSIONS & DREAM-TIME ROSTER (\`[[sleep.agents]]\` · ${d.sleep_agents.length})`));
+    gAgents.appendChild(makeGroupTitle('AGENT PERMISSIONS (`[[sleep.agents]]`)'));
     if (!d.sleep_agents.length) {
-      gAgents.appendChild(el('div', 'mono-dim', 'No [[sleep.agents]] entries configured in config.toml yet. Zero quota is spent on unlisted lineages.'));
+      gAgents.appendChild(el('div', 'mono-dim', 'No [[sleep.agents]] entries in config.toml. Unlisted lineages spend no quota.'));
     } else {
       d.sleep_agents.forEach((sa) => {
         const card = el('div', 'dream-agent-card');
@@ -1885,41 +2206,49 @@
         idBox.appendChild(makeAgentAvatar(sa.agent_id, { size: 34, harness: sa.harness, cornerBadge: true }));
         const agName = el('span', 'mono-strong', sa.agent_id.toUpperCase());
         agName.style.color = colorFor(sa.agent_id);
-        idBox.append(agName, el('span', 'tag-chip', sa.harness), el('span', 'mono-dim', sa.model));
+        idBox.append(agName, el('span', 'mono-dim', [sa.harness, sa.model].filter(Boolean).join(' · ')));
         if (sa.profile) idBox.appendChild(el('span', 'link-pill', `profile:${sa.profile}`));
 
         const polSel = makeSelect(
           [
-            { value: 'kiroku_only', label: 'KIROKU_ONLY', sub: 'Memory MCP only', color: '#3ee8a8' },
-            { value: 'read_only', label: 'READ_ONLY', sub: 'Epistemic inspect', color: '#18ecff' },
-            { value: 'autonomous', label: 'AUTONOMOUS', sub: 'Full dream-lab', color: '#ffc233' },
+            { value: 'kiroku_only', label: 'KIROKU_ONLY', sub: 'Memory MCP only', color: token('emerald') },
+            { value: 'read_only', label: 'READ_ONLY', sub: 'Epistemic inspect', color: token('cyan') },
+            { value: 'autonomous', label: 'AUTONOMOUS', sub: 'Full dream-lab', color: token('amber') },
           ],
           sa.tool_policy || 'kiroku_only',
           (nextVal) => {
             sa.tool_policy = nextVal;
-            renderDreaming();
             renderSettingsDiff();
           }
         );
+        labelControl(polSel, `Tool policy for ${sa.agent_id}`);
         head.append(idBox, polSel);
 
         const perms = el('div', 'dream-perm-grid');
-        const addPerm = (label, active, warn, onClick) => {
-          const btn = el('button', 'perm-chip-btn' + (active ? ' on' : '') + (warn ? ' warn' : ''));
+        const addPerm = (label, field, warn) => {
+          const btn = el('button', 'perm-chip-btn' + (warn ? ' warn' : ''));
           btn.type = 'button';
-          btn.append(el('span', '', label), el('span', '', active ? 'ON' : 'OFF'));
-          btn.addEventListener('click', () => { onClick(); renderDreaming(); renderSettingsDiff(); });
+          const flag = el('span');
+          btn.append(el('span', '', label), flag);
+          const sync = () => {
+            btn.classList.toggle('on', !!sa[field]);
+            btn.setAttribute('aria-pressed', String(!!sa[field]));
+            flag.textContent = sa[field] ? 'ON' : 'OFF';
+          };
+          btn.addEventListener('click', () => { sa[field] = !sa[field]; sync(); renderSettingsDiff(); });
+          sync();
           perms.appendChild(btn);
         };
-        addPerm('DREAM IDLE', !!sa.dream_on_idle, false, () => { sa.dream_on_idle = !sa.dream_on_idle; });
-        addPerm('ALLOW WEB', !!sa.allow_web, false, () => { sa.allow_web = !sa.allow_web; });
-        addPerm('UNRESTRICTED', !!sa.allow_unrestricted_tools, true, () => { sa.allow_unrestricted_tools = !sa.allow_unrestricted_tools; });
-        addPerm('SINGLE PASS', !!sa.single_pass, false, () => { sa.single_pass = !sa.single_pass; });
+        addPerm('DREAM IDLE', 'dream_on_idle');
+        addPerm('ALLOW WEB', 'allow_web');
+        addPerm('UNRESTRICTED', 'allow_unrestricted_tools', true);
+        addPerm('SINGLE PASS', 'single_pass');
 
         const fields = el('div', 'dream-field-grid');
         const wdWrap = el('div', 'dream-field');
         wdWrap.appendChild(el('span', 'meta-k', 'PASS 2 WORKDIR'));
         const wdInp = el('input', 'tact-input');
+        wdInp.setAttribute('aria-label', `Pass 2 workdir for ${sa.agent_id}`);
         wdInp.value = sa.workdir || '';
         wdInp.placeholder = '~/.local/share/kiroku/.sleep_sandbox';
         wdInp.addEventListener('input', (e) => { sa.workdir = e.target.value.trim() || null; renderSettingsDiff(); });
@@ -1928,6 +2257,7 @@
         const agWrap = el('div', 'dream-field');
         agWrap.appendChild(el('span', 'meta-k', 'DREAM AGENDA'));
         const agInp = el('input', 'tact-input');
+        agInp.setAttribute('aria-label', `Dream agenda for ${sa.agent_id}`);
         agInp.value = sa.agenda || '';
         agInp.placeholder = 'Optional Pass 2 focus / curiosity prompt';
         agInp.addEventListener('input', (e) => { sa.agenda = e.target.value.trim() || null; renderSettingsDiff(); });
@@ -1946,14 +2276,9 @@
 
     const statusBanner = el('div', 'rigor-status-banner');
     if (!rig || !rig.has_schema) {
-      const top = el('div', 'hero-card-row');
-      top.append(
-        el('span', 'mono-strong', 'SCHEMA v3 STORE · RESEARCH RIGOR READY'),
-        el('span', 'tag-chip', 'MIGRATES AUTOMATICALLY ON v4')
-      );
       statusBanner.append(
-        top,
-        el('div', 'mono-dim', 'Live epistemic tables (evidence_links, epistemic_transitions, rigor_cues) light up automatically on Schema v4. Configure [rigor] policy below.')
+        el('span', 'mono-strong', 'NO RIGOR TABLES IN THIS STORE'),
+        el('div', 'mono-dim', 'Evidence links, transitions, and cues appear once the store migrates to Schema v4. The policy below can be staged now.')
       );
     } else {
       const stats = el('div', 'rigor-stats-strip');
@@ -2016,22 +2341,20 @@
         });
         statusBanner.appendChild(clist);
       } else {
-        statusBanner.appendChild(el('div', 'mono-dim', d.rigor_mode === 'off'
-          ? 'Research Rigor is currently OFF (zero-friction autobiographical default).'
-          : 'No open drift or morning eureka cues right now.'));
+        statusBanner.appendChild(el('div', 'mono-dim', 'No drift or eureka cues.'));
       }
     }
 
     const gR1 = el('div', 'cfg-group');
-    gR1.appendChild(el('div', 'cfg-group-title', 'OPT-IN RESEARCH RIGOR & EMPIRICAL SCOPING (`[rigor]`)'));
+    gR1.appendChild(makeGroupTitle('MODE & SCOPE (`[rigor]`)'));
     const selMode = makeSelect(
       [
-        { value: 'off', label: 'OFF', sub: 'Zero-friction default', color: '#8a98b0' },
-        { value: 'advisory', label: 'ADVISORY', sub: 'Prior-art + soft nudges', color: '#18ecff' },
-        { value: 'strict', label: 'STRICT', sub: 'Evidence-gated claims', color: '#ea5eff' },
+        { value: 'off', label: 'OFF', sub: 'Zero-friction default', color: token('text-muted') },
+        { value: 'advisory', label: 'ADVISORY', sub: 'Prior-art + soft nudges', color: token('cyan') },
+        { value: 'strict', label: 'STRICT', sub: 'Evidence-gated claims', color: token('magenta') },
       ],
       d.rigor_mode || 'off',
-      (nextVal) => { d.rigor_mode = nextVal; renderDreaming(); renderSettingsDiff(); }
+      (nextVal) => { d.rigor_mode = nextVal; renderSettingsDiff(); }
     );
     gR1.appendChild(makeRow('Rigor Mode (`rigor.mode`)', 'Default `off` keeps everyday memory friction-free. `advisory` adds prior-art; `strict` requires evidence on confirmed empirical claims.', selMode));
 
@@ -2064,31 +2387,32 @@
     gR1.appendChild(makeRow('Project Allowlist (`rigor.projects`)', 'Optional comma-separated projects (blank = all projects in configured categories).', projInp));
 
     const gR2 = el('div', 'cfg-group');
-    gR2.appendChild(el('div', 'cfg-group-title', 'WRITE-TIME PRIOR ART, CONSEQUENCE GATES & SLEEP DISCOVERY'));
-    gR2.appendChild(makeRow('Mechanical Prior-Art Lookup on Write', 'Fast local hybrid search on in-scope writes to surface prior art & contradictions.', makeToggle(d.rigor_prior_art_on_write, (v) => { d.rigor_prior_art_on_write = v; renderDreaming(); renderSettingsDiff(); })));
+    gR2.appendChild(makeGroupTitle('PRIOR ART, GATES & SLEEP DISCOVERY'));
+    gR2.appendChild(makeRow('Mechanical Prior-Art Lookup on Write', 'Fast local hybrid search on in-scope writes to surface prior art & contradictions.', makeToggle(d.rigor_prior_art_on_write, (v) => { d.rigor_prior_art_on_write = v; })));
     gR2.appendChild(makeRow(
       'Prior-Art Top-K (`rigor.prior_art_top_k`)',
       'Number of prior-art matches returned on in-scope writes (1..10).',
-      makeStepper(d.rigor_prior_art_top_k, { min: 1, max: 10, step: 1 }, (v) => { d.rigor_prior_art_top_k = v; updateDreamDiffBar(); })
+      makeStepper(d.rigor_prior_art_top_k, { min: 1, max: 10, step: 1 }, (v) => { d.rigor_prior_art_top_k = v; })
     ));
-    gR2.appendChild(makeRow('Gate Pinned Unverified Claims', 'Flags pinned empirical episodes lacking `confirmed` status during drift audits.', makeToggle(d.rigor_gate_pinned_unverified, (v) => { d.rigor_gate_pinned_unverified = v; renderDreaming(); renderSettingsDiff(); })));
-    gR2.appendChild(makeRow('Gate Load-Bearing Speculation', 'Flags unverified hypotheses depended upon by downstream episodes or facts.', makeToggle(d.rigor_gate_core_speculation, (v) => { d.rigor_gate_core_speculation = v; renderDreaming(); renderSettingsDiff(); })));
-    gR2.appendChild(makeRow('Sleep Drift & Premise Audit', 'Audits unverified load-bearing premises and circular corroboration during sleep.', makeToggle(d.rigor_sleep_drift_audit, (v) => { d.rigor_sleep_drift_audit = v; renderDreaming(); renderSettingsDiff(); })));
-    gR2.appendChild(makeRow('Morning Eureka Reopen Sweep', 'Matches fresh breakthroughs against parked `reconsider_if` hypotheses.', makeToggle(d.rigor_sleep_eureka_sweep, (v) => { d.rigor_sleep_eureka_sweep = v; renderDreaming(); renderSettingsDiff(); })));
-    gR2.appendChild(makeRow('Wake Idle Sleep on Eureka', 'Keep OFF to hitchhike only on already-due sleep cycles (zero idle tokens).', makeToggle(d.rigor_eureka_wake_sleep, (v) => { d.rigor_eureka_wake_sleep = v; renderDreaming(); renderSettingsDiff(); })));
+    gR2.appendChild(makeRow('Gate Pinned Unverified Claims', 'Flags pinned empirical episodes lacking `confirmed` status during drift audits.', makeToggle(d.rigor_gate_pinned_unverified, (v) => { d.rigor_gate_pinned_unverified = v; })));
+    gR2.appendChild(makeRow('Gate Load-Bearing Speculation', 'Flags unverified hypotheses depended upon by downstream episodes or facts.', makeToggle(d.rigor_gate_core_speculation, (v) => { d.rigor_gate_core_speculation = v; })));
+    gR2.appendChild(makeRow('Sleep Drift & Premise Audit', 'Audits unverified load-bearing premises and circular corroboration during sleep.', makeToggle(d.rigor_sleep_drift_audit, (v) => { d.rigor_sleep_drift_audit = v; })));
+    gR2.appendChild(makeRow('Morning Eureka Reopen Sweep', 'Matches fresh breakthroughs against parked `reconsider_if` hypotheses.', makeToggle(d.rigor_sleep_eureka_sweep, (v) => { d.rigor_sleep_eureka_sweep = v; })));
+    gR2.appendChild(makeRow('Wake Idle Sleep on Eureka', 'Keep OFF to hitchhike only on already-due sleep cycles (zero idle tokens).', makeToggle(d.rigor_eureka_wake_sleep, (v) => { d.rigor_eureka_wake_sleep = v; })));
     gR2.appendChild(makeRow(
       'Tag-Entropy Minimum Samples',
       'Minimum tagged empirical items before flagging tag distribution collapse.',
-      makeStepper(d.rigor_entropy_min_samples, { min: 2, max: 200, step: 1 }, (v) => { d.rigor_entropy_min_samples = v; updateDreamDiffBar(); })
+      makeStepper(d.rigor_entropy_min_samples, { min: 2, max: 200, step: 1 }, (v) => { d.rigor_entropy_min_samples = v; })
     ));
 
     rightHost.append(statusBanner, gR1, gR2);
-    updateDreamDiffBar();
+    renderSettingsDiff();
   }
 
   function renderHarnessWizard() {
     if (!state.ops) return;
     const hgrid = $('harness-grid');
+    const hadFocus = hgrid.contains(document.activeElement);
     clear(hgrid);
     if (!state.selectedHarnessSlug) {
       const firstDet = state.ops.harnesses.find((h) => h.detected) || state.ops.harnesses[0];
@@ -2098,68 +2422,78 @@
       const card = el('div', 'harness-card' + (h.detected ? ' detected' : '') + (state.selectedHarnessSlug === h.slug ? ' active' : ''));
       const top = el('div', 'hero-card-row');
       const badges = el('div'); badges.style.display = 'flex'; badges.style.gap = '5px';
-      if (h.mcp_wired) badges.appendChild(el('span', 'wired-pill', 'WIRED ✓'));
-      badges.appendChild(el('span', h.detected ? 'inv-pill-sm' : 'mono-dim', h.detected ? 'FOUND' : 'ABSENT'));
+      badges.appendChild(h.mcp_wired
+        ? el('span', 'wired-pill', 'WIRED ✓')
+        : el('span', h.detected ? 'inv-pill-sm muted' : 'mono-dim', h.detected ? 'NOT WIRED' : 'ABSENT'));
       const nameWrap = el('span', 'harness-ident');
       nameWrap.append(makeHarnessBadge(h.slug, 20), el('span', 'mono-strong', h.name));
       top.append(nameWrap, badges);
       const hp = el('div', 'mono-dim harness-path', h.config_path);
       hp.title = h.config_path;
       card.append(top, hp);
-      card.addEventListener('click', () => { state.selectedHarnessSlug = h.slug; renderHarnessWizard(); });
+      actionable(card, () => { state.selectedHarnessSlug = h.slug; renderHarnessWizard(); }, `Generate config for ${h.name}`);
       hgrid.appendChild(card);
+      if (hadFocus && state.selectedHarnessSlug === h.slug) card.focus();
     });
     updateWizardPreview();
   }
 
+  // Mirrors the snippet shapes printed by `kiroku install-mcp` (rust/src/setup.rs).
+  function buildHarnessPreview(h) {
+    const agent = state.wizardAgent || 'default';
+    const budget = String(state.wizardBudget);
+    const dbPath = state.overview ? state.overview.db_path : '';
+    const env = { KIROKU_DATA_DIR: dbPath.slice(0, dbPath.lastIndexOf('/')) || '.', KIROKU_AGENT_ID: agent, KIROKU_BRIEF_BUDGET: budget };
+    const base = `kiroku install-mcp --harness ${h.slug} --agent-id ${agent}`;
+    const q = JSON.stringify;
+    if (h.slug === 'hermes') {
+      const ident = agentIdentityFor(agent);
+      return {
+        command: `${base} --profile ${(ident && ident.profile) || 'default'} --budget ${budget} --apply`,
+        config: ['mcp_servers:', '  kiroku:', '    command: "kiroku"', '    args:', '      - "mcp"', '    env:',
+          ...Object.entries(env).map(([k, v]) => `      ${k}: ${q(v)}`)].join('\n'),
+      };
+    }
+    if (h.slug === 'codex' || h.slug === 'grok') {
+      return {
+        command: base,
+        note: 'prints the snippet; paste it yourself',
+        config: ['[mcp_servers.kiroku]', 'command = "kiroku"', 'args = ["mcp"]', ...(h.slug === 'grok' ? ['enabled = true'] : []),
+          '', '[mcp_servers.kiroku.env]', ...Object.entries(env).map(([k, v]) => `${k} = ${q(v)}`)].join('\n'),
+      };
+    }
+    if (h.slug === 'opencode') {
+      return {
+        command: base,
+        note: 'prints the snippet; paste it yourself',
+        config: JSON.stringify({ mcp: { servers: { kiroku: { type: 'local', command: ['kiroku', 'mcp'], environment: env } } } }, null, 2),
+      };
+    }
+    return {
+      command: `${base} --apply`,
+      note: h.slug === 'omp'
+        ? 'writes the preset budget; paste the block to use yours'
+        : 'also auto-allows all kiroku tools (skip with --no-auto-allow); writes the preset budget, so paste the block to use yours',
+      config: JSON.stringify({ mcpServers: { kiroku: { command: 'kiroku', args: ['mcp'], env } } }, null, 2),
+    };
+  }
+
+  const selectedHarness = () => state.ops && state.ops.harnesses.find((x) => x.slug === state.selectedHarnessSlug);
+
   function updateWizardPreview() {
-    if (!state.ops) return;
-    const h = state.ops.harnesses.find((x) => x.slug === state.selectedHarnessSlug);
-    const ag = state.wizardAgent || 'neon';
-    const budget = Number($('wiz-budget').value);
-    $('wiz-budget-val').textContent = `${fmtNum(budget)} B`;
+    const h = selectedHarness();
     if (!h) return;
-    $('wiz-preview-target').textContent = `${h.name.toUpperCase()} → ${h.config_path}`;
-    $('wiz-code-preview').textContent = [
-      `# One-click CLI equivalent (Desktop applies atomically with backup):`,
-      `kiroku install-mcp --harness ${h.slug} --agent-id ${ag} --budget ${budget} --apply`,
-      ``,
-      JSON.stringify({
-        mcpServers: { kiroku: { command: 'kiroku', args: ['mcp'], env: { KIROKU_AGENT_ID: ag, KIROKU_BRIEF_BUDGET: String(budget) } } },
-      }, null, 2),
-    ].join('\n');
+    const p = buildHarnessPreview(h);
+    $('wiz-preview-target').textContent = h.name;
+    $('wiz-code-preview').textContent = `${p.note ? `# ${p.note}\n` : ''}${p.command}\n\n${p.config}`;
   }
 
   function renderSmartPath(host, fullPath) {
     clear(host);
     host.title = fullPath;
-    const idx = fullPath.lastIndexOf('/');
-    const dir = idx >= 0 ? fullPath.slice(0, idx + 1) : '';
-    const file = idx >= 0 ? fullPath.slice(idx + 1) : fullPath;
-    const appendWithWbr = (target, str) => {
-      const parts = str.split(/([/_-])/);
-      parts.forEach((p) => {
-        if (!p) return;
-        target.appendChild(document.createTextNode(p));
-        if (p === '/' || p === '_' || p === '-') target.appendChild(document.createElement('wbr'));
-      });
-    };
-    if (dir) appendWithWbr(host, dir);
-    const fspan = el('span', 'cfg-path-file');
-    appendWithWbr(fspan, file);
-    host.appendChild(fspan);
-  }
-
-  // ---- DEMO GUI SETTINGS MENU ----
-  async function loadSettings() {
-    if (!state.configOriginal) {
-      const cfg = await invoke('get_config_redacted');
-      state.configOriginal = cfg;
-      state.configDraft = JSON.parse(JSON.stringify(cfg));
-      renderSmartPath($('cfg-path-label'), cfg.config_path);
-    }
-    renderSettingsPanel();
-    renderSettingsDiff();
+    const cutAt = fullPath.lastIndexOf('/') + 1;
+    appendBreakable(host, fullPath.slice(0, cutAt));
+    host.appendChild(appendBreakable(el('span', 'cfg-path-file'), fullPath.slice(cutAt)));
   }
 
   // ---- CUSTOM ZERO-RADIUS TACTICAL DROPDOWN (NO NATIVE OS POPUP!) ----
@@ -2198,8 +2532,7 @@
         dot.style.boxShadow = `0 0 8px ${cur.color}`;
         valWrap.appendChild(dot);
       }
-      valWrap.appendChild(el('span', '', cur.label));
-      if (cur.sub) valWrap.appendChild(el('span', 'cselect-sub', cur.sub));
+      valWrap.appendChild(el('span', '', cur.label)); // the sub-label only matters while choosing
     };
     renderTrigger();
 
@@ -2224,6 +2557,7 @@
     const open = () => {
       if (menu) { close(); return; }
       closeActiveDropdown();
+      trigger.focus(); // WebKit does not focus buttons on click, and the arrow keys need it
       wrap.classList.add('open');
       trigger.setAttribute('aria-expanded', 'true');
       focusIdx = Math.max(0, options.findIndex((o) => o.value === val));
@@ -2232,16 +2566,13 @@
       menu.setAttribute('role', 'listbox');
       const r = trigger.getBoundingClientRect();
       menu.style.minWidth = `${Math.max(150, Math.round(r.width))}px`;
-      const leftPx = Math.min(window.innerWidth - Math.max(160, Math.round(r.width)) - 10, Math.round(r.left));
-      menu.style.left = `${Math.max(8, leftPx)}px`;
-      const estH = Math.min(272, options.length * 36 + 4);
-      const openUp = r.bottom + estH + 12 > window.innerHeight && r.top > estH + 12;
-      menu.style.top = openUp ? `${Math.round(r.top - estH - 4)}px` : `${Math.round(r.bottom + 3)}px`;
 
       const optEls = options.map((opt, idx) => {
         const btn = el('button', 'cselect-opt' + (opt.value === val ? ' active' : '') + (idx === focusIdx ? ' focused' : ''));
         btn.type = 'button';
+        btn.tabIndex = -1;
         btn.setAttribute('role', 'option');
+        btn.setAttribute('aria-selected', String(opt.value === val));
         const left = el('span', 'cselect-opt-left');
         if (opt.agentId) {
           left.appendChild(makeAgentAvatar(opt.agentId, { size: 18 }));
@@ -2264,6 +2595,12 @@
         return btn;
       });
       document.body.appendChild(menu);
+      const { offsetWidth: mw, offsetHeight: mh } = menu;
+      const leftPx = r.left + mw + 8 > window.innerWidth ? r.right - mw : r.left; // flush with either trigger edge
+      menu.style.left = `${Math.max(8, Math.round(leftPx))}px`;
+      const openUp = r.bottom + mh + 11 > window.innerHeight && r.top > mh + 11;
+      menu.style.top = `${Math.round(openUp ? r.top - mh - 3 : r.bottom + 3)}px`;
+      optEls[focusIdx].scrollIntoView({ block: 'nearest' });
       activeDropdownCloser = close;
     };
 
@@ -2281,12 +2618,20 @@
         else if (options[focusIdx]) choose(options[focusIdx].value);
       } else if (e.key === 'Escape' && menu) {
         e.preventDefault();
+        e.stopPropagation();
+        close();
+      } else if (e.key === 'Tab' && menu) {
         close();
       }
     });
 
     return wrap;
   }
+
+  // The menu is fixed to the viewport, so it would drift off its trigger if the pane scrolled.
+  document.addEventListener('scroll', (e) => {
+    if (!(e.target instanceof Element && e.target.classList.contains('cselect-menu'))) closeActiveDropdown();
+  }, true);
 
   function mountStatusFilterSelect() {
     const mount = $('ep-status-filter');
@@ -2301,13 +2646,14 @@
         { value: 'refuted', label: 'REFUTED', color: epistemicColor('refuted') },
         { value: 'parked', label: 'PARKED', color: epistemicColor('parked') },
         { value: 'reopened', label: 'REOPENED', color: epistemicColor('reopened') },
+        { value: 'closed', label: 'CLOSED', color: epistemicColor('closed') },
       ],
       state.selectedEpistemicStatus,
       (nextVal) => { state.selectedEpistemicStatus = nextVal; loadFeed(); }
     ));
   }
 
-  function mountWizardAgentSelect() {
+  function mountWizardControls() {
     const mount = $('wiz-agent');
     if (!mount) return;
     clear(mount);
@@ -2329,14 +2675,21 @@
       if (!k || k === 'group' || k === 'user' || k === 'raw_index' || seen.has(k)) return;
       seen.add(k);
       const ident = agentIdentityFor(k);
+      const name = (ident && ident.display_name) || knownSubs[k] || '';
       opts.push({
         value: k,
         label: k,
-        sub: (ident && ident.display_name) || knownSubs[k] || '',
-        color: k === 'default' ? '#8a98b0' : colorFor(k),
+        sub: name.toLowerCase() === k ? '' : name,
+        color: k === 'default' ? token('text-muted') : colorFor(k),
         agentId: k === 'default' ? null : k,
       });
     };
+    const cfg = state.configOriginal;
+    if (!state.wizardAgent) {
+      state.wizardAgent = ((cfg && cfg.default_agent_id) || 'default').toLowerCase();
+      state.wizardBudget = (cfg && cfg.boot_brief_budget_bytes) || 8192;
+    }
+    pushAgent(state.wizardAgent);
     if (state.overview && Array.isArray(state.overview.lineages)) {
       state.overview.lineages.forEach((l) => pushAgent(l.agent_id));
     }
@@ -2345,43 +2698,84 @@
       state.wizardAgent = nextVal;
       updateWizardPreview();
     }));
+    const budgetMount = $('wiz-budget');
+    clear(budgetMount);
+    budgetMount.appendChild(labelControl(
+      makeStepper(state.wizardBudget, { min: 2048, max: 49152, step: 1024, unit: 'B' }, (v) => { state.wizardBudget = v; updateWizardPreview(); }),
+      'Boot brief budget in bytes'
+    ));
   }
 
   function makeStepper(val, { min = 0, max = 999999, step = 1, unit = '' }, onChange) {
     const wrap = el('div', 'tact-stepper');
-    const dec = el('button', 'step-btn', '−'); dec.type = 'button';
-    const inp = el('input', 'step-input'); inp.type = 'number'; inp.value = String(val);
-    const unitEl = unit ? el('span', 'step-unit', unit) : null;
-    const inc = el('button', 'step-btn', '+'); inc.type = 'button';
+    const dec = el('button', 'step-btn', '−'); dec.type = 'button'; dec.setAttribute('aria-label', 'Decrease');
+    const inp = el('input', 'step-input'); inp.type = 'text'; inp.inputMode = 'numeric'; inp.autocomplete = 'off';
+    const inc = el('button', 'step-btn', '+'); inc.type = 'button'; inc.setAttribute('aria-label', 'Increase');
 
+    let cur = Number(val);
+    const sync = () => {
+      inp.value = String(cur);
+      dec.disabled = cur <= min;
+      inc.disabled = cur >= max;
+    };
     const apply = (next) => {
-      const clamped = Math.max(min, Math.min(max, Math.round(next)));
-      inp.value = String(clamped);
-      onChange(clamped);
+      if (Number.isFinite(next)) cur = Math.max(min, Math.min(max, Math.round(next)));
+      sync(); // non-numeric input falls back to the last good value
+      onChange(cur);
       renderSettingsDiff();
     };
-    dec.addEventListener('click', () => apply(Number(inp.value || 0) - step));
-    inc.addEventListener('click', () => apply(Number(inp.value || 0) + step));
-    inp.addEventListener('change', () => apply(Number(inp.value || min)));
+    const typed = () => (inp.value.trim() === '' ? NaN : Number(inp.value.replace(/,/g, '')));
+    dec.addEventListener('click', () => apply(cur - step));
+    inc.addEventListener('click', () => apply(cur + step));
+    inp.addEventListener('change', () => apply(typed()));
+    inp.addEventListener('keydown', (e) => {
+      if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+      e.preventDefault();
+      const from = Number.isFinite(typed()) ? typed() : cur;
+      apply(from + (e.key === 'ArrowUp' ? step : -step));
+    });
+    sync();
 
     wrap.append(dec, inp);
-    if (unitEl) wrap.append(unitEl);
+    if (unit) wrap.append(el('span', 'step-unit', unit));
     wrap.append(inc);
     return wrap;
   }
 
   function makeToggle(val, onChange) {
-    const t = el('button', 'tact-toggle' + (val ? ' on' : ''));
+    let on = !!val;
+    const t = el('button', 'tact-toggle');
     t.type = 'button';
-    t.addEventListener('click', () => { onChange(!val); renderSettingsPanel(); renderSettingsDiff(); });
+    t.setAttribute('role', 'switch');
+    const sync = () => { t.classList.toggle('on', on); t.setAttribute('aria-checked', String(on)); };
+    t.addEventListener('click', () => { on = !on; sync(); onChange(on); renderSettingsDiff(); });
+    sync();
     return t;
   }
+
+  // Name the focusable part of a control for assistive tech.
+  function labelControl(control, label) {
+    const target = control.matches('button, input') ? control : control.querySelector('input, .cselect-trigger');
+    if (target) target.setAttribute('aria-label', label);
+    return control;
+  }
+
+  // "Label (`toml.key`)" renders as a label plus a quiet key, never as literal backticks.
+  function appendKeyedLabel(host, text) {
+    const m = /^(.*?)\s*\(`([^`]+)`\)$/.exec(text);
+    host.appendChild(document.createTextNode(m ? m[1] : text));
+    if (m) host.appendChild(el('span', 'cfg-key', m[2]));
+    return host;
+  }
+  const makeGroupTitle = (text) => appendKeyedLabel(el('div', 'cfg-group-title'), text);
 
   function makeRow(label, desc, control) {
     const row = el('div', 'cfg-row');
     const info = el('div', 'cfg-row-info');
-    info.append(el('span', 'cfg-label', label), el('span', 'cfg-desc', desc));
-    row.append(info, control);
+    const descEl = el('span', 'cfg-desc');
+    appendInlineMd(descEl, desc);
+    info.append(appendKeyedLabel(el('span', 'cfg-label'), label), descEl);
+    row.append(info, labelControl(control, label.replace(/\s*\(`.*$/, '')));
     return row;
   }
 
@@ -2394,7 +2788,7 @@
 
     if (state.settingsSection === 'general') {
       const g1 = el('div', 'cfg-group');
-      g1.appendChild(el('div', 'cfg-group-title', '01 // DEFAULTS & USER IDENTITY'));
+      g1.appendChild(makeGroupTitle('DEFAULTS & USER IDENTITY'));
       const defAg = el('input', 'tact-input'); defAg.value = d.default_agent_id;
       defAg.addEventListener('input', (e) => { d.default_agent_id = e.target.value; renderSettingsDiff(); });
       g1.appendChild(makeRow('Default Lineage (`defaults.agent_id`)', 'Fallback identity when KIROKU_AGENT_ID is unset.', defAg));
@@ -2410,15 +2804,17 @@
       ));
 
       const aliasBox = el('div', 'cfg-group');
-      aliasBox.appendChild(el('div', 'cfg-group-title', `MODEL & WORKSPACE ALIASES (${d.aliases.length} model · ${d.workspace_aliases.length} workspace)`));
+      aliasBox.appendChild(el('div', 'cfg-group-title', 'USER, MODEL & WORKSPACE ALIASES'));
       const chips = el('div', 'chip-row');
-      (d.user_aliases || []).forEach((u) => { const c = el('span', 'tag-chip', `user:${u}`); c.style.borderColor = '#3ee8a8'; chips.appendChild(c); });
-      (d.aliases || []).slice(0, 14).forEach(([k, v]) => chips.appendChild(el('span', 'tag-chip', `${k} → ${v}`)));
+      (d.user_aliases || []).forEach((u) => { const c = el('span', 'tag-chip', `user:${u}`); c.style.borderColor = colorFor('user'); chips.appendChild(c); });
+      (d.aliases || []).forEach(([k, v]) => chips.appendChild(el('span', 'tag-chip', `${k} → ${v}`)));
+      (d.workspace_aliases || []).forEach(([k, v]) => chips.appendChild(el('span', 'tag-chip', `ws:${k} → ${v}`)));
+      if (!chips.childElementCount) chips.appendChild(el('span', 'mono-dim', 'No aliases configured.'));
       aliasBox.appendChild(chips);
       host.append(g1, aliasBox);
     } else if (state.settingsSection === 'watcher') {
       const g1 = el('div', 'cfg-group');
-      g1.appendChild(el('div', 'cfg-group-title', '02 // BACKGROUND TRANSCRIPT WATCHER'));
+      g1.appendChild(makeGroupTitle('BACKGROUND TRANSCRIPT WATCHER'));
       g1.appendChild(makeRow('Watcher Enabled', 'Incrementally indexes active harness transcripts inside the shared daemon.', makeToggle(d.watcher_enabled, (v) => { d.watcher_enabled = v; })));
       g1.appendChild(makeRow(
         'Poll Interval',
@@ -2444,7 +2840,7 @@
       host.append(g1, g2);
     } else if (state.settingsSection === 'backup') {
       const g1 = el('div', 'cfg-group');
-      g1.appendChild(el('div', 'cfg-group-title', '03 // 3-2-1 WAL-SAFE BACKUPS & EXTERNAL DRIVES'));
+      g1.appendChild(makeGroupTitle('3-2-1 WAL-SAFE BACKUPS & EXTERNAL DRIVES'));
       g1.appendChild(makeRow('Scheduled Backups Enabled', 'Native in-daemon backup scheduler (zero cron/launchd glue).', makeToggle(d.backup_enabled, (v) => { d.backup_enabled = v; })));
       g1.appendChild(makeRow(
         'Backup Interval',
@@ -2458,19 +2854,19 @@
       g2.appendChild(el('div', 'cfg-group-title', 'DESTINATION TARGETS & OFFSITE GIT VAULT'));
       d.backup_dests.forEach((bd) => {
         const row = el('div', 'drive-row');
-        row.append(el('span', '', bd.path), el('span', bd.mounted ? 'wired-pill' : 'pin-pill', bd.mounted ? 'MOUNTED ✓' : 'OFFLINE · CATCH-UP READY'));
+        row.append(appendBreakable(el('span'), bd.path), el('span', bd.mounted ? 'wired-pill' : 'pin-pill', bd.mounted ? 'MOUNTED ✓' : 'OFFLINE'));
         g2.appendChild(row);
       });
       if (d.backup_vault_dir) {
         const vrow = el('div', 'drive-row');
-        vrow.append(el('span', '', `Git Vault: ${d.backup_vault_dir}`), el('span', 'link-pill', d.backup_vault_push ? 'AUTO-PUSH ON' : 'LOCAL ONLY'));
+        vrow.append(appendBreakable(el('span'), `Git vault: ${d.backup_vault_dir}`), el('span', 'link-pill', d.backup_vault_push ? 'AUTO-PUSH ON' : 'LOCAL ONLY'));
         g2.appendChild(vrow);
       }
       host.append(g1, g2);
     } else if (state.settingsSection === 'security') {
       const g1 = el('div', 'cfg-group');
-      g1.appendChild(el('div', 'cfg-group-title', '04 // CRYPTOGRAPHIC INTEGRITY & TRANSPORT'));
-      g1.appendChild(makeRow('HMAC-SHA256 Keyed Chain (`integrity.key_file`)', 'Secret key material is never exposed to the UI.', el('span', d.integrity_hmac_configured ? 'wired-pill' : 'tag-chip', d.integrity_hmac_configured ? 'CONFIGURED · REDACTED' : 'UNKEYED SHA-256')));
+      g1.appendChild(makeGroupTitle('CRYPTOGRAPHIC INTEGRITY & TRANSPORT'));
+      g1.appendChild(makeRow('HMAC-SHA256 Keyed Chain (`integrity.key_file`)', 'Secret key material is never exposed to the UI.', el('span', d.integrity_hmac_configured ? 'wired-pill' : 'tag-chip', d.integrity_hmac_configured ? 'CONFIGURED' : 'UNKEYED SHA-256')));
       g1.appendChild(makeRow('Streamable HTTP MCP Listener (`[http]`)', `Bind: ${d.http_bind}`, makeToggle(d.http_enabled, (v) => { d.http_enabled = v; })));
       host.append(g1);
     }
@@ -2525,32 +2921,43 @@
     return fields.filter(([, a, b]) => JSON.stringify(a) !== JSON.stringify(b));
   }
 
-  function updateDreamDiffBar() {
-    const elSum = $('dream-diff-summary');
-    if (!elSum) return;
-    const diffs = computeConfigDiffs();
-    elSum.textContent = diffs.length
-      ? `${diffs.length} STAGED CONFIG ${diffs.length === 1 ? 'CHANGE' : 'CHANGES'} (DEMO · NO DISK WRITES)`
-      : 'MATCHES LIVE CONFIG.TOML';
-    elSum.className = diffs.length ? 'mono-bright' : 'mono-dim';
+  // Group staged edits into the TOML tables they belong to.
+  function groupConfigDiffs(diffs) {
+    const groups = new Map();
+    diffs.forEach(([path, a, b]) => {
+      const cutAt = path.lastIndexOf('] ') + 1;
+      const table = path.slice(0, cutAt);
+      if (!groups.has(table)) groups.set(table, []);
+      groups.get(table).push([path.slice(cutAt + 1), a, b]);
+    });
+    return [...groups].map(([table, rows]) => {
+      const m = /^\[sleep\.agents\.(.+)\]$/.exec(table);
+      return m ? { head: '[[sleep.agents]]', agent: m[1], rows } : { head: table, agent: null, rows };
+    });
   }
 
   function renderSettingsDiff() {
     const orig = state.configOriginal;
     if (!orig || !state.configDraft) return;
-    updateDreamDiffBar();
-    const host = $('settings-diff-body');
-    if (!host) return;
-    clear(host);
     const diffs = computeConfigDiffs();
-    if (!diffs.length) {
-      host.appendChild(el('div', 'diff-ctx', '# Clean — matches live config.toml on disk.\n# Adjust any setting here or in 04 DREAMING to preview the atomic TOML patch!'));
-      return;
-    }
-    host.appendChild(el('div', 'diff-ctx', `--- ${orig.config_path} (live)\n+++ ${orig.config_path} (staged)\n`));
-    diffs.forEach(([k, a, b]) => {
-      host.appendChild(el('div', 'diff-del', `- ${k} = ${JSON.stringify(a)}`));
-      host.appendChild(el('div', 'diff-add', `+ ${k} = ${JSON.stringify(b)}`));
+    const baseline = orig.exists ? 'Matches config.toml.' : 'No config.toml found. Showing built-in defaults.';
+
+    syncDreamHeader();
+    const sum = $('dream-diff-summary');
+    sum.textContent = diffs.length ? `${diffs.length} STAGED · NOT SAVED` : baseline;
+    sum.className = diffs.length ? 'mono-bright' : 'mono-dim';
+    ['btn-dream-reset', 'btn-dream-open-diff', 'btn-reset-cfg', 'btn-copy-diff'].forEach((id) => { $(id).disabled = !diffs.length; });
+
+    const host = $('settings-diff-body');
+    clear(host);
+    if (!diffs.length) { host.appendChild(el('div', 'diff-ctx', baseline)); return; }
+    host.appendChild(el('div', 'diff-ctx', `${diffs.length} staged, not saved. Desktop cannot write config.toml yet.`));
+    groupConfigDiffs(diffs).forEach(({ head, agent, rows }) => {
+      host.appendChild(el('div', 'diff-sec', agent ? `${head}  # ${agent}` : head));
+      rows.forEach(([k, a, b]) => {
+        if (a !== null) host.appendChild(el('div', 'diff-del', `- ${k} = ${JSON.stringify(a)}`));
+        if (b !== null) host.appendChild(el('div', 'diff-add', `+ ${k} = ${JSON.stringify(b)}`));
+      });
     });
   }
 
@@ -2558,13 +2965,10 @@
     if (!state.ops) return;
     const cfg = state.configOriginal;
     $('tray-status-pill').textContent = state.ops.daemon_socket_present ? 'ONLINE' : 'OFFLINE';
+    $('tray-status-pill').classList.toggle('muted', !state.ops.daemon_socket_present);
     const grid = $('tray-grid');
     clear(grid);
-    const watcherText = state.watcherPaused
-      ? 'PAUSED'
-      : cfg
-        ? (cfg.watcher_enabled ? `ACTIVE · ${cfg.watcher_interval_secs}s` : 'OFF')
-        : 'ACTIVE';
+    const watcherText = cfg ? (cfg.watcher_enabled ? `every ${cfg.watcher_interval_secs}s` : 'OFF') : '—';
     const sleepText = cfg
       ? (cfg.sleep_enabled ? `${cfg.sleep_interval_hours}h · ${cfg.sleep_agents.length} agents` : 'OFF')
       : '—';
@@ -2588,74 +2992,120 @@
   }
 
   // ---- ⌘K COMMAND PALETTE ----
-  const CMD_ITEMS = [
-    { label: 'View 01 · Chronicle Explorer', hint: '1', run: () => switchView('chronicle') },
-    { label: 'View 02 · Causal Graph', hint: '2', run: () => switchView('graph') },
-    { label: 'View 03 · Tier 1 Memory & Bi-Temporal Facts', hint: '3', run: () => switchView('memory') },
-    { label: 'View 04 · Dreaming (Sleep, Permissions & Research Rigor)', hint: '4', run: () => switchView('dreaming') },
-    { label: 'View 05 · Ops, Seal Heads & Visual MCP Wizard', hint: '5', run: () => switchView('ops') },
-    { label: 'View 06 · GUI Settings Menu (config.toml)', hint: '6', run: () => switchView('settings') },
-    { label: 'Toggle Gunmetal Dark / Archival Paper Light Theme', hint: 'THEME', run: () => toggleTheme() },
-    { label: 'Toggle 2D / 3D Graph View', hint: '2D/3D', run: () => { switchView('graph'); if (state._setGraphDim) state._setGraphDim(!state.graph3dMode); } },
-    { label: 'Toggle Evidence Genealogy Graph Layer', hint: 'EVIDENCE', run: () => { switchView('graph'); $('btn-evidence-mode').click(); } },
-    { label: 'Open Dreaming · Sleep Permissions & Research Rigor', hint: 'RIGOR', run: () => switchView('dreaming') },
-    { label: 'Switch Feed → Raw Transcripts (19k turns)', hint: 'RAW', run: () => { switchView('chronicle'); setFeedMode('raw'); } },
-    { label: 'Filter Lineage → neon (Neon-chan)', hint: 'LINEAGE', run: () => { switchView('chronicle'); toggleAuthorFilter('neon'); } },
-    { label: 'Filter Lineage → mythos (Mythos-chan)', hint: 'LINEAGE', run: () => { switchView('chronicle'); toggleAuthorFilter('mythos'); } },
-    { label: 'Filter Lineage → opus (Opus)', hint: 'LINEAGE', run: () => { switchView('chronicle'); toggleAuthorFilter('opus'); } },
-    { label: 'Open Menu-Bar / System Tray Preview', hint: 'TRAY', run: () => $('tray-popover').classList.toggle('hidden') },
-  ];
-
-  function openCmdk() { $('cmdk-backdrop').classList.remove('hidden'); $('cmdk-input').value = ''; renderCmdk(''); $('cmdk-input').focus(); }
-  function closeCmdk() { $('cmdk-backdrop').classList.add('hidden'); }
-  function renderCmdk(q) {
-    const host = $('cmdk-list'); clear(host);
-    const ql = q.trim().toLowerCase();
-    CMD_ITEMS.filter((c) => !ql || c.label.toLowerCase().includes(ql) || c.hint.toLowerCase().includes(ql)).forEach((c, i) => {
-      const row = el('div', 'cmdk-item' + (i === 0 ? ' active' : ''));
-      row.append(el('span', '', c.label), el('span', 'kbd-hint', c.hint));
-      row.addEventListener('click', () => { closeCmdk(); c.run(); });
-      host.appendChild(row);
+  function commandItems() {
+    const items = [
+      { label: 'Chronicle', hint: '1', run: () => switchView('chronicle') },
+      { label: 'Causal Graph', hint: '2', run: () => switchView('graph') },
+      { label: 'Memory & Facts', hint: '3', run: () => switchView('memory') },
+      { label: 'Dreaming · Sleep, Permissions & Rigor', hint: '4', run: () => switchView('dreaming') },
+      { label: 'Ops · Seal Heads & MCP Wiring', hint: '5', run: () => switchView('ops') },
+      { label: 'Settings · config.toml', hint: '6', run: () => switchView('settings') },
+      { label: 'Search Chronicle', hint: '/', run: () => { switchView('chronicle'); focusSearch(); } },
+      { label: 'Show Episodes', hint: 'FEED', run: () => { switchView('chronicle'); setFeedMode('episodes'); } },
+      { label: 'Show Raw Transcripts', hint: 'FEED', run: () => { switchView('chronicle'); setFeedMode('raw'); } },
+      { label: `Switch to ${state.theme === 'dark' ? 'Archival Paper Light' : 'Gunmetal Dark'} Theme`, hint: 'THEME', run: toggleTheme },
+      { label: `Graph: Switch to ${state.graph3dMode ? '2D' : '3D'}`, hint: 'GRAPH', run: () => { switchView('graph'); state._setGraphDim(!state.graph3dMode); } },
+      { label: 'Graph: Toggle Evidence Layer', hint: 'GRAPH', run: () => { switchView('graph'); $('btn-evidence-mode').click(); } },
+      { label: 'Refresh Snapshot', hint: 'DATA', run: refreshAll },
+      { label: 'Daemon Status', hint: 'TRAY', run: () => $('tray-popover').classList.remove('hidden') },
+    ];
+    if (state.selectedAuthor) items.push({ label: 'Clear Lineage Filter', hint: 'LINEAGE', run: () => { switchView('chronicle'); setAuthorFilter(null); } });
+    ((state.overview && state.overview.lineages) || []).forEach((l) => {
+      const name = l.display_name && l.display_name.toLowerCase() !== l.agent_id.toLowerCase() ? ` (${l.display_name})` : '';
+      items.push({ label: `Filter: ${l.agent_id}${name}`, hint: 'LINEAGE', run: () => { switchView('chronicle'); setAuthorFilter(l.agent_id); } });
     });
+    return items;
   }
 
+  let cmdkRows = [];
+  let cmdkIdx = 0;
+  let cmdkReturnFocus = null;
+  const cmdkOpen = () => !$('cmdk-backdrop').classList.contains('hidden');
+
+  function openCmdk() {
+    closeActiveDropdown();
+    $('tray-popover').classList.add('hidden');
+    cmdkReturnFocus = document.activeElement;
+    $('cmdk-backdrop').classList.remove('hidden');
+    $('cmdk-input').value = '';
+    renderCmdk('');
+    $('cmdk-input').focus();
+  }
+  function closeCmdk() {
+    if (!cmdkOpen()) return;
+    $('cmdk-backdrop').classList.add('hidden');
+    $('cmdk-input').blur();
+    if (cmdkReturnFocus && cmdkReturnFocus.isConnected && cmdkReturnFocus !== document.body) cmdkReturnFocus.focus();
+  }
+  function highlightCmdk(idx) {
+    cmdkIdx = idx;
+    cmdkRows.forEach((r, i) => { r.classList.toggle('active', i === idx); r.setAttribute('aria-selected', String(i === idx)); });
+    if (cmdkRows[idx]) $('cmdk-input').setAttribute('aria-activedescendant', cmdkRows[idx].id);
+  }
+  function renderCmdk(q) {
+    const host = $('cmdk-list');
+    clear(host);
+    const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const matches = commandItems().filter((c) => words.every((w) => `${c.label} ${c.hint}`.toLowerCase().includes(w)));
+    cmdkRows = matches.map((c, i) => {
+      const row = el('div', 'cmdk-item');
+      row.id = `cmdk-opt-${i}`;
+      row.setAttribute('role', 'option');
+      row.append(el('span', '', c.label), el('span', 'kbd-hint', c.hint));
+      row.addEventListener('mousemove', () => { if (cmdkIdx !== i) highlightCmdk(i); });
+      row.addEventListener('click', (e) => { e.stopPropagation(); closeCmdk(); c.run(); }); // the document handler closes popovers
+      host.appendChild(row);
+      return row;
+    });
+    if (!matches.length) host.appendChild(el('div', 'empty-state', 'No matching command.'));
+    highlightCmdk(0);
+    host.scrollTop = 0;
+  }
+
+  function focusSearch() { $('search-input').focus(); $('search-input').select(); }
+
+  function applyTheme(theme) {
+    state.theme = theme;
+    document.documentElement.setAttribute('data-theme', theme);
+  }
+
+  // Lineage colours are baked into nodes, so every loaded surface is redrawn from state,
+  // including hidden ones; otherwise they keep the old palette when reopened.
   function toggleTheme() {
     closeActiveDropdown();
-    state.theme = state.theme === 'dark' ? 'light' : 'dark';
-    document.documentElement.setAttribute('data-theme', state.theme);
-    mountWizardAgentSelect();
+    applyTheme(state.theme === 'dark' ? 'light' : 'dark');
+    try { localStorage.setItem('kiroku.theme', state.theme); } catch (_) { /* storage disabled */ }
+    if (!state.overview) return;
+    mountWizardControls();
     mountStatusFilterSelect();
-    if (state.overview) {
-      renderLineageBars(state.overview.lineages);
-      renderHatchBar(state.overview.lineages);
-      renderSparkline((state.ops && state.ops.activity_30d) || []);
-    }
-    if (state.view === 'graph' && !state.graph3dMode && state.graph) {
-      renderCausalGraph2D();
-    }
-    if (state.view === 'chronicle') loadFeed();
-    if (state.view === 'memory' && state.coreSections.length) {
+    renderLineageBars(state.overview.lineages);
+    renderHatchBar(state.overview.lineages);
+    renderSparkline((state.ops && state.ops.activity_30d) || []);
+    renderFeed();
+    if (state.coreSections.length) {
+      renderCoreTabs([...new Set(state.coreSections.map((s) => s.scope))]);
       renderCoreSections();
-      loadFacts();
     }
-    if (state.view === 'dreaming' && state.configDraft) {
-      renderDreaming();
-    }
-    if (state.view === 'ops' || state.ops) {
-      loadOps();
-    }
-    if (state.view === 'settings' && state.configDraft) {
-      renderSettingsPanel();
-    }
+    if (state.facts.length) renderFacts();
     if (state.hubs.length) renderHubList();
-    showToast(`THEME: ${state.theme.toUpperCase()}`);
+    if (state.graph) {
+      syncEvidenceUi();
+      if (state.graphDetailNode) showGraphNodeDetail(state.graphDetailNode);
+      if (!state.graph3dMode && !state.graphAllMode) renderCausalGraph2D();
+    }
+    renderOps();
+    if (state.view === 'dreaming') renderDreaming();
+    if (state.view === 'settings') renderSettingsPanel();
   }
 
   function setFeedMode(mode) {
     state.feedMode = mode;
-    $('subtab-episodes').classList.toggle('active', mode === 'episodes');
-    $('subtab-raw').classList.toggle('active', mode === 'raw');
-    loadFeed();
+    [['subtab-episodes', 'episodes'], ['subtab-raw', 'raw']].forEach(([id, m]) => {
+      $(id).classList.toggle('active', mode === m);
+      $(id).setAttribute('aria-pressed', String(mode === m));
+    });
+    $('episode-list').scrollTop = 0;
+    return loadFeed();
   }
 
   // ---- WIRE EVENTS ----
@@ -2665,6 +3115,17 @@
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => { if (state.view !== 'chronicle') switchView('chronicle'); loadFeed(); }, 90);
   });
+  $('search-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); e.target.blur(); } // hands over to j/k
+    else if (e.key === 'Escape' && e.target.value) {
+      e.stopPropagation();
+      e.target.value = '';
+      state.searchQuery = '';
+      clearTimeout(searchTimer);
+      loadFeed();
+    }
+  });
+  $('filter-status').addEventListener('click', () => setAuthorFilter(null));
 
   document.querySelectorAll('.nav-tab').forEach((btn) => btn.addEventListener('click', () => switchView(btn.dataset.view)));
   document.querySelectorAll('.set-nav-btn').forEach((btn) => {
@@ -2681,99 +3142,109 @@
   $('btn-cmdk').addEventListener('click', openCmdk);
   $('btn-tray').addEventListener('click', (e) => {
     e.stopPropagation();
+    closeActiveDropdown();
     $('tray-popover').classList.toggle('hidden');
   });
   document.addEventListener('click', (e) => {
     closeActiveDropdown();
     const pop = $('tray-popover');
-    if (!pop.classList.contains('hidden') && !pop.contains(e.target) && e.target !== $('btn-tray')) {
+    if (!pop.classList.contains('hidden') && !pop.contains(e.target)) {
       pop.classList.add('hidden');
     }
   });
-  $('tray-act-verify').addEventListener('click', () => { $('tray-popover').classList.add('hidden'); switchView('ops'); showToast('CHAIN VERIFICATION OK'); });
-  $('tray-act-backup').addEventListener('click', () => { $('tray-popover').classList.add('hidden'); showToast('BACKUP TRIGGERED (DEMO · NO DISK WRITES)'); });
-  $('tray-act-watcher').addEventListener('click', () => {
-    state.watcherPaused = !state.watcherPaused;
-    $('tray-act-watcher').textContent = state.watcherPaused ? '▶ RESUME WATCHER' : '⏸ PAUSE WATCHER';
-    renderTrayPopover();
-    showToast(state.watcherPaused ? 'WATCHER PAUSED (DEMO)' : 'WATCHER RESUMED');
-  });
+  $('tray-act-seals').addEventListener('click', () => { $('tray-popover').classList.add('hidden'); switchView('ops'); });
 
   $('cmdk-backdrop').addEventListener('click', (e) => { if (e.target === $('cmdk-backdrop')) closeCmdk(); });
   $('cmdk-input').addEventListener('input', (e) => renderCmdk(e.target.value));
   $('cmdk-input').addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') closeCmdk();
-    else if (e.key === 'Enter') { const first = $('cmdk-list').firstChild; if (first) first.click(); }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (!cmdkRows.length) return;
+      highlightCmdk((cmdkIdx + (e.key === 'ArrowDown' ? 1 : -1) + cmdkRows.length) % cmdkRows.length);
+      cmdkRows[cmdkIdx].scrollIntoView({ block: 'nearest' });
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      if (cmdkRows[cmdkIdx]) cmdkRows[cmdkIdx].click();
+    } else if (e.key === 'Tab') {
+      e.preventDefault(); // the palette is modal
+    }
   });
 
-  $('wiz-budget').addEventListener('input', updateWizardPreview);
-  $('btn-cli-path').addEventListener('click', () => showToast('DEMO: WOULD SYMLINK /usr/local/bin/kiroku → Kiroku.app/Contents/MacOS/kiroku'));
+  $('btn-copy-cmd').addEventListener('click', () => { const h = selectedHarness(); if (h) copyText(buildHarnessPreview(h).command, 'COMMAND'); });
+  $('btn-copy-cfg').addEventListener('click', () => { const h = selectedHarness(); if (h) copyText(buildHarnessPreview(h).config, 'CONFIG'); });
   const resetConfigDraft = () => {
     if (!state.configOriginal) return;
     state.configDraft = JSON.parse(JSON.stringify(state.configOriginal));
     if (state.view === 'dreaming') renderDreaming();
     renderSettingsPanel();
     renderSettingsDiff();
-    showToast('STAGED CONFIG RESET');
   };
   $('btn-reset-cfg').addEventListener('click', resetConfigDraft);
   $('btn-dream-reset').addEventListener('click', resetConfigDraft);
   $('btn-dream-open-diff').addEventListener('click', () => switchView('settings'));
   $('btn-settings-to-dreaming').addEventListener('click', () => switchView('dreaming'));
-  $('btn-apply-cfg').addEventListener('click', () => showToast('DEMO MODE · ZERO DISK WRITES (ATOMIC SAVE IN v1)'));
+  // The diff, not a pasteable block: a second [table] in config.toml would be a parse error.
+  $('btn-copy-diff').addEventListener('click', () => copyText([...$('settings-diff-body').children].map((n) => n.textContent).join('\n'), 'DIFF'));
 
-  $('btn-open-graph').addEventListener('click', () => {
-    switchView('graph');
-    loadGraph(state.selectedEpisode && state.selectedEpisode.link_count > 0 ? state.selectedEpisode.id : null);
-  });
-  $('btn-copy-id').addEventListener('click', async () => {
-    if (!state.selectedEpisode) return;
-    try { await navigator.clipboard.writeText(state.selectedEpisode.id); } catch (_) {}
-    showToast(`COPIED ${state.selectedEpisode.id}`);
-  });
-  $('toggle-retired-facts').addEventListener('change', loadFacts);
-  $('refresh-btn').addEventListener('click', async () => { await loadOverview(); await loadFeed(); showToast('LIVE SNAPSHOT REFRESHED'); });
+  $('btn-open-graph').addEventListener('click', openSelectedInGraph);
+  $('btn-copy-id').addEventListener('click', () => { const item = readerItem(); if (item) copyText(item.id, item.id); });
+  $('refresh-btn').addEventListener('click', refreshAll);
+  $('btn-fault-retry').addEventListener('click', refreshAll);
 
   window.addEventListener('keydown', (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
-      if ($('cmdk-backdrop').classList.contains('hidden')) openCmdk(); else closeCmdk();
+      if (cmdkOpen()) closeCmdk(); else openCmdk();
       return;
     }
-    const inInput = document.activeElement && ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName);
-    if (e.key === '/' && !inInput) { e.preventDefault(); $('search-input').focus(); $('search-input').select(); return; }
-    if (e.key === 'Escape') { closeActiveDropdown(); closeCmdk(); $('tray-popover').classList.add('hidden'); if (inInput) document.activeElement.blur(); return; }
+    if (e.metaKey || e.ctrlKey || e.altKey) return; // leave OS and WebKit shortcuts alone
+    const inInput = document.activeElement && document.activeElement.tagName === 'INPUT';
+    if (e.key === '/' && !inInput) { e.preventDefault(); focusSearch(); return; }
+    if (e.key === 'Escape') { // peel one layer at a time
+      const tray = $('tray-popover');
+      if (activeDropdownCloser) closeActiveDropdown();
+      else if (cmdkOpen()) closeCmdk();
+      else if (!tray.classList.contains('hidden')) tray.classList.add('hidden');
+      else if (inInput) document.activeElement.blur();
+      return;
+    }
     if (inInput) return;
+    const inFeed = $('episode-list').contains(document.activeElement);
     if (e.key === '1') switchView('chronicle');
     else if (e.key === '2') switchView('graph');
     else if (e.key === '3') switchView('memory');
     else if (e.key === '4') switchView('dreaming');
     else if (e.key === '5') switchView('ops');
     else if (e.key === '6') switchView('settings');
-    else if (e.key === 'g' && state.selectedEpisode) {
-      switchView('graph');
-      loadGraph(state.selectedEpisode.link_count > 0 ? state.selectedEpisode.id : null);
-    } else if ((e.key === 'j' || e.key === 'k') && state.view === 'chronicle' && state.feedMode === 'episodes' && state.episodes.length) {
-      const curIdx = state.episodes.findIndex((ep) => state.selectedEpisode && ep.id === state.selectedEpisode.id);
-      const nextIdx = e.key === 'j' ? Math.min(state.episodes.length - 1, curIdx + 1) : Math.max(0, curIdx - 1);
-      selectEpisode(state.episodes[nextIdx]);
+    else if (e.key === 'g') openSelectedInGraph();
+    else if (state.view === 'chronicle' && (e.key === 'j' || e.key === 'k'
+      || (inFeed && (e.key === 'ArrowDown' || e.key === 'ArrowUp')))) {
+      e.preventDefault();
+      const rows = visibleRows();
+      if (!rows.length) return;
+      const cur = readerItem();
+      const curIdx = rows.findIndex((r) => cur && r.id === cur.id);
+      const nextIdx = Math.max(0, Math.min(rows.length - 1, curIdx + (e.key === 'j' || e.key === 'ArrowDown' ? 1 : -1)));
+      selectRow(rows[nextIdx]);
       const rowEl = $('episode-list').children[nextIdx];
-      if (rowEl) rowEl.scrollIntoView({ block: 'nearest' });
+      if (rowEl) {
+        if (inFeed) rowEl.focus({ preventScroll: true });
+        rowEl.scrollIntoView({ block: 'nearest' });
+      }
     }
   });
 
   window.addEventListener('resize', () => {
     closeActiveDropdown();
-    if (state.view === 'graph' && !state.graph3dMode && state.graph) renderCausalGraph2D();
+    if (state.view === 'graph' && !state.graph3dMode && !state.graphAllMode && state.graph) renderCausalGraph2D();
   });
 
   (async function boot() {
+    try { if (localStorage.getItem('kiroku.theme') === 'light') applyTheme('light'); } catch (_) { /* storage disabled */ }
     wireGraphControls();
-    tickAnimations();
-    await loadOverview();
-    mountWizardAgentSelect();
-    mountStatusFilterSelect();
-    await loadFeed();
+    mountRetiredToggle();
+    requestAnimationFrame(tickAnimations);
+    await refreshAll();
     state.bootElapsedMs = Math.round(performance.now() - state.t0);
   })();
 })();
