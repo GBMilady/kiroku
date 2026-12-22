@@ -2278,8 +2278,58 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
                 "exists": config.extra_transcript_dirs.iter().any(|p| p.is_dir()),
             },
         },
+        "orchestrators": {
+            "t3_code": {
+                "detected": config.t3_userdata_dir.is_dir()
+                    || config.t3_userdata_dir.join("statev2.sqlite").is_file(),
+                "userdata_dir": config.t3_userdata_dir.to_string_lossy().to_string(),
+                "statev2_exists": config.t3_userdata_dir.join("statev2.sqlite").is_file(),
+                "managed_providers": std::fs::read_dir(config.t3_userdata_dir.join("providers"))
+                    .ok()
+                    .map(|rd| {
+                        let mut ps: Vec<String> = rd
+                            .flatten()
+                            .filter(|e| e.path().is_dir())
+                            .map(|e| e.file_name().to_string_lossy().to_string())
+                            .collect();
+                        ps.sort();
+                        ps
+                    })
+                    .unwrap_or_default(),
+            },
+            "herdr": {
+                "detected": (["hc", "herdr", "herdr-core"]
+                    .into_iter()
+                    .any(|b| find_in_path_bin(b).is_some())
+                    || {
+                        let h = crate::config::home_dir();
+                        h.join(".herdr").is_dir() || h.join(".config/herdr").is_dir()
+                    }),
+                "cli_found": (["hc", "herdr", "herdr-core"]
+                    .into_iter()
+                    .any(|b| find_in_path_bin(b).is_some())),
+            },
+        },
         "warnings": warnings,
     }))
+}
+
+fn find_in_path_bin(bin: &str) -> Option<PathBuf> {
+    let path_env = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_env) {
+        let cand = dir.join(bin);
+        if cand.is_file() {
+            return Some(cand);
+        }
+        #[cfg(windows)]
+        {
+            let cand_exe = dir.join(format!("{bin}.exe"));
+            if cand_exe.is_file() {
+                return Some(cand_exe);
+            }
+        }
+    }
+    None
 }
 
 /// Parse a leading `v?MAJOR.MINOR.PATCH` semantic version string.

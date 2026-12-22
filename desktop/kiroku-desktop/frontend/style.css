@@ -2546,23 +2546,69 @@ mark.hl { background: rgb(var(--cyan-rgb) / 0.2); color: var(--white); font-weig
 }
 .brief-harness-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(252px, 1fr));
   gap: 8px;
   margin-top: 8px;
 }
 .brief-harness-item {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 8px 10px;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 11px;
   border: 1px solid var(--border);
   border-left: 2px solid var(--cyan);
   background: var(--bg);
+  min-width: 0;
 }
 .brief-harness-item.warn { border-left-color: var(--amber); }
-.brief-harness-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.brief-harness-right { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; font-family: var(--mono); font-size: 10.5px; white-space: nowrap; }
+.brief-harness-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+.brief-harness-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.brief-harness-left .mono-strong {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.brief-harness-def {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 800;
+  color: var(--cyan);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.brief-harness-item.warn .brief-harness-def { color: var(--amber); }
+.brief-harness-bot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+.orch-pill {
+  font-family: var(--mono);
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  padding: 2px 6px;
+  border: 1px solid rgb(var(--cyan-rgb) / 0.5);
+  background: rgb(var(--cyan-rgb) / 0.1);
+  color: var(--cyan);
+  white-space: nowrap;
+}
 
 /* UPDATE & POST-UPDATE MODALS */
 .update-modal {

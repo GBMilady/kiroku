@@ -237,6 +237,7 @@ pub struct HubNode {
 pub struct HarnessProbe {
     pub name: String,
     pub slug: String,
+    pub kind: String,
     pub detected: bool,
     pub mcp_wired: bool,
     pub config_path: String,
@@ -2185,68 +2186,95 @@ impl DesktopStore {
                 fallback
             }
         };
-        let harness_defs: [(&str, &str, PathBuf, PathBuf, &str); 8] = [
+        let t3_userdata = {
+            let cfg_opt = self
+                .read_config_redacted()
+                .ok()
+                .and_then(|c| c.paths_t3_userdata_dir);
+            if let Some(raw) = cfg_opt {
+                expand_tilde_path(&raw, Some(&home))
+            } else {
+                home.join(".t3").join("userdata")
+            }
+        };
+        let t3_agy_dir = t3_userdata.join("providers").join("antigravity");
+        let agy_standalone_dir = home.join(".gemini").join("antigravity");
+        let agy_detected = !home.as_os_str().is_empty()
+            && (agy_standalone_dir.exists() || agy_cfg.exists() || t3_agy_dir.exists());
+
+        let harness_defs: [(&str, &str, bool, PathBuf, &str); 8] = [
             (
                 "Claude Code",
                 "claude",
-                home.join(".claude"),
+                !home.as_os_str().is_empty()
+                    && (home.join(".claude").exists() || home.join(".claude.json").exists()),
                 home.join(".claude.json"),
                 "kiroku install-mcp --harness claude --agent-id opus --apply",
             ),
             (
-                "Antigravity / T3 Code",
+                "Antigravity",
                 "antigravity",
-                home.join(".t3"),
+                agy_detected,
                 agy_cfg,
                 "kiroku install-mcp --harness antigravity --agent-id neon --apply",
             ),
             (
                 "Codex CLI",
                 "codex",
-                home.join(".codex"),
+                !home.as_os_str().is_empty()
+                    && (home.join(".codex").exists()
+                        || home.join(".codex").join("config.toml").exists()),
                 home.join(".codex").join("config.toml"),
                 "kiroku install-mcp --harness codex --agent-id astra",
             ),
             (
                 "Cursor IDE",
                 "cursor",
-                home.join(".cursor"),
+                !home.as_os_str().is_empty()
+                    && (home.join(".cursor").exists()
+                        || home.join(".cursor").join("mcp.json").exists()),
                 home.join(".cursor").join("mcp.json"),
                 "kiroku install-mcp --harness cursor --agent-id default --apply",
             ),
             (
                 "OpenCode",
                 "opencode",
-                home.join(".config").join("opencode"),
+                !home.as_os_str().is_empty()
+                    && (home.join(".config").join("opencode").exists() || opencode_cfg.exists()),
                 opencode_cfg,
                 "kiroku install-mcp --harness opencode --agent-id default",
             ),
             (
                 "Hermes Agent",
                 "hermes",
-                home.join(".hermes"),
+                !home.as_os_str().is_empty()
+                    && (home.join(".hermes").exists()
+                        || home.join(".hermes").join("config.yaml").exists()),
                 home.join(".hermes").join("config.yaml"),
                 "kiroku install-hermes-plugin --all-profiles --apply",
             ),
             (
                 "Grok CLI",
                 "grok",
-                home.join(".grok"),
+                !home.as_os_str().is_empty()
+                    && (home.join(".grok").exists()
+                        || home.join(".grok").join("config.toml").exists()),
                 home.join(".grok").join("config.toml"),
                 "kiroku install-mcp --harness grok --agent-id grok",
             ),
             (
                 "Pi / Oh My Pi",
                 "omp",
-                home.join(".omp"),
+                !home.as_os_str().is_empty()
+                    && (home.join(".omp").exists()
+                        || home.join(".omp").join("agent").join("mcp.json").exists()),
                 home.join(".omp").join("agent").join("mcp.json"),
                 "kiroku install-mcp --harness omp --agent-id default --apply",
             ),
         ];
-        let harnesses = harness_defs
+        let mut harnesses: Vec<HarnessProbe> = harness_defs
             .into_iter()
-            .map(|(name, slug, dir_p, cfg_p, cmd)| {
-                let detected = !home.as_os_str().is_empty() && (dir_p.exists() || cfg_p.exists());
+            .map(|(name, slug, detected, cfg_p, cmd)| {
                 let mcp_wired = detected && is_kiroku_mcp_wired(slug, &cfg_p);
                 let (default_brief_budget, max_brief_budget) = harness_budget_defaults(slug);
                 let (wired_brief_budget, wired_agent_id, agent_budgets) = if detected {
@@ -2257,6 +2285,7 @@ impl DesktopStore {
                 HarnessProbe {
                     name: name.to_string(),
                     slug: slug.to_string(),
+                    kind: "harness".to_string(),
                     detected,
                     mcp_wired,
                     config_path: cfg_p.display().to_string(),
@@ -2269,6 +2298,54 @@ impl DesktopStore {
                 }
             })
             .collect();
+
+        let any_harness_wired = harnesses.iter().any(|h| h.mcp_wired);
+        let t3_detected = !home.as_os_str().is_empty()
+            && (t3_userdata.exists()
+                || t3_userdata.join("statev2.sqlite").is_file()
+                || home.join(".t3").exists());
+        harnesses.push(HarnessProbe {
+            name: "T3 Code".to_string(),
+            slug: "t3".to_string(),
+            kind: "orchestrator".to_string(),
+            detected: t3_detected,
+            mcp_wired: t3_detected && any_harness_wired,
+            config_path: t3_userdata.display().to_string(),
+            sample_snippet: "kiroku sync-harnesses --apply".to_string(),
+            default_brief_budget: 16384,
+            max_brief_budget: 49152,
+            wired_brief_budget: None,
+            wired_agent_id: None,
+            agent_budgets: HashMap::new(),
+        });
+
+        let herdr_dir = if home.join(".config").join("herdr").exists() {
+            home.join(".config").join("herdr")
+        } else {
+            home.join(".herdr")
+        };
+        let herdr_bin = ["hc", "herdr", "herdr-core"]
+            .into_iter()
+            .find_map(find_in_path);
+        let herdr_detected =
+            !home.as_os_str().is_empty() && (herdr_dir.exists() || herdr_bin.is_some());
+        harnesses.push(HarnessProbe {
+            name: "Herdr".to_string(),
+            slug: "herdr".to_string(),
+            kind: "orchestrator".to_string(),
+            detected: herdr_detected,
+            mcp_wired: herdr_detected && any_harness_wired,
+            config_path: herdr_bin
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| herdr_dir.display().to_string()),
+            sample_snippet: "KIROKU_AGENT_ID=opus hc".to_string(),
+            default_brief_budget: 16384,
+            max_brief_budget: 49152,
+            wired_brief_budget: None,
+            wired_agent_id: None,
+            agent_budgets: HashMap::new(),
+        });
 
         let data_dir = self.path.parent().unwrap_or_else(|| Path::new("."));
         let (daemon_socket_present, daemon_pid) = probe_daemon_live(data_dir);
@@ -7189,6 +7266,24 @@ fn is_mount_available(dest: &Path) -> bool {
         }
         dest.exists() || dest.parent().is_some_and(|p| p.exists())
     }
+}
+
+fn find_in_path(bin: &str) -> Option<PathBuf> {
+    let path_env = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_env) {
+        let cand = dir.join(bin);
+        if cand.is_file() {
+            return Some(cand);
+        }
+        #[cfg(windows)]
+        {
+            let cand_exe = dir.join(format!("{bin}.exe"));
+            if cand_exe.is_file() {
+                return Some(cand_exe);
+            }
+        }
+    }
+    None
 }
 
 fn harness_budget_defaults(slug: &str) -> (i64, i64) {

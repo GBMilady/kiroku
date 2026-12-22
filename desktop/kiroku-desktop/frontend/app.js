@@ -342,6 +342,10 @@
     hermes: '<line x1="12" y1="3" x2="12" y2="21" stroke="currentColor" stroke-width="1.9" fill="none"/><polyline points="3 7 8 10 12 7 16 10 21 7" fill="none" stroke="currentColor" stroke-width="1.9"/><polyline points="5 12 9 14 12 12 15 14 19 12" fill="none" stroke="currentColor" stroke-width="1.7"/>',
     // Pi / Oh My Pi glyph
     omp: '<line x1="4" y1="6" x2="20" y2="6" stroke="currentColor" stroke-width="2.2" fill="none"/><line x1="8.5" y1="6" x2="8.5" y2="19" stroke="currentColor" stroke-width="2.1" fill="none"/><path d="M15.5 6 V16.5 L18.5 18.5" fill="none" stroke="currentColor" stroke-width="2.1"/>',
+    // T3 Code orchestrator triad (3 linked orchestration lanes)
+    t3: '<path d="M4 5.5 H20 M12 5.5 V19" fill="none" stroke="currentColor" stroke-width="2.1"/><rect x="3.5" y="15" width="4.2" height="4.2" fill="currentColor"/><rect x="16.3" y="15" width="4.2" height="4.2" fill="currentColor"/><path d="M5.6 15 V11.5 H18.4 V15" fill="none" stroke="currentColor" stroke-width="1.6"/>',
+    // Herdr multi-pane terminal orchestrator grid
+    herdr: '<rect x="3.5" y="4" width="7.5" height="7" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="13" y="4" width="7.5" height="7" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="3.5" y="13" width="17" height="7" fill="none" stroke="currentColor" stroke-width="1.8"/><line x1="6" y1="16.5" x2="11" y2="16.5" stroke="currentColor" stroke-width="1.8"/>',
     // User operator mark
     user: '<rect x="8.5" y="4" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M4.5 20 L6.5 14.5 L17.5 14.5 L19.5 20" fill="none" stroke="currentColor" stroke-width="1.9"/>',
     // Group shared triad
@@ -352,7 +356,9 @@
 
   function normalizeHarnessSlug(h) {
     const s = (h || '').toLowerCase();
-    if (s === 'antigravity' || s === 'agy' || s === 't3') return 'agy';
+    if (s === 'antigravity' || s === 'agy') return 'agy';
+    if (s === 't3' || s === 't3-code' || s === 't3_statev2') return 't3';
+    if (s === 'herdr' || s === 'hc') return 'herdr';
     if (s === 'gemini') return 'gemini';
     if (s === 'claude' || s === 'claude-code') return 'claude';
     if (s === 'codex' || s === 'openai') return 'codex';
@@ -3593,7 +3599,7 @@
       `- Data directory: \`${(st && st.data_dir) || '~/.local/share/kiroku'}\``,
       `- Store status: ${existing ? `existing chronicle (${fmtNum(st.episodes)} episodes, ${fmtNum(st.raw_turns)} raw turns)` : 'fresh installation (not yet initialized)'}`,
       `- Kiroku server binary: \`${(st && st.kiroku_bin) || 'not yet installed — install prebuilt release or build from rust/'}\``,
-      detected.length ? `- Detected harnesses: ${detected.join(', ')}` : '- Harnesses: probe my machine for Claude Code, Antigravity/T3, Codex, Cursor, OpenCode, Grok, Hermes Agent, and Pi/OMP.',
+      detected.length ? `- Detected harnesses & orchestrators: ${detected.join(', ')}` : '- Harnesses & orchestrators: probe my machine for Claude Code, Antigravity, Codex, Cursor, OpenCode, Grok, Hermes Agent, Pi/OMP, and orchestrators (T3 Code, Herdr).',
       '',
       '## Steps',
       '1. Confirm my preferences first (Multi-Lineage vs Single-Agent mode, which harnesses/profiles to connect, and whether I want English-primary or Multilingual/CJK embeddings).',
@@ -4447,7 +4453,6 @@
         claude: [{ key: 'claude_projects_dir', field: 'paths_claude_projects_dir', label: 'Claude Projects Dir', ph: '~/.claude/projects', list: false }],
         antigravity: [
           { key: 'antigravity_dirs', field: 'paths_antigravity_dirs', label: 'Antigravity Brain Dirs', ph: '~/.gemini/antigravity', list: true },
-          { key: 't3_userdata_dir', field: 'paths_t3_userdata_dir', label: 'T3 Code Userdata Dir', ph: '~/.t3/userdata', list: false },
         ],
         codex: [{ key: 'codex_sessions_dir', field: 'paths_codex_sessions_dir', label: 'Codex Sessions Dir', ph: '~/.codex/sessions', list: false }],
         cursor: [{ key: 'cursor_dir', field: 'paths_cursor_dir', label: 'Cursor User Dir', ph: '~/Library/Application Support/Cursor/User', list: false }],
@@ -4458,6 +4463,8 @@
         ],
         grok: [{ key: 'grok_sessions_dir', field: 'paths_grok_sessions_dir', label: 'Grok Sessions Dir', ph: '~/.grok/sessions', list: false }],
         omp: [{ key: 'pi_omp_dirs', field: 'paths_pi_omp_dirs', label: 'Pi / OMP Session Dirs', ph: '~/.omp/agent/sessions', list: true }],
+        t3: [{ key: 't3_userdata_dir', field: 'paths_t3_userdata_dir', label: 'T3 Code Userdata Dir', ph: '~/.t3/userdata', list: false }],
+        herdr: [{ key: 'extra_transcript_dirs', field: 'paths_extra_transcript_dirs', label: 'Exported Herdr / Extra Transcript Dirs', ph: '~/exported-herdr-logs', list: true }],
       };
 
       const harnesses = (state.ops && state.ops.harnesses) || [];
@@ -4475,15 +4482,19 @@
 
           const row = el('div', 'drive-row');
           const left = el('div', 'lbar-ident');
+          const isOrch = h.kind === 'orchestrator';
           left.append(
             makeAgentAvatar(h.slug, { size: 22, harness: h.slug }),
             el('span', 'mono-strong', h.name),
+            ...(isOrch ? [el('span', 'orch-pill', 'ORCHESTRATOR')] : []),
             el('span', 'mono-dim', h.detected ? 'detected' : 'not found')
           );
           const right = el('div', 'drive-row-actions');
           const isHermes = h.slug === 'hermes';
           right.appendChild(el('span', h.mcp_wired ? 'wired-pill' : 'pin-pill',
-            h.mcp_wired ? (isHermes ? 'PLUGIN ✓' : 'WIRED ✓') : 'NOT WIRED'));
+            h.mcp_wired
+              ? (isOrch ? 'INHERITED ✓' : isHermes ? 'PLUGIN ✓' : 'WIRED ✓')
+              : (isOrch ? 'WIRE CLIS' : 'NOT WIRED')));
           if (pathSpecs.length && cfgOrig) {
             const btnPath = el('button', 'mini-btn' + (isEditingPaths ? ' active' : ''), hasOverride ? 'PATHS •' : 'PATHS');
             btnPath.type = 'button';
@@ -4654,7 +4665,7 @@
         const disc = s.discover;
         const HARNESS_META = {
           antigravity: ['Antigravity', 'agy'],
-          t3_statev2: ['T3 Code', 'agy'],
+          t3_statev2: ['T3 Code', 't3'],
           claude_code: ['Claude Code', 'claude'],
           codex: ['Codex', 'codex'],
           hermes: ['Hermes', 'hermes'],
@@ -5457,9 +5468,11 @@
       const card = el('div', 'harness-card' + (h.detected ? ' detected' : '') + (state.selectedHarnessSlug === h.slug ? ' active' : ''));
       const top = el('div', 'hero-card-row');
       const badges = el('div'); badges.style.display = 'flex'; badges.style.gap = '5px';
+      const isOrch = h.kind === 'orchestrator';
+      if (isOrch) badges.appendChild(el('span', 'orch-pill', 'ORCH'));
       badges.appendChild(h.mcp_wired
-        ? el('span', 'wired-pill', h.slug === 'hermes' ? 'PLUGIN ✓' : 'WIRED ✓')
-        : el('span', h.detected ? 'inv-pill-sm muted' : 'mono-dim', h.detected ? 'NOT WIRED' : 'ABSENT'));
+        ? el('span', 'wired-pill', isOrch ? 'INHERITED ✓' : h.slug === 'hermes' ? 'PLUGIN ✓' : 'WIRED ✓')
+        : el('span', h.detected ? 'inv-pill-sm muted' : 'mono-dim', h.detected ? (isOrch ? 'WIRE CLIS' : 'NOT WIRED') : 'ABSENT'));
       const nameWrap = el('span', 'harness-ident');
       nameWrap.append(makeHarnessBadge(h.slug, 20), el('span', 'mono-strong', h.name));
       top.append(nameWrap, badges);
@@ -5559,6 +5572,37 @@
     const env = { KIROKU_DATA_DIR: dbPath.slice(0, dbPath.lastIndexOf('/')) || '.', KIROKU_AGENT_ID: agent, KIROKU_BRIEF_BUDGET: budget };
     const base = `kiroku install-mcp --harness ${h.slug} --agent-id ${agent}`;
     const q = JSON.stringify;
+    if (h.slug === 't3') {
+      const wired = ((state.ops && state.ops.harnesses) || [])
+        .filter((x) => x.kind !== 'orchestrator' && x.mcp_wired)
+        .map((x) => x.name);
+      return {
+        command: 'kiroku sync-harnesses --apply',
+        note: 'T3 Code orchestrates underlying harnesses — MCP wiring & brief budgets are inherited per provider',
+        config: [
+          '# T3 Code Orchestrator (multi-provider host)',
+          `# Userdata & statev2.sqlite: ${h.config_path}`,
+          `# Wired child harnesses (${wired.length}): ${wired.length ? wired.join(', ') : 'none yet — wire Claude Code, Antigravity, Codex, OpenCode, or Grok above'}`,
+          '# Threads in statev2.sqlite are automatically deduplicated against native provider logs.',
+        ].join('\n'),
+      };
+    }
+    if (h.slug === 'herdr') {
+      const wired = ((state.ops && state.ops.harnesses) || [])
+        .filter((x) => x.kind !== 'orchestrator' && x.mcp_wired)
+        .map((x) => x.name);
+      return {
+        command: `KIROKU_AGENT_ID=${agent} KIROKU_DATA_DIR=${env.KIROKU_DATA_DIR} hc`,
+        note: 'Herdr panes inherit each CLI harness MCP config & share one Kiroku Unix-socket daemon',
+        config: [
+          '# Herdr Multi-Pane Orchestrator',
+          `# Wired child CLIs (${wired.length}): ${wired.length ? wired.join(', ') : 'none yet — wire Claude Code, Codex, OpenCode, Grok, or Antigravity above'}`,
+          '# Optional per-pane lineage override in your Herdr layout or shell:',
+          `export KIROKU_DATA_DIR=${q(env.KIROKU_DATA_DIR)}`,
+          `export KIROKU_AGENT_ID=${q(agent)}`,
+        ].join('\n'),
+      };
+    }
     if (h.slug === 'hermes') {
       const ident = agentIdentityFor(agent);
       const prof = (ident && ident.profile)
@@ -6779,22 +6823,24 @@
         briefCtrl
       ));
 
-      const detectedHarnesses = ((state.ops && state.ops.harnesses) || []).filter((h) => h.detected);
+      const detectedHarnesses = ((state.ops && state.ops.harnesses) || []).filter((h) => h.detected && h.kind !== 'orchestrator');
       if (detectedHarnesses.length) {
         const bGrid = el('div', 'brief-harness-grid');
         detectedHarnesses.forEach((h) => {
           const spec = HARNESS_BUDGET_SPECS[h.slug] || { def: '8 KiB', max: '48 KiB', cliff: 49152 };
           const overCliff = d.boot_brief_budget_bytes > spec.cliff;
           const item = el('div', 'brief-harness-item' + (overCliff ? ' warn' : ''));
+          const top = el('div', 'brief-harness-top');
           const left = el('div', 'brief-harness-left');
           left.append(makeHarnessBadge(h.slug, 18), el('span', 'mono-strong', h.name));
-          const right = el('div', 'brief-harness-right');
-          right.append(
-            el('span', overCliff ? 'mono-strong' : 'mono-bright', overCliff ? `> ${spec.max}` : `def ${spec.def}`),
-            el('span', 'mono-dim', `max ${spec.max}`)
+          const defTag = el('span', 'brief-harness-def', overCliff ? `> ${spec.max}` : `DEFAULT ${spec.def}`);
+          top.append(left, defTag);
+          const bot = el('div', 'brief-harness-bot');
+          bot.append(
+            el('span', '', `MAX ${spec.max}`),
+            el('span', '', h.wired_brief_budget ? `LIVE ${Math.round(h.wired_brief_budget / 1024)} KiB` : '')
           );
-          if (overCliff) right.firstChild.style.color = 'var(--amber)';
-          item.append(left, right);
+          item.append(top, bot);
           bGrid.appendChild(item);
         });
         g1.appendChild(bGrid);
@@ -6834,10 +6880,21 @@
         makeTextInput(d.paths_hermes_state_db, '~/.hermes/state.db', (v) => { d.paths_hermes_state_db = v; }, { optional: true })
       ));
 
+      const gOrch = el('div', 'cfg-group');
+      gOrch.appendChild(makeGroupTitle('MULTI-HARNESS ORCHESTRATORS (`T3 CODE`, `HERDR`)'));
+      gOrch.appendChild(makeRow(
+        'T3 Code Userdata (`paths.t3_userdata_dir`)',
+        'Default `~/.t3/userdata` (contains `statev2.sqlite` & managed provider profiles).',
+        makeTextInput(d.paths_t3_userdata_dir, '~/.t3/userdata', (v) => { d.paths_t3_userdata_dir = v; }, { optional: true })
+      ));
+      const subHerdr = el('div', 'cfg-sub-block');
+      subHerdr.appendChild(appendKeyedLabel(el('span', 'cfg-label'), 'Herdr & Extra Transcript Dirs (`paths.extra_transcript_dirs`)'));
+      subHerdr.appendChild(makePathListEditor(d.paths_extra_transcript_dirs, { placeholder: '~/exported-herdr-logs', emptyText: 'Using auto-detected defaults.' }, (next) => { d.paths_extra_transcript_dirs = next; }));
+      gOrch.appendChild(subHerdr);
+
       const gSingle = el('div', 'cfg-group');
-      gSingle.appendChild(makeGroupTitle('HARNESS PATH OVERRIDES (`[paths]`)'));
+      gSingle.appendChild(makeGroupTitle('DIRECT HARNESS PATH OVERRIDES (`[paths]`)'));
       [
-        ['T3 Code Userdata (`paths.t3_userdata_dir`)', 'Default `~/.t3/userdata`.', 'paths_t3_userdata_dir', '~/.t3/userdata'],
         ['Claude Code Projects (`paths.claude_projects_dir`)', 'Default `~/.claude/projects`.', 'paths_claude_projects_dir', '~/.claude/projects'],
         ['OpenCode SQLite DB (`paths.opencode_db_path`)', 'Override OpenCode `opencode.db` path.', 'paths_opencode_db_path', '~/.local/share/opencode/opencode.db'],
         ['Grok CLI Sessions (`paths.grok_sessions_dir`)', 'Default `~/.grok/sessions`.', 'paths_grok_sessions_dir', '~/.grok/sessions'],
@@ -6848,18 +6905,17 @@
       });
 
       const gMulti = el('div', 'cfg-group');
-      gMulti.appendChild(makeGroupTitle('MULTI-DIRECTORY TRANSCRIPT ROOTS (`[paths]`)'));
+      gMulti.appendChild(makeGroupTitle('MULTI-DIRECTORY HARNESS ROOTS (`[paths]`)'));
       [
         ['Antigravity Roots (`paths.antigravity_dirs`)', 'paths_antigravity_dirs', '~/.gemini/antigravity'],
         ['Pi / Oh My Pi Dirs (`paths.pi_omp_dirs`)', 'paths_pi_omp_dirs', '~/.omp/agent/sessions'],
-        ['Extra Transcript Exports (`paths.extra_transcript_dirs`)', 'paths_extra_transcript_dirs', '~/exports/chats'],
       ].forEach(([label, field, ph]) => {
         const sub = el('div', 'cfg-sub-block');
         sub.appendChild(appendKeyedLabel(el('span', 'cfg-label'), label));
         sub.appendChild(makePathListEditor(d[field], { placeholder: ph, emptyText: 'Using auto-detected defaults.' }, (next) => { d[field] = next; }));
         gMulti.appendChild(sub);
       });
-      host.append(gHermes, gSingle, gMulti);
+      host.append(gOrch, gHermes, gSingle, gMulti);
     } else if (state.settingsSection === 'watcher') {
       const g1 = el('div', 'cfg-group');
       g1.appendChild(makeGroupTitle('BACKGROUND TRANSCRIPT WATCHER (`[watcher]`)'));
