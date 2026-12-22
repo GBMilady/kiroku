@@ -204,6 +204,12 @@
     sleepBusy: false,
     sleepConsole: null,
     opsConsole: null,
+    updateInfo: null,
+    updateInstalling: false,
+    updateInstallResult: null,
+    postUpdateState: null,
+    postUpdateBusy: false,
+    postUpdateResult: null,
     setup: {
       step: 'choose',
       status: null,
@@ -2058,18 +2064,9 @@
     const raw = mode === 'raw';
     const isChapters = mode === 'chapters';
     const rows = visibleRows();
-    const shown = fetchedRows().length;
-    const fetched = raw ? state.rawTurns.length : shown;
+    const fetched = raw ? state.rawTurns.length : fetchedRows().length;
     const hasMore = Boolean(state.feedHasMore[mode]);
     const noun = raw ? 'turns' : isChapters ? 'chapters' : 'episodes';
-    const totalAvail = !state.selectedAuthor && state.overview
-      ? (raw ? state.overview.raw_turns : isChapters ? state.overview.chapters : state.overview.episodes)
-      : null;
-    $('feed-count').textContent = shown !== fetched
-      ? `${shown} of ${fetched}`
-      : hasMore && totalAvail && totalAvail > shown
-        ? `${fmtNum(shown)} of ${fmtNum(totalAvail)}`
-        : `${fmtNum(shown)} ${shown === 1 ? noun.slice(0, -1) : noun}`;
     $('ep-status-filter').classList.toggle('hidden', raw || isChapters || !(state.overview && state.overview.rigor_tagged_count > 0));
 
     const list = $('episode-list');
@@ -5662,7 +5659,7 @@
 
   function renderLineageRegistry(d) {
     const box = el('div', 'cfg-group');
-    const head = makeGroupTitle('LINEAGE DEFINITIONS, MODEL ALIASES & AVATARS (`[aliases]` / `[avatars]`)');
+    const head = makeGroupTitle('LINEAGE DEFINITIONS, MODEL ALIASES & AVATARS (`[aliases], [avatars]`)');
     head.classList.add('with-action');
     const btnNew = el('button', 'mini-btn', state.lineageCreatorOpen ? 'CLOSE' : '+ NEW LINEAGE');
     btnNew.type = 'button';
@@ -5708,22 +5705,31 @@
       box.appendChild(form);
     }
 
-    // Group [aliases] and [avatars] by canonical lineage ID
+    // Union ALL known lineages across [aliases], [avatars], live chronicle roster, identities,
+    // default fallback, and [[sleep.agents]] so lineages using built-in inference are never hidden!
     const byTarget = new Map();
     const ensure = (id) => {
-      const k = id.toLowerCase();
-      if (!byTarget.has(k)) byTarget.set(k, { id: k, aliases: [], avatar: '' });
+      const k = String(id || '').trim().toLowerCase();
+      if (!k || NON_AGENTS.has(k) || k === 'default') return null;
+      if (!byTarget.has(k)) byTarget.set(k, { id: k, aliases: [], avatar: '', episodes: 0 });
       return byTarget.get(k);
     };
     (d.aliases || []).forEach(([k, v]) => {
-      if (!v) return;
-      ensure(v).aliases.push(k);
+      const e = ensure(v);
+      if (e && k) e.aliases.push(k);
     });
     (d.avatars || []).forEach(([k, v]) => {
-      if (!k) return;
-      ensure(k).avatar = v;
+      const e = ensure(k);
+      if (e) e.avatar = v;
     });
-    const cards = [...byTarget.values()].sort((a, b) => a.id.localeCompare(b.id));
+    ((state.overview && state.overview.lineages) || []).forEach((l) => {
+      const e = ensure(l.agent_id);
+      if (e) e.episodes = l.episodes || 0;
+    });
+    Object.keys(state.agentIdentities || {}).forEach((id) => ensure(id));
+    if (d.default_agent_id) ensure(d.default_agent_id);
+    (d.sleep_agents || []).forEach((sa) => ensure(sa.agent_id));
+    const cards = [...byTarget.values()].sort((a, b) => (b.episodes - a.episodes) || a.id.localeCompare(b.id));
 
     const listHost = el('div', 'lineage-reg-list');
     const renderCards = () => {
@@ -5732,7 +5738,7 @@
       const visible = q ? cards.filter((c) => c.id.includes(q) || c.aliases.some((a) => a.toLowerCase().includes(q))) : cards;
 
       if (!visible.length) {
-        listHost.appendChild(el('div', 'mono-dim', cards.length ? 'No lineage matches that filter.' : 'No custom lineage aliases or avatars in config.toml yet. Click + NEW LINEAGE to define one.'));
+        listHost.appendChild(el('div', 'mono-dim', cards.length ? 'No lineage matches that filter.' : 'No lineages yet. Click + NEW LINEAGE to define one.'));
         return;
       }
 
@@ -5748,16 +5754,23 @@
         if (d.default_agent_id && d.default_agent_id.toLowerCase() === entry.id) {
           idWrap.appendChild(el('span', 'link-pill', 'DEFAULT'));
         }
-        const btnRm = el('button', 'mini-btn danger', 'REMOVE');
-        btnRm.type = 'button';
-        btnRm.setAttribute('aria-label', `Remove ${entry.id} alias and avatar rules`);
-        btnRm.addEventListener('click', () => {
-          d.aliases = (d.aliases || []).filter(([, v]) => v.toLowerCase() !== entry.id);
-          d.avatars = (d.avatars || []).filter(([k]) => k.toLowerCase() !== entry.id);
-          renderSettingsPanel();
-          renderSettingsDiff();
-        });
-        top.append(idWrap, btnRm);
+        const hasOverrides = entry.aliases.length > 0 || Boolean(entry.avatar);
+        if (!hasOverrides) {
+          idWrap.appendChild(el('span', 'mono-dim', 'BUILT-IN INFERENCE'));
+        }
+        top.appendChild(idWrap);
+        if (hasOverrides) {
+          const btnRm = el('button', 'mini-btn danger', entry.episodes > 0 ? 'CLEAR OVERRIDES' : 'REMOVE');
+          btnRm.type = 'button';
+          btnRm.setAttribute('aria-label', `Clear ${entry.id} alias and avatar rules`);
+          btnRm.addEventListener('click', () => {
+            d.aliases = (d.aliases || []).filter(([, v]) => v.toLowerCase() !== entry.id);
+            d.avatars = (d.avatars || []).filter(([k]) => k.toLowerCase() !== entry.id);
+            renderSettingsPanel();
+            renderSettingsDiff();
+          });
+          top.appendChild(btnRm);
+        }
 
         const aliasRow = el('div', 'lineage-reg-row');
         aliasRow.appendChild(el('span', 'meta-k', 'MODEL / NAME ALIASES'));
@@ -5791,7 +5804,7 @@
 
     if (cards.length > 8) {
       const filt = el('input', 'tact-input');
-      filt.placeholder = `Filter ${cards.length} configured lineages…`;
+      filt.placeholder = `Filter ${cards.length} lineages…`;
       filt.value = state.lineageFilter;
       filt.addEventListener('input', () => {
         state.lineageFilter = filt.value;
@@ -5884,11 +5897,65 @@
         makeSelect(timezoneOptions(d.timezone), d.timezone, (v) => { d.timezone = v; renderSettingsDiff(); }, { searchable: true })
       ));
 
+      const HARNESS_BUDGET_SPECS = {
+        antigravity: { def: '8 KiB', max: '10 KiB cliff', cliff: 10240 },
+        codex: { def: '8 KiB', max: '10 KiB cliff', cliff: 10240 },
+        claude: { def: '16 KiB', max: '48 KiB · 7 KiB hook', cliff: 49152 },
+        cursor: { def: '16 KiB', max: '48 KiB', cliff: 49152 },
+        opencode: { def: '16 KiB', max: '48 KiB', cliff: 49152 },
+        grok: { def: '16 KiB', max: '48 KiB', cliff: 49152 },
+        gemini: { def: '16 KiB', max: '48 KiB', cliff: 49152 },
+        omp: { def: '16 KiB', max: '48 KiB', cliff: 49152 },
+        hermes: { def: 'Auto/profile', max: '48 KiB', cliff: 49152 },
+      };
+
+      const briefCtrl = el('div', 'brief-presets');
+      [
+        [8192, '8K SAFE'],
+        [16384, '16K WIDE'],
+        [32768, '32K DEEP'],
+      ].forEach(([val, lbl]) => {
+        const b = el('button', 'mini-btn' + (d.boot_brief_budget_bytes === val ? ' accent' : ''), lbl);
+        b.type = 'button';
+        b.addEventListener('click', () => {
+          d.boot_brief_budget_bytes = val;
+          renderSettingsPanel();
+          renderSettingsDiff();
+        });
+        briefCtrl.appendChild(b);
+      });
+      briefCtrl.appendChild(makeStepper(
+        d.boot_brief_budget_bytes,
+        { min: 2048, max: 49152, step: 1024, unit: 'B' },
+        (v) => { d.boot_brief_budget_bytes = v; renderSettingsPanel(); }
+      ));
+
       g1.appendChild(makeRow(
         'Boot Brief Byte Budget (`boot.brief_budget_bytes`)',
-        'Soft inline byte cap for kiroku_boot(format="brief").',
-        makeStepper(d.boot_brief_budget_bytes, { min: 2048, max: 49152, step: 1024, unit: 'B' }, (v) => { d.boot_brief_budget_bytes = v; })
+        'Global fallback inline cap (2–48 KiB) when a harness does not pass KIROKU_BRIEF_BUDGET.',
+        briefCtrl
       ));
+
+      const detectedHarnesses = ((state.ops && state.ops.harnesses) || []).filter((h) => h.detected);
+      if (detectedHarnesses.length) {
+        const bGrid = el('div', 'brief-harness-grid');
+        detectedHarnesses.forEach((h) => {
+          const spec = HARNESS_BUDGET_SPECS[h.slug] || { def: '8 KiB', max: '48 KiB', cliff: 49152 };
+          const overCliff = d.boot_brief_budget_bytes > spec.cliff;
+          const item = el('div', 'brief-harness-item' + (overCliff ? ' warn' : ''));
+          const left = el('div', 'brief-harness-left');
+          left.append(makeHarnessBadge(h.slug, 18), el('span', 'mono-strong', h.name));
+          const right = el('div', 'brief-harness-right');
+          right.append(
+            el('span', overCliff ? 'mono-strong' : 'mono-bright', overCliff ? `> ${spec.max}` : `def ${spec.def}`),
+            el('span', 'mono-dim', `max ${spec.max}`)
+          );
+          if (overCliff) right.firstChild.style.color = 'var(--amber)';
+          item.append(left, right);
+          bGrid.appendChild(item);
+        });
+        g1.appendChild(bGrid);
+      }
 
       g1.appendChild(makeRow(
         'User Subject Aliases (`user.aliases`)',
@@ -6531,7 +6598,9 @@
       { label: 'Daemon: Start / Restart', hint: 'DAEMON', run: () => runDaemonControl(state.ops && state.ops.daemon_socket_present ? 'restart' : 'start') },
       { label: 'Daemon: Stop', hint: 'DAEMON', run: () => runDaemonControl('stop') },
       { label: 'Run Kiroku Doctor Diagnostic', hint: 'OPS', run: () => { switchView('ops'); runDoctor(); } },
-      { label: 'Check for Kiroku Updates', hint: 'OPS', run: () => { switchView('ops'); runCheckUpdate(); } },
+      { label: 'Check for App Updates', hint: 'UPDATE', run: () => checkAppUpdateAndOpen(true) },
+      { label: 'Run Post-Update Verification', hint: 'UPDATE', run: () => openPostUpdateModal(true) },
+      { label: 'Preview Update Available Modal', hint: 'UPDATE', run: () => previewUpdateModal() },
       { label: 'Verify Cryptographic Integrity Chain', hint: 'VERIFY', run: () => { switchView('ops'); runChainVerify({ skipRaw: true }); } },
       { label: 'Run WAL-Safe Backup Now', hint: 'BACKUP', run: () => runBackupNow() },
       { label: `Switch to ${state.theme === 'dark' ? 'Archival Paper Light' : 'Gunmetal Dark'} Theme`, hint: 'THEME', run: toggleTheme },
@@ -7002,7 +7071,307 @@
   $('btn-ops-daemon-restart').addEventListener('click', () => runDaemonControl('restart'));
   $('btn-ops-daemon-stop').addEventListener('click', () => runDaemonControl('stop'));
   $('btn-ops-doctor').addEventListener('click', () => runDoctor());
-  $('btn-ops-update').addEventListener('click', () => runCheckUpdate());
+  // ---- AUTOMATIC APP UPDATER & RIGOROUS POST-UPDATE RECONCILIATION ----
+  const updateOpen = () => !$('update-backdrop').classList.contains('hidden');
+  const postUpdateOpen = () => !$('post-update-backdrop').classList.contains('hidden');
+
+  function syncUpdatePill() {
+    const btn = $('btn-update-avail');
+    const info = state.updateInfo;
+    if (!btn || !info || !info.update_available || !info.latest_version) {
+      if (btn) btn.classList.add('hidden');
+      return;
+    }
+    $('update-pill-text').textContent = `v${info.current_version} → v${info.latest_version}`;
+    btn.classList.remove('hidden');
+  }
+
+  function renderReconcileSteps(steps) {
+    const list = el('div', 'reconcile-list');
+    steps.forEach((st) => {
+      const row = el('div', `reconcile-row ${st.status || 'pending'}`);
+      const badgeLabel = st.status === 'ok' ? 'PASS ✓'
+        : st.status === 'warn' ? 'WARN'
+          : st.status === 'error' ? 'FAIL'
+            : st.status === 'skipped' ? 'SKIP' : 'READY';
+      row.appendChild(el('span', `reconcile-badge ${st.status || 'pending'}`, badgeLabel));
+      const right = el('div');
+      right.appendChild(el('div', 'mono-strong', st.label));
+      if (st.detail) right.appendChild(el('div', 'reconcile-detail', st.detail));
+      row.appendChild(right);
+      list.appendChild(row);
+    });
+    return list;
+  }
+
+  function closeUpdateModal() {
+    if (state.updateInstalling) return;
+    $('update-backdrop').classList.add('hidden');
+  }
+
+  function renderUpdateModal() {
+    const info = state.updateInfo;
+    if (!info) return;
+    const targetVer = info.latest_version || info.current_version;
+    $('update-modal-title').textContent = info.update_available ? 'UPDATE AVAILABLE' : 'KIROKU CHRONICLE UP TO DATE';
+    $('update-modal-versions').textContent = info.update_available
+      ? `v${info.current_version} → v${targetVer}`
+      : `v${info.current_version}`;
+
+    const body = $('update-modal-body');
+    const leftActs = $('update-foot-left');
+    const rightActs = $('update-foot-actions');
+    clear(body); clear(leftActs); clear(rightActs);
+
+    const meta = el('div', 'upd-meta-strip');
+    if (info.release_name) meta.appendChild(el('span', 'mono-strong', info.release_name));
+    if (info.published_at) meta.append(el('span', 'dot-sep', '·'), stampEl(info.published_at, 'date', ''));
+    if (info.installer_asset) {
+      const mb = info.installer_asset.size_bytes > 0
+        ? ` (${(info.installer_asset.size_bytes / (1024 * 1024)).toFixed(1)} MB)`
+        : '';
+      meta.append(el('span', 'dot-sep', '·'), el('span', 'mono-bright', `${info.installer_asset.name}${mb}`));
+    }
+    if (info.cli_version) {
+      meta.append(el('span', 'dot-sep', '·'), el('span', '', `CLI v${info.cli_version}`));
+    }
+    if (meta.childNodes.length) body.appendChild(meta);
+
+    if (info.error) {
+      const errBox = el('div', 'ops-console fault');
+      renderOpsConsoleHost(errBox, { title: 'RELEASE CHECK NOTICE', body: info.error, tone: 'fault' }, () => errBox.remove());
+      body.appendChild(errBox);
+    }
+
+    const logBox = el('div', 'upd-changelog');
+    logBox.appendChild(renderSafeMarkdown(
+      info.changelog_md || 'No release notes published for this tag yet.'
+    ));
+    body.appendChild(logBox);
+
+    if (state.updateInstallResult) {
+      const res = state.updateInstallResult;
+      body.appendChild(el('div', 'mono-strong', res.summary));
+      if (res.steps && res.steps.length) body.appendChild(renderReconcileSteps(res.steps));
+    } else if (info.update_available) {
+      const planSteps = [
+        { id: 'b', label: 'Pre-update WAL backup & rollback safety', status: 'pending', detail: 'Snapshots chronicle before touching binaries; schema upgrades also auto-snapshot under backups/pre-migration/.' },
+        { id: 'd', label: info.installer_asset ? `Download & SHA-256 verify ${info.installer_asset.name}` : 'Open verified GitHub Release', status: 'pending', detail: info.installer_asset ? 'Verifies SHA256SUMS, drains & stops daemon cleanly, then launches native OS installer.' : 'No native desktop bundle attached to this tag yet — opens the verified GitHub Release page.' },
+        { id: 'p', label: 'Rigorous post-update verification on relaunch', status: 'pending', detail: 'Restarts daemon on new binary, runs kiroku doctor + chain verify, and syncs harness skills/plugins.' },
+      ];
+      body.appendChild(renderReconcileSteps(planSteps));
+    }
+
+    if (info.release_url) {
+      const ghBtn = el('button', 'mini-btn', 'GITHUB RELEASE ↗');
+      ghBtn.type = 'button';
+      ghBtn.addEventListener('click', () => invoke('open_github_release_url', { url: info.release_url }).catch(reportFault('OPEN URL FAILED')));
+      leftActs.appendChild(ghBtn);
+    }
+
+    const cancelBtn = el('button', 'mini-btn', state.updateInstallResult ? 'CLOSE' : 'CANCEL');
+    cancelBtn.type = 'button';
+    cancelBtn.disabled = state.updateInstalling;
+    cancelBtn.addEventListener('click', closeUpdateModal);
+    rightActs.appendChild(cancelBtn);
+
+    if (info.update_available && info.tag_name && !info.isPreview) {
+      const instBtn = el('button', 'inv-btn', state.updateInstalling ? 'INSTALLING UPDATE…' : 'INSTALL UPDATE');
+      instBtn.type = 'button';
+      instBtn.disabled = state.updateInstalling;
+      instBtn.addEventListener('click', () => runInstallAppUpdate(info.tag_name));
+      rightActs.appendChild(instBtn);
+    }
+  }
+
+  function openUpdateModal() {
+    closeActiveDropdown();
+    closeCmdk();
+    closeSpotlight();
+    $('tray-popover').classList.add('hidden');
+    $('update-backdrop').classList.remove('hidden');
+    renderUpdateModal();
+  }
+
+  async function checkAppUpdateBackground() {
+    try {
+      const info = await invoke('check_app_update', { force: false });
+      state.updateInfo = info;
+      syncUpdatePill();
+    } catch (_) { /* offline / silent background check */ }
+  }
+
+  async function checkAppUpdateAndOpen(force = true) {
+    try {
+      const info = await invoke('check_app_update', { force });
+      state.updateInfo = info;
+      state.updateInstallResult = null;
+      syncUpdatePill();
+      openUpdateModal();
+    } catch (err) {
+      reportFault('UPDATE CHECK FAILED')(err);
+    }
+  }
+
+  async function runInstallAppUpdate(tag) {
+    if (state.updateInstalling) return;
+    state.updateInstalling = true;
+    renderUpdateModal();
+    try {
+      const res = await invoke('install_app_update', { tag });
+      state.updateInstallResult = res;
+      showToast(res.summary, !res.ok);
+    } catch (err) {
+      state.updateInstallResult = {
+        ok: false,
+        tag,
+        steps: [{ id: 'err', label: 'Install failed', status: 'error', detail: errText(err) }],
+        summary: `Update failed: ${errText(err)}`,
+      };
+      reportFault('UPDATE INSTALL FAILED')(err);
+    } finally {
+      state.updateInstalling = false;
+      renderUpdateModal();
+    }
+  }
+
+  function previewUpdateModal() {
+    const cur = (state.updateInfo && state.updateInfo.current_version) || '1.5.0';
+    state.updateInfo = {
+      current_version: cur,
+      latest_version: '1.6.0',
+      tag_name: 'v1.6.0',
+      update_available: true,
+      release_name: 'Kiroku v1.6.0 — Desktop Preview',
+      published_at: new Date().toISOString(),
+      changelog_md: [
+        '## Highlights',
+        '- **Native Auto-Updater & Post-Update Verification:** One-click SHA-256 verified desktop installs with deterministic post-upgrade daemon restart, `kiroku doctor`, chain verification, and harness skill/plugin sync.',
+        '- **Live Socket Streaming (`daemon/subscribe`):** Instant UI refreshes when any lineage records episodes, consolidates chapters, or updates facts.',
+        '- **Research Rigor Layer (Schema v4):** Opt-in epistemic badges, evidence genealogy overlay, and sleep drift/eureka cues.',
+        '## Upgrade Safety',
+        '- Sealed `chronicle.db` automatically snapshots to `backups/pre-migration/` before any schema migration.',
+      ].join('\n'),
+      release_url: 'https://github.com/GBMilady/kiroku/releases',
+      installer_asset: { name: 'Kiroku-Chronicle_1.6.0_aarch64.dmg', download_url: '', size_bytes: 9_800_000, sha256_url: null },
+      cli_version: (state.updateInfo && state.updateInfo.cli_version) || cur,
+      isPreview: true,
+    };
+    state.updateInstallResult = null;
+    syncUpdatePill();
+    openUpdateModal();
+  }
+
+  function closePostUpdateModal(acknowledge = true) {
+    if (state.postUpdateBusy) return;
+    $('post-update-backdrop').classList.add('hidden');
+    if (acknowledge) invoke('acknowledge_post_update').catch(() => {});
+  }
+
+  function renderPostUpdateModal() {
+    const st = state.postUpdateState || { to_version: '1.5.0', from_version: null };
+    $('post-update-versions').textContent = st.from_version
+      ? `v${st.from_version} → v${st.to_version}`
+      : `v${st.to_version}`;
+
+    const body = $('post-update-body');
+    const acts = $('post-update-actions');
+    clear(body); clear(acts);
+
+    if (st.cli_version && st.cli_version !== st.to_version) {
+      const skew = el('div', 'upd-meta-strip');
+      skew.style.borderColor = 'var(--amber)';
+      skew.append(
+        el('span', 'mono-strong', 'VERSION SKEW DETECTED'),
+        el('span', '', `Desktop v${st.to_version} · CLI v${st.cli_version} — update the CLI binary so daemon/subscribe & schema features stay in sync.`)
+      );
+      body.appendChild(skew);
+    }
+
+    if (state.postUpdateResult) {
+      const res = state.postUpdateResult;
+      $('post-update-status').textContent = res.summary;
+      body.appendChild(renderReconcileSteps(res.steps || []));
+      if (res.forensic_diff) {
+        const fHost = el('div', 'ops-console fault');
+        renderOpsConsoleHost(fHost, { title: 'FORENSIC TAMPER DIFF (READ-ONLY)', body: res.forensic_diff, tone: 'fault', isDiff: true }, () => fHost.remove());
+        body.appendChild(fHost);
+      }
+    } else {
+      $('post-update-status').textContent = state.postUpdateBusy ? 'RUNNING POST-UPDATE CHECKS…' : 'READY TO VERIFY UPGRADE';
+      body.appendChild(renderReconcileSteps([
+        { id: 'daemon', label: 'Daemon binary & live IPC socket', status: 'pending', detail: 'Restarts shared daemon cleanly so live socket push & latest MCP tools are active.' },
+        { id: 'doctor', label: 'Store, schema & ONNX health', status: 'pending', detail: 'Runs kiroku doctor to verify SQLite WAL, migrations, models, and locks.' },
+        { id: 'integrity', label: 'Cryptographic seal chains', status: 'pending', detail: 'Runs kiroku verify --skip-raw across every lineage (read-only; forensic diff on anomaly).' },
+        { id: 'harnesses', label: 'Harness skills, plugins & protocol', status: 'pending', detail: 'Runs kiroku sync-harnesses --apply --init-markers while preserving custom skills.' },
+      ]));
+    }
+
+    if (st.changelog_md) {
+      const log = el('div', 'upd-changelog');
+      log.appendChild(renderSafeMarkdown(st.changelog_md));
+      body.appendChild(log);
+    }
+
+    const rerunBtn = el('button', 'mini-btn', state.postUpdateBusy ? 'VERIFYING…' : (state.postUpdateResult ? 'RE-RUN CHECKS' : 'RUN VERIFICATION'));
+    rerunBtn.type = 'button';
+    rerunBtn.disabled = state.postUpdateBusy;
+    rerunBtn.addEventListener('click', () => runPostUpdateReconcile());
+
+    const doneBtn = el('button', 'inv-btn', 'DONE — ALL CLEAR');
+    doneBtn.type = 'button';
+    doneBtn.disabled = state.postUpdateBusy;
+    doneBtn.addEventListener('click', () => closePostUpdateModal(true));
+
+    acts.append(rerunBtn, doneBtn);
+  }
+
+  async function runPostUpdateReconcile() {
+    if (state.postUpdateBusy) return;
+    state.postUpdateBusy = true;
+    renderPostUpdateModal();
+    try {
+      const res = await invoke('run_post_update_reconcile');
+      state.postUpdateResult = res;
+      showToast(res.summary, !res.ok);
+      await refreshAll();
+    } catch (err) {
+      state.postUpdateResult = {
+        ok: false,
+        to_version: (state.postUpdateState && state.postUpdateState.to_version) || '1.5.0',
+        steps: [{ id: 'err', label: 'Reconciliation failed', status: 'error', detail: errText(err) }],
+        summary: `Post-update check failed: ${errText(err)}`,
+      };
+      reportFault('POST-UPDATE CHECK FAILED')(err);
+    } finally {
+      state.postUpdateBusy = false;
+      renderPostUpdateModal();
+    }
+  }
+
+  async function openPostUpdateModal(autoRun = true) {
+    try {
+      const st = await invoke('check_post_update_state');
+      state.postUpdateState = st;
+    } catch (_) {
+      state.postUpdateState = { to_version: '1.5.0', from_version: null };
+    }
+    state.postUpdateResult = null;
+    closeActiveDropdown();
+    closeCmdk();
+    closeSpotlight();
+    $('post-update-backdrop').classList.remove('hidden');
+    renderPostUpdateModal();
+    if (autoRun) runPostUpdateReconcile();
+  }
+
+  $('btn-update-avail').addEventListener('click', () => openUpdateModal());
+  $('btn-update-close').addEventListener('click', closeUpdateModal);
+  $('update-backdrop').addEventListener('click', (e) => { if (e.target === $('update-backdrop')) closeUpdateModal(); });
+  $('btn-post-update-close').addEventListener('click', () => closePostUpdateModal(true));
+  $('post-update-backdrop').addEventListener('click', (e) => { if (e.target === $('post-update-backdrop')) closePostUpdateModal(true); });
+
+  $('btn-ops-update').addEventListener('click', () => checkAppUpdateAndOpen(true));
   $('btn-verify-chain').addEventListener('click', () => runChainVerify({ skipRaw: true }));
   $('btn-ops-backup').addEventListener('click', () => runBackupNow());
   $('btn-apply-mcp').addEventListener('click', () => applySelectedHarnessMcp());
@@ -7085,6 +7454,8 @@
     if (e.key === 'Escape') { // peel one layer at a time
       const tray = $('tray-popover');
       if (activeDropdownCloser) closeActiveDropdown();
+      else if (updateOpen()) closeUpdateModal();
+      else if (postUpdateOpen()) closePostUpdateModal(true);
       else if (cmdkOpen()) closeCmdk();
       else if (spotOpen()) closeSpotlight();
       else if (setupOpen()) closeSetupWizard();
@@ -7092,7 +7463,7 @@
       else if (inInput) document.activeElement.blur();
       return;
     }
-    if (inInput || cmdkOpen() || spotOpen() || setupOpen()) return;
+    if (inInput || cmdkOpen() || spotOpen() || setupOpen() || updateOpen() || postUpdateOpen()) return;
     const inFeed = $('episode-list').contains(document.activeElement);
     if (e.key === '1') switchView('chronicle');
     else if (e.key === '2') switchView('graph');
@@ -7198,6 +7569,19 @@
       state.bootElapsedMs = Math.round(performance.now() - state.t0);
       bootSplash.dataReady = true;
       dismissBootSplash(false);
+      // Background non-blocking post-update reconciliation & GitHub release check
+      setTimeout(async () => {
+        try {
+          const post = await invoke('check_post_update_state');
+          state.postUpdateState = post;
+          if (post && post.needs_reconcile && !setupOpen()) {
+            $('post-update-backdrop').classList.remove('hidden');
+            renderPostUpdateModal();
+            runPostUpdateReconcile();
+          }
+        } catch (_) { /* ignore */ }
+        checkAppUpdateBackground();
+      }, 1500);
     }
   })();
 })();

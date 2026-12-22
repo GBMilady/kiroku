@@ -511,6 +511,73 @@ pub struct LiveEvent {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateAssetInfo {
+    pub name: String,
+    pub download_url: String,
+    pub size_bytes: u64,
+    pub sha256_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppUpdateInfo {
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub tag_name: Option<String>,
+    pub update_available: bool,
+    pub release_name: Option<String>,
+    pub published_at: Option<String>,
+    pub changelog_md: Option<String>,
+    pub release_url: Option<String>,
+    pub installer_asset: Option<UpdateAssetInfo>,
+    pub cli_version: Option<String>,
+    pub check_enabled: bool,
+    pub from_cache: bool,
+    pub checked_at: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReconcileStep {
+    pub id: String,
+    pub label: String,
+    pub status: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppUpdateInstallResult {
+    pub ok: bool,
+    pub tag: String,
+    pub downloaded_path: Option<String>,
+    pub sha256_verified: bool,
+    pub installer_launched: bool,
+    pub opened_release_page: bool,
+    pub steps: Vec<ReconcileStep>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PostUpdateState {
+    pub needs_reconcile: bool,
+    pub reason: Option<String>,
+    pub from_version: Option<String>,
+    pub to_version: String,
+    pub cli_version: Option<String>,
+    pub changelog_md: Option<String>,
+    pub release_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PostUpdateReconcileResult {
+    pub ok: bool,
+    pub from_version: Option<String>,
+    pub to_version: String,
+    pub steps: Vec<ReconcileStep>,
+    pub forensic_diff: Option<String>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfigChange {
     pub section: String,
     pub key: String,
@@ -4027,6 +4094,859 @@ impl DesktopStore {
             detail: Some(combined),
         })
     }
+
+    /// Check GitHub Releases for a newer Kiroku Chronicle release, returning full Markdown
+    /// changelog, platform-matched installer asset, and CLI version for the top-right updater UI.
+    pub fn check_app_update(&self, force: bool) -> Result<AppUpdateInfo> {
+        let data_dir = self.data_dir();
+        let current = env!("CARGO_PKG_VERSION").to_string();
+        let cli_version = detect_kiroku_cli_version(data_dir);
+        let (check_enabled, repo, interval_hours) = read_updates_config(data_dir);
+        let now_secs = now_unix_secs();
+
+        if !force && !check_enabled {
+            return Ok(AppUpdateInfo {
+                current_version: current,
+                latest_version: None,
+                tag_name: None,
+                update_available: false,
+                release_name: None,
+                published_at: None,
+                changelog_md: None,
+                release_url: None,
+                installer_asset: None,
+                cli_version,
+                check_enabled: false,
+                from_cache: false,
+                checked_at: now_secs.to_string(),
+                error: None,
+            });
+        }
+
+        let cache_path = data_dir.join(".desktop_update_cache.json");
+        if !force
+            && let Ok(raw) = std::fs::read_to_string(&cache_path)
+            && let Ok(mut cached) = serde_json::from_str::<AppUpdateInfo>(&raw)
+            && let Ok(ts) = cached.checked_at.parse::<u64>()
+            && now_secs.saturating_sub(ts) < interval_hours.saturating_mul(3600)
+        {
+            cached.current_version = current.clone();
+            cached.cli_version = cli_version;
+            cached.check_enabled = check_enabled;
+            cached.from_cache = true;
+            cached.update_available = cached
+                .latest_version
+                .as_deref()
+                .is_some_and(|l| is_newer_semver(l, &current));
+            return Ok(cached);
+        }
+
+        let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(std::time::Duration::from_secs(5))
+            .timeout_read(std::time::Duration::from_secs(8))
+            .build();
+        let info = match agent
+            .get(&url)
+            .set("User-Agent", &format!("kiroku-chronicle/{current}"))
+            .set("Accept", "application/vnd.github+json")
+            .call()
+        {
+            Ok(resp) => match resp.into_json::<serde_json::Value>() {
+                Ok(body) => {
+                    let parsed = parse_github_release_json(&body, &repo, &current, cli_version);
+                    AppUpdateInfo {
+                        check_enabled,
+                        from_cache: false,
+                        checked_at: now_secs.to_string(),
+                        ..parsed
+                    }
+                }
+                Err(e) => AppUpdateInfo {
+                    current_version: current,
+                    latest_version: None,
+                    tag_name: None,
+                    update_available: false,
+                    release_name: None,
+                    published_at: None,
+                    changelog_md: None,
+                    release_url: None,
+                    installer_asset: None,
+                    cli_version,
+                    check_enabled,
+                    from_cache: false,
+                    checked_at: now_secs.to_string(),
+                    error: Some(format!("Failed to parse GitHub release JSON: {e}")),
+                },
+            },
+            Err(e) => AppUpdateInfo {
+                current_version: current,
+                latest_version: None,
+                tag_name: None,
+                update_available: false,
+                release_name: None,
+                published_at: None,
+                changelog_md: None,
+                release_url: None,
+                installer_asset: None,
+                cli_version,
+                check_enabled,
+                from_cache: false,
+                checked_at: now_secs.to_string(),
+                error: Some(format!("Release check unavailable: {e}")),
+            },
+        };
+
+        if info.error.is_none()
+            && std::fs::create_dir_all(data_dir).is_ok()
+            && let Ok(s) = serde_json::to_string_pretty(&info)
+        {
+            let tmp = cache_path.with_extension(format!("tmp.{}", std::process::id()));
+            if std::fs::write(&tmp, s).is_ok() {
+                let _ = std::fs::rename(&tmp, &cache_path);
+            }
+        }
+        Ok(info)
+    }
+
+    /// Download, SHA-256 verify, backup, cleanly stop daemon, stage post-update handoff marker,
+    /// and launch the native OS installer for a GitHub Release tag.
+    pub fn install_app_update(&self, tag: &str) -> Result<AppUpdateInstallResult> {
+        let clean_ver = sanitize_semver_tag(tag)
+            .ok_or_else(|| anyhow::anyhow!("invalid release tag '{tag}'"))?;
+        let canonical_tag = format!("v{clean_ver}");
+        let data_dir = self.data_dir();
+        let current = env!("CARGO_PKG_VERSION").to_string();
+        let (_, repo, _) = read_updates_config(data_dir);
+        let mut steps: Vec<ReconcileStep> = Vec::new();
+
+        let url = format!("https://api.github.com/repos/{repo}/releases/tags/{canonical_tag}");
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(std::time::Duration::from_secs(6))
+            .timeout_read(std::time::Duration::from_secs(30))
+            .build();
+        let body: serde_json::Value = agent
+            .get(&url)
+            .set("User-Agent", &format!("kiroku-chronicle/{current}"))
+            .set("Accept", "application/vnd.github+json")
+            .call()
+            .map_err(|e| anyhow::anyhow!("failed to fetch release {canonical_tag}: {e}"))?
+            .into_json()
+            .map_err(|e| anyhow::anyhow!("failed to parse release {canonical_tag}: {e}"))?;
+
+        let rel = parse_github_release_json(&body, &repo, &current, None);
+
+        // 1. Pre-update WAL-safe backup (best-effort if backup destinations are configured)
+        match self.run_backup_now() {
+            Ok(res) => steps.push(ReconcileStep {
+                id: "backup".into(),
+                label: "Pre-update WAL backup".into(),
+                status: "ok".into(),
+                detail: res.summary,
+            }),
+            Err(e) => steps.push(ReconcileStep {
+                id: "backup".into(),
+                label: "Pre-update WAL backup".into(),
+                status: "skipped".into(),
+                detail: format!("Skipped (DB still auto-snapshots before schema migrations): {e}"),
+            }),
+        }
+
+        // If no desktop installer asset is attached to this release, open verified GitHub release page.
+        let Some(asset) = rel.installer_asset.clone() else {
+            let release_url = rel.release_url.clone().unwrap_or_else(|| {
+                format!("https://github.com/{repo}/releases/tag/{canonical_tag}")
+            });
+            let opened = open_verified_github_url(&release_url).is_ok();
+            steps.push(ReconcileStep {
+                id: "release_page".into(),
+                label: "Release installer package".into(),
+                status: "warn".into(),
+                detail: format!(
+                    "No desktop installer asset attached to {canonical_tag} for this OS/arch yet; opened release page."
+                ),
+            });
+            return Ok(AppUpdateInstallResult {
+                ok: true,
+                tag: canonical_tag,
+                downloaded_path: None,
+                sha256_verified: false,
+                installer_launched: false,
+                opened_release_page: opened,
+                steps,
+                summary: format!(
+                    "Opened release page for v{clean_ver} (no native installer asset attached yet)."
+                ),
+            });
+        };
+
+        if !is_trusted_github_asset_url(&asset.download_url) {
+            anyhow::bail!(
+                "refusing untrusted installer asset URL: {}",
+                asset.download_url
+            );
+        }
+
+        // 2. Download installer asset into <data_dir>/updates/<tag>/<asset.name>
+        let updates_dir = data_dir.join("updates").join(&canonical_tag);
+        std::fs::create_dir_all(&updates_dir)?;
+        let safe_name = Path::new(&asset.name)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| anyhow::anyhow!("invalid installer asset filename"))?;
+        let dest = updates_dir.join(safe_name);
+        let tmp = updates_dir.join(format!("{safe_name}.part"));
+
+        let resp = agent
+            .get(&asset.download_url)
+            .set("User-Agent", &format!("kiroku-chronicle/{current}"))
+            .call()
+            .map_err(|e| anyhow::anyhow!("download failed for {safe_name}: {e}"))?;
+        let mut reader = resp.into_reader();
+        let mut out_file = std::fs::File::create(&tmp)?;
+        std::io::copy(&mut reader, &mut out_file)?;
+        out_file.sync_all()?;
+        drop(out_file);
+
+        // 3. Verify SHA-256 against SHA256SUMS if present on the release (fail-closed on mismatch!)
+        let actual_sha = sha256_hex(&std::fs::read(&tmp)?);
+        let mut sha_verified = false;
+        if let Some(ref sums_url) = asset.sha256_url
+            && is_trusted_github_asset_url(sums_url)
+        {
+            let sums_txt = agent
+                .get(sums_url)
+                .set("User-Agent", &format!("kiroku-chronicle/{current}"))
+                .call()
+                .map_err(|e| anyhow::anyhow!("failed to download SHA256SUMS: {e}"))?
+                .into_string()
+                .map_err(|e| anyhow::anyhow!("invalid SHA256SUMS encoding: {e}"))?;
+            if let Some(expected) = find_expected_sha256(&sums_txt, safe_name) {
+                if !expected.eq_ignore_ascii_case(&actual_sha) {
+                    let _ = std::fs::remove_file(&tmp);
+                    anyhow::bail!(
+                        "SHA-256 mismatch for {safe_name} (expected {expected}, got {actual_sha})"
+                    );
+                }
+                sha_verified = true;
+            }
+        }
+        std::fs::rename(&tmp, &dest)?;
+        steps.push(ReconcileStep {
+            id: "download".into(),
+            label: format!("Download {safe_name}"),
+            status: "ok".into(),
+            detail: if sha_verified {
+                format!("SHA-256 verified ({}…)", &actual_sha[..12])
+            } else {
+                format!(
+                    "Downloaded ({}… · no SHA256SUMS published)",
+                    &actual_sha[..12]
+                )
+            },
+        });
+
+        // 4. Clean daemon stop + stage post-update handoff marker so next boot runs reconciliation
+        if probe_daemon_live(data_dir).0 {
+            let stopped = stop_running_daemon(data_dir);
+            steps.push(ReconcileStep {
+                id: "daemon_stop".into(),
+                label: "Drain & stop daemon".into(),
+                status: if stopped { "ok" } else { "warn" }.into(),
+                detail: if stopped {
+                    "Shared daemon drained and stopped cleanly.".into()
+                } else {
+                    "Shutdown sent; daemon finishing active work.".into()
+                },
+            });
+        }
+
+        let pending = serde_json::json!({
+            "from_version": current,
+            "to_version": clean_ver,
+            "changelog_md": rel.changelog_md,
+            "release_url": rel.release_url,
+            "staged_at": now_unix_secs(),
+        });
+        let _ = std::fs::write(
+            data_dir.join(".desktop_pending_update.json"),
+            serde_json::to_string_pretty(&pending).unwrap_or_default(),
+        );
+
+        // 5. Launch native OS installer
+        let launched = launch_os_installer(&dest).is_ok();
+        steps.push(ReconcileStep {
+            id: "launch_installer".into(),
+            label: "Launch native installer".into(),
+            status: if launched { "ok" } else { "warn" }.into(),
+            detail: if launched {
+                format!(
+                    "Opened {} — complete installation and relaunch Kiroku Chronicle.",
+                    dest.display()
+                )
+            } else {
+                format!(
+                    "Saved to {} — open manually to complete installation.",
+                    dest.display()
+                )
+            },
+        });
+
+        Ok(AppUpdateInstallResult {
+            ok: true,
+            tag: canonical_tag,
+            downloaded_path: Some(dest.to_string_lossy().to_string()),
+            sha256_verified: sha_verified,
+            installer_launched: launched,
+            opened_release_page: false,
+            steps,
+            summary: format!(
+                "Installer ready for v{clean_ver} — relaunch after install for post-update verification."
+            ),
+        })
+    }
+
+    /// Inspect whether Desktop just upgraded (or has a CLI/daemon version skew) and needs
+    /// the rigorous post-update reconciliation pipeline.
+    pub fn check_post_update_state(&self) -> Result<PostUpdateState> {
+        let data_dir = self.data_dir();
+        let current = env!("CARGO_PKG_VERSION").to_string();
+        let cli_version = detect_kiroku_cli_version(data_dir);
+        let state_path = data_dir.join(".desktop_state.json");
+        let pending_path = data_dir.join(".desktop_pending_update.json");
+
+        let pending_json: Option<serde_json::Value> = std::fs::read_to_string(&pending_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
+        let state_json: Option<serde_json::Value> = std::fs::read_to_string(&state_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
+
+        // Pending update handoff staged by installer & now running on new version
+        if let Some(ref p) = pending_json {
+            let from_v = p
+                .get("from_version")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let to_v = p
+                .get("to_version")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&current);
+            if !is_newer_semver(to_v, &current) {
+                return Ok(PostUpdateState {
+                    needs_reconcile: true,
+                    reason: Some("post_install_upgrade".into()),
+                    from_version: from_v,
+                    to_version: current,
+                    cli_version,
+                    changelog_md: p
+                        .get("changelog_md")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    release_url: p
+                        .get("release_url")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                });
+            }
+        }
+
+        if let Some(ref st) = state_json {
+            let prev = st
+                .get("last_reconciled_version")
+                .or_else(|| st.get("last_seen_version"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            if let Some(ref prev_v) = prev
+                && is_newer_semver(&current, prev_v)
+            {
+                let cached_notes =
+                    std::fs::read_to_string(data_dir.join(".desktop_update_cache.json"))
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<AppUpdateInfo>(&s).ok())
+                        .filter(|c| c.latest_version.as_deref() == Some(current.as_str()));
+                return Ok(PostUpdateState {
+                    needs_reconcile: true,
+                    reason: Some("version_upgraded".into()),
+                    from_version: prev,
+                    to_version: current,
+                    cli_version,
+                    changelog_md: cached_notes.as_ref().and_then(|c| c.changelog_md.clone()),
+                    release_url: cached_notes.as_ref().and_then(|c| c.release_url.clone()),
+                });
+            }
+        } else {
+            // First-ever launch: seed state silently so new users aren't shown a post-update modal.
+            let _ = write_desktop_state(data_dir, &current, false);
+        }
+
+        Ok(PostUpdateState {
+            needs_reconcile: false,
+            reason: None,
+            from_version: state_json
+                .as_ref()
+                .and_then(|s| s.get("last_reconciled_version").and_then(|v| v.as_str()))
+                .map(str::to_string),
+            to_version: current,
+            cli_version,
+            changelog_md: None,
+            release_url: None,
+        })
+    }
+
+    /// Execute the full deterministic post-update reconciliation pipeline:
+    /// 1. Daemon protocol/binary restart check
+    /// 2. Store & schema health check (`kiroku doctor`)
+    /// 3. Cryptographic hash-chain verification (`kiroku verify --skip-raw`)
+    /// 4. Non-destructive harness skills, Hermes plugins & fenced protocol sync (`sync-harnesses --apply`)
+    pub fn run_post_update_reconcile(&self) -> Result<PostUpdateReconcileResult> {
+        let data_dir = self.data_dir();
+        let current = env!("CARGO_PKG_VERSION").to_string();
+        let prev_state = self.check_post_update_state().ok();
+        let from_version = prev_state.as_ref().and_then(|s| s.from_version.clone());
+        let mut steps: Vec<ReconcileStep> = Vec::new();
+        let mut forensic_diff: Option<String> = None;
+
+        // 1. Daemon binary & live socket protocol reconciliation
+        let (was_live, _) = probe_daemon_live(data_dir);
+        let (reloaded, pid, warn) = reload_daemon_after_config_save(data_dir);
+        steps.push(ReconcileStep {
+            id: "daemon".into(),
+            label: "Daemon binary & live IPC socket".into(),
+            status: if reloaded { "ok" } else { "warn" }.into(),
+            detail: if reloaded {
+                format!(
+                    "{} cleanly on latest binary{}.",
+                    if was_live { "Restarted" } else { "Started" },
+                    pid.as_deref()
+                        .map(|p| format!(" (PID {p})"))
+                        .unwrap_or_default()
+                )
+            } else {
+                warn.unwrap_or_else(|| "Daemon did not confirm readiness.".into())
+            },
+        });
+
+        // 2. Store, schema migration & ONNX health (`kiroku doctor`)
+        match self.run_doctor() {
+            Ok(doc) => steps.push(ReconcileStep {
+                id: "doctor".into(),
+                label: "Store, schema & ONNX health".into(),
+                status: if doc.ok { "ok" } else { "warn" }.into(),
+                detail: doc.detail.unwrap_or(doc.summary),
+            }),
+            Err(e) => steps.push(ReconcileStep {
+                id: "doctor".into(),
+                label: "Store, schema & ONNX health".into(),
+                status: "error".into(),
+                detail: e.to_string(),
+            }),
+        }
+
+        // 3. Cryptographic integrity chain verification (strictly read-only!)
+        match self.run_chain_verify(true) {
+            Ok(v) => {
+                if !v.ok {
+                    forensic_diff = v.forensic_diff.clone();
+                }
+                steps.push(ReconcileStep {
+                    id: "integrity".into(),
+                    label: "Cryptographic seal chains".into(),
+                    status: if v.ok { "ok" } else { "error" }.into(),
+                    detail: if v.ok {
+                        format!(
+                            "Verified 0 anomalies across {} sealed scope(s).",
+                            v.scopes_verified
+                        )
+                    } else {
+                        format!(
+                            "ANOMALY: {} integrity issue(s) across {} scopes — inspect forensic diff!",
+                            v.anomaly_count, v.scopes_verified
+                        )
+                    },
+                });
+            }
+            Err(e) => steps.push(ReconcileStep {
+                id: "integrity".into(),
+                label: "Cryptographic seal chains".into(),
+                status: "error".into(),
+                detail: e.to_string(),
+            }),
+        }
+
+        // 4. Harness skills, Hermes MemoryProvider plugins & fenced protocol blocks
+        match self.run_sync_harnesses(true) {
+            Ok(sync) => steps.push(ReconcileStep {
+                id: "harnesses".into(),
+                label: "Harness skills, plugins & protocol".into(),
+                status: if sync.ok { "ok" } else { "warn" }.into(),
+                detail: sync.detail.unwrap_or(sync.summary),
+            }),
+            Err(e) => steps.push(ReconcileStep {
+                id: "harnesses".into(),
+                label: "Harness skills, plugins & protocol".into(),
+                status: "warn".into(),
+                detail: e.to_string(),
+            }),
+        }
+
+        let all_ok = steps.iter().all(|s| s.status != "error");
+        let _ = write_desktop_state(data_dir, &current, true);
+        let _ = std::fs::remove_file(data_dir.join(".desktop_pending_update.json"));
+
+        Ok(PostUpdateReconcileResult {
+            ok: all_ok,
+            from_version,
+            to_version: current.clone(),
+            steps,
+            forensic_diff,
+            summary: if all_ok {
+                format!("Post-update reconciliation complete for v{current} ✓")
+            } else {
+                format!("Post-update reconciliation for v{current} completed with attention items")
+            },
+        })
+    }
+
+    pub fn acknowledge_post_update(&self) -> Result<()> {
+        let data_dir = self.data_dir();
+        let current = env!("CARGO_PKG_VERSION");
+        write_desktop_state(data_dir, current, true)?;
+        let _ = std::fs::remove_file(data_dir.join(".desktop_pending_update.json"));
+        Ok(())
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn write_desktop_state(data_dir: &Path, version: &str, reconciled: bool) -> Result<()> {
+    std::fs::create_dir_all(data_dir)?;
+    let path = data_dir.join(".desktop_state.json");
+    let mut obj = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&s).ok())
+        .unwrap_or_default();
+    obj.insert("last_seen_version".into(), serde_json::json!(version));
+    if reconciled {
+        obj.insert("last_reconciled_version".into(), serde_json::json!(version));
+        obj.insert(
+            "last_reconciled_at".into(),
+            serde_json::json!(now_unix_secs()),
+        );
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_string_pretty(&obj)?)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+fn read_updates_config(data_dir: &Path) -> (bool, String, u64) {
+    let mut enabled = true;
+    let mut repo = "GBMilady/kiroku".to_string();
+    let mut interval_hours = 24u64;
+    if let Ok(raw) = std::fs::read_to_string(data_dir.join("config.toml"))
+        && let Ok(val) = toml::from_str::<toml::Value>(&raw)
+        && let Some(u) = val.get("updates").and_then(|v| v.as_table())
+    {
+        if let Some(b) = u.get("check_enabled").and_then(|v| v.as_bool()) {
+            enabled = b;
+        }
+        if let Some(h) = u.get("check_interval_hours").and_then(|v| v.as_integer()) {
+            interval_hours = h.clamp(1, 168) as u64;
+        }
+        if let Some(r) = u.get("repo").and_then(|v| v.as_str())
+            && let Some(clean) = sanitize_github_repo_slug(r)
+        {
+            repo = clean;
+        }
+    }
+    (enabled, repo, interval_hours)
+}
+
+fn sanitize_github_repo_slug(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('/');
+    let mut parts = trimmed.split('/');
+    let owner = parts.next()?;
+    let name = parts.next()?;
+    if parts.next().is_some() || !is_safe_slug(owner) || !is_safe_slug(name) {
+        return None;
+    }
+    Some(format!("{owner}/{name}"))
+}
+
+fn sanitize_semver_tag(raw: &str) -> Option<String> {
+    let s = raw.trim().trim_start_matches(['v', 'V']);
+    if s.is_empty() || s.len() > 48 {
+        return None;
+    }
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+    {
+        return None;
+    }
+    let core = s.split(['-', '+']).next().unwrap_or("");
+    let nums: Vec<u64> = core
+        .split('.')
+        .map(|p| p.parse::<u64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    if nums.len() < 2 {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+fn parse_semver_tuple(v: &str) -> Option<(u64, u64, u64, bool)> {
+    let clean = v.trim().trim_start_matches(['v', 'V']);
+    let (core, has_pre) = match clean.split_once('-') {
+        Some((c, _)) => (c, true),
+        None => (clean.split('+').next().unwrap_or(clean), false),
+    };
+    let mut it = core.split('.');
+    let maj = it.next()?.parse::<u64>().ok()?;
+    let min = it.next()?.parse::<u64>().ok()?;
+    let pat = it.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    Some((maj, min, pat, has_pre))
+}
+
+fn is_newer_semver(candidate: &str, current: &str) -> bool {
+    let (Some((a1, a2, a3, a_pre)), Some((b1, b2, b3, b_pre))) =
+        (parse_semver_tuple(candidate), parse_semver_tuple(current))
+    else {
+        return false;
+    };
+    if (a1, a2, a3) != (b1, b2, b3) {
+        return (a1, a2, a3) > (b1, b2, b3);
+    }
+    // Stable release (false) beats prerelease (true) of same major.minor.patch
+    !a_pre && b_pre
+}
+
+fn detect_kiroku_cli_version(data_dir: &Path) -> Option<String> {
+    let bin = locate_kiroku_binary(data_dir)?;
+    let out = std::process::Command::new(bin)
+        .arg("--version")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout);
+    s.split_whitespace().find_map(sanitize_semver_tag)
+}
+
+fn is_trusted_github_asset_url(url: &str) -> bool {
+    url.starts_with("https://github.com/")
+        || url.starts_with("https://objects.githubusercontent.com/")
+        || url.starts_with("https://release-assets.githubusercontent.com/")
+}
+
+fn find_expected_sha256(sums_text: &str, filename: &str) -> Option<String> {
+    for line in sums_text.lines() {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?;
+        let name = parts.next()?.trim_start_matches('*');
+        if name == filename && hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn select_platform_installer_asset(assets: &[serde_json::Value]) -> Option<UpdateAssetInfo> {
+    let sha_url = assets.iter().find_map(|a| {
+        let name = a.get("name")?.as_str()?;
+        if name.eq_ignore_ascii_case("SHA256SUMS") || name.eq_ignore_ascii_case("SHA256SUMS.txt") {
+            a.get("browser_download_url")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        } else {
+            None
+        }
+    });
+
+    let arch_hints: &[&str] = if cfg!(target_arch = "aarch64") {
+        &["aarch64", "arm64", "universal"]
+    } else {
+        &["x86_64", "x64", "amd64", "universal"]
+    };
+
+    let mut best: Option<(i32, UpdateAssetInfo)> = None;
+    for a in assets {
+        let Some(name) = a.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(dl) = a.get("browser_download_url").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !is_trusted_github_asset_url(dl) {
+            continue;
+        }
+        let lc = name.to_ascii_lowercase();
+        let score: Option<i32> = if cfg!(target_os = "macos") {
+            if lc.ends_with(".dmg") {
+                Some(if arch_hints.iter().any(|h| lc.contains(h)) {
+                    100
+                } else {
+                    70
+                })
+            } else {
+                None
+            }
+        } else if cfg!(target_os = "windows") {
+            if lc.ends_with(".msi") {
+                Some(if arch_hints.iter().any(|h| lc.contains(h)) {
+                    100
+                } else {
+                    80
+                })
+            } else if lc.ends_with("-setup.exe") || lc.ends_with(".exe") {
+                Some(if arch_hints.iter().any(|h| lc.contains(h)) {
+                    90
+                } else {
+                    65
+                })
+            } else {
+                None
+            }
+        } else if cfg!(target_os = "linux") {
+            if lc.ends_with(".appimage") {
+                Some(if arch_hints.iter().any(|h| lc.contains(h)) {
+                    100
+                } else {
+                    75
+                })
+            } else if lc.ends_with(".deb") {
+                Some(if arch_hints.iter().any(|h| lc.contains(h)) {
+                    85
+                } else {
+                    60
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(sc) = score {
+            let candidate = UpdateAssetInfo {
+                name: name.to_string(),
+                download_url: dl.to_string(),
+                size_bytes: a.get("size").and_then(|v| v.as_u64()).unwrap_or(0),
+                sha256_url: sha_url.clone(),
+            };
+            if best.as_ref().is_none_or(|(b, _)| sc > *b) {
+                best = Some((sc, candidate));
+            }
+        }
+    }
+    best.map(|(_, info)| info)
+}
+
+fn parse_github_release_json(
+    body: &serde_json::Value,
+    repo: &str,
+    current: &str,
+    cli_version: Option<String>,
+) -> AppUpdateInfo {
+    let raw_tag = body.get("tag_name").and_then(|v| v.as_str()).unwrap_or("");
+    let latest = sanitize_semver_tag(raw_tag);
+    let tag_name = latest.as_ref().map(|v| format!("v{v}"));
+    let release_url = tag_name
+        .as_ref()
+        .map(|t| format!("https://github.com/{repo}/releases/tag/{t}"));
+    let update_available = latest
+        .as_deref()
+        .is_some_and(|l| is_newer_semver(l, current));
+    let assets = body
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let installer_asset = select_platform_installer_asset(assets);
+
+    AppUpdateInfo {
+        current_version: current.to_string(),
+        latest_version: latest,
+        tag_name,
+        update_available,
+        release_name: body
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        published_at: body
+            .get("published_at")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        changelog_md: body
+            .get("body")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        release_url,
+        installer_asset,
+        cli_version,
+        check_enabled: true,
+        from_cache: false,
+        checked_at: now_unix_secs().to_string(),
+        error: None,
+    }
+}
+
+pub fn open_verified_github_url(url: &str) -> Result<()> {
+    if !url.starts_with("https://github.com/") {
+        anyhow::bail!("refusing to open non-GitHub URL");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(url).spawn()?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn()?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open").arg(url).spawn()?;
+    }
+    Ok(())
+}
+
+fn launch_os_installer(path: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(path).spawn()?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", ""])
+            .arg(path)
+            .spawn()?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("appimage"))
+        {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+        }
+        std::process::Command::new("xdg-open").arg(path).spawn()?;
+    }
+    Ok(())
 }
 
 /// Long-running background live event bridge:
@@ -7548,6 +8468,69 @@ old-alias = "neon"
 
         assert!(store.daemon_control("rm -rf").is_err());
         assert!(store.run_sleep_now(Some("../bad"), true).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_update_semver_release_parsing_and_post_update_state() {
+        assert!(is_newer_semver("1.6.0", "1.5.0"));
+        assert!(is_newer_semver("1.5.1", "1.5.0"));
+        assert!(is_newer_semver("1.5.0", "1.5.0-rc.1"));
+        assert!(!is_newer_semver("1.5.0", "1.5.0"));
+        assert!(!is_newer_semver("1.4.4", "1.5.0"));
+        assert_eq!(sanitize_semver_tag("v1.6.0").as_deref(), Some("1.6.0"));
+        assert!(sanitize_semver_tag("v1.6.0; rm -rf /").is_none());
+
+        let sums = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  Kiroku-Chronicle_1.6.0_aarch64.dmg\n";
+        assert_eq!(
+            find_expected_sha256(sums, "Kiroku-Chronicle_1.6.0_aarch64.dmg").as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+
+        let fake_rel = serde_json::json!({
+            "tag_name": "v9.9.0",
+            "name": "Kiroku v9.9.0",
+            "published_at": "2026-12-22T10:00:00Z",
+            "body": "## Highlights\n- New updater",
+            "assets": [
+                {
+                    "name": "SHA256SUMS",
+                    "browser_download_url": "https://github.com/GBMilady/kiroku/releases/download/v9.9.0/SHA256SUMS",
+                    "size": 128
+                },
+                {
+                    "name": "Kiroku-Chronicle_9.9.0_aarch64.dmg",
+                    "browser_download_url": "https://github.com/GBMilady/kiroku/releases/download/v9.9.0/Kiroku-Chronicle_9.9.0_aarch64.dmg",
+                    "size": 9500000
+                }
+            ]
+        });
+        let info = parse_github_release_json(&fake_rel, "GBMilady/kiroku", "1.5.0", None);
+        assert!(info.update_available);
+        assert_eq!(info.latest_version.as_deref(), Some("9.9.0"));
+        assert_eq!(
+            info.changelog_md.as_deref(),
+            Some("## Highlights\n- New updater")
+        );
+
+        // Post-update state seeds silently on fresh install, then triggers on version upgrade!
+        let dir = std::env::temp_dir().join(format!("kiroku-upd-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = DesktopStore::new(dir.join("chronicle.db"));
+        let first = store.check_post_update_state().unwrap();
+        assert!(!first.needs_reconcile);
+
+        // Simulate previous version 1.4.0 -> current 1.5.0 upgrade
+        write_desktop_state(&dir, "1.4.0", true).unwrap();
+        let upgraded = store.check_post_update_state().unwrap();
+        assert!(upgraded.needs_reconcile);
+        assert_eq!(upgraded.from_version.as_deref(), Some("1.4.0"));
+
+        store.acknowledge_post_update().unwrap();
+        let after = store.check_post_update_state().unwrap();
+        assert!(!after.needs_reconcile);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

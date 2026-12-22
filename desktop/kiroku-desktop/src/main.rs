@@ -1,12 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use kiroku_desktop_data::{
-    AgentIdentity, BackfillDiscoverSnapshot, BackfillRunRequest, BackfillRunResult, CausalGraph,
-    ChainVerifyResult, ChapterDetail, CliActionResult, ConfigSaveRequest, ConfigSaveResult,
-    CoreSectionRow, DaemonControlResult, DesktopStore, EmbedderCatalogSnapshot,
-    EmbedderDownloadResult, EpisodeRow, FactRow, HubNode, InitRequest, InitResult,
-    ItemEvidenceDetails, OpsSnapshot, OverviewStats, RawTurnRow, RedactedConfigSnapshot,
-    RigorSnapshot, SetupStatusSnapshot, SpotlightResponse, run_live_event_loop,
+    AgentIdentity, AppUpdateInfo, AppUpdateInstallResult, BackfillDiscoverSnapshot,
+    BackfillRunRequest, BackfillRunResult, CausalGraph, ChainVerifyResult, ChapterDetail,
+    CliActionResult, ConfigSaveRequest, ConfigSaveResult, CoreSectionRow, DaemonControlResult,
+    DesktopStore, EmbedderCatalogSnapshot, EmbedderDownloadResult, EpisodeRow, FactRow, HubNode,
+    InitRequest, InitResult, ItemEvidenceDetails, OpsSnapshot, OverviewStats,
+    PostUpdateReconcileResult, PostUpdateState, RawTurnRow, RedactedConfigSnapshot, RigorSnapshot,
+    SetupStatusSnapshot, SpotlightResponse, open_verified_github_url, run_live_event_loop,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -311,6 +312,56 @@ fn run_check_update(state: State<'_, AppState>) -> Result<CliActionResult, Strin
     state.store.run_check_update().map_err(|e| e.to_string())
 }
 
+#[tauri::command(async)]
+fn check_app_update(state: State<'_, AppState>, force: bool) -> Result<AppUpdateInfo, String> {
+    state
+        .store
+        .check_app_update(force)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn install_app_update(
+    state: State<'_, AppState>,
+    tag: String,
+) -> Result<AppUpdateInstallResult, String> {
+    state
+        .store
+        .install_app_update(&tag)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn check_post_update_state(state: State<'_, AppState>) -> Result<PostUpdateState, String> {
+    state
+        .store
+        .check_post_update_state()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn run_post_update_reconcile(
+    state: State<'_, AppState>,
+) -> Result<PostUpdateReconcileResult, String> {
+    state
+        .store
+        .run_post_update_reconcile()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn acknowledge_post_update(state: State<'_, AppState>) -> Result<(), String> {
+    state
+        .store
+        .acknowledge_post_update()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_github_release_url(url: String) -> Result<(), String> {
+    open_verified_github_url(&url).map_err(|e| e.to_string())
+}
+
 #[derive(serde::Serialize)]
 struct BuildInfo {
     title: &'static str,
@@ -551,6 +602,12 @@ fn main() {
             run_sleep_now,
             run_doctor,
             run_check_update,
+            check_app_update,
+            install_app_update,
+            check_post_update_state,
+            run_post_update_reconcile,
+            acknowledge_post_update,
+            open_github_release_url,
             get_build_label,
         ])
         .run(tauri::generate_context!())
