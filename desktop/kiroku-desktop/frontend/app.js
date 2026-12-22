@@ -1923,11 +1923,12 @@
     clear(host);
     const days = calendarWindow(activity, 30);
     const maxDay = Math.max(1, ...days.map((d) => d.total));
+    const trackH = Math.round(host.clientHeight) || 42;
     const summary = `${fmtNum(days.reduce((n, d) => n + d.total, 0))} EP`;
     days.forEach((d) => {
       const col = el('div', 'spark-col');
       const stack = el('div', 'spark-stack' + (d.total ? '' : ' idle'));
-      stack.style.height = d.total ? `${Math.max(10, (d.total / maxDay) * 100)}%` : '2px';
+      stack.style.height = d.total ? `${Math.max(4, Math.round((d.total / maxDay) * trackH))}px` : '2px';
       Object.entries(d.by_lineage || {}).sort((a, b) => b[1] - a[1]).forEach(([ag, cnt]) => {
         const piece = el('div', 'spark-piece');
         piece.style.flexGrow = String(cnt);
