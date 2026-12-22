@@ -234,6 +234,142 @@ fn decompress_snapshot(blob: &[u8]) -> Result<Value> {
     Ok(serde_json::from_slice(&out)?)
 }
 
+fn find_preceding_episode_amendment_id(
+    conn: &Connection,
+    scope: &str,
+    before_seq: i64,
+    ep_id: &str,
+    recorded_at: &str,
+) -> Option<i64> {
+    // Primary: exact amendment sealed immediately before the episode transition in the same tx.
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT item_id, snapshot_gz FROM integrity_ledger \
+         WHERE scope = ?1 AND seq < ?2 AND item_type = 'amendment' \
+         ORDER BY seq DESC LIMIT 16",
+    ) && let Ok(rows) = stmt.query_map(params![scope, before_seq], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, Option<Vec<u8>>>(1)?))
+    }) {
+        for row in rows.flatten() {
+            let (ledger_item_id, snap_blob) = row;
+            if let Some(blob) = snap_blob
+                && let Ok(snap) = decompress_snapshot(&blob)
+                && snap.get("target_item_type").and_then(Value::as_str) == Some("episode")
+                && snap.get("item_id").and_then(Value::as_str) == Some(ep_id)
+            {
+                if let Some(id) = snap.get("id").and_then(Value::as_i64) {
+                    return Some(id);
+                }
+                if let Ok(id) = ledger_item_id.parse::<i64>() {
+                    return Some(id);
+                }
+            }
+        }
+    }
+    // Fallback for legacy rows without compressed amendment snapshots: match by timestamp.
+    conn.query_row(
+        "SELECT MAX(id) FROM amendment_history \
+         WHERE item_type = 'episode' AND item_id = ?1 AND amended_at <= ?2",
+        params![ep_id, recorded_at],
+        |r| r.get::<_, Option<i64>>(0),
+    )
+    .ok()
+    .flatten()
+}
+
+/// Derive the exact `amendment_history.id` cutoff for a pre-v1.4.4 `private -> group` episode
+/// promotion from `integrity_ledger` (where `promoted_from_private_amend_id` is still `NULL`).
+/// Returns `None` if the episode was never private before becoming `group`.
+pub(crate) fn episode_promotion_amend_id_from_ledger(
+    conn: &Connection,
+    ep_id: &str,
+) -> Option<i64> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT seq, scope, snapshot_gz, recorded_at FROM integrity_ledger \
+             WHERE item_type = 'episode' AND item_id = ?1 \
+             ORDER BY seq ASC",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map(params![ep_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<Vec<u8>>>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })
+        .ok()?;
+    let mut saw_private = false;
+    for row in rows.flatten() {
+        let (seq, scope, snap_blob, recorded_at) = row;
+        let Some(blob) = snap_blob else {
+            continue;
+        };
+        let Ok(snap) = decompress_snapshot(&blob) else {
+            continue;
+        };
+        let vis = snap
+            .get("visibility")
+            .and_then(Value::as_str)
+            .unwrap_or("group");
+        if vis == "private" {
+            saw_private = true;
+        } else if saw_private && vis == "group" {
+            return find_preceding_episode_amendment_id(conn, &scope, seq, ep_id, &recorded_at);
+        }
+    }
+    None
+}
+
+/// Derive the exact `amendment_history.id` of the most recent `discreet: 0 -> 1` transition for
+/// a pre-v1.4.4 discreet episode (`discreet_reason IS NULL`), so unrelated later amendments can
+/// never overwrite or invent a discreet veil reason.
+pub(crate) fn episode_legacy_discreet_amend_id_from_ledger(
+    conn: &Connection,
+    ep_id: &str,
+) -> Option<i64> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT seq, scope, snapshot_gz, recorded_at FROM integrity_ledger \
+             WHERE item_type = 'episode' AND item_id = ?1 \
+             ORDER BY seq ASC",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map(params![ep_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<Vec<u8>>>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })
+        .ok()?;
+    let mut prev_discreet = false;
+    let mut latest_transition: Option<(i64, String, String)> = None;
+    for row in rows.flatten() {
+        let (seq, scope, snap_blob, recorded_at) = row;
+        let Some(blob) = snap_blob else {
+            continue;
+        };
+        let Ok(snap) = decompress_snapshot(&blob) else {
+            continue;
+        };
+        let cur_discreet = match snap.get("discreet") {
+            Some(Value::Bool(b)) => *b,
+            Some(Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+            _ => false,
+        };
+        if !prev_discreet && cur_discreet {
+            latest_transition = Some((seq, scope, recorded_at));
+        }
+        prev_discreet = cur_discreet;
+    }
+    let (seq, scope, recorded_at) = latest_transition?;
+    find_preceding_episode_amendment_id(conn, &scope, seq, ep_id, &recorded_at)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_chain_hash(
     seq: i64,

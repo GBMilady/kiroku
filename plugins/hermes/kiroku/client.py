@@ -267,9 +267,11 @@ class KirokuClient:
         if scheme not in ("http", "https"):
             raise KirokuClientError(f"Unsupported Kiroku HTTP URL scheme: {scheme!r}")
         if scheme == "http" and not _is_loopback_http_url(url):
-            raise KirokuClientError(
-                f"Refusing cleartext http:// for non-loopback Kiroku URL ({url}); use https:// or a loopback URL."
-            )
+            allow_insecure = os.environ.get("KIROKU_ALLOW_INSECURE_HTTP", "").strip().lower() in ("1", "true", "yes")
+            if not allow_insecure:
+                raise KirokuClientError(
+                    f"Refusing cleartext http:// for non-loopback Kiroku URL ({url}); use https://, loopback, or set KIROKU_ALLOW_INSECURE_HTTP=1."
+                )
         token = self._effective_http_token()
         if not token:
             raise KirokuClientError(

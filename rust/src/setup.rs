@@ -2492,14 +2492,14 @@ pub fn ensure_claude_post_compact_hook(
 
     let mut found_idx: Option<(usize, usize)> = None;
     for (i, group) in session_start.iter().enumerate() {
-        if group.get("matcher").and_then(Value::as_str) == Some("compact")
-            && let Some(inner) = group.get("hooks").and_then(Value::as_array)
-        {
+        if let Some(inner) = group.get("hooks").and_then(Value::as_array) {
             for (j, h) in inner.iter().enumerate() {
                 if let Some(cmd) = h.get("command").and_then(Value::as_str)
                     && is_kiroku_post_compact_command(cmd)
                 {
-                    if cmd == expected_cmd {
+                    if group.get("matcher").and_then(Value::as_str) == Some("compact")
+                        && cmd == expected_cmd
+                    {
                         return Ok(false);
                     }
                     found_idx = Some((i, j));
@@ -2560,8 +2560,16 @@ fn split_hook_command_tokens(cmd: &str) -> Option<Vec<String>> {
         }
         if in_double {
             if c == '\\' {
-                if let Some(next) = chars.next() {
-                    cur.push(next);
+                if let Some(&next) = chars.peek() {
+                    if next == '"' || next == '\\' {
+                        chars.next();
+                        cur.push(next);
+                    } else {
+                        // Preserve Windows path backslashes inside double quotes (e.g. "C:\Users\...")
+                        cur.push('\\');
+                    }
+                } else {
+                    cur.push('\\');
                 }
             } else if c == '"' {
                 in_double = false;
@@ -2580,12 +2588,6 @@ fn split_hook_command_tokens(cmd: &str) -> Option<Vec<String>> {
                 in_double = true;
                 in_token = true;
             }
-            '\\' => {
-                if let Some(next) = chars.next() {
-                    cur.push(next);
-                    in_token = true;
-                }
-            }
             ';' | '|' | '&' | '>' | '<' | '`' | '\n' | '\r' => {
                 // Shell compound / wrapper syntax -> treat as customized.
                 return None;
@@ -2597,6 +2599,7 @@ fn split_hook_command_tokens(cmd: &str) -> Option<Vec<String>> {
                 }
             }
             ch => {
+                // Keep unquoted backslashes literal so Windows paths (`C:\Users\...`) are never mangled.
                 cur.push(ch);
                 in_token = true;
             }
@@ -2660,13 +2663,17 @@ fn claude_post_compact_hook_status(
         return "missing";
     };
     for group in arr {
-        if group.get("matcher").and_then(Value::as_str) == Some("compact")
-            && let Some(inner) = group.get("hooks").and_then(Value::as_array)
-        {
+        let matcher = group.get("matcher").and_then(Value::as_str);
+        if let Some(inner) = group.get("hooks").and_then(Value::as_array) {
             for h in inner {
                 if let Some(cmd) = h.get("command").and_then(Value::as_str)
                     && is_kiroku_post_compact_command(cmd)
                 {
+                    // Any Kiroku post-compact hook under a custom matcher (e.g. `compact|resume`, `*`, or omitted)
+                    // is treated as customized so we never install a duplicate second Kiroku hook!
+                    if matcher != Some("compact") {
+                        return "customized";
+                    }
                     if cmd == expected_cmd {
                         return "up_to_date";
                     }
@@ -2699,9 +2706,43 @@ pub fn run_post_compact_hook(
     format: &str,
     stdin_json: Option<&str>,
 ) -> Result<String> {
+    run_post_compact_hook_with_stdin_state(
+        config,
+        harness,
+        explicit_agent,
+        budget,
+        format,
+        stdin_json,
+        false,
+    )
+}
+
+/// Variant of [`run_post_compact_hook`] accepting `stdin_timed_out` from the CLI's bounded stdin
+/// reader so an open pipe that timed out without delivering a model name emits a safe re-boot
+/// directive instead of guessing a registered lineage's `self_core`.
+pub fn run_post_compact_hook_with_stdin_state(
+    config: &ChronicleConfig,
+    harness: &str,
+    explicit_agent: Option<&str>,
+    budget: Option<usize>,
+    format: &str,
+    stdin_json: Option<&str>,
+    stdin_timed_out: bool,
+) -> Result<String> {
     let harness_lc = harness.trim().to_ascii_lowercase();
     let fmt = format.trim().to_ascii_lowercase();
     let use_claude_json = fmt == "claude-json" || (fmt == "auto" && harness_lc == "claude");
+
+    let explicit_clean = explicit_agent.map(str::trim).filter(|s| !s.is_empty());
+
+    // If stdin timed out before delivering a complete JSON payload and no explicit `--agent-id`
+    // was given, emit a safe directive instead of guessing a lineage from the roster!
+    if stdin_timed_out && explicit_clean.is_none() {
+        let directive = "[POST-COMPACTION KIROKU RE-BOOT REQUIRED]\n\
+             Context compaction just occurred, and the hook's stdin payload did not complete within 250 ms (so your model/lineage could not be verified).\n\
+             BEFORE replying, immediately call `kiroku_boot(agent_id=\"<your_lineage>\")` (and `stage=\"context\"` if `[STAGE 2 AVAILABLE]` appears) so you re-anchor in your own verbatim `self_core`, `user`, `group_core`, and active facts.";
+        return format_post_compact_output(&harness_lc, format, directive);
+    }
 
     let stdin_val: Option<Value> = stdin_json
         .map(str::trim)
@@ -2753,9 +2794,7 @@ pub fn run_post_compact_hook(
         }
     });
 
-    let mut target_agent: Option<String> = explicit_agent
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let mut target_agent: Option<String> = explicit_clean
         .map(|a| {
             crate::config::normalize_agent_id_with_aliases(
                 Some(a),
@@ -2765,18 +2804,23 @@ pub fn run_post_compact_hook(
         })
         .or(resolved_from_model);
 
-    // Apply `[workspace_aliases]` from hook stdin `cwd`/`workspace` (both `<ws>:<lineage>`
-    // when lineage is known, and workspace-wide `<ws>` when model was omitted).
-    if let Some(ref ws) = stdin_cwd
+    // Apply `[workspace_aliases]` from hook stdin `cwd`/`workspace` (walking ancestor dirs so
+    // subdirectories inside a workspace still match), ONLY when no explicit `--agent-id` was set!
+    if explicit_clean.is_none()
+        && let Some(ref ws) = stdin_cwd
         && !config.workspace_aliases.is_empty()
     {
-        if let Some(ref ag) = target_agent {
-            target_agent = Some(config.apply_workspace_alias(ws, ag));
-        } else {
-            let sentinel = "__kiroku_unresolved__";
-            let mapped = config.apply_workspace_alias(ws, sentinel);
-            if mapped != sentinel {
+        let ws_path = Path::new(ws);
+        let probe_agent = target_agent.as_deref().unwrap_or("__kiroku_unresolved__");
+        for anc in ws_path.ancestors() {
+            let anc_str = anc.to_string_lossy();
+            if anc_str.is_empty() || anc_str == "/" {
+                continue;
+            }
+            let mapped = config.apply_workspace_alias(&anc_str, probe_agent);
+            if mapped != probe_agent {
                 target_agent = Some(mapped);
+                break;
             }
         }
     }
@@ -2863,13 +2907,14 @@ pub fn run_post_compact_hook(
 
     let body = build_body(eff_budget);
     let rendered = format_post_compact_output(&harness_lc, format, &body)?;
-    if use_claude_json && rendered.chars().count() > CLAUDE_HOOK_MAX_OUTPUT_CHARS {
+    // Claude Code measures JS `String.length` in UTF-16 code units (emoji = 2 units!).
+    if use_claude_json && rendered.encode_utf16().count() > CLAUDE_HOOK_MAX_OUTPUT_CHARS {
         // Retry once at the minimum brief budget before falling back to a concise directive so
-        // Claude Code NEVER truncates our JSON wrapper at its 10,000-char hook output ceiling.
+        // Claude Code NEVER truncates our JSON wrapper at its 10,000-unit hook output ceiling.
         if eff_budget > crate::config::MIN_BRIEF_BUDGET_BYTES {
             let tighter = build_body(crate::config::MIN_BRIEF_BUDGET_BYTES);
             let tighter_rendered = format_post_compact_output(&harness_lc, format, &tighter)?;
-            if tighter_rendered.chars().count() <= CLAUDE_HOOK_MAX_OUTPUT_CHARS {
+            if tighter_rendered.encode_utf16().count() <= CLAUDE_HOOK_MAX_OUTPUT_CHARS {
                 return Ok(tighter_rendered);
             }
         }

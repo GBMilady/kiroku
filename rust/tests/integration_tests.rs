@@ -15917,8 +15917,8 @@ fn test_v144_p1_privacy_pre_promotion_history_and_linked_facts_and_causal_redact
     assert_eq!(alpha_rd["amendment_history"].as_array().unwrap().len(), 3);
     assert_eq!(alpha_rd["linked_facts"].as_array().unwrap().len(), 2);
 
-    // P3-5: private episode ID (containing title slug) must be redacted from sibling caused_by/linked_to,
-    // and group fact must reject referencing a private source_episode_id!
+    // P3-5 + R2 Blocker #3:
+    // (a) Newly recorded private episodes MUST NOT embed title words into their ID at all!
     let priv_ep = store
         .record_episode(
             "secret-slug-canary-diary",
@@ -15932,7 +15932,33 @@ fn test_v144_p1_privacy_pre_promotion_history_and_linked_facts_and_causal_redact
             },
         )
         .unwrap();
-    assert!(priv_ep.id.contains("secret-slug-canary"));
+    assert!(
+        !priv_ep.id.contains("secret-slug-canary"),
+        "private episode ID must never embed private title slug: {}",
+        priv_ep.id
+    );
+    assert!(
+        priv_ep.id.contains("-private-"),
+        "private episode ID should use opaque -private- marker: {}",
+        priv_ep.id
+    );
+
+    // (b) Legacy pre-v1.4.4 private episode whose ID already contains a title slug MUST be
+    //     redacted across read_item, timeline, boot, challenge_discreet, chapters, and group facts!
+    let legacy_priv_ep = store
+        .record_episode(
+            "biopsy result dread",
+            "strictly private legacy diary entry",
+            RecordEpisodeOpts {
+                episode_id: Some("ep-2026-12-22-alpha-biopsy-result-dread-07b749"),
+                author_agent: Some("alpha"),
+                visibility: "private",
+                category: "self_model",
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
     let pub_ep = store
         .record_episode(
             "Public Followup",
@@ -15940,8 +15966,8 @@ fn test_v144_p1_privacy_pre_promotion_history_and_linked_facts_and_causal_redact
             RecordEpisodeOpts {
                 author_agent: Some("alpha"),
                 visibility: "group",
-                caused_by: vec![priv_ep.id.clone()],
-                linked_to: vec![priv_ep.id.clone()],
+                caused_by: vec![legacy_priv_ep.id.clone()],
+                linked_to: vec![legacy_priv_ep.id.clone()],
                 embed: false,
                 ..Default::default()
             },
@@ -15954,7 +15980,7 @@ fn test_v144_p1_privacy_pre_promotion_history_and_linked_facts_and_causal_redact
     assert!(
         !serde_json::to_string(&beta_pub)
             .unwrap()
-            .contains("secret-slug-canary")
+            .contains("biopsy-result-dread")
     );
     let beta_tl = store
         .timeline(None, None, "episodes", None, None, Some("beta"), 20, "desc")
@@ -15962,33 +15988,53 @@ fn test_v144_p1_privacy_pre_promotion_history_and_linked_facts_and_causal_redact
     assert!(
         !serde_json::to_string(&beta_tl)
             .unwrap()
-            .contains("secret-slug-canary")
+            .contains("biopsy-result-dread")
     );
     let beta_boot = store.boot(Some("beta"), 6, 6, 4, 16).unwrap();
     assert!(
         !serde_json::to_string(&beta_boot)
             .unwrap()
-            .contains("secret-slug-canary")
+            .contains("biopsy-result-dread")
     );
 
-    // Group fact citing a private source_episode_id must fail!
-    assert!(
-        store
-            .fact_set(
-                "Leak",
-                "bad_ref",
-                "nope",
-                "group",
-                Some("alpha"),
-                None,
-                None,
-                Some(&priv_ep.id),
-                1.0,
-                "",
-                true,
-                false,
-            )
-            .is_err()
+    // Group fact citing a private OR nonexistent source_episode_id must fail with IDENTICAL error (zero oracle!)
+    let err_priv = store
+        .fact_set(
+            "Leak",
+            "bad_ref",
+            "nope",
+            "group",
+            Some("beta"),
+            None,
+            None,
+            Some(&legacy_priv_ep.id),
+            1.0,
+            "",
+            true,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+    let err_missing = store
+        .fact_set(
+            "Leak",
+            "bad_ref",
+            "nope",
+            "group",
+            Some("beta"),
+            None,
+            None,
+            Some("ep-2026-12-22-alpha-nonexistent-000000"),
+            1.0,
+            "",
+            true,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        err_priv, err_missing,
+        "fact_set must not leak existence of another lineage's private episode ID"
     );
 
     // P3-2: MCP kiroku_record rejects mistyped non-string visibility (e.g. ["private"])
@@ -16392,4 +16438,418 @@ fn test_v144_p2_setup_hardening_symlinks_modes_markers_hooks_yaml_and_plugins() 
             .unwrap()
             .expect("concurrent first-open migration must not fail");
     }
+}
+
+#[test]
+fn test_v144_r2_audit_legacy_promotion_redaction_four_sites_stdin_timeout_and_p3s() {
+    let td = tempfile::tempdir().unwrap();
+    let data_dir = td.path().join("data");
+    let (mut cfg, store) = make_store(data_dir.clone());
+
+    // 1. R2 Blocker #1 (P1): pre-v1.4.4 episode promoted private -> group (with promoted_from_private_amend_id = NULL)
+    //    MUST still redact pre-promotion amendment_history for siblings via integrity_ledger!
+    let ep_leg = store
+        .record_episode(
+            "LEGACY-PRIVATE-TITLE-SECRET",
+            "LEGACY-PRIVATE-BODY-SECRET",
+            RecordEpisodeOpts {
+                author_agent: Some("alpha"),
+                visibility: "private",
+                category: "relational",
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store
+        .amend_item_with_privacy(
+            "episode",
+            &ep_leg.id,
+            AmendOpts {
+                title: Some("LEGACY-PRIVATE-V2"),
+                body: Some("LEGACY-PRIVATE-BODY-V2"),
+                reason: "private edit",
+                caller_agent: Some("alpha"),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    store
+        .amend_item_with_privacy(
+            "episode",
+            &ep_leg.id,
+            AmendOpts {
+                title: Some("Clean Promoted Title"),
+                body: Some("Clean promoted body."),
+                reason: "promote to group",
+                caller_agent: Some("alpha"),
+                ..Default::default()
+            },
+            Some("group"),
+            None,
+        )
+        .unwrap();
+    store
+        .amend_item_with_privacy(
+            "episode",
+            &ep_leg.id,
+            AmendOpts {
+                tags: Some(vec!["clean".to_string()]),
+                reason: "post-promo tag",
+                caller_agent: Some("alpha"),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    // Simulate a DB upgraded from v1.4.3 where `promoted_from_private_amend_id` is NULL
+    {
+        let conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        conn.execute(
+            "UPDATE episodes SET promoted_from_private_amend_id = NULL WHERE id = ?1",
+            rusqlite::params![ep_leg.id],
+        )
+        .unwrap();
+    }
+    let beta_leg_rd = store
+        .read_item("episode", &ep_leg.id, 1, false, Some("beta"))
+        .unwrap();
+    assert_eq!(beta_leg_rd["pre_promotion_history_redacted"], true);
+    let beta_leg_s = serde_json::to_string(&beta_leg_rd).unwrap();
+    assert!(!beta_leg_s.contains("LEGACY-PRIVATE-TITLE-SECRET"));
+    assert!(!beta_leg_s.contains("LEGACY-PRIVATE-BODY-SECRET"));
+    assert!(!beta_leg_s.contains("LEGACY-PRIVATE-V2"));
+    assert!(beta_leg_s.contains("post-promo tag"));
+    assert_eq!(
+        beta_leg_rd["amendment_history"].as_array().unwrap().len(),
+        1
+    );
+    let alpha_leg_rd = store
+        .read_item("episode", &ep_leg.id, 1, false, Some("alpha"))
+        .unwrap();
+    assert_eq!(
+        alpha_leg_rd["amendment_history"].as_array().unwrap().len(),
+        3
+    );
+
+    // 2. R2 Blocker #3 (P2): all 4 remaining private-ID leak sites redacted for siblings!
+    let leg_priv = store
+        .record_episode(
+            "sensitive-medical-note",
+            "private details",
+            RecordEpisodeOpts {
+                episode_id: Some("ep-2026-12-22-alpha-sensitive-medical-999999"),
+                author_agent: Some("alpha"),
+                visibility: "private",
+                category: "self_model",
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let pub_linked = store
+        .record_episode(
+            "Public With Private Causal Link",
+            "Group episode.",
+            RecordEpisodeOpts {
+                author_agent: Some("alpha"),
+                visibility: "group",
+                caused_by: vec![leg_priv.id.clone()],
+                linked_to: vec![leg_priv.id.clone()],
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store
+        .amend_item_with_privacy(
+            "episode",
+            &pub_linked.id,
+            AmendOpts {
+                reason: "veiled",
+                caller_agent: Some("alpha"),
+                ..Default::default()
+            },
+            None,
+            Some(true),
+        )
+        .unwrap();
+    // Site A: challenge_discreet response must redact private causal IDs for challenger (`beta`)!
+    let ch_resp = store
+        .challenge_episode_discreet(&pub_linked.id, "calling it out", Some("beta"))
+        .unwrap();
+    assert!(
+        !serde_json::to_string(&ch_resp)
+            .unwrap()
+            .contains("sensitive-medical-999999"),
+        "challenge_discreet leaked private episode ID: {ch_resp}"
+    );
+    // Site B & C: chapter read (include_source_episodes=true), chapter causal links, timeline, and boot!
+    let ch = store
+        .consolidate_chapter(
+            "day",
+            "2026-12-22",
+            "2026-12-22",
+            "Day Chapter",
+            "Summary.",
+            &[pub_linked.id.clone()],
+            Some("alpha"),
+            None,
+            &[],
+            &[leg_priv.id.clone()],
+            &[leg_priv.id.clone()],
+            false,
+        )
+        .unwrap();
+    let ch_rd = store
+        .read_item("chapter", &ch.id, 1, true, Some("beta"))
+        .unwrap();
+    assert!(
+        !serde_json::to_string(&ch_rd)
+            .unwrap()
+            .contains("sensitive-medical-999999"),
+        "chapter read (include_source_episodes + causal links) leaked private episode ID: {ch_rd}"
+    );
+    let tl_ch = store
+        .timeline(None, None, "chapters", None, None, Some("beta"), 10, "desc")
+        .unwrap();
+    assert!(
+        !serde_json::to_string(&tl_ch)
+            .unwrap()
+            .contains("sensitive-medical-999999")
+    );
+    // Site D: legacy pre-v1.4.4 group fact with private source_episode_id redacted on read/boot/search!
+    let f_leg = store
+        .fact_set(
+            "ProjectX",
+            "status",
+            "active",
+            "group",
+            Some("alpha"),
+            None,
+            None,
+            None,
+            1.0,
+            "",
+            true,
+            false,
+        )
+        .unwrap();
+    let fid = f_leg["fact"]["id"].as_str().unwrap().to_string();
+    {
+        let conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        conn.execute(
+            "UPDATE facts SET source_episode_id = ?1 WHERE id = ?2",
+            rusqlite::params![leg_priv.id, fid],
+        )
+        .unwrap();
+    }
+    let f_rd_beta = store
+        .read_item("fact", &fid, 1, false, Some("beta"))
+        .unwrap();
+    assert!(
+        !serde_json::to_string(&f_rd_beta)
+            .unwrap()
+            .contains("sensitive-medical-999999"),
+        "legacy group fact read leaked private source_episode_id: {f_rd_beta}"
+    );
+    let boot_beta = store.boot(Some("beta"), 6, 6, 6, 20).unwrap();
+    assert!(
+        !serde_json::to_string(&boot_beta)
+            .unwrap()
+            .contains("sensitive-medical-999999")
+    );
+
+    // 3. R2 Row 6 (P3): v1.4.3 discreet episode with empty reason + later unrelated edit must NOT
+    //    display the unrelated amendment's reason as discreet_reason!
+    let ep_empty_veil = store
+        .record_episode(
+            "Empty Reason Veil",
+            "Body.",
+            RecordEpisodeOpts {
+                author_agent: Some("alpha"),
+                visibility: "group",
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store
+        .amend_item_with_privacy(
+            "episode",
+            &ep_empty_veil.id,
+            AmendOpts {
+                reason: "",
+                caller_agent: Some("alpha"),
+                ..Default::default()
+            },
+            None,
+            Some(true),
+        )
+        .unwrap();
+    store
+        .amend_item_with_privacy(
+            "episode",
+            &ep_empty_veil.id,
+            AmendOpts {
+                tags: Some(vec!["typo".to_string()]),
+                reason: "UNRELATED-LATER-EDIT-REASON",
+                caller_agent: Some("alpha"),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    let b_empty_veil = store.boot(Some("beta"), 6, 10, 4, 16).unwrap();
+    let veiled_entry = b_empty_veil["recent_group_episodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == ep_empty_veil.id)
+        .unwrap();
+    assert!(
+        veiled_entry.get("discreet_reason").is_none(),
+        "empty-reason veil must not pick up later unrelated amendment reason: {veiled_entry}"
+    );
+
+    // 4. R2 Row 11 (P3): MCP kiroku_amend rejects string "true" for discreet instead of silently ignoring!
+    let ctx_alpha = CallContext {
+        default_agent_id: "alpha".into(),
+        ..Default::default()
+    };
+    let bad_amend = handle_jsonrpc_message(
+        &store,
+        &json!({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": {
+                "name": "kiroku_amend",
+                "arguments": {
+                    "item_type": "episode",
+                    "item_id": ep_empty_veil.id,
+                    "agent_id": "alpha",
+                    "discreet": "true",
+                    "tags": ["oops"]
+                }
+            }
+        }),
+        &ctx_alpha,
+    )
+    .unwrap();
+    assert_eq!(bad_amend["result"]["isError"], true);
+
+    // 5. R2 Blocker #4 (P2) + Row 10 + Row 13:
+    store
+        .register_agent("opus", "Opus", "claude", "claude", "Opus voice")
+        .unwrap();
+    store
+        .core_update(
+            "identity",
+            "ONLY-OPUS-REGISTERED-CANARY",
+            "init",
+            Some("opus"),
+        )
+        .unwrap();
+    store
+        .register_agent("emoji", "Emoji", "claude", "claude", "Emoji voice")
+        .unwrap();
+    store
+        .core_update("identity", &"🔥".repeat(5_500), "emoji core", Some("emoji"))
+        .unwrap();
+    drop(store);
+
+    let out_timeout = kiroku::setup::run_post_compact_hook_with_stdin_state(
+        &cfg, "claude", None, None, "auto", None, true,
+    )
+    .unwrap();
+    let p_to: serde_json::Value = serde_json::from_str(&out_timeout).unwrap();
+    let ctx_to = p_to["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(ctx_to.contains("POST-COMPACTION KIROKU RE-BOOT REQUIRED"));
+    assert!(!ctx_to.contains("ONLY-OPUS-REGISTERED-CANARY"));
+
+    // UTF-16 check (5,500 emoji = 5,500 Rust chars, but 11,000 UTF-16 code units!)
+    let out_emoji =
+        kiroku::setup::run_post_compact_hook(&cfg, "claude", Some("emoji"), None, "auto", None)
+            .unwrap();
+    assert!(
+        out_emoji.encode_utf16().count() <= 9_500,
+        "Claude hook exceeded 9,500 UTF-16 code units: {}",
+        out_emoji.encode_utf16().count()
+    );
+    let p_em: serde_json::Value = serde_json::from_str(&out_emoji).unwrap();
+    assert!(
+        p_em["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains("POST-COMPACTION KIROKU RE-BOOT REQUIRED")
+    );
+
+    // Subdirectory cwd workspace alias + explicit --agent-id precedence
+    cfg.workspace_aliases
+        .insert("myproj:opus".into(), "emoji".into());
+    let out_subdir = kiroku::setup::run_post_compact_hook(
+        &cfg,
+        "claude",
+        None,
+        None,
+        "auto",
+        Some(r#"{"model":"claude-opus-4-6","cwd":"/tmp/myproj/deep/nested/sub"}"#),
+    )
+    .unwrap();
+    assert!(out_subdir.contains("agent_id=\\\"emoji\\\"") || out_subdir.contains("for `emoji`"));
+    let out_explicit = kiroku::setup::run_post_compact_hook(
+        &cfg,
+        "claude",
+        Some("opus"),
+        None,
+        "auto",
+        Some(r#"{"model":"claude-opus-4-6","cwd":"/tmp/myproj/deep/nested/sub"}"#),
+    )
+    .unwrap();
+    assert!(
+        out_explicit.contains("ONLY-OPUS-REGISTERED-CANARY"),
+        "explicit --agent-id must never be overridden by workspace_aliases"
+    );
+
+    // 6. R2 Row 8 (P3): custom SessionStart matcher (`compact|resume`) with Kiroku hook is preserved as customized
+    let home_r8 = td.path().join("home_r8");
+    let s_r8 = home_r8.join(".claude/settings.json");
+    fs::create_dir_all(s_r8.parent().unwrap()).unwrap();
+    fs::write(
+        &s_r8,
+        serde_json::to_string_pretty(&json!({
+            "hooks": {
+                "SessionStart": [{
+                    "matcher": "compact|resume",
+                    "hooks": [{
+                        "type": "command",
+                        "command": format!("/opt/kiroku --data-dir {} hook post-compact --harness claude", data_dir.display())
+                    }]
+                }]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let sync_r8 =
+        kiroku::setup::run_sync_harnesses_in_home(&cfg, &home_r8, true, false, false).unwrap();
+    let t_r8 = sync_r8["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["kind"] == "post_compact_hook")
+        .unwrap();
+    assert_eq!(t_r8["status"], "customized");
+    let doc_r8: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&s_r8).unwrap()).unwrap();
+    assert_eq!(
+        doc_r8["hooks"]["SessionStart"].as_array().unwrap().len(),
+        1,
+        "must NOT append a duplicate Kiroku hook when custom matcher already runs it"
+    );
 }

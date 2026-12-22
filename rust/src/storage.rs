@@ -2438,6 +2438,44 @@ impl ChronicleStore {
         Ok(())
     }
 
+    fn redact_chapter_private_links_for_caller(
+        conn: &Connection,
+        ch: &mut Chapter,
+        caller: &str,
+    ) -> Result<()> {
+        ch.caused_by =
+            Self::filter_visible_causal_ids(conn, std::mem::take(&mut ch.caused_by), caller)?;
+        ch.linked_to =
+            Self::filter_visible_causal_ids(conn, std::mem::take(&mut ch.linked_to), caller)?;
+        ch.episode_ids =
+            Self::filter_visible_causal_ids(conn, std::mem::take(&mut ch.episode_ids), caller)?;
+        Ok(())
+    }
+
+    fn redact_fact_private_source_for_caller(
+        conn: &Connection,
+        fact: &mut Fact,
+        caller: &str,
+    ) -> Result<()> {
+        let Some(ref src_id) = fact.source_episode_id else {
+            return Ok(());
+        };
+        let ep_vis: Option<(String, String)> = conn
+            .query_row(
+                "SELECT visibility, author_agent FROM episodes WHERE id = ?1",
+                params![src_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((vis, author)) = ep_vis
+            && vis == "private"
+            && author != caller
+        {
+            fact.source_episode_id = None;
+        }
+        Ok(())
+    }
+
     fn row_to_episode(r: &Row<'_>, conn: Option<&Connection>) -> Result<Episode> {
         let id: String = r.get("id")?;
         let (cb, lt) = match conn {
@@ -2569,10 +2607,16 @@ impl ChronicleStore {
         let now = now_utc_iso();
         let short_hex = &Uuid::new_v4().simple().to_string()[..6];
         let ep_id = opts.episode_id.map(str::to_string).unwrap_or_else(|| {
-            format!(
-                "ep-{local_date}-{author}-{}-{short_hex}",
-                slugify(title, 24)
-            )
+            // Never embed private episode title words inside episode IDs — even if later scrubbed
+            // and promoted to `visibility='group'`, the ID must never leak the original private title.
+            if vis == "private" {
+                format!("ep-{local_date}-{author}-private-{short_hex}")
+            } else {
+                format!(
+                    "ep-{local_date}-{author}-{}-{short_hex}",
+                    slugify(title, 24)
+                )
+            }
         });
         let tags: Vec<String> = opts
             .tags
@@ -3199,9 +3243,11 @@ impl ChronicleStore {
                     |r| r.get(0),
                 )
                 .optional()?;
-            if vis_opt.as_deref() == Some("private") {
+            // Uniform error for BOTH missing and private episodes prevents probing whether another
+            // lineage's private episode ID exists while still blocking private grounding on group facts.
+            if vis_opt.as_deref() != Some("group") {
                 return Err(anyhow!(
-                    "Cannot ground shared scope='group' fact on a visibility='private' episode (episode IDs contain title slugs visible to all lineages); reference a visibility='group' episode or use scope='{author}'"
+                    "source_episode_id for shared scope='group' fact must reference an existing visibility='group' episode (or use scope='{author}')"
                 ));
             }
         }
@@ -5234,17 +5280,20 @@ impl ChronicleStore {
         for mut e in other_eps {
             Self::redact_private_links_for_caller(&conn, &mut e, &caller)?;
             let mut v = e.to_value(Some(&caller));
-            // Fallback for pre-v1.4.4 discreet episodes that lacked dedicated `discreet_reason` column
+            // Fallback for pre-v1.4.4 discreet episodes that lacked dedicated `discreet_reason` column:
+            // derive the exact `amendment_history` ID of the `discreet: 0 -> 1` transition from the
+            // integrity ledger so later unrelated edits never overwrite a missing/empty veil reason.
             if e.discreet
                 && e.discreet_reason.is_none()
                 && let Some(obj) = v.as_object_mut()
+                && let Some(discreet_amend_id) =
+                    crate::integrity::episode_legacy_discreet_amend_id_from_ledger(&conn, &e.id)
             {
                 let reason: Option<String> = conn
                     .query_row(
                         "SELECT reason FROM amendment_history \
-                         WHERE item_type = 'episode' AND item_id = ?1 \
-                         ORDER BY id DESC LIMIT 1",
-                        params![e.id],
+                         WHERE id = ?1 AND item_type = 'episode' AND item_id = ?2",
+                        params![discreet_amend_id, e.id],
                         |r| r.get::<_, String>(0),
                     )
                     .optional()
@@ -5262,18 +5311,21 @@ impl ChronicleStore {
             .iter()
             .map(|e| e.to_value(Some(&caller)))
             .collect();
-        let era_vals: Vec<Value> = era_chapters
-            .iter()
-            .map(|c| c.to_value(Some(&caller)))
-            .collect();
-        let ch_vals: Vec<Value> = recent_chs
-            .iter()
-            .map(|c| c.to_value(Some(&caller)))
-            .collect();
-        let fact_vals: Vec<Value> = active_facts
-            .iter()
-            .map(|f| f.to_value(Some(&caller)))
-            .collect();
+        let mut era_vals: Vec<Value> = Vec::with_capacity(era_chapters.len());
+        for mut c in era_chapters {
+            Self::redact_chapter_private_links_for_caller(&conn, &mut c, &caller)?;
+            era_vals.push(c.to_value(Some(&caller)));
+        }
+        let mut ch_vals: Vec<Value> = Vec::with_capacity(recent_chs.len());
+        for mut c in recent_chs {
+            Self::redact_chapter_private_links_for_caller(&conn, &mut c, &caller)?;
+            ch_vals.push(c.to_value(Some(&caller)));
+        }
+        let mut fact_vals: Vec<Value> = Vec::with_capacity(active_facts.len());
+        for mut f in active_facts {
+            Self::redact_fact_private_source_for_caller(&conn, &mut f, &caller)?;
+            fact_vals.push(f.to_value(Some(&caller)));
+        }
 
         let reflection = Self::reflection_summary_conn(&conn, &caller, 15)?;
         // Lightweight indexed 24h cross-harness active sessions rollup (uses `idx_raw_occurred`)
@@ -5591,10 +5643,12 @@ impl ChronicleStore {
                         .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            chapters = rows
-                .into_iter()
-                .map(|c| c.to_value(Some(&caller)))
-                .collect();
+            let mut ch_vals = Vec::with_capacity(rows.len());
+            for mut c in rows {
+                Self::redact_chapter_private_links_for_caller(&conn, &mut c, &caller)?;
+                ch_vals.push(c.to_value(Some(&caller)));
+            }
+            chapters = ch_vals;
         }
 
         Ok(json!({
@@ -6690,7 +6744,10 @@ impl ChronicleStore {
                         },
                     )
                     .optional()?;
-                let Some(ch) = ch_opt else { return Ok(None) };
+                let Some(mut ch) = ch_opt else {
+                    return Ok(None);
+                };
+                Self::redact_chapter_private_links_for_caller(conn, &mut ch, caller)?;
                 let mut md = Map::new();
                 md.insert("author_agent".into(), json!(ch.author_agent));
                 md.insert("written_by".into(), json!(ch.written_by));
@@ -6720,12 +6777,13 @@ impl ChronicleStore {
                         Self::row_to_fact,
                     )
                     .optional()?;
-                let Some(f) = f_opt else { return Ok(None) };
+                let Some(mut f) = f_opt else { return Ok(None) };
                 if !f.scope.eq_ignore_ascii_case(GROUP_SCOPE)
                     && !f.scope.eq_ignore_ascii_case(caller)
                 {
                     return Ok(None);
                 }
+                Self::redact_fact_private_source_for_caller(conn, &mut f, caller)?;
                 let eff_author = if f.scope == GROUP_SCOPE {
                     GROUP_SCOPE
                 } else {
@@ -6935,20 +6993,27 @@ impl ChronicleStore {
                 let mut f_stmt = conn.prepare(
                     "SELECT * FROM facts WHERE source_episode_id = ?1 AND (scope = 'group' OR scope = ?2) ORDER BY recorded_at ASC",
                 )?;
-                let linked_facts: Vec<Value> = f_stmt
+                let raw_linked_facts: Vec<Fact> = f_stmt
                     .query_map(params![iid, caller], Self::row_to_fact)?
-                    .collect::<std::result::Result<Vec<_>, _>>()?
-                    .into_iter()
-                    .map(|f| f.to_value(Some(&caller)))
-                    .collect();
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                let mut linked_facts: Vec<Value> = Vec::with_capacity(raw_linked_facts.len());
+                for mut f in raw_linked_facts {
+                    Self::redact_fact_private_source_for_caller(&conn, &mut f, &caller)?;
+                    linked_facts.push(f.to_value(Some(&caller)));
+                }
                 let mut amend_hist = Self::load_amendment_history(&conn, "episode", iid)?;
                 let mut pre_promotion_history_redacted = false;
-                if ep.author_agent != caller
-                    && let Some(promo_id) = ep.promoted_from_private_amend_id
-                {
-                    let before = amend_hist.len();
-                    amend_hist.retain(|h| h["id"].as_i64().unwrap_or(0) > promo_id);
-                    pre_promotion_history_redacted = amend_hist.len() < before;
+                if ep.author_agent != caller {
+                    // Use explicit v1.4.4+ cutoff when recorded, OR derive the exact `amendment_history`
+                    // ID of a pre-v1.4.4 `private -> group` transition from `integrity_ledger`.
+                    let promo_cutoff = ep.promoted_from_private_amend_id.or_else(|| {
+                        crate::integrity::episode_promotion_amend_id_from_ledger(&conn, &ep.id)
+                    });
+                    if let Some(promo_id) = promo_cutoff {
+                        let before = amend_hist.len();
+                        amend_hist.retain(|h| h["id"].as_i64().unwrap_or(0) > promo_id);
+                        pre_promotion_history_redacted = amend_hist.len() < before;
+                    }
                 }
                 let (cb, eff, lt, lf) =
                     Self::hydrate_causal_graph(&conn, "episode", &ep.id, &caller)?;
@@ -7019,25 +7084,30 @@ impl ChronicleStore {
                 let resolved_iid =
                     Self::resolve_item_id_conn(&conn, "chapters", raw_iid, Some(&caller))?;
                 let iid = resolved_iid.as_str();
-                let ch: Chapter = conn
+                let mut ch: Chapter = conn
                     .query_row("SELECT * FROM chapters WHERE id = ?1", params![iid], |r| {
                         Self::row_to_chapter(r, Some(&conn))
                             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
                     })
                     .optional()?
                     .ok_or_else(|| anyhow!("Chapter not found: {iid}"))?;
+                Self::redact_chapter_private_links_for_caller(&conn, &mut ch, &caller)?;
                 let episodes: Vec<Value> = if include_source_episodes {
                     let mut stmt = conn.prepare(
                         "SELECT e.* FROM episodes e JOIN chapter_episodes ce ON ce.episode_id = e.id WHERE ce.chapter_id = ?1 AND (e.visibility = 'group' OR e.author_agent = ?2) ORDER BY e.occurred_at ASC",
                     )?;
-                    stmt.query_map(params![iid, caller], |r| {
-                        Self::row_to_episode(r, Some(&conn))
-                            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
-                    })?
-                    .collect::<std::result::Result<Vec<_>, _>>()?
-                    .into_iter()
-                    .map(|e| e.to_value(Some(&caller)))
-                    .collect()
+                    let raw_eps = stmt
+                        .query_map(params![iid, caller], |r| {
+                            Self::row_to_episode(r, Some(&conn))
+                                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
+                        })?
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    let mut ep_vals = Vec::with_capacity(raw_eps.len());
+                    for mut e in raw_eps {
+                        Self::redact_private_links_for_caller(&conn, &mut e, &caller)?;
+                        ep_vals.push(e.to_value(Some(&caller)));
+                    }
+                    ep_vals
                 } else {
                     let mut stmt = conn.prepare(
                         "SELECT e.id, e.author_agent, e.visibility, e.local_date, e.occurred_at, e.title, e.significance, e.mood, e.pinned FROM episodes e JOIN chapter_episodes ce ON ce.episode_id = e.id WHERE ce.chapter_id = ?1 AND (e.visibility = 'group' OR e.author_agent = ?2) ORDER BY e.occurred_at ASC",
@@ -7101,7 +7171,7 @@ impl ChronicleStore {
                 let resolved_iid =
                     Self::resolve_item_id_conn(&conn, "facts", raw_iid, Some(&caller))?;
                 let iid = resolved_iid.as_str();
-                let f: Fact = conn
+                let mut f: Fact = conn
                     .query_row(
                         "SELECT * FROM facts WHERE id = ?1",
                         params![iid],
@@ -7114,24 +7184,32 @@ impl ChronicleStore {
                 {
                     return Err(anyhow!("Fact not found: {raw_iid}"));
                 }
+                Self::redact_fact_private_source_for_caller(&conn, &mut f, &caller)?;
                 let mut old_stmt = conn.prepare(
                     "SELECT * FROM facts WHERE superseded_by = ?1 ORDER BY valid_from ASC",
                 )?;
-                let older: Vec<Value> = old_stmt
+                let raw_older = old_stmt
                     .query_map(params![iid], Self::row_to_fact)?
-                    .collect::<std::result::Result<Vec<_>, _>>()?
-                    .into_iter()
-                    .map(|x| x.to_value(Some(&caller)))
-                    .collect();
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                let mut older: Vec<Value> = Vec::with_capacity(raw_older.len());
+                for mut x in raw_older {
+                    Self::redact_fact_private_source_for_caller(&conn, &mut x, &caller)?;
+                    older.push(x.to_value(Some(&caller)));
+                }
                 let newer = match &f.superseded_by {
-                    Some(nid) => conn
-                        .query_row(
-                            "SELECT * FROM facts WHERE id = ?1",
-                            params![nid],
-                            Self::row_to_fact,
-                        )
-                        .optional()?
-                        .map(|x| x.to_value(Some(&caller))),
+                    Some(nid) => {
+                        let mut n_opt = conn
+                            .query_row(
+                                "SELECT * FROM facts WHERE id = ?1",
+                                params![nid],
+                                Self::row_to_fact,
+                            )
+                            .optional()?;
+                        if let Some(ref mut x) = n_opt {
+                            Self::redact_fact_private_source_for_caller(&conn, x, &caller)?;
+                        }
+                        n_opt.map(|x| x.to_value(Some(&caller)))
+                    }
                     None => None,
                 };
                 let eff_author = if f.scope == GROUP_SCOPE {
@@ -7358,10 +7436,11 @@ impl ChronicleStore {
                         }));
                     }
                     let user_facts = Self::list_user_facts_conn(&conn, &self.config.user_aliases)?;
-                    let fact_vals: Vec<Value> = user_facts
-                        .iter()
-                        .map(|f| f.to_value(Some(&caller)))
-                        .collect();
+                    let mut fact_vals: Vec<Value> = Vec::with_capacity(user_facts.len());
+                    for mut f in user_facts {
+                        Self::redact_fact_private_source_for_caller(&conn, &mut f, &caller)?;
+                        fact_vals.push(f.to_value(Some(&caller)));
+                    }
                     let int_status = if all_verified {
                         "verified".to_string()
                     } else {
@@ -7608,7 +7687,7 @@ impl ChronicleStore {
         assert_not_reserved_lineage(&caller, "agent_id")?;
         let now = now_utc_iso();
 
-        let (ep, amend_cnt) = {
+        let (ep, ep_for_caller, amend_cnt) = {
             let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
             let tx = conn.transaction()?;
             let resolved_id = Self::resolve_item_id_conn(&tx, "episodes", item_id, Some(&caller))?;
@@ -7705,7 +7784,9 @@ impl ChronicleStore {
                 self.integrity_key(),
                 crate::integrity::AnchorReset::None,
             );
-            (ep, cnt)
+            let mut ep_for_caller = ep.clone();
+            Self::redact_private_links_for_caller(&conn, &mut ep_for_caller, &caller)?;
+            (ep, ep_for_caller, cnt)
         };
         self.write_episode_markdown(&ep)?;
         Ok(json!({
@@ -7713,7 +7794,7 @@ impl ChronicleStore {
             "challenged": true,
             "item_type": "episode",
             "amendment_count": amend_cnt,
-            "item": ep.to_value(Some(&caller)),
+            "item": ep_for_caller.to_value(Some(&caller)),
         }))
     }
 

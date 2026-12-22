@@ -1007,51 +1007,77 @@ pub fn call_tool(
                 })
         }
         "kiroku_amend" | "chronicle_amend" => {
+            let opt_bool_strict = |key: &str| -> anyhow::Result<Option<bool>> {
+                match args.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::Bool(b)) => Ok(Some(*b)),
+                    Some(_) => Err(anyhow::anyhow!("{key} must be a boolean (true or false)")),
+                }
+            };
+            let opt_str_strict = |key: &str| -> anyhow::Result<Option<&str>> {
+                match args.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::String(s)) => Ok(Some(s.as_str())),
+                    Some(_) => Err(anyhow::anyhow!("{key} must be a string")),
+                }
+            };
             let item_type = str_opt(args, "item_type").unwrap_or("");
             let item_id = str_opt(args, "item_id").unwrap_or("");
             let ag = str_opt(args, "agent_id").unwrap_or(default_ag);
-            let visibility = str_present(args, "visibility");
-            let discreet = args.get("discreet").and_then(Value::as_bool);
-            let challenge_discreet = str_present(args, "challenge_discreet");
-            let opts = AmendOpts {
-                title: str_present(args, "title"),
-                body: str_present(args, "body"),
-                tags: vec_str_opt(args, "tags"),
-                pinned: args.get("pinned").and_then(Value::as_bool),
-                caused_by: vec_str_opt(args, "caused_by"),
-                linked_to: vec_str_opt(args, "linked_to"),
-                archive: args.get("archive").and_then(Value::as_bool),
-                reason: str_opt(args, "reason").unwrap_or(""),
-                caller_agent: Some(ag),
-                embed: true,
-            };
-            if let Some(ch_reason) = challenge_discreet {
-                if item_type.trim().to_ascii_lowercase() != "episode" {
-                    Err(anyhow::anyhow!(
-                        "challenge_discreet only applies to episodes"
-                    ))
-                } else if opts.title.is_some()
-                    || opts.body.is_some()
-                    || opts.tags.is_some()
-                    || opts.pinned.is_some()
-                    || opts.caused_by.is_some()
-                    || opts.linked_to.is_some()
-                    || opts.archive.is_some()
-                    || visibility.is_some()
-                    || discreet.is_some()
-                {
-                    Err(anyhow::anyhow!(
-                        "challenge_discreet cannot be combined with author-only field edits"
-                    ))
-                } else {
-                    store
-                        .challenge_episode_discreet(item_id, ch_reason, Some(ag))
-                        .map(|v| serde_json::to_string(&v).unwrap_or_default())
+            match (
+                opt_str_strict("visibility"),
+                opt_bool_strict("discreet"),
+                opt_str_strict("challenge_discreet"),
+                opt_bool_strict("pinned"),
+                opt_bool_strict("archive"),
+            ) {
+                (Ok(visibility), Ok(discreet), Ok(challenge_discreet), Ok(pinned), Ok(archive)) => {
+                    let opts = AmendOpts {
+                        title: str_present(args, "title"),
+                        body: str_present(args, "body"),
+                        tags: vec_str_opt(args, "tags"),
+                        pinned,
+                        caused_by: vec_str_opt(args, "caused_by"),
+                        linked_to: vec_str_opt(args, "linked_to"),
+                        archive,
+                        reason: str_opt(args, "reason").unwrap_or(""),
+                        caller_agent: Some(ag),
+                        embed: true,
+                    };
+                    if let Some(ch_reason) = challenge_discreet {
+                        if item_type.trim().to_ascii_lowercase() != "episode" {
+                            Err(anyhow::anyhow!(
+                                "challenge_discreet only applies to episodes"
+                            ))
+                        } else if opts.title.is_some()
+                            || opts.body.is_some()
+                            || opts.tags.is_some()
+                            || opts.pinned.is_some()
+                            || opts.caused_by.is_some()
+                            || opts.linked_to.is_some()
+                            || opts.archive.is_some()
+                            || visibility.is_some()
+                            || discreet.is_some()
+                        {
+                            Err(anyhow::anyhow!(
+                                "challenge_discreet cannot be combined with author-only field edits"
+                            ))
+                        } else {
+                            store
+                                .challenge_episode_discreet(item_id, ch_reason, Some(ag))
+                                .map(|v| serde_json::to_string(&v).unwrap_or_default())
+                        }
+                    } else {
+                        store
+                            .amend_item_with_privacy(item_type, item_id, opts, visibility, discreet)
+                            .map(|v| serde_json::to_string(&v).unwrap_or_default())
+                    }
                 }
-            } else {
-                store
-                    .amend_item_with_privacy(item_type, item_id, opts, visibility, discreet)
-                    .map(|v| serde_json::to_string(&v).unwrap_or_default())
+                (Err(e), _, _, _, _)
+                | (_, Err(e), _, _, _)
+                | (_, _, Err(e), _, _)
+                | (_, _, _, Err(e), _)
+                | (_, _, _, _, Err(e)) => Err(e),
             }
         }
         "kiroku_agents" | "chronicle_agents" => {

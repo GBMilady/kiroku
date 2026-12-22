@@ -834,29 +834,85 @@ fn main() -> Result<()> {
             } => {
                 use std::io::{IsTerminal, Read};
                 use std::sync::mpsc;
-                use std::time::Duration;
-                // Bound non-TTY stdin reading to 250 ms so an unclosed pipe from a parent harness
-                // can never hang `hook post-compact` indefinitely.
-                let stdin_json = if !std::io::stdin().is_terminal() {
-                    let (tx, rx) = mpsc::sync_channel::<String>(1);
+                use std::time::{Duration, Instant};
+                // Incrementally read non-TTY stdin up to 64 KiB within 250 ms:
+                // - Stops immediately once a complete JSON object arrives (even if the pipe stays open!).
+                // - If the 250 ms deadline expires without complete JSON, passes `stdin_timed_out = true`
+                //   so `run_post_compact_hook` emits a safe re-boot directive instead of guessing a lineage.
+                let (stdin_json, stdin_timed_out) = if !std::io::stdin().is_terminal() {
+                    let (tx, rx) = mpsc::channel::<Vec<u8>>();
                     std::thread::spawn(move || {
-                        let mut buf = String::new();
-                        let _ = std::io::stdin().take(65_536).read_to_string(&mut buf);
-                        let _ = tx.send(buf);
+                        let mut stdin = std::io::stdin().lock();
+                        let mut chunk = [0u8; 4096];
+                        let mut total = 0usize;
+                        while total < 65_536 {
+                            match stdin.read(&mut chunk) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    let take = n.min(65_536 - total);
+                                    total += take;
+                                    if tx.send(chunk[..take].to_vec()).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                     });
-                    rx.recv_timeout(Duration::from_millis(250))
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
+                    let deadline = Instant::now() + Duration::from_millis(250);
+                    let mut acc: Vec<u8> = Vec::new();
+                    let mut timed_out = false;
+                    loop {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            timed_out = true;
+                            break;
+                        }
+                        match rx.recv_timeout(rem) {
+                            Ok(bytes) => {
+                                acc.extend_from_slice(&bytes);
+                                // Complete JSON value already arrived — return immediately even if EOF never comes!
+                                if let Ok(s) = std::str::from_utf8(&acc) {
+                                    let trimmed = s.trim();
+                                    if !trimmed.is_empty()
+                                        && serde_json::from_str::<serde_json::Value>(trimmed)
+                                            .is_ok()
+                                    {
+                                        break;
+                                    }
+                                }
+                                if acc.len() >= 65_536 {
+                                    break;
+                                }
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                timed_out = true;
+                                break;
+                            }
+                        }
+                    }
+                    let parsed_text = String::from_utf8(acc).ok().filter(|s| !s.trim().is_empty());
+                    let has_valid_json = parsed_text.as_deref().is_some_and(|s| {
+                        serde_json::from_str::<serde_json::Value>(s.trim()).is_ok()
+                    });
+                    if has_valid_json {
+                        (parsed_text, false)
+                    } else if timed_out {
+                        (None, true)
+                    } else {
+                        (parsed_text, false)
+                    }
                 } else {
-                    None
+                    (None, false)
                 };
-                let out = kiroku::setup::run_post_compact_hook(
+                let out = kiroku::setup::run_post_compact_hook_with_stdin_state(
                     &cfg,
                     &harness,
                     agent_id.as_deref().or(cli.agent.as_deref()),
                     budget,
                     &format,
                     stdin_json.as_deref(),
+                    stdin_timed_out,
                 )?;
                 println!("{out}");
             }
