@@ -121,7 +121,24 @@ fn spawn_background_workers(
                 if shutdown.load(Ordering::SeqCst) {
                     break;
                 }
-                if run_watcher_tick(&st_watch, &cfg_watch) > 0 {
+                let mut changed = run_watcher_tick(&st_watch, &cfg_watch) > 0;
+                // Self-healing bounded catch-up across all 4 scopes (episodes, chapters, facts, raw_index):
+                // non-blocking under `.embed_missing.lock` (Duration::ZERO) & capped at 32 items/scope/tick
+                // so stale/model-switched items catch up automatically without fighting manual `embed-missing`.
+                if cfg_watch.watcher.embed_new_turns
+                    && !shutdown.load(Ordering::SeqCst)
+                    && let Ok(rep) = st_watch.embed_missing_report_bounded(
+                        &["episodes", "chapters", "facts", "raw_index"],
+                        8,
+                        false,
+                        Some(32),
+                        Duration::ZERO,
+                    )
+                    && rep.embedded > 0
+                {
+                    changed = true;
+                }
+                if changed {
                     bump_chronicle_rev();
                 }
             }

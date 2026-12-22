@@ -6610,13 +6610,10 @@
             : ident && (ident.avatar_source === 'hermes_profile' || ident.avatar_source === 'hermes_default')
               ? 'Hermes profile avatar'
               : 'Auto-detected brand icon';
-        const subText = entry.avatar
-          ? entry.avatar.split(/[\\/]/).pop()
-          : 'PNG / JPG / WebP · click or drop image to crop 1:1';
-        pMeta.append(
-          el('span', 'avatar-picker-status', sourceLabel),
-          el('span', 'avatar-picker-sub', subText)
-        );
+        pMeta.append(el('span', 'avatar-picker-status', sourceLabel));
+        if (entry.avatar) {
+          pMeta.append(el('span', 'avatar-picker-sub', entry.avatar.split(/[\\/]/).pop()));
+        }
         pLeft.appendChild(pMeta);
         const pActs = el('div', 'avatar-picker-actions');
         const btnPick = el('button', 'mini-btn accent', hasSavedCustom ? 'CHANGE IMAGE' : 'CHOOSE IMAGE');
@@ -6815,7 +6812,7 @@
       gUpd.appendChild(makeRow('Check Interval (`updates.check_interval_hours`)', 'Minimum hours between remote release checks.', makeStepper(d.updates_check_interval_hours, { min: 1, max: 168, step: 1, unit: 'h' }, (v) => { d.updates_check_interval_hours = v; })));
       gUpd.appendChild(makeRow('Auto-Sync Harness Skills & Plugins (`updates.auto_sync_harnesses`)', 'Refreshes stock SKILL.md, Hermes MemoryProvider, and fenced protocol blocks on daemon start.', makeToggle(d.updates_auto_sync_harnesses, (v) => { d.updates_auto_sync_harnesses = v; })));
 
-      host.append(g1, renderLineageRegistry(d), renderWorkspaceRouting(d), gUpd);
+      host.append(g1, renderKeybindsGroup(), renderLineageRegistry(d), renderWorkspaceRouting(d), gUpd);
     } else if (state.settingsSection === 'paths') {
       const gHermes = el('div', 'cfg-group');
       gHermes.appendChild(makeGroupTitle('HERMES AGENT INGESTION (`[paths]`)'));
@@ -7519,39 +7516,732 @@
 
   const isDebugToolsEnabled = () => Boolean(state.buildInfo && state.buildInfo.debug_tools);
 
-  // ---- ⌘K COMMAND PALETTE ----
+  // ---- CUSTOMIZABLE KEYBINDS ENGINE (PERSISTED IN LOCALSTORAGE) ----
+  const IS_MAC = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '');
+  const KEYBINDS_STORAGE_KEY = 'kiroku.keybinds.v1';
+  const KEYBIND_DEFS = [
+    { id: 'cmdk', label: 'Command Palette', desc: 'Open semantic command & settings palette', def: 'Mod+k', global: true },
+    { id: 'spotlight', label: 'Search All Memory', desc: 'Open Spotlight search across all memory tiers', def: '/', global: false },
+    { id: 'spotlight_mod', label: 'Search All Memory (Chord)', desc: 'Modifier shortcut for Spotlight search', def: 'Mod+f', global: true },
+    { id: 'view_chronicle', label: 'View: 01 Chronicle', desc: 'Switch to Chronicle feed & reader', def: '1', global: false },
+    { id: 'view_graph', label: 'View: 02 Causal Graph', desc: 'Switch to 2D/3D Causal Graph', def: '2', global: false },
+    { id: 'view_memory', label: 'View: 03 Memory & Facts', desc: 'Switch to Core Memory & Facts Ledger', def: '3', global: false },
+    { id: 'view_dreaming', label: 'View: 04 Dreaming', desc: 'Switch to Sleep, Permissions & Rigor', def: '4', global: false },
+    { id: 'view_ops', label: 'View: 05 Ops & MCP', desc: 'Switch to Seal Heads & Harness Wiring', def: '5', global: false },
+    { id: 'view_settings', label: 'View: 06 Settings', desc: 'Switch to Settings & TOML Diff', def: '6', global: false },
+    { id: 'open_graph', label: 'Open Episode in Graph', desc: 'Jump from selected Chronicle item into Graph', def: 'g', global: false },
+    { id: 'feed_next', label: 'Next Feed Item', desc: 'Select next episode, chapter, or raw turn', def: 'j', global: false },
+    { id: 'feed_prev', label: 'Previous Feed Item', desc: 'Select previous episode, chapter, or raw turn', def: 'k', global: false },
+    { id: 'toggle_theme', label: 'Toggle Dark / Light Theme', desc: 'Optional chord to flip Gunmetal / Paper theme', def: '', global: true },
+    { id: 'refresh', label: 'Refresh Snapshot', desc: 'Optional chord to reload DB & daemon telemetry', def: '', global: true },
+  ];
+
+  let keybindOverrides = {};
+  let recordingKeybindId = null;
+
+  function loadKeybinds() {
+    keybindOverrides = {};
+    try {
+      const raw = localStorage.getItem(KEYBINDS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          KEYBIND_DEFS.forEach((def) => {
+            if (typeof parsed[def.id] === 'string') keybindOverrides[def.id] = parsed[def.id];
+          });
+        }
+      }
+    } catch (_) { /* ignore */ }
+  }
+
+  function persistKeybinds() {
+    try {
+      if (Object.keys(keybindOverrides).length) {
+        localStorage.setItem(KEYBINDS_STORAGE_KEY, JSON.stringify(keybindOverrides));
+      } else {
+        localStorage.removeItem(KEYBINDS_STORAGE_KEY);
+      }
+    } catch (_) { /* ignore */ }
+  }
+
+  function getKeybind(id) {
+    if (Object.prototype.hasOwnProperty.call(keybindOverrides, id)) return keybindOverrides[id];
+    const def = KEYBIND_DEFS.find((d) => d.id === id);
+    return def ? def.def : '';
+  }
+
+  function normalizeEventCombo(e) {
+    const k = e.key;
+    if (!k || ['Meta', 'Control', 'Alt', 'Shift', 'CapsLock', 'Dead', 'Unidentified'].includes(k)) return null;
+    const parts = [];
+    if (e.metaKey || e.ctrlKey) parts.push('Mod');
+    if (e.altKey) parts.push('Alt');
+    const lower = k.length === 1 ? k.toLowerCase() : k;
+    // Include Shift only when paired with another modifier or a non-printable/letter key
+    if (e.shiftKey && (parts.length > 0 || (k.length === 1 && /[a-z]/i.test(k)) || k.length > 1)) {
+      parts.push('Shift');
+    }
+    parts.push(lower === ' ' ? 'Space' : lower);
+    return parts.join('+');
+  }
+
+  function formatKeybind(combo) {
+    if (!combo) return '—';
+    const parts = combo.split('+');
+    const key = parts.pop();
+    const mods = parts.map((m) => {
+      if (m === 'Mod') return IS_MAC ? '⌘' : 'Ctrl';
+      if (m === 'Alt') return IS_MAC ? '⌥' : 'Alt';
+      if (m === 'Shift') return IS_MAC ? '⇧' : 'Shift';
+      return m;
+    });
+    const prettyKey = key === 'Space' ? 'Space' : key.length === 1 ? key.toUpperCase() : key;
+    return IS_MAC ? `${mods.join('')}${prettyKey}` : [...mods, prettyKey].join('+');
+  }
+
+  function matchesKeybind(e, id) {
+    const target = getKeybind(id);
+    if (!target) return false;
+    return normalizeEventCombo(e) === target;
+  }
+
+  function syncKeybindHints() {
+    const cmdkLabel = formatKeybind(getKeybind('cmdk'));
+    const spotLabel = formatKeybind(getKeybind('spotlight'));
+    const btnCmdk = $('btn-cmdk');
+    if (btnCmdk) {
+      btnCmdk.title = getKeybind('cmdk') ? `Command Palette (${cmdkLabel})` : 'Command Palette';
+      btnCmdk.setAttribute('aria-label', btnCmdk.title);
+    }
+    const kbdCmdk = $('cmdk-trigger-kbd');
+    if (kbdCmdk) {
+      kbdCmdk.textContent = cmdkLabel;
+      kbdCmdk.classList.toggle('hidden', !getKeybind('cmdk'));
+    }
+    const kbdSpot = $('search-kbd-hint');
+    if (kbdSpot) {
+      kbdSpot.textContent = spotLabel;
+      kbdSpot.classList.toggle('hidden', !getKeybind('spotlight'));
+    }
+  }
+
+  function setKeybind(id, combo) {
+    const def = KEYBIND_DEFS.find((d) => d.id === id);
+    if (!def) return;
+    let conflictLabel = null;
+    if (combo) {
+      KEYBIND_DEFS.forEach((other) => {
+        if (other.id !== id && getKeybind(other.id) === combo) {
+          keybindOverrides[other.id] = '';
+          conflictLabel = other.label;
+        }
+      });
+    }
+    if (combo === def.def) delete keybindOverrides[id];
+    else keybindOverrides[id] = combo;
+    persistKeybinds();
+    syncKeybindHints();
+    if (state.view === 'settings' && state.settingsSection === 'general') renderSettingsPanel();
+    if (conflictLabel) {
+      showToast(`Bound "${def.label}" to ${formatKeybind(combo)} (unbound conflicting "${conflictLabel}")`);
+    } else if (combo) {
+      showToast(`Bound "${def.label}" to ${formatKeybind(combo)}`);
+    } else {
+      showToast(`Unbound "${def.label}"`);
+    }
+  }
+
+  function renderKeybindsGroup() {
+    const box = el('div', 'cfg-group');
+    const head = makeGroupTitle('KEYBOARD SHORTCUTS (LOCAL UI)');
+    head.classList.add('with-action');
+    const hasCustom = Object.keys(keybindOverrides).length > 0;
+    const btnResetAll = el('button', 'mini-btn', 'RESET ALL');
+    btnResetAll.type = 'button';
+    btnResetAll.disabled = !hasCustom;
+    btnResetAll.addEventListener('click', () => {
+      recordingKeybindId = null;
+      keybindOverrides = {};
+      persistKeybinds();
+      syncKeybindHints();
+      renderSettingsPanel();
+      showToast('Restored all keyboard shortcuts to defaults');
+    });
+    head.appendChild(btnResetAll);
+    box.appendChild(head);
+
+    KEYBIND_DEFS.forEach((def) => {
+      const cur = getKeybind(def.id);
+      const isRec = recordingKeybindId === def.id;
+      const isCustom = cur !== def.def;
+      const ctrl = el('div', 'keybind-ctrl');
+      const cap = el(
+        'button',
+        'keybind-cap' + (isRec ? ' recording' : '') + (!cur && !isRec ? ' unbound' : ''),
+        isRec ? 'PRESS KEYS…' : (cur ? formatKeybind(cur) : 'UNBOUND')
+      );
+      cap.type = 'button';
+      cap.title = isRec ? 'Press new key combo (Backspace unbinds, Esc cancels)' : 'Click to rebind';
+      cap.addEventListener('click', () => {
+        recordingKeybindId = isRec ? null : def.id;
+        renderSettingsPanel();
+      });
+      ctrl.appendChild(cap);
+      if (isCustom && !isRec) {
+        const btnRst = el('button', 'mini-btn', 'RESET');
+        btnRst.type = 'button';
+        btnRst.addEventListener('click', () => setKeybind(def.id, def.def));
+        ctrl.appendChild(btnRst);
+      }
+      box.appendChild(makeRow(def.label, def.desc, ctrl));
+    });
+    return box;
+  }
+
+  // ---- ⌘K SEMANTIC COMMAND PALETTE (iOS-STYLE DEEP SETTINGS, DIALS & ACTIONS) ----
+  function flashBeacon(elTarget) {
+    if (!elTarget) return;
+    elTarget.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    elTarget.classList.remove('setting-beacon');
+    void elTarget.offsetWidth;
+    elTarget.classList.add('setting-beacon');
+    setTimeout(() => elTarget.classList.remove('setting-beacon'), 1500);
+  }
+
+  function jumpToSetting(section, matchNeedle) {
+    switchView('settings');
+    state.settingsSection = section;
+    document.querySelectorAll('.set-nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.sec === section));
+    renderSettingsPanel();
+    if (!matchNeedle) return;
+    const needle = String(matchNeedle).toLowerCase();
+    requestAnimationFrame(() => {
+      const host = $('settings-main');
+      if (!host) return;
+      const candidates = host.querySelectorAll('.cfg-row, .lineage-reg-card, .cfg-group, .model-card');
+      let hit = null;
+      for (const node of candidates) {
+        if ((node.textContent || '').toLowerCase().includes(needle)) {
+          hit = node;
+          break;
+        }
+      }
+      if (hit) flashBeacon(hit);
+    });
+  }
+
+  function jumpToDreaming(matchNeedle) {
+    switchView('dreaming');
+    if (!matchNeedle) return;
+    const needle = String(matchNeedle).toLowerCase();
+    requestAnimationFrame(() => {
+      const view = $('view-dreaming');
+      if (!view) return;
+      const candidates = view.querySelectorAll('.cfg-row, .dream-agent-card, .cfg-group, .rigor-status-banner');
+      for (const node of candidates) {
+        if ((node.textContent || '').toLowerCase().includes(needle)) {
+          flashBeacon(node);
+          break;
+        }
+      }
+    });
+  }
+
+  function jumpToHarness(slug) {
+    switchView('ops');
+    state.selectedHarnessSlug = slug;
+    syncWizardBudgetFromContext();
+    renderHarnessWizard();
+    requestAnimationFrame(() => {
+      const active = document.querySelector('#harness-grid .harness-card.active');
+      if (active) flashBeacon(active);
+    });
+  }
+
+  function parseByteToken(raw) {
+    const m = String(raw || '').trim().toLowerCase().match(/^(\d+(?:\.\d+)?)\s*(k|kb|kib|b)?$/);
+    if (!m) return null;
+    const n = Number(m[1]);
+    if (!Number.isFinite(n)) return null;
+    const mult = (m[2] && m[2].startsWith('k')) ? 1024 : 1;
+    const bytes = Math.round(n * mult);
+    if (bytes < 2048 || bytes > 49152) return null;
+    return bytes;
+  }
+
+  function dynamicCommandsFor(rawQuery) {
+    const q = rawQuery.trim();
+    if (!q) return [];
+    const low = q.toLowerCase();
+    const out = [];
+    const d = state.configDraft;
+
+    // Direct budget setter: "budget 16k", "brief 32768", "16k", "8192"
+    const budgetMatch = low.match(/^(?:(?:boot|brief|budget)\s+)*(\d+(?:\.\d+)?\s*(?:k|kb|kib|b)?)$/);
+    if (budgetMatch) {
+      const bytes = parseByteToken(budgetMatch[1]);
+      if (bytes) {
+        if (d) {
+          out.push({
+            group: 'DIRECT DIAL',
+            label: `Stage Boot Brief Budget → ${fmtNum(bytes)} B (${Math.round(bytes / 1024)} KiB)`,
+            sub: 'Settings › General & Lineages · boot.brief_budget_bytes',
+            val: `${bytes} B`,
+            valTone: 'accent',
+            hint: 'STAGE',
+            priority: 180,
+            run: () => {
+              d.boot_brief_budget_bytes = bytes;
+              renderSettingsDiff();
+              jumpToSetting('general', 'boot.brief_budget_bytes');
+              showToast(`Staged boot.brief_budget_bytes = ${bytes} B (click SAVE & RELOAD)`);
+            },
+          });
+        }
+        out.push({
+          group: 'DIRECT DIAL',
+          label: `Set MCP Wiring Brief Budget → ${fmtNum(bytes)} B`,
+          sub: `Ops & MCP › ${(selectedHarness() && selectedHarness().name) || 'Selected Harness'} · KIROKU_BRIEF_BUDGET`,
+          val: `${bytes} B`,
+          valTone: 'accent',
+          hint: 'OPS',
+          priority: 170,
+          run: () => {
+            switchView('ops');
+            state.wizardBudget = bytes;
+            renderWizardBudgetStepper();
+            updateWizardPreview();
+          },
+        });
+      }
+    }
+
+    // Direct Research Rigor mode: "rigor off|advisory|strict"
+    const rigorMatch = low.match(/^(?:rigor|epistemic)\s+(off|advisory|strict)$/);
+    if (rigorMatch && d) {
+      const mode = rigorMatch[1];
+      out.push({
+        group: 'DIRECT DIAL',
+        label: `Stage Research Rigor Mode → ${mode.toUpperCase()}`,
+        sub: 'Dreaming › Research Rigor · rigor.mode',
+        val: mode.toUpperCase(),
+        valTone: mode === 'off' ? '' : 'accent',
+        hint: 'STAGE',
+        priority: 180,
+        run: () => {
+          d.rigor_mode = mode;
+          renderSettingsDiff();
+          jumpToDreaming('rigor.mode');
+          showToast(`Staged rigor.mode = "${mode}" (click SAVE & RELOAD)`);
+        },
+      });
+    }
+
+    // Direct Theme shortcuts: "light", "dark", "paper", "gunmetal"
+    if (/^(?:theme\s+)?(light|paper)$/.test(low) && state.theme !== 'light') {
+      out.push({
+        group: 'DIRECT DIAL',
+        label: 'Switch Theme → Archival Paper Light',
+        sub: 'Appearance · Light Mode',
+        val: 'LIGHT',
+        valTone: 'accent',
+        hint: 'THEME',
+        priority: 175,
+        run: () => applyTheme('light'),
+      });
+    } else if (/^(?:theme\s+)?(dark|gunmetal)$/.test(low) && state.theme !== 'dark') {
+      out.push({
+        group: 'DIRECT DIAL',
+        label: 'Switch Theme → Gunmetal Dark',
+        sub: 'Appearance · Dark Mode',
+        val: 'DARK',
+        valTone: 'accent',
+        hint: 'THEME',
+        priority: 175,
+        run: () => applyTheme('dark'),
+      });
+    }
+
+    // Direct Timezone lookup: "tz utc", "timezone tokyo", "tz new_york"
+    const tzMatch = low.match(/^(?:tz|timezone)\s+(.+)$/);
+    if (tzMatch && d) {
+      const needle = tzMatch[1].trim().replace(/\s+/g, '_');
+      const zones = timezoneOptions(d.timezone).filter((z) => z.value.toLowerCase().includes(needle)).slice(0, 4);
+      zones.forEach((z, idx) => {
+        out.push({
+          group: 'DIRECT DIAL',
+          label: `Stage Timezone → ${z.value}`,
+          sub: 'Settings › General & Lineages · defaults.timezone',
+          val: z.sub || 'IANA',
+          valTone: 'accent',
+          hint: 'STAGE',
+          priority: 170 - idx,
+          run: () => {
+            d.timezone = z.value;
+            renderSettingsDiff();
+            jumpToSetting('general', 'defaults.timezone');
+            showToast(`Staged defaults.timezone = ${z.value}`);
+          },
+        });
+      });
+    }
+
+    // Direct Avatar picker: "avatar neon", "pfp opus", "crop leona"
+    const avMatch = low.match(/^(?:avatar|pfp|icon|crop|photo)\s+([a-z0-9_-]+)$/);
+    if (avMatch) {
+      const needle = avMatch[1];
+      const lineages = ((state.overview && state.overview.lineages) || []).map((l) => l.agent_id);
+      const hit = lineages.find((id) => id.toLowerCase().includes(needle));
+      if (hit) {
+        out.push({
+          group: 'DIRECT DIAL',
+          label: `Choose & Crop Avatar → ${hit.toUpperCase()}`,
+          sub: 'Settings › General & Lineages › 1:1 Square Editor',
+          val: '256×256',
+          valTone: 'accent',
+          hint: 'AVATAR',
+          priority: 178,
+          run: () => {
+            jumpToSetting('general', hit);
+            openAvatarPicker(hit);
+          },
+        });
+      }
+    }
+
+    // Direct Graph 2D/3D jump
+    if (low === '2d' || low === 'graph 2d') {
+      out.push({
+        group: 'DIRECT DIAL',
+        label: 'Causal Graph → 2D Layered Focus',
+        sub: '02 Graph · Dimension Mode',
+        val: '2D',
+        valTone: 'accent',
+        hint: 'GRAPH',
+        priority: 170,
+        run: () => { switchView('graph'); state._setGraphDim(false); },
+      });
+    } else if (low === '3d' || low === 'graph 3d') {
+      out.push({
+        group: 'DIRECT DIAL',
+        label: 'Causal Graph → 3D Orbital Nebula',
+        sub: '02 Graph · Dimension Mode',
+        val: '3D',
+        valTone: 'accent',
+        hint: 'GRAPH',
+        priority: 170,
+        run: () => { switchView('graph'); state._setGraphDim(true); },
+      });
+    }
+
+    return out;
+  }
+
   function commandItems() {
+    const d = state.configDraft || state.configOriginal;
+    const onOff = (b) => (b ? 'ON' : 'OFF');
+    const onTone = (b) => (b ? 'on' : '');
+    const online = Boolean(state.ops && state.ops.daemon_socket_present);
+    const missingEmb = (state.indexProgress && state.indexProgress.missing_items) || 0;
+
     const items = [
-      { label: 'Chronicle', hint: '1', run: () => switchView('chronicle') },
-      { label: 'Causal Graph', hint: '2', run: () => switchView('graph') },
-      { label: 'Memory & Facts', hint: '3', run: () => switchView('memory') },
-      { label: 'Dreaming · Sleep, Permissions & Rigor', hint: '4', run: () => switchView('dreaming') },
-      { label: 'Ops · Seal Heads & MCP Wiring', hint: '5', run: () => switchView('ops') },
-      { label: 'Settings · config.toml', hint: '6', run: () => switchView('settings') },
-      { label: 'Search Everything', hint: '/', run: () => openSpotlight() },
-      { label: 'Show Episodes', hint: 'FEED', run: () => { switchView('chronicle'); setFeedMode('episodes'); } },
-      { label: 'Show Chapters & Eras', hint: 'FEED', run: () => { switchView('chronicle'); setFeedMode('chapters'); } },
-      { label: 'Show Raw Transcripts', hint: 'FEED', run: () => { switchView('chronicle'); setFeedMode('raw'); } },
-      { label: 'Setup & Historical Backpropagation Wizard', hint: 'SETUP', run: () => openSetupWizard() },
-      { label: 'Run Sleep Consolidation Now', hint: 'SLEEP', run: () => { switchView('dreaming'); runSleepNow(null, false); } },
-      { label: 'Daemon: Start / Restart', hint: 'DAEMON', run: () => runDaemonControl(state.ops && state.ops.daemon_socket_present ? 'restart' : 'start') },
-      { label: 'Daemon: Stop', hint: 'DAEMON', run: () => runDaemonControl('stop') },
-      { label: 'Run Kiroku Doctor Diagnostic', hint: 'OPS', run: () => { switchView('ops'); runDoctor(); } },
-      { label: 'Check for App Updates', hint: 'UPDATE', run: () => checkAppUpdateAndOpen(true) },
-      { label: 'Run Post-Update Verification', hint: 'UPDATE', run: () => openPostUpdateModal(true) },
-      { label: 'Verify Cryptographic Integrity Chain', hint: 'VERIFY', run: () => { switchView('ops'); runChainVerify({ skipRaw: true }); } },
-      { label: 'Run WAL-Safe Backup Now', hint: 'BACKUP', run: () => runBackupNow() },
-      { label: `Switch to ${state.theme === 'dark' ? 'Archival Paper Light' : 'Gunmetal Dark'} Theme`, hint: 'THEME', run: toggleTheme },
-      { label: `Graph: Switch to ${state.graph3dMode ? '2D' : '3D'}`, hint: 'GRAPH', run: () => { switchView('graph'); state._setGraphDim(!state.graph3dMode); } },
-      { label: 'Graph: Toggle Evidence Layer', hint: 'GRAPH', run: () => { switchView('graph'); $('btn-evidence-mode').click(); } },
-      { label: 'Refresh Snapshot', hint: 'DATA', run: refreshAll },
-      { label: 'Replay Startup Sequence', hint: 'INTRO', run: replayBootSplash },
-      { label: 'Daemon Status', hint: 'TRAY', run: () => $('tray-popover').classList.remove('hidden') },
+      // NAVIGATION
+      { group: 'NAVIGATION', label: 'Chronicle', sub: '01 · Episodes, chapters & raw transcripts', keywords: 'home feed timeline episodes log', hint: formatKeybind(getKeybind('view_chronicle')), run: () => switchView('chronicle') },
+      { group: 'NAVIGATION', label: 'Causal Graph', sub: '02 · 2D/3D episode & evidence genealogy', keywords: 'graph nodes links network nebula 2d 3d', hint: formatKeybind(getKeybind('view_graph')), run: () => switchView('graph') },
+      { group: 'NAVIGATION', label: 'Memory & Facts', sub: '03 · Tier 1 core memory & Tier 3 bi-temporal ledger', keywords: 'core facts self_core group_core user profile', hint: formatKeybind(getKeybind('view_memory')), run: () => switchView('memory') },
+      { group: 'NAVIGATION', label: 'Dreaming · Sleep, Permissions & Rigor', sub: '04 · Autonomous sleep cycles, tool sandboxes & schema v4 rigor', keywords: 'sleep dream rigor epistemic permissions agenda', hint: formatKeybind(getKeybind('view_dreaming')), run: () => switchView('dreaming') },
+      { group: 'NAVIGATION', label: 'Ops · Seal Heads & MCP Wiring', sub: '05 · Daemon telemetry, integrity chains & harness configs', keywords: 'ops daemon mcp verify doctor backup harness', hint: formatKeybind(getKeybind('view_ops')), run: () => switchView('ops') },
+      { group: 'NAVIGATION', label: 'Settings · config.toml', sub: '06 · Atomic TOML editor with live diff', keywords: 'config settings preferences toml options', hint: formatKeybind(getKeybind('view_settings')), run: () => switchView('settings') },
+      { group: 'NAVIGATION', label: 'Search All Memory (Spotlight)', sub: 'Search episodes, chapters, facts, core & raw turns', keywords: 'find query spotlight search lookup', hint: formatKeybind(getKeybind('spotlight')), run: () => openSpotlight() },
+      { group: 'NAVIGATION', label: 'Show Episodes Feed', sub: '01 Chronicle › Episodes', keywords: 'episodes memories feed', hint: 'FEED', run: () => { switchView('chronicle'); setFeedMode('episodes'); } },
+      { group: 'NAVIGATION', label: 'Show Chapters & Eras Feed', sub: '01 Chronicle › Chapters', keywords: 'chapters eras arcs consolidated summaries', hint: 'FEED', run: () => { switchView('chronicle'); setFeedMode('chapters'); } },
+      { group: 'NAVIGATION', label: 'Show Raw Transcripts Feed', sub: '01 Chronicle › Raw Index', keywords: 'raw transcripts chat history logs sessions', hint: 'FEED', run: () => { switchView('chronicle'); setFeedMode('raw'); } },
+
+      // QUICK ACTIONS
+      { group: 'ACTIONS', label: 'Setup & Historical Backpropagation Wizard', sub: 'Guided setup, custom harnesses & transcript backfill', keywords: 'onboarding init bootstrap install backfill import', hint: 'SETUP', run: () => openSetupWizard() },
+      { group: 'ACTIONS', label: 'Run Sleep Consolidation Now', sub: '04 Dreaming · Execute due sleep cycle', keywords: 'sleep dream consolidate reflect trigger', hint: 'SLEEP', run: () => { switchView('dreaming'); runSleepNow(null, false); } },
+      { group: 'ACTIONS', label: 'Run Sleep Dry Run', sub: '04 Dreaming · Preview due lineages without spawning models', keywords: 'sleep dry run preview simulate', hint: 'SLEEP', run: () => { switchView('dreaming'); runSleepNow(null, true); } },
+      { group: 'ACTIONS', label: online ? 'Daemon: Restart' : 'Daemon: Start', sub: 'Shared background server & live socket', val: online ? 'ONLINE' : 'OFFLINE', valTone: online ? 'on' : 'warn', keywords: 'server daemon start restart boot', hint: 'DAEMON', run: () => runDaemonControl(online ? 'restart' : 'start') },
+      { group: 'ACTIONS', label: 'Daemon: Stop', sub: 'Gracefully drain & shut down shared daemon', keywords: 'server daemon stop halt kill', hint: 'DAEMON', run: () => runDaemonControl('stop') },
+      { group: 'ACTIONS', label: 'Run Kiroku Doctor Diagnostic', sub: '05 Ops · Health, backups, embeddings & integrity check', keywords: 'doctor health check diagnostic audit repair', hint: 'OPS', run: () => { switchView('ops'); runDoctor(); } },
+      { group: 'ACTIONS', label: 'Verify Cryptographic Integrity Chain', sub: '05 Ops · Check SHA-256 / HMAC chains & forensic diffs', keywords: 'verify seal hash tamper forensic chain audit', hint: 'VERIFY', run: () => { switchView('ops'); runChainVerify({ skipRaw: true }); } },
+      { group: 'ACTIONS', label: 'Run WAL-Safe Backup Now', sub: '05 Ops · Snapshot chronicle.db, replays & vault', keywords: 'backup snapshot archive export vault', hint: 'BACKUP', run: () => runBackupNow() },
+      { group: 'ACTIONS', label: 'Sync Plaintext Markdown Mirror Now', sub: 'Regenerate & prune <data_dir>/markdown/ per [markdown] policy', keywords: 'markdown sync md prune obsidian mirror', hint: 'SYNC', run: () => runSyncMarkdownNow() },
+      ...(missingEmb > 0 ? [{
+        group: 'ACTIONS',
+        label: `Embed Missing Items (${fmtNum(missingEmb)} remaining)`,
+        sub: 'Run kiroku embed-missing across all scopes',
+        val: `${fmtNum(missingEmb)} LEFT`,
+        valTone: 'warn',
+        keywords: 'embed missing vectors onnx index semantic reembed',
+        hint: 'EMBED',
+        run: () => triggerEmbedMissing(),
+      }] : []),
+      { group: 'ACTIONS', label: 'Check for App Updates', sub: 'Compare running build against GitHub Releases', keywords: 'update upgrade version release changelog', hint: 'UPDATE', run: () => checkAppUpdateAndOpen(true) },
+      { group: 'ACTIONS', label: 'Run Post-Update Verification', sub: 'Daemon restart, doctor, verify & harness sync', keywords: 'post update reconcile upgrade verify', hint: 'UPDATE', run: () => openPostUpdateModal(true) },
+      { group: 'ACTIONS', label: `Switch to ${state.theme === 'dark' ? 'Archival Paper Light' : 'Gunmetal Dark'} Theme`, sub: 'Appearance · Dark / Light mode toggle', val: state.theme.toUpperCase(), keywords: 'theme dark light paper gunmetal appearance color', hint: 'THEME', run: toggleTheme },
+      { group: 'ACTIONS', label: `Graph: Switch to ${state.graph3dMode ? '2D' : '3D'}`, sub: '02 Graph · Toggle 2D focus vs 3D orbital view', val: state.graph3dMode ? '3D' : '2D', keywords: 'graph 2d 3d dimension nebula orbit', hint: 'GRAPH', run: () => { switchView('graph'); state._setGraphDim(!state.graph3dMode); } },
+      { group: 'ACTIONS', label: 'Graph: Toggle Evidence Layer', sub: '02 Graph · Show/hide Schema v4 evidence genealogy edges', keywords: 'evidence rigor genealogy contradictions supersedes', hint: 'GRAPH', run: () => { switchView('graph'); $('btn-evidence-mode').click(); } },
+      { group: 'ACTIONS', label: 'Refresh Snapshot', sub: 'Reload database, config & daemon telemetry', keywords: 'reload refresh sync', hint: 'DATA', run: refreshAll },
+      { group: 'ACTIONS', label: 'Replay Startup Sequence', sub: 'Play the 3D cyber-mil boot animation', keywords: 'intro splash boot animation 3d', hint: 'INTRO', run: replayBootSplash },
+      { group: 'ACTIONS', label: 'Open Daemon Tray Popover', sub: 'Quick status for watcher, sleep, backups & pending cues', keywords: 'tray status menu popover workers', hint: 'TRAY', run: () => $('tray-popover').classList.remove('hidden') },
+
+      // DEEP NESTED SETTINGS (iOS / Siri-style jump + focus beacon)
+      {
+        group: 'SETTINGS',
+        label: 'Keyboard Shortcuts & Custom Keybinds',
+        sub: 'Settings › General & Lineages · Local UI Hotkeys',
+        val: Object.keys(keybindOverrides).length ? `${Object.keys(keybindOverrides).length} custom` : 'DEFAULT',
+        valTone: Object.keys(keybindOverrides).length ? 'accent' : '',
+        keywords: 'keybinds shortcuts hotkeys remap rebind keys keyboard',
+        hint: 'KEYS',
+        run: () => jumpToSetting('general', 'KEYBOARD SHORTCUTS'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Default Fallback Lineage',
+        sub: 'Settings › General & Lineages · defaults.agent_id',
+        val: d ? String(d.default_agent_id || 'default').toUpperCase() : '',
+        keywords: 'default fallback lineage agent identity who',
+        hint: 'DIAL',
+        run: () => jumpToSetting('general', 'defaults.agent_id'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Local Timezone',
+        sub: 'Settings › General & Lineages · defaults.timezone',
+        val: d ? d.timezone : '',
+        keywords: 'timezone tz clock utc est date region local_date',
+        hint: 'DIAL',
+        run: () => jumpToSetting('general', 'defaults.timezone'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Boot Brief Byte Budget',
+        sub: 'Settings › General & Lineages · boot.brief_budget_bytes',
+        val: d ? `${fmtNum(d.boot_brief_budget_bytes)} B` : '',
+        valTone: 'accent',
+        keywords: 'budget brief boot bytes tokens context cap cliff 8k 16k 32k',
+        hint: 'DIAL',
+        run: () => jumpToSetting('general', 'boot.brief_budget_bytes'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'User Aliases',
+        sub: 'Settings › General & Lineages · user.aliases',
+        val: d ? `${(d.user_aliases || []).length} set` : '',
+        keywords: 'user aliases nickname human senpai name',
+        hint: 'SETTING',
+        run: () => jumpToSetting('general', 'user.aliases'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Lineage Definitions, Model Aliases & Avatars',
+        sub: 'Settings › General & Lineages · [aliases], [avatars]',
+        keywords: 'lineages agents aliases avatars pfp icon photo picture crop roster',
+        hint: 'SETTING',
+        run: () => jumpToSetting('general', 'LINEAGE DEFINITIONS'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Create New Lineage Definition',
+        sub: 'Settings › General & Lineages › + New Lineage',
+        keywords: 'new lineage add agent register model alias create',
+        hint: 'ACTION',
+        run: () => {
+          state.lineageCreatorOpen = true;
+          jumpToSetting('general', 'LINEAGE DEFINITIONS');
+        },
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Workspace Aliases',
+        sub: 'Settings › General & Lineages · [workspace_aliases]',
+        val: d ? `${(d.workspace_aliases || []).length} rules` : '',
+        keywords: 'workspace repo project folder rename map alias',
+        hint: 'SETTING',
+        run: () => jumpToSetting('general', 'workspace_aliases'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Harness Transcript & Install Paths',
+        sub: 'Settings › Harness Paths · [paths]',
+        keywords: 'paths directories folders antigravity t3 claude opencode hermes codex grok cursor pi extra transcripts',
+        hint: 'SECTION',
+        run: () => jumpToSetting('paths', 'HARNESS'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Background Transcript Watcher',
+        sub: 'Settings › Watcher & Embedder · watcher.enabled / interval_secs',
+        val: d ? (d.watcher_enabled ? `ON · ${d.watcher_interval_secs}s` : 'OFF') : '',
+        valTone: d ? onTone(d.watcher_enabled) : '',
+        keywords: 'watcher daemon poll interval auto index transcripts raw',
+        hint: 'DIAL',
+        run: () => jumpToSetting('watcher', 'watcher.interval_secs'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'ONNX Embedding Model & Hardware Catalog',
+        sub: 'Settings › Watcher & Embedder · embedder.model',
+        val: d ? shortEmbedderModel(d.embedder_model) : '',
+        valTone: 'accent',
+        keywords: 'onnx embedder model bge arctic download hardware ram gpu semantic vectors dims chunk',
+        hint: 'DIAL',
+        run: () => jumpToSetting('watcher', 'EMBEDDER'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'HTTP Embedder Endpoint & Reranker',
+        sub: 'Settings › Watcher & Embedder · embedder.http_url / reranker',
+        val: d ? (d.reranker_enabled ? 'RERANK ON' : d.embedder_backend.toUpperCase()) : '',
+        keywords: 'http embedder openai ollama llama reranker rrf cross-encoder api endpoint',
+        hint: 'DIAL',
+        run: () => jumpToSetting('watcher', 'reranker.enabled'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Vector Cache Quantization & Recency Decay',
+        sub: 'Settings › Watcher & Embedder · search.vector_cache_quant / recency_weight',
+        val: d ? `${String(d.vector_cache_quant || 'auto').toUpperCase()}` : '',
+        keywords: 'quantization int8 f16 f32 ram memory search recency decay half life ranking',
+        hint: 'DIAL',
+        run: () => jumpToSetting('watcher', 'vector_cache_quant'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Plaintext Markdown Mirror & Privacy Scope',
+        sub: 'Settings › 3-2-1 Backups & Drives · [markdown]',
+        val: d ? onOff(d.markdown_enabled) : '',
+        valTone: d ? onTone(d.markdown_enabled) : '',
+        keywords: 'markdown mirror md obsidian plaintext private episodes self_core facts privacy leak acl',
+        hint: 'DIAL',
+        run: () => jumpToSetting('backup', 'markdown.enabled'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Scheduled 3-2-1 Backups, Retention & Drives',
+        sub: 'Settings › 3-2-1 Backups & Drives · [backup]',
+        val: d ? (d.backup_enabled ? `ON · ${d.backup_interval_hours}h` : 'OFF') : '',
+        valTone: d ? onTone(d.backup_enabled) : '',
+        keywords: 'backup schedule retention daily weekly slim drives external nvme lacie dest',
+        hint: 'DIAL',
+        run: () => jumpToSetting('backup', 'backup.interval_hours'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Restrict Backup Permissions (0700 / 0600)',
+        sub: 'Settings › 3-2-1 Backups & Drives · backup.restrict_permissions',
+        val: d ? onOff(d.backup_restrict_permissions) : '',
+        valTone: d ? onTone(d.backup_restrict_permissions) : '',
+        keywords: 'chmod acl permissions 0600 0700 umask security local storage',
+        hint: 'DIAL',
+        run: () => jumpToSetting('backup', 'backup.restrict_permissions'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Raw Transcript Replay Mirroring',
+        sub: 'Settings › 3-2-1 Backups & Drives · backup.include_transcripts',
+        val: d ? onOff(d.backup_include_transcripts) : '',
+        valTone: d ? (d.backup_include_transcripts ? 'warn' : '') : '',
+        keywords: 'transcripts replays raw unredacted logs mirror dr',
+        hint: 'DIAL',
+        run: () => jumpToSetting('backup', 'backup.include_transcripts'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Offsite Git Vault Sync & Auto-Push',
+        sub: 'Settings › 3-2-1 Backups & Drives · backup.vault_dir / vault_push',
+        val: d && d.backup_vault_dir ? (d.backup_vault_push ? 'PUSH ON' : 'LOCAL ONLY') : 'UNSET',
+        valTone: d && d.backup_vault_dir ? 'warn' : '',
+        keywords: 'vault git github offsite remote push private repo replays',
+        hint: 'DIAL',
+        run: () => jumpToSetting('backup', 'backup.vault_dir'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Keyed HMAC-SHA256 Integrity Key',
+        sub: 'Settings › Security & Integrity · integrity.key_file',
+        val: d ? (d.integrity_hmac_configured ? 'HMAC' : 'SHA256') : '',
+        valTone: d && d.integrity_hmac_configured ? 'on' : '',
+        keywords: 'hmac integrity key seal cryptographic tamper security sha256',
+        hint: 'DIAL',
+        run: () => jumpToSetting('security', 'integrity.key_file'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Streamable HTTP MCP Server & CORS Origins',
+        sub: 'Settings › Security & Integrity · [http]',
+        val: d ? (d.http_enabled ? d.http_bind : 'OFF') : '',
+        valTone: d && d.http_enabled ? 'warn' : '',
+        keywords: 'http remote server bind port tailscale wireguard cors allowed_origins network lan token',
+        hint: 'DIAL',
+        run: () => jumpToSetting('security', 'http.enabled'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Passive GitHub Release Update Check',
+        sub: 'Settings › Security & Integrity · updates.check_enabled',
+        val: d ? onOff(d.updates_check_enabled) : '',
+        valTone: d ? onTone(d.updates_check_enabled) : '',
+        keywords: 'updates airgap offline github release check interval',
+        hint: 'DIAL',
+        run: () => jumpToSetting('security', 'updates.check_enabled'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Sleep Consolidation Schedule & Agent Permissions',
+        sub: '04 Dreaming · [sleep] & [[sleep.agents]]',
+        val: d ? (d.sleep_enabled ? `ON · ${d.sleep_interval_hours}h` : 'OFF') : '',
+        valTone: d ? onTone(d.sleep_enabled) : '',
+        keywords: 'sleep dreaming consolidation tool_policy kiroku_only read_only autonomous sandbox two pass agenda workdir',
+        hint: 'DREAM',
+        run: () => jumpToDreaming('sleep'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Research Rigor Mode & Scoped Categories',
+        sub: '04 Dreaming · [rigor] (off / advisory / strict)',
+        val: d ? String(d.rigor_mode || 'off').toUpperCase() : '',
+        valTone: d && d.rigor_mode !== 'off' ? 'accent' : '',
+        keywords: 'rigor epistemic mode off advisory strict schema v4 categories projects soul boundary eureka drift',
+        hint: 'DREAM',
+        run: () => jumpToDreaming('rigor.mode'),
+      },
     ];
-    if (isDebugToolsEnabled()) {
-      items.push({ label: 'Preview Update Available Modal', hint: 'DEV', run: () => previewUpdateModal() });
+
+    // Harnesses
+    ((state.ops && state.ops.harnesses) || []).forEach((h) => {
+      const b = h.wired_brief_budget || h.default_brief_budget;
       items.push({
+        group: 'HARNESSES',
+        label: `Harness: ${h.name}`,
+        sub: `05 Ops & MCP · ${h.config_path}`,
+        val: h.mcp_wired ? `WIRED · ${Math.round(b / 1024)}K` : (h.detected ? 'DETECTED' : 'ABSENT'),
+        valTone: h.mcp_wired ? 'on' : '',
+        keywords: `harness mcp wire install config budget ${h.slug} ${h.name}`,
+        hint: 'MCP',
+        run: () => jumpToHarness(h.slug),
+      });
+    });
+
+    // Dev-only preview commands (compiled out of release / beta / nightly via debug_tools)
+    if (isDebugToolsEnabled()) {
+      items.push({
+        group: 'DEV TOOLS',
+        label: 'Preview Update Available Modal',
+        sub: 'Dev-only · Inspect UPDATE AVAILABLE changelog & install footer',
+        keywords: 'dev preview update modal changelog',
+        hint: 'DEV',
+        run: () => previewUpdateModal(),
+      });
+      items.push({
+        group: 'DEV TOOLS',
         label: `${state.previewIndexing ? 'Disable' : 'Preview'} Indexing Progress Meter`,
+        sub: 'Dev-only · Simulate active 64.9% live embedding animation',
+        val: state.previewIndexing ? 'ACTIVE' : 'OFF',
+        valTone: state.previewIndexing ? 'accent' : '',
+        keywords: 'dev preview indexing embedding progress meter bar',
         hint: 'DEV',
         run: () => {
           state.previewIndexing = !state.previewIndexing;
@@ -7559,11 +8249,47 @@
         },
       });
     }
-    if (state.selectedAuthor) items.push({ label: 'Clear Lineage Filter', hint: 'LINEAGE', run: () => { switchView('chronicle'); setAuthorFilter(null); } });
+
+    // Lineages: Filter Chronicle, Open Core Memory, and Change/Crop Avatar
+    if (state.selectedAuthor) {
+      items.push({
+        group: 'LINEAGES',
+        label: `Clear Lineage Filter (${state.selectedAuthor.toUpperCase()})`,
+        sub: '01 Chronicle · Show all lineages',
+        keywords: 'clear reset all filter lineage',
+        hint: 'FILTER',
+        run: () => { switchView('chronicle'); setAuthorFilter(null); },
+      });
+    }
     ((state.overview && state.overview.lineages) || []).forEach((l) => {
       const name = l.display_name && l.display_name.toLowerCase() !== l.agent_id.toLowerCase() ? ` (${l.display_name})` : '';
-      items.push({ label: `Filter: ${l.agent_id}${name}`, hint: 'LINEAGE', run: () => { switchView('chronicle'); setAuthorFilter(l.agent_id); } });
+      items.push({
+        group: 'LINEAGES',
+        label: `Filter Chronicle: ${l.agent_id}${name}`,
+        sub: `01 Chronicle · ${fmtNum(l.episodes)} episodes`,
+        val: `${fmtNum(l.episodes)} EP`,
+        keywords: `filter lineage agent episodes ${l.agent_id} ${l.display_name || ''}`,
+        hint: 'FILTER',
+        run: () => { switchView('chronicle'); setAuthorFilter(l.agent_id); },
+      });
+      items.push({
+        group: 'LINEAGES',
+        label: `Core Memory: ${l.agent_id}${name}`,
+        sub: '03 Memory & Facts · Tier 1 self_core',
+        keywords: `core memory self_core profile identity ${l.agent_id} ${l.display_name || ''}`,
+        hint: 'CORE',
+        run: () => { state.selectedScope = l.agent_id; switchView('memory'); },
+      });
+      items.push({
+        group: 'LINEAGES',
+        label: `Change & Crop Avatar: ${l.agent_id}${name}`,
+        sub: 'Settings › General & Lineages · 1:1 Square Editor',
+        keywords: `avatar pfp icon photo image crop picture ${l.agent_id} ${l.display_name || ''}`,
+        hint: 'AVATAR',
+        run: () => { jumpToSetting('general', l.agent_id); openAvatarPicker(l.agent_id); },
+      });
     });
+
     return items;
   }
 
@@ -7593,22 +8319,132 @@
     cmdkRows.forEach((r, i) => { r.classList.toggle('active', i === idx); r.setAttribute('aria-selected', String(i === idx)); });
     if (cmdkRows[idx]) $('cmdk-input').setAttribute('aria-activedescendant', cmdkRows[idx].id);
   }
+
+  function isSubsequence(needle, hay) {
+    let i = 0;
+    for (let j = 0; j < hay.length && i < needle.length; j++) {
+      if (hay[j] === needle[i]) i++;
+    }
+    return i === needle.length;
+  }
+
+  function scoreCommand(item, words, rawLow) {
+    if (item.priority) return item.priority;
+    if (!words.length) return 10;
+    const lbl = (item.label || '').toLowerCase();
+    const sub = (item.sub || '').toLowerCase();
+    const kw = (item.keywords || '').toLowerCase();
+    const val = (item.val || '').toLowerCase();
+    const hint = (item.hint || '').toLowerCase();
+    const hay = `${lbl} ${sub} ${kw} ${val} ${hint}`;
+    let score = 0;
+    if (lbl.startsWith(rawLow)) score += 120;
+    else if (lbl.includes(rawLow)) score += 85;
+    for (const w of words) {
+      if (lbl.startsWith(w)) score += 60;
+      else if (new RegExp(`(^|[\\s·›:/_-])${w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`).test(lbl)) score += 48;
+      else if (lbl.includes(w)) score += 36;
+      else if (kw.split(/\s+/).some((k) => k === w)) score += 42;
+      else if (kw.split(/\s+/).some((k) => k.startsWith(w))) score += 30;
+      else if (sub.includes(w) || val.includes(w) || hint.includes(w)) score += 22;
+      else if (w.length >= 2 && isSubsequence(w, lbl.replace(/\s+/g, ''))) score += 12;
+      else if (w.length >= 3 && isSubsequence(w, hay.replace(/\s+/g, ''))) score += 6;
+      else return 0;
+    }
+    return score;
+  }
+
+  function appendHighlightedText(parent, text, words) {
+    if (!words.length || !text) { parent.textContent = text || ''; return; }
+    const safe = words.filter((w) => w.length >= 2).map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    if (!safe.length) { parent.textContent = text; return; }
+    const re = new RegExp(`(${safe.join('|')})`, 'ig');
+    const parts = String(text).split(re);
+    parts.forEach((p, idx) => {
+      if (!p) return;
+      if (idx % 2 === 1) parent.appendChild(el('mark', 'hl', p));
+      else parent.appendChild(document.createTextNode(p));
+    });
+  }
+
   function renderCmdk(q) {
     const host = $('cmdk-list');
+    const clearBtn = $('btn-cmdk-clear');
+    if (clearBtn) clearBtn.classList.toggle('hidden', !q);
     clear(host);
-    const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    const matches = commandItems().filter((c) => words.every((w) => `${c.label} ${c.hint}`.toLowerCase().includes(w)));
-    cmdkRows = matches.map((c, i) => {
+
+    const raw = (q || '').trim();
+    const rawLow = raw.toLowerCase();
+    const words = rawLow.split(/\s+/).filter(Boolean);
+    const dynamic = dynamicCommandsFor(raw);
+    const base = commandItems();
+
+    let matches;
+    if (!words.length) {
+      // Curated overview when empty: Navigation, top Actions, key Settings, and Lineages
+      matches = base;
+    } else {
+      const scored = [];
+      dynamic.forEach((item) => scored.push({ item, score: item.priority || 160 }));
+      base.forEach((item) => {
+        const sc = scoreCommand(item, words, rawLow);
+        if (sc > 0) scored.push({ item, score: sc });
+      });
+      scored.sort((a, b) => b.score - a.score);
+      matches = scored.map((s) => s.item);
+      // Always offer seamless handoff to Spotlight memory search at bottom when typing
+      matches.push({
+        group: 'MEMORY SEARCH',
+        label: `Search All Memory for "${raw}"`,
+        sub: 'Hand off query to Spotlight across episodes, chapters, facts, core & raw turns',
+        hint: 'SPOTLIGHT /',
+        run: () => openSpotlight(raw),
+      });
+    }
+
+    const countEl = $('cmdk-count');
+    if (countEl) countEl.textContent = `${matches.length} ${matches.length === 1 ? 'COMMAND' : 'COMMANDS'}`;
+
+    cmdkRows = [];
+    let lastGroup = null;
+    matches.forEach((c) => {
+      if (!words.length && c.group && c.group !== lastGroup) {
+        lastGroup = c.group;
+        host.appendChild(el('div', 'cmdk-group', c.group));
+      } else if (words.length && c.group === 'DIRECT DIAL' && lastGroup !== 'DIRECT DIAL') {
+        lastGroup = 'DIRECT DIAL';
+        host.appendChild(el('div', 'cmdk-group', 'DIRECT VALUE / DIAL'));
+      } else if (words.length && c.group !== 'DIRECT DIAL' && lastGroup === 'DIRECT DIAL') {
+        lastGroup = 'MATCHES';
+        host.appendChild(el('div', 'cmdk-group', 'MATCHING COMMANDS & SETTINGS'));
+      }
+
+      const idx = cmdkRows.length;
       const row = el('div', 'cmdk-item');
-      row.id = `cmdk-opt-${i}`;
+      row.id = `cmdk-opt-${idx}`;
       row.setAttribute('role', 'option');
-      row.append(el('span', '', c.label), el('span', 'kbd-hint', c.hint));
-      row.addEventListener('mousemove', () => { if (cmdkIdx !== i) highlightCmdk(i); });
-      row.addEventListener('click', (e) => { e.stopPropagation(); closeCmdk(); c.run(); }); // the document handler closes popovers
+
+      const main = el('div', 'cmdk-item-main');
+      const lbl = el('div', 'cmdk-item-label');
+      appendHighlightedText(lbl, c.label, words);
+      main.appendChild(lbl);
+      if (c.sub) {
+        const sub = el('div', 'cmdk-item-sub');
+        appendHighlightedText(sub, c.sub, words);
+        main.appendChild(sub);
+      }
+
+      const right = el('div', 'cmdk-item-right');
+      if (c.val) right.appendChild(el('span', `cmdk-val${c.valTone ? ` ${c.valTone}` : ''}`, c.val));
+      right.appendChild(el('span', 'kbd-hint', c.hint));
+
+      row.append(main, right);
+      row.addEventListener('mousemove', () => { if (cmdkIdx !== idx) highlightCmdk(idx); });
+      row.addEventListener('click', (e) => { e.stopPropagation(); closeCmdk(); c.run(); });
       host.appendChild(row);
-      return row;
+      cmdkRows.push(row);
     });
-    if (!matches.length) host.appendChild(el('div', 'empty-state', 'No matching command.'));
+    if (!cmdkRows.length) host.appendChild(el('div', 'empty-state', 'No matching command.'));
     highlightCmdk(0);
     host.scrollTop = 0;
   }
@@ -8930,6 +9766,7 @@
   }));
 
   $('cmdk-backdrop').addEventListener('click', (e) => { if (e.target === $('cmdk-backdrop')) closeCmdk(); });
+  $('btn-cmdk-clear').addEventListener('click', () => { $('cmdk-input').value = ''; renderCmdk(''); $('cmdk-input').focus(); });
   $('cmdk-input').addEventListener('input', (e) => renderCmdk(e.target.value));
   $('cmdk-input').addEventListener('keydown', (e) => {
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
@@ -8974,6 +9811,28 @@
   });
 
   window.addEventListener('keydown', (e) => {
+    if (recordingKeybindId) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === 'Escape') {
+        recordingKeybindId = null;
+        renderSettingsPanel();
+        return;
+      }
+      if ((e.key === 'Backspace' || e.key === 'Delete') && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        const id = recordingKeybindId;
+        recordingKeybindId = null;
+        setKeybind(id, '');
+        return;
+      }
+      const combo = normalizeEventCombo(e);
+      if (combo) {
+        const id = recordingKeybindId;
+        recordingKeybindId = null;
+        setKeybind(id, combo);
+      }
+      return;
+    }
     if (bootSplash.active && !bootSplash.exiting && (e.key === 'Escape' || e.key === 'Enter' || e.key === ' ')) {
       if (performance.now() - bootSplash.startedAt > 220) {
         e.preventDefault();
@@ -8981,19 +9840,30 @@
         return;
       }
     }
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+    const inInput = document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'TEXTAREA');
+    const anyModal = cmdkOpen() || spotOpen() || setupOpen() || updateOpen() || postUpdateOpen() || reportOpen() || avatarCropOpen();
+    const hasMod = e.metaKey || e.ctrlKey || e.altKey;
+
+    if (matchesKeybind(e, 'cmdk') && (hasMod || (!inInput && !anyModal))) {
       e.preventDefault();
       if (cmdkOpen()) closeCmdk(); else openCmdk();
       return;
     }
-    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f') {
+    if (matchesKeybind(e, 'spotlight_mod') && (hasMod || (!inInput && !anyModal))) {
       e.preventDefault();
       openSpotlight();
       return;
     }
-    if (e.metaKey || e.ctrlKey || e.altKey) return; // leave OS and WebKit shortcuts alone
-    const inInput = document.activeElement && document.activeElement.tagName === 'INPUT';
-    if (e.key === '/' && !inInput) { e.preventDefault(); openSpotlight(); return; }
+    if (matchesKeybind(e, 'toggle_theme') && (hasMod || (!inInput && !anyModal))) {
+      e.preventDefault();
+      toggleTheme();
+      return;
+    }
+    if (matchesKeybind(e, 'refresh') && (hasMod || (!inInput && !anyModal))) {
+      e.preventDefault();
+      refreshAll();
+      return;
+    }
     if (e.key === 'Escape') { // peel one layer at a time
       const tray = $('tray-popover');
       if (activeDropdownCloser) closeActiveDropdown();
@@ -9008,23 +9878,25 @@
       else if (inInput) document.activeElement.blur();
       return;
     }
-    if (inInput || cmdkOpen() || spotOpen() || setupOpen() || updateOpen() || postUpdateOpen() || reportOpen() || avatarCropOpen()) return;
+    if (inInput || anyModal) return;
+    if (matchesKeybind(e, 'spotlight')) { e.preventDefault(); openSpotlight(); return; }
     const inFeed = $('episode-list').contains(document.activeElement);
-    if (e.key === '1') switchView('chronicle');
-    else if (e.key === '2') switchView('graph');
-    else if (e.key === '3') switchView('memory');
-    else if (e.key === '4') switchView('dreaming');
-    else if (e.key === '5') switchView('ops');
-    else if (e.key === '6') switchView('settings');
-    else if (e.key === 'g') openSelectedInGraph();
-    else if (state.view === 'chronicle' && (e.key === 'j' || e.key === 'k'
-      || (inFeed && (e.key === 'ArrowDown' || e.key === 'ArrowUp')))) {
+    if (matchesKeybind(e, 'view_chronicle')) { e.preventDefault(); switchView('chronicle'); }
+    else if (matchesKeybind(e, 'view_graph')) { e.preventDefault(); switchView('graph'); }
+    else if (matchesKeybind(e, 'view_memory')) { e.preventDefault(); switchView('memory'); }
+    else if (matchesKeybind(e, 'view_dreaming')) { e.preventDefault(); switchView('dreaming'); }
+    else if (matchesKeybind(e, 'view_ops')) { e.preventDefault(); switchView('ops'); }
+    else if (matchesKeybind(e, 'view_settings')) { e.preventDefault(); switchView('settings'); }
+    else if (matchesKeybind(e, 'open_graph')) { e.preventDefault(); openSelectedInGraph(); }
+    else if (state.view === 'chronicle' && (matchesKeybind(e, 'feed_next') || matchesKeybind(e, 'feed_prev')
+      || (!hasMod && inFeed && (e.key === 'ArrowDown' || e.key === 'ArrowUp')))) {
       e.preventDefault();
       const rows = visibleRows();
       if (!rows.length) return;
       const cur = readerItem();
       const curIdx = rows.findIndex((r) => cur && r.id === cur.id);
-      const nextIdx = Math.max(0, Math.min(rows.length - 1, curIdx + (e.key === 'j' || e.key === 'ArrowDown' ? 1 : -1)));
+      const step = (matchesKeybind(e, 'feed_next') || e.key === 'ArrowDown') ? 1 : -1;
+      const nextIdx = Math.max(0, Math.min(rows.length - 1, curIdx + step));
       selectRow(rows[nextIdx]);
       const rowEl = $('episode-list').children[nextIdx];
       if (rowEl) {
@@ -9077,9 +9949,8 @@
   }
 
   (async function boot() {
-    if (!/Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '')) {
-      $('btn-cmdk').title = 'Command Palette (Ctrl+K)';
-    }
+    loadKeybinds();
+    syncKeybindHints();
     try {
       const savedTheme = localStorage.getItem('kiroku.theme') === 'light' ? 'light' : 'dark';
       applyTheme(savedTheme);
