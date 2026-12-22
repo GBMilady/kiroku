@@ -2258,9 +2258,12 @@
     return grid;
   }
 
-  function makeLineageChip(agentId) {
+  function makeLineageChip(agentId, height = 30) {
     const chip = el('span', 'lineage-chip', agentId);
     chip.style.background = colorFor(agentId);
+    chip.style.height = `${height}px`;
+    chip.style.fontSize = `${Math.max(10.5, Math.round(height * 0.44))}px`;
+    chip.style.padding = `0 ${Math.max(8, Math.round(height * 0.36))}px`;
     return chip;
   }
 
@@ -2316,7 +2319,7 @@
     const kicker = el('div', 'reader-kicker');
     kicker.append(
       makeAgentAvatar(rt.role === 'user' ? 'user' : rt.author_agent, { size: 28, cornerBadge: true }),
-      makeLineageChip(rt.role === 'user' ? 'user' : rt.author_agent),
+      makeLineageChip(rt.role === 'user' ? 'user' : rt.author_agent, 28),
       ...(rt.role === 'user' ? [el('span', 'mono-dim', `→ ${rt.author_agent.toUpperCase()}`)] : []),
       el('span', 'dot-sep', '·'), stampEl(rt.occurred_at)
     );
@@ -2377,7 +2380,7 @@
     const kicker = el('div', 'reader-kicker');
     kicker.append(
       makeAgentAvatar(ep.author_agent, { size: 30, cornerBadge: true }),
-      makeLineageChip(ep.author_agent),
+      makeLineageChip(ep.author_agent, 30),
       el('span', 'mono-bright', ep.category.toUpperCase()), el('span', 'dot-sep', '·'),
       el('span', 'mono-dim', `SIG:${ep.significance.toUpperCase()}`),
       ...rigorBadges(ep)
@@ -2411,7 +2414,7 @@
     const kicker = el('div', 'reader-kicker');
     kicker.append(
       makeAgentAvatar(ch.author_agent, { size: 30, cornerBadge: true }),
-      makeLineageChip(ch.author_agent), el('span', 'mono-bright', `${ch.level || ''} chapter`.trim().toUpperCase())
+      makeLineageChip(ch.author_agent, 30), el('span', 'mono-bright', `${ch.level || ''} chapter`.trim().toUpperCase())
     );
     header.append(kicker, el('h2', 'reader-title', ch.title), makeMetaGrid([
       ['CHAPTER ID', ch.id],
@@ -2614,7 +2617,7 @@
     topRow.style.flexWrap = 'wrap';
     topRow.style.marginBottom = '6px';
     topRow.appendChild(makeAgentAvatar(n.author_agent, { size: 24, cornerBadge: false }));
-    topRow.append(makeLineageChip(n.author_agent), ...rigorBadges(n));
+    topRow.append(makeLineageChip(n.author_agent, 24), ...rigorBadges(n));
     host.append(topRow, el('div', 'ep-title', n.title), appendBreakable(el('div', 'mono-dim'), `${n.date} · ${n.id}`));
     if (n.evidence_ref || n.reconsider_if || n.rival_refutation) {
       const box = el('div', 'fact-rigor-detail');
