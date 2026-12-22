@@ -377,13 +377,21 @@ fn open_github_release_url(url: String) -> Result<(), String> {
 struct BuildInfo {
     title: &'static str,
     detail: &'static str,
+    channel: &'static str,
+    debug_tools: bool,
 }
 
 #[tauri::command]
 fn get_build_label() -> BuildInfo {
+    let channel = env!("KIROKU_BUILD_CHANNEL");
+    // Preview / internal debug commands exist ONLY in local debug builds on the dev channel.
+    // Release, beta, and nightly builds compile debug_tools to false.
+    let debug_tools = cfg!(debug_assertions) && channel == "dev";
     BuildInfo {
         title: env!("KIROKU_BUILD_TITLE"),
         detail: env!("KIROKU_BUILD_DETAIL"),
+        channel,
+        debug_tools,
     }
 }
 

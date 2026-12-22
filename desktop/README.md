@@ -13,7 +13,8 @@ cargo run --manifest-path desktop/Cargo.toml -p kiroku-desktop --release
 Override the SQLite path with `KIROKU_DESKTOP_DB=/path/to/chronicle.db`.
 
 - **Sealed memory is strictly read-only:** `DesktopStore::conn` always opens `chronicle.db` with `SQLITE_OPEN_READ_ONLY`.
-- **Control-plane writes only:** `06 SETTINGS`, `04 DREAMING`, and the Setup Wizard write `config.toml` atomically (`toml_edit`, SHA-256 optimistic lock, `0600` backup + rename) and delegate setup/verify/backup/harness actions to the installed `kiroku` CLI. Theme preference (`dark` / `light`) is stored in webview `localStorage`.
+- **Control-plane writes only:** `06 SETTINGS`, `04 DREAMING`, and the Setup Wizard write `config.toml` atomically (`toml_edit`, SHA-256 optimistic lock, `0600` backup + rename) and delegate setup/verify/backup/harness actions to the bundled or standalone `kiroku` server binary. Theme preference (`dark` / `light`) is stored in webview `localStorage`.
+- **Build Channels & Release Gating:** Set `KIROKU_BUILD_CHANNEL=release|beta|nightly|dev` at compile time (or `KIROKU_OFFICIAL_RELEASE=1` for `release`; `-beta`/`-nightly` Cargo versions auto-detect their channel). Internal preview/debug helpers (`debug_tools`) are compiled to `false` on every `--release`, `release`, `beta`, and `nightly` build and are only active in local Cargo debug builds on the `dev` channel.
 
 ## Cross-Platform Notes (macOS, Windows, Linux)
 

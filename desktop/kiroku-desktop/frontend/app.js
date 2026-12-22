@@ -204,6 +204,7 @@
     sleepBusy: false,
     sleepConsole: null,
     opsConsole: null,
+    buildInfo: { title: 'KIROKU', detail: '', channel: 'release', debug_tools: false },
     updateInfo: null,
     updateInstalling: false,
     updateInstallResult: null,
@@ -1798,6 +1799,7 @@
     ].map(settle));
 
     if (buildR.v) {
+      state.buildInfo = buildR.v;
       $('footer-build-top').textContent = buildR.v.title || 'KIROKU';
       $('footer-build-sub').textContent = buildR.v.detail || '';
       $('footer-build-sub').classList.toggle('hidden', !buildR.v.detail);
@@ -7290,6 +7292,8 @@
     });
   }
 
+  const isDebugToolsEnabled = () => Boolean(state.buildInfo && state.buildInfo.debug_tools);
+
   // ---- ⌘K COMMAND PALETTE ----
   function commandItems() {
     const items = [
@@ -7310,7 +7314,6 @@
       { label: 'Run Kiroku Doctor Diagnostic', hint: 'OPS', run: () => { switchView('ops'); runDoctor(); } },
       { label: 'Check for App Updates', hint: 'UPDATE', run: () => checkAppUpdateAndOpen(true) },
       { label: 'Run Post-Update Verification', hint: 'UPDATE', run: () => openPostUpdateModal(true) },
-      { label: 'Preview Update Available Modal', hint: 'UPDATE', run: () => previewUpdateModal() },
       { label: 'Verify Cryptographic Integrity Chain', hint: 'VERIFY', run: () => { switchView('ops'); runChainVerify({ skipRaw: true }); } },
       { label: 'Run WAL-Safe Backup Now', hint: 'BACKUP', run: () => runBackupNow() },
       { label: `Switch to ${state.theme === 'dark' ? 'Archival Paper Light' : 'Gunmetal Dark'} Theme`, hint: 'THEME', run: toggleTheme },
@@ -7320,6 +7323,9 @@
       { label: 'Replay Startup Sequence', hint: 'INTRO', run: replayBootSplash },
       { label: 'Daemon Status', hint: 'TRAY', run: () => $('tray-popover').classList.remove('hidden') },
     ];
+    if (isDebugToolsEnabled()) {
+      items.push({ label: 'Preview Update Available Modal', hint: 'DEV', run: () => previewUpdateModal() });
+    }
     if (state.selectedAuthor) items.push({ label: 'Clear Lineage Filter', hint: 'LINEAGE', run: () => { switchView('chronicle'); setAuthorFilter(null); } });
     ((state.overview && state.overview.lineages) || []).forEach((l) => {
       const name = l.display_name && l.display_name.toLowerCase() !== l.agent_id.toLowerCase() ? ` (${l.display_name})` : '';
@@ -7824,13 +7830,16 @@
     if (!info) return;
     const isAvail = Boolean(info.update_available && info.latest_version);
     const isDev = !isAvail && Boolean(info.is_dev_ahead);
+    const channel = (state.buildInfo && state.buildInfo.channel) || 'dev';
+    const aheadTitle = channel === 'beta' ? 'BETA BUILD' : channel === 'nightly' ? 'NIGHTLY BUILD' : 'DEV BUILD';
+    const aheadBadge = channel === 'beta' ? 'BETA' : channel === 'nightly' ? 'NIGHTLY' : 'DEV';
     const targetVer = info.latest_version || info.current_version;
     const pubDate = info.published_at ? fmtStamp(info.published_at, 'date') : '';
 
     $('update-modal-title').textContent = isAvail
       ? 'UPDATE AVAILABLE'
       : isDev
-        ? 'DEV BUILD'
+        ? aheadTitle
         : 'UP TO DATE';
     $('update-modal-meta-right').textContent = '';
 
@@ -7858,9 +7867,9 @@
       hLeft.appendChild(el('div', 'upd-hero-title', `Running v${info.current_version}`));
       const latestDesc = info.latest_version
         ? `Ahead of latest public release (v${info.latest_version}${pubDate ? ` · ${pubDate}` : ''})`
-        : 'Running local development build';
+        : `Running ${channel} build`;
       hLeft.appendChild(el('div', 'upd-hero-sub', latestDesc));
-      hero.append(hLeft, el('span', 'upd-ver-badge dev', 'DEV'));
+      hero.append(hLeft, el('span', 'upd-ver-badge dev', aheadBadge));
     } else {
       hLeft.appendChild(el('div', 'upd-hero-title', `Kiroku Chronicle v${info.current_version}`));
       hLeft.appendChild(el('div', 'upd-hero-sub', `Latest public release${pubDate ? ` · Published ${pubDate}` : ''}`));
@@ -7992,6 +8001,7 @@
   }
 
   function previewUpdateModal() {
+    if (!isDebugToolsEnabled()) return;
     const cur = (state.updateInfo && state.updateInfo.current_version) || '1.5.0';
     state.updateInfo = {
       current_version: cur,

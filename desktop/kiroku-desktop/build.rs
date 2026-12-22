@@ -17,16 +17,37 @@ fn main() {
     let branch =
         git_cmd(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_else(|| "detached".into());
     let dirty = git_cmd(&["status", "--porcelain"]).is_some();
-    let is_release = std::env::var("KIROKU_OFFICIAL_RELEASE").is_ok();
+    let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
+    let explicit_channel = std::env::var("KIROKU_BUILD_CHANNEL")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
 
-    let (title, detail) = if is_release && !dirty {
-        (format!("KIROKU v{ver}"), String::new())
-    } else {
-        let dirty_mark = if dirty { "*" } else { "" };
-        (
+    let channel = match explicit_channel.as_deref() {
+        Some("release" | "prod" | "stable") => "release",
+        Some("beta" | "rc") => "beta",
+        Some("nightly" | "canary") => "nightly",
+        Some("dev") => "dev",
+        _ if std::env::var("KIROKU_OFFICIAL_RELEASE").is_ok() => "release",
+        _ if ver.contains("-beta") || ver.contains("-rc") => "beta",
+        _ if ver.contains("-nightly") || ver.contains("-canary") => "nightly",
+        _ if profile == "release" && !dirty => "release",
+        _ => "dev",
+    };
+
+    let dirty_mark = if dirty { "*" } else { "" };
+    let (title, detail) = match channel {
+        "release" if !dirty => (format!("KIROKU v{ver}"), String::new()),
+        "release" => (format!("KIROKU v{ver}"), format!("{sha}{dirty_mark}")),
+        "beta" => (format!("KIROKU-BETA v{ver}"), format!("{sha}{dirty_mark}")),
+        "nightly" => (
+            format!("KIROKU-NIGHTLY v{ver}"),
+            format!("{sha}{dirty_mark}"),
+        ),
+        _ => (
             format!("KIROKU-DEV v{ver}"),
             format!("{branch} @ {sha}{dirty_mark}"),
-        )
+        ),
     };
 
     if let Some(git_dir) = git_cmd(&["rev-parse", "--git-dir"]) {
@@ -46,6 +67,8 @@ fn main() {
     }
     println!("cargo:rustc-env=KIROKU_BUILD_TITLE={title}");
     println!("cargo:rustc-env=KIROKU_BUILD_DETAIL={detail}");
+    println!("cargo:rustc-env=KIROKU_BUILD_CHANNEL={channel}");
+    println!("cargo:rerun-if-env-changed=KIROKU_BUILD_CHANNEL");
     println!("cargo:rerun-if-env-changed=KIROKU_OFFICIAL_RELEASE");
     tauri_build::build()
 }
