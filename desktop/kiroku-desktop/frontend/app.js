@@ -195,10 +195,11 @@
     verifyingChain: false,
     backingUp: false,
     setup: {
-      step: 'init',
+      step: 'choose',
       status: null,
       busy: null,
       discover: null,
+      discovering: false,
       backfillResult: null,
       backfillMode: 'multi-lineage',
       backfillTarget: '',
@@ -1207,6 +1208,7 @@
     if (now - lastHeroFrame >= 32) {
       lastHeroFrame = now;
       drawHero3DTerrain();
+      if (setupOpen() && state.setup.step === 'choose') drawSetupChoiceCanvases();
     }
     if (state.view === 'graph' && (state.graph3dMode || state.graphAllMode)) {
       draw3DConstellation(motion);
@@ -1352,7 +1354,7 @@
         $('fault-panel').classList.remove('hidden');
         invoke('get_setup_status').then((st) => {
           state.setup.status = st;
-          if (st && st.needs_onboarding && st.kiroku_bin) openSetupWizard('init');
+          if (st && st.needs_onboarding) openSetupWizard('choose');
         }).catch(() => {});
       }
     } finally {
@@ -2549,9 +2551,9 @@
         badge.style.color = res.ok ? 'var(--emerald)' : 'var(--orange)';
       }
       if (state.view === 'ops') renderOps();
-      toast(res.ok
+      showToast(res.ok
         ? `Chain verified clean across ${res.scopes_verified} scopes ✓`
-        : `INTEGRITY ANOMALY: ${res.anomaly_count} issue(s) detected — inspect 05 Ops!`);
+        : `INTEGRITY ANOMALY: ${res.anomaly_count} issue(s) detected — inspect 05 Ops!`, !res.ok);
     } catch (err) {
       reportFault('CHAIN VERIFY FAILED')(err);
     } finally {
@@ -2569,7 +2571,7 @@
     if (trayBtn) { trayBtn.disabled = true; trayBtn.textContent = '↻ BACKING UP…'; }
     try {
       const res = await invoke('run_backup_now');
-      toast(res.summary || 'Backup complete');
+      showToast(res.summary || 'Backup complete');
     } catch (err) {
       reportFault('BACKUP FAILED')(err);
     } finally {
@@ -2592,11 +2594,11 @@
       state.ops = ops;
       if (state.view === 'ops') renderOps();
       if (setupOpen()) renderSetupWizard();
-      toast(res.summary);
+      showToast(res.summary);
     } catch (err) {
       reportFault('MCP APPLY FAILED')(err);
     } finally {
-      if (btn) { btn.disabled = false; btn.textContent = 'APPLY MCP'; }
+      if (btn) { btn.disabled = false; updateWizardPreview(); }
     }
   }
 
@@ -2605,7 +2607,7 @@
     if (btn) { btn.disabled = true; btn.textContent = 'SYNCING…'; }
     try {
       const res = await invoke('run_sync_harnesses', { initMarkers });
-      toast(res.summary);
+      showToast(res.summary);
     } catch (err) {
       reportFault('HARNESS SYNC FAILED')(err);
     } finally {
@@ -2621,12 +2623,180 @@
     $('setup-backdrop').classList.add('hidden');
   }
 
+  function buildAutonomousBootstrapPrompt(st) {
+    const detected = ((state.ops && state.ops.harnesses) || [])
+      .filter((h) => h.detected)
+      .map((h) => `${h.name} (${h.mcp_wired ? (h.slug === 'hermes' ? 'plugin wired' : 'wired') : 'not wired'})`);
+    const existing = st && st.db_exists;
+    return [
+      existing
+        ? 'Please review and complete my Kiroku setup and historical backpropagation using Kiroku\'s canonical BOOTSTRAP.md runbook.'
+        : 'Please set up Kiroku (記録) for me end-to-end by following Kiroku\'s canonical BOOTSTRAP.md runbook.',
+      '',
+      '## Local Environment Context',
+      `- Data directory: \`${(st && st.data_dir) || '~/.local/share/kiroku'}\``,
+      `- Store status: ${existing ? `existing chronicle (${fmtNum(st.episodes)} episodes, ${fmtNum(st.raw_turns)} raw turns)` : 'fresh installation (not yet initialized)'}`,
+      `- CLI binary: \`${(st && st.kiroku_bin) || 'not yet installed — install prebuilt release or build from rust/'}\``,
+      detected.length ? `- Detected harnesses: ${detected.join(', ')}` : '- Harnesses: probe my machine for Claude Code, Antigravity/T3, Codex, Cursor, OpenCode, Grok, Hermes Agent, and Pi/OMP.',
+      '',
+      '## Steps',
+      '1. Confirm my preferences first (Multi-Lineage vs Single-Agent mode, which harnesses/profiles to connect, and whether I want English-primary or Multilingual/CJK embeddings).',
+      '2. Run `kiroku init --recommend` (read-only hardware probe) and initialize/configure with the recommended ONNX tier.',
+      '3. Wire MCP into my chosen harnesses (`kiroku install-mcp --apply`), use `kiroku install-hermes-plugin --apply` for Hermes Agent, and run `kiroku sync-harnesses --apply --init-markers`.',
+      '4. Run `kiroku backfill-prepare --discover`, show me any unmapped/fallback models to alias via `kiroku alias set`, then run `kiroku backfill-prepare` so each lineage can self-author its own autobiographical history.',
+      '5. Verify everything with `kiroku doctor` and `kiroku verify`.',
+    ].join('\n');
+  }
+
+  function drawSetupChoiceCanvases() {
+    const isLight = state.theme === 'light';
+    const t = state.time;
+
+    // Left 3D canvas: rotating icosahedral / orbital neural prism (Autonomous Setup)
+    const cAuto = $('setup-canvas-auto');
+    if (cAuto) {
+      const rect = cAuto.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const w = Math.round(rect.width * dpr), h = Math.round(rect.height * dpr);
+        if (cAuto.width !== w || cAuto.height !== h) { cAuto.width = w; cAuto.height = h; }
+        const ctx = cAuto.getContext('2d');
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        const cw = rect.width, ch = rect.height;
+        ctx.clearRect(0, 0, cw, ch);
+
+        const cx = cw * 0.5, cy = ch * 0.52, scale = Math.min(cw, ch) * 0.34;
+        const phi = (1 + Math.sqrt(5)) / 2;
+        const rawVerts = [
+          [-1, phi, 0], [1, phi, 0], [-1, -phi, 0], [1, -phi, 0],
+          [0, -1, phi], [0, 1, phi], [0, -1, -phi], [0, 1, -phi],
+          [phi, 0, -1], [phi, 0, 1], [-phi, 0, -1], [-phi, 0, 1],
+        ];
+        const ay = t * 0.55, ax = 0.42 + Math.sin(t * 0.35) * 0.18;
+        const proj = rawVerts.map(([x, y, z]) => {
+          const x1 = x * Math.cos(ay) - z * Math.sin(ay);
+          const z1 = x * Math.sin(ay) + z * Math.cos(ay);
+          const y2 = y * Math.cos(ax) - z1 * Math.sin(ax);
+          const z2 = y * Math.sin(ax) + z1 * Math.cos(ax);
+          const p = 3.6 / (4.4 - z2);
+          return [cx + x1 * scale * 0.55 * p, cy + y2 * scale * 0.55 * p, z2];
+        });
+
+        const cyan = token('cyan');
+        const mag = token('magenta');
+        // Outer orbital rings
+        ctx.save();
+        ctx.strokeStyle = isLight ? 'rgba(0,111,148,0.22)' : 'rgba(56,232,255,0.22)';
+        ctx.lineWidth = 1;
+        for (let ring = 0; ring < 2; ring++) {
+          ctx.beginPath();
+          ctx.ellipse(cx, cy, scale * (1.08 + ring * 0.24), scale * (0.38 + ring * 0.14), (ring ? -0.35 : 0.32) + Math.sin(t * 0.4) * 0.08, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        // Icosahedron edges
+        ctx.strokeStyle = cyan;
+        ctx.lineWidth = 1.15;
+        ctx.beginPath();
+        for (let i = 0; i < rawVerts.length; i++) {
+          for (let j = i + 1; j < rawVerts.length; j++) {
+            const dx = rawVerts[i][0] - rawVerts[j][0];
+            const dy = rawVerts[i][1] - rawVerts[j][1];
+            const dz = rawVerts[i][2] - rawVerts[j][2];
+            if (dx * dx + dy * dy + dz * dz < 4.5) {
+              ctx.moveTo(proj[i][0], proj[i][1]);
+              ctx.lineTo(proj[j][0], proj[j][1]);
+            }
+          }
+        }
+        ctx.globalAlpha = isLight ? 0.65 : 0.55;
+        ctx.stroke();
+        // Glowing nodes
+        ctx.globalAlpha = 1;
+        proj.forEach(([x, y, z], idx) => {
+          const r = 2.2 + (z + 2) * 0.65;
+          ctx.fillStyle = idx % 4 === 0 ? mag : cyan;
+          ctx.beginPath();
+          ctx.arc(x, y, Math.max(1.5, r), 0, Math.PI * 2);
+          ctx.fill();
+        });
+        ctx.restore();
+      }
+    }
+
+    // Right 3D canvas: tactical wireframe perspective grid + floating calibration cube (Human Setup)
+    const cHuman = $('setup-canvas-human');
+    if (cHuman) {
+      const rect = cHuman.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const w = Math.round(rect.width * dpr), h = Math.round(rect.height * dpr);
+        if (cHuman.width !== w || cHuman.height !== h) { cHuman.width = w; cHuman.height = h; }
+        const ctx = cHuman.getContext('2d');
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        const cw = rect.width, ch = rect.height;
+        ctx.clearRect(0, 0, cw, ch);
+
+        const cx = cw * 0.5, cy = ch * 0.52;
+        const em = token('emerald');
+        const amb = token('amber');
+        // Perspective tactical floor grid
+        ctx.save();
+        ctx.strokeStyle = isLight ? 'rgba(13,122,74,0.2)' : 'rgba(52,211,153,0.2)';
+        ctx.lineWidth = 1;
+        const horizon = ch * 0.58;
+        for (let i = -5; i <= 5; i++) {
+          ctx.beginPath();
+          ctx.moveTo(cx + i * 16, horizon);
+          ctx.lineTo(cx + i * 54, ch + 8);
+          ctx.stroke();
+        }
+        const phase = (t * 0.45) % 1;
+        for (let r = 0; r < 6; r++) {
+          const f = (r + phase) / 6;
+          const y = horizon + f * f * (ch - horizon + 8);
+          ctx.beginPath();
+          ctx.moveTo(0, y);
+          ctx.lineTo(cw, y);
+          ctx.stroke();
+        }
+
+        // Rotating 3D wireframe cube + inner reticle
+        const s = Math.min(cw, ch) * 0.24;
+        const ay = -t * 0.45, ax = 0.52;
+        const cube = [
+          [-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],
+          [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1],
+        ].map(([x, y, z]) => {
+          const x1 = x * Math.cos(ay) - z * Math.sin(ay);
+          const z1 = x * Math.sin(ay) + z * Math.cos(ay);
+          const y2 = y * Math.cos(ax) - z1 * Math.sin(ax);
+          const z2 = y * Math.sin(ax) + z1 * Math.cos(ax);
+          const p = 3.4 / (4.4 - z2);
+          return [cx + x1 * s * p, cy * 0.88 + y2 * s * p];
+        });
+        const edges = [
+          [0, 1], [1, 2], [2, 3], [3, 0],
+          [4, 5], [5, 6], [6, 7], [7, 4],
+          [0, 4], [1, 5], [2, 6], [3, 7],
+        ];
+        ctx.strokeStyle = em;
+        ctx.lineWidth = 1.3;
+        ctx.beginPath();
+        edges.forEach(([a, b]) => { ctx.moveTo(cube[a][0], cube[a][1]); ctx.lineTo(cube[b][0], cube[b][1]); });
+        ctx.stroke();
+        ctx.fillStyle = amb;
+        cube.forEach(([x, y]) => { ctx.fillRect(x - 2, y - 2, 4, 4); });
+        ctx.restore();
+      }
+    }
+  }
+
   async function openSetupWizard(step) {
     closeCmdk();
     closeSpotlight(false);
     $('tray-popover').classList.add('hidden');
     $('setup-backdrop').classList.remove('hidden');
-    if (step) state.setup.step = step;
+    state.setup.step = step || 'choose';
     renderSetupWizard();
     try {
       const [st, cat] = await Promise.all([
@@ -2635,9 +2805,6 @@
       ]);
       state.setup.status = st;
       if (cat) state.embedderCatalog = cat;
-      if (!step) {
-        state.setup.step = st.needs_onboarding ? 'init' : 'backfill';
-      }
       if (!state.setup.initDraft) {
         const cfg = state.configOriginal;
         const sysTz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
@@ -2658,6 +2825,10 @@
       reportFault('SETUP STATUS FAILED')(err);
     }
     renderSetupWizard();
+    if (state.setup.step === 'choose') drawSetupChoiceCanvases();
+    if (state.setup.step === 'backfill' && !state.setup.discover && state.setup.status && state.setup.status.kiroku_bin) {
+      runBackfillDiscover({ quiet: true });
+    }
   }
 
   async function runSetupInit() {
@@ -2669,7 +2840,7 @@
       const res = await invoke('run_kiroku_init', { req: s.initDraft });
       s.status = await invoke('get_setup_status');
       await refreshAll();
-      toast(res.summary);
+      showToast(res.summary);
       s.step = 'harnesses';
     } catch (err) {
       reportFault('KIROKU INIT FAILED')(err);
@@ -2679,17 +2850,21 @@
     }
   }
 
-  async function runBackfillDiscover() {
+  async function runBackfillDiscover({ quiet = false } = {}) {
     const s = state.setup;
-    if (s.busy) return;
+    if (s.busy || s.discovering) return;
+    s.discovering = true;
     s.busy = 'Scanning installed harnesses for historical transcripts…';
     renderSetupWizard();
     try {
       s.discover = await invoke('discover_backfill');
-      toast(`Discovered ${fmtNum(s.discover.total_turns)} turns across ${s.discover.harnesses.length} harness${s.discover.harnesses.length === 1 ? '' : 'es'}`);
+      if (!quiet) {
+        showToast(`Discovered ${fmtNum(s.discover.total_turns)} turns across ${s.discover.harnesses.length} harness${s.discover.harnesses.length === 1 ? '' : 'es'}`);
+      }
     } catch (err) {
       reportFault('TRANSCRIPT SCAN FAILED')(err);
     } finally {
+      s.discovering = false;
       s.busy = null;
       renderSetupWizard();
     }
@@ -2713,7 +2888,7 @@
       state.configOriginal = cfg;
       state.configDraft = JSON.parse(JSON.stringify(cfg));
       state.setup.discover = await invoke('discover_backfill');
-      toast(`Mapped ${modelName} → ${slug}`);
+      showToast(`Mapped ${modelName} → ${slug}`);
     } catch (err) {
       reportFault('ALIAS MAP FAILED')(err);
     } finally {
@@ -2740,7 +2915,7 @@
       s.backfillResult = res;
       s.status = await invoke('get_setup_status');
       await refreshAll();
-      toast(res.summary);
+      showToast(res.summary);
     } catch (err) {
       reportFault('BACKFILL PREPARE FAILED')(err);
     } finally {
@@ -2753,7 +2928,10 @@
     if (!setupOpen()) return;
     const s = state.setup;
     const st = s.status;
-    document.querySelectorAll('.setup-step').forEach((b) => b.classList.toggle('active', b.dataset.step === s.step));
+    document.querySelectorAll('.setup-step').forEach((b) => {
+      const active = b.dataset.step === s.step || (s.step === 'autonomous' && b.dataset.step === 'choose');
+      b.classList.toggle('active', active);
+    });
 
     const body = $('setup-body');
     const footStatus = $('setup-foot-status');
@@ -2773,7 +2951,7 @@
       body.appendChild(bar);
     }
 
-    if (!st.kiroku_bin) {
+    if (!st.kiroku_bin && s.step !== 'choose' && s.step !== 'autonomous') {
       const warn = el('div', 'rigor-status-banner');
       warn.style.borderLeftColor = 'var(--orange)';
       const desc = el('div', 'mono-dim');
@@ -2784,6 +2962,84 @@
 
     footStatus.textContent = `${st.data_dir}${st.kiroku_bin ? ' · CLI READY' : ' · CLI MISSING'}`;
 
+    if (s.step === 'choose') {
+      const intro = el('div', 'setup-choose-intro');
+      intro.append(
+        el('div', 'mono-strong', st.db_exists ? 'CHOOSE HOW TO CONFIGURE OR BACKPROPAGATE KIROKU' : 'WELCOME TO KIROKU CHRONICLE'),
+        el('div', 'cfg-desc', st.db_exists
+          ? 'Hand the setup & backfill runbook to your primary AI agent, or walk through each step manually.'
+          : 'Start fast by letting your primary AI agent run BOOTSTRAP.md, or configure everything step-by-step yourself.')
+      );
+      const grid = el('div', 'setup-choice-grid');
+
+      const cardAuto = el('button', 'setup-choice-card choice-auto');
+      cardAuto.type = 'button';
+      const canvasAuto = el('canvas', 'setup-choice-canvas');
+      canvasAuto.id = 'setup-canvas-auto';
+      const autoBody = el('div', 'setup-choice-body');
+      const autoHead = el('div', 'setup-choice-head');
+      autoHead.append(el('span', 'setup-choice-title', 'AUTONOMOUS SETUP'), el('span', 'embed-tag rec', 'RECOMMENDED'));
+      autoBody.append(
+        autoHead,
+        el('div', 'cfg-desc', 'Hand BOOTSTRAP.md + a tailored handoff prompt to your primary AI agent (Claude Code, Antigravity, Codex, Hermes, OpenCode…).'),
+        el('div', 'setup-choice-cta', 'GENERATE AGENT HANDOFF →')
+      );
+      cardAuto.append(canvasAuto, autoBody);
+      cardAuto.addEventListener('click', () => { s.step = 'autonomous'; renderSetupWizard(); });
+
+      const cardHuman = el('button', 'setup-choice-card choice-human');
+      cardHuman.type = 'button';
+      const canvasHuman = el('canvas', 'setup-choice-canvas');
+      canvasHuman.id = 'setup-canvas-human';
+      const humanBody = el('div', 'setup-choice-body');
+      const humanHead = el('div', 'setup-choice-head');
+      humanHead.append(el('span', 'setup-choice-title', 'HUMAN SETUP'), el('span', 'embed-tag cjk', 'GUIDED 3 STEPS'));
+      humanBody.append(
+        humanHead,
+        el('div', 'cfg-desc', 'Configure store & embeddings, wire harnesses / Hermes plugin, and inspect model → lineage backfill mappings visually.'),
+        el('div', 'setup-choice-cta', 'START MANUAL WIZARD →')
+      );
+      cardHuman.append(canvasHuman, humanBody);
+      cardHuman.addEventListener('click', () => { s.step = 'init'; renderSetupWizard(); });
+
+      grid.append(cardAuto, cardHuman);
+      body.append(intro, grid);
+      requestAnimationFrame(drawSetupChoiceCanvases);
+      return;
+    }
+
+    if (s.step === 'autonomous') {
+      const promptText = buildAutonomousBootstrapPrompt(st);
+      const g = el('div', 'cfg-group');
+      const head = makeGroupTitle('AUTONOMOUS AGENT HANDOFF (`BOOTSTRAP.md`)');
+      head.classList.add('with-action');
+      const acts = el('div', 'reader-actions');
+      const btnCopyMd = el('button', 'mini-btn', 'COPY FULL BOOTSTRAP.MD');
+      btnCopyMd.type = 'button';
+      btnCopyMd.addEventListener('click', () => copyText(st.bootstrap_md || '', 'BOOTSTRAP.MD'));
+      const btnCopyPrompt = el('button', 'mini-btn accent', 'COPY AGENT PROMPT');
+      btnCopyPrompt.type = 'button';
+      btnCopyPrompt.addEventListener('click', () => copyText(promptText, 'AUTONOMOUS SETUP PROMPT'));
+      acts.append(btnCopyMd, btnCopyPrompt);
+      head.appendChild(acts);
+      g.appendChild(head);
+      g.appendChild(el('div', 'cfg-desc', 'Paste this brief into your primary coding agent. It confirms your preferences first, probes hardware, wires MCP/Hermes, and prepares historical backfill.'));
+      g.appendChild(el('pre', 'prompt-preview auto-brief-pre', promptText));
+      body.appendChild(g);
+
+      const btnBack = el('button', 'mini-btn', '← MODE');
+      btnBack.type = 'button';
+      btnBack.addEventListener('click', () => { s.step = 'choose'; renderSetupWizard(); });
+      const btnCopyMain = el('button', 'inv-btn', 'COPY AGENT PROMPT');
+      btnCopyMain.type = 'button';
+      btnCopyMain.addEventListener('click', () => copyText(promptText, 'AUTONOMOUS SETUP PROMPT'));
+      const btnHuman = el('button', 'mini-btn', 'HUMAN SETUP →');
+      btnHuman.type = 'button';
+      btnHuman.addEventListener('click', () => { s.step = 'init'; renderSetupWizard(); });
+      footActions.append(btnBack, btnHuman, btnCopyMain);
+      return;
+    }
+
     if (s.step === 'init') {
       const d = s.initDraft || {
         agent_id: 'neon', embed_model: 'balanced', user_aliases: ['user'], timezone: 'UTC',
@@ -2791,23 +3047,10 @@
       };
       s.initDraft = d;
 
-      const statusStrip = el('div', 'chip-row');
-      statusStrip.append(
-        el('span', st.db_exists ? 'wired-pill' : 'pin-pill', st.db_exists ? `DB READY (${fmtNum(st.episodes)} ep · ${fmtNum(st.raw_turns)} raw)` : 'DB NOT INITIALIZED'),
-        el('span', st.config_exists ? 'wired-pill' : 'pin-pill', st.config_exists ? 'CONFIG.TOML PRESENT' : 'NEW CONFIG.TOML'),
-        el('span', st.kiroku_bin ? 'wired-pill' : 'embed-tag warn', st.kiroku_bin ? 'CLI DETECTED ✓' : 'CLI NOT FOUND')
-      );
-      body.appendChild(statusStrip);
-
       const g = el('div', 'cfg-group');
-      g.appendChild(makeGroupTitle('BOOTSTRAP STORE, IDENTITY & EMBEDDER'));
+      g.appendChild(makeGroupTitle('IDENTITY, TIMEZONE & EMBEDDINGS'));
       g.appendChild(makeRow(
-        'Default Lineage (`defaults.agent_id`)',
-        'Fallback agent identity when KIROKU_AGENT_ID is unset.',
-        makeTextInput(d.agent_id, 'neon', (v) => { d.agent_id = v.trim(); })
-      ));
-      g.appendChild(makeRow(
-        'User Subject Aliases (`user.aliases`)',
+        'Your Names / User Aliases (`user.aliases`)',
         'Names agents use to refer to you in facts & user profile memory.',
         makeTagAutocomplete(d.user_aliases, ['user', st.os_username].filter(Boolean), 'Add alias…', (next) => { d.user_aliases = next; })
       ));
@@ -2835,19 +3078,27 @@
         'Incrementally indexes active harness chats inside the shared daemon.',
         makeToggle(d.watcher_enabled, (v) => { d.watcher_enabled = v; })
       ));
+      g.appendChild(makeRow(
+        'Fallback Lineage (`defaults.agent_id`)',
+        'Used only when a harness call omits KIROKU_AGENT_ID.',
+        makeSelect(defaultLineageOptions(d.agent_id), d.agent_id, (v) => { d.agent_id = v; }, { searchable: true })
+      ));
       body.appendChild(g);
 
-      const btnRun = el('button', 'inv-btn', st.db_exists ? 'RE-RUN INIT' : 'INITIALIZE KIROKU');
+      const btnBack = el('button', 'mini-btn', '← MODE');
+      btnBack.type = 'button';
+      btnBack.addEventListener('click', () => { s.step = 'choose'; renderSetupWizard(); });
+      const btnRun = el('button', st.db_exists ? 'mini-btn' : 'inv-btn', st.db_exists ? 'RE-RUN INIT' : 'INITIALIZE KIROKU');
       btnRun.type = 'button';
       btnRun.disabled = Boolean(s.busy) || !st.kiroku_bin;
       btnRun.addEventListener('click', runSetupInit);
-      const btnNext = el('button', 'mini-btn', 'HARNESSES →');
+      const btnNext = el('button', st.db_exists ? 'inv-btn' : 'mini-btn', 'NEXT: HARNESSES →');
       btnNext.type = 'button';
       btnNext.addEventListener('click', () => { s.step = 'harnesses'; renderSetupWizard(); });
-      footActions.append(btnRun, btnNext);
+      footActions.append(btnBack, btnRun, btnNext);
     } else if (s.step === 'harnesses') {
       const g = el('div', 'cfg-group');
-      const head = makeGroupTitle('DETECTED HARNESSES & MCP WIRING');
+      const head = makeGroupTitle('DETECTED HARNESSES & PLUGINS');
       head.classList.add('with-action');
       const btnSync = el('button', 'mini-btn', 'SYNC SKILLS & PLUGINS');
       btnSync.type = 'button';
@@ -2901,18 +3152,31 @@
       }
       body.appendChild(g);
 
+      const btnBack = el('button', 'mini-btn', '← CONFIGURE');
+      btnBack.type = 'button';
+      btnBack.addEventListener('click', () => { s.step = 'init'; renderSetupWizard(); });
       const btnNext = el('button', 'inv-btn', 'NEXT: BACKFILL HISTORY →');
       btnNext.type = 'button';
-      btnNext.addEventListener('click', () => { s.step = 'backfill'; renderSetupWizard(); });
-      footActions.appendChild(btnNext);
+      btnNext.addEventListener('click', () => {
+        s.step = 'backfill';
+        renderSetupWizard();
+        if (!s.discover && st.kiroku_bin) runBackfillDiscover({ quiet: true });
+      });
+      footActions.append(btnBack, btnNext);
     } else if (s.step === 'backfill') {
+      if (!s.discover && !s.discovering && !s.busy && st.kiroku_bin) {
+        runBackfillDiscover({ quiet: true });
+      }
+      body.appendChild(el('div', 'cfg-desc',
+        'Backpropagation indexes your past chat logs into raw_index and generates a self-authoring prompt per lineage so each AI can write its own autobiographical memories.'));
+
       const gScan = el('div', 'cfg-group');
-      const scanHead = makeGroupTitle('STEP 1 · DISCOVER HISTORICAL TRANSCRIPTS (READ-ONLY)');
+      const scanHead = makeGroupTitle('DISCOVERED TRANSCRIPTS & LINEAGE ROUTING');
       scanHead.classList.add('with-action');
-      const btnScan = el('button', 'mini-btn accent', s.discover ? 'RE-SCAN' : 'SCAN HARNESSES');
+      const btnScan = el('button', 'mini-btn', 'RE-SCAN');
       btnScan.type = 'button';
       btnScan.disabled = Boolean(s.busy) || !st.kiroku_bin;
-      btnScan.addEventListener('click', runBackfillDiscover);
+      btnScan.addEventListener('click', () => runBackfillDiscover({ quiet: false }));
       scanHead.appendChild(btnScan);
       gScan.appendChild(scanHead);
 
@@ -2930,12 +3194,12 @@
           pi_omp: 'omp',
         };
         const chips = el('div', 'chip-row');
-        chips.appendChild(el('span', 'wired-pill', `${fmtNum(disc.total_turns)} TOTAL TURNS`));
+        chips.appendChild(el('span', 'wired-pill', `${fmtNum(disc.total_turns)} TURNS`));
         disc.harnesses.forEach(([h, n]) => {
           const chip = el('span', 'tag-chip harness-turn-chip');
           const iconSlug = HARNESS_ICON_MAP[h];
           if (iconSlug) chip.appendChild(makeAgentAvatar(iconSlug, { size: 15, harness: iconSlug }));
-          chip.appendChild(el('span', '', `${h.replace(/_/g, ' ')}: ${fmtNum(n)}`));
+          chip.appendChild(el('span', '', `${h.replace(/_/g, ' ')} ${fmtNum(n)}`));
           chips.appendChild(chip);
         });
         gScan.appendChild(chips);
@@ -2963,25 +3227,22 @@
             row.style.borderLeft = `3px solid ${m.is_fallback ? 'var(--orange)' : linColor}`;
 
             const left = el('div', 'model-map-left');
-            const wsList = (m.workspaces || []).filter((w) => w && !/^unknown$/i.test(w)).slice(0, 3);
-            const subText = `${fmtNum(m.turns)} turns · ${m.sessions} sess${wsList.length ? ` · ${wsList.join(', ')}` : ''}`;
             left.append(
               el('span', 'mono-strong', m.model_name || '(unknown model)'),
-              el('span', 'mono-dim', subText)
+              el('span', 'mono-dim', `${fmtNum(m.turns)} turns · ${m.sessions} sessions`)
             );
 
-            const right = el('div', 'drive-row-actions');
-            const linChip = el('span', 'lineage-target-pill');
-            linChip.style.borderColor = linColor;
+            const right = el('div', 'model-map-right');
+            const linTarget = el('span', 'lineage-target');
             const linName = el('span', 'mono-strong', (m.resolved_lineage || 'default').toUpperCase());
             linName.style.color = linColor;
-            linChip.append(makeAgentAvatar(m.resolved_lineage, { size: 18 }), linName);
-            right.append(el('span', 'mono-dim', '→'), linChip);
+            linTarget.append(makeAgentAvatar(m.resolved_lineage, { size: 22 }), linName);
+            right.append(el('span', 'mono-dim', '→'), linTarget);
             if (m.is_fallback) right.appendChild(el('span', 'embed-tag warn', 'FALLBACK'));
 
             const isEditing = s.remapModel === m.model_name;
             if (m.model_name) {
-              const btnToggle = el('button', 'mini-btn' + (m.is_fallback ? ' accent' : ''), isEditing ? 'CANCEL' : 'REMAP');
+              const btnToggle = el('button', 'mini-btn remap-btn' + (m.is_fallback ? ' accent' : ''), isEditing ? 'CANCEL' : 'REMAP');
               btnToggle.type = 'button';
               btnToggle.disabled = Boolean(s.busy);
               btnToggle.addEventListener('click', () => {
@@ -3030,14 +3291,14 @@
           }
         }
       } else {
-        gScan.appendChild(el('div', 'mono-dim', 'Run a read-only scan across Antigravity, Claude Code, Codex, OpenCode, Grok, Hermes, Cursor, T3 & OMP to verify model → lineage routing before extracting.'));
+        gScan.appendChild(el('div', 'mono-dim', 'Scanning installed harnesses for historical transcripts…'));
       }
 
       const gRun = el('div', 'cfg-group');
-      gRun.appendChild(makeGroupTitle('STEP 2 · EXTRACT & GENERATE SELF-AUTHORING BRIEFS'));
+      gRun.appendChild(makeGroupTitle('BACKPROPAGATION OPTIONS'));
       gRun.appendChild(makeRow(
-        'Backpropagation Mode',
-        '`multi-lineage` generates one voice-isolated brief per model; `single` merges into one agent.',
+        'Lineage Mode',
+        '`multi-lineage` creates one voice-isolated prompt per AI lineage; `single` merges everything into one agent.',
         makeSelect(
           [
             { value: 'multi-lineage', label: 'MULTI-LINEAGE', sub: 'Voice-isolated per model' },
@@ -3050,32 +3311,26 @@
       ));
       const targetOpts = [{ value: '', label: 'ALL DISCOVERED LINEAGES' }, ...defaultLineageOptions('')];
       gRun.appendChild(makeRow(
-        'Target Lineage (Optional)',
-        'Limit prompt generation to one lineage, or leave as ALL.',
+        'Filter Lineage (Optional)',
+        'Generate a prompt for one specific lineage, or leave as ALL.',
         makeSelect(targetOpts, s.backfillTarget, (v) => { s.backfillTarget = v; }, { searchable: true })
       ));
       gRun.appendChild(makeRow(
-        'Compute Local ONNX Embeddings',
-        'Also embeds newly indexed raw turns during extraction (slower on huge archives).',
+        'Embed New Turns Immediately',
+        'Computes local ONNX vectors during extraction (the background watcher also embeds automatically).',
         makeToggle(s.backfillEmbed, (v) => { s.backfillEmbed = v; })
       ));
 
+      body.append(gScan, gRun);
+
       const freshRun = Boolean(s.backfillResult && s.backfillResult.prompts);
       const prompts = freshRun ? s.backfillResult.prompts : (st.existing_prompts || []);
-      const gPrompts = el('div', 'cfg-group');
-      gPrompts.appendChild(makeGroupTitle(
-        freshRun
-          ? `STEP 3 · GENERATED SELF-AUTHORING BRIEFS (${prompts.length})`
-          : `STEP 3 · SAVED BRIEFS ON DISK (${prompts.length})`
-      ));
-      if (!freshRun && prompts.length) {
-        gPrompts.appendChild(el('div', 'mono-dim', 'Previously generated briefs found on disk. Click EXTRACT & GENERATE BRIEFS below to generate fresh briefs for all discovered lineages.'));
-      }
-      if (!prompts.length) {
-        const em = el('div', 'mono-dim');
-        appendInlineMd(em, 'Click EXTRACT & GENERATE BRIEFS below to create per-lineage digests and prompts under `<data_dir>/extracted/backfill_prompts/`.');
-        gPrompts.appendChild(em);
-      } else {
+      if (prompts.length) {
+        const gPrompts = el('div', 'cfg-group');
+        gPrompts.appendChild(makeGroupTitle(`READY-TO-PASTE SELF-AUTHORING PROMPTS (${prompts.length})`));
+        gPrompts.appendChild(el('div', 'cfg-desc', freshRun
+          ? 'Paste each prompt into a chat with that AI lineage so it reads its extracted digest and authors its own first-person memories.'
+          : 'Prompts saved from an earlier run. Click INDEX & GENERATE PROMPTS below to refresh prompts for all discovered lineages.'));
         const plist = el('div', 'prompt-list');
         prompts.forEach((p) => {
           const card = el('div', 'prompt-card');
@@ -3086,6 +3341,7 @@
           name.style.color = colorFor(p.lineage);
           idWrap.append(makeAgentAvatar(p.lineage, { size: 22 }), name);
           if (p.turns) idWrap.appendChild(el('span', 'mono-dim', `${fmtNum(p.turns)} turns`));
+          else if (!freshRun) idWrap.appendChild(el('span', 'mono-dim', 'saved from earlier run'));
           const acts = el('div', 'reader-actions');
           const expanded = s.expandedPrompt === p.lineage;
           const btnView = el('button', 'mini-btn', expanded ? 'HIDE' : 'PREVIEW');
@@ -3096,26 +3352,27 @@
           });
           const btnCopy = el('button', 'mini-btn accent', 'COPY PROMPT');
           btnCopy.type = 'button';
-          btnCopy.addEventListener('click', () => copyText(p.prompt_text, `${p.lineage.toUpperCase()} BACKFILL BRIEF`));
+          btnCopy.addEventListener('click', () => copyText(p.prompt_text, `${p.lineage.toUpperCase()} BACKFILL PROMPT`));
           acts.append(btnView, btnCopy);
           top.append(idWrap, acts);
           card.appendChild(top);
           if (expanded) {
-            const pre = el('pre', 'prompt-preview', p.prompt_text);
-            card.appendChild(pre);
+            card.appendChild(el('pre', 'prompt-preview', p.prompt_text));
           }
           plist.appendChild(card);
         });
         gPrompts.appendChild(plist);
+        body.appendChild(gPrompts);
       }
 
-      body.append(gScan, gRun, gPrompts);
-
-      const btnExec = el('button', 'inv-btn', 'EXTRACT & GENERATE BRIEFS');
+      const btnBack = el('button', 'mini-btn', '← HARNESSES');
+      btnBack.type = 'button';
+      btnBack.addEventListener('click', () => { s.step = 'harnesses'; renderSetupWizard(); });
+      const btnExec = el('button', 'inv-btn', 'INDEX & GENERATE PROMPTS');
       btnExec.type = 'button';
       btnExec.disabled = Boolean(s.busy) || !st.kiroku_bin;
       btnExec.addEventListener('click', runBackfillExtract);
-      footActions.appendChild(btnExec);
+      footActions.append(btnBack, btnExec);
     }
   }
 
@@ -4222,7 +4479,7 @@
     }
     state.embedderDownloading = model.preset;
     renderSettingsPanel();
-    toast(`Downloading ${model.model_id} (~${model.approx_disk_mb} MB)…`);
+    showToast(`Downloading ${model.model_id} (~${model.approx_disk_mb} MB)…`);
     try {
       const res = await invoke('download_embedder_model', { preset: model.preset });
       const [cfg, cat] = await Promise.all([
@@ -4233,7 +4490,7 @@
       state.configOriginal = cfg;
       state.configDraft = JSON.parse(JSON.stringify(cfg));
       renderConfigPath(cfg);
-      toast(res.summary);
+      showToast(res.summary);
       if (res.needs_reembed) {
         await copyText('kiroku embed-missing --rechunk', res.summary);
       }
@@ -4558,7 +4815,7 @@
       btnCreate.type = 'button';
       const create = () => {
         const slug = idInp.value.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^[-_]+|[-_]+$/g, '');
-        if (!slug || NON_AGENTS.has(slug)) { toast('Enter a valid lineage slug (a-z, 0-9, -, _).'); return; }
+        if (!slug || NON_AGENTS.has(slug)) { showToast('Enter a valid lineage slug (a-z, 0-9, -, _).', true); return; }
         let nextAliases = setPairEntry(d.aliases, slug, slug);
         aliasInp.value.split(',').map((s) => s.trim()).filter(Boolean).forEach((al) => {
           nextAliases = setPairEntry(nextAliases, al.toLowerCase(), slug);
@@ -4568,7 +4825,7 @@
         state.lineageCreatorOpen = false;
         renderSettingsPanel();
         renderSettingsDiff();
-        toast(`Staged lineage "${slug}" in [aliases]`);
+        showToast(`Staged lineage "${slug}" in [aliases]`);
       };
       btnCreate.addEventListener('click', create);
       [idInp, aliasInp, avInp].forEach((n) => n.addEventListener('keydown', (e) => {
@@ -5223,7 +5480,7 @@
     if (state.configSaving) return;
     const orig = state.configOriginal;
     if (!orig || orig.config_error) {
-      toast('Fix config.toml syntax error before saving.');
+      showToast('Fix config.toml syntax error before saving.', true);
       return;
     }
     const req = buildConfigSaveRequest();
@@ -5267,7 +5524,7 @@
       const reloadNote = res.daemon_reloaded
         ? ` · Daemon reloaded${res.daemon_pid ? ` (PID ${res.daemon_pid})` : ''}`
         : (res.warning ? ` · ${res.warning}` : '');
-      toast(`Saved ${res.applied_changes} change${res.applied_changes === 1 ? '' : 's'} to config.toml${reloadNote}`);
+      showToast(`Saved ${res.applied_changes} change${res.applied_changes === 1 ? '' : 's'} to config.toml${reloadNote}`);
     } catch (err) {
       reportFault('CONFIG SAVE FAILED')(err);
     } finally {
@@ -5853,12 +6110,13 @@
   $('btn-apply-mcp').addEventListener('click', () => applySelectedHarnessMcp());
   $('btn-sync-harnesses').addEventListener('click', () => runSyncHarnesses(true));
   $('btn-open-setup').addEventListener('click', () => openSetupWizard());
-  $('btn-fault-setup').addEventListener('click', () => openSetupWizard('init'));
+  $('btn-fault-setup').addEventListener('click', () => openSetupWizard('choose'));
   $('btn-setup-close').addEventListener('click', closeSetupWizard);
   $('setup-backdrop').addEventListener('click', (e) => { if (e.target === $('setup-backdrop')) closeSetupWizard(); });
   document.querySelectorAll('.setup-step').forEach((btn) => btn.addEventListener('click', () => {
     state.setup.step = btn.dataset.step;
     renderSetupWizard();
+    if (btn.dataset.step === 'choose') requestAnimationFrame(drawSetupChoiceCanvases);
   }));
 
   $('cmdk-backdrop').addEventListener('click', (e) => { if (e.target === $('cmdk-backdrop')) closeCmdk(); });

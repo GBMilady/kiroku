@@ -415,6 +415,7 @@ pub struct SetupStatusSnapshot {
     pub raw_turns: i64,
     pub needs_onboarding: bool,
     pub existing_prompts: Vec<BackfillPromptItem>,
+    pub bootstrap_md: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3166,6 +3167,7 @@ impl DesktopStore {
             raw_turns,
             needs_onboarding,
             existing_prompts,
+            bootstrap_md: include_str!("../../../BOOTSTRAP.md").to_string(),
         })
     }
 
