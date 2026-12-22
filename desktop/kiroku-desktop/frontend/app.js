@@ -3002,7 +3002,7 @@
       canvasHuman.id = 'setup-canvas-human';
       const humanBody = el('div', 'setup-choice-body');
       const humanHead = el('div', 'setup-choice-head');
-      humanHead.append(el('span', 'setup-choice-title', 'HUMAN SETUP'), el('span', 'embed-tag cjk', 'GUIDED 3 STEPS'));
+      humanHead.append(el('span', 'setup-choice-title', 'HUMAN SETUP'), el('span', 'embed-tag cjk', 'GUIDED 4 STEPS'));
       humanBody.append(
         humanHead,
         el('div', 'cfg-desc', 'Configure store & embeddings, wire harnesses / Hermes plugin, and inspect model → lineage backfill mappings visually.'),
@@ -3410,11 +3410,82 @@
       const btnBack = el('button', 'mini-btn', '← HARNESSES');
       btnBack.type = 'button';
       btnBack.addEventListener('click', () => { s.step = 'harnesses'; renderSetupWizard(); });
-      const btnExec = el('button', 'inv-btn', 'INDEX & GENERATE PROMPTS');
+      const btnExec = el('button', 'mini-btn accent', 'INDEX & GENERATE PROMPTS');
       btnExec.type = 'button';
       btnExec.disabled = Boolean(s.busy) || !st.kiroku_bin;
-      btnExec.addEventListener('click', runBackfillExtract);
-      footActions.append(btnBack, btnExec);
+      btnExec.addEventListener('click', () => runBackfillExtract());
+      const btnNext = el('button', 'inv-btn', 'NEXT: FALLBACK & FINISH →');
+      btnNext.type = 'button';
+      btnNext.addEventListener('click', () => { s.step = 'finish'; renderSetupWizard(); });
+      footActions.append(btnBack, btnExec, btnNext);
+    } else if (s.step === 'finish') {
+      const cfg = state.configOriginal;
+      const d = s.initDraft || { agent_id: (cfg && cfg.default_agent_id) || 'default' };
+      s.initDraft = d;
+      const discAgents = ((s.discover && s.discover.by_agent) || []).map(([ag]) => ag);
+      const baseOpts = defaultLineageOptions(d.agent_id);
+      const seenVals = new Set(baseOpts.map((o) => o.value.toLowerCase()));
+      discAgents.forEach((ag) => {
+        if (!ag || NON_AGENTS.has(ag.toLowerCase()) || seenVals.has(ag.toLowerCase())) return;
+        seenVals.add(ag.toLowerCase());
+        baseOpts.push({ value: ag, label: ag.toUpperCase(), sub: 'DISCOVERED', agentId: ag });
+      });
+      const currentVal = d.agent_id || (cfg && cfg.default_agent_id) || 'default';
+      if (!seenVals.has(currentVal.toLowerCase())) {
+        baseOpts.push({ value: currentVal, label: currentVal.toUpperCase(), sub: 'FALLBACK' });
+      }
+
+      const g = el('div', 'cfg-group');
+      g.appendChild(makeGroupTitle('FALLBACK LINEAGE (`defaults.agent_id`)'));
+      g.appendChild(makeRow(
+        'Default / Fallback Lineage',
+        'Now that your lineages are mapped, choose which identity handles any call that omits KIROKU_AGENT_ID.',
+        makeSelect(baseOpts, currentVal, (v) => { d.agent_id = v; renderSetupWizard(); }, { searchable: true })
+      ));
+      const activeName = (d.agent_id || 'default').toUpperCase();
+      const summary = el('div', 'drive-row');
+      const left = el('div', 'lbar-ident');
+      const nm = el('span', 'mono-strong', activeName);
+      nm.style.color = colorFor(d.agent_id || 'default');
+      left.append(makeAgentAvatar(d.agent_id || 'default', { size: 22 }), nm, el('span', 'mono-dim', 'active fallback identity'));
+      const changed = Boolean(cfg && cfg.default_agent_id !== d.agent_id);
+      summary.append(left, el('span', changed ? 'embed-tag rec' : 'wired-pill', changed ? 'UNSAVED' : 'SAVED ✓'));
+      g.appendChild(summary);
+      body.appendChild(g);
+
+      const btnBack = el('button', 'mini-btn', '← BACKFILL');
+      btnBack.type = 'button';
+      btnBack.addEventListener('click', () => { s.step = 'backfill'; renderSetupWizard(); });
+      const btnDone = el('button', 'inv-btn', changed ? 'SAVE FALLBACK & FINISH' : 'FINISH');
+      btnDone.type = 'button';
+      btnDone.disabled = Boolean(s.busy);
+      btnDone.addEventListener('click', async () => {
+        if (!changed || !state.configOriginal) {
+          closeSetupWizard();
+          return;
+        }
+        s.busy = `Saving fallback lineage (${d.agent_id}) & reloading daemon…`;
+        renderSetupWizard();
+        try {
+          const res = await invoke('save_config_patch', {
+            req: {
+              expected_sha256: state.configOriginal.config_sha256 || '',
+              changes: [{ section: 'defaults', key: 'agent_id', value: d.agent_id }],
+              sleep_agents: null,
+              reload_daemon: true,
+            },
+          });
+          await refreshAll();
+          showToast(`Fallback lineage set to ${d.agent_id.toUpperCase()}${res.daemon_reloaded ? ' · Daemon reloaded' : ''}`);
+          closeSetupWizard();
+        } catch (err) {
+          reportFault('FALLBACK SAVE FAILED')(err);
+        } finally {
+          s.busy = null;
+          if (setupOpen()) renderSetupWizard();
+        }
+      });
+      footActions.append(btnBack, btnDone);
     }
   }
 
