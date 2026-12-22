@@ -152,8 +152,14 @@
     feedMode: 'episodes',
     overview: null,
     episodes: [],
+    chapters: [],
     rawTurns: [],
+    feedHasMore: { episodes: false, chapters: false, raw: false },
+    feedLoadingMore: false,
+    factsHasMore: false,
+    factsLoadingMore: false,
     selectedEpisode: null,
+    selectedChapter: null,
     selectedRaw: null,
     selectedAuthor: null,
     rawViewMode: 'formatted',
@@ -194,6 +200,10 @@
     verifyResult: null,
     verifyingChain: false,
     backingUp: false,
+    daemonBusy: false,
+    sleepBusy: false,
+    sleepConsole: null,
+    opsConsole: null,
     setup: {
       step: 'choose',
       status: null,
@@ -1977,37 +1987,64 @@
   }
   const toggleAuthorFilter = (agentId) => setAuthorFilter(state.selectedAuthor === agentId ? null : agentId);
 
-  // ---- EPISODES & RAW TRANSCRIPTS FEED ----
+  // ---- EPISODES, CHAPTERS & RAW TRANSCRIPTS FEED ----
   const EPISODE_LIMIT = 150;
+  const CHAPTER_LIMIT = 100;
   const RAW_LIMIT = 120;
   let feedSeq = 0;
-  async function loadFeed() {
-    const seq = ++feedSeq; // a slow earlier load must not overwrite a newer one
-    const raw = state.feedMode === 'raw';
+  async function loadFeed({ append = false } = {}) {
+    const seq = append ? feedSeq : ++feedSeq; // a slow earlier load must not overwrite a newer one
+    const mode = state.feedMode;
+    const pageSize = mode === 'raw' ? RAW_LIMIT : mode === 'chapters' ? CHAPTER_LIMIT : EPISODE_LIMIT;
+    const offset = append
+      ? (mode === 'raw' ? state.rawTurns.length : mode === 'chapters' ? state.chapters.length : state.episodes.length)
+      : 0;
+    if (append) {
+      if (state.feedLoadingMore) return;
+      state.feedLoadingMore = true;
+      renderFeed();
+    }
     try {
-      const rows = raw
-        ? await invoke('list_raw_turns', { query: null, limit: RAW_LIMIT })
-        : await invoke('list_episodes', {
+      let rows;
+      if (mode === 'raw') {
+        rows = await invoke('list_raw_turns', { query: null, limit: pageSize, offset });
+      } else if (mode === 'chapters') {
+        rows = (await invoke('list_chapters', { author: state.selectedAuthor, limit: pageSize, offset }))
+          .map((ch) => ({ ...ch, isChapter: true }));
+      } else {
+        rows = await invoke('list_episodes', {
           query: null,
           author: state.selectedAuthor,
           category: null,
           epistemicStatus: state.selectedEpistemicStatus !== 'all' ? state.selectedEpistemicStatus : null,
-          limit: EPISODE_LIMIT,
+          limit: pageSize,
+          offset,
         });
+      }
       if (seq !== feedSeq) return;
-      if (raw) state.rawTurns = rows; else state.episodes = rows;
+      state.feedHasMore[mode] = rows.length >= pageSize;
+      if (mode === 'raw') state.rawTurns = append ? [...state.rawTurns, ...rows] : rows;
+      else if (mode === 'chapters') state.chapters = append ? [...state.chapters, ...rows] : rows;
+      else state.episodes = append ? [...state.episodes, ...rows] : rows;
+      state.feedLoadingMore = false;
       renderFeed();
     } catch (err) {
-      if (seq === feedSeq) reportFault('FEED LOAD FAILED')(err);
+      state.feedLoadingMore = false;
+      if (seq === feedSeq) {
+        if (append) renderFeed();
+        reportFault('FEED LOAD FAILED')(err);
+      }
     }
   }
 
   // list_raw_turns takes no author argument, so the lineage filter applies to the fetched turns.
   const fetchedRows = () => (state.feedMode === 'raw'
     ? state.rawTurns.filter((rt) => !state.selectedAuthor || rt.author_agent === state.selectedAuthor)
-    : state.episodes);
+    : state.feedMode === 'chapters'
+      ? state.chapters
+      : state.episodes);
 
-  // The feed only holds the latest page. An item opened from search that falls outside it is
+  // The feed holds loaded pages. An item opened from search that falls outside them is
   // pinned on top, so selection, j/k and re-renders treat it like any other row.
   function visibleRows() {
     const rows = fetchedRows();
@@ -2017,29 +2054,52 @@
   }
 
   function renderFeed() {
-    const raw = state.feedMode === 'raw';
+    const mode = state.feedMode;
+    const raw = mode === 'raw';
+    const isChapters = mode === 'chapters';
     const rows = visibleRows();
     const shown = fetchedRows().length;
     const fetched = raw ? state.rawTurns.length : shown;
-    const capped = fetched === (raw ? RAW_LIMIT : EPISODE_LIMIT);
-    const scope = `latest ${fetched}`;
-    const noun = raw ? 'turns' : 'episodes';
+    const hasMore = Boolean(state.feedHasMore[mode]);
+    const noun = raw ? 'turns' : isChapters ? 'chapters' : 'episodes';
+    const totalAvail = !state.selectedAuthor && state.overview
+      ? (raw ? state.overview.raw_turns : isChapters ? state.overview.chapters : state.overview.episodes)
+      : null;
     $('feed-count').textContent = shown !== fetched
-      ? `${shown} of ${capped ? scope : fetched}`
-      : capped ? scope : `${shown} ${shown === 1 ? noun.slice(0, -1) : noun}`;
-    $('ep-status-filter').classList.toggle('hidden', raw || !(state.overview && state.overview.rigor_tagged_count > 0));
+      ? `${shown} of ${fetched}`
+      : hasMore && totalAvail && totalAvail > shown
+        ? `${fmtNum(shown)} of ${fmtNum(totalAvail)}`
+        : `${fmtNum(shown)} ${shown === 1 ? noun.slice(0, -1) : noun}`;
+    $('ep-status-filter').classList.toggle('hidden', raw || isChapters || !(state.overview && state.overview.rigor_tagged_count > 0));
 
     const list = $('episode-list');
+    const keepScroll = list.scrollTop;
     clear(list);
     if (!rows.length) {
-      const filtered = state.selectedAuthor || (!raw && state.selectedEpistemicStatus !== 'all');
+      const filtered = state.selectedAuthor || (!raw && !isChapters && state.selectedEpistemicStatus !== 'all');
       const msg = filtered ? `No ${noun} match the current filters.` : `No ${noun} recorded yet.`;
       list.appendChild(el('div', 'empty-state', msg));
       showReaderEmpty();
       return;
     }
     rows.forEach((r) => list.appendChild(raw ? makeRawRow(r) : r.isChapter ? makeChapterRow(r) : makeEpisodeRow(r)));
-    const prev = raw ? state.selectedRaw : state.selectedEpisode;
+    if (hasMore) {
+      const wrap = el('div', 'load-more-wrap');
+      const btn = el(
+        'button',
+        'load-more-btn',
+        state.feedLoadingMore
+          ? 'LOADING MORE…'
+          : `LOAD MORE ${noun.toUpperCase()} · ${fmtNum(fetched)} LOADED`
+      );
+      btn.type = 'button';
+      btn.disabled = state.feedLoadingMore;
+      btn.addEventListener('click', () => loadFeed({ append: true }));
+      wrap.appendChild(btn);
+      list.appendChild(wrap);
+    }
+    list.scrollTop = keepScroll;
+    const prev = raw ? state.selectedRaw : isChapters ? state.selectedChapter : state.selectedEpisode;
     selectRow((prev && rows.find((r) => r.id === prev.id)) || rows[0]);
   }
 
@@ -2087,12 +2147,14 @@
     : ch.start_date || ch.end_date || '—');
 
   function makeChapterRow(ch) {
+    const preview = (ch.summary || '').replace(/\s+/g, ' ').trim().slice(0, 140);
     return makeFeedRow(
       ch,
       makeAgentAvatar(ch.author_agent, { size: 34 }),
       ch.title,
-      [el('span', '', chapterSpan(ch)), el('span', 'ep-cat-tag', `${ch.level || ''} chapter`.trim())],
-      []
+      [el('span', '', chapterSpan(ch)), el('span', 'ep-cat-tag', `${ch.level || 'daily'} chapter`.trim())],
+      [],
+      preview
     );
   }
 
@@ -2128,10 +2190,14 @@
   // Keyed by item + theme: a refresh that keeps the selection leaves the reader and its scroll alone.
   let readerKey = '';
   function selectRow(item) {
-    const raw = state.feedMode === 'raw';
-    if (raw) state.selectedRaw = item; else state.selectedEpisode = item;
+    const mode = state.feedMode;
+    const raw = mode === 'raw';
+    if (raw) state.selectedRaw = item;
+    else if (mode === 'chapters') state.selectedChapter = item;
+    else state.selectedEpisode = item;
     // Roving tabindex: the feed is one Tab stop, not one per row
     [...$('episode-list').children].forEach((n) => {
+      if (!n.classList.contains('ep-row')) return;
       const on = n.dataset.id === item.id;
       n.classList.toggle('active', on);
       n.tabIndex = on ? 0 : -1;
@@ -2153,14 +2219,20 @@
 
   function showReaderEmpty() {
     readerKey = '';
-    if (state.feedMode === 'raw') state.selectedRaw = null; else state.selectedEpisode = null;
+    if (state.feedMode === 'raw') state.selectedRaw = null;
+    else if (state.feedMode === 'chapters') state.selectedChapter = null;
+    else state.selectedEpisode = null;
     const body = $('reader-body');
     clear(body);
     body.appendChild(el('div', 'empty-state', 'Nothing selected.'));
     syncReaderActions();
   }
 
-  const readerItem = () => (state.feedMode === 'raw' ? state.selectedRaw : state.selectedEpisode);
+  const readerItem = () => (state.feedMode === 'raw'
+    ? state.selectedRaw
+    : state.feedMode === 'chapters'
+      ? state.selectedChapter
+      : state.selectedEpisode);
 
   function syncReaderActions() {
     const raw = state.feedMode === 'raw';
@@ -2916,12 +2988,27 @@
     });
   }
 
-  async function loadFacts() {
+  const FACT_LIMIT = 200;
+  async function loadFacts({ append = false } = {}) {
     const includeRetired = state.includeRetiredFacts;
-    const rows = await invoke('list_facts', { includeRetired });
-    if (includeRetired !== state.includeRetiredFacts) return;
-    state.facts = rows;
-    renderFacts();
+    const offset = append ? state.facts.length : 0;
+    if (append) {
+      if (state.factsLoadingMore) return;
+      state.factsLoadingMore = true;
+      renderFacts();
+    }
+    try {
+      const rows = await invoke('list_facts', { includeRetired, limit: FACT_LIMIT, offset });
+      if (includeRetired !== state.includeRetiredFacts) return;
+      state.factsHasMore = rows.length >= FACT_LIMIT;
+      state.facts = append ? [...state.facts, ...rows] : rows;
+      state.factsLoadingMore = false;
+      renderFacts();
+    } catch (err) {
+      state.factsLoadingMore = false;
+      if (append) renderFacts();
+      throw err;
+    }
   }
 
   function mountRetiredToggle() {
@@ -2948,7 +3035,6 @@
     return card;
   }
 
-  const FACT_LIMIT = 200; // fixed in list_facts
   function renderFacts() {
     const host = $('fact-list');
     clear(host);
@@ -2983,7 +3069,49 @@
       if (f.notes) { const n = el('div', 'mono-dim', f.notes); n.style.marginTop = '6px'; card.appendChild(n); }
       host.appendChild(card);
     });
-    if (state.facts.length === FACT_LIMIT) host.appendChild(el('div', 'empty-state', `Showing the first ${FACT_LIMIT} facts.`));
+    if (state.factsHasMore) {
+      const wrap = el('div', 'load-more-wrap');
+      const btn = el(
+        'button',
+        'load-more-btn',
+        state.factsLoadingMore ? 'LOADING MORE…' : `LOAD MORE FACTS · ${fmtNum(state.facts.length)} LOADED`
+      );
+      btn.type = 'button';
+      btn.disabled = state.factsLoadingMore;
+      btn.addEventListener('click', () => loadFacts({ append: true }).catch(reportFault('FACT LOAD FAILED')));
+      wrap.appendChild(btn);
+      host.appendChild(wrap);
+    }
+  }
+
+  function renderOpsConsoleHost(host, entry, onClose) {
+    clear(host);
+    if (!entry) { host.classList.add('hidden'); return; }
+    host.classList.remove('hidden', 'fault', 'ok');
+    if (entry.tone) host.classList.add(entry.tone);
+    const head = el('div', 'ops-console-head');
+    head.appendChild(el('span', 'mono-strong', entry.title));
+    const acts = el('div', 'reader-actions');
+    const copyBtn = el('button', 'mini-btn', 'COPY');
+    copyBtn.type = 'button';
+    copyBtn.addEventListener('click', () => copyText(entry.body || '', entry.title));
+    const closeBtn = el('button', 'mini-btn', 'CLOSE');
+    closeBtn.type = 'button';
+    closeBtn.addEventListener('click', onClose);
+    acts.append(copyBtn, closeBtn);
+    head.appendChild(acts);
+    const body = el('pre', 'ops-console-body');
+    if (entry.isDiff) {
+      String(entry.body || '').split('\n').forEach((line) => {
+        const cls = line.startsWith('-') ? 'fdiff-del'
+          : line.startsWith('+') ? 'fdiff-add'
+            : (line.startsWith('===') || line.startsWith('---') || line.startsWith('@@')) ? 'fdiff-hdr' : '';
+        body.appendChild(el('span', cls, line + '\n'));
+      });
+    } else {
+      body.textContent = entry.body || '';
+    }
+    host.append(head, body);
   }
 
   // ---- OPS & VISUAL MCP WIZARD ----
@@ -3034,6 +3162,19 @@
       box.append(el('span', 'meta-k', 'ANOMALIES'), warn);
     }
 
+    const daemonOnline = Boolean(ops.daemon_socket_present);
+    const bStart = $('btn-ops-daemon-start');
+    const bRestart = $('btn-ops-daemon-restart');
+    const bStop = $('btn-ops-daemon-stop');
+    if (bStart) { bStart.classList.toggle('hidden', daemonOnline); bStart.disabled = state.daemonBusy; }
+    if (bRestart) { bRestart.classList.toggle('hidden', !daemonOnline); bRestart.disabled = state.daemonBusy; }
+    if (bStop) { bStop.classList.toggle('hidden', !daemonOnline); bStop.disabled = state.daemonBusy; }
+
+    renderOpsConsoleHost($('ops-console'), state.opsConsole, () => {
+      state.opsConsole = null;
+      renderOps();
+    });
+
     renderHarnessWizard();
   }
 
@@ -3045,22 +3186,128 @@
     try {
       const res = await invoke('run_chain_verify', { skipRaw });
       state.verifyResult = res;
-      const badge = $('integrity-pill');
-      if (badge) {
-        badge.textContent = res.ok ? 'VERIFIED ✓' : `TAMPER (${res.anomaly_count})`;
-        badge.style.borderColor = res.ok ? 'var(--emerald)' : 'var(--orange)';
-        badge.style.color = res.ok ? 'var(--emerald)' : 'var(--orange)';
+      if (!res.ok) {
+        state.opsConsole = {
+          title: `FORENSIC TAMPER DIFF · ${res.anomaly_count} ANOMAL${res.anomaly_count === 1 ? 'Y' : 'IES'} (READ-ONLY)`,
+          body: res.forensic_diff || res.anomalies.join('\n') || 'Tamper detected; run `kiroku verify --diff` in CLI for full output.',
+          tone: 'fault',
+          isDiff: true,
+        };
       }
       if (state.view === 'ops') renderOps();
       showToast(res.ok
         ? `Chain verified clean across ${res.scopes_verified} scopes ✓`
-        : `INTEGRITY ANOMALY: ${res.anomaly_count} issue(s) detected — inspect 05 Ops!`, !res.ok);
+        : `INTEGRITY ANOMALY: ${res.anomaly_count} issue(s) detected — forensic diff open in 05 Ops!`, !res.ok);
     } catch (err) {
       reportFault('CHAIN VERIFY FAILED')(err);
     } finally {
       state.verifyingChain = false;
       if (btn) { btn.disabled = false; btn.textContent = 'VERIFY CHAIN'; }
     }
+  }
+
+  async function runDaemonControl(action) {
+    if (state.daemonBusy) return;
+    state.daemonBusy = true;
+    renderTrayPopover();
+    if (state.view === 'ops') renderOps();
+    try {
+      const res = await invoke('daemon_control', { action });
+      if (state.ops) {
+        state.ops.daemon_socket_present = res.running;
+        state.ops.daemon_pid = res.pid;
+      }
+      syncFooterDaemon(res.running, res.pid);
+      showToast(res.detail || `Daemon ${action} complete`, !res.ok);
+      await loadOverview();
+      if (state.view === 'ops') renderOps();
+    } catch (err) {
+      reportFault(`DAEMON ${action.toUpperCase()} FAILED`)(err);
+    } finally {
+      state.daemonBusy = false;
+      renderTrayPopover();
+      if (state.view === 'ops') renderOps();
+    }
+  }
+
+  async function runSleepNow(agent = null, dryRun = false) {
+    if (state.sleepBusy) return;
+    state.sleepBusy = true;
+    const bDry = $('btn-sleep-dry');
+    const bNow = $('btn-sleep-now');
+    if (bDry) bDry.disabled = true;
+    if (bNow) { bNow.disabled = true; bNow.textContent = dryRun ? 'PREVIEWING…' : 'DREAMING…'; }
+    try {
+      const res = await invoke('run_sleep_now', { agent, dryRun });
+      state.sleepConsole = {
+        title: res.summary.toUpperCase(),
+        body: res.detail || res.summary,
+        tone: res.ok ? 'ok' : 'fault',
+        isDiff: false,
+      };
+      showToast(res.summary);
+      if (!dryRun) await refreshAll();
+      if (state.view === 'dreaming') renderDreaming();
+    } catch (err) {
+      state.sleepConsole = {
+        title: 'SLEEP CONSOLIDATION ERROR',
+        body: errText(err),
+        tone: 'fault',
+        isDiff: false,
+      };
+      reportFault('SLEEP RUN FAILED')(err);
+      if (state.view === 'dreaming') renderDreaming();
+    } finally {
+      state.sleepBusy = false;
+      if (bDry) bDry.disabled = false;
+      if (bNow) { bNow.disabled = false; bNow.textContent = 'RUN SLEEP NOW'; }
+    }
+  }
+
+  async function runDoctor() {
+    const btn = $('btn-ops-doctor');
+    if (btn) { btn.disabled = true; btn.textContent = 'CHECKING…'; }
+    try {
+      const res = await invoke('run_doctor');
+      state.opsConsole = {
+        title: `KIROKU DOCTOR · ${res.ok ? 'HEALTHY' : 'ISSUES FOUND'}`,
+        body: res.detail || res.summary,
+        tone: res.ok ? 'ok' : 'fault',
+        isDiff: false,
+      };
+      if (state.view === 'ops') renderOps();
+      showToast(res.summary, !res.ok);
+    } catch (err) {
+      reportFault('DOCTOR FAILED')(err);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = 'DOCTOR'; }
+    }
+  }
+
+  async function runCheckUpdate() {
+    const btn = $('btn-ops-update');
+    if (btn) { btn.disabled = true; btn.textContent = 'CHECKING…'; }
+    try {
+      const res = await invoke('run_check_update');
+      state.opsConsole = {
+        title: 'RELEASE UPDATE CHECK',
+        body: res.detail || res.summary,
+        tone: res.ok ? 'ok' : 'fault',
+        isDiff: false,
+      };
+      if (state.view === 'ops') renderOps();
+      showToast(res.summary, !res.ok);
+    } catch (err) {
+      reportFault('UPDATE CHECK FAILED')(err);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = 'CHECK UPDATE'; }
+    }
+  }
+
+  function syncFooterDaemon(online, pid) {
+    $('footer-daemon').textContent = online ? 'DAEMON ONLINE' : 'DAEMON OFFLINE';
+    $('footer-dot').classList.toggle('offline', !online);
+    $('footer-pid').textContent = online && pid ? `PID ${pid}` : 'STANDALONE';
   }
 
   async function runBackupNow() {
@@ -4175,6 +4422,14 @@
     clear(leftHost);
 
     const gCadence = el('div', 'cfg-group');
+    if (state.sleepConsole) {
+      const sHost = el('div', 'ops-console sleep-console');
+      renderOpsConsoleHost(sHost, state.sleepConsole, () => {
+        state.sleepConsole = null;
+        renderDreaming();
+      });
+      leftHost.appendChild(sHost);
+    }
     gCadence.appendChild(makeGroupTitle('SLEEP CADENCE (`[sleep]`)'));
     gCadence.appendChild(makeRow(
       'Autonomous Sleep Enabled',
@@ -4258,12 +4513,17 @@
           }
         );
         labelControl(polSel, `Tool policy for ${sa.agent_id}`);
+        const btnRun = el('button', 'mini-btn', 'RUN');
+        btnRun.type = 'button';
+        btnRun.disabled = state.sleepBusy;
+        btnRun.title = `Run sleep consolidation for ${sa.agent_id}`;
+        btnRun.addEventListener('click', () => runSleepNow(sa.agent_id, false));
         const btnRemove = el('button', 'mini-btn danger', 'REMOVE');
         btnRemove.type = 'button';
         btnRemove.setAttribute('aria-label', `Remove ${sa.agent_id} from sleep agents`);
         btnRemove.addEventListener('click', () => removeSleepAgent(sa));
         const headActions = el('div', 'dream-agent-actions');
-        headActions.append(polSel, btnRemove);
+        headActions.append(polSel, btnRun, btnRemove);
         head.append(idBox, headActions);
 
         let hermesRow = null;
@@ -6222,8 +6482,12 @@
   function renderTrayPopover() {
     if (!state.ops) return;
     const cfg = state.configOriginal;
-    $('tray-status-pill').textContent = state.ops.daemon_socket_present ? 'ONLINE' : 'OFFLINE';
-    $('tray-status-pill').classList.toggle('muted', !state.ops.daemon_socket_present);
+    const online = Boolean(state.ops.daemon_socket_present);
+    $('tray-status-pill').textContent = online ? 'ONLINE' : 'OFFLINE';
+    $('tray-status-pill').classList.toggle('muted', !online);
+    if ($('tray-act-start')) $('tray-act-start').disabled = state.daemonBusy || online;
+    if ($('tray-act-restart')) $('tray-act-restart').disabled = state.daemonBusy || !online;
+    if ($('tray-act-stop')) $('tray-act-stop').disabled = state.daemonBusy || !online;
     const grid = $('tray-grid');
     clear(grid);
     const watcherText = cfg ? (cfg.watcher_enabled ? `every ${cfg.watcher_interval_secs}s` : 'OFF') : '—';
@@ -6260,9 +6524,15 @@
       { label: 'Settings · config.toml', hint: '6', run: () => switchView('settings') },
       { label: 'Search Everything', hint: '/', run: () => openSpotlight() },
       { label: 'Show Episodes', hint: 'FEED', run: () => { switchView('chronicle'); setFeedMode('episodes'); } },
+      { label: 'Show Chapters & Eras', hint: 'FEED', run: () => { switchView('chronicle'); setFeedMode('chapters'); } },
       { label: 'Show Raw Transcripts', hint: 'FEED', run: () => { switchView('chronicle'); setFeedMode('raw'); } },
       { label: 'Setup & Historical Backpropagation Wizard', hint: 'SETUP', run: () => openSetupWizard() },
-      { label: 'Verify Cryptographic Integrity Chain', hint: 'VERIFY', run: () => runChainVerify({ skipRaw: true }) },
+      { label: 'Run Sleep Consolidation Now', hint: 'SLEEP', run: () => { switchView('dreaming'); runSleepNow(null, false); } },
+      { label: 'Daemon: Start / Restart', hint: 'DAEMON', run: () => runDaemonControl(state.ops && state.ops.daemon_socket_present ? 'restart' : 'start') },
+      { label: 'Daemon: Stop', hint: 'DAEMON', run: () => runDaemonControl('stop') },
+      { label: 'Run Kiroku Doctor Diagnostic', hint: 'OPS', run: () => { switchView('ops'); runDoctor(); } },
+      { label: 'Check for Kiroku Updates', hint: 'OPS', run: () => { switchView('ops'); runCheckUpdate(); } },
+      { label: 'Verify Cryptographic Integrity Chain', hint: 'VERIFY', run: () => { switchView('ops'); runChainVerify({ skipRaw: true }); } },
       { label: 'Run WAL-Safe Backup Now', hint: 'BACKUP', run: () => runBackupNow() },
       { label: `Switch to ${state.theme === 'dark' ? 'Archival Paper Light' : 'Gunmetal Dark'} Theme`, hint: 'THEME', run: toggleTheme },
       { label: `Graph: Switch to ${state.graph3dMode ? '2D' : '3D'}`, hint: 'GRAPH', run: () => { switchView('graph'); state._setGraphDim(!state.graph3dMode); } },
@@ -6511,10 +6781,12 @@
     switchView('chronicle');
     if (state.selectedAuthor && state.selectedAuthor !== item.author_agent) setAuthorFilter(null);
     if (state.selectedEpistemicStatus !== 'all') { state.selectedEpistemicStatus = 'all'; mountStatusFilterSelect(); }
-    const mode = hit.kind === 'raw' ? 'raw' : 'episodes';
+    const mode = hit.kind === 'raw' ? 'raw' : hit.kind === 'chapter' ? 'chapters' : 'episodes';
     if (state.feedMode !== mode) setFeedMode(mode);
     state.pinnedItem = { mode, item };
-    if (mode === 'raw') state.selectedRaw = item; else state.selectedEpisode = item;
+    if (mode === 'raw') state.selectedRaw = item;
+    else if (mode === 'chapters') state.selectedChapter = item;
+    else state.selectedEpisode = item;
     await loadFeed();
     const row = [...$('episode-list').children].find((n) => n.dataset.id === item.id);
     if (row && live()) { row.scrollIntoView({ block: 'nearest' }); row.focus({ preventScroll: true }); }
@@ -6636,7 +6908,7 @@
   function setFeedMode(mode) {
     state.feedMode = mode;
     state.pinnedItem = null;
-    [['subtab-episodes', 'episodes'], ['subtab-raw', 'raw']].forEach(([id, m]) => {
+    [['subtab-episodes', 'episodes'], ['subtab-chapters', 'chapters'], ['subtab-raw', 'raw']].forEach(([id, m]) => {
       $(id).classList.toggle('active', mode === m);
       $(id).setAttribute('aria-pressed', String(mode === m));
     });
@@ -6702,6 +6974,7 @@
   });
 
   $('subtab-episodes').addEventListener('click', () => setFeedMode('episodes'));
+  $('subtab-chapters').addEventListener('click', () => setFeedMode('chapters'));
   $('subtab-raw').addEventListener('click', () => setFeedMode('raw'));
   $('btn-theme').addEventListener('click', toggleTheme);
   $('btn-cmdk').addEventListener('click', openCmdk);
@@ -6717,9 +6990,19 @@
       pop.classList.add('hidden');
     }
   });
+  $('tray-act-start').addEventListener('click', () => { $('tray-popover').classList.add('hidden'); runDaemonControl('start'); });
+  $('tray-act-restart').addEventListener('click', () => { $('tray-popover').classList.add('hidden'); runDaemonControl('restart'); });
+  $('tray-act-stop').addEventListener('click', () => { $('tray-popover').classList.add('hidden'); runDaemonControl('stop'); });
   $('tray-act-verify').addEventListener('click', () => { $('tray-popover').classList.add('hidden'); switchView('ops'); runChainVerify({ skipRaw: true }); });
   $('tray-act-backup').addEventListener('click', () => { $('tray-popover').classList.add('hidden'); runBackupNow(); });
   $('tray-act-setup').addEventListener('click', () => openSetupWizard());
+  $('btn-sleep-dry').addEventListener('click', () => runSleepNow(null, true));
+  $('btn-sleep-now').addEventListener('click', () => runSleepNow(null, false));
+  $('btn-ops-daemon-start').addEventListener('click', () => runDaemonControl('start'));
+  $('btn-ops-daemon-restart').addEventListener('click', () => runDaemonControl('restart'));
+  $('btn-ops-daemon-stop').addEventListener('click', () => runDaemonControl('stop'));
+  $('btn-ops-doctor').addEventListener('click', () => runDoctor());
+  $('btn-ops-update').addEventListener('click', () => runCheckUpdate());
   $('btn-verify-chain').addEventListener('click', () => runChainVerify({ skipRaw: true }));
   $('btn-ops-backup').addEventListener('click', () => runBackupNow());
   $('btn-apply-mcp').addEventListener('click', () => applySelectedHarnessMcp());
@@ -6844,6 +7127,36 @@
     if (state.view === 'graph' && !state.graph3dMode && !state.graphAllMode && state.graph) renderCausalGraph2D();
   });
 
+  // Live push events from the backend daemon Unix socket (`daemon/subscribe`) & native OS tray menu
+  let liveRefreshTimer = null;
+  function wireTauriEvents() {
+    const tauriEv = window.__TAURI__ && window.__TAURI__.event;
+    if (!tauriEv || typeof tauriEv.listen !== 'function') return;
+    tauriEv.listen('kiroku-live-event', ({ payload }) => {
+      if (!payload) return;
+      if (state.ops) {
+        state.ops.daemon_socket_present = Boolean(payload.daemon_online);
+        state.ops.daemon_pid = payload.daemon_pid || null;
+      }
+      syncFooterDaemon(Boolean(payload.daemon_online), payload.daemon_pid || null);
+      renderTrayPopover();
+      if (payload.kind === 'chronicle_changed') {
+        clearTimeout(liveRefreshTimer);
+        liveRefreshTimer = setTimeout(() => {
+          if (!bootSplash.active) refreshAll();
+        }, 420);
+      } else if (payload.kind === 'daemon_status' && state.view === 'ops') {
+        renderOps();
+      }
+    }).catch(() => {});
+
+    tauriEv.listen('kiroku-tray-action', ({ payload }) => {
+      if (payload === 'restart_daemon') runDaemonControl('restart');
+      else if (payload === 'verify_chain') { switchView('ops'); runChainVerify({ skipRaw: true }); }
+      else if (payload === 'run_backup') runBackupNow();
+    }).catch(() => {});
+  }
+
   (async function boot() {
     if (!/Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '')) {
       $('btn-cmdk').title = 'Command Palette (Ctrl+K)';
@@ -6857,6 +7170,7 @@
     wireGraphControls();
     mountRetiredToggle();
     renderSpotKinds();
+    wireTauriEvents();
 
     // Start data hydration off the main thread immediately while preparing Frame 1 of the 3D splash.
     const hydrate = refreshAll();

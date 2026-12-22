@@ -193,6 +193,7 @@
             <div class="pane-head pane-head-sticky">
               <div class="subtab-strip">
                 <button class="subtab active" id="subtab-episodes">EPISODES</button>
+                <button class="subtab" id="subtab-chapters">CHAPTERS</button>
                 <button class="subtab" id="subtab-raw">RAW TRANSCRIPTS</button>
               </div>
               <div class="feed-controls">
@@ -299,7 +300,11 @@
           <div class="pane pane-left">
             <div class="pane-head">
               <span class="pane-title">SLEEP CONSOLIDATION &amp; AGENT PERMISSIONS</span>
-              <span class="mono-bright" id="dream-sleep-badge"></span>
+              <div class="reader-actions">
+                <span class="mono-bright" id="dream-sleep-badge"></span>
+                <button class="mini-btn" id="btn-sleep-dry" type="button" title="Preview due lineages without spawning models">DRY RUN</button>
+                <button class="mini-btn accent" id="btn-sleep-now" type="button" title="Run sleep consolidation now">RUN SLEEP NOW</button>
+              </div>
             </div>
             <div class="dream-scroll" id="dream-sleep-host"></div>
           </div>
@@ -337,9 +342,17 @@
 
             <div class="pane-head">
               <span class="pane-title">DAEMON &amp; REFLECTION TELEMETRY</span>
-              <button class="mini-btn" id="btn-ops-backup" type="button">RUN BACKUP</button>
+              <div class="reader-actions">
+                <button class="mini-btn" id="btn-ops-daemon-start" type="button">START</button>
+                <button class="mini-btn" id="btn-ops-daemon-restart" type="button">RESTART</button>
+                <button class="mini-btn" id="btn-ops-daemon-stop" type="button">STOP</button>
+                <button class="mini-btn" id="btn-ops-doctor" type="button">DOCTOR</button>
+                <button class="mini-btn" id="btn-ops-update" type="button">CHECK UPDATE</button>
+                <button class="mini-btn" id="btn-ops-backup" type="button">RUN BACKUP</button>
+              </div>
             </div>
             <div class="telemetry-box" id="telemetry-box"></div>
+            <div class="ops-console hidden" id="ops-console"></div>
           </div>
 
           <div class="pane pane-right">
@@ -488,6 +501,11 @@
     </div>
     <div class="tray-grid" id="tray-grid"></div>
     <div class="tray-actions">
+      <div class="tray-daemon-row">
+        <button class="mini-btn" id="tray-act-start" type="button">▶ START</button>
+        <button class="mini-btn" id="tray-act-restart" type="button">↻ RESTART</button>
+        <button class="mini-btn" id="tray-act-stop" type="button">■ STOP</button>
+      </div>
       <button class="mini-btn full-w" id="tray-act-verify" type="button">◈ VERIFY INTEGRITY CHAIN</button>
       <button class="mini-btn full-w" id="tray-act-backup" type="button">↻ RUN BACKUP NOW</button>
       <button class="mini-btn full-w" id="tray-act-setup" type="button">✦ SETUP &amp; BACKFILL WIZARD</button>

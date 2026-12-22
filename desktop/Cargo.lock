@@ -1571,7 +1571,7 @@ dependencies = [
 
 [[package]]
 name = "kiroku-desktop"
-version = "1.4.3"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "kiroku-desktop-data",
@@ -1583,7 +1583,7 @@ dependencies = [
 
 [[package]]
 name = "kiroku-desktop-data"
-version = "1.4.3"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "libc",

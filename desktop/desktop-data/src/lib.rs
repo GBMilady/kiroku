@@ -488,7 +488,26 @@ pub struct ChainVerifyResult {
     pub scopes_verified: usize,
     pub anomaly_count: usize,
     pub anomalies: Vec<String>,
+    pub forensic_diff: Option<String>,
     pub checked_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonControlResult {
+    pub ok: bool,
+    pub action: String,
+    pub running: bool,
+    pub pid: Option<String>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveEvent {
+    pub kind: String,
+    pub rev: u64,
+    pub source: String,
+    pub daemon_online: bool,
+    pub daemon_pid: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -735,6 +754,18 @@ impl DesktopStore {
         Self { path }
     }
 
+    pub fn db_path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        self.path.parent().unwrap_or_else(|| Path::new("."))
+    }
+
+    pub fn probe_daemon_status(&self) -> (bool, Option<String>) {
+        probe_daemon_live(self.data_dir())
+    }
+
     pub fn open_default() -> Self {
         Self::new(resolve_db_path())
     }
@@ -930,6 +961,7 @@ impl DesktopStore {
         category: Option<&str>,
         epistemic_status: Option<&str>,
         limit: usize,
+        offset: usize,
     ) -> Result<Vec<EpisodeRow>> {
         let conn = self.conn()?;
         let q = query.map(str::trim).filter(|s| !s.is_empty());
@@ -943,6 +975,7 @@ impl DesktopStore {
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != "all");
         let lim = limit.clamp(1, 250) as i64;
+        let off = offset as i64;
 
         let link_counts = self.load_link_counts(&conn);
         let has_rigor = has_column(&conn, "episodes", "epistemic_status");
@@ -965,6 +998,7 @@ impl DesktopStore {
         args.bind(category.map(str::to_string));
         args.bind(ep_status.map(str::to_string));
         args.bind(lim);
+        args.bind(off);
         // Same predicate as `spotlight_search`, so the feed and Spotlight never disagree.
         let (match_clause, rank) = match q.and_then(SearchQuery::parse) {
             Some(sq) => (
@@ -985,12 +1019,54 @@ impl DesktopStore {
                {status_clause}
                {match_clause}
              ORDER BY {rank} occurred_at DESC, id
-             LIMIT ?4"
+             LIMIT ?4 OFFSET ?5"
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
             .query_map(params_from_iter(args.0), |r| {
                 parse_episode_row(r, &link_counts)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_chapters(
+        &self,
+        author: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<ChapterDetail>> {
+        let conn = self.conn()?;
+        if !has_table(&conn, "chapters") {
+            return Ok(Vec::new());
+        }
+        let author = author
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all");
+        let lim = limit.clamp(1, 250) as i64;
+        let off = offset as i64;
+        let mut stmt = conn.prepare(
+            "SELECT id, title, summary, author_agent, level, start_date, end_date,
+                    tags_json, created_at
+             FROM chapters
+             WHERE (?1 IS NULL OR author_agent = ?1)
+             ORDER BY end_date DESC, start_date DESC, created_at DESC, id
+             LIMIT ?2 OFFSET ?3",
+        )?;
+        let rows = stmt
+            .query_map(params![author, lim, off], |r| {
+                let tags_json: String = r.get(7)?;
+                Ok(ChapterDetail {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    summary: r.get(2)?,
+                    author_agent: r.get(3)?,
+                    level: r.get(4)?,
+                    start_date: r.get(5)?,
+                    end_date: r.get(6)?,
+                    tags: serde_json::from_str(&tags_json).unwrap_or_default(),
+                    created_at: r.get(8)?,
+                })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
@@ -1345,8 +1421,15 @@ impl DesktopStore {
         Ok(rows)
     }
 
-    pub fn list_facts(&self, include_retired: bool) -> Result<Vec<FactRow>> {
+    pub fn list_facts(
+        &self,
+        include_retired: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<FactRow>> {
         let conn = self.conn()?;
+        let lim = limit.clamp(1, 500) as i64;
+        let off = offset as i64;
         let has_rigor = has_column(&conn, "facts", "epistemic_status");
         let rigor_cols = if has_rigor {
             "epistemic_status, investigation_status, evidence_basis, evidence_ref, rival_refutation, reconsider_if"
@@ -1359,8 +1442,8 @@ impl DesktopStore {
                         valid_from, valid_to, superseded_by, source_episode_id, notes,
                         {rigor_cols}
                  FROM facts
-                 ORDER BY (valid_to IS NOT NULL OR superseded_by IS NOT NULL) ASC, recorded_at DESC
-                 LIMIT 200"
+                 ORDER BY (valid_to IS NOT NULL OR superseded_by IS NOT NULL) ASC, recorded_at DESC, id
+                 LIMIT ?1 OFFSET ?2"
             )
         } else {
             format!(
@@ -1369,13 +1452,13 @@ impl DesktopStore {
                         {rigor_cols}
                  FROM facts
                  WHERE valid_to IS NULL AND superseded_by IS NULL
-                 ORDER BY recorded_at DESC
-                 LIMIT 200"
+                 ORDER BY recorded_at DESC, id
+                 LIMIT ?1 OFFSET ?2"
             )
         };
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
-            .query_map([], |r| {
+            .query_map(params![lim, off], |r| {
                 let valid_to: Option<String> = r.get(8)?;
                 let superseded_by: Option<String> = r.get(9)?;
                 let is_active = valid_to.is_none() && superseded_by.is_none();
@@ -1971,9 +2054,14 @@ impl DesktopStore {
         })
     }
 
-    pub fn list_raw_turns(&self, query: Option<&str>, limit: usize) -> Result<Vec<RawTurnRow>> {
+    pub fn list_raw_turns(
+        &self,
+        query: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<RawTurnRow>> {
         let conn = self.conn()?;
-        let lim = limit.clamp(1, 150);
+        let lim = limit.clamp(1, 200);
         let q = query.map(str::trim).filter(|s| !s.is_empty());
         let mut args = SqlArgs::default();
         let match_clause = match q.and_then(SearchQuery::parse) {
@@ -1991,6 +2079,7 @@ impl DesktopStore {
         let mut stmt = conn.prepare(&sql)?;
         let mut raw_rows = stmt.query(params_from_iter(args.0))?;
         let mut seen: HashSet<(String, String, String, String)> = HashSet::new();
+        let mut skipped: usize = 0;
         let mut out: Vec<RawTurnRow> = Vec::with_capacity(lim);
         while let Some(r) = raw_rows.next()? {
             let conversation_id: String = r.get(1)?;
@@ -2003,6 +2092,10 @@ impl DesktopStore {
                 role.clone(),
                 content.clone(),
             )) {
+                continue;
+            }
+            if skipped < offset {
+                skipped += 1;
                 continue;
             }
             let workspace_raw: String = r.get(7)?;
@@ -3684,6 +3777,26 @@ impl DesktopStore {
             })
             .unwrap_or_default();
         let ok = out.status.success() && anomaly_count == 0;
+        // When tampering or seal anomalies are detected, fetch a read-only forensic diff
+        // (`kiroku verify --diff`, never resealing!).
+        let forensic_diff = if !ok {
+            let mut dcmd = std::process::Command::new(&bin);
+            dcmd.arg("--data-dir")
+                .arg(data_dir)
+                .arg("verify")
+                .arg("--diff");
+            if skip_raw {
+                dcmd.arg("--skip-raw");
+            }
+            dcmd.output().ok().and_then(|dout| {
+                let txt = String::from_utf8_lossy(&dout.stdout).trim().to_string();
+                let err = String::from_utf8_lossy(&dout.stderr).trim().to_string();
+                let combined = if !txt.is_empty() { txt } else { err };
+                (!combined.is_empty()).then_some(combined)
+            })
+        } else {
+            None
+        };
         let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -3694,6 +3807,7 @@ impl DesktopStore {
             scopes_verified,
             anomaly_count,
             anomalies,
+            forensic_diff,
             checked_at: format!("{now_secs}"),
         })
     }
@@ -3717,6 +3831,364 @@ impl DesktopStore {
             summary: "WAL-safe backup snapshot complete".to_string(),
             detail: (!detail.is_empty()).then_some(detail),
         })
+    }
+
+    /// Explicitly start, stop, or restart the shared Kiroku daemon.
+    pub fn daemon_control(&self, action: &str) -> Result<DaemonControlResult> {
+        let act = action.trim().to_ascii_lowercase();
+        if !matches!(act.as_str(), "start" | "stop" | "restart") {
+            anyhow::bail!("unsupported daemon action '{action}'; expected start, stop, or restart");
+        }
+        let data_dir = self.data_dir();
+        match act.as_str() {
+            "stop" => {
+                let (was_live, _) = probe_daemon_live(data_dir);
+                if !was_live {
+                    return Ok(DaemonControlResult {
+                        ok: true,
+                        action: act,
+                        running: false,
+                        pid: None,
+                        detail: "Daemon is already offline.".to_string(),
+                    });
+                }
+                let stopped = stop_running_daemon(data_dir);
+                let (still_live, pid) = probe_daemon_live(data_dir);
+                Ok(DaemonControlResult {
+                    ok: stopped && !still_live,
+                    action: act,
+                    running: still_live,
+                    pid,
+                    detail: if !still_live {
+                        "Daemon stopped cleanly.".to_string()
+                    } else {
+                        "Daemon shutdown requested; still draining.".to_string()
+                    },
+                })
+            }
+            "start" => {
+                let (was_live, pid) = probe_daemon_live(data_dir);
+                if was_live {
+                    return Ok(DaemonControlResult {
+                        ok: true,
+                        action: act,
+                        running: true,
+                        pid: pid.clone(),
+                        detail: format!(
+                            "Daemon already online{}.",
+                            pid.as_deref()
+                                .map(|p| format!(" (PID {p})"))
+                                .unwrap_or_default()
+                        ),
+                    });
+                }
+                let (started, new_pid, warn) = spawn_detached_daemon(data_dir);
+                Ok(DaemonControlResult {
+                    ok: started,
+                    action: act,
+                    running: started,
+                    pid: new_pid.clone(),
+                    detail: warn.unwrap_or_else(|| {
+                        format!(
+                            "Daemon online{}.",
+                            new_pid
+                                .as_deref()
+                                .map(|p| format!(" (PID {p})"))
+                                .unwrap_or_default()
+                        )
+                    }),
+                })
+            }
+            "restart" => {
+                let (reloaded, new_pid, warn) = reload_daemon_after_config_save(data_dir);
+                Ok(DaemonControlResult {
+                    ok: reloaded,
+                    action: act,
+                    running: reloaded,
+                    pid: new_pid.clone(),
+                    detail: warn.unwrap_or_else(|| {
+                        format!(
+                            "Daemon restarted{}.",
+                            new_pid
+                                .as_deref()
+                                .map(|p| format!(" (PID {p})"))
+                                .unwrap_or_default()
+                        )
+                    }),
+                })
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Trigger first-person sleep consolidation via `kiroku sleep [--agent <id>] [--dry-run]`.
+    pub fn run_sleep_now(&self, agent: Option<&str>, dry_run: bool) -> Result<CliActionResult> {
+        let data_dir = self.data_dir();
+        let bin = require_kiroku_binary(data_dir)?;
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.arg("--data-dir").arg(data_dir).arg("sleep");
+        let target_label = if let Some(ag) = agent.map(str::trim).filter(|s| !s.is_empty()) {
+            if !is_safe_slug(ag) {
+                anyhow::bail!("invalid agent id '{ag}'");
+            }
+            cmd.arg("--agent").arg(ag);
+            ag.to_string()
+        } else {
+            "all configured agents".to_string()
+        };
+        if dry_run {
+            cmd.arg("--dry-run");
+        }
+        let out = cmd
+            .output()
+            .with_context(|| format!("failed to launch {}", bin.display()))?;
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let detail = match (stdout.is_empty(), stderr.is_empty()) {
+            (false, true) => Some(stdout),
+            (true, false) => Some(stderr),
+            (false, false) => Some(format!("{stdout}\n{stderr}")),
+            (true, true) => None,
+        };
+        if !out.status.success() {
+            anyhow::bail!(
+                "kiroku sleep failed: {}",
+                detail
+                    .clone()
+                    .unwrap_or_else(|| format!("exit {:?}", out.status.code()))
+            );
+        }
+        Ok(CliActionResult {
+            ok: true,
+            summary: if dry_run {
+                format!("Sleep dry-run preview for {target_label}")
+            } else {
+                format!("Sleep consolidation complete for {target_label}")
+            },
+            detail,
+        })
+    }
+
+    /// Run `kiroku doctor` (~50ms health diagnostic across DB, ONNX, daemon, socket, backups).
+    pub fn run_doctor(&self) -> Result<CliActionResult> {
+        let data_dir = self.data_dir();
+        let bin = require_kiroku_binary(data_dir)?;
+        let out = std::process::Command::new(&bin)
+            .arg("--data-dir")
+            .arg(data_dir)
+            .arg("doctor")
+            .output()
+            .with_context(|| format!("failed to launch {}", bin.display()))?;
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let combined = match (stdout.is_empty(), stderr.is_empty()) {
+            (false, true) => stdout,
+            (true, false) => stderr,
+            (false, false) => format!("{stdout}\n{stderr}"),
+            (true, true) => "No diagnostic output.".to_string(),
+        };
+        Ok(CliActionResult {
+            ok: out.status.success(),
+            summary: if out.status.success() {
+                "Doctor diagnostic complete".to_string()
+            } else {
+                "Doctor reported issues".to_string()
+            },
+            detail: Some(combined),
+        })
+    }
+
+    /// Check GitHub Releases for a newer Kiroku version via `kiroku check-update --force`.
+    pub fn run_check_update(&self) -> Result<CliActionResult> {
+        let data_dir = self.data_dir();
+        let bin = require_kiroku_binary(data_dir)?;
+        let out = std::process::Command::new(&bin)
+            .arg("--data-dir")
+            .arg(data_dir)
+            .arg("check-update")
+            .arg("--force")
+            .output()
+            .with_context(|| format!("failed to launch {}", bin.display()))?;
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let combined = match (stdout.is_empty(), stderr.is_empty()) {
+            (false, true) => stdout,
+            (true, false) => stderr,
+            (false, false) => format!("{stdout}\n{stderr}"),
+            (true, true) => "Up to date.".to_string(),
+        };
+        Ok(CliActionResult {
+            ok: out.status.success(),
+            summary: combined
+                .lines()
+                .next()
+                .unwrap_or("Update check complete")
+                .to_string(),
+            detail: Some(combined),
+        })
+    }
+}
+
+/// Long-running background live event bridge:
+/// - On Unix, subscribes directly to the live daemon Unix socket (`daemon/subscribe`) for instant
+///   push notifications on every chronicle write, watcher tick, or sleep cycle.
+/// - When the daemon is offline (or on Windows without Unix sockets), monitors `chronicle.db` / `-wal`
+///   and daemon availability until the socket returns.
+pub fn run_live_event_loop<F>(
+    data_dir: PathBuf,
+    db_path: PathBuf,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    mut on_event: F,
+) where
+    F: FnMut(LiveEvent),
+{
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let file_sig = |p: &Path| -> (u64, u64) {
+        std::fs::metadata(p)
+            .map(|m| {
+                let mt = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
+                (mt, m.len())
+            })
+            .unwrap_or((0, 0))
+    };
+
+    let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+    let mut last_fs_sig = (file_sig(&db_path), file_sig(&wal_path));
+    let mut last_online: Option<bool> = None;
+    let mut local_rev: u64 = 0;
+
+    while !stop.load(Ordering::SeqCst) {
+        #[cfg(unix)]
+        {
+            use std::io::{BufRead, BufReader, Write};
+            use std::os::unix::net::UnixStream;
+
+            let mut connected = false;
+            for sock in daemon_socket_candidates(&data_dir) {
+                if !sock.exists() {
+                    continue;
+                }
+                if let Ok(mut stream) = UnixStream::connect(&sock) {
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+                    let req = r#"{"default_agent_id":"default","thread_id":null,"request":{"jsonrpc":"2.0","id":0,"method":"daemon/subscribe"}}"#;
+                    if stream.write_all(req.as_bytes()).is_ok()
+                        && stream.write_all(b"\n").is_ok()
+                        && stream.flush().is_ok()
+                    {
+                        let mut reader = BufReader::new(stream);
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).map(|n| n > 0).unwrap_or(false)
+                            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&line)
+                            && val.get("event").and_then(|v| v.as_str()) == Some("subscribed")
+                        {
+                            connected = true;
+                            let pid = val
+                                .get("pid")
+                                .and_then(|v| v.as_u64())
+                                .map(|p| p.to_string());
+                            let rev = val.get("rev").and_then(|v| v.as_u64()).unwrap_or(0);
+                            if last_online != Some(true) {
+                                last_online = Some(true);
+                                on_event(LiveEvent {
+                                    kind: "daemon_status".to_string(),
+                                    rev,
+                                    source: "daemon_socket".to_string(),
+                                    daemon_online: true,
+                                    daemon_pid: pid.clone(),
+                                });
+                            }
+                            while !stop.load(Ordering::SeqCst) {
+                                line.clear();
+                                match reader.read_line(&mut line) {
+                                    Ok(0) => break,
+                                    Ok(_) => {
+                                        if let Ok(ev) =
+                                            serde_json::from_str::<serde_json::Value>(&line)
+                                            && ev.get("event").and_then(|v| v.as_str())
+                                                == Some("chronicle_changed")
+                                        {
+                                            let ev_rev =
+                                                ev.get("rev").and_then(|v| v.as_u64()).unwrap_or(0);
+                                            let ev_pid = ev
+                                                .get("pid")
+                                                .and_then(|v| v.as_u64())
+                                                .map(|p| p.to_string())
+                                                .or_else(|| pid.clone());
+                                            last_fs_sig = (file_sig(&db_path), file_sig(&wal_path));
+                                            on_event(LiveEvent {
+                                                kind: "chronicle_changed".to_string(),
+                                                rev: ev_rev,
+                                                source: "daemon_socket".to_string(),
+                                                daemon_online: true,
+                                                daemon_pid: ev_pid,
+                                            });
+                                        }
+                                    }
+                                    Err(e)
+                                        if matches!(
+                                            e.kind(),
+                                            std::io::ErrorKind::WouldBlock
+                                                | std::io::ErrorKind::TimedOut
+                                        ) =>
+                                    {
+                                        // Heartbeat timeout check: verify daemon is still live
+                                        if !probe_daemon_live(&data_dir).0 {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            if connected {
+                // Socket disconnected (daemon restarted/stopped) — brief pause before re-probing.
+                std::thread::sleep(Duration::from_millis(600));
+                continue;
+            }
+        }
+
+        // Daemon offline or non-Unix (Windows): emit status transitions + file-level changes.
+        let (online, pid) = probe_daemon_live(&data_dir);
+        if last_online != Some(online) {
+            last_online = Some(online);
+            on_event(LiveEvent {
+                kind: "daemon_status".to_string(),
+                rev: local_rev,
+                source: "poll".to_string(),
+                daemon_online: online,
+                daemon_pid: pid.clone(),
+            });
+        }
+        let cur_sig = (file_sig(&db_path), file_sig(&wal_path));
+        if cur_sig != last_fs_sig {
+            last_fs_sig = cur_sig;
+            local_rev += 1;
+            on_event(LiveEvent {
+                kind: "chronicle_changed".to_string(),
+                rev: local_rev,
+                source: "wal_watch".to_string(),
+                daemon_online: online,
+                daemon_pid: pid,
+            });
+        }
+        for _ in 0..8 {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
     }
 }
 
@@ -4320,51 +4792,52 @@ fn apply_sleep_agents_patch(
     Ok(())
 }
 
-fn reload_daemon_after_config_save(data_dir: &Path) -> (bool, Option<String>, Option<String>) {
+fn stop_running_daemon(data_dir: &Path) -> bool {
     use std::time::Duration;
 
-    let (was_live, _) = probe_daemon_live(data_dir);
-    if was_live {
-        #[cfg(unix)]
-        {
-            use std::io::Write as _;
-            use std::os::unix::net::UnixStream;
-            let req = r#"{"default_agent_id":"default","thread_id":null,"request":{"jsonrpc":"2.0","id":0,"method":"daemon/shutdown"}}"#;
-            for sock in daemon_socket_candidates(data_dir) {
-                if !sock.exists() {
-                    continue;
-                }
-                if let Ok(mut stream) = UnixStream::connect(&sock) {
-                    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-                    let _ = stream.write_all(req.as_bytes());
-                    let _ = stream.write_all(b"\n");
-                    let _ = stream.flush();
-                    break;
-                }
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::net::UnixStream;
+        let req = r#"{"default_agent_id":"default","thread_id":null,"request":{"jsonrpc":"2.0","id":0,"method":"daemon/shutdown"}}"#;
+        for sock in daemon_socket_candidates(data_dir) {
+            if !sock.exists() {
+                continue;
             }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = std::fs::write(data_dir.join(".daemon.stop"), b"reload\n");
-        }
-        for _ in 0..50 {
-            if !probe_daemon_live(data_dir).0 {
+            if let Ok(mut stream) = UnixStream::connect(&sock) {
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                let _ = stream.write_all(req.as_bytes());
+                let _ = stream.write_all(b"\n");
+                let _ = stream.flush();
                 break;
             }
-            std::thread::sleep(Duration::from_millis(50));
         }
-        #[cfg(not(unix))]
-        let _ = std::fs::remove_file(data_dir.join(".daemon.stop"));
     }
+    #[cfg(not(unix))]
+    {
+        let _ = std::fs::write(data_dir.join(".daemon.stop"), b"stop\n");
+    }
+    let mut stopped = false;
+    for _ in 0..60 {
+        if !probe_daemon_live(data_dir).0 {
+            stopped = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    #[cfg(not(unix))]
+    let _ = std::fs::remove_file(data_dir.join(".daemon.stop"));
+    stopped
+}
+
+fn spawn_detached_daemon(data_dir: &Path) -> (bool, Option<String>, Option<String>) {
+    use std::time::Duration;
 
     let Some(bin) = locate_kiroku_binary(data_dir) else {
         return (
             false,
             None,
-            Some(
-                "Saved config.toml, but kiroku CLI binary was not found to restart the daemon."
-                    .to_string(),
-            ),
+            Some("kiroku CLI binary was not found to start the daemon.".to_string()),
         );
     };
 
@@ -4372,7 +4845,7 @@ fn reload_daemon_after_config_save(data_dir: &Path) -> (bool, Option<String>, Op
     cmd.arg("--data-dir")
         .arg(data_dir)
         .arg("daemon")
-        // Clear inherited env overrides so the restarted daemon reads our freshly saved config.toml.
+        // Clear inherited env overrides so the daemon reads the latest config.toml.
         .env_remove("KIROKU_EMBEDDER")
         .env_remove("KIROKU_EMBED_MODEL")
         .env_remove("KIROKU_TZ")
@@ -4404,13 +4877,7 @@ fn reload_daemon_after_config_save(data_dir: &Path) -> (bool, Option<String>, Op
     }
 
     if let Err(e) = cmd.spawn() {
-        return (
-            false,
-            None,
-            Some(format!(
-                "Saved config.toml, but failed to restart daemon: {e}"
-            )),
-        );
+        return (false, None, Some(format!("Failed to start daemon: {e}")));
     }
 
     for _ in 0..90 {
@@ -4423,8 +4890,15 @@ fn reload_daemon_after_config_save(data_dir: &Path) -> (bool, Option<String>, Op
     (
         false,
         None,
-        Some("Saved config.toml; daemon restart is still warming up.".to_string()),
+        Some("Daemon start requested; still warming up.".to_string()),
     )
+}
+
+fn reload_daemon_after_config_save(data_dir: &Path) -> (bool, Option<String>, Option<String>) {
+    if probe_daemon_live(data_dir).0 {
+        let _ = stop_running_daemon(data_dir);
+    }
+    spawn_detached_daemon(data_dir)
 }
 
 struct BuiltinOnnxModel {
@@ -5753,16 +6227,16 @@ mod tests {
         assert_eq!(ov.rigor_tagged_count, 0);
         assert_eq!(ov.rigor_open_cues, 0);
 
-        let eps = store.list_episodes(None, None, None, None, 50).unwrap();
+        let eps = store.list_episodes(None, None, None, None, 50, 0).unwrap();
         assert_eq!(eps.len(), 1);
         assert!(eps[0].epistemic_status.is_none());
 
         let filtered = store
-            .list_episodes(None, None, None, Some("confirmed"), 50)
+            .list_episodes(None, None, None, Some("confirmed"), 50, 0)
             .unwrap();
         assert!(filtered.is_empty());
 
-        let facts = store.list_facts(true).unwrap();
+        let facts = store.list_facts(true, 200, 0).unwrap();
         assert_eq!(facts.len(), 1);
         assert!(facts[0].epistemic_status.is_none());
 
@@ -5889,14 +6363,14 @@ eureka_wake_sleep = true
         assert_eq!(ov.rigor_open_cues, 1);
 
         let conf = store
-            .list_episodes(None, None, None, Some("confirmed"), 50)
+            .list_episodes(None, None, None, Some("confirmed"), 50, 0)
             .unwrap();
         assert_eq!(conf.len(), 1);
         assert_eq!(conf[0].id, "ep-v4-1");
         assert_eq!(conf[0].evidence_ref.as_deref(), Some("commit:abc1234"));
 
         let parked = store
-            .list_episodes(None, None, None, Some("parked"), 50)
+            .list_episodes(None, None, None, Some("parked"), 50, 0)
             .unwrap();
         assert_eq!(parked.len(), 1);
         assert_eq!(parked[0].id, "ep-v4-2");
@@ -6291,7 +6765,7 @@ harness = "agy"
 
             // The feed uses the same predicate.
             let feed: BTreeSet<String> = store
-                .list_episodes(Some(query), None, None, None, 250)
+                .list_episodes(Some(query), None, None, None, 250, 0)
                 .unwrap()
                 .into_iter()
                 .map(|e| e.id)
@@ -6534,11 +7008,16 @@ harness = "agy"
         drop(conn);
         let store = DesktopStore::new(db);
         for q in [None, Some("implementing act"), Some("sub-ag")] {
-            let rows = store.list_raw_turns(q, 10).unwrap();
+            let rows = store.list_raw_turns(q, 10, 0).unwrap();
             assert_eq!(rows.len(), 1, "{q:?}");
             assert_eq!(rows[0].snippet, "You are implementing X.");
         }
-        assert!(store.list_raw_turns(Some("sub%ag"), 10).unwrap().is_empty());
+        assert!(
+            store
+                .list_raw_turns(Some("sub%ag"), 10, 0)
+                .unwrap()
+                .is_empty()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6614,7 +7093,7 @@ harness = "agy"
         assert_eq!(real_hit.meta, "LainProject");
 
         // Raw transcript feed also deduplicates twins and strips "unknown" workspace.
-        let raw_rows = store.list_raw_turns(None, 20).unwrap();
+        let raw_rows = store.list_raw_turns(None, 20, 0).unwrap();
         assert_eq!(raw_rows.len(), 2);
         let leona_row = raw_rows
             .iter()
@@ -7015,10 +7494,61 @@ old-alias = "neon"
             store.overview().unwrap().known_projects.len()
         );
         for t in store
-            .list_raw_turns(Some("sent this message, not the user Act as sub-agent"), 12)
+            .list_raw_turns(
+                Some("sent this message, not the user Act as sub-agent"),
+                12,
+                0,
+            )
             .unwrap()
         {
             println!("- {}", truncate_chars(&t.snippet, 110));
         }
+    }
+
+    #[test]
+    fn test_chapters_pagination_and_daemon_action_guards() {
+        let dir = std::env::temp_dir().join(format!("kiroku-v15-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("chronicle.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE chapters (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                author_agent TEXT NOT NULL,
+                level TEXT NOT NULL,
+                start_date TEXT NOT NULL,
+                end_date TEXT NOT NULL,
+                tags_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            INSERT INTO chapters VALUES
+                ('ch-1', 'Era I', 'First arc', 'neon', 'era', '2026-11-27', '2026-12-03', '[\"silicon\"]', '2026-12-03T12:00:00Z'),
+                ('ch-2', 'Daily Ops', 'Second arc', 'opus', 'daily', '2026-12-20', '2026-12-20', '[\"audit\"]', '2026-12-20T12:00:00Z'),
+                ('ch-3', 'Latest Era', 'Third arc', 'neon', 'era', '2026-12-21', '2026-12-22', '[\"desktop\"]', '2026-12-22T12:00:00Z');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = DesktopStore::new(db);
+        let page1 = store.list_chapters(None, 2, 0).unwrap();
+        assert_eq!(page1.len(), 2);
+        assert_eq!(page1[0].id, "ch-3");
+        assert_eq!(page1[1].id, "ch-2");
+
+        let page2 = store.list_chapters(None, 2, 2).unwrap();
+        assert_eq!(page2.len(), 1);
+        assert_eq!(page2[0].id, "ch-1");
+
+        let neon_only = store.list_chapters(Some("neon"), 10, 0).unwrap();
+        assert_eq!(neon_only.len(), 2);
+        assert!(neon_only.iter().all(|c| c.author_agent == "neon"));
+
+        assert!(store.daemon_control("rm -rf").is_err());
+        assert!(store.run_sleep_now(Some("../bad"), true).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

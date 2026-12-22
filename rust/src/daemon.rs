@@ -16,7 +16,7 @@
 //!   the detached background `kiroku daemon` when `[watcher]` or `[sleep]` is enabled (unless `--standalone` / `KIROKU_NO_DAEMON=1`).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -24,6 +24,17 @@ use crate::config::ChronicleConfig;
 use crate::storage::ChronicleStore;
 
 pub use platform::*;
+
+static CHRONICLE_REV: AtomicU64 = AtomicU64::new(1);
+
+fn bump_chronicle_rev() -> u64 {
+    CHRONICLE_REV.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+#[cfg(unix)]
+fn current_chronicle_rev() -> u64 {
+    CHRONICLE_REV.load(Ordering::SeqCst)
+}
 
 /// Sleep for `total_secs` in short 250ms ticks so background maintenance threads exit promptly on shutdown.
 fn sleep_interruptible(total_secs: u64, shutdown: &AtomicBool) {
@@ -110,7 +121,9 @@ fn spawn_background_workers(
                 if shutdown.load(Ordering::SeqCst) {
                     break;
                 }
-                let _ = run_watcher_tick(&st_watch, &cfg_watch);
+                if run_watcher_tick(&st_watch, &cfg_watch) > 0 {
+                    bump_chronicle_rev();
+                }
             }
         });
     }
@@ -144,6 +157,7 @@ fn spawn_background_workers(
                         None,
                         false,
                     );
+                    bump_chronicle_rev();
                 }
                 let check_step = interval_secs.min(300);
                 sleep_interruptible(check_step, shutdown);
@@ -189,6 +203,7 @@ mod platform {
     use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
 
+    use super::{bump_chronicle_rev, current_chronicle_rev};
     use crate::config::ChronicleConfig;
     use crate::mcp::{CallContext, handle_jsonrpc_message};
     use crate::storage::ChronicleStore;
@@ -607,6 +622,8 @@ mod platform {
                             "daemon_sig": daemon_sig,
                             "pid": std::process::id(),
                             "healthy": store.is_healthy(),
+                            "rev": current_chronicle_rev(),
+                            "protocol_version": 2,
                         }
                     })),
                     daemon_sig: Some(daemon_sig.to_string()),
@@ -616,6 +633,85 @@ mod platform {
                 let _ = writer.write_all(out.as_bytes());
                 let _ = writer.flush();
                 continue;
+            }
+            if method == "daemon/status" {
+                let reply = DaemonReply {
+                    response: Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id.unwrap_or(json!(0)),
+                        "result": {
+                            "daemon_sig": daemon_sig,
+                            "pid": std::process::id(),
+                            "healthy": store.is_healthy(),
+                            "rev": current_chronicle_rev(),
+                            "protocol_version": 2,
+                            "capabilities": ["version", "status", "subscribe", "shutdown"],
+                        }
+                    })),
+                    daemon_sig: Some(daemon_sig.to_string()),
+                };
+                let mut out = serde_json::to_string(&reply)?;
+                out.push('\n');
+                let _ = writer.write_all(out.as_bytes());
+                let _ = writer.flush();
+                continue;
+            }
+            if method == "daemon/subscribe" {
+                let mut last_rev = current_chronicle_rev();
+                let hello = json!({
+                    "event": "subscribed",
+                    "pid": std::process::id(),
+                    "rev": last_rev,
+                    "protocol_version": 2,
+                });
+                let mut out = serde_json::to_string(&hello)?;
+                out.push('\n');
+                if writer.write_all(out.as_bytes()).is_err() || writer.flush().is_err() {
+                    break;
+                }
+                let mut ticks_since_hb: u32 = 0;
+                while !DAEMON_SHUTDOWN.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(300));
+                    if !store.is_healthy()
+                        || (initial_inode.is_some() && db_file_inode(db_path) != initial_inode)
+                    {
+                        DAEMON_SHUTDOWN.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    let rev = current_chronicle_rev();
+                    ticks_since_hb += 1;
+                    if rev != last_rev {
+                        last_rev = rev;
+                        ticks_since_hb = 0;
+                        let ev = json!({
+                            "event": "chronicle_changed",
+                            "pid": std::process::id(),
+                            "rev": rev,
+                        });
+                        let mut line_out = serde_json::to_string(&ev)?;
+                        line_out.push('\n');
+                        if writer.write_all(line_out.as_bytes()).is_err() || writer.flush().is_err()
+                        {
+                            break;
+                        }
+                    } else if ticks_since_hb >= 50 {
+                        // ~15s lightweight heartbeat so dropped clients disconnect promptly
+                        ticks_since_hb = 0;
+                        let hb = json!({
+                            "event": "heartbeat",
+                            "pid": std::process::id(),
+                            "rev": last_rev,
+                            "healthy": true,
+                        });
+                        let mut line_out = serde_json::to_string(&hb)?;
+                        line_out.push('\n');
+                        if writer.write_all(line_out.as_bytes()).is_err() || writer.flush().is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+                break;
             }
             if method == "daemon/shutdown" {
                 DAEMON_SHUTDOWN.store(true, Ordering::SeqCst);
@@ -633,6 +729,22 @@ mod platform {
                 let _ = writer.flush();
                 break;
             }
+
+            let mutates_chronicle = method == "tools/call"
+                && matches!(
+                    env_msg
+                        .request
+                        .pointer("/params/name")
+                        .and_then(Value::as_str),
+                    Some(
+                        "kiroku_record"
+                            | "kiroku_amend"
+                            | "kiroku_fact_set"
+                            | "kiroku_consolidate"
+                            | "kiroku_core_update"
+                            | "kiroku_pending"
+                    )
+                );
 
             let ctx = CallContext {
                 default_agent_id: env_msg.default_agent_id,
@@ -660,6 +772,9 @@ mod platform {
                     })
                 }
             };
+            if mutates_chronicle {
+                bump_chronicle_rev();
+            }
 
             let reply = DaemonReply {
                 response: resp,

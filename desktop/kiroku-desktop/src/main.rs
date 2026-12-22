@@ -3,11 +3,16 @@
 use kiroku_desktop_data::{
     AgentIdentity, BackfillDiscoverSnapshot, BackfillRunRequest, BackfillRunResult, CausalGraph,
     ChainVerifyResult, ChapterDetail, CliActionResult, ConfigSaveRequest, ConfigSaveResult,
-    CoreSectionRow, DesktopStore, EmbedderCatalogSnapshot, EmbedderDownloadResult, EpisodeRow,
-    FactRow, HubNode, InitRequest, InitResult, ItemEvidenceDetails, OpsSnapshot, OverviewStats,
-    RawTurnRow, RedactedConfigSnapshot, RigorSnapshot, SetupStatusSnapshot, SpotlightResponse,
+    CoreSectionRow, DaemonControlResult, DesktopStore, EmbedderCatalogSnapshot,
+    EmbedderDownloadResult, EpisodeRow, FactRow, HubNode, InitRequest, InitResult,
+    ItemEvidenceDetails, OpsSnapshot, OverviewStats, RawTurnRow, RedactedConfigSnapshot,
+    RigorSnapshot, SetupStatusSnapshot, SpotlightResponse, run_live_event_loop,
 };
-use tauri::{Manager, State};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Emitter, Manager, State};
 
 struct AppState {
     store: DesktopStore,
@@ -41,6 +46,7 @@ fn list_episodes(
     category: Option<String>,
     epistemic_status: Option<String>,
     limit: Option<usize>,
+    offset: Option<usize>,
 ) -> Result<Vec<EpisodeRow>, String> {
     state
         .store
@@ -50,7 +56,21 @@ fn list_episodes(
             category.as_deref(),
             epistemic_status.as_deref(),
             limit.unwrap_or(120),
+            offset.unwrap_or(0),
         )
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn list_chapters(
+    state: State<'_, AppState>,
+    author: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+) -> Result<Vec<ChapterDetail>, String> {
+    state
+        .store
+        .list_chapters(author.as_deref(), limit.unwrap_or(100), offset.unwrap_or(0))
         .map_err(|e| e.to_string())
 }
 
@@ -81,10 +101,15 @@ fn list_core_sections(state: State<'_, AppState>) -> Result<Vec<CoreSectionRow>,
 }
 
 #[tauri::command(async)]
-fn list_facts(state: State<'_, AppState>, include_retired: bool) -> Result<Vec<FactRow>, String> {
+fn list_facts(
+    state: State<'_, AppState>,
+    include_retired: bool,
+    limit: Option<usize>,
+    offset: Option<usize>,
+) -> Result<Vec<FactRow>, String> {
     state
         .store
-        .list_facts(include_retired)
+        .list_facts(include_retired, limit.unwrap_or(200), offset.unwrap_or(0))
         .map_err(|e| e.to_string())
 }
 
@@ -98,10 +123,11 @@ fn list_raw_turns(
     state: State<'_, AppState>,
     query: Option<String>,
     limit: Option<usize>,
+    offset: Option<usize>,
 ) -> Result<Vec<RawTurnRow>, String> {
     state
         .store
-        .list_raw_turns(query.as_deref(), limit.unwrap_or(100))
+        .list_raw_turns(query.as_deref(), limit.unwrap_or(100), offset.unwrap_or(0))
         .map_err(|e| e.to_string())
 }
 
@@ -252,6 +278,39 @@ fn run_backup_now(state: State<'_, AppState>) -> Result<CliActionResult, String>
     state.store.run_backup_now().map_err(|e| e.to_string())
 }
 
+#[tauri::command(async)]
+fn daemon_control(
+    state: State<'_, AppState>,
+    action: String,
+) -> Result<DaemonControlResult, String> {
+    state
+        .store
+        .daemon_control(&action)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn run_sleep_now(
+    state: State<'_, AppState>,
+    agent: Option<String>,
+    dry_run: bool,
+) -> Result<CliActionResult, String> {
+    state
+        .store
+        .run_sleep_now(agent.as_deref(), dry_run)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn run_doctor(state: State<'_, AppState>) -> Result<CliActionResult, String> {
+    state.store.run_doctor().map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn run_check_update(state: State<'_, AppState>) -> Result<CliActionResult, String> {
+    state.store.run_check_update().map_err(|e| e.to_string())
+}
+
 #[derive(serde::Serialize)]
 struct BuildInfo {
     title: &'static str,
@@ -312,9 +371,15 @@ fn main() {
     configure_linux_webkit_env();
 
     let store = DesktopStore::open_default();
+    let live_data_dir = store.data_dir().to_path_buf();
+    let live_db_path = store.db_path().to_path_buf();
+    let initial_daemon = store.probe_daemon_status();
+    let live_stop = Arc::new(AtomicBool::new(false));
+    let live_stop_for_tray = Arc::clone(&live_stop);
+
     tauri::Builder::default()
         .manage(AppState { store })
-        .setup(|app| {
+        .setup(move |app| {
             if let Some(win) = app.get_webview_window("main") {
                 clamp_window_to_monitor(&win);
                 // Safety fallback: never leave the main window hidden if frontend startup stalls.
@@ -326,6 +391,129 @@ fn main() {
                     }
                 });
             }
+
+            // Native OS Menu-Bar / System Tray (macOS menu bar, Windows taskbar, Linux AppIndicator)
+            let initial_status_label = if initial_daemon.0 {
+                format!(
+                    "Daemon: Online{}",
+                    initial_daemon
+                        .1
+                        .as_deref()
+                        .map(|p| format!(" (PID {p})"))
+                        .unwrap_or_default()
+                )
+            } else {
+                "Daemon: Offline".to_string()
+            };
+            let item_toggle = MenuItem::with_id(
+                app,
+                "toggle",
+                "Show / Hide Kiroku Chronicle",
+                true,
+                None::<&str>,
+            )?;
+            let sep1 = PredefinedMenuItem::separator(app)?;
+            let item_status =
+                MenuItem::with_id(app, "status", initial_status_label, false, None::<&str>)?;
+            let item_restart =
+                MenuItem::with_id(app, "restart_daemon", "Restart Daemon", true, None::<&str>)?;
+            let item_verify = MenuItem::with_id(
+                app,
+                "verify_chain",
+                "Verify Integrity Chain",
+                true,
+                None::<&str>,
+            )?;
+            let item_backup =
+                MenuItem::with_id(app, "run_backup", "Run Backup Now", true, None::<&str>)?;
+            let sep2 = PredefinedMenuItem::separator(app)?;
+            let item_quit =
+                MenuItem::with_id(app, "quit", "Quit Kiroku Chronicle", true, None::<&str>)?;
+            let tray_menu = Menu::with_items(
+                app,
+                &[
+                    &item_toggle,
+                    &sep1,
+                    &item_status,
+                    &item_restart,
+                    &item_verify,
+                    &item_backup,
+                    &sep2,
+                    &item_quit,
+                ],
+            )?;
+
+            let mut tray_builder = TrayIconBuilder::with_id("kiroku-tray")
+                .tooltip("Kiroku Chronicle")
+                .menu(&tray_menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(move |app, event| match event.id.as_ref() {
+                    "toggle" => {
+                        if let Some(w) = app.get_webview_window("main") {
+                            if w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false) {
+                                let _ = w.hide();
+                            } else {
+                                let _ = w.unminimize();
+                                let _ = w.show();
+                                let _ = w.set_focus();
+                            }
+                        }
+                    }
+                    "restart_daemon" | "verify_chain" | "run_backup" => {
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.unminimize();
+                            let _ = w.show();
+                            let _ = w.set_focus();
+                        }
+                        let _ = app.emit("kiroku-tray-action", event.id.as_ref());
+                    }
+                    "quit" => {
+                        live_stop_for_tray.store(true, Ordering::SeqCst);
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                        && let Some(w) = tray.app_handle().get_webview_window("main")
+                    {
+                        let _ = w.unminimize();
+                        let _ = w.show();
+                        let _ = w.set_focus();
+                    }
+                });
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray_builder = tray_builder.icon(icon);
+            }
+            let _tray = tray_builder.build(app)?;
+
+            // Live backend socket subscriber (`daemon/subscribe`) -> pushes instant UI updates &
+            // keeps the native tray daemon status line synchronized.
+            let app_handle = app.handle().clone();
+            let status_item = item_status.clone();
+            let stop_flag = Arc::clone(&live_stop);
+            std::thread::spawn(move || {
+                run_live_event_loop(live_data_dir, live_db_path, stop_flag, move |ev| {
+                    let label = if ev.daemon_online {
+                        format!(
+                            "Daemon: Online{}",
+                            ev.daemon_pid
+                                .as_deref()
+                                .map(|p| format!(" (PID {p})"))
+                                .unwrap_or_default()
+                        )
+                    } else {
+                        "Daemon: Offline".to_string()
+                    };
+                    let _ = status_item.set_text(label);
+                    let _ = app_handle.emit("kiroku-live-event", &ev);
+                });
+            });
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -333,6 +521,7 @@ fn main() {
             set_window_theme,
             get_overview,
             list_episodes,
+            list_chapters,
             get_top_hubs,
             get_causal_graph,
             get_full_graph,
@@ -358,6 +547,10 @@ fn main() {
             run_backfill_prepare,
             run_chain_verify,
             run_backup_now,
+            daemon_control,
+            run_sleep_now,
+            run_doctor,
+            run_check_update,
             get_build_label,
         ])
         .run(tauri::generate_context!())
