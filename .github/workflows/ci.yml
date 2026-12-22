@@ -33,6 +33,15 @@ jobs:
         with:
           workspaces: rust
 
+      - name: Verify headless CLI remains GUI-free
+        if: matrix.os == 'ubuntu-24.04'
+        working-directory: rust
+        run: |
+          if cargo tree --locked | grep -iE '\b(tauri|wry|tao|webkit2gtk|gtk3?)\b'; then
+            echo "Headless kiroku binary pulled in a GUI dependency!" >&2
+            exit 1
+          fi
+
       - name: Check formatting
         working-directory: rust
         run: cargo fmt --check

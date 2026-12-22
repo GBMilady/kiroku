@@ -12,21 +12,26 @@ fn git_cmd(args: &[&str]) -> Option<String> {
 }
 
 fn main() {
+    let ver = env!("CARGO_PKG_VERSION");
     let sha = git_cmd(&["rev-parse", "--short=7", "HEAD"]).unwrap_or_else(|| "unknown".into());
-    let branch = git_cmd(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_else(|| "detached".into());
+    let branch =
+        git_cmd(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_else(|| "detached".into());
     let dirty = git_cmd(&["status", "--porcelain"]).is_some();
     let is_release = std::env::var("KIROKU_OFFICIAL_RELEASE").is_ok();
 
     let (title, detail) = if is_release && !dirty {
-        ("KIROKU v1.4.2".to_string(), String::new())
+        (format!("KIROKU v{ver}"), String::new())
     } else {
         let dirty_mark = if dirty { "*" } else { "" };
         (
-            "KIROKU-DEV v1.4.2".to_string(),
+            format!("KIROKU-DEV v{ver}"),
             format!("{branch} @ {sha}{dirty_mark}"),
         )
     };
 
+    if let Some(git_dir) = git_cmd(&["rev-parse", "--git-dir"]) {
+        println!("cargo:rerun-if-changed={git_dir}/HEAD");
+    }
     println!("cargo:rustc-env=KIROKU_BUILD_TITLE={title}");
     println!("cargo:rustc-env=KIROKU_BUILD_DETAIL={detail}");
     println!("cargo:rerun-if-env-changed=KIROKU_OFFICIAL_RELEASE");

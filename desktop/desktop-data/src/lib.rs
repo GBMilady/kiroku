@@ -298,6 +298,7 @@ pub struct BackupDestPreview {
 pub struct RedactedConfigSnapshot {
     pub config_path: String,
     pub exists: bool,
+    pub config_error: Option<String>,
     pub default_agent_id: String,
     pub timezone: String,
     pub user_aliases: Vec<String>,
@@ -359,31 +360,84 @@ pub struct OpsSnapshot {
     pub activity_30d: Vec<ActivityDay>,
 }
 
+pub fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|s| !s.is_empty()))
+        .map(PathBuf::from)
+}
+
+fn expand_tilde_path(raw: &str, home: Option<&Path>) -> PathBuf {
+    if let Some(h) = home
+        && let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
+    {
+        return h.join(rest);
+    }
+    PathBuf::from(raw)
+}
+
 pub fn resolve_db_path() -> PathBuf {
     if let Ok(p) = std::env::var("KIROKU_DESKTOP_DB") {
-        let pb = PathBuf::from(p);
+        let pb = PathBuf::from(p.trim());
         if pb.exists() {
             return pb;
         }
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/kirtaner".to_string());
-    let candidates = [
-        PathBuf::from(&home).join("Kiroku/data/chronicle.db"),
-        PathBuf::from(&home).join(".local/share/kiroku/chronicle.db"),
-        PathBuf::from(&home).join(".local/share/kiroku/kiroku.db"),
-    ];
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(dd) = std::env::var("KIROKU_DATA_DIR") {
+        let d = PathBuf::from(dd.trim());
+        if !d.as_os_str().is_empty() {
+            candidates.push(d.join("chronicle.db"));
+            candidates.push(d.join("kiroku.db"));
+        }
+    }
+    if let Some(home) = user_home_dir() {
+        candidates.push(home.join("Kiroku").join("data").join("chronicle.db"));
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+            && !xdg.trim().is_empty()
+        {
+            candidates.push(
+                PathBuf::from(xdg.trim())
+                    .join("kiroku")
+                    .join("chronicle.db"),
+            );
+        }
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA")
+            && !local_app.trim().is_empty()
+        {
+            candidates.push(
+                PathBuf::from(local_app.trim())
+                    .join("kiroku")
+                    .join("chronicle.db"),
+            );
+        }
+        candidates.push(
+            home.join(".local")
+                .join("share")
+                .join("kiroku")
+                .join("chronicle.db"),
+        );
+        candidates.push(
+            home.join(".local")
+                .join("share")
+                .join("kiroku")
+                .join("kiroku.db"),
+        );
+    }
     for c in &candidates {
         if c.exists() {
             return c.clone();
         }
     }
-    candidates[0].clone()
+    candidates
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| PathBuf::from("chronicle.db"))
 }
 
 pub fn current_rss_mb() -> f64 {
     #[cfg(target_os = "macos")]
     {
-        // Lightweight mach task_info / ps fallback without extra crates
         if let Ok(out) = std::process::Command::new("ps")
             .args(["-o", "rss=", "-p", &std::process::id().to_string()])
             .output()
@@ -391,6 +445,19 @@ pub fn current_rss_mb() -> f64 {
             && let Ok(kb) = s.trim().parse::<f64>()
         {
             return (kb / 1024.0 * 10.0).round() / 10.0;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:")
+                    && let Some(kb_str) = rest.split_whitespace().next()
+                    && let Ok(kb) = kb_str.parse::<f64>()
+                {
+                    return (kb / 1024.0 * 10.0).round() / 10.0;
+                }
+            }
         }
     }
     0.0
@@ -1376,7 +1443,28 @@ impl DesktopStore {
             )
             .unwrap_or(1);
 
-        let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+        let home = user_home_dir().unwrap_or_default();
+        let agy_cfg = {
+            let primary = home.join(".gemini").join("config").join("mcp_config.json");
+            let fallback = home
+                .join(".gemini")
+                .join("antigravity")
+                .join("mcp_config.json");
+            if primary.exists() || !fallback.exists() {
+                primary
+            } else {
+                fallback
+            }
+        };
+        let opencode_cfg = {
+            let primary = home.join(".config").join("opencode").join("opencode.jsonc");
+            let fallback = home.join(".config").join("opencode").join("opencode.json");
+            if primary.exists() || !fallback.exists() {
+                primary
+            } else {
+                fallback
+            }
+        };
         let harness_defs: [(&str, &str, PathBuf, PathBuf, &str); 8] = [
             (
                 "Claude Code",
@@ -1389,59 +1477,57 @@ impl DesktopStore {
                 "Antigravity / T3 Code",
                 "antigravity",
                 home.join(".t3"),
-                home.join(".gemini/antigravity/mcp_config.json"),
+                agy_cfg,
                 "kiroku install-mcp --harness antigravity --agent-id neon --apply",
             ),
             (
                 "Codex CLI",
                 "codex",
                 home.join(".codex"),
-                home.join(".codex/config.toml"),
-                "kiroku install-mcp --harness codex --agent-id astra --apply",
+                home.join(".codex").join("config.toml"),
+                "kiroku install-mcp --harness codex --agent-id astra",
             ),
             (
                 "Cursor IDE",
                 "cursor",
                 home.join(".cursor"),
-                home.join(".cursor/mcp.json"),
+                home.join(".cursor").join("mcp.json"),
                 "kiroku install-mcp --harness cursor --agent-id default --apply",
             ),
             (
                 "OpenCode",
                 "opencode",
-                home.join(".config/opencode"),
-                home.join(".config/opencode/opencode.json"),
-                "kiroku install-mcp --harness opencode --agent-id default --apply",
+                home.join(".config").join("opencode"),
+                opencode_cfg,
+                "kiroku install-mcp --harness opencode --agent-id default",
             ),
             (
                 "Hermes Agent",
                 "hermes",
                 home.join(".hermes"),
-                home.join(".hermes/config.yaml"),
+                home.join(".hermes").join("config.yaml"),
                 "kiroku install-hermes-plugin --all-profiles --apply",
             ),
             (
                 "Grok CLI",
                 "grok",
                 home.join(".grok"),
-                home.join(".grok/settings.json"),
-                "kiroku install-mcp --harness grok --agent-id grok --apply",
+                home.join(".grok").join("config.toml"),
+                "kiroku install-mcp --harness grok --agent-id grok",
             ),
             (
                 "Pi / Oh My Pi",
                 "omp",
                 home.join(".omp"),
-                home.join(".omp/agent/mcp.json"),
+                home.join(".omp").join("agent").join("mcp.json"),
                 "kiroku install-mcp --harness omp --agent-id default --apply",
             ),
         ];
         let harnesses = harness_defs
             .into_iter()
             .map(|(name, slug, dir_p, cfg_p, cmd)| {
-                let detected = dir_p.exists() || cfg_p.exists();
-                let mcp_wired = std::fs::read_to_string(&cfg_p)
-                    .map(|s| s.to_ascii_lowercase().contains("kiroku"))
-                    .unwrap_or(false);
+                let detected = !home.as_os_str().is_empty() && (dir_p.exists() || cfg_p.exists());
+                let mcp_wired = detected && is_kiroku_mcp_wired(slug, &cfg_p);
                 HarnessProbe {
                     name: name.to_string(),
                     slug: slug.to_string(),
@@ -1454,32 +1540,8 @@ impl DesktopStore {
             .collect();
 
         let data_dir = self.path.parent().unwrap_or_else(|| Path::new("."));
-        let sock = data_dir.join("chronicle.sock");
-        let sock_alt = data_dir.join("kiroku.sock");
-        let daemon_socket_present = sock.exists() || sock_alt.exists();
-        let daemon_pid = std::fs::read_to_string(data_dir.join("chronicle.pid"))
-            .or_else(|_| std::fs::read_to_string(data_dir.join("kiroku.pid")))
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-
-        let (pending_sessions_hint, unconsolidated_episodes_hint) = if let Ok(raw) =
-            std::fs::read_to_string(data_dir.join(".maintenance_cache.json"))
-            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-        {
-            let p = val
-                .get("pending_sessions")
-                .or_else(|| val.get("unreviewed_sessions"))
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            let u = val
-                .get("unconsolidated_episodes")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            (p, u)
-        } else {
-            (0, 0)
-        };
+        let (daemon_socket_present, daemon_pid) = probe_daemon_live(data_dir);
+        let (pending_sessions_hint, unconsolidated_episodes_hint) = compute_pending_counts(&conn);
 
         let activity_30d = self.load_activity_days(&conn, 30);
 
@@ -1571,9 +1633,21 @@ impl DesktopStore {
         let data_dir = self.path.parent().unwrap_or_else(|| Path::new("."));
         let cfg_path = data_dir.join("config.toml");
         let exists = cfg_path.exists();
+        let mut config_error: Option<String> = None;
         let val: toml::Value = if exists {
-            let raw = std::fs::read_to_string(&cfg_path).unwrap_or_default();
-            toml::from_str(&raw).unwrap_or(toml::Value::Table(toml::map::Map::new()))
+            match std::fs::read_to_string(&cfg_path) {
+                Ok(raw) => match toml::from_str(&raw) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        config_error = Some(format!("config.toml parse error: {e}"));
+                        toml::Value::Table(toml::map::Map::new())
+                    }
+                },
+                Err(e) => {
+                    config_error = Some(format!("failed to read config.toml: {e}"));
+                    toml::Value::Table(toml::map::Map::new())
+                }
+            }
         } else {
             toml::Value::Table(toml::map::Map::new())
         };
@@ -1685,37 +1759,27 @@ impl DesktopStore {
                             .get("workdir")
                             .and_then(|v| v.as_str())
                             .map(str::to_string),
-                        agenda: t
-                            .get("agenda")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string),
+                        agenda: t.get("agenda").and_then(|v| v.as_str()).map(str::to_string),
                     })
                     .collect()
             })
             .unwrap_or_default();
 
-        let home = std::env::var("HOME").unwrap_or_default();
-        let expand_path = |p: &str| -> PathBuf {
-            if let Some(rest) = p.strip_prefix("~/") {
-                PathBuf::from(&home).join(rest)
-            } else {
-                PathBuf::from(p)
-            }
-        };
+        let home = user_home_dir();
 
         let raw_dests = get_str_vec("backup", "dest");
         let backup_dests = if raw_dests.is_empty() {
             let def_p = data_dir.join("backups");
             vec![BackupDestPreview {
-                mounted: def_p.exists(),
+                mounted: is_mount_available(&def_p),
                 path: def_p.display().to_string(),
             }]
         } else {
             raw_dests
                 .into_iter()
                 .map(|p| {
-                    let ep = expand_path(&p);
-                    let mounted = ep.exists() || ep.parent().is_some_and(|par| par.exists());
+                    let ep = expand_tilde_path(&p, home.as_deref());
+                    let mounted = is_mount_available(&ep);
                     BackupDestPreview { path: p, mounted }
                 })
                 .collect()
@@ -1737,8 +1801,9 @@ impl DesktopStore {
         Ok(RedactedConfigSnapshot {
             config_path: cfg_path.display().to_string(),
             exists,
+            config_error,
             default_agent_id: get_str("defaults", "agent_id", "default"),
-            timezone: get_str("defaults", "timezone", "America/New_York"),
+            timezone: get_str("defaults", "timezone", "UTC"),
             user_aliases: get_str_vec("user", "aliases"),
             aliases,
             workspace_aliases,
@@ -1774,7 +1839,7 @@ impl DesktopStore {
             reranker_url: get_tbl("reranker")
                 .and_then(|t| t.get("url"))
                 .and_then(|v| v.as_str())
-                .map(str::to_string),
+                .map(sanitize_url_credentials),
             rigor_mode: get_str("rigor", "mode", "off"),
             rigor_categories,
             rigor_projects: get_str_vec("rigor", "projects"),
@@ -1858,14 +1923,8 @@ impl DesktopStore {
             toml::Value::Table(toml::map::Map::new())
         };
 
-        let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
-        let expand_path = |p: &str| -> PathBuf {
-            if let Some(rest) = p.strip_prefix("~/") {
-                home.join(rest)
-            } else {
-                PathBuf::from(p)
-            }
-        };
+        let home = user_home_dir().unwrap_or_default();
+        let expand_path = |p: &str| -> PathBuf { expand_tilde_path(p, Some(&home)) };
 
         // 1. Collect all known lineages from DB + config
         let mut agent_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -2028,8 +2087,7 @@ impl DesktopStore {
                     display_name = read_hermes_profile_title(&hermes_prof_dir);
                 }
                 if avatar_data_uri.is_none()
-                    && let Some(uri) =
-                        find_avatar_in_dir(&hermes_prof_dir.join("assets"), "avatar")
+                    && let Some(uri) = find_avatar_in_dir(&hermes_prof_dir.join("assets"), "avatar")
                 {
                     avatar_data_uri = Some(uri);
                     avatar_source = Some("hermes_profile".to_string());
@@ -2183,6 +2241,230 @@ fn has_column(conn: &Connection, table: &str, col: &str) -> bool {
     rows.flatten().any(|name| name == col)
 }
 
+fn sanitize_url_credentials(raw: &str) -> String {
+    if let Some(scheme_idx) = raw.find("://") {
+        let rest = &raw[scheme_idx + 3..];
+        let host_end = rest.find('/').unwrap_or(rest.len());
+        let authority = &rest[..host_end];
+        if let Some(at_idx) = authority.rfind('@') {
+            return format!("{}://***@{}", &raw[..scheme_idx], &rest[at_idx + 1..]);
+        }
+    }
+    raw.to_string()
+}
+
+fn external_mount_root(dest: &Path) -> Option<(PathBuf, PathBuf)> {
+    let mut comps = dest.components();
+    let first = comps.next()?;
+    if first != std::path::Component::RootDir {
+        return None;
+    }
+    let second = comps.next()?.as_os_str().to_str()?;
+    match second {
+        "Volumes" | "mnt" => {
+            let vol = comps.next()?;
+            Some((
+                PathBuf::from(format!("/{second}")),
+                PathBuf::from(format!("/{second}")).join(vol),
+            ))
+        }
+        "media" => {
+            let user = comps.next()?;
+            let vol = comps.next()?;
+            let parent = PathBuf::from("/media").join(user);
+            Some((parent.clone(), parent.join(vol)))
+        }
+        _ => None,
+    }
+}
+
+fn is_mount_available(dest: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Some((parent, vol_root)) = external_mount_root(dest) {
+            let Ok(vol_meta) = std::fs::metadata(&vol_root) else {
+                return false;
+            };
+            let Ok(parent_meta) = std::fs::metadata(&parent) else {
+                return false;
+            };
+            return vol_meta.is_dir() && vol_meta.dev() != parent_meta.dev();
+        }
+        dest.exists() || dest.parent().is_some_and(|p| p.exists())
+    }
+    #[cfg(not(unix))]
+    {
+        if let Some((_, vol_root)) = external_mount_root(dest) {
+            return vol_root.exists();
+        }
+        dest.exists() || dest.parent().is_some_and(|p| p.exists())
+    }
+}
+
+fn is_kiroku_mcp_wired(slug: &str, cfg_path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(cfg_path) else {
+        return false;
+    };
+    match slug {
+        "claude" | "antigravity" | "cursor" | "omp" => {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if val
+                    .get("mcpServers")
+                    .and_then(|m| m.as_object())
+                    .is_some_and(|m| m.keys().any(|k| k.eq_ignore_ascii_case("kiroku")))
+                {
+                    return true;
+                }
+                if val
+                    .get("mcp")
+                    .and_then(|m| m.get("servers"))
+                    .and_then(|m| m.as_object())
+                    .is_some_and(|m| m.keys().any(|k| k.eq_ignore_ascii_case("kiroku")))
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        "opencode" => {
+            // opencode.jsonc may have comments; strip // line comments before JSON check, with safe key match fallback
+            let stripped: String = raw
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&stripped) {
+                for key in ["mcp", "mcpServers"] {
+                    if let Some(obj) = val.get(key).and_then(|m| m.as_object()) {
+                        if obj.keys().any(|k| k.eq_ignore_ascii_case("kiroku")) {
+                            return true;
+                        }
+                        if obj
+                            .get("servers")
+                            .and_then(|s| s.as_object())
+                            .is_some_and(|s| s.keys().any(|k| k.eq_ignore_ascii_case("kiroku")))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            raw.contains("\"kiroku\"") && (raw.contains("\"mcp\"") || raw.contains("mcpServers"))
+        }
+        "codex" | "grok" => {
+            if let Ok(val) = toml::from_str::<toml::Value>(&raw) {
+                return val
+                    .get("mcp_servers")
+                    .and_then(|m| m.as_table())
+                    .is_some_and(|t| t.keys().any(|k| k.eq_ignore_ascii_case("kiroku")));
+            }
+            false
+        }
+        "hermes" => raw.lines().any(|l| {
+            let t = l.trim();
+            t.starts_with("kiroku:")
+                || t == "memory_provider: kiroku"
+                || t == "provider: kiroku"
+                || t.contains("kiroku")
+                    && (t.contains("memory_provider") || t.contains("mcp_servers"))
+        }),
+        _ => false,
+    }
+}
+
+fn probe_daemon_live(data_dir: &Path) -> (bool, Option<String>) {
+    let pid_from_file = std::fs::read_to_string(data_dir.join("chronicle.pid"))
+        .or_else(|_| std::fs::read_to_string(data_dir.join("kiroku.pid")))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    #[cfg(unix)]
+    {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(env_sock) = std::env::var("KIROKU_SOCKET")
+            && !env_sock.trim().is_empty()
+        {
+            candidates.push(PathBuf::from(env_sock.trim()));
+        }
+        if let Ok(marker) = std::fs::read_to_string(data_dir.join(".daemon_socket"))
+            && !marker.trim().is_empty()
+        {
+            candidates.push(PathBuf::from(marker.trim()));
+        }
+        candidates.push(data_dir.join("kiroku.sock"));
+        candidates.push(data_dir.join("chronicle.sock"));
+
+        for sock in candidates {
+            if !sock.exists() {
+                continue;
+            }
+            if let Ok(mut stream) = UnixStream::connect(&sock) {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+                let req = r#"{"default_agent_id":"default","thread_id":null,"request":{"jsonrpc":"2.0","id":0,"method":"daemon/version"}}"#;
+                if stream.write_all(req.as_bytes()).is_ok()
+                    && stream.write_all(b"\n").is_ok()
+                    && stream.flush().is_ok()
+                {
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).map(|n| n > 0).unwrap_or(false)
+                        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&line)
+                    {
+                        let pid = val["response"]["result"]["pid"]
+                            .as_u64()
+                            .map(|p| p.to_string())
+                            .or(pid_from_file);
+                        return (true, pid);
+                    }
+                }
+            }
+        }
+        (false, None)
+    }
+    #[cfg(not(unix))]
+    {
+        let alive = pid_from_file.is_some() && data_dir.join(".daemon.lock").exists();
+        (alive, if alive { pid_from_file } else { None })
+    }
+}
+
+fn compute_pending_counts(conn: &Connection) -> (i64, i64) {
+    let pending_sessions = if has_table(conn, "consolidation_state") {
+        conn.query_row(
+            "SELECT count(DISTINCT r.conversation_id)
+             FROM raw_index r
+             LEFT JOIN consolidation_state c ON c.agent_id = r.author_agent
+             WHERE r.occurred_at > COALESCE(c.last_reviewed_at, '')",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+    } else {
+        0
+    };
+    let unconsolidated_episodes = if has_table(conn, "chapter_episodes") {
+        conn.query_row(
+            "SELECT count(*)
+             FROM episodes e
+             WHERE e.archived = 0
+               AND NOT EXISTS (SELECT 1 FROM chapter_episodes ce WHERE ce.episode_id = e.id)",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+    } else {
+        0
+    };
+    (pending_sessions, unconsolidated_episodes)
+}
+
 fn normalize_harness(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "agy" | "antigravity" | "t3" | "t3code" => "agy".to_string(),
@@ -2223,7 +2505,12 @@ fn infer_harness_from_raw(cid: &str, model: &str) -> Option<&'static str> {
     if ml.contains("gemini") || ml.contains("neon") {
         return Some("agy");
     }
-    if ml.contains("claude") || ml.contains("opus") || ml.contains("sonnet") || ml.contains("haiku") || ml.contains("fable") {
+    if ml.contains("claude")
+        || ml.contains("opus")
+        || ml.contains("sonnet")
+        || ml.contains("haiku")
+        || ml.contains("fable")
+    {
         return Some("claude");
     }
     if ml.contains("gpt-") || ml.contains("codex") || ml.contains("o3") || ml.contains("o4") {
@@ -2291,7 +2578,8 @@ fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
     }
     if let Ok(text) = std::str::from_utf8(bytes) {
         let trimmed = text.trim_start();
-        if trimmed.starts_with("<svg") || (trimmed.starts_with("<?xml") && trimmed.contains("<svg")) {
+        if trimmed.starts_with("<svg") || (trimmed.starts_with("<?xml") && trimmed.contains("<svg"))
+        {
             return Some("image/svg+xml");
         }
     }
@@ -2765,16 +3053,20 @@ eureka_wake_sleep = true
             detect_image_mime(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00]),
             Some("image/png")
         );
-        assert_eq!(detect_image_mime(b"<svg viewBox=\"0 0 1 1\"></svg>"), Some("image/svg+xml"));
+        assert_eq!(
+            detect_image_mime(b"<svg viewBox=\"0 0 1 1\"></svg>"),
+            Some("image/svg+xml")
+        );
         assert_eq!(detect_image_mime(b"not an image"), None);
         assert_eq!(normalize_harness("antigravity"), "agy");
         assert_eq!(infer_harness_from_raw("cx:abc", ""), Some("codex"));
-        assert_eq!(infer_harness_from_raw("t3:thread:1", "claude-opus-4-6"), Some("claude"));
+        assert_eq!(
+            infer_harness_from_raw("t3:thread:1", "claude-opus-4-6"),
+            Some("claude")
+        );
 
-        let dir = std::env::temp_dir().join(format!(
-            "kiroku_desktop_avatars_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("kiroku_desktop_avatars_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("avatars")).unwrap();
         let db = dir.join("chronicle.db");
@@ -2797,7 +3089,10 @@ harness = "agy"
 
         let store = DesktopStore::new(db);
         let ids = store.agent_identities().unwrap();
-        let neon = ids.iter().find(|i| i.agent_id == "neon").expect("neon identity");
+        let neon = ids
+            .iter()
+            .find(|i| i.agent_id == "neon")
+            .expect("neon identity");
         assert_eq!(neon.harness.as_deref(), Some("agy"));
         assert_eq!(neon.avatar_source.as_deref(), Some("kiroku_avatars"));
         assert!(
@@ -2806,6 +3101,53 @@ harness = "agy"
                 .unwrap_or_default()
                 .starts_with("data:image/png;base64,")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_p0_security_and_platform_guards() {
+        // Credentials stripped from reranker URLs
+        assert_eq!(
+            sanitize_url_credentials("https://user:supersecret@api.example.com/rerank"),
+            "https://***@api.example.com/rerank"
+        );
+        assert_eq!(
+            sanitize_url_credentials("http://127.0.0.1:8080/rerank"),
+            "http://127.0.0.1:8080/rerank"
+        );
+
+        // Unplugged external volume never falsely reported mounted just because /Volumes exists
+        assert!(!is_mount_available(Path::new(
+            "/Volumes/__kiroku_nonexistent_test_drive__/backups"
+        )));
+
+        // Malformed config.toml surfaces config_error instead of silently hiding it
+        let dir = temp_dir("malformed_cfg");
+        let db = dir.join("chronicle.db");
+        init_base_v3(&db);
+        std::fs::write(dir.join("config.toml"), "[defaults\nbroken = [1, 2").unwrap();
+        let store = DesktopStore::new(db);
+        let cfg = store.read_config_redacted().unwrap();
+        assert!(cfg.exists);
+        assert!(
+            cfg.config_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("config.toml parse error")
+        );
+
+        // Structured MCP wiring check rejects bare substring mentions in unrelated keys
+        let bogus = dir.join("claude.json");
+        std::fs::write(&bogus, r#"{"notes": "mentions kiroku in prose only"}"#).unwrap();
+        assert!(!is_kiroku_mcp_wired("claude", &bogus));
+        let wired = dir.join("claude_wired.json");
+        std::fs::write(
+            &wired,
+            r#"{"mcpServers": {"kiroku": {"command": "kiroku"}}}"#,
+        )
+        .unwrap();
+        assert!(is_kiroku_mcp_wired("claude", &wired));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

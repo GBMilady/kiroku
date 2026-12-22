@@ -1093,7 +1093,9 @@
       state.configOriginal = cfgR.v;
       state.configDraft = JSON.parse(JSON.stringify(cfgR.v));
       renderSmartPath($('cfg-path-label'), cfgR.v.config_path);
-      $('cfg-source-label').textContent = cfgR.v.exists ? 'CONFIG SOURCE' : 'CONFIG SOURCE · NOT FOUND';
+      $('cfg-source-label').textContent = cfgR.v.config_error
+        ? 'CONFIG SOURCE · PARSE ERROR'
+        : cfgR.v.exists ? 'CONFIG SOURCE' : 'CONFIG SOURCE · NOT FOUND';
     }
     if (ovR.err) throw ovR.err;
 
@@ -2131,7 +2133,7 @@
     const box = $('telemetry-box');
     clear(box);
     [
-      ['SOCKET', ops.daemon_socket_present ? 'chronicle.sock present' : 'not found'],
+      ['DAEMON IPC', ops.daemon_socket_present ? 'connected (daemon/version ok)' : 'offline'],
       ['REFLECTION', `${ops.pending_sessions_hint} settled sessions · ${ops.unconsolidated_episodes_hint} unconsolidated episodes`],
       ['COLD LOAD', state.bootElapsedMs ? `${state.bootElapsedMs} ms` : '—'],
       ['DATABASE', state.overview ? state.overview.db_path : '—'],
@@ -2785,6 +2787,16 @@
     if (!d) return;
     const host = $('settings-main');
     clear(host);
+
+    if (d.config_error) {
+      const errBanner = el('div', 'rigor-status-banner');
+      errBanner.style.borderLeftColor = 'var(--orange)';
+      errBanner.append(
+        el('div', 'mono-strong', 'CONFIG.TOML PARSE ERROR — DEFAULTS SHOWN (SAVING BLOCKED)'),
+        el('div', 'mono-dim', d.config_error)
+      );
+      host.appendChild(errBanner);
+    }
 
     if (state.settingsSection === 'general') {
       const g1 = el('div', 'cfg-group');
