@@ -17131,3 +17131,106 @@ fn test_v144_r3_unparseable_stdin_at_eof_never_guesses() {
         assert!(!text.contains("R3-ONLY-LINEAGE-CORE"));
     }
 }
+
+#[test]
+fn test_v145_issue20_bundled_ort_verification_self_heal_and_dsym_tar_skip() {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use kiroku::embedder::sha256_file;
+    use kiroku::setup::{extract_ort_from_tgz, install_bundled_ort_library};
+
+    let td = tempfile::tempdir().unwrap();
+
+    // 1. Real `.tgz` with macOS `.dSYM` companion file placed BEFORE the real dylib:
+    //    `extract_ort_from_tgz` must skip `.dSYM` and extract + verify the real library!
+    let tgz_path = td.path().join("ort-macos.tgz");
+    let real_bytes = b"REAL-MACOS-LIBONNXRUNTIME-DYLIB-PAYLOAD";
+    let dsym_bytes = b"FAKE-MACOS-DSYM-COMPANION-DEBUG-FILE";
+    {
+        let f = fs::File::create(&tgz_path).unwrap();
+        let gz = GzEncoder::new(f, Compression::fast());
+        let mut tar = tar::Builder::new(gz);
+
+        let mut h_dsym = tar::Header::new_gnu();
+        h_dsym.set_size(dsym_bytes.len() as u64);
+        h_dsym.set_mode(0o644);
+        h_dsym.set_cksum();
+        tar.append_data(
+            &mut h_dsym,
+            "onnxruntime-osx-arm64-1.20.1/lib/libonnxruntime.1.20.1.dylib.dSYM/Contents/Resources/DWARF/libonnxruntime.1.20.1.dylib",
+            &dsym_bytes[..],
+        )
+        .unwrap();
+
+        let mut h_real = tar::Header::new_gnu();
+        h_real.set_size(real_bytes.len() as u64);
+        h_real.set_mode(0o755);
+        h_real.set_cksum();
+        tar.append_data(
+            &mut h_real,
+            "onnxruntime-osx-arm64-1.20.1/lib/libonnxruntime.1.20.1.dylib",
+            &real_bytes[..],
+        )
+        .unwrap();
+        tar.finish().unwrap();
+    }
+    let expected_src = td.path().join("expected.dylib");
+    fs::write(&expected_src, real_bytes).unwrap();
+    let expected_sha = sha256_file(&expected_src).unwrap();
+
+    let extract_dir = td.path().join("extracted_lib");
+    let extracted = extract_ort_from_tgz(
+        &tgz_path,
+        &extract_dir,
+        "libonnxruntime.dylib",
+        Some(&expected_sha),
+    )
+    .expect("extract_ort_from_tgz must skip .dSYM and extract real dylib");
+    assert_eq!(fs::read(&extracted).unwrap(), real_bytes);
+
+    // 2. `install_bundled_ort_library`: refuses a corrupt/dSYM bundled library!
+    let bad_bundle = td.path().join("bad_bundle/libonnxruntime.dylib");
+    fs::create_dir_all(bad_bundle.parent().unwrap()).unwrap();
+    fs::write(&bad_bundle, dsym_bytes).unwrap();
+    let data_lib_dir = td.path().join("data/lib");
+    assert!(
+        install_bundled_ort_library(
+            &bad_bundle,
+            &data_lib_dir,
+            "libonnxruntime.dylib",
+            Some(&expected_sha),
+        )
+        .is_err(),
+        "corrupt/dSYM bundled ORT library must be rejected"
+    );
+    assert!(!data_lib_dir.join("libonnxruntime.dylib").exists());
+
+    // 3. Self-healing: pre-existing corrupt dSYM in `<data_dir>/lib` is automatically replaced
+    //    when installing from a verified bundle!
+    fs::create_dir_all(&data_lib_dir).unwrap();
+    let installed_path = data_lib_dir.join("libonnxruntime.dylib");
+    fs::write(&installed_path, dsym_bytes).unwrap();
+    let good_bundle = td.path().join("good_bundle/libonnxruntime.dylib");
+    fs::create_dir_all(good_bundle.parent().unwrap()).unwrap();
+    fs::write(&good_bundle, real_bytes).unwrap();
+    let heal_status = install_bundled_ort_library(
+        &good_bundle,
+        &data_lib_dir,
+        "libonnxruntime.dylib",
+        Some(&expected_sha),
+    )
+    .unwrap()
+    .expect("corrupt existing ORT library must be replaced");
+    assert!(heal_status.starts_with("replaced_corrupt_from_bundle"));
+    assert_eq!(fs::read(&installed_path).unwrap(), real_bytes);
+
+    // 4. Subsequent init with already-valid library is a clean no-op (`Ok(None)`)
+    let noop = install_bundled_ort_library(
+        &good_bundle,
+        &data_lib_dir,
+        "libonnxruntime.dylib",
+        Some(&expected_sha),
+    )
+    .unwrap();
+    assert!(noop.is_none());
+}

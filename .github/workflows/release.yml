@@ -103,6 +103,7 @@ jobs:
                   "ort_slug": "osx-arm64",
                   "ort_ext": "tgz",
                   "ort_lib": "libonnxruntime.dylib",
+                  "ort_lib_sha256": "530cdb5a0de774677d369a83ec8912b0242e9769acd12d34b61412ee6ae368ae",
               },
               {
                   "group": "macos",
@@ -113,6 +114,7 @@ jobs:
                   "ort_slug": "osx-x86_64",
                   "ort_ext": "tgz",
                   "ort_lib": "libonnxruntime.dylib",
+                  "ort_lib_sha256": "2d2306de2ea691044b0afa552d1b8ffb0e51baee3172d0988be587f0b68f27a0",
               },
               {
                   "group": "linux",
@@ -123,6 +125,7 @@ jobs:
                   "ort_slug": "linux-x64",
                   "ort_ext": "tgz",
                   "ort_lib": "libonnxruntime.so",
+                  "ort_lib_sha256": "a5faaf78a37590d3fe640f887620e74f6022d34550172b91ad2131bf0ad77d64",
               },
               {
                   "group": "linux",
@@ -133,6 +136,7 @@ jobs:
                   "ort_slug": "linux-aarch64",
                   "ort_ext": "tgz",
                   "ort_lib": "libonnxruntime.so",
+                  "ort_lib_sha256": "f8407a59e7e4c4dddf3b6e01198a24444aa66ac4ad93b4b4284b6e98d1f938b1",
               },
               {
                   "group": "windows",
@@ -143,6 +147,7 @@ jobs:
                   "ort_slug": "win-x64",
                   "ort_ext": "zip",
                   "ort_lib": "onnxruntime.dll",
+                  "ort_lib_sha256": "4cb41e89b8bf30578e1dd95e9c40292d61974a4bfcd666409302c4f0c5aa8ce0",
               },
           ]
 
@@ -300,10 +305,11 @@ jobs:
           mkdir -p /tmp/ort-dl
           curl -fsSL --retry 3 "$ORT_URL" -o /tmp/ort-dl/ort.tgz
           tar -xzf /tmp/ort-dl/ort.tgz -C /tmp/ort-dl
-          ORT_FOUND=$(find /tmp/ort-dl -type f \( -name "${{ matrix.ort_lib }}" -o -name "libonnxruntime.${ORT_VERSION}.dylib" -o -name "libonnxruntime.so.${ORT_VERSION}" \) | head -n 1)
+          ORT_FOUND=$(find /tmp/ort-dl -type f -not -path '*.dSYM/*' \( -name "${{ matrix.ort_lib }}" -o -name "libonnxruntime.${ORT_VERSION}.dylib" -o -name "libonnxruntime.so.${ORT_VERSION}" \) | head -n 1)
           test -n "$ORT_FOUND"
           cp "$ORT_FOUND" "dist/${FULL_STAGE}/lib/${{ matrix.ort_lib }}"
           chmod +x "dist/${FULL_STAGE}/lib/${{ matrix.ort_lib }}"
+          echo "${{ matrix.ort_lib_sha256 }}  dist/${FULL_STAGE}/lib/${{ matrix.ort_lib }}" | (sha256sum -c - || shasum -a 256 -c -)
 
           curl -fsSL --retry 3 "${HF_BGE_BASE}/onnx/model_int8.onnx" -o "dist/${FULL_STAGE}/models/${BGE_BASE_DIR}/model_int8.onnx"
           for f in tokenizer.json config.json special_tokens_map.json tokenizer_config.json; do
@@ -344,6 +350,8 @@ jobs:
           $ortDll = Get-ChildItem -Path "$env:TEMP/ort-dl/extracted" -Recurse -Filter "onnxruntime.dll" | Select-Object -First 1
           if (-not $ortDll) { throw "Could not find onnxruntime.dll in $ortUrl" }
           Copy-Item $ortDll.FullName "dist/$fullStage/lib/onnxruntime.dll"
+          $ortHash = (Get-FileHash "dist/$fullStage/lib/onnxruntime.dll" -Algorithm SHA256).Hash.ToLower()
+          if ($ortHash -ne "${{ matrix.ort_lib_sha256 }}") { throw "onnxruntime.dll SHA-256 mismatch: expected ${{ matrix.ort_lib_sha256 }}, got $ortHash" }
           $provDll = Get-ChildItem -Path "$env:TEMP/ort-dl/extracted" -Recurse -Filter "onnxruntime_providers_shared.dll" | Select-Object -First 1
           if ($provDll) { Copy-Item $provDll.FullName "dist/$fullStage/lib/onnxruntime_providers_shared.dll" }
 

@@ -5,6 +5,19 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ---
 
+## [1.4.5] — 2026-12-22
+
+### Fixed
+- **macOS `-full` offline bundles shipping `.dSYM` debug companion file as `libonnxruntime.dylib` ([#20](https://github.com/GBMilady/kiroku/issues/20), reported by Ada / `@bloated-toad`, `release.yml`, `setup.rs`):**
+  - Added `-not -path '*.dSYM/*'` to the Unix packaging `find` in `.github/workflows/release.yml` so macOS `-full` tarballs always select the real `lib/libonnxruntime.1.20.1.dylib` rather than `libonnxruntime.1.20.1.dylib.dSYM/Contents/Resources/DWARF/libonnxruntime.1.20.1.dylib`.
+  - Added mandatory pre-packaging SHA-256 verification of `libonnxruntime.*` / `onnxruntime.dll` against the exact pinned hashes from `embedder.rs` across all 5 release targets (`osx-arm64`, `osx-x86_64`, `linux-x64`, `linux-aarch64`, `win-x64`) in `.github/workflows/release.yml`.
+  - Hardened `kiroku init` (`install_bundled_ort_library` & `extract_ort_from_tgz` in `setup.rs`): skips `.dSYM` entries during tarball extraction, verifies bundled ONNX Runtime libraries against their pinned SHA-256 before copying, and **automatically self-heals** existing corrupted `<data_dir>/lib/libonnxruntime.*` files on re-running `kiroku init` (from either a fixed `-full` bundle or a light binary download).
+- **Windows CLI stack size & harness-sync path normalization (`main.rs`, `setup.rs`):**
+  - Spawned `run_cli()` on an `8 MiB` thread on Windows (matching macOS/Linux's default main stack instead of Windows's `1 MiB` default) so unoptimized debug builds never stack-overflow on deep CLI subcommands.
+  - Normalized `stock_skill_hashes` and `stock_plugin_hashes` path lookup keys across `/` and `\` separators on Windows, and cleared 2 Windows-only unused-variable compiler warnings.
+
+---
+
 ## [1.4.4] — 2026-12-22
 
 ### Security & Privacy Hardening (3-Round Adversarial Audit Remediation)
