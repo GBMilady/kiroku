@@ -125,7 +125,8 @@ pub fn list_tools_json() -> Value {
                         "caused_by": { "type": ["array", "null"], "items": { "type": "string" } },
                         "linked_to": { "type": ["array", "null"], "items": { "type": "string" } },
                         "significance": { "type": "string", "enum": ["low", "medium", "high", "critical"], "default": "medium" },
-                        "mood": { "type": ["string", "null"] }
+                        "mood": { "type": ["string", "null"] },
+                        "idempotency_key": { "type": ["string", "null"], "description": "Optional caller-supplied deduplication key (<=128 chars) so retries after a transient timeout resolve cleanly to the existing episode." }
                     },
                     "required": ["title", "narrative"]
                 }
@@ -858,40 +859,52 @@ pub fn call_tool(
                     "visibility must be a string ('group' or 'private'), got {other}"
                 )),
             };
-            vis_res.and_then(|visibility| {
-                let opts = RecordEpisodeOpts {
-                    occurred_at: str_opt(args, "occurred_at"),
-                    author_agent: Some(author),
-                    visibility,
-                    category: str_opt(args, "category").unwrap_or("engineering"),
-                    reconstructed: bool_or(args, "reconstructed", false),
-                    pinned: bool_or(args, "pinned", false),
-                    thread_id,
-                    tags: vec_str_opt(args, "tags").unwrap_or_default(),
-                    people: vec_str_opt(args, "people").unwrap_or_default(),
-                    projects: vec_str_opt(args, "projects").unwrap_or_default(),
-                    caused_by: vec_str_opt(args, "caused_by").unwrap_or_default(),
-                    linked_to: vec_str_opt(args, "linked_to").unwrap_or_default(),
-                    significance: str_opt(args, "significance").unwrap_or("medium"),
-                    mood: str_opt(args, "mood"),
-                    episode_id: None,
-                    embed: true,
-                };
-                store.record_episode(title, narrative, opts).map(|ep| {
-                    let mut payload = json!({
-                        "recorded": true,
-                        "episode_id": ep.id,
-                        "episode": ep,
-                    });
-                    if ep.pinned
-                        && let Ok(Some(pb)) = store.pin_budget_advisory(&ep.author_agent)
-                        && let Some(obj) = payload.as_object_mut()
-                    {
-                        obj.insert("pin_budget".into(), pb);
-                    }
-                    serde_json::to_string(&payload).unwrap_or_default()
+            let idemp_res: anyhow::Result<Option<&str>> = match args.get("idempotency_key") {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(s)) => Ok(Some(s.as_str())),
+                Some(other) => Err(anyhow::anyhow!(
+                    "idempotency_key must be a string or null, got {other}"
+                )),
+            };
+            vis_res
+                .and_then(|visibility| {
+                    idemp_res.map(|idempotency_key| (visibility, idempotency_key))
                 })
-            })
+                .and_then(|(visibility, idempotency_key)| {
+                    let opts = RecordEpisodeOpts {
+                        occurred_at: str_opt(args, "occurred_at"),
+                        author_agent: Some(author),
+                        visibility,
+                        category: str_opt(args, "category").unwrap_or("engineering"),
+                        reconstructed: bool_or(args, "reconstructed", false),
+                        pinned: bool_or(args, "pinned", false),
+                        thread_id,
+                        tags: vec_str_opt(args, "tags").unwrap_or_default(),
+                        people: vec_str_opt(args, "people").unwrap_or_default(),
+                        projects: vec_str_opt(args, "projects").unwrap_or_default(),
+                        caused_by: vec_str_opt(args, "caused_by").unwrap_or_default(),
+                        linked_to: vec_str_opt(args, "linked_to").unwrap_or_default(),
+                        significance: str_opt(args, "significance").unwrap_or("medium"),
+                        mood: str_opt(args, "mood"),
+                        episode_id: None,
+                        idempotency_key,
+                        embed: true,
+                    };
+                    store.record_episode(title, narrative, opts).map(|ep| {
+                        let mut payload = json!({
+                            "recorded": true,
+                            "episode_id": ep.id,
+                            "episode": ep,
+                        });
+                        if ep.pinned
+                            && let Ok(Some(pb)) = store.pin_budget_advisory(&ep.author_agent)
+                            && let Some(obj) = payload.as_object_mut()
+                        {
+                            obj.insert("pin_budget".into(), pb);
+                        }
+                        serde_json::to_string(&payload).unwrap_or_default()
+                    })
+                })
         }
         "kiroku_fact_set" | "chronicle_fact_set" => {
             let author = str_opt(args, "author_agent")

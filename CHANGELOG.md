@@ -5,6 +5,26 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ---
 
+## [1.4.7] — 2026-12-23
+
+### Fixed
+- **Private episodes permanently inflating `unconsolidated_episodes` & `[REFLECTION DUE]` ([#23](https://github.com/GBMilady/kiroku/issues/23), `storage.rs`):**
+  - Added `AND e.visibility = 'group'` to all three unconsolidated-episode SQL queries (boot reflection cue + `kiroku_pending` count & list) so `visibility="private"` episodes—which `kiroku_consolidate` forbids from joining shared chapters—never keep `[REFLECTION DUE]` permanently lit while remaining visible to their author in `timeline` and `search`.
+- **Daemon write-latency socket timeout duplicates & stdio MCP bridge exit-1 crashes ([#24](https://github.com/GBMilady/kiroku/issues/24), `storage.rs`, `mcp.rs`, `daemon.rs`):**
+  - Decoupled live ONNX/HTTP embedding off the hot daemon write/socket path via a dedicated non-blocking background worker (`start_async_embed_worker`), committing SQLite + FTS5 + integrity immediately before computing vectors asynchronously (while preserving synchronous embedding on standalone CLI/in-process calls).
+  - Added optional `idempotency_key` (`record_idempotency` table, zero schema-version bump) and a 120s exact-match deduplication guard on `kiroku_record` so post-timeout retries resolve cleanly to the existing episode instead of creating duplicates.
+  - Eliminated fatal `?` error propagation in the Unix `kiroku mcp` stdio bridge loop and raised the daemon client read timeout to `60s`, emitting clean JSON-RPC `-32000` errors and auto-reconnecting on subsequent requests instead of terminating with exit code `1`.
+
+### Added
+- **Daemon `config.toml` hot-reload, per-agent sleep `timeout_secs` & bounded-batch consolidation ([#25](https://github.com/GBMilady/kiroku/issues/25), `config.rs`, `daemon.rs`, `setup.rs`, `storage.rs`):**
+  - Daemon `[sleep]` and `[backup]` loops now hot-reload `<data_dir>/config.toml` on every scheduler tick (retaining last-known-good config with a stderr warning if a file is mid-edit / malformed TOML).
+  - Added optional `timeout_secs = <u64>` per `[[sleep.agents]]` entry (falling back to `[sleep].timeout_secs`) so local-weight lineages can run with longer budgets without loosening cloud timeouts.
+  - Added a bounded-batch consolidation prompt cue in `render_reflection_prompt` when `unconsolidated_episodes_count >= 15`.
+- **Sanitized `error_excerpt` & typed `auth_error` status in `.sleep_state.json` ([#26](https://github.com/GBMilady/kiroku/issues/26), `setup.rs`):**
+  - Captures a secret/token-redacted, ANSI-stripped `error_excerpt` (≤ 240 chars) from failed sleep harness logs and classifies credential/OAuth/billing failures as `"status": "auth_error"` instead of opaque `"nonzero_exit"` for `kiroku doctor` and Chronicle UI.
+
+---
+
 ## [1.4.6] — 2026-12-22
 
 ### Fixed

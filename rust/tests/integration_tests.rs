@@ -17311,6 +17311,7 @@ fn test_v146_issue21_sleep_sandbox_survives_deleted_and_ephemeral_tmpdir() {
             dream_on_idle: false,
             agenda: None,
             single_pass: false,
+            timeout_secs: None,
         }];
         let cfg_toml = format!(
             "[storage]\ndata_dir = {:?}\n\n[embedding]\nbackend = \"none\"\n\n[sleep]\nenabled = true\nidle_mins = 0\ntimeout_secs = 60\n\n[[sleep.agents]]\nagent_id = \"neon\"\nharness = \"agy\"\ntool_policy = \"kiroku_only\"\n",
@@ -17457,6 +17458,7 @@ fn test_v146_issue22_hermes_gateway_sleep_omits_source_and_extractor_excludes_on
         dream_on_idle: false,
         agenda: None,
         single_pass: false,
+        timeout_secs: None,
     }];
     let store = ChronicleStore::open(cfg.clone()).unwrap();
     let body = "Substantial Hermes Leona conversation turn ready for unattended sleep consolidation under Hermes Gateway.";
@@ -17685,4 +17687,747 @@ fn test_v146_issue22_hermes_gateway_sleep_omits_source_and_extractor_excludes_on
         .map(|t| t.conversation_id.as_str())
         .collect();
     assert_eq!(all_cids, direct_cids);
+}
+
+#[test]
+fn test_v147_issue23_private_episodes_excluded_from_pending_and_boot_reflection() {
+    use kiroku::config::ChronicleConfig;
+    use kiroku::storage::{ChronicleStore, RecordEpisodeOpts, SearchOpts};
+
+    let td = tempfile::tempdir().unwrap();
+    let mut cfg = ChronicleConfig::for_test(td.path().to_path_buf());
+    cfg.embedding_backend = "none".into();
+    let store = ChronicleStore::open(cfg).unwrap();
+
+    // Record 9 private episodes (exceeds both pending>=6 and boot>=8 thresholds!)
+    let mut private_ids = Vec::new();
+    for i in 0..9 {
+        let ep = store
+            .record_episode(
+                &format!("Private journal note {i}"),
+                &format!("Strictly private self-reflection entry number {i} for neon."),
+                RecordEpisodeOpts {
+                    author_agent: Some("neon"),
+                    visibility: "private",
+                    category: "self_model",
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        private_ids.push(ep.id);
+    }
+    // Record 1 group episode
+    let group_ep = store
+        .record_episode(
+            "Group engineering milestone",
+            "Shared engineering milestone eligible for chapter consolidation.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                visibility: "group",
+                category: "engineering",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // 1. Boot reflection cue must count ONLY the 1 group episode (cue_due == false).
+    let boot = store.boot(Some("neon"), 5, 5, 5, 10).unwrap();
+    assert_eq!(boot["reflection"]["unconsolidated_episodes"], 1);
+    assert_eq!(boot["reflection"]["cue_due"], false);
+
+    // 2. `kiroku_pending` must count & list ONLY the 1 group episode, never private ones.
+    let pend = store
+        .pending_consolidation(Some("neon"), 15, 12, false)
+        .unwrap();
+    assert_eq!(pend["unconsolidated_episodes_count"], 1);
+    let listed = pend["unconsolidated_episodes"].as_array().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["id"], group_ep.id);
+    for pid in &private_ids {
+        assert!(
+            !listed
+                .iter()
+                .any(|v| v["id"].as_str() == Some(pid.as_str()))
+        );
+    }
+
+    // 3. Private episodes remain fully visible to their author in timeline & search,
+    //    and strictly hidden from sibling `opus`.
+    let neon_tl = store
+        .timeline(
+            None,
+            None,
+            "episodes",
+            Some("neon"),
+            None,
+            Some("neon"),
+            50,
+            "desc",
+        )
+        .unwrap();
+    assert_eq!(neon_tl["episodes"].as_array().unwrap().len(), 10);
+    let neon_hits = store
+        .search(
+            "Private journal note",
+            SearchOpts {
+                caller_agent: Some("neon"),
+                mode: "fts",
+                limit: 20,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(neon_hits.len(), 9);
+    let opus_hits = store
+        .search(
+            "Private journal note",
+            SearchOpts {
+                caller_agent: Some("opus"),
+                mode: "fts",
+                limit: 20,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(opus_hits.is_empty());
+}
+
+#[test]
+fn test_v147_issue24_async_embed_idempotency_dedup_and_resilient_mcp_bridge() {
+    use kiroku::config::ChronicleConfig;
+    use kiroku::mcp::{CallContext, handle_jsonrpc_message};
+    use kiroku::storage::{ChronicleStore, RecordEpisodeOpts};
+    use serde_json::json;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let td = tempfile::tempdir().unwrap();
+    let mut cfg = ChronicleConfig::for_test(td.path().to_path_buf());
+    cfg.embedding_backend = "none".into();
+    let store = Arc::new(ChronicleStore::open(cfg.clone()).unwrap());
+    let ctx = CallContext {
+        default_agent_id: "neon".into(),
+        thread_id: None,
+        brief_budget: None,
+    };
+
+    // 1. Explicit `idempotency_key` resolves retries cleanly to the same episode (zero duplicates).
+    let r1 = handle_jsonrpc_message(
+        &store,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "kiroku_record",
+                "arguments": {
+                    "author_agent": "neon",
+                    "title": "Idempotent write test",
+                    "narrative": "First write before simulated socket timeout.",
+                    "idempotency_key": "req-issue24-abc"
+                }
+            }
+        }),
+        &ctx,
+    )
+    .unwrap();
+    let p1: serde_json::Value =
+        serde_json::from_str(r1["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let ep_id_1 = p1["episode_id"].as_str().unwrap().to_string();
+
+    let r2 = handle_jsonrpc_message(
+        &store,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "kiroku_record",
+                "arguments": {
+                    "author_agent": "neon",
+                    "title": "Idempotent write test (retry)",
+                    "narrative": "Retried payload with same idempotency key.",
+                    "idempotency_key": "req-issue24-abc"
+                }
+            }
+        }),
+        &ctx,
+    )
+    .unwrap();
+    let p2: serde_json::Value =
+        serde_json::from_str(r2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(p2["episode_id"].as_str().unwrap(), ep_id_1);
+
+    // Non-string idempotency_key must be rejected strictly.
+    let bad = handle_jsonrpc_message(
+        &store,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "kiroku_record",
+                "arguments": {
+                    "author_agent": "neon",
+                    "title": "Bad key",
+                    "narrative": "Should fail validation.",
+                    "idempotency_key": 12345
+                }
+            }
+        }),
+        &ctx,
+    )
+    .unwrap();
+    assert!(bad["result"]["isError"].as_bool().unwrap_or(false));
+
+    // 2. Short-window exact-match dedup (without idempotency_key) prevents silent duplicates.
+    let d1 = store
+        .record_episode(
+            "Exact duplicate guard",
+            "Identical body retried right after a 30s timeout.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                visibility: "group",
+                category: "engineering",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let d2 = store
+        .record_episode(
+            "Exact duplicate guard",
+            "Identical body retried right after a 30s timeout.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                visibility: "group",
+                category: "engineering",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(d1.id, d2.id);
+
+    // Distinct episode is still recorded normally.
+    let d3 = store
+        .record_episode(
+            "Distinct episode",
+            "Different body creates a fresh episode.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                visibility: "group",
+                category: "engineering",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_ne!(d1.id, d3.id);
+
+    // 3. Async daemon write embedding worker decouples embedding from hot write commit.
+    //    Use a local mock HTTP embedder to prove vectors land asynchronously off-path.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_stop = Arc::new(AtomicBool::new(false));
+    let srv_stop_bg = Arc::clone(&srv_stop);
+    let _srv = std::thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !srv_stop_bg.load(Ordering::SeqCst) {
+            if let Ok((mut s, _)) = listener.accept() {
+                use std::io::{Read, Write};
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                let body = r#"{"data":[{"index":0,"embedding":[1.0,0.0,0.0,0.0]}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    });
+
+    static ASYNC_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+    let td_async = tempfile::tempdir().unwrap();
+    let mut cfg_async = ChronicleConfig::for_test(td_async.path().to_path_buf());
+    cfg_async.embedding_backend = "http".into();
+    cfg_async.embedding_http_url = Some(format!("http://{addr}/v1/embeddings"));
+    cfg_async.embedding_model = "mock-async-v1".into();
+    let async_store = Arc::new(ChronicleStore::open(cfg_async.clone()).unwrap());
+    ChronicleStore::start_async_embed_worker(Arc::clone(&async_store), &ASYNC_SHUTDOWN);
+
+    let async_ep = async_store
+        .record_episode(
+            "Async embedded episode",
+            "Committed immediately while vector computes asynchronously.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                visibility: "group",
+                category: "engineering",
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        async_store.wait_async_embeds_idle(Duration::from_secs(5)),
+        "async embed worker must finish queued write promptly"
+    );
+    let emb_conn = rusqlite::Connection::open(cfg_async.db_path()).unwrap();
+    let emb_cnt: i64 = emb_conn
+        .query_row(
+            "SELECT COUNT(*) FROM embeddings WHERE item_type = 'episodes' AND item_id = ?1",
+            rusqlite::params![&async_ep.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(emb_cnt, 1, "async embed worker must persist episode vector");
+    ASYNC_SHUTDOWN.store(true, Ordering::SeqCst);
+    srv_stop.store(true, Ordering::SeqCst);
+
+    // 4. Resilient stdio MCP bridge survives a live daemon restart mid-session without exit 1.
+    #[cfg(unix)]
+    {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+
+        let td_mcp = tempfile::tempdir().unwrap();
+        let data_mcp = td_mcp.path().join("data");
+        std::fs::create_dir_all(&data_mcp).unwrap();
+        let sock_mcp = data_mcp.join("kiroku.sock");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_kiroku"))
+            .arg("--data-dir")
+            .arg(&data_mcp)
+            .arg("mcp")
+            .env("KIROKU_EMBEDDER", "none")
+            .env("KIROKU_SOCKET", &sock_mcp)
+            .env("KIROKU_SKIP_HARNESS_SYNC", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut child_in = child.stdin.take().unwrap();
+        let mut child_out = BufReader::new(child.stdout.take().unwrap());
+
+        let send_and_read = |cin: &mut std::process::ChildStdin,
+                             cout: &mut BufReader<std::process::ChildStdout>,
+                             req: serde_json::Value|
+         -> serde_json::Value {
+            writeln!(cin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+            cin.flush().unwrap();
+            let mut line = String::new();
+            let n = cout.read_line(&mut line).unwrap();
+            assert!(n > 0, "kiroku mcp bridge must stay alive and reply");
+            serde_json::from_str(&line).unwrap()
+        };
+
+        let r_init = send_and_read(
+            &mut child_in,
+            &mut child_out,
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        );
+        assert_eq!(r_init["id"], 1);
+
+        // Stop the shared daemon cleanly mid-session to force bridge reconnect.
+        let _ = kiroku::daemon::stop_daemon_if_running(&sock_mcp, &data_mcp);
+
+        // Next call must seamlessly reconnect/respawn without crashing the stdio bridge!
+        let r_after = send_and_read(
+            &mut child_in,
+            &mut child_out,
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+        );
+        assert_eq!(r_after["id"], 2);
+        assert!(r_after.get("result").is_some());
+
+        drop(child_in);
+        let status = child.wait().unwrap();
+        assert!(status.success(), "kiroku mcp must exit 0 on stdin EOF");
+        let _ = kiroku::daemon::stop_daemon_if_running(&sock_mcp, &data_mcp);
+    }
+}
+
+#[test]
+fn test_v147_issue25_config_hot_reload_per_agent_timeout_and_batch_prompt() {
+    use kiroku::config::ChronicleConfig;
+    use kiroku::daemon::reload_daemon_config_or_keep;
+    use kiroku::models::RawTurn;
+    use kiroku::setup::run_sleep_consolidation;
+    use kiroku::storage::ChronicleStore;
+    use serde_json::json;
+    use std::fs;
+
+    let td = tempfile::tempdir().unwrap();
+    let data_dir = td.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let cfg_path = data_dir.join("config.toml");
+
+    // 1. Initial config with global 300s and per-agent 900s override for `qwen`.
+    fs::write(
+        &cfg_path,
+        r#"
+[embedding]
+backend = "none"
+
+[sleep]
+enabled = true
+interval_hours = 12
+idle_mins = 0
+timeout_secs = 300
+
+[[sleep.agents]]
+agent_id = "neon"
+harness = "agy"
+
+[[sleep.agents]]
+agent_id = "qwen"
+harness = "hermes"
+profile = "leona"
+timeout_secs = 900
+"#,
+    )
+    .unwrap();
+
+    let cfg1 = ChronicleConfig::from_env(Some(data_dir.clone()), Some("neon"));
+    assert_eq!(cfg1.sleep.timeout_secs, 300);
+    assert_eq!(cfg1.sleep.agents.len(), 2);
+    assert_eq!(cfg1.sleep.agents[0].effective_timeout_secs(300), 300);
+    assert_eq!(cfg1.sleep.agents[1].effective_timeout_secs(300), 900);
+
+    // 2. Dry-run sleep uses per-agent `timeout_secs` (both in result metadata and `--run-budget`).
+    let store = ChronicleStore::open(cfg1.clone()).unwrap();
+    let body = "Substantial settled session verifying per-agent sleep timeout_secs override.";
+    store
+        .index_raw_turns(
+            &[
+                RawTurn {
+                    id: "t-to-1".into(),
+                    conversation_id: "conv-neon-to".into(),
+                    step_index: 1,
+                    role: "user".into(),
+                    occurred_at: "2026-04-01T10:00:00Z".into(),
+                    local_date: "2026-04-01".into(),
+                    thread_title: "Neon session".into(),
+                    workspace: "kiroku".into(),
+                    content: body.into(),
+                    author_agent: "neon".into(),
+                    model_name: "gemini-4-neon".into(),
+                    thread_kind: "direct".into(),
+                    is_subagent: false,
+                    char_count: body.len(),
+                },
+                RawTurn {
+                    id: "t-to-2".into(),
+                    conversation_id: "conv-neon-to".into(),
+                    step_index: 2,
+                    role: "assistant".into(),
+                    occurred_at: "2026-04-01T10:01:00Z".into(),
+                    local_date: "2026-04-01".into(),
+                    thread_title: "Neon session".into(),
+                    workspace: "kiroku".into(),
+                    content: body.into(),
+                    author_agent: "neon".into(),
+                    model_name: "gemini-4-neon".into(),
+                    thread_kind: "direct".into(),
+                    is_subagent: false,
+                    char_count: body.len(),
+                },
+                RawTurn {
+                    id: "t-to-3".into(),
+                    conversation_id: "conv-qwen-to".into(),
+                    step_index: 1,
+                    role: "user".into(),
+                    occurred_at: "2026-04-01T10:00:00Z".into(),
+                    local_date: "2026-04-01".into(),
+                    thread_title: "Qwen session".into(),
+                    workspace: "kiroku".into(),
+                    content: body.into(),
+                    author_agent: "qwen".into(),
+                    model_name: "qwen4".into(),
+                    thread_kind: "direct".into(),
+                    is_subagent: false,
+                    char_count: body.len(),
+                },
+                RawTurn {
+                    id: "t-to-4".into(),
+                    conversation_id: "conv-qwen-to".into(),
+                    step_index: 2,
+                    role: "assistant".into(),
+                    occurred_at: "2026-04-01T10:01:00Z".into(),
+                    local_date: "2026-04-01".into(),
+                    thread_title: "Qwen session".into(),
+                    workspace: "kiroku".into(),
+                    content: body.into(),
+                    author_agent: "qwen".into(),
+                    model_name: "qwen4".into(),
+                    thread_kind: "direct".into(),
+                    is_subagent: false,
+                    char_count: body.len(),
+                },
+            ],
+            false,
+        )
+        .unwrap();
+
+    let dry = run_sleep_consolidation(&cfg1, Some(&store), None, true).unwrap();
+    let res = dry["results"].as_array().unwrap();
+    assert_eq!(res[0]["agent_id"], "neon");
+    assert_eq!(res[0]["timeout_secs"], 300);
+    assert_eq!(res[1]["agent_id"], "qwen");
+    assert_eq!(res[1]["timeout_secs"], 900);
+    let qwen_args: Vec<&str> = res[1]["args_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        qwen_args.windows(2).any(|w| w == ["--run-budget", "900"]),
+        "hermes --run-budget must use per-agent timeout_secs=900: {qwen_args:?}"
+    );
+
+    // 3. Hot-reload picks up live edits AND keeps last-known-good on malformed TOML.
+    fs::write(
+        &cfg_path,
+        r#"
+[embedding]
+backend = "none"
+
+[sleep]
+enabled = true
+interval_hours = 6
+timeout_secs = 420
+
+[[sleep.agents]]
+agent_id = "qwen"
+harness = "opencode"
+timeout_secs = 1200
+"#,
+    )
+    .unwrap();
+    let reloaded = reload_daemon_config_or_keep(&cfg1);
+    assert_eq!(reloaded.sleep.interval_hours, 6);
+    assert_eq!(reloaded.sleep.timeout_secs, 420);
+    assert_eq!(reloaded.sleep.agents.len(), 1);
+    assert_eq!(reloaded.sleep.agents[0].timeout_secs, Some(1200));
+
+    // Malformed mid-edit TOML must keep `reloaded` intact instead of resetting to defaults!
+    fs::write(&cfg_path, "[sleep\nenabled = broken_toml").unwrap();
+    let kept = reload_daemon_config_or_keep(&reloaded);
+    assert_eq!(kept.sleep.interval_hours, 6);
+    assert_eq!(kept.sleep.timeout_secs, 420);
+    assert_eq!(kept.sleep.agents[0].timeout_secs, Some(1200));
+
+    // 4. Bounded-batch consolidation cue triggers when unconsolidated_episodes_count >= 15.
+    let small_prompt = ChronicleStore::render_reflection_prompt(&json!({
+        "agent_id": "qwen",
+        "pending_sessions_count": 1,
+        "unconsolidated_episodes_count": 10,
+        "settled_before": "2026-04-01T10:00:00Z",
+        "pending_sessions": [],
+    }));
+    assert!(!small_prompt.contains("bounded batch first"));
+
+    let large_prompt = ChronicleStore::render_reflection_prompt(&json!({
+        "agent_id": "qwen",
+        "pending_sessions_count": 1,
+        "unconsolidated_episodes_count": 39,
+        "settled_before": "2026-04-01T10:00:00Z",
+        "pending_sessions": [],
+    }));
+    assert!(large_prompt.contains("bounded batch first"));
+    assert!(large_prompt.contains("39 unconsolidated episodes"));
+}
+
+#[test]
+fn test_v147_issue26_sleep_sanitized_error_excerpt_and_typed_auth_error() {
+    use kiroku::config::{ChronicleConfig, SleepAgentConfig};
+    use kiroku::models::RawTurn;
+    use kiroku::setup::{
+        classify_sleep_failure_status, run_sleep_consolidation, sanitize_sleep_error_excerpt,
+    };
+    use kiroku::storage::ChronicleStore;
+    use std::fs;
+
+    // 1. Unit checks: secret redaction, ANSI stripping, 240-char cap, and auth classification.
+    let raw_auth_log = "\x1b[31mError: authentication_error — OAuth token sk-ant-oat01-SUPERSECRET987654321 expired; Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig rejected (api_key=sk-proj-LEAKME123456789)\x1b[0m\n";
+    let excerpt = sanitize_sleep_error_excerpt(raw_auth_log).unwrap();
+    assert!(!excerpt.contains("SUPERSECRET987654321"));
+    assert!(!excerpt.contains("LEAKME123456789"));
+    assert!(!excerpt.contains("eyJhbGciOiJIUzI1NiJ9"));
+    assert!(!excerpt.contains("\x1b["));
+    assert!(excerpt.contains("[REDACTED_KEY]"));
+    assert!(excerpt.chars().count() <= 240);
+    assert_eq!(
+        classify_sleep_failure_status("nonzero_exit", raw_auth_log),
+        "auth_error"
+    );
+    assert_eq!(
+        classify_sleep_failure_status("nonzero_exit", "Error: SQLite database is locked"),
+        "nonzero_exit"
+    );
+    assert_eq!(
+        classify_sleep_failure_status("timeout", raw_auth_log),
+        "timeout"
+    );
+
+    // 2. End-to-end sleep failure records typed `auth_error` + redacted `error_excerpt` in `.sleep_state.json`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let td = tempfile::tempdir().unwrap();
+        let data_dir = td.path().join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let data_dir_str = data_dir.to_string_lossy().to_string();
+
+        let cfg_toml = format!(
+            "[storage]\ndata_dir = {:?}\n\n[embedding]\nbackend = \"none\"\n\n[sleep]\nenabled = true\nidle_mins = 0\ntimeout_secs = 60\n\n[[sleep.agents]]\nagent_id = \"opus\"\nharness = \"claude\"\ntool_policy = \"kiroku_only\"\n\n[[sleep.agents]]\nagent_id = \"neon\"\nharness = \"agy\"\ntool_policy = \"kiroku_only\"\n",
+            data_dir_str
+        );
+        fs::write(data_dir.join("config.toml"), cfg_toml).unwrap();
+
+        let mut cfg = ChronicleConfig::for_test(data_dir.clone());
+        cfg.embedding_backend = "none".into();
+        cfg.sleep.agents = vec![
+            SleepAgentConfig {
+                agent_id: "opus".into(),
+                harness: "claude".into(),
+                ..Default::default()
+            },
+            SleepAgentConfig {
+                agent_id: "neon".into(),
+                harness: "agy".into(),
+                ..Default::default()
+            },
+        ];
+        let store = ChronicleStore::open(cfg).unwrap();
+        let body = "Substantial settled session verifying sanitized error_excerpt and auth_error classification.";
+        store
+            .index_raw_turns(
+                &[
+                    RawTurn {
+                        id: "t-auth-1".into(),
+                        conversation_id: "conv-opus-auth".into(),
+                        step_index: 1,
+                        role: "user".into(),
+                        occurred_at: "2026-04-01T10:00:00Z".into(),
+                        local_date: "2026-04-01".into(),
+                        thread_title: "Opus auth check".into(),
+                        workspace: "kiroku".into(),
+                        content: body.into(),
+                        author_agent: "opus".into(),
+                        model_name: "claude-opus-5-5".into(),
+                        thread_kind: "direct".into(),
+                        is_subagent: false,
+                        char_count: body.len(),
+                    },
+                    RawTurn {
+                        id: "t-auth-2".into(),
+                        conversation_id: "conv-opus-auth".into(),
+                        step_index: 2,
+                        role: "assistant".into(),
+                        occurred_at: "2026-04-01T10:01:00Z".into(),
+                        local_date: "2026-04-01".into(),
+                        thread_title: "Opus auth check".into(),
+                        workspace: "kiroku".into(),
+                        content: body.into(),
+                        author_agent: "opus".into(),
+                        model_name: "claude-opus-5-5".into(),
+                        thread_kind: "direct".into(),
+                        is_subagent: false,
+                        char_count: body.len(),
+                    },
+                    RawTurn {
+                        id: "t-crash-1".into(),
+                        conversation_id: "conv-neon-crash".into(),
+                        step_index: 1,
+                        role: "user".into(),
+                        occurred_at: "2026-04-01T10:00:00Z".into(),
+                        local_date: "2026-04-01".into(),
+                        thread_title: "Neon crash check".into(),
+                        workspace: "kiroku".into(),
+                        content: body.into(),
+                        author_agent: "neon".into(),
+                        model_name: "gemini-4-neon".into(),
+                        thread_kind: "direct".into(),
+                        is_subagent: false,
+                        char_count: body.len(),
+                    },
+                    RawTurn {
+                        id: "t-crash-2".into(),
+                        conversation_id: "conv-neon-crash".into(),
+                        step_index: 2,
+                        role: "assistant".into(),
+                        occurred_at: "2026-04-01T10:01:00Z".into(),
+                        local_date: "2026-04-01".into(),
+                        thread_title: "Neon crash check".into(),
+                        workspace: "kiroku".into(),
+                        content: body.into(),
+                        author_agent: "neon".into(),
+                        model_name: "gemini-4-neon".into(),
+                        thread_kind: "direct".into(),
+                        is_subagent: false,
+                        char_count: body.len(),
+                    },
+                ],
+                false,
+            )
+            .unwrap();
+        drop(store);
+
+        let fake_bin = td.path().join("bin");
+        fs::create_dir_all(&fake_bin).unwrap();
+        let stub_claude = fake_bin.join("claude");
+        fs::write(
+            &stub_claude,
+            "#!/bin/sh\necho 'Error: Credit balance is too low / billing paused for sk-ant-oat01-SECRET999888777' >&2\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&stub_claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let stub_agy = fake_bin.join("agy");
+        fs::write(
+            &stub_agy,
+            "#!/bin/sh\necho 'Error: upstream network reset while streaming' >&2\nexit 2\n",
+        )
+        .unwrap();
+        fs::set_permissions(&stub_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let orig_path = std::env::var("PATH").unwrap_or_default();
+        let test_path = format!("{}:{}", fake_bin.display(), orig_path);
+        let out = Command::new(env!("CARGO_BIN_EXE_kiroku"))
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .arg("sleep")
+            .env("PATH", &test_path)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+
+        let state_raw = fs::read_to_string(data_dir.join(".sleep_state.json")).unwrap();
+        let state: serde_json::Value = serde_json::from_str(&state_raw).unwrap();
+        let res = state["results"].as_array().unwrap();
+        assert_eq!(res[0]["agent_id"], "opus");
+        assert_eq!(res[0]["status"], "auth_error");
+        let opus_ex = res[0]["error_excerpt"].as_str().unwrap();
+        assert!(!opus_ex.contains("SECRET999888777"));
+        assert!(opus_ex.contains("[REDACTED_KEY]"));
+
+        assert_eq!(res[1]["agent_id"], "neon");
+        assert_eq!(res[1]["status"], "nonzero_exit");
+        assert!(
+            res[1]["error_excerpt"]
+                .as_str()
+                .unwrap()
+                .contains("upstream network reset")
+        );
+        let _ = run_sleep_consolidation;
+    }
 }
