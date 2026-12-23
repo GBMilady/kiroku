@@ -150,6 +150,7 @@ pub fn list_tools_json() -> Value {
                         "linked_to": { "type": ["array", "null"], "items": { "type": "string" } },
                         "significance": { "type": "string", "enum": ["low", "medium", "high", "critical"], "default": "medium" },
                         "mood": { "type": ["string", "null"] },
+                        "idempotency_key": { "type": ["string", "null"], "description": "Optional caller-supplied deduplication key (<=128 chars) so retries after a transient timeout resolve cleanly to the existing episode." },
                         "epistemic_status": { "type": ["string", "null"], "enum": ["confirmed", "inferred", "speculation", "refuted", null] },
                         "investigation_status": { "type": ["string", "null"], "enum": ["active", "parked", "closed", "reopened", null] },
                         "evidence_basis": { "type": ["string", "null"], "enum": ["observed_directly", "derived", "reproduced", null] },
@@ -972,12 +973,22 @@ pub fn call_tool(
                     "visibility must be a string ('group' or 'private'), got {other}"
                 )),
             };
+            let idemp_res: anyhow::Result<Option<&str>> = match args.get("idempotency_key") {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(s)) => Ok(Some(s.as_str())),
+                Some(other) => Err(anyhow::anyhow!(
+                    "idempotency_key must be a string or null, got {other}"
+                )),
+            };
             vis_res
                 .and_then(|visibility| {
-                    vec_evidence_links_opt(args, "evidence_links")
-                        .map(|evidence_links| (visibility, evidence_links))
+                    idemp_res.map(|idempotency_key| (visibility, idempotency_key))
                 })
-                .and_then(|(visibility, evidence_links)| {
+                .and_then(|(visibility, idempotency_key)| {
+                    vec_evidence_links_opt(args, "evidence_links")
+                        .map(|evidence_links| (visibility, idempotency_key, evidence_links))
+                })
+                .and_then(|(visibility, idempotency_key, evidence_links)| {
                     let opts = RecordEpisodeOpts {
                         occurred_at: str_opt(args, "occurred_at"),
                         author_agent: Some(author),
@@ -994,6 +1005,7 @@ pub fn call_tool(
                         significance: str_opt(args, "significance").unwrap_or("medium"),
                         mood: str_opt(args, "mood"),
                         episode_id: None,
+                        idempotency_key,
                         embed: true,
                         epistemic_status: str_opt(args, "epistemic_status"),
                         investigation_status: str_opt(args, "investigation_status"),

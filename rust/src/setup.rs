@@ -1808,7 +1808,7 @@ pub fn run_init_full(config: &ChronicleConfig, opts: InitOptions<'_>) -> Result<
 
 /// Concise capability rundown for the current binary release (surfaced in `kiroku doctor`
 /// and once per lineage in `[UPGRADED: ...]` on the first `kiroku_boot` after an upgrade).
-pub const RELEASE_HIGHLIGHTS: &str = "Fixed sleep sandbox ENOENT on ephemeral/deleted TMPDIR (#21) & Hermes Gateway --source rejection on unattended sleep (#22)";
+pub const RELEASE_HIGHLIGHTS: &str = "Private episode pending filter (#23), async daemon write embedding + idempotency + resilient MCP bridge (#24), hot-reloaded daemon config + per-agent sleep timeout & batch consolidation (#25), and sanitized sleep error_excerpt / auth_error status (#26)";
 
 /// Fast (~50 ms) health check across SQLite integrity, FTS/embedding coverage, ONNX assets,
 /// live daemon state, socket permissions, and backup freshness.
@@ -6470,6 +6470,160 @@ fn try_acquire_sleep_lock(data_dir: &Path) -> Result<Option<File>> {
     Ok(Some(file))
 }
 
+/// Extract a compact, secret-redacted error excerpt (<= 240 chars) from a failed sleep harness
+/// log tail so `kiroku doctor` and Chronicle UI can surface actionable diagnostics without leaking
+/// OAuth tokens, API keys, or credentials (Issue #26).
+pub fn sanitize_sleep_error_excerpt(raw: &str) -> Option<String> {
+    use std::sync::OnceLock;
+    static KEY_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static GH_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static GOOGLE_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static BEARER_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static KV_SECRET_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static ANSI_RE: OnceLock<regex::Regex> = OnceLock::new();
+
+    let ansi_re = ANSI_RE.get_or_init(|| regex::Regex::new(r"\x1b\[[0-9;]*[A-Za-z]").unwrap());
+    let key_re = KEY_RE
+        .get_or_init(|| regex::Regex::new(r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{8,}\b").unwrap());
+    let gh_re = GH_RE.get_or_init(|| {
+        regex::Regex::new(r"\b(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,})\b")
+            .unwrap()
+    });
+    let google_re =
+        GOOGLE_RE.get_or_init(|| regex::Regex::new(r"\bAIza[A-Za-z0-9_-]{12,}\b").unwrap());
+    let bearer_re = BEARER_RE
+        .get_or_init(|| regex::Regex::new(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}").unwrap());
+    let kv_re = KV_SECRET_RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?i)((?:api[_-]?key|access[_-]?token|oauth[_-]?token|refresh[_-]?token|token|secret|password|authorization)\s*[:=]\s*["']?)[^\s"';,]{6,}"#,
+        )
+        .unwrap()
+    });
+
+    let cleaned_full = ansi_re.replace_all(raw, "");
+    let lines: Vec<String> = cleaned_full
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| !l.is_empty() && !l.chars().all(|c| matches!(c, '-' | '=' | '_' | '*' | '─')))
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+
+    let is_error_like = |l: &str| {
+        let low = l.to_lowercase();
+        [
+            "error",
+            "failed",
+            "unauthorized",
+            "authentication",
+            "billing",
+            "subscription",
+            "credit balance",
+            "insufficient_quota",
+            "quota",
+            "expired",
+            "not logged in",
+            "login required",
+            "missing auth",
+            "credential",
+            "denied",
+            "exception",
+            "rate limit",
+            "401",
+            "402",
+            "403",
+        ]
+        .iter()
+        .any(|needle| low.contains(needle))
+    };
+
+    let picked = lines
+        .iter()
+        .rev()
+        .find(|l| is_error_like(l))
+        .or_else(|| lines.last())?
+        .clone();
+
+    let s = key_re.replace_all(&picked, "[REDACTED_KEY]");
+    let s = gh_re.replace_all(&s, "[REDACTED_TOKEN]");
+    let s = google_re.replace_all(&s, "[REDACTED_KEY]");
+    let s = bearer_re.replace_all(&s, "${1}[REDACTED]");
+    let s = kv_re.replace_all(&s, "${1}[REDACTED]");
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let clipped = crate::brief::clip_text(trimmed, 240);
+    Some(clipped)
+}
+
+/// Classify a non-zero sleep harness exit into a typed `"auth_error"` when the log output
+/// clearly indicates expired credentials, missing OAuth/API key, or paused subscription/billing
+/// rather than a generic crash (Issue #26).
+pub fn classify_sleep_failure_status(base_status: &str, log_tail: &str) -> String {
+    if base_status != "nonzero_exit" {
+        return base_status.to_string();
+    }
+    let low = log_tail.to_lowercase();
+    let is_auth_or_billing = [
+        "authentication_error",
+        "auth_error",
+        "invalid_api_key",
+        "invalid api key",
+        "unauthorized",
+        "http 401",
+        "status 401",
+        "401 unauthorized",
+        "oauth",
+        "token expired",
+        "session expired",
+        "credential",
+        "missing auth",
+        "not logged in",
+        "login required",
+        "please log in",
+        "credit balance",
+        "insufficient_quota",
+        "payment required",
+        "billing",
+        "subscription",
+        "account paused",
+        "setup-token",
+    ]
+    .iter()
+    .any(|needle| low.contains(needle));
+    if is_auth_or_billing {
+        "auth_error".to_string()
+    } else {
+        base_status.to_string()
+    }
+}
+
+fn read_log_tail_utf8(log_path: &Path, max_bytes: usize) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = File::open(log_path) else {
+        return String::new();
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if len > max_bytes as u64 {
+        let _ = f.seek(SeekFrom::Start(len - max_bytes as u64));
+    }
+    let mut buf = Vec::with_capacity((len as usize).min(max_bytes));
+    let _ = f.read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn inspect_sleep_log_failure(log_path: &Path, base_status: &str) -> (String, Option<String>) {
+    if base_status == "ok" {
+        return (base_status.to_string(), None);
+    }
+    let tail = read_log_tail_utf8(log_path, 16 * 1024);
+    let classified = classify_sleep_failure_status(base_status, &tail);
+    let excerpt = sanitize_sleep_error_excerpt(&tail);
+    (classified, excerpt)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_with_timeout(
     program: &str,
@@ -6767,6 +6921,7 @@ pub fn run_sleep_consolidation(
             "single_pass"
         };
 
+        let agent_timeout = entry.effective_timeout_secs(config.sleep.timeout_secs);
         let envs = [
             ("KIROKU_DATA_DIR", data_dir_str.as_str()),
             ("KIROKU_AGENT_ID", ag.as_str()),
@@ -6820,7 +6975,7 @@ pub fn run_sleep_consolidation(
                 &entry.harness,
                 entry.model.as_deref(),
                 entry.profile.as_deref(),
-                config.sleep.timeout_secs,
+                agent_timeout,
                 Some(&claude_mcp_cfg),
                 p1_grok_sock_owned.as_deref(),
                 SleepToolPolicy::KirokuOnly,
@@ -6843,7 +6998,7 @@ pub fn run_sleep_consolidation(
                 &entry.harness,
                 entry.model.as_deref(),
                 entry.profile.as_deref(),
-                config.sleep.timeout_secs,
+                agent_timeout,
                 Some(&claude_mcp_cfg),
                 None,
                 policy,
@@ -6872,6 +7027,7 @@ pub fn run_sleep_consolidation(
                     "execution_mode": execution_mode,
                     "allow_web": entry.allow_web,
                     "dream_on_idle": entry.dream_on_idle,
+                    "timeout_secs": agent_timeout,
                     "workdir": activity_workdir.to_string_lossy(),
                     "status": "would_run",
                     "program": p1_prog,
@@ -6927,11 +7083,13 @@ pub fn run_sleep_consolidation(
                 p1_work_dir,
                 true,
                 &p1_log,
-                config.sleep.timeout_secs,
+                agent_timeout,
             );
             drop(p1_hermetic);
             match p1_outcome {
-                Ok((p1_status, p1_code)) => {
+                Ok((p1_raw_status, p1_code)) => {
+                    let (p1_status, p1_excerpt) =
+                        inspect_sleep_log_failure(&p1_log, &p1_raw_status);
                     if p1_status == "ok" {
                         pass_ok = true;
                         match spawn_with_timeout(
@@ -6942,15 +7100,26 @@ pub fn run_sleep_consolidation(
                             &activity_workdir,
                             activity_is_sandbox,
                             &p2_log,
-                            config.sleep.timeout_secs,
+                            agent_timeout,
                         ) {
-                            Ok((p2_status, p2_code)) => {
-                                results.push(json!({
+                            Ok((p2_raw_status, p2_code)) => {
+                                let (p2_status, p2_excerpt) =
+                                    inspect_sleep_log_failure(&p2_log, &p2_raw_status);
+                                let mut p2_obj = json!({
+                                    "status": p2_status,
+                                    "exit_code": p2_code,
+                                    "log_file": p2_log.to_string_lossy(),
+                                });
+                                if let Some(ref ex) = p2_excerpt {
+                                    p2_obj["error_excerpt"] = json!(ex);
+                                }
+                                let mut row = json!({
                                     "agent_id": ag,
                                     "harness": entry.harness,
                                     "model": entry.model,
                                     "tool_policy": policy.as_str(),
                                     "execution_mode": execution_mode,
+                                    "timeout_secs": agent_timeout,
                                     "workdir": activity_workdir.to_string_lossy(),
                                     "status": p2_status,
                                     "exit_code": p2_code,
@@ -6962,12 +7131,12 @@ pub fn run_sleep_consolidation(
                                         "exit_code": p1_code,
                                         "log_file": p1_log.to_string_lossy(),
                                     },
-                                    "pass2": {
-                                        "status": p2_status,
-                                        "exit_code": p2_code,
-                                        "log_file": p2_log.to_string_lossy(),
-                                    },
-                                }));
+                                    "pass2": p2_obj,
+                                });
+                                if let Some(ref ex) = p2_excerpt {
+                                    row["error_excerpt"] = json!(ex);
+                                }
+                                results.push(row);
                             }
                             Err(e) => {
                                 results.push(json!({
@@ -6976,6 +7145,7 @@ pub fn run_sleep_consolidation(
                                     "model": entry.model,
                                     "tool_policy": policy.as_str(),
                                     "execution_mode": execution_mode,
+                                    "timeout_secs": agent_timeout,
                                     "status": "spawn_error",
                                     "error": e.to_string(),
                                     "log_file": p2_log.to_string_lossy(),
@@ -6988,26 +7158,35 @@ pub fn run_sleep_consolidation(
                             }
                         }
                     } else {
-                        results.push(json!({
+                        let mut p1_obj = json!({
+                            "status": p1_status,
+                            "exit_code": p1_code,
+                            "log_file": p1_log.to_string_lossy(),
+                        });
+                        if let Some(ref ex) = p1_excerpt {
+                            p1_obj["error_excerpt"] = json!(ex);
+                        }
+                        let mut row = json!({
                             "agent_id": ag,
                             "harness": entry.harness,
                             "model": entry.model,
                             "tool_policy": policy.as_str(),
                             "execution_mode": execution_mode,
+                            "timeout_secs": agent_timeout,
                             "status": p1_status,
                             "exit_code": p1_code,
                             "pending_sessions": sess_cnt,
                             "unconsolidated_episodes": ep_cnt,
                             "log_file": p1_log.to_string_lossy(),
-                            "pass1": {
-                                "status": p1_status,
-                                "exit_code": p1_code,
-                                "log_file": p1_log.to_string_lossy(),
-                            },
+                            "pass1": p1_obj,
                             "pass2": {
                                 "status": "skipped_pass1_failed",
                             },
-                        }));
+                        });
+                        if let Some(ref ex) = p1_excerpt {
+                            row["error_excerpt"] = json!(ex);
+                        }
+                        results.push(row);
                     }
                 }
                 Err(e) => {
@@ -7091,7 +7270,7 @@ pub fn run_sleep_consolidation(
                 &entry.harness,
                 entry.model.as_deref(),
                 entry.profile.as_deref(),
-                config.sleep.timeout_secs,
+                agent_timeout,
                 Some(&claude_mcp_cfg),
                 grok_sock_owned.as_deref(),
                 policy,
@@ -7124,6 +7303,7 @@ pub fn run_sleep_consolidation(
                     "execution_mode": execution_mode,
                     "allow_web": entry.allow_web,
                     "dream_on_idle": entry.dream_on_idle,
+                    "timeout_secs": agent_timeout,
                     "workdir": run_dir.to_string_lossy(),
                     "status": "would_run",
                     "program": program,
@@ -7169,18 +7349,20 @@ pub fn run_sleep_consolidation(
                 effective_run_dir,
                 run_is_sandbox,
                 &log_path,
-                config.sleep.timeout_secs,
+                agent_timeout,
             );
             drop(hermetic_sb);
             match run_outcome {
-                Ok((status, exit_code)) => {
+                Ok((raw_status, exit_code)) => {
+                    let (status, error_excerpt) = inspect_sleep_log_failure(&log_path, &raw_status);
                     pass_ok = !dream_only && status == "ok";
-                    results.push(json!({
+                    let mut row = json!({
                         "agent_id": ag,
                         "harness": entry.harness,
                         "model": entry.model,
                         "tool_policy": policy.as_str(),
                         "execution_mode": execution_mode,
+                        "timeout_secs": agent_timeout,
                         "workdir": run_dir.to_string_lossy(),
                         "status": status,
                         "exit_code": exit_code,
@@ -7188,7 +7370,11 @@ pub fn run_sleep_consolidation(
                         "pending_sessions_remaining": pend["pending_sessions_remaining"],
                         "unconsolidated_episodes": ep_cnt,
                         "log_file": log_path.to_string_lossy(),
-                    }));
+                    });
+                    if let Some(ref ex) = error_excerpt {
+                        row["error_excerpt"] = json!(ex);
+                    }
+                    results.push(row);
                 }
                 Err(e) => {
                     results.push(json!({

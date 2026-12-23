@@ -606,6 +606,16 @@ pub struct SleepAgentConfig {
     /// Optional user-defined sleep/dream-time agenda or focus instructions for Pass 2.
     #[serde(default)]
     pub agenda: Option<String>,
+    /// Optional per-lineage subprocess timeout override in seconds (defaults to `[sleep].timeout_secs`).
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+impl SleepAgentConfig {
+    /// Resolve this lineage's effective sleep subprocess timeout (falling back to `[sleep].timeout_secs`).
+    pub fn effective_timeout_secs(&self, global_timeout_secs: u64) -> u64 {
+        self.timeout_secs.unwrap_or(global_timeout_secs).max(30)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1499,6 +1509,22 @@ pub struct ChronicleConfig {
 }
 
 impl ChronicleConfig {
+    /// Reload `<data_dir>/config.toml` strictly from disk for hot-reloading daemon loops.
+    /// Returns `Err` if `config.toml` cannot be read or contains invalid TOML so callers can
+    /// safely retain their last-known-good config without resetting to defaults.
+    pub fn reload_from_disk(&self) -> anyhow::Result<Self> {
+        let cfg_path = self.data_dir.join("config.toml");
+        if cfg_path.exists() {
+            let raw = fs::read_to_string(&cfg_path)?;
+            let _: FileConfig = toml::from_str(&raw)?;
+        }
+        let fresh = Self::from_env(Some(self.data_dir.clone()), Some(&self.default_agent_id));
+        if let Some(ref err) = fresh.integrity_key_error {
+            return Err(anyhow::anyhow!("{err}"));
+        }
+        Ok(fresh)
+    }
+
     pub fn from_env(data_dir: Option<PathBuf>, agent_id: Option<&str>) -> Self {
         let home = home_dir();
         let resolved_data = data_dir
