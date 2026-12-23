@@ -60,32 +60,56 @@ pub fn run_watcher_tick(store: &ChronicleStore, config: &ChronicleConfig) -> usi
         None,
         Some(&known_cids),
     );
-    if res.turns.is_empty() {
-        store.refresh_maintenance_cache_if_stale();
-        return 0;
-    }
     let count = res.turns.len();
-    // Always index new FTS turns immediately; run incremental embedding bounded & non-blocking
-    // under `.embed_missing.lock` so the daemon never duplicates a CLI `kiroku embed-missing`
-    // migration or monopolizes CPU/SQLite for an hour after a model switch.
-    let _ = store.index_raw_turns(&res.turns, false);
-    if config.watcher.embed_new_turns {
-        let _ =
-            store.embed_missing_report_bounded(&["raw_index"], 8, false, Some(64), Duration::ZERO);
+    if count > 0 {
+        // Always index new FTS turns immediately; run incremental embedding bounded & non-blocking
+        // under `.embed_missing.lock` so the daemon never duplicates a CLI `kiroku embed-missing`
+        // migration or monopolizes CPU/SQLite for an hour after a model switch.
+        let _ = store.index_raw_turns(&res.turns, false);
     }
+    let catchup_scopes: &[&str] = if config.watcher.embed_new_turns {
+        &["episodes", "chapters", "facts", "raw_index"]
+    } else {
+        &["episodes", "chapters", "facts"]
+    };
+    let _ = store.embed_missing_report_bounded(catchup_scopes, 8, false, Some(64), Duration::ZERO);
     store.refresh_maintenance_cache_if_stale();
     count
 }
 
 /// Hot-reload `<data_dir>/config.toml` for background daemon loops (sleep / backup),
-/// falling back cleanly with a stderr warning to `last_good` if a user is mid-edit.
+/// falling back cleanly with a deduplicated stderr warning to `last_good` if a user is mid-edit.
 pub fn reload_daemon_config_or_keep(last_good: &ChronicleConfig) -> ChronicleConfig {
+    use std::sync::{Mutex, OnceLock};
+    static LAST_ERR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    let last_err_lock = LAST_ERR.get_or_init(|| Mutex::new(None));
     match last_good.reload_from_disk() {
-        Ok(fresh) => fresh,
+        Ok(fresh) => {
+            if let Ok(mut guard) = last_err_lock.lock()
+                && guard.take().is_some()
+            {
+                eprintln!("[kiroku] config.toml hot-reload recovered");
+            }
+            fresh
+        }
         Err(e) => {
-            eprintln!(
-                "[kiroku] WARNING: config.toml hot-reload failed (keeping last-known-good config): {e}"
-            );
+            let msg = e.to_string();
+            let should_log = last_err_lock
+                .lock()
+                .map(|mut guard| {
+                    if guard.as_deref() == Some(msg.as_str()) {
+                        false
+                    } else {
+                        *guard = Some(msg.clone());
+                        true
+                    }
+                })
+                .unwrap_or(true);
+            if should_log {
+                eprintln!(
+                    "[kiroku] WARNING: config.toml hot-reload failed (keeping last-known-good config): {msg}"
+                );
+            }
             last_good.clone()
         }
     }
@@ -576,7 +600,8 @@ mod platform {
         drop(listener);
         let _ = fs::remove_file(&sock);
 
-        // Drain in-flight client handlers (up to 3s) before closing SQLite & releasing .daemon.lock
+        // Drain in-flight client handlers (up to 3s) and queued async embeds (up to 2s)
+        // before closing SQLite & releasing .daemon.lock
         let drain_deadline = Instant::now() + Duration::from_secs(3);
         while active_clients.load(Ordering::SeqCst) > 0 && Instant::now() < drain_deadline {
             thread::sleep(Duration::from_millis(10));
@@ -584,6 +609,7 @@ mod platform {
         if let Some(h) = http_handle {
             let _ = h.join();
         }
+        let _ = store.wait_async_embeds_idle(Duration::from_secs(2));
 
         let _ = fs::remove_file(&pid_path);
         if sock != default_sock {
@@ -1286,6 +1312,13 @@ mod platform {
                             .unwrap_or("list");
                         act == "list"
                     }
+                    "kiroku_record" | "chronicle_record" => req
+                        .get("params")
+                        .and_then(|p| p.get("arguments"))
+                        .and_then(|a| a.get("idempotency_key"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .is_some_and(|k| !k.is_empty()),
                     _ => false,
                 }
             }
@@ -1331,21 +1364,32 @@ mod platform {
             return Ok(());
         }
 
-        // Shared daemon path with pre-flight liveness check, safe idempotent-only retry, and
-        // non-fatal JSON-RPC error reporting so transient socket/reconnect hiccups NEVER kill
-        // the `kiroku mcp` stdio bridge process (Issue #24).
+        // Shared daemon path with pre-flight liveness check, safe idempotent-only retry,
+        // failure-cooldown circuit breaker, and non-fatal JSON-RPC error reporting so transient
+        // socket/reconnect hiccups NEVER kill the `kiroku mcp` stdio bridge process (Issue #24).
         let my_sig = binary_build_signature_for_key(config.integrity_key.as_deref());
-        let try_connect = |cfg: &ChronicleConfig| -> Option<(UnixStream, BufReader<UnixStream>)> {
+        const CONNECT_COOLDOWN: Duration = Duration::from_secs(10);
+        let mut last_connect_fail: Option<Instant> = None;
+        let try_connect = |cfg: &ChronicleConfig,
+                           last_fail: &mut Option<Instant>|
+         -> Option<(UnixStream, BufReader<UnixStream>)> {
+            if let Some(prev) = *last_fail
+                && prev.elapsed() < CONNECT_COOLDOWN
+            {
+                return None;
+            }
             for attempt in 0..2 {
                 if let Ok(s) = connect_or_spawn_daemon(cfg)
                     && let Ok(cloned) = s.try_clone()
                 {
+                    *last_fail = None;
                     return Some((s, BufReader::new(cloned)));
                 }
                 if attempt == 0 {
                     thread::sleep(Duration::from_millis(50));
                 }
             }
+            *last_fail = Some(Instant::now());
             None
         };
         let emit_rpc_err =
@@ -1366,7 +1410,7 @@ mod platform {
                 }
             };
 
-        let mut conn_opt = try_connect(&config);
+        let mut conn_opt = try_connect(&config, &mut last_connect_fail);
 
         for line in stdin.lock().lines() {
             let line = match line {
@@ -1390,7 +1434,7 @@ mod platform {
                 Some((ref s, _)) => is_stream_peer_closed(s),
             };
             if need_connect {
-                conn_opt = try_connect(&config);
+                conn_opt = try_connect(&config, &mut last_connect_fail);
             }
 
             let env_msg = DaemonEnvelope {
@@ -1435,7 +1479,7 @@ mod platform {
             if !write_ok || !read_ok {
                 // Safe to reconnect & resend ONLY if write failed before delivery OR the request is idempotent.
                 if !write_ok || idempotent {
-                    conn_opt = try_connect(&config);
+                    conn_opt = try_connect(&config, &mut last_connect_fail);
                     reply_line.clear();
                     let retry_ok = if let Some((ref mut stream, ref mut reader)) = conn_opt {
                         stream.write_all(wire.as_bytes()).is_ok()
@@ -1466,17 +1510,27 @@ mod platform {
                     };
                     emit_rpc_err(&mut out_lock, req_id, msg);
                     // Re-establish clean connection for subsequent calls (non-fatal if still restarting)
-                    conn_opt = try_connect(&config);
+                    conn_opt = try_connect(&config, &mut last_connect_fail);
                     continue;
                 }
             }
 
-            if let Ok(reply) = serde_json::from_str::<DaemonReply>(&reply_line)
-                && let Some(resp) = reply.response
-                && let Ok(s) = serde_json::to_string(&resp)
-            {
-                if writeln!(out_lock, "{s}").is_err() || out_lock.flush().is_err() {
-                    break;
+            match serde_json::from_str::<DaemonReply>(&reply_line) {
+                Ok(reply) => {
+                    if let Some(resp) = reply.response
+                        && let Ok(s) = serde_json::to_string(&resp)
+                        && (writeln!(out_lock, "{s}").is_err() || out_lock.flush().is_err())
+                    {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    conn_opt = None;
+                    emit_rpc_err(
+                        &mut out_lock,
+                        req_id,
+                        &format!("Malformed reply from Kiroku daemon (connection reset): {e}"),
+                    );
                 }
             }
         }
@@ -1721,6 +1775,7 @@ mod platform {
         if let Some(h) = http_handle {
             let _ = h.join();
         }
+        let _ = store.wait_async_embeds_idle(Duration::from_secs(2));
         let _ = fs::remove_file(&pid_path);
         let _ = fs::remove_file(&hb_path);
         let _ = fs::remove_file(&stop_path);

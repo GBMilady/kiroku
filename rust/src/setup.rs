@@ -810,11 +810,22 @@ pub fn install_bundled_ort_library(
         }
     }
     fs::create_dir_all(data_lib_dir)?;
-    let tmp = data_lib_dir.join(format!(".{lib_name}.tmp.{}", std::process::id()));
-    fs::copy(bundled_lib, &tmp)?;
+    let unique = uuid::Uuid::new_v4().simple().to_string();
+    let tmp = data_lib_dir.join(format!(
+        ".{lib_name}.tmp.{}.{}",
+        std::process::id(),
+        &unique[..8]
+    ));
+    if let Err(e) = fs::copy(bundled_lib, &tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     #[cfg(unix)]
     let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
-    fs::rename(&tmp, &data_dylib)?;
+    if let Err(e) = fs::rename(&tmp, &data_dylib) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     if let Some(prov_src) = bundled_lib
         .parent()
         .map(|d| d.join("onnxruntime_providers_shared.dll"))
@@ -1643,16 +1654,25 @@ pub fn run_init_full(config: &ChronicleConfig, opts: InitOptions<'_>) -> Result<
                 .map(|d| d.join("lib").join(lib_name))
                 .filter(|p| p.is_file());
             let mut ort_handled = false;
-            if let Some(ref bundled_lib) = bundled_lib_opt
-                && let Some(status) = install_bundled_ort_library(
+            if let Some(ref bundled_lib) = bundled_lib_opt {
+                match install_bundled_ort_library(
                     bundled_lib,
                     &data_lib_dir,
                     lib_name,
                     expected_ort_sha,
-                )?
-            {
-                ort_status = status;
-                ort_handled = true;
+                ) {
+                    Ok(Some(status)) => {
+                        ort_status = status;
+                        ort_handled = true;
+                    }
+                    Ok(None) => {}
+                    Err(e) if platform_ort_release_url().is_some() => {
+                        eprintln!(
+                            "[kiroku] WARNING: {e}; falling back to verified ONNX Runtime download"
+                        );
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             if !ort_handled {
                 let dylib = config.ort_dylib_path();
@@ -6470,86 +6490,139 @@ fn try_acquire_sleep_lock(data_dir: &Path) -> Result<Option<File>> {
     Ok(Some(file))
 }
 
+fn is_sleep_error_line(line: &str) -> bool {
+    let low = line.to_lowercase();
+    [
+        "error",
+        "failed",
+        "unauthorized",
+        "authentication",
+        "billing",
+        "subscription",
+        "credit balance",
+        "insufficient_quota",
+        "insufficient credits",
+        "quota",
+        "expired",
+        "not logged in",
+        "login required",
+        "please log in",
+        "missing auth",
+        "invalid x-api-key",
+        "invalid api key",
+        "invalid_api_key",
+        "credential",
+        "denied",
+        "exception",
+        "rate limit",
+        "payment required",
+        "account paused",
+        "setup-token",
+        "http/1.1 401",
+        "http/2 401",
+        "http 401",
+        "status 401",
+        "status: 401",
+        "code 401",
+        "401 unauthorized",
+        "http 402",
+        "status 402",
+        "402 payment",
+        "http 403",
+        "status 403",
+        "403 forbidden",
+    ]
+    .iter()
+    .any(|needle| low.contains(needle))
+}
+
+fn clean_sleep_log_lines(raw: &str) -> Vec<String> {
+    use std::sync::OnceLock;
+    static ANSI_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let ansi_re = ANSI_RE.get_or_init(|| regex::Regex::new(r"\x1b\[[0-9;]*[A-Za-z]").unwrap());
+    let cleaned_full = ansi_re.replace_all(raw, "");
+    cleaned_full
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| !l.is_empty() && !l.chars().all(|c| matches!(c, '-' | '=' | '_' | '*' | '─')))
+        .collect()
+}
+
 /// Extract a compact, secret-redacted error excerpt (<= 240 chars) from a failed sleep harness
 /// log tail so `kiroku doctor` and Chronicle UI can surface actionable diagnostics without leaking
-/// OAuth tokens, API keys, or credentials (Issue #26).
+/// OAuth tokens, API keys, JWTs, URL credentials, or Basic/Bearer headers (Issue #26).
 pub fn sanitize_sleep_error_excerpt(raw: &str) -> Option<String> {
     use std::sync::OnceLock;
     static KEY_RE: OnceLock<regex::Regex> = OnceLock::new();
     static GH_RE: OnceLock<regex::Regex> = OnceLock::new();
     static GOOGLE_RE: OnceLock<regex::Regex> = OnceLock::new();
-    static BEARER_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static CLOUD_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static JWT_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static URL_USERINFO_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static AUTH_HDR_RE: OnceLock<regex::Regex> = OnceLock::new();
     static KV_SECRET_RE: OnceLock<regex::Regex> = OnceLock::new();
-    static ANSI_RE: OnceLock<regex::Regex> = OnceLock::new();
 
-    let ansi_re = ANSI_RE.get_or_init(|| regex::Regex::new(r"\x1b\[[0-9;]*[A-Za-z]").unwrap());
-    let key_re = KEY_RE
-        .get_or_init(|| regex::Regex::new(r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{8,}\b").unwrap());
+    let key_re = KEY_RE.get_or_init(|| {
+        regex::Regex::new(r"\b(?:sk-(?:ant-|proj-)?|xai-)[A-Za-z0-9_-]{8,}\b").unwrap()
+    });
     let gh_re = GH_RE.get_or_init(|| {
         regex::Regex::new(r"\b(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,})\b")
             .unwrap()
     });
-    let google_re =
-        GOOGLE_RE.get_or_init(|| regex::Regex::new(r"\bAIza[A-Za-z0-9_-]{12,}\b").unwrap());
-    let bearer_re = BEARER_RE
-        .get_or_init(|| regex::Regex::new(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}").unwrap());
+    let google_re = GOOGLE_RE.get_or_init(|| {
+        regex::Regex::new(r"\b(?:AIza[A-Za-z0-9_-]{12,}|ya29\.[A-Za-z0-9._-]{12,})\b").unwrap()
+    });
+    let cloud_re = CLOUD_RE.get_or_init(|| {
+        regex::Regex::new(r"\b(?:(?:AKIA|ASIA)[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b")
+            .unwrap()
+    });
+    let jwt_re = JWT_RE.get_or_init(|| {
+        regex::Regex::new(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
+            .unwrap()
+    });
+    let url_userinfo_re = URL_USERINFO_RE.get_or_init(|| {
+        regex::Regex::new(r"([A-Za-z][A-Za-z0-9+.-]*://)[^\s/@:]*:[^\s/@]+@").unwrap()
+    });
+    let auth_hdr_re = AUTH_HDR_RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)((?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]{8,}").unwrap()
+    });
     let kv_re = KV_SECRET_RE.get_or_init(|| {
         regex::Regex::new(
-            r#"(?i)((?:api[_-]?key|access[_-]?token|oauth[_-]?token|refresh[_-]?token|token|secret|password|authorization)\s*[:=]\s*["']?)[^\s"';,]{6,}"#,
+            r#"(?i)(["']?(?:api[_-]?key|access[_-]?token|oauth[_-]?token|refresh[_-]?token|client[_-]?secret|auth[_-]?token|token|secret|password|passwd|authorization)["']?\s*[:=]\s*["']?)([^\s"';,}]{6,})"#,
         )
         .unwrap()
     });
 
-    let cleaned_full = ansi_re.replace_all(raw, "");
-    let lines: Vec<String> = cleaned_full
-        .lines()
-        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|l| !l.is_empty() && !l.chars().all(|c| matches!(c, '-' | '=' | '_' | '*' | '─')))
-        .collect();
+    let lines = clean_sleep_log_lines(raw);
     if lines.is_empty() {
         return None;
     }
 
-    let is_error_like = |l: &str| {
-        let low = l.to_lowercase();
-        [
-            "error",
-            "failed",
-            "unauthorized",
-            "authentication",
-            "billing",
-            "subscription",
-            "credit balance",
-            "insufficient_quota",
-            "quota",
-            "expired",
-            "not logged in",
-            "login required",
-            "missing auth",
-            "credential",
-            "denied",
-            "exception",
-            "rate limit",
-            "401",
-            "402",
-            "403",
-        ]
-        .iter()
-        .any(|needle| low.contains(needle))
-    };
-
     let picked = lines
         .iter()
         .rev()
-        .find(|l| is_error_like(l))
+        .find(|l| is_sleep_error_line(l))
         .or_else(|| lines.last())?
         .clone();
 
     let s = key_re.replace_all(&picked, "[REDACTED_KEY]");
     let s = gh_re.replace_all(&s, "[REDACTED_TOKEN]");
     let s = google_re.replace_all(&s, "[REDACTED_KEY]");
-    let s = bearer_re.replace_all(&s, "${1}[REDACTED]");
-    let s = kv_re.replace_all(&s, "${1}[REDACTED]");
+    let s = cloud_re.replace_all(&s, "[REDACTED_TOKEN]");
+    let s = jwt_re.replace_all(&s, "[REDACTED_JWT]");
+    let s = url_userinfo_re.replace_all(&s, "${1}[REDACTED]@");
+    let s = auth_hdr_re.replace_all(&s, "${1}[REDACTED]");
+    let s = kv_re.replace_all(&s, |caps: &regex::Captures<'_>| {
+        let val = &caps[2];
+        if val.starts_with("[REDACTED")
+            || val.eq_ignore_ascii_case("bearer")
+            || val.eq_ignore_ascii_case("basic")
+        {
+            caps[0].to_string()
+        } else {
+            format!("{}[REDACTED]", &caps[1])
+        }
+    });
     let trimmed = s.trim();
     if trimmed.is_empty() {
         return None;
@@ -6558,45 +6631,103 @@ pub fn sanitize_sleep_error_excerpt(raw: &str) -> Option<String> {
     Some(clipped)
 }
 
-/// Classify a non-zero sleep harness exit into a typed `"auth_error"` when the log output
-/// clearly indicates expired credentials, missing OAuth/API key, or paused subscription/billing
-/// rather than a generic crash (Issue #26).
+/// Classify a non-zero sleep harness exit into a typed `"auth_error"` when error-like lines in
+/// the log tail clearly indicate expired credentials, missing OAuth/API key, HTTP 401/402, or
+/// paused subscription/billing rather than a generic crash or incidental transcript prose (Issue #26).
 pub fn classify_sleep_failure_status(base_status: &str, log_tail: &str) -> String {
+    use std::sync::OnceLock;
+    static HTTP_401_RE: OnceLock<regex::Regex> = OnceLock::new();
     if base_status != "nonzero_exit" {
         return base_status.to_string();
     }
-    let low = log_tail.to_lowercase();
-    let is_auth_or_billing = [
-        "authentication_error",
-        "auth_error",
-        "invalid_api_key",
-        "invalid api key",
-        "unauthorized",
-        "http 401",
-        "status 401",
-        "401 unauthorized",
-        "oauth",
-        "token expired",
-        "session expired",
-        "credential",
-        "missing auth",
-        "not logged in",
-        "login required",
-        "please log in",
-        "credit balance",
-        "insufficient_quota",
-        "payment required",
-        "billing",
-        "subscription",
-        "account paused",
-        "setup-token",
-    ]
-    .iter()
-    .any(|needle| low.contains(needle));
+    let http_401_re = HTTP_401_RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)(?:http(?:/[12](?:\.[01])?)?|status|code|error|returned|got)\s*[:=]?\s*401\b|\b401\s+unauthorized\b",
+        )
+        .unwrap()
+    });
+    let lines = clean_sleep_log_lines(log_tail);
+    let is_auth_or_billing = lines.iter().filter(|l| is_sleep_error_line(l)).any(|line| {
+        let low = line.to_lowercase();
+        http_401_re.is_match(line)
+            || [
+                "authentication_error",
+                "auth_error",
+                "invalid_api_key",
+                "invalid api key",
+                "invalid x-api-key",
+                "401 unauthorized",
+                "unauthorized:",
+                "error: unauthorized",
+                "status: unauthorized",
+                "oauth_error",
+                "oauth error",
+                "oauth token",
+                "oauth expired",
+                "oauth failed",
+                "token expired",
+                "token has expired",
+                "session expired",
+                "missing auth",
+                "missing credential",
+                "invalid credential",
+                "expired credential",
+                "credentials expired",
+                "no credentials",
+                "not logged in",
+                "login required",
+                "please log in",
+                "credit balance",
+                "insufficient_quota",
+                "insufficient credits",
+                "payment required",
+                "http 402",
+                "status 402",
+                "billing error",
+                "billing_hard_limit",
+                "billing limit",
+                "billing issue",
+                "subscription expired",
+                "subscription required",
+                "subscription inactive",
+                "subscription paused",
+                "no active subscription",
+                "account paused",
+                "setup-token",
+            ]
+            .iter()
+            .any(|needle| low.contains(needle))
+    });
     if is_auth_or_billing {
         "auth_error".to_string()
     } else {
         base_status.to_string()
+    }
+}
+
+fn sweep_stale_sleep_sandbox_entries(sandbox_dir: &Path) {
+    let Ok(entries) = fs::read_dir(sandbox_dir) else {
+        return;
+    };
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(24 * 3600))
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("kiroku-") && !name.starts_with("tmp") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata()
+            && let Ok(modified) = meta.modified()
+            && modified < cutoff
+        {
+            if meta.is_dir() {
+                let _ = fs::remove_dir_all(&p);
+            } else {
+                let _ = fs::remove_file(&p);
+            }
+        }
     }
 }
 
@@ -6768,6 +6899,9 @@ pub fn run_sleep_consolidation(
     }
 
     let logs_dir = config.data_dir.join("logs");
+    if !dry_run {
+        sweep_stale_sleep_sandbox_entries(&config.data_dir.join(".sleep_sandbox"));
+    }
     let data_dir_str = config.data_dir.to_string_lossy().to_string();
     let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
     let mut results = Vec::new();
@@ -7432,7 +7566,7 @@ pub fn run_sleep_consolidation(
                 &entry.harness,
                 entry.model.as_deref(),
                 entry.profile.as_deref(),
-                config.sleep.timeout_secs,
+                agent_timeout,
                 Some(&claude_mcp_cfg),
                 drain_grok_sock.as_deref(),
                 drain_policy,
@@ -7469,24 +7603,32 @@ pub fn run_sleep_consolidation(
                 drain_work_dir,
                 true,
                 &log_path_n,
-                config.sleep.timeout_secs,
+                agent_timeout,
             );
             drop(drain_hermetic);
             match drain_outcome {
                 Ok((status, exit_code)) => {
                     pass_ok = status == "ok";
-                    results.push(json!({
+                    let (final_status, error_excerpt) =
+                        inspect_sleep_log_failure(&log_path_n, &status);
+                    let mut entry_json = json!({
                         "agent_id": ag,
                         "harness": entry.harness,
                         "model": entry.model,
                         "tool_policy": drain_policy.as_str(),
-                        "status": status,
+                        "status": final_status,
                         "exit_code": exit_code,
                         "pass": pass,
                         "pending_sessions": next_cnt,
                         "pending_sessions_remaining": next["pending_sessions_remaining"],
                         "log_file": log_path_n.to_string_lossy(),
-                    }));
+                    });
+                    if let Some(ex) = error_excerpt
+                        && let Some(obj) = entry_json.as_object_mut()
+                    {
+                        obj.insert("error_excerpt".into(), Value::String(ex));
+                    }
+                    results.push(entry_json);
                 }
                 Err(e) => {
                     pass_ok = false;
@@ -7621,11 +7763,12 @@ pub fn emit_docker_sleep_host_helper(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(expand_tilde);
+        let helper_timeout = entry.effective_timeout_secs(config.sleep.timeout_secs);
         let (prog, args) = build_harness_sleep_command(
             &entry.harness,
             entry.model.as_deref(),
             entry.profile.as_deref(),
-            config.sleep.timeout_secs,
+            helper_timeout,
             Some(&docker_claude_mcp_cfg),
             grok_sock_sentinel,
             policy,

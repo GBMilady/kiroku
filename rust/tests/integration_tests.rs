@@ -18777,3 +18777,379 @@ fn test_v147_issue26_sleep_sanitized_error_excerpt_and_typed_auth_error() {
         let _ = run_sleep_consolidation;
     }
 }
+
+#[test]
+fn test_v148_audit_remediation_dedup_fact_hints_async_race_redaction_and_reload() {
+    use kiroku::config::{ChronicleConfig, SleepAgentConfig};
+    use kiroku::daemon::run_watcher_tick;
+    use kiroku::setup::{classify_sleep_failure_status, sanitize_sleep_error_excerpt};
+    use kiroku::storage::{AmendOpts, ChronicleStore, RecordEpisodeOpts};
+    use std::fs;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    // 1. 120s exact-match dedup must NOT collapse episodes differing in metadata (projects/tags/pinned/causal)
+    //    and idempotency_key must stay isolated across visibility='private' vs visibility='group'.
+    let td = tempfile::tempdir().unwrap();
+    let data_dir = td.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let mut cfg = ChronicleConfig::for_test(data_dir.clone());
+    cfg.embedding_backend = "none".into();
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+
+    let ep_a = store
+        .record_episode(
+            "Deploy done",
+            "Finished rolling out release binary.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                visibility: "group",
+                projects: vec!["Alpha".into()],
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let ep_b = store
+        .record_episode(
+            "Deploy done",
+            "Finished rolling out release binary.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                visibility: "group",
+                projects: vec!["Beta".into()],
+                pinned: true,
+                tags: vec!["release".into()],
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_ne!(
+        ep_a.id, ep_b.id,
+        "120s dedup must not collapse records with different projects/pinned/tags"
+    );
+    let ep_b_dup = store
+        .record_episode(
+            "Deploy done",
+            "Finished rolling out release binary.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                visibility: "group",
+                projects: vec!["Beta".into()],
+                pinned: true,
+                tags: vec!["release".into()],
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        ep_b.id, ep_b_dup.id,
+        "exact metadata + payload duplicate within 120s must still deduplicate"
+    );
+
+    let ep_priv = store
+        .record_episode(
+            "Private note",
+            "Internal reflection.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                visibility: "private",
+                idempotency_key: Some("shared-key-vis-test"),
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let ep_grp = store
+        .record_episode(
+            "Private note",
+            "Internal reflection.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                visibility: "group",
+                idempotency_key: Some("shared-key-vis-test"),
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_ne!(
+        ep_priv.id, ep_grp.id,
+        "idempotency_key lookup must not cross visibility boundaries"
+    );
+    drop(store);
+
+    // 2. With daemon async embed worker active:
+    //    (a) fact_set still computes possible_duplicates synchronously,
+    //    (b) async embed re-reads live amended content rather than committing stale pre-amend vectors,
+    //    (c) run_watcher_tick self-heals missing episode embeddings even when 0 raw turns arrive.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv_stop = Arc::new(AtomicBool::new(false));
+    let srv_stop_c = Arc::clone(&srv_stop);
+    let srv = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        while !srv_stop_c.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = vec![0u8; 32768];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req_s = String::from_utf8_lossy(&buf[..n]).to_string();
+                    // Deterministic embedding distinguishing SECRET_PRIVATE vs CLEAN_PUBLIC
+                    let vec_vals = if req_s.contains("SECRET_PRIVATE_PRE_REDACT") {
+                        "[1.0, 0.0, 0.0, 0.0]"
+                    } else if req_s.contains("CLEAN_PUBLIC_REDACTED") {
+                        "[0.0, 1.0, 0.0, 0.0]"
+                    } else {
+                        "[0.6, 0.8, 0.0, 0.0]"
+                    };
+                    let body = format!(
+                        r#"{{"data":[{{"index":0,"embedding":{vec_vals}}}],"model":"test-mock-emb"}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                    let _ = s.flush();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    static TEST_ASYNC_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+    let data_dir_async = td.path().join("data_async");
+    fs::create_dir_all(&data_dir_async).unwrap();
+    let mut cfg_async = http_test_config(
+        data_dir_async.clone(),
+        &format!("http://127.0.0.1:{port}/v1/embeddings"),
+        "test-mock-emb",
+    );
+    cfg_async.embedding_dims = Some(4);
+    let store_async = Arc::new(ChronicleStore::open(cfg_async.clone()).unwrap());
+    ChronicleStore::start_async_embed_worker(Arc::clone(&store_async), &TEST_ASYNC_SHUTDOWN);
+
+    let _f1 = store_async
+        .fact_set(
+            "Kiroku",
+            "release_branch",
+            "main is the release branch for Kiroku",
+            "group",
+            Some("neon"),
+            None,
+            None,
+            None,
+            1.0,
+            "",
+            true,
+            true,
+        )
+        .unwrap();
+    let f2 = store_async
+        .fact_set(
+            "Kiroku",
+            "shipping_branch",
+            "main is the release branch for Kiroku",
+            "group",
+            Some("neon"),
+            None,
+            None,
+            None,
+            1.0,
+            "",
+            true,
+            true,
+        )
+        .unwrap();
+    assert!(
+        f2.get("possible_duplicates")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty()),
+        "fact_set must still emit possible_duplicates when daemon async embed worker is active: {f2}"
+    );
+
+    let ep_race = store_async
+        .record_episode(
+            "Draft entry",
+            "SECRET_PRIVATE_PRE_REDACT",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                visibility: "private",
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store_async
+        .amend_item(
+            "episode",
+            &ep_race.id,
+            AmendOpts {
+                caller_agent: Some("neon"),
+                body: Some("CLEAN_PUBLIC_REDACTED"),
+                reason: "redacted before sharing",
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(store_async.wait_async_embeds_idle(Duration::from_secs(5)));
+
+    // Verify stored vector matches CLEAN_PUBLIC_REDACTED ([0, 1, 0, 0]), never SECRET_PRIVATE_PRE_REDACT ([1, 0, 0, 0]).
+    let db_conn = rusqlite::Connection::open(cfg_async.db_path()).unwrap();
+    let vec_blob: Vec<u8> = db_conn
+        .query_row(
+            "SELECT vector FROM embeddings WHERE item_type = 'episodes' AND item_id = ?1 AND chunk_ix = 0",
+            rusqlite::params![&ep_race.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let x0 = f32::from_le_bytes(vec_blob[0..4].try_into().unwrap());
+    let x1 = f32::from_le_bytes(vec_blob[4..8].try_into().unwrap());
+    assert!(
+        x1 > 0.9 && x0 < 0.1,
+        "stored vector must reflect amended public text [0,1,0,0], got [{x0},{x1}]"
+    );
+
+    // Delete the episode embedding (simulating crash mid-queue) and verify watcher tick self-heals it.
+    db_conn
+        .execute(
+            "DELETE FROM embeddings WHERE item_type = 'episodes' AND item_id = ?1",
+            rusqlite::params![&ep_race.id],
+        )
+        .unwrap();
+    let _ = run_watcher_tick(&store_async, &cfg_async);
+    let healed_cnt: i64 = db_conn
+        .query_row(
+            "SELECT COUNT(*) FROM embeddings WHERE item_type = 'episodes' AND item_id = ?1",
+            rusqlite::params![&ep_race.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        healed_cnt, 1,
+        "run_watcher_tick must backfill missing episode embeddings even when 0 raw turns arrive"
+    );
+
+    TEST_ASYNC_SHUTDOWN.store(true, Ordering::SeqCst);
+    srv_stop.store(true, Ordering::SeqCst);
+    let _ = srv.join();
+
+    // 3. Hardened secret redaction in sanitize_sleep_error_excerpt (JSON keys, Basic auth, URL userinfo,
+    //    bare JWTs, xai-, ya29., AWS AKIA, Slack xoxb).
+    let leak_cases = [
+        (
+            r#"Error: {"access_token": "tok_super_secret_987654", "password": "hunter2_secret_pw"}"#,
+            &["tok_super_secret_987654", "hunter2_secret_pw"][..],
+        ),
+        (
+            "Error: Authorization: Basic dXNlcjpzZWNyZXRwYXNzd29yZA== rejected",
+            &["dXNlcjpzZWNyZXRwYXNzd29yZA=="][..],
+        ),
+        (
+            "Error: failed to connect postgres://alice:s3cr3tp4ss@db.internal:5432/kiroku",
+            &["s3cr3tp4ss"][..],
+        ),
+        (
+            "Error: invalid token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            &[
+                "eyJhbGciOiJIUzI1NiJ9",
+                "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            ][..],
+        ),
+        (
+            "Error: xai-GROKSECRET999888 ya29.a0AfH6SM_GOOGLE_SECRET AKIAIOSFODNN7EXAMPLE xoxb-1234567890-slacksecret",
+            &[
+                "GROKSECRET999888",
+                "GOOGLE_SECRET",
+                "AKIAIOSFODNN7EXAMPLE",
+                "slacksecret",
+            ][..],
+        ),
+    ];
+    for (raw, secrets) in leak_cases {
+        let ex = sanitize_sleep_error_excerpt(raw).expect("non-empty excerpt");
+        for sec in secrets {
+            assert!(!ex.contains(sec), "secret '{sec}' leaked in excerpt: {ex}");
+        }
+    }
+
+    // 4. Precision-hardened classify_sleep_failure_status: no prose false positives, real 401/x-api-key caught.
+    let prose_crash = "Discussed oauth flow, billing dashboards, credential rotation, and subscription tiers.\nError: SQLite database is locked\n";
+    assert_eq!(
+        classify_sleep_failure_status("nonzero_exit", prose_crash),
+        "nonzero_exit",
+        "incidental prose discussing oauth/billing/credential must not trigger auth_error"
+    );
+    for auth_line in [
+        "HTTP/1.1 401\n",
+        "Error: invalid x-api-key header\n",
+        "Error: OAuth token expired\n",
+        "Error: subscription expired for workspace\n",
+    ] {
+        assert_eq!(
+            classify_sleep_failure_status("nonzero_exit", auth_line),
+            "auth_error",
+            "expected auth_error for: {auth_line}"
+        );
+    }
+
+    // 5. Per-agent effective_timeout_secs upper clamp + reload_from_disk missing-file & integrity-key guards.
+    let huge_agent = SleepAgentConfig {
+        timeout_secs: Some(u64::MAX),
+        ..Default::default()
+    };
+    assert_eq!(huge_agent.effective_timeout_secs(300), 86_400);
+
+    let reload_dir = td.path().join("reload_guard");
+    fs::create_dir_all(&reload_dir).unwrap();
+    let key1 = reload_dir.join("key1.txt");
+    let key2 = reload_dir.join("key2.txt");
+    fs::write(&key1, "secret-key-one-0123456789").unwrap();
+    fs::write(&key2, "secret-key-two-9876543210").unwrap();
+    let cfg_path = reload_dir.join("config.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            "[storage]\ndata_dir = {:?}\n[integrity]\nkey_file = {:?}\n[sleep]\nenabled = true\ntimeout_secs = 300\n",
+            reload_dir.to_string_lossy(),
+            key1.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let loaded = ChronicleConfig::from_env(Some(reload_dir.clone()), Some("neon"));
+    assert!(loaded.integrity_key.is_some());
+
+    // Changing integrity key on disk must be rejected by hot-reload (requires daemon restart).
+    fs::write(
+        &cfg_path,
+        format!(
+            "[storage]\ndata_dir = {:?}\n[integrity]\nkey_file = {:?}\n[sleep]\nenabled = true\ntimeout_secs = 600\n",
+            reload_dir.to_string_lossy(),
+            key2.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    assert!(
+        loaded.reload_from_disk().is_err(),
+        "hot-reload must refuse integrity key changes mid-flight"
+    );
+
+    // Temporarily missing config.toml must be rejected rather than resetting to compiled defaults.
+    fs::remove_file(&cfg_path).unwrap();
+    assert!(
+        loaded.reload_from_disk().is_err(),
+        "hot-reload must refuse silently resetting when config.toml temporarily disappears"
+    );
+}

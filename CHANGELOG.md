@@ -20,6 +20,19 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ---
 
+## [1.4.8] — 2026-12-23
+
+### Fixed
+- **Audit hardening across deduplication, async embeddings, sleep diagnostics, hot-reload & stdio MCP bridge (Opus + SubQ Savant adversarial audit sweep):**
+  - **120s exact-match dedup & `idempotency_key` isolation (`storage.rs`):** Exact-match deduplication on `kiroku_record` now compares all persisted metadata fields (`pinned`, `reconstructed`, `mood`, `thread_id`, `tags`, `people`, `projects`, and resolved `caused_by`/`linked_to` link sets) so corrected re-records within 120s are never silently collapsed. Added `idx_episodes_author_created`, isolated `record_idempotency` lookups by `visibility`, pruned idempotency rows older than 7 days, and normalized unconsolidated-episode visibility filtering (`lower(trim(e.visibility)) = 'group'`).
+  - **Restore `fact_set` `possible_duplicates` hints on the shared daemon (`storage.rs`):** Kept `fact_set` embeddings synchronous even when the daemon async embed worker is active so write-time vector collision advisories remain available over MCP.
+  - **Async embed race elimination, channel-full fallback & crash self-healing (`storage.rs`, `daemon.rs`):** `start_async_embed_worker` now queues `(item_type, item_id)` only, re-reads live DB state under lock before and after embedding, and verifies a SHA-256 content digest before committing—preventing stale or pre-redaction vectors from overwriting concurrent `kiroku_amend` updates (including `private -> group` promotions). Added synchronous fallback when the async channel is full, 2s graceful shutdown drain (`wait_async_embeds_idle`), and widened `run_watcher_tick` catch-up to `["episodes", "chapters", "facts", "raw_index"]`.
+  - **Secret-redaction & auth-classification precision in `.sleep_state.json` (`setup.rs`):** Hardened `sanitize_sleep_error_excerpt` to also redact JSON-quoted secret keys, `Authorization: Basic` headers, URL `user:pass@` credentials, standalone JWTs, `xai-`, `ya29.`, AWS `AKIA`/`ASIA`, and Slack `xox[baprs]-` tokens. Restricted `classify_sleep_failure_status` to error-like lines with specific auth/billing/HTTP-401/402 signals so incidental transcript prose mentioning OAuth/billing/credentials never false-triggers `auth_error`.
+  - **MCP stdio bridge resilience (`daemon.rs`):** Added a 10s reconnect-failure circuit breaker (preventing multi-minute per-call hangs when the daemon cannot start), emitted JSON-RPC `-32000` errors on malformed daemon replies instead of hanging, and allowed safe retry of `kiroku_record` calls carrying a caller-supplied `idempotency_key`.
+  - **Per-agent sleep timeout, ORT bundle self-heal, config hot-reload & Hermes root-window edge cases (`config.rs`, `setup.rs`, `daemon.rs`, `extractor.rs`):** Clamped `effective_timeout_secs` to `[30s, 86_400s]`, wired per-agent `timeout_secs` into the Docker/helper sleep command generator, fell back to verified ORT download if a bundled dylib fails SHA-256 verification, guarded `reload_from_disk` against transient missing `config.toml` or mid-flight `[integrity]` key changes with deduplicated stderr warnings, swept stale (>24h) `.sleep_sandbox` temp entries, and checked out-of-window Hermes compression roots for opening sleep prompts.
+
+---
+
 ## [1.4.7] — 2026-12-23
 
 ### Fixed
