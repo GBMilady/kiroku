@@ -486,9 +486,12 @@ pub struct SleepAgentConfig {
 }
 
 impl SleepAgentConfig {
-    /// Resolve this lineage's effective sleep subprocess timeout (falling back to `[sleep].timeout_secs`).
+    /// Resolve this lineage's effective sleep subprocess timeout (falling back to `[sleep].timeout_secs`),
+    /// clamped to `[30s, 86_400s]` so pathological config values cannot panic `Instant + Duration`.
     pub fn effective_timeout_secs(&self, global_timeout_secs: u64) -> u64 {
-        self.timeout_secs.unwrap_or(global_timeout_secs).max(30)
+        self.timeout_secs
+            .unwrap_or(global_timeout_secs)
+            .clamp(30, 86_400)
     }
 }
 
@@ -1335,21 +1338,35 @@ pub struct ChronicleConfig {
     pub http_token: Option<String>,
     /// Optional reranker stage for hybrid/semantic search (disabled by default).
     pub reranker: RerankerSection,
+    /// True if `<data_dir>/config.toml` existed when this config was loaded (prevents hot-reload
+    /// from silently resetting to compiled defaults during a non-atomic editor save).
+    had_config_file: bool,
 }
 
 impl ChronicleConfig {
     /// Reload `<data_dir>/config.toml` strictly from disk for hot-reloading daemon loops.
-    /// Returns `Err` if `config.toml` cannot be read or contains invalid TOML so callers can
-    /// safely retain their last-known-good config without resetting to defaults.
+    /// Returns `Err` if `config.toml` vanished after previously existing, cannot be read, contains
+    /// invalid TOML, or changes the active `[integrity]` key (which requires a daemon restart),
+    /// so callers can safely retain their last-known-good config without resetting to defaults.
     pub fn reload_from_disk(&self) -> anyhow::Result<Self> {
         let cfg_path = self.data_dir.join("config.toml");
         if cfg_path.exists() {
             let raw = fs::read_to_string(&cfg_path)?;
             let _: FileConfig = toml::from_str(&raw)?;
+        } else if self.had_config_file || self.integrity_key.is_some() {
+            return Err(anyhow::anyhow!(
+                "config.toml at '{}' is temporarily absent; refusing to reset to defaults",
+                cfg_path.display()
+            ));
         }
         let fresh = Self::from_env(Some(self.data_dir.clone()), Some(&self.default_agent_id));
         if let Some(ref err) = fresh.integrity_key_error {
             return Err(anyhow::anyhow!("{err}"));
+        }
+        if fresh.integrity_key != self.integrity_key {
+            return Err(anyhow::anyhow!(
+                "integrity key changed on disk; restart the Kiroku daemon to apply [integrity] changes"
+            ));
         }
         Ok(fresh)
     }
@@ -1363,8 +1380,9 @@ impl ChronicleConfig {
         // Load optional `<data_dir>/config.toml` — fail closed if it exists and is malformed so
         // `[integrity] key_file` can never be silently dropped on a parse error!
         let cfg_path = resolved_data.join("config.toml");
+        let had_config_file = cfg_path.exists();
         let mut config_parse_error: Option<String> = None;
-        let file_cfg: FileConfig = if cfg_path.exists() {
+        let file_cfg: FileConfig = if had_config_file {
             match fs::read_to_string(&cfg_path) {
                 Ok(raw) => match toml::from_str::<FileConfig>(&raw) {
                     Ok(parsed) => parsed,
@@ -1761,6 +1779,7 @@ impl ChronicleConfig {
             http,
             http_token,
             reranker,
+            had_config_file,
         }
     }
 
@@ -1825,6 +1844,7 @@ impl ChronicleConfig {
             http: HttpSection::default(),
             http_token: None,
             reranker: RerankerSection::default(),
+            had_config_file: false,
         }
     }
 

@@ -1412,6 +1412,37 @@ fn extract_hermes_db(
         }
     }
 
+    // Also check the opening user turn of any compression root that fell outside `date_from` so
+    // continuation sessions of a sleep consolidation run are still excluded reliably.
+    let mut unseen_roots: HashSet<String> = HashSet::new();
+    for sid in msgs_by_sess.keys() {
+        if let Some(sess) = sessions.get(sid)
+            && sess.source != "subagent"
+        {
+            let root_sid = root_of(sid);
+            if !msgs_by_sess.contains_key(&root_sid) && !sleep_session_ids.contains(&root_sid) {
+                unseen_roots.insert(root_sid);
+            }
+        }
+    }
+    if !unseen_roots.is_empty()
+        && let Ok(mut root_stmt) = conn.prepare(
+            "SELECT content FROM messages WHERE session_id = ?1 AND role = 'user' AND content IS NOT NULL ORDER BY rowid ASC LIMIT 1",
+        )
+    {
+        for root_sid in unseen_roots {
+            if let Ok(content) = root_stmt.query_row(rusqlite::params![&root_sid], |r| {
+                r.get::<_, String>(0)
+            }) {
+                let text = hermes_content_text(&content);
+                let cleaned = clean_user_content(&text, 1600);
+                if is_sleep_consolidation_prompt(&text) || is_sleep_consolidation_prompt(&cleaned) {
+                    sleep_session_ids.insert(root_sid);
+                }
+            }
+        }
+    }
+
     let mut turns = Vec::new();
     for (sid, s_msgs) in msgs_by_sess {
         let Some(sess) = sessions.get(&sid) else {

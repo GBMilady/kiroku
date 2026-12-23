@@ -201,6 +201,7 @@ CREATE TABLE IF NOT EXISTS episodes (
 );
 CREATE INDEX IF NOT EXISTS idx_episodes_occurred_at ON episodes(occurred_at);
 CREATE INDEX IF NOT EXISTS idx_episodes_local_date ON episodes(local_date);
+CREATE INDEX IF NOT EXISTS idx_episodes_author_created ON episodes(author_agent, created_at);
 
 CREATE TABLE IF NOT EXISTS chapters (
     id TEXT PRIMARY KEY,
@@ -809,8 +810,6 @@ struct CachedBootIntegrity {
 struct AsyncEmbedJob {
     item_type: &'static str,
     item_id: String,
-    header: String,
-    body: String,
 }
 
 pub struct ChronicleStore {
@@ -834,9 +833,79 @@ impl ChronicleStore {
             && !self.integrity_boot_cache.is_poisoned()
     }
 
+    fn load_live_embed_payload(
+        conn: &Connection,
+        item_type: &str,
+        item_id: &str,
+    ) -> Option<(String, String, [u8; 32])> {
+        use sha2::Digest;
+        let (header, body) = match item_type {
+            "episodes" => {
+                let row = conn
+                    .query_row(
+                        "SELECT local_date, author_agent, category, title, projects_json, people_json, tags_json, narrative FROM episodes WHERE id = ?1 AND archived = 0",
+                        params![item_id],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, Option<String>>(1)?.unwrap_or_else(|| "default".to_string()),
+                                r.get::<_, Option<String>>(2)?.unwrap_or_else(|| "engineering".to_string()),
+                                r.get::<_, String>(3)?,
+                                r.get::<_, Option<String>>(4)?.unwrap_or_else(|| "[]".to_string()),
+                                r.get::<_, Option<String>>(5)?.unwrap_or_else(|| "[]".to_string()),
+                                r.get::<_, Option<String>>(6)?.unwrap_or_else(|| "[]".to_string()),
+                                r.get::<_, String>(7)?,
+                            ))
+                        },
+                    )
+                    .optional()
+                    .ok()??;
+                let projects: Vec<String> = serde_json::from_str(&row.4).unwrap_or_default();
+                let people: Vec<String> = serde_json::from_str(&row.5).unwrap_or_default();
+                let tags: Vec<String> = serde_json::from_str(&row.6).unwrap_or_default();
+                let header =
+                    episode_embed_header(&row.0, &row.1, &row.2, &row.3, &projects, &people, &tags);
+                (header, row.7)
+            }
+            "chapters" => {
+                let row = conn
+                    .query_row(
+                        "SELECT level, author_agent, start_date, end_date, title, tags_json, summary FROM chapters WHERE id = ?1 AND archived = 0",
+                        params![item_id],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, Option<String>>(1)?.unwrap_or_else(|| "default".to_string()),
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                                r.get::<_, String>(4)?,
+                                r.get::<_, Option<String>>(5)?.unwrap_or_else(|| "[]".to_string()),
+                                r.get::<_, String>(6)?,
+                            ))
+                        },
+                    )
+                    .optional()
+                    .ok()??;
+                let tags: Vec<String> = serde_json::from_str(&row.5).unwrap_or_default();
+                let header = chapter_embed_header(&row.0, &row.1, &row.2, &row.3, &row.4, &tags);
+                (header, row.6)
+            }
+            _ => return None,
+        };
+        let mut h = sha2::Sha256::new();
+        h.update(item_type.as_bytes());
+        h.update(b"\0");
+        h.update(header.as_bytes());
+        h.update(b"\0");
+        h.update(body.as_bytes());
+        Some((header, body, h.finalize().into()))
+    }
+
     /// Attach a dedicated non-blocking background worker so live daemon writes (`kiroku_record`,
-    /// `kiroku_consolidate`, `kiroku_fact_set`, `kiroku_amend`) commit SQLite + FTS5 + integrity
-    /// immediately and compute/persist ONNX/HTTP vectors off the socket request path.
+    /// `kiroku_consolidate`, `kiroku_amend`) commit SQLite + FTS5 + integrity immediately and
+    /// compute/persist ONNX/HTTP vectors off the socket request path. Re-reads live DB state
+    /// under lock before and after embedding so concurrent amends (including `private -> group`
+    /// redactions) can never commit stale pre-amend vectors.
     pub fn start_async_embed_worker(
         store: std::sync::Arc<Self>,
         shutdown: &'static std::sync::atomic::AtomicBool,
@@ -856,23 +925,37 @@ impl ChronicleStore {
         let worker_store = std::sync::Arc::clone(&store);
         std::thread::spawn(move || {
             loop {
-                match rx.recv_timeout(Duration::from_millis(250)) {
+                match rx.recv_timeout(Duration::from_millis(100)) {
                     Ok(job) => {
-                        if let Some((model, vecs)) =
-                            worker_store.embed_item_live(job.item_type, &job.header, &job.body)
+                        let before = worker_store.conn.lock().ok().and_then(|c| {
+                            Self::load_live_embed_payload(&c, job.item_type, &job.item_id)
+                        });
+                        if let Some((header, body, before_digest)) = before
+                            && let Some((model, vecs)) =
+                                worker_store.embed_item_live(job.item_type, &header, &body)
                         {
-                            let committed = if let Ok(conn) = worker_store.conn.lock()
-                                && let Ok(tx) = conn.unchecked_transaction()
-                                && Self::replace_embeddings_conn(
-                                    &tx,
+                            let committed = if let Ok(conn) = worker_store.conn.lock() {
+                                let still_current = Self::load_live_embed_payload(
+                                    &conn,
                                     job.item_type,
                                     &job.item_id,
-                                    &model,
-                                    &vecs,
                                 )
-                                .is_ok()
-                            {
-                                tx.commit().is_ok()
+                                .is_some_and(|(_, _, after_digest)| after_digest == before_digest);
+                                if still_current
+                                    && let Ok(tx) = conn.unchecked_transaction()
+                                    && Self::replace_embeddings_conn(
+                                        &tx,
+                                        job.item_type,
+                                        &job.item_id,
+                                        &model,
+                                        &vecs,
+                                    )
+                                    .is_ok()
+                                {
+                                    tx.commit().is_ok()
+                                } else {
+                                    false
+                                }
                             } else {
                                 false
                             };
@@ -895,7 +978,7 @@ impl ChronicleStore {
         });
     }
 
-    /// Wait up to `timeout` for all queued daemon async-embed jobs to finish (useful in tests).
+    /// Wait up to `timeout` for all queued daemon async-embed jobs to finish (useful in tests and graceful shutdown).
     pub fn wait_async_embeds_idle(&self, timeout: Duration) -> bool {
         let deadline = std::time::Instant::now() + timeout;
         while self
@@ -918,33 +1001,33 @@ impl ChronicleStore {
             .unwrap_or(false)
     }
 
-    fn enqueue_async_embed(
-        &self,
-        item_type: &'static str,
-        item_id: String,
-        header: String,
-        body: String,
-    ) {
+    /// Try to enqueue an async embed job by `(item_type, item_id)`. Returns `false` if no worker is
+    /// attached, the channel is full, or the worker exited so callers can fall back synchronously.
+    fn enqueue_async_embed(&self, item_type: &'static str, item_id: String) -> bool {
         if self.embedder.is_none() {
-            return;
+            return true;
         }
         if let Ok(guard) = self.async_embed_tx.lock()
             && let Some(ref tx) = *guard
         {
             self.pending_async_embeds
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if tx
-                .try_send(AsyncEmbedJob {
-                    item_type,
-                    item_id,
-                    header,
-                    body,
-                })
-                .is_err()
-            {
-                self.pending_async_embeds
-                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            if tx.try_send(AsyncEmbedJob { item_type, item_id }).is_ok() {
+                return true;
             }
+            self.pending_async_embeds
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        false
+    }
+
+    fn embed_and_store_sync(&self, item_type: &str, item_id: &str, header: &str, body: &str) {
+        if let Some((model, vecs)) = self.embed_item_live(item_type, header, body)
+            && let Ok(conn) = self.conn.lock()
+            && let Ok(tx) = conn.unchecked_transaction()
+            && Self::replace_embeddings_conn(&tx, item_type, item_id, &model, &vecs).is_ok()
+        {
+            let _ = tx.commit();
         }
     }
 
@@ -1713,6 +1796,7 @@ impl ChronicleStore {
         conn.execute_batch(
             r#"
             CREATE INDEX IF NOT EXISTS idx_episodes_author ON episodes(author_agent, occurred_at);
+            CREATE INDEX IF NOT EXISTS idx_episodes_author_created ON episodes(author_agent, created_at);
             CREATE INDEX IF NOT EXISTS idx_episodes_category ON episodes(category, occurred_at);
             CREATE INDEX IF NOT EXISTS idx_chapters_author ON chapters(author_agent, start_date);
             CREATE INDEX IF NOT EXISTS idx_facts_scope_sp ON facts(lower(scope), lower(subject), lower(predicate));
@@ -2885,8 +2969,8 @@ impl ChronicleStore {
                         .optional()?
                     && let Some(existing_ep) = tx
                         .query_row(
-                            "SELECT * FROM episodes WHERE id = ?1 AND author_agent = ?2 AND archived = 0",
-                            params![&existing_id, &ep.author_agent],
+                            "SELECT * FROM episodes WHERE id = ?1 AND author_agent = ?2 AND visibility = ?3 AND archived = 0",
+                            params![&existing_id, &ep.author_agent, &ep.visibility],
                             |r| {
                                 Self::row_to_episode(r, Some(&tx))
                                     .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
@@ -2898,11 +2982,35 @@ impl ChronicleStore {
                 }
 
                 // Short-window (120s) exact-match dedup when no explicit episode_id was given.
+                // Compares EVERY persisted field (including pinned, reconstructed, mood, thread_id,
+                // tags, people, projects, and resolved causal links) so distinct re-records with
+                // corrected metadata are never silently collapsed.
                 let dedup_cutoff = (Utc::now() - chrono::Duration::seconds(120))
                     .format("%Y-%m-%dT%H:%M:%SZ")
                     .to_string();
-                let dup_ep = if explicit_occurred {
-                    tx.query_row(
+                let mut req_cb_sorted: Vec<String> = Vec::new();
+                for t in &opts.caused_by {
+                    if let Ok(tid) = Self::resolve_any_link_id_conn(&tx, t, Some(&ep.author_agent))
+                        && !tid.is_empty()
+                    {
+                        req_cb_sorted.push(tid);
+                    }
+                }
+                req_cb_sorted.sort();
+                req_cb_sorted.dedup();
+                let mut req_lt_sorted: Vec<String> = Vec::new();
+                for t in &opts.linked_to {
+                    if let Ok(tid) = Self::resolve_any_link_id_conn(&tx, t, Some(&ep.author_agent))
+                        && !tid.is_empty()
+                    {
+                        req_lt_sorted.push(tid);
+                    }
+                }
+                req_lt_sorted.sort();
+                req_lt_sorted.dedup();
+
+                let candidates: Vec<Episode> = if explicit_occurred {
+                    let mut stmt = tx.prepare(
                         r#"
                         SELECT * FROM episodes
                         WHERE author_agent = ?1
@@ -2914,26 +3022,30 @@ impl ChronicleStore {
                           AND occurred_at = ?7
                           AND archived = 0
                           AND created_at >= ?8
-                        ORDER BY created_at DESC LIMIT 1
+                        ORDER BY created_at DESC LIMIT 8
                         "#,
-                        params![
-                            &ep.author_agent,
-                            &ep.visibility,
-                            &ep.title,
-                            &ep.narrative,
-                            &ep.category,
-                            &ep.significance,
-                            &ep.occurred_at,
-                            &dedup_cutoff,
-                        ],
-                        |r| {
-                            Self::row_to_episode(r, Some(&tx))
-                                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
-                        },
-                    )
-                    .optional()?
+                    )?;
+                    let rows = stmt
+                        .query_map(
+                            params![
+                                &ep.author_agent,
+                                &ep.visibility,
+                                &ep.title,
+                                &ep.narrative,
+                                &ep.category,
+                                &ep.significance,
+                                &ep.occurred_at,
+                                &dedup_cutoff,
+                            ],
+                            |r| {
+                                Self::row_to_episode(r, Some(&tx))
+                                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
+                            },
+                        )?
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    rows
                 } else {
-                    tx.query_row(
+                    let mut stmt = tx.prepare(
                         r#"
                         SELECT * FROM episodes
                         WHERE author_agent = ?1
@@ -2944,24 +3056,47 @@ impl ChronicleStore {
                           AND significance = ?6
                           AND archived = 0
                           AND created_at >= ?7
-                        ORDER BY created_at DESC LIMIT 1
+                        ORDER BY created_at DESC LIMIT 8
                         "#,
-                        params![
-                            &ep.author_agent,
-                            &ep.visibility,
-                            &ep.title,
-                            &ep.narrative,
-                            &ep.category,
-                            &ep.significance,
-                            &dedup_cutoff,
-                        ],
-                        |r| {
-                            Self::row_to_episode(r, Some(&tx))
-                                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
-                        },
-                    )
-                    .optional()?
+                    )?;
+                    let rows = stmt
+                        .query_map(
+                            params![
+                                &ep.author_agent,
+                                &ep.visibility,
+                                &ep.title,
+                                &ep.narrative,
+                                &ep.category,
+                                &ep.significance,
+                                &dedup_cutoff,
+                            ],
+                            |r| {
+                                Self::row_to_episode(r, Some(&tx))
+                                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
+                            },
+                        )?
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    rows
                 };
+                let dup_ep = candidates.into_iter().find(|cand| {
+                    if cand.pinned != ep.pinned
+                        || cand.reconstructed != ep.reconstructed
+                        || cand.mood != ep.mood
+                        || cand.thread_id != ep.thread_id
+                        || cand.tags != ep.tags
+                        || cand.people != ep.people
+                        || cand.projects != ep.projects
+                    {
+                        return false;
+                    }
+                    let mut cand_cb = cand.caused_by.clone();
+                    cand_cb.sort();
+                    cand_cb.dedup();
+                    let mut cand_lt = cand.linked_to.clone();
+                    cand_lt.sort();
+                    cand_lt.dedup();
+                    cand_cb == req_cb_sorted && cand_lt == req_lt_sorted
+                });
                 if let Some(existing_ep) = dup_ep {
                     if let Some(ref k) = idemp_key {
                         let _ = tx.execute(
@@ -3061,6 +3196,13 @@ impl ChronicleStore {
                 &ep.created_at,
             )?;
             if let Some(ref k) = idemp_key {
+                let prune_before = (Utc::now() - chrono::Duration::days(7))
+                    .format("%Y-%m-%dT%H:%M:%SZ")
+                    .to_string();
+                let _ = tx.execute(
+                    "DELETE FROM record_idempotency WHERE created_at < ?1",
+                    params![&prune_before],
+                );
                 tx.execute(
                     "INSERT OR REPLACE INTO record_idempotency(author_agent, idempotency_key, episode_id, created_at) VALUES (?1, ?2, ?3, ?4)",
                     params![&ep.author_agent, k, &ep.id, &ep.created_at],
@@ -3074,8 +3216,11 @@ impl ChronicleStore {
                 crate::integrity::AnchorReset::None,
             );
         }
-        if async_embed && let Some(header) = embed_header {
-            self.enqueue_async_embed("episodes", ep.id.clone(), header, ep.narrative.clone());
+        if async_embed
+            && let Some(header) = embed_header
+            && !self.enqueue_async_embed("episodes", ep.id.clone())
+        {
+            self.embed_and_store_sync("episodes", &ep.id, &header, &ep.narrative);
         }
         self.invalidate_vec_cache("episodes");
         self.write_episode_markdown(&ep)?;
@@ -3436,8 +3581,11 @@ impl ChronicleStore {
                 crate::integrity::AnchorReset::None,
             );
         }
-        if async_embed && let Some(header) = embed_header {
-            self.enqueue_async_embed("chapters", ch.id.clone(), header, ch.summary.clone());
+        if async_embed
+            && let Some(header) = embed_header
+            && !self.enqueue_async_embed("chapters", ch.id.clone())
+        {
+            self.embed_and_store_sync("chapters", &ch.id, &header, &ch.summary);
         }
         self.invalidate_vec_cache("chapters");
         self.write_chapter_markdown(&ch)?;
@@ -3569,7 +3717,9 @@ impl ChronicleStore {
             notes: notes.trim().to_string(),
         };
 
-        let async_embed = embed && self.has_async_embed_worker();
+        // Keep fact_set embeddings synchronous even on the shared daemon: facts are short single-
+        // sentence records (~10-25ms to embed locally) and `possible_duplicates` vector collision
+        // hints require `embed_vec` synchronously inside the write transaction.
         let embed_parts = if embed {
             Some(fact_embed_parts(
                 &fact.scope,
@@ -3581,10 +3731,7 @@ impl ChronicleStore {
         } else {
             None
         };
-        let embed_vec = if embed
-            && !async_embed
-            && let Some((ref header, ref body)) = embed_parts
-        {
+        let embed_vec = if embed && let Some((ref header, ref body)) = embed_parts {
             self.embed_item_live("facts", header, body)
         } else {
             None
@@ -3865,9 +4012,6 @@ impl ChronicleStore {
             (sup_ids, active, sibling_preds, dup_hints)
         };
 
-        if async_embed && let Some((header, body)) = embed_parts {
-            self.enqueue_async_embed("facts", fact.id.clone(), header, body);
-        }
         self.invalidate_vec_cache("facts");
         self.write_facts_markdown(&all_active_for_md)?;
         let mut out = json!({
@@ -8371,12 +8515,9 @@ impl ChronicleStore {
                         params![ep.id],
                     )?;
                     drop(conn);
-                    self.enqueue_async_embed(
-                        "episodes",
-                        ep.id.clone(),
-                        header,
-                        ep.narrative.clone(),
-                    );
+                    if !self.enqueue_async_embed("episodes", ep.id.clone()) {
+                        self.embed_and_store_sync("episodes", &ep.id, &header, &ep.narrative);
+                    }
                 } else if let Some((model, vecs)) =
                     self.embed_item_live("episodes", &header, &ep.narrative)
                 {
@@ -8532,7 +8673,9 @@ impl ChronicleStore {
                     params![ch.id],
                 )?;
                 drop(conn);
-                self.enqueue_async_embed("chapters", ch.id.clone(), header, ch.summary.clone());
+                if !self.enqueue_async_embed("chapters", ch.id.clone()) {
+                    self.embed_and_store_sync("chapters", &ch.id, &header, &ch.summary);
+                }
             } else if let Some((model, vecs)) =
                 self.embed_item_live("chapters", &header, &ch.summary)
             {
@@ -8831,7 +8974,7 @@ impl ChronicleStore {
             SELECT COUNT(*) FROM episodes e
             WHERE e.author_agent = ?1
               AND e.archived = 0
-              AND e.visibility = 'group'
+              AND lower(trim(e.visibility)) = 'group'
               AND NOT EXISTS (SELECT 1 FROM chapter_episodes ce WHERE ce.episode_id = e.id)
             "#,
             params![agent_id],
@@ -9022,7 +9165,7 @@ impl ChronicleStore {
             FROM episodes e
             WHERE e.author_agent = ?1
               AND e.archived = 0
-              AND e.visibility = 'group'
+              AND lower(trim(e.visibility)) = 'group'
               AND NOT EXISTS (SELECT 1 FROM chapter_episodes ce WHERE ce.episode_id = e.id)
             "#,
             params![agent_id],
@@ -9034,7 +9177,7 @@ impl ChronicleStore {
             FROM episodes e
             WHERE e.author_agent = ?1
               AND e.archived = 0
-              AND e.visibility = 'group'
+              AND lower(trim(e.visibility)) = 'group'
               AND NOT EXISTS (SELECT 1 FROM chapter_episodes ce WHERE ce.episode_id = e.id)
             ORDER BY e.occurred_at ASC, e.id ASC
             LIMIT 25
