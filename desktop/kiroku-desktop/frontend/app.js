@@ -1331,6 +1331,7 @@
     bootSplash.dataReady = true;
     bootSplash.startedAt = performance.now();
     bootSplash.exitingAt = 0;
+    ensureAnimLoop();
     bootSplash.drawnStatic = false;
     const bar = $('boot-bar');
     if (bar) bar.style.width = '0%';
@@ -1743,7 +1744,69 @@
 
   let lastFrame = 0;
   let lastHeroFrame = -Infinity;
+  let lastWallTick = Date.now();
+  let animRafId = 0;
+  let windowFocused = typeof document.hasFocus === 'function' ? document.hasFocus() : true;
+
+  function shouldRunAnimLoop() {
+    if (document.hidden) return false;
+    if (bootSplash.active) return true;
+    return windowFocused;
+  }
+
+  function ensureAnimLoop() {
+    if (!animRafId && shouldRunAnimLoop()) {
+      lastFrame = 0;
+      animRafId = requestAnimationFrame(tickAnimations);
+    }
+  }
+
+  // Re-attach WebKit/WebView2/WebKitGTK GPU canvas & CALayer backing stores after sleep/wake
+  // or heavy system GPU load eviction (prevents blank dark window with orphaned CSS laser layer).
+  function recoverCompositorSurfaces() {
+    if (document.hidden) return;
+    document.body.style.transform = 'translateZ(0)';
+    requestAnimationFrame(() => {
+      document.body.style.transform = '';
+      ['hero-wave', 'causal-3d'].forEach((id) => {
+        const c = $(id);
+        if (c && c.width > 0 && c.height > 0) {
+          c.width = c.width;
+        }
+      });
+      lastHeroFrame = -Infinity;
+      drawHero3DTerrain();
+      if (state.view === 'graph' && (state.graph3dMode || state.graphAllMode)) {
+        draw3DConstellation(0);
+      }
+      if (bootSplash.active) {
+        bootSplash.drawnStatic = false;
+        drawBootSplash3D(performance.now());
+      }
+    });
+  }
+
+  function setWindowActiveState(active, { recover = false } = {}) {
+    windowFocused = Boolean(active);
+    document.body.classList.toggle('window-inactive', !windowFocused || document.hidden);
+    if (shouldRunAnimLoop()) {
+      if (recover) recoverCompositorSurfaces();
+      ensureAnimLoop();
+    } else if (animRafId) {
+      cancelAnimationFrame(animRafId);
+      animRafId = 0;
+    }
+  }
+
   function tickAnimations(now) {
+    animRafId = 0;
+    const wallNow = Date.now();
+    const wallGap = wallNow - lastWallTick;
+    lastWallTick = wallNow;
+    if (wallGap > 15000 && !document.hidden) {
+      recoverCompositorSurfaces();
+    }
+    if (!shouldRunAnimLoop()) return;
     // Real elapsed time, so motion runs at the same speed on 60 Hz and 120 Hz displays
     const dt = lastFrame ? Math.min(0.05, (now - lastFrame) / 1000) : 0;
     lastFrame = now;
@@ -1755,7 +1818,7 @@
     if (!bootSplash.active && setupOpen() && state.setup.step === 'choose') {
       drawSetupChoiceCanvases();
     }
-    // Ambient hero canvas at 30fps (paused while splash is opaque to keep startup 60fps silky!)
+    // Ambient hero canvas at 30fps (paused while splash is opaque or window is unfocused!)
     if ((!bootSplash.active || bootSplash.exiting) && now - lastHeroFrame >= 32) {
       lastHeroFrame = now;
       drawHero3DTerrain();
@@ -1763,7 +1826,7 @@
     if (!bootSplash.active && state.view === 'graph' && (state.graph3dMode || state.graphAllMode)) {
       draw3DConstellation(motion);
     }
-    requestAnimationFrame(tickAnimations);
+    animRafId = requestAnimationFrame(tickAnimations);
   }
 
   // ---- VIEW SWITCHER WITH LASER SCAN-WIPE ----
@@ -10680,6 +10743,14 @@
     }
   });
 
+  window.addEventListener('focus', () => setWindowActiveState(true, { recover: true }));
+  window.addEventListener('blur', () => setWindowActiveState(false));
+  document.addEventListener('visibilitychange', () => {
+    setWindowActiveState(!document.hidden && (typeof document.hasFocus === 'function' ? document.hasFocus() : true), {
+      recover: !document.hidden,
+    });
+  });
+
   window.addEventListener('resize', () => {
     closeActiveDropdown();
     if (bootSplash.active) {
@@ -10720,6 +10791,10 @@
       if (payload === 'restart_daemon') runDaemonControl('restart');
       else if (payload === 'verify_chain') { switchView('ops'); runChainVerify({ skipRaw: true }); }
       else if (payload === 'run_backup') runBackupNow();
+    }).catch(() => {});
+
+    tauriEv.listen('kiroku-window-focus', ({ payload }) => {
+      setWindowActiveState(Boolean(payload), { recover: Boolean(payload) });
     }).catch(() => {});
 
     tauriEv.listen('kiroku-os-theme-changed', ({ payload }) => {
@@ -10789,7 +10864,7 @@
     await Promise.race([fontsReady, new Promise((resolve) => setTimeout(resolve, 120))]);
 
     drawBootSplash3D(performance.now());
-    requestAnimationFrame(tickAnimations);
+    ensureAnimLoop();
 
     await Promise.race([
       new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),

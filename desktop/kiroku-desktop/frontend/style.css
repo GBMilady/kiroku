@@ -3067,6 +3067,15 @@ mark.hl { background: rgb(var(--cyan-rgb) / 0.2); color: var(--white); font-weig
   .scan-laser { display: none; }
 }
 
+/* Pause ambient GPU keyframe layers when window is unfocused/hidden so idle GPU burn stays zero */
+body.window-inactive .scan-laser,
+body.window-inactive .pulse-dot,
+body.window-inactive .idx-dot,
+body.window-inactive .search-idx-fill::after,
+body.window-inactive .spot-idx-fill::after {
+  animation-play-state: paused !important;
+}
+
 ::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-track { background: var(--bg); }
 ::-webkit-scrollbar-thumb { background: var(--border-bright); }

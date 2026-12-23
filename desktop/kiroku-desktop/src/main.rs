@@ -1438,15 +1438,33 @@ fn main() {
             badge: Mutex::new(initial_badge.clone()),
         })
         .on_window_event(|window, event| match event {
-            tauri::WindowEvent::ThemeChanged(_) | tauri::WindowEvent::Focused(true) => {
-                let app = window.app_handle();
-                if let Some(state) = app.try_state::<AppState>() {
-                    let prefs = state.prefs.lock().map(|g| g.clone()).unwrap_or_default();
-                    let badge = state.badge.lock().map(|g| g.clone()).unwrap_or_default();
-                    if prefs.tray_mode == "system" {
-                        apply_tray_and_dock_visuals(app, &prefs, &badge);
-                    }
-                    if matches!(event, tauri::WindowEvent::ThemeChanged(_)) {
+            tauri::WindowEvent::Focused(focused) => {
+                let app = window.app_handle().clone();
+                let is_focused = *focused;
+                let _ = app.emit("kiroku-window-focus", is_focused);
+                if is_focused {
+                    // Probe OS appearance off the main UI thread so focusing under heavy load never stalls.
+                    std::thread::spawn(move || {
+                        if let Some(state) = app.try_state::<AppState>() {
+                            let prefs = state.prefs.lock().map(|g| g.clone()).unwrap_or_default();
+                            if prefs.tray_mode == "system" {
+                                let badge =
+                                    state.badge.lock().map(|g| g.clone()).unwrap_or_default();
+                                apply_tray_and_dock_visuals(&app, &prefs, &badge);
+                            }
+                        }
+                    });
+                }
+            }
+            tauri::WindowEvent::ThemeChanged(_) => {
+                let app = window.app_handle().clone();
+                std::thread::spawn(move || {
+                    if let Some(state) = app.try_state::<AppState>() {
+                        let prefs = state.prefs.lock().map(|g| g.clone()).unwrap_or_default();
+                        let badge = state.badge.lock().map(|g| g.clone()).unwrap_or_default();
+                        if prefs.tray_mode == "system" {
+                            apply_tray_and_dock_visuals(&app, &prefs, &badge);
+                        }
                         let snap = appearance_snapshot(&prefs);
                         let _ = app.emit(
                             "kiroku-os-theme-changed",
@@ -1456,7 +1474,7 @@ fn main() {
                             },
                         );
                     }
-                }
+                });
             }
             _ => {}
         })
@@ -1508,6 +1526,8 @@ fn main() {
             )?;
             let item_backup =
                 MenuItem::with_id(app, "run_backup", "Run Backup Now", true, None::<&str>)?;
+            let item_reload =
+                MenuItem::with_id(app, "reload_window", "Reload Window", true, None::<&str>)?;
             let sep2 = PredefinedMenuItem::separator(app)?;
             let item_quit =
                 MenuItem::with_id(app, "quit", "Quit Kiroku Chronicle", true, None::<&str>)?;
@@ -1520,6 +1540,7 @@ fn main() {
                     &item_restart,
                     &item_verify,
                     &item_backup,
+                    &item_reload,
                     &sep2,
                     &item_quit,
                 ],
@@ -1548,6 +1569,14 @@ fn main() {
                             let _ = w.set_focus();
                         }
                         let _ = app.emit("kiroku-tray-action", event.id.as_ref());
+                    }
+                    "reload_window" => {
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.unminimize();
+                            let _ = w.show();
+                            let _ = w.set_focus();
+                            let _ = w.reload();
+                        }
                     }
                     "quit" => {
                         live_stop_for_tray.store(true, Ordering::SeqCst);
