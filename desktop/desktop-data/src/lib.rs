@@ -224,6 +224,10 @@ pub struct IntegrityHeadRow {
     pub head_hash: String,
     pub algo: String,
     pub updated_at: String,
+    #[serde(default)]
+    pub pending_sessions: i64,
+    #[serde(default)]
+    pub unconsolidated_episodes: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -816,6 +820,8 @@ pub struct OpsSnapshot {
     pub daemon_pid: Option<String>,
     pub pending_sessions_hint: i64,
     pub unconsolidated_episodes_hint: i64,
+    #[serde(default)]
+    pub db_path_display: String,
     pub rss_mb: f64,
     pub activity_30d: Vec<ActivityDay>,
 }
@@ -2195,6 +2201,7 @@ impl DesktopStore {
 
     pub fn ops_snapshot(&self) -> Result<OpsSnapshot> {
         let conn = self.conn()?;
+        let pending_by_agent = compute_pending_by_agent(&conn);
         let mut stmt = conn.prepare(
             "SELECT scope, head_seq, head_hash, algo, updated_at
              FROM integrity_heads
@@ -2202,12 +2209,22 @@ impl DesktopStore {
         )?;
         let integrity_heads: Vec<IntegrityHeadRow> = stmt
             .query_map([], |r| {
+                let scope: String = r.get(0)?;
+                let key = scope.trim().to_ascii_lowercase();
+                let is_sys = matches!(key.as_str(), "raw_index" | "group" | "user");
+                let (pending_sessions, unconsolidated_episodes) = if is_sys {
+                    (0, 0)
+                } else {
+                    pending_by_agent.get(&key).copied().unwrap_or((0, 0))
+                };
                 Ok(IntegrityHeadRow {
-                    scope: r.get(0)?,
+                    scope,
                     head_seq: r.get(1)?,
                     head_hash: r.get(2)?,
                     algo: r.get(3)?,
                     updated_at: r.get(4)?,
+                    pending_sessions,
+                    unconsolidated_episodes,
                 })
             })?
             .flatten()
@@ -2418,6 +2435,7 @@ impl DesktopStore {
             daemon_pid,
             pending_sessions_hint,
             unconsolidated_episodes_hint,
+            db_path_display: format_config_path_display(&self.path),
             rss_mb: current_rss_mb(),
             activity_30d,
         })
@@ -7904,6 +7922,41 @@ fn probe_daemon_live(data_dir: &Path) -> (bool, Option<String>) {
         let alive = pid_from_file.is_some() && data_dir.join(".daemon.lock").exists();
         (alive, if alive { pid_from_file } else { None })
     }
+}
+
+fn compute_pending_by_agent(conn: &Connection) -> HashMap<String, (i64, i64)> {
+    let mut map: HashMap<String, (i64, i64)> = HashMap::new();
+    if has_table(conn, "consolidation_state")
+        && let Ok(mut stmt) = conn.prepare(
+            "SELECT lower(r.author_agent), count(DISTINCT r.conversation_id)
+             FROM raw_index r
+             LEFT JOIN consolidation_state c ON lower(c.agent_id) = lower(r.author_agent)
+             WHERE r.author_agent != ''
+               AND r.occurred_at > COALESCE(c.last_reviewed_at, '')
+             GROUP BY lower(r.author_agent)",
+        )
+        && let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+    {
+        for (agent, cnt) in rows.flatten() {
+            map.entry(agent).or_insert((0, 0)).0 = cnt;
+        }
+    }
+    if has_table(conn, "chapter_episodes")
+        && let Ok(mut stmt) = conn.prepare(
+            "SELECT lower(e.author_agent), count(*)
+             FROM episodes e
+             WHERE e.archived = 0
+               AND e.author_agent != ''
+               AND NOT EXISTS (SELECT 1 FROM chapter_episodes ce WHERE ce.episode_id = e.id)
+             GROUP BY lower(e.author_agent)",
+        )
+        && let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+    {
+        for (agent, cnt) in rows.flatten() {
+            map.entry(agent).or_insert((0, 0)).1 = cnt;
+        }
+    }
+    map
 }
 
 fn compute_pending_counts(conn: &Connection) -> (i64, i64) {

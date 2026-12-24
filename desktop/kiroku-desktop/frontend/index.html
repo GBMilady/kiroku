@@ -344,26 +344,58 @@
         <div class="split-2col">
           <div class="pane pane-left">
             <div class="pane-head">
-              <span class="pane-title">KIROKU-CHAIN-V2 CRYPTOGRAPHIC SEAL HEADS</span>
+              <span class="pane-title">CRYPTOGRAPHIC SEAL CHAIN</span>
               <div class="reader-actions">
-                <span class="mono-bright" id="ops-schema">SCHEMA v--</span>
-                <button class="mini-btn" id="btn-verify-chain" type="button">VERIFY CHAIN</button>
+                <span class="mono-dim" id="ops-chain-meta">SCHEMA v-- · SHA-256</span>
+                <button class="mini-btn" id="btn-verify-chain" type="button">RE-VERIFY</button>
               </div>
             </div>
-            <div class="ops-table" id="integrity-table"></div>
+            <div class="chain-status-strip" id="chain-status-strip">
+              <span class="chain-dot" id="chain-status-dot" aria-hidden="true"></span>
+              <span class="chain-status-text" id="chain-status-text">Checking cryptographic chain…</span>
+              <button class="mini-btn danger hidden" id="btn-chain-inspect" type="button">INSPECT DIFF</button>
+            </div>
+            <div class="ops-ledger" id="integrity-table"></div>
 
-            <div class="pane-head">
-              <span class="pane-title">DAEMON &amp; REFLECTION TELEMETRY</span>
-              <div class="reader-actions">
-                <button class="mini-btn" id="btn-ops-daemon-start" type="button">START</button>
-                <button class="mini-btn" id="btn-ops-daemon-restart" type="button">RESTART</button>
-                <button class="mini-btn" id="btn-ops-daemon-stop" type="button">STOP</button>
-                <button class="mini-btn" id="btn-ops-doctor" type="button">DOCTOR</button>
-                <button class="mini-btn" id="btn-ops-update" type="button">CHECK UPDATE</button>
-                <button class="mini-btn" id="btn-ops-backup" type="button">RUN BACKUP</button>
+            <div class="ops-runtime-panel" id="ops-runtime-panel">
+              <div class="ops-daemon-row">
+                <div class="ops-daemon-state">
+                  <span class="pulse-dot" id="ops-daemon-dot" aria-hidden="true"></span>
+                  <span class="ops-daemon-title" id="ops-daemon-title">DAEMON ONLINE</span>
+                  <span class="ops-daemon-meta" id="ops-daemon-meta">PID --</span>
+                </div>
+                <div class="reader-actions">
+                  <button class="mini-btn accent" id="btn-ops-daemon-start" type="button">START</button>
+                  <button class="mini-btn" id="btn-ops-daemon-restart" type="button">RESTART</button>
+                  <button class="mini-btn danger" id="btn-ops-daemon-stop" type="button">STOP</button>
+                </div>
+              </div>
+
+              <div class="ops-metrics-grid">
+                <div class="ops-metric-card">
+                  <span class="ops-metric-k">REFLECTION BACKLOG</span>
+                  <span class="ops-metric-v" id="ops-backlog-summary">--</span>
+                </div>
+                <button class="ops-metric-card ops-db-card" id="btn-ops-db-path" type="button" disabled>
+                  <span class="cfg-path-head">
+                    <span class="ops-metric-k" id="ops-db-k">DATABASE PATH</span>
+                    <span class="cfg-path-copy" id="ops-db-copy">
+                      <svg class="cfg-copy-ico" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="square" aria-hidden="true"><rect x="4" y="4" width="6.5" height="6.5"/><path d="M8 4V2H2v6h2"/></svg>
+                      <span id="ops-db-copy-lbl">COPY</span>
+                    </span>
+                  </span>
+                  <span class="cfg-path-text" id="ops-db-label">—</span>
+                </button>
+              </div>
+
+              <div class="ops-maint-bar">
+                <span class="ops-metric-k">MAINTENANCE</span>
+                <div class="reader-actions">
+                  <button class="mini-btn" id="btn-ops-doctor" type="button">RUN DOCTOR</button>
+                  <button class="mini-btn" id="btn-ops-backup" type="button">RUN BACKUP</button>
+                </div>
               </div>
             </div>
-            <div class="telemetry-box" id="telemetry-box"></div>
           </div>
 
           <div class="pane pane-right">

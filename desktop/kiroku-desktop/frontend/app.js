@@ -1921,12 +1921,8 @@
     animateCounter($('kpi-links'), ov.causal_links);
     animateCounter($('kpi-core'), ov.core_sections);
 
-    // Desktop reads the stored head; it does not verify the chain, so it must not claim to
-    const sealed = ov.chain_scopes > 0;
-    const badge = $('chain-badge');
-    badge.textContent = sealed ? `SEALED · ${ov.latest_chain_algo.toUpperCase()}` : 'UNSEALED';
-    badge.classList.toggle('muted', !sealed);
-    badge.title = 'Latest stored seal head. Run `kiroku verify` to check the chain.';
+    // Reflect real verification status when auto-verify has completed; otherwise show stored seal state.
+    syncHeroChainBadge();
     $('db-meta').textContent = `SQLITE · ${ov.db_size_mb} MB`;
     $('chain-head').textContent = sealed ? `#${ov.latest_chain_head}` : '—';
     $('scopes-meta').textContent = `${ov.chain_scopes} ${ov.chain_scopes === 1 ? 'scope' : 'scopes'}`;
@@ -1970,6 +1966,7 @@
       if (state.view === 'settings') { renderSettingsPanel(); renderSettingsDiff(); }
       await Promise.all(jobs);
       syncSystemBadge();
+      maybeAutoVerifyChain();
     } catch (err) {
       if (state.overview) {
         reportFault('REFRESH FAILED')(err);
@@ -3284,60 +3281,278 @@
   }
 
   // ---- OPS & VISUAL MCP WIZARD ----
+  const SYSTEM_SCOPES = {
+    raw_index: { label: 'RAW TRANSCRIPTS', tag: 'SYS', desc: 'Tamper-evident chain over raw_index turns (scope: raw_index)' },
+    group:     { label: 'SHARED GROUP CORE', tag: 'SYS', desc: 'Tamper-evident chain over group core & shared facts (scope: group)' },
+    user:      { label: 'USER PROFILE', tag: 'SYS', desc: 'Tamper-evident chain over user profile & user facts (scope: user)' },
+  };
+
+  function syncHeroChainBadge() {
+    const ov = state.overview;
+    const badge = $('chain-badge');
+    if (!ov || !badge) return;
+    const sealed = ov.chain_scopes > 0;
+    const algo = (ov.latest_chain_algo || 'sha256').toUpperCase();
+    badge.classList.remove('muted', 'fault');
+    if (!sealed) {
+      badge.textContent = 'UNSEALED';
+      badge.classList.add('muted');
+      badge.title = 'No cryptographic seal heads recorded yet.';
+      return;
+    }
+    if (state.verifyResult) {
+      if (state.verifyResult.ok) {
+        badge.textContent = `VERIFIED · ${algo}`;
+        badge.title = `Auto-verified intact across ${state.verifyResult.scopes_verified} scopes (${fmtStamp(state.verifyResult.checked_at, 'full')})`;
+      } else {
+        badge.textContent = `TAMPER ALERT (${state.verifyResult.anomaly_count})`;
+        badge.classList.add('fault');
+        badge.title = 'Cryptographic integrity anomaly detected! Open 05 OPS & MCP to inspect.';
+      }
+      return;
+    }
+    badge.textContent = `SEALED · ${algo}`;
+    badge.title = 'Stored seal head — automatic integrity check queued.';
+  }
+
+  let lastAutoVerifyKey = '';
+  function maybeAutoVerifyChain() {
+    const ov = state.overview;
+    if (!ov || ov.chain_scopes <= 0 || state.verifyingChain) return;
+    const key = `${ov.chain_scopes}:${ov.latest_chain_head || ''}`;
+    if (key === lastAutoVerifyKey && state.verifyResult) return;
+    lastAutoVerifyKey = key;
+    runChainVerify({ skipRaw: true, silent: true });
+  }
+
+  function shortHash(hex) {
+    const s = String(hex || '');
+    if (s.length <= 14) return s || '—';
+    return `${s.slice(0, 8)}…${s.slice(-4)}`;
+  }
+
+  function renderBreakablePath(elTarget, display) {
+    clear(elTarget);
+    String(display || '—').split(/([\\/])/).forEach((part) => {
+      if (!part) return;
+      elTarget.appendChild(document.createTextNode(part));
+      if (part === '/' || part === '\\') elTarget.appendChild(document.createElement('wbr'));
+    });
+  }
+
+  function formatAlgoName(a) {
+    const low = String(a || 'sha256').toLowerCase();
+    if (low === 'sha256') return 'SHA-256';
+    if (low === 'hmac-sha256' || low === 'hmac_sha256') return 'HMAC-SHA256';
+    return low.toUpperCase();
+  }
+
   function renderOps() {
     const ops = state.ops;
     if (!ops) return;
-    $('ops-schema').textContent = `SCHEMA v${ops.schema_version}`;
+    const heads = ops.integrity_heads || [];
+    const algos = [...new Set(heads.map((h) => formatAlgoName(h.algo)))];
+    const primaryAlgo = algos.length === 1 ? algos[0] : algos.length > 1 ? 'MIXED ALGO' : 'SHA-256';
+    const metaEl = $('ops-chain-meta');
+    if (metaEl) metaEl.textContent = `SCHEMA v${ops.schema_version} · ${primaryAlgo}`;
 
-    const tbl = $('integrity-table');
-    clear(tbl);
-    if (!ops.integrity_heads.length) tbl.appendChild(el('div', 'empty-state', 'No seal heads yet. The chain starts with the first sealed write.'));
-    ops.integrity_heads.forEach((h) => {
-      const row = el('div', 'seal-row');
-      const scCell = el('span', 'seal-scope-cell');
-      scCell.appendChild(makeAgentAvatar(h.scope, { size: 18 }));
-      const sc = el('span', 'mono-strong', h.scope.toUpperCase());
-      sc.style.color = colorFor(h.scope);
-      scCell.appendChild(sc);
-      const hashEl = el('span', 'seal-hash', h.head_hash);
-      hashEl.title = h.head_hash;
-      row.append(
-        scCell,
-        el('span', 'mono-dim', `#${h.head_seq}`),
-        hashEl,
-        el('span', 'link-pill', h.algo.toUpperCase()),
-        stampEl(h.updated_at, 'full', 'mono-dim seal-time')
-      );
-      tbl.appendChild(row);
-    });
-
-    const box = $('telemetry-box');
-    clear(box);
-    const verifyLine = state.verifyResult
-      ? (state.verifyResult.ok
-        ? `VERIFIED ✓ (${state.verifyResult.scopes_verified} scopes · 0 anomalies)`
-        : `TAMPER ALERT (${state.verifyResult.anomaly_count} anomal${state.verifyResult.anomaly_count === 1 ? 'y' : 'ies'})`)
-      : 'Not verified this session (click VERIFY CHAIN)';
-    [
-      ['INTEGRITY', verifyLine],
-      ['DAEMON IPC', ops.daemon_socket_present ? 'connected (daemon/version ok)' : 'offline'],
-      ['REFLECTION', `${ops.pending_sessions_hint} settled sessions · ${ops.unconsolidated_episodes_hint} unconsolidated episodes`],
-      ['COLD LOAD', state.bootElapsedMs ? `${state.bootElapsedMs} ms` : '—'],
-      ['DATABASE', state.overview ? state.overview.db_path : '—'],
-    ].forEach(([k, v]) => box.append(el('span', 'meta-k', k), appendBreakable(el('span'), v)));
-    if (state.verifyResult && !state.verifyResult.ok && state.verifyResult.anomalies.length) {
-      const warn = el('div', 'verify-anomalies');
-      state.verifyResult.anomalies.forEach((a) => warn.appendChild(el('div', 'mono-dim', a)));
-      box.append(el('span', 'meta-k', 'ANOMALIES'), warn);
+    // Inline Chain Integrity Status Strip
+    const strip = $('chain-status-strip');
+    const stripTxt = $('chain-status-text');
+    const inspectBtn = $('btn-chain-inspect');
+    if (strip && stripTxt) {
+      strip.classList.remove('ok', 'fault', 'busy');
+      if (state.verifyingChain) {
+        strip.classList.add('busy');
+        stripTxt.textContent = `Verifying ${heads.length} cryptographic seal scope${heads.length === 1 ? '' : 's'}…`;
+        if (inspectBtn) inspectBtn.classList.add('hidden');
+      } else if (state.verifyResult) {
+        if (state.verifyResult.ok) {
+          strip.classList.add('ok');
+          const checkedStr = state.verifyResult.checked_at ? ` · ${fmtStamp(state.verifyResult.checked_at, 'short')}` : '';
+          stripTxt.textContent = `CHAIN VERIFIED · ${state.verifyResult.scopes_verified} SCOPES INTACT · 0 ANOMALIES${checkedStr}`;
+          if (inspectBtn) inspectBtn.classList.add('hidden');
+        } else {
+          strip.classList.add('fault');
+          stripTxt.textContent = `TAMPER ALERT · ${state.verifyResult.anomaly_count} ANOMAL${state.verifyResult.anomaly_count === 1 ? 'Y' : 'IES'} DETECTED`;
+          if (inspectBtn) inspectBtn.classList.remove('hidden');
+        }
+      } else {
+        stripTxt.textContent = heads.length ? `Auto-verification queued · ${heads.length} scopes` : 'No sealed scopes recorded yet';
+        if (inspectBtn) inspectBtn.classList.add('hidden');
+      }
     }
 
+    // Hairline Tabular Ledger split into Agent Lineages vs System Stores
+    const tbl = $('integrity-table');
+    clear(tbl);
+    if (!heads.length) {
+      tbl.appendChild(el('div', 'empty-state', 'No seal heads yet. The chain starts with the first sealed write.'));
+    } else {
+      const colHdr = el('div', 'ledger-cols');
+      colHdr.append(
+        el('span', null, 'SCOPE'),
+        el('span', 'col-r', 'SEQ'),
+        el('span', null, 'HEAD HASH'),
+        el('span', 'col-r', 'BACKLOG'),
+        el('span', 'col-r', 'LAST SEALED'),
+        el('span', null, '')
+      );
+      tbl.appendChild(colHdr);
+
+      const agentHeads = [];
+      const sysHeads = [];
+      heads.forEach((h) => {
+        const key = (h.scope || '').toLowerCase();
+        if (SYSTEM_SCOPES[key]) sysHeads.push(h);
+        else agentHeads.push(h);
+      });
+
+      const anomalyText = (state.verifyResult && !state.verifyResult.ok)
+        ? (state.verifyResult.anomalies || []).join('\n').toLowerCase()
+        : '';
+
+      const appendRow = (h, isSys) => {
+        const key = (h.scope || '').toLowerCase();
+        const sysMeta = SYSTEM_SCOPES[key];
+        const hasFault = Boolean(anomalyText && anomalyText.includes(key));
+        const row = el('div', `seal-row${isSys ? ' is-sys' : ''}${hasFault ? ' is-fault' : ''}`);
+
+        const scCell = el('span', 'seal-scope-cell');
+        if (isSys) {
+          scCell.appendChild(makeAgentAvatar(h.scope, { size: 17 }));
+          const nameEl = el('span', 'seal-scope-name', sysMeta.label);
+          nameEl.style.color = 'var(--text)';
+          nameEl.title = sysMeta.desc;
+          scCell.append(nameEl, el('span', 'seal-sys-tag', sysMeta.tag));
+        } else {
+          scCell.appendChild(makeAgentAvatar(h.scope, { size: 18 }));
+          const nameEl = el('span', 'seal-scope-name', h.scope.toUpperCase());
+          nameEl.style.color = colorFor(h.scope);
+          scCell.appendChild(nameEl);
+        }
+
+        const seqEl = el('span', 'seal-seq col-r', `#${h.head_seq}`);
+
+        const hashWrap = el('span', null);
+        hashWrap.style.display = 'inline-flex';
+        hashWrap.style.alignItems = 'center';
+        hashWrap.style.minWidth = '0';
+        const hashBtn = el('button', 'seal-hash-btn', shortHash(h.head_hash));
+        hashBtn.type = 'button';
+        hashBtn.title = `${h.head_hash}\nClick to copy full ${formatAlgoName(h.algo)} hash`;
+        hashBtn.addEventListener('click', () => {
+          copyText(h.head_hash, `${h.scope.toUpperCase()} SEAL HASH`);
+          hashBtn.textContent = 'COPIED ✓';
+          hashBtn.classList.add('copied');
+          setTimeout(() => {
+            hashBtn.textContent = shortHash(h.head_hash);
+            hashBtn.classList.remove('copied');
+          }, 1100);
+        });
+        hashWrap.appendChild(hashBtn);
+        if (algos.length > 1) {
+          hashWrap.appendChild(el('span', 'seal-algo-div', formatAlgoName(h.algo)));
+        }
+
+        const backlogEl = el('span', 'seal-backlog col-r');
+        if (isSys) {
+          backlogEl.textContent = '—';
+        } else {
+          const ps = Number(h.pending_sessions || 0);
+          const ue = Number(h.unconsolidated_episodes || 0);
+          if (ps > 0 || ue > 0) {
+            backlogEl.classList.add('has-pending');
+            const bits = [];
+            if (ps > 0) bits.push(`${ps}s`);
+            if (ue > 0) bits.push(`${ue}ep`);
+            backlogEl.textContent = bits.join(' · ');
+            backlogEl.title = `${ps} settled session${ps === 1 ? '' : 's'} unreviewed · ${ue} unconsolidated episode${ue === 1 ? '' : 's'}`;
+          } else {
+            backlogEl.classList.add('is-clear');
+            backlogEl.textContent = 'CLEAR';
+            backlogEl.title = 'No reflection or consolidation backlog';
+          }
+        }
+
+        const timeEl = stampEl(h.updated_at, 'short', 'seal-time col-r');
+        const dot = el('span', 'seal-state-dot');
+        if (state.verifyingChain) {
+          dot.classList.add('busy');
+          dot.title = 'Verifying…';
+        } else if (state.verifyResult) {
+          if (hasFault || (!state.verifyResult.ok && !anomalyText)) {
+            dot.classList.add('fault');
+            dot.title = 'Integrity anomaly flagged';
+          } else {
+            dot.classList.add('ok');
+            dot.title = 'Verified intact';
+          }
+        } else {
+          dot.title = 'Pending verification';
+        }
+
+        row.append(scCell, seqEl, hashWrap, backlogEl, timeEl, dot);
+        tbl.appendChild(row);
+      };
+
+      if (agentHeads.length) {
+        const sub = el('div', 'ledger-subhead');
+        sub.append(
+          el('span', null, `AGENT LINEAGES · ${agentHeads.length}`),
+          el('span', 'ledger-subhead-hint', 'BACKLOG: SESSIONS · EPISODES')
+        );
+        tbl.appendChild(sub);
+        agentHeads.forEach((h) => appendRow(h, false));
+      }
+      if (sysHeads.length) {
+        const sub = el('div', 'ledger-subhead');
+        sub.append(
+          el('span', null, `SYSTEM STORES · ${sysHeads.length}`),
+          el('span', 'ledger-subhead-hint', 'SHARED LEDGERS')
+        );
+        tbl.appendChild(sub);
+        sysHeads.forEach((h) => appendRow(h, true));
+      }
+    }
+
+    // Bottom Zone: Daemon Lifecycle, Reflection Backlog Summary & Database Path
     const daemonOnline = Boolean(ops.daemon_socket_present);
+    const dDot = $('ops-daemon-dot');
+    const dTitle = $('ops-daemon-title');
+    const dMeta = $('ops-daemon-meta');
+    if (dDot) dDot.classList.toggle('offline', !daemonOnline);
+    if (dTitle) dTitle.textContent = daemonOnline ? 'DAEMON ONLINE' : 'DAEMON OFFLINE';
+    if (dMeta) dMeta.textContent = daemonOnline && ops.daemon_pid ? `PID ${ops.daemon_pid}` : (daemonOnline ? 'ACTIVE' : 'STANDALONE');
+
     const bStart = $('btn-ops-daemon-start');
     const bRestart = $('btn-ops-daemon-restart');
     const bStop = $('btn-ops-daemon-stop');
     if (bStart) { bStart.classList.toggle('hidden', daemonOnline); bStart.disabled = state.daemonBusy; }
     if (bRestart) { bRestart.classList.toggle('hidden', !daemonOnline); bRestart.disabled = state.daemonBusy; }
     if (bStop) { bStop.classList.toggle('hidden', !daemonOnline); bStop.disabled = state.daemonBusy; }
+
+    const backlogEl = $('ops-backlog-summary');
+    if (backlogEl) {
+      const ps = Number(ops.pending_sessions_hint || 0);
+      const ue = Number(ops.unconsolidated_episodes_hint || 0);
+      backlogEl.classList.toggle('has-pending', ps > 0 || ue > 0);
+      backlogEl.textContent = (ps > 0 || ue > 0)
+        ? `${fmtNum(ps)} settled · ${fmtNum(ue)} unconsolidated`
+        : 'All queues clear';
+    }
+
+    const rawDb = state.overview ? state.overview.db_path : '';
+    const dbDisp = formatConfigPathDisplay(rawDb, ops.db_path_display || '');
+    const dbK = $('ops-db-k');
+    if (dbK) dbK.textContent = state.overview ? `DATABASE PATH · ${state.overview.db_size_mb} MB` : 'DATABASE PATH';
+    const dbLbl = $('ops-db-label');
+    if (dbLbl) renderBreakablePath(dbLbl, dbDisp);
+    const dbBtn = $('btn-ops-db-path');
+    if (dbBtn) {
+      dbBtn.disabled = !rawDb;
+      dbBtn.title = rawDb ? `${rawDb}\nClick to copy full database path` : '';
+    }
 
     renderHarnessWizard();
   }
@@ -3530,33 +3745,41 @@
     $('report-backdrop').classList.remove('hidden');
   }
 
-  async function runChainVerify({ skipRaw = true } = {}) {
+  function openTamperDiffModal(res) {
+    if (!res) return;
+    openReportModal({
+      title: 'FORENSIC TAMPER DIFF (READ-ONLY)',
+      badge: `${res.anomaly_count} ANOMAL${res.anomaly_count === 1 ? 'Y' : 'IES'}`,
+      tone: 'fault',
+      rawText: res.forensic_diff || (res.anomalies || []).join('\n') || 'Tamper detected; run `kiroku verify --diff` in a terminal for full output.',
+      isDiff: true,
+    });
+  }
+
+  async function runChainVerify({ skipRaw = true, silent = false } = {}) {
     if (state.verifyingChain) return;
     state.verifyingChain = true;
     const btn = $('btn-verify-chain');
     if (btn) { btn.disabled = true; btn.textContent = 'VERIFYING…'; }
+    if (state.view === 'ops') renderOps();
     try {
       const res = await invoke('run_chain_verify', { skipRaw });
       state.verifyResult = res;
+      syncHeroChainBadge();
       syncSystemBadge();
       if (state.view === 'ops') renderOps();
       if (!res.ok) {
-        openReportModal({
-          title: 'FORENSIC TAMPER DIFF (READ-ONLY)',
-          badge: `${res.anomaly_count} ANOMAL${res.anomaly_count === 1 ? 'Y' : 'IES'}`,
-          tone: 'fault',
-          rawText: res.forensic_diff || res.anomalies.join('\n') || 'Tamper detected; run `kiroku verify --diff` in a terminal for full output.',
-          isDiff: true,
-        });
+        if (!silent) openTamperDiffModal(res);
+        showToast(`INTEGRITY ANOMALY: ${res.anomaly_count} issue(s) detected!`, true);
+      } else if (!silent) {
+        showToast(`Chain verified intact across ${res.scopes_verified} scopes ✓`);
       }
-      showToast(res.ok
-        ? `Chain verified clean across ${res.scopes_verified} scopes ✓`
-        : `INTEGRITY ANOMALY: ${res.anomaly_count} issue(s) detected!`, !res.ok);
     } catch (err) {
-      reportFault('CHAIN VERIFY FAILED')(err);
+      if (!silent) reportFault('CHAIN VERIFY FAILED')(err);
     } finally {
       state.verifyingChain = false;
-      if (btn) { btn.disabled = false; btn.textContent = 'VERIFY CHAIN'; }
+      if (btn) { btn.disabled = false; btn.textContent = 'RE-VERIFY'; }
+      if (state.view === 'ops') renderOps();
     }
   }
 
@@ -3634,7 +3857,7 @@
     } catch (err) {
       reportFault('DOCTOR FAILED')(err);
     } finally {
-      if (btn) { btn.disabled = false; btn.textContent = 'DOCTOR'; }
+      if (btn) { btn.disabled = false; btn.textContent = 'RUN DOCTOR'; }
     }
   }
 
@@ -11233,8 +11456,25 @@
   $('post-update-backdrop').addEventListener('click', (e) => { if (e.target === $('post-update-backdrop')) closePostUpdateModal(true); });
   $('report-backdrop').addEventListener('click', (e) => { if (e.target === $('report-backdrop')) closeReportModal(); });
 
-  $('btn-ops-update').addEventListener('click', () => checkAppUpdateAndOpen(true));
   $('btn-verify-chain').addEventListener('click', () => runChainVerify({ skipRaw: true }));
+  $('btn-chain-inspect').addEventListener('click', () => openTamperDiffModal(state.verifyResult));
+  let dbPathCopyTimer = null;
+  $('btn-ops-db-path').addEventListener('click', () => {
+    const rawDb = state.overview && state.overview.db_path;
+    if (!rawDb) return;
+    copyText(rawDb, 'DATABASE PATH');
+    const badge = $('ops-db-copy');
+    const lbl = $('ops-db-copy-lbl');
+    if (badge && lbl) {
+      badge.classList.add('copied');
+      lbl.textContent = 'COPIED';
+      clearTimeout(dbPathCopyTimer);
+      dbPathCopyTimer = setTimeout(() => {
+        badge.classList.remove('copied');
+        lbl.textContent = 'COPY';
+      }, 1400);
+    }
+  });
   $('btn-ops-backup').addEventListener('click', () => runBackupNow());
   $('btn-apply-mcp').addEventListener('click', () => applySelectedHarnessMcp());
   $('btn-sync-harnesses').addEventListener('click', () => runSyncHarnesses(true));
@@ -11592,6 +11832,7 @@
       bootSplash.dataReady = true;
       dismissBootSplash(false);
       preloadBackgroundPanels();
+      setTimeout(() => maybeAutoVerifyChain(), 350);
       // Background non-blocking post-update reconciliation & GitHub release check
       setTimeout(async () => {
         try {
