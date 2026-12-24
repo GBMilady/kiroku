@@ -108,6 +108,12 @@ enum Commands {
         /// Optional OpenAI-compatible local HTTP endpoint when `--embed-model http` is selected
         #[arg(long)]
         embed_http_url: Option<String>,
+        /// ONNX Runtime execution provider: cpu (default) | auto | coreml | coreml-gpu | coreml-ane | cuda | tensorrt | rocm | migraphx | directml | directml-npu | openvino | qnn | xnnpack | webgpu | onednn | acl
+        #[arg(long)]
+        embed_ep: Option<String>,
+        /// Optional accelerator device ordinal for multi-GPU hosts (default 0)
+        #[arg(long)]
+        embed_device_id: Option<i32>,
         /// Read-only hardware & local LLM probe: print tailored embedding tier recommendation + catalog without modifying disk
         #[arg(long)]
         recommend: bool,
@@ -520,6 +526,8 @@ fn run_cli() -> Result<()> {
             embed_model,
             embed_dims,
             embed_http_url,
+            embed_ep,
+            embed_device_id,
             recommend,
             force_config,
             no_watcher,
@@ -548,6 +556,8 @@ fn run_cli() -> Result<()> {
                     embed_model: embed_model.as_deref(),
                     embed_dims,
                     embed_http_url: embed_http_url.as_deref(),
+                    embed_ep: embed_ep.as_deref(),
+                    embed_device_id,
                 },
             )?;
             println!("{}", serde_json::to_string_pretty(&res)?);

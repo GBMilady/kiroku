@@ -5,6 +5,22 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ---
 
+## [1.4.10] — 2026-12-24
+
+### Added
+- **Cross-platform configurable ONNX Hardware Execution Providers ([#33](https://github.com/GBMilady/kiroku/issues/33), `Cargo.toml`, `config.rs`, `embedder.rs`, `setup.rs`, `main.rs`):**
+  - Enabled all zero-link-dep dynamic `ort` execution providers under `load-dynamic`: `cpu` (default), `auto`, `coreml` / `coreml-gpu` / `coreml-ane` (macOS Apple GPU & Neural Engine), `cuda` / `tensorrt` (Linux & Windows NVIDIA), `rocm` / `migraphx` (Linux AMD), `directml` / `directml-npu` (Windows DirectX 12 GPU & Copilot+ NPU), `openvino` (Linux & Windows Intel CPU/Arc/Core Ultra NPU), `qnn` (Windows & Linux Qualcomm Snapdragon Hexagon NPU), `onednn`, `acl`, `xnnpack`, and `webgpu`.
+  - Added `[embedder] execution_provider` (`KIROKU_EMBED_EP` / `KIROKU_EMBED_DEVICE`) and `device_id` (`KIROKU_EMBED_DEVICE_ID`), CLI flags `kiroku init --embed-ep <provider> --embed-device-id <n>`, transparent macOS CoreML V2→V1 (`OrtSessionOptionsAppendExecutionProvider_CoreML`) compatibility for bundled ORT 1.20.x, fail-safe automatic fallback to `CPUExecutionProvider` with clear logging when a provider is absent or incompatible with a quantized graph, and live `GetAvailableProviders()` probing.
+  - Kept `cpu` as the default (and macOS `auto` resolution) after empirical M3 Pro benchmarking showed CoreML EP is ~8× slower than CPU on Kiroku's built-in dynamic-shape INT8 BERT models (`24.4s` vs `2.88s` for 64 episodes), while keeping `coreml` / `coreml-gpu` / `coreml-ane` explicitly selectable for FP16/FP32 models.
+  - Surfaced a canonical OS-filtered `execution_providers` catalog (`hardware_detected`, `compiled_in_ort`, `selectable`, `accelerator_kind`, `install_hint`) in both `kiroku init --recommend` (`run_hardware_probe`) and `kiroku doctor` for Kiroku Desktop / Chronicle UI integration.
+
+### Improved
+- **Bulk ONNX embedding throughput in `backfill-prepare --embed` & `index_raw_turns` ([#32](https://github.com/GBMilady/kiroku/issues/32), `setup.rs`, `storage.rs`):**
+  - Applied `apply_bulk_embed_tuning` in `run_backfill_prepare` when `--embed` is set (matching `extract` and `import` multi-session P-core parallelism).
+  - Raised `index_raw_turns`'s internal `embed_missing` batch size from `8` to `64` so `OnnxEmbedder::embed_raw_window`'s token-length sorting and multi-session work-stealing operate on full windows with 8× fewer SQLite commits.
+
+---
+
 ## [1.4.9] — 2026-12-24
 
 ### Fixed

@@ -14115,6 +14115,7 @@ fn test_hardware_probe_recommendations_and_legacy_upgrade_guard() {
             embed_model: None,
             embed_dims: None,
             embed_http_url: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -14132,6 +14133,7 @@ fn test_hardware_probe_recommendations_and_legacy_upgrade_guard() {
             embed_model: Some("http"),
             embed_dims: Some(256),
             embed_http_url: Some("http://127.0.0.1:11434/v1/embeddings"),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -19211,4 +19213,220 @@ fn test_v149_issues_27_to_31_sleep_helium_t3_titles_pending_cap_and_hygiene() {
     assert_eq!(pruned, 1);
     let doc_clean = run_doctor(&cfg).unwrap();
     assert_eq!(doc_clean["database"]["orphan_embeddings"], json!(0));
+}
+
+#[test]
+fn test_v1410_issues_32_33_bulk_embed_and_cross_platform_execution_providers() {
+    use kiroku::config::{ChronicleConfig, normalize_execution_provider};
+    use kiroku::embedder::{
+        build_execution_provider_catalog_json, resolve_auto_execution_provider,
+    };
+    use kiroku::models::RawTurn;
+    use kiroku::setup::{InitOptions, run_doctor, run_hardware_probe, run_init_full};
+    use kiroku::storage::ChronicleStore;
+    use serde_json::json;
+
+    // 1. Canonical EP alias normalization
+    for (raw, expected) in [
+        ("", "cpu"),
+        ("CPU", "cpu"),
+        ("auto", "auto"),
+        ("coreml", "coreml"),
+        ("metal", "coreml-gpu"),
+        ("ane", "coreml-ane"),
+        ("cuda", "cuda"),
+        ("nvidia", "cuda"),
+        ("trt", "tensorrt"),
+        ("rocm", "rocm"),
+        ("amd", "rocm"),
+        ("migraphx", "migraphx"),
+        ("dml", "directml"),
+        ("directml-npu", "directml-npu"),
+        ("intel", "openvino"),
+        ("hexagon", "qnn"),
+        ("snapdragon", "qnn"),
+        ("xnnpack", "xnnpack"),
+        ("webgpu", "webgpu"),
+        ("onednn", "onednn"),
+        ("acl", "acl"),
+        ("totally-unknown-ep", "cpu"),
+    ] {
+        assert_eq!(
+            normalize_execution_provider(raw),
+            expected,
+            "alias '{raw}' should normalize to '{expected}'"
+        );
+    }
+
+    // 2. Cross-platform OS-filtered execution provider catalog + auto-resolution (macOS, Linux, Windows)
+    let mac_cat = build_execution_provider_catalog_json(
+        "macos",
+        "aarch64",
+        Some("Apple Silicon Unified Memory GPU / Metal"),
+        &[
+            "CPUExecutionProvider".into(),
+            "CoreMLExecutionProvider".into(),
+        ],
+        "auto",
+        Some("coreml"),
+    );
+    // Empirical M3 Pro benchmark: CoreML EP is ~8x slower than CPU on built-in dynamic INT8
+    // BERT models, so `auto` on macOS intentionally resolves to `cpu` (or `xnnpack`) while
+    // `coreml` / `coreml-gpu` / `coreml-ane` remain explicitly selectable for FP16/FP32 models.
+    assert_eq!(mac_cat["auto_resolved"], "cpu");
+    let coreml_entry = mac_cat["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "coreml")
+        .expect("macos catalog includes coreml");
+    assert_eq!(coreml_entry["compiled_in_ort"], json!(true));
+    assert_eq!(coreml_entry["selectable"], json!(true));
+    let mac_ids: Vec<&str> = mac_cat["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+    assert!(mac_ids.contains(&"coreml"));
+    assert!(mac_ids.contains(&"coreml-ane"));
+    assert!(mac_ids.contains(&"coreml-gpu"));
+    assert!(
+        !mac_ids.contains(&"directml"),
+        "macOS must not expose Windows DirectML"
+    );
+    assert!(
+        !mac_ids.contains(&"cuda"),
+        "macOS must not expose Linux/Windows CUDA"
+    );
+
+    let linux_nv = build_execution_provider_catalog_json(
+        "linux",
+        "x86_64",
+        Some("NVIDIA RTX 4090 (CUDA)"),
+        &["CPUExecutionProvider".into()],
+        "cpu",
+        Some("cpu"),
+    );
+    assert_eq!(linux_nv["auto_resolved"], "cpu");
+    let cuda_entry = linux_nv["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "cuda")
+        .expect("linux catalog includes cuda");
+    assert_eq!(cuda_entry["hardware_detected"], json!(true));
+    assert_eq!(cuda_entry["compiled_in_ort"], json!(false));
+    assert_eq!(cuda_entry["selectable"], json!(false));
+    assert_eq!(
+        resolve_auto_execution_provider(
+            "linux",
+            &[
+                "CPUExecutionProvider".into(),
+                "CUDAExecutionProvider".into(),
+                "ROCMExecutionProvider".into(),
+            ]
+        ),
+        "cuda"
+    );
+    assert_eq!(
+        resolve_auto_execution_provider(
+            "linux",
+            &[
+                "CPUExecutionProvider".into(),
+                "ROCMExecutionProvider".into()
+            ]
+        ),
+        "rocm"
+    );
+
+    let win_arm = build_execution_provider_catalog_json(
+        "windows",
+        "aarch64",
+        Some("Qualcomm Snapdragon X Elite Hexagon NPU"),
+        &[
+            "CPUExecutionProvider".into(),
+            "DmlExecutionProvider".into(),
+            "QNNExecutionProvider".into(),
+        ],
+        "auto",
+        None,
+    );
+    assert_eq!(win_arm["auto_resolved"], "directml");
+    let qnn_entry = win_arm["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "qnn")
+        .expect("windows catalog includes qnn");
+    assert_eq!(qnn_entry["hardware_detected"], json!(true));
+    assert_eq!(qnn_entry["compiled_in_ort"], json!(true));
+    assert_eq!(qnn_entry["selectable"], json!(true));
+    let dml_npu = win_arm["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "directml-npu")
+        .expect("windows catalog includes directml-npu");
+    assert_eq!(dml_npu["hardware_detected"], json!(true));
+    assert_eq!(dml_npu["selectable"], json!(true));
+
+    // 3. Config persistence via `kiroku init --embed-ep` + reload + hardware/doctor JSON schema
+    let td = tempfile::tempdir().unwrap();
+    let cfg = ChronicleConfig::for_test(td.path().to_path_buf());
+    run_init_full(
+        &cfg,
+        InitOptions {
+            skip_model: true,
+            force_config: true,
+            watcher_enabled: true,
+            watcher_interval_secs: 120,
+            embed_ep: Some("metal"),
+            embed_device_id: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let reloaded = ChronicleConfig::from_env(Some(td.path().to_path_buf()), None);
+    assert_eq!(reloaded.embedding_execution_provider, "coreml-gpu");
+    assert_eq!(reloaded.embedding_device_id, 1);
+
+    let hw = run_hardware_probe(&reloaded);
+    assert!(hw["execution_providers"]["providers"].is_array());
+    assert_eq!(hw["execution_providers"]["configured"], "coreml-gpu");
+
+    let doc = run_doctor(&reloaded).unwrap();
+    assert_eq!(
+        doc["embedder"]["execution_provider_configured"],
+        "coreml-gpu"
+    );
+    assert_eq!(doc["embedder"]["device_id"], json!(1));
+    assert!(doc["embedder"]["execution_providers"]["providers"].is_array());
+
+    // 4. Bulk batching in `index_raw_turns(..., embed: true)` embeds >= 20 turns cleanly in one pass
+    let mut cfg_hash = ChronicleConfig::for_test(td.path().join("bulk_test"));
+    cfg_hash.embedding_backend = "hash".into();
+    cfg_hash.embedding_dims = Some(64);
+    let store = ChronicleStore::open(cfg_hash).unwrap();
+    let turns: Vec<RawTurn> = (0..20)
+        .map(|i| RawTurn {
+            id: format!("bulk:c1:{i}"),
+            conversation_id: "bulk:c1".into(),
+            step_index: i,
+            role: if i % 2 == 0 { "user" } else { "assistant" }.into(),
+            occurred_at: format!("2026-12-24T12:00:{i:02}Z"),
+            local_date: "2026-12-24".into(),
+            thread_title: "Bulk embed throughput regression".into(),
+            workspace: "Kiroku".into(),
+            content: format!("Turn {i} payload discussing ONNX execution providers and batching."),
+            author_agent: "neon".into(),
+            model_name: "gemini-4-neon".into(),
+            thread_kind: "direct".into(),
+            is_subagent: false,
+            char_count: 68,
+        })
+        .collect();
+    let idx = store.index_raw_turns(&turns, true).unwrap();
+    assert_eq!(idx["indexed"], json!(20));
+    assert_eq!(idx["embedded"], json!(20));
 }

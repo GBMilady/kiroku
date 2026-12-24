@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use ort::environment::Environment;
+use ort::ep::{self, ExecutionProvider as _, ExecutionProviderDispatch};
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::value::TensorRef;
@@ -26,6 +27,491 @@ use sha2::{Digest, Sha256};
 use tokenizers::{Tokenizer, TruncationParams};
 
 use crate::config::ChronicleConfig;
+pub use crate::config::normalize_execution_provider;
+
+/// Metadata for a configurable ONNX Runtime execution provider across macOS, Linux, and Windows.
+#[derive(Debug, Clone, Copy)]
+pub struct ExecutionProviderSpec {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub ort_name: &'static str,
+    pub accelerator_kind: &'static str,
+    pub os_targets: &'static [&'static str],
+    pub install_hint: &'static str,
+}
+
+/// Canonical cross-platform execution provider catalog surfaced in `kiroku hardware`,
+/// `kiroku doctor`, `config.toml` (`[embedder] execution_provider`), and Chronicle UI (`#33`).
+pub const EXECUTION_PROVIDER_CATALOG: &[ExecutionProviderSpec] = &[
+    ExecutionProviderSpec {
+        id: "cpu",
+        label: "CPU (Default — Portable INT8)",
+        ort_name: "CPUExecutionProvider",
+        accelerator_kind: "cpu",
+        os_targets: &["macos", "linux", "windows"],
+        install_hint: "Always available in every ONNX Runtime build.",
+    },
+    ExecutionProviderSpec {
+        id: "auto",
+        label: "Auto (Best Available Accelerator)",
+        ort_name: "auto",
+        accelerator_kind: "auto",
+        os_targets: &["macos", "linux", "windows"],
+        install_hint: "Selects the highest-priority hardware EP compiled into the loaded ONNX Runtime binary and falls back safely to CPU.",
+    },
+    ExecutionProviderSpec {
+        id: "coreml",
+        label: "CoreML (Apple GPU + Neural Engine)",
+        ort_name: "CoreMLExecutionProvider",
+        accelerator_kind: "gpu_npu",
+        os_targets: &["macos"],
+        install_hint: "Included in standard macOS ONNX Runtime builds (V2 & legacy V1 API). Best for FP16/FP32 models; built-in INT8 dynamic-shape models are usually faster on CPU.",
+    },
+    ExecutionProviderSpec {
+        id: "coreml-gpu",
+        label: "CoreML GPU (Apple Metal)",
+        ort_name: "CoreMLExecutionProvider",
+        accelerator_kind: "gpu",
+        os_targets: &["macos"],
+        install_hint: "Included in standard macOS ONNX Runtime builds (targets CPUAndGPU). Best for FP16/FP32 models; built-in INT8 dynamic-shape models are usually faster on CPU.",
+    },
+    ExecutionProviderSpec {
+        id: "coreml-ane",
+        label: "CoreML Neural Engine (Apple ANE)",
+        ort_name: "CoreMLExecutionProvider",
+        accelerator_kind: "npu",
+        os_targets: &["macos"],
+        install_hint: "Included in standard macOS ONNX Runtime builds (targets ANE). Best for FP16/FP32 models; built-in INT8 dynamic-shape models are usually faster on CPU.",
+    },
+    ExecutionProviderSpec {
+        id: "cuda",
+        label: "NVIDIA CUDA GPU",
+        ort_name: "CUDAExecutionProvider",
+        accelerator_kind: "gpu",
+        os_targets: &["linux", "windows"],
+        install_hint: "Install onnxruntime-gpu (CUDA 12 + cuDNN) and point ORT_DYLIB_PATH to its libonnxruntime shared library.",
+    },
+    ExecutionProviderSpec {
+        id: "tensorrt",
+        label: "NVIDIA TensorRT",
+        ort_name: "TensorrtExecutionProvider",
+        accelerator_kind: "gpu",
+        os_targets: &["linux", "windows"],
+        install_hint: "Install onnxruntime-gpu with TensorRT runtime libraries and set ORT_DYLIB_PATH.",
+    },
+    ExecutionProviderSpec {
+        id: "rocm",
+        label: "AMD ROCm GPU",
+        ort_name: "ROCMExecutionProvider",
+        accelerator_kind: "gpu",
+        os_targets: &["linux"],
+        install_hint: "Install onnxruntime-rocm (matching your ROCm version) and point ORT_DYLIB_PATH to libonnxruntime.so.",
+    },
+    ExecutionProviderSpec {
+        id: "migraphx",
+        label: "AMD MIGraphX",
+        ort_name: "MIGraphXExecutionProvider",
+        accelerator_kind: "gpu",
+        os_targets: &["linux"],
+        install_hint: "Install an ONNX Runtime build with MIGraphX EP enabled and set ORT_DYLIB_PATH.",
+    },
+    ExecutionProviderSpec {
+        id: "directml",
+        label: "DirectML GPU (DirectX 12 — NVIDIA / AMD / Intel)",
+        ort_name: "DmlExecutionProvider",
+        accelerator_kind: "gpu",
+        os_targets: &["windows"],
+        install_hint: "Install Microsoft.ML.OnnxRuntime.DirectML and point ORT_DYLIB_PATH to its onnxruntime.dll.",
+    },
+    ExecutionProviderSpec {
+        id: "directml-npu",
+        label: "DirectML NPU (Windows Copilot+ / Core Ultra / Ryzen AI)",
+        ort_name: "DmlExecutionProvider",
+        accelerator_kind: "npu",
+        os_targets: &["windows"],
+        install_hint: "Install Microsoft.ML.OnnxRuntime.DirectML (1.19+) with NPU driver support and set ORT_DYLIB_PATH.",
+    },
+    ExecutionProviderSpec {
+        id: "openvino",
+        label: "Intel OpenVINO (CPU / Arc GPU / Core Ultra NPU)",
+        ort_name: "OpenVINOExecutionProvider",
+        accelerator_kind: "gpu_npu",
+        os_targets: &["linux", "windows"],
+        install_hint: "Install onnxruntime-openvino and point ORT_DYLIB_PATH to its libonnxruntime library.",
+    },
+    ExecutionProviderSpec {
+        id: "qnn",
+        label: "Qualcomm QNN (Snapdragon X Hexagon NPU)",
+        ort_name: "QNNExecutionProvider",
+        accelerator_kind: "npu",
+        os_targets: &["windows", "linux"],
+        install_hint: "Install Microsoft.ML.OnnxRuntime.QNN / onnxruntime-qnn and set ORT_DYLIB_PATH.",
+    },
+    ExecutionProviderSpec {
+        id: "onednn",
+        label: "Intel oneDNN (CPU AVX-512 / AMX)",
+        ort_name: "DnnlExecutionProvider",
+        accelerator_kind: "cpu",
+        os_targets: &["linux", "windows"],
+        install_hint: "Requires an ONNX Runtime build compiled with oneDNN/DNNL EP.",
+    },
+    ExecutionProviderSpec {
+        id: "acl",
+        label: "ARM Compute Library (ACL)",
+        ort_name: "ACLExecutionProvider",
+        accelerator_kind: "cpu",
+        os_targets: &["linux"],
+        install_hint: "Requires an ARM64 Linux ONNX Runtime build compiled with ACL EP.",
+    },
+    ExecutionProviderSpec {
+        id: "xnnpack",
+        label: "XNNPACK (Fast SIMD CPU)",
+        ort_name: "XnnpackExecutionProvider",
+        accelerator_kind: "cpu",
+        os_targets: &["macos", "linux", "windows"],
+        install_hint: "Requires an ONNX Runtime build compiled with XNNPACK EP.",
+    },
+    ExecutionProviderSpec {
+        id: "webgpu",
+        label: "WebGPU (Cross-Platform GPU)",
+        ort_name: "WebGpuExecutionProvider",
+        accelerator_kind: "gpu",
+        os_targets: &["macos", "linux", "windows"],
+        install_hint: "Requires an ONNX Runtime build compiled with WebGPU EP (1.20+ preview).",
+    },
+];
+
+fn get_or_init_ort_env(dylib_path: &Path) -> Result<&'static Environment> {
+    static ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
+    let ort_res = ORT_ENV.get_or_init(|| {
+        if !dylib_path.exists() {
+            return Err(format!(
+                "ONNXRuntime library not found at {} (run `kiroku init` to download)",
+                dylib_path.display()
+            ));
+        }
+        let builder =
+            ort::init_from(dylib_path).map_err(|e| format!("ort::init_from failed: {e}"))?;
+        builder
+            .build()
+            .map_err(|e| format!("ort env build failed: {e}"))
+    });
+    match ort_res {
+        Ok(e) => Ok(e),
+        Err(msg) => Err(anyhow!("{msg}")),
+    }
+}
+
+/// Query the live dynamically-loaded ONNX Runtime shared library for every execution provider
+/// compiled into it (`GetAvailableProviders`). Returns an empty Vec if ORT is not installed.
+pub fn probe_ort_available_providers(dylib_path: &Path) -> Vec<String> {
+    if !dylib_path.is_file() || get_or_init_ort_env(dylib_path).is_err() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let checks: [(&str, bool); 13] = [
+        (
+            "CPUExecutionProvider",
+            ep::CPU::is_available().unwrap_or(true),
+        ),
+        (
+            "CoreMLExecutionProvider",
+            ep::CoreML::is_available().unwrap_or(false),
+        ),
+        (
+            "CUDAExecutionProvider",
+            ep::CUDA::is_available().unwrap_or(false),
+        ),
+        (
+            "TensorrtExecutionProvider",
+            ep::TensorRT::is_available().unwrap_or(false),
+        ),
+        (
+            "ROCMExecutionProvider",
+            ep::ROCm::is_available().unwrap_or(false),
+        ),
+        (
+            "MIGraphXExecutionProvider",
+            ep::MIGraphX::is_available().unwrap_or(false),
+        ),
+        (
+            "DmlExecutionProvider",
+            ep::DirectML::is_available().unwrap_or(false),
+        ),
+        (
+            "OpenVINOExecutionProvider",
+            ep::OpenVINO::is_available().unwrap_or(false),
+        ),
+        (
+            "QNNExecutionProvider",
+            ep::QNN::is_available().unwrap_or(false),
+        ),
+        (
+            "DnnlExecutionProvider",
+            ep::OneDNN::is_available().unwrap_or(false),
+        ),
+        (
+            "ACLExecutionProvider",
+            ep::ACL::is_available().unwrap_or(false),
+        ),
+        (
+            "XnnpackExecutionProvider",
+            ep::XNNPACK::is_available().unwrap_or(false),
+        ),
+        (
+            "WebGpuExecutionProvider",
+            ep::WebGPU::is_available().unwrap_or(false),
+        ),
+    ];
+    for (name, avail) in checks {
+        if avail {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+/// Resolve `"auto"` to the highest-priority execution provider compiled into `ort_available`
+/// for the given OS, falling back cleanly to `"cpu"`.
+pub fn resolve_auto_execution_provider(os: &str, ort_available: &[String]) -> &'static str {
+    let has = |ort_name: &str| ort_available.iter().any(|p| p == ort_name);
+    let priority: &[(&str, &str)] = match os {
+        // On macOS, CoreML EP is slower than CPU on Kiroku's built-in dynamic-shape INT8
+        // transformer models (measured ~8x slower on M3 Pro due to MLProgram re-compilation &
+        // INT8 graph partitioning), so `auto` stays on XNNPACK/CPU while `coreml` / `coreml-gpu`
+        // / `coreml-ane` remain explicitly selectable for FP16/FP32 models.
+        "macos" => &[("xnnpack", "XnnpackExecutionProvider")],
+        "windows" => &[
+            ("cuda", "CUDAExecutionProvider"),
+            ("directml", "DmlExecutionProvider"),
+            ("openvino", "OpenVINOExecutionProvider"),
+            ("qnn", "QNNExecutionProvider"),
+            ("xnnpack", "XnnpackExecutionProvider"),
+        ],
+        "linux" => &[
+            ("cuda", "CUDAExecutionProvider"),
+            ("rocm", "ROCMExecutionProvider"),
+            ("openvino", "OpenVINOExecutionProvider"),
+            ("qnn", "QNNExecutionProvider"),
+            ("onednn", "DnnlExecutionProvider"),
+            ("xnnpack", "XnnpackExecutionProvider"),
+        ],
+        _ => &[],
+    };
+    for &(id, ort_name) in priority {
+        if has(ort_name) {
+            return id;
+        }
+    }
+    "cpu"
+}
+
+fn hardware_detected_for_ep(ep_id: &str, os: &str, arch: &str, gpu_hint: Option<&str>) -> bool {
+    let hint_lc = gpu_hint.unwrap_or("").to_ascii_lowercase();
+    match ep_id {
+        "cpu" | "auto" | "xnnpack" => true,
+        "coreml" | "coreml-gpu" => os == "macos",
+        "coreml-ane" => os == "macos" && arch == "aarch64",
+        "cuda" | "tensorrt" => {
+            matches!(os, "linux" | "windows")
+                && (hint_lc.contains("nvidia") || hint_lc.contains("cuda"))
+        }
+        "rocm" | "migraphx" => {
+            os == "linux"
+                && (hint_lc.contains("amd")
+                    || hint_lc.contains("rocm")
+                    || hint_lc.contains("radeon"))
+        }
+        "directml" => os == "windows",
+        "directml-npu" => {
+            os == "windows"
+                && (hint_lc.contains("npu")
+                    || hint_lc.contains("qualcomm")
+                    || hint_lc.contains("snapdragon")
+                    || hint_lc.contains("ryzen ai")
+                    || hint_lc.contains("core ultra")
+                    || arch == "aarch64")
+        }
+        "openvino" => {
+            matches!(os, "linux" | "windows")
+                && (arch == "x86_64" || hint_lc.contains("intel") || hint_lc.contains("arc"))
+        }
+        "qnn" => {
+            matches!(os, "windows" | "linux")
+                && (arch == "aarch64"
+                    || hint_lc.contains("qualcomm")
+                    || hint_lc.contains("snapdragon")
+                    || hint_lc.contains("hexagon"))
+        }
+        "onednn" => matches!(os, "linux" | "windows") && arch == "x86_64",
+        "acl" => os == "linux" && arch == "aarch64",
+        "webgpu" => os == "macos" || os == "windows" || !hint_lc.is_empty(),
+        _ => false,
+    }
+}
+
+/// Build the structured, OS-filtered execution provider catalog JSON shared by `kiroku hardware`,
+/// `kiroku doctor`, and Kiroku Desktop / Chronicle UI (`#33`).
+pub fn build_execution_provider_catalog_json(
+    os: &str,
+    arch: &str,
+    gpu_hint: Option<&str>,
+    ort_available: &[String],
+    configured_ep: &str,
+    active_ep: Option<&str>,
+) -> Value {
+    let configured_norm = normalize_execution_provider(configured_ep);
+    let auto_resolved = resolve_auto_execution_provider(os, ort_available);
+    let mut providers = Vec::new();
+    for spec in EXECUTION_PROVIDER_CATALOG {
+        if !spec.os_targets.contains(&os) {
+            continue;
+        }
+        let compiled_in_ort = if spec.id == "cpu" {
+            true
+        } else if spec.id == "auto" {
+            !ort_available.is_empty()
+        } else {
+            ort_available.iter().any(|p| p == spec.ort_name)
+        };
+        let hw_detected = hardware_detected_for_ep(spec.id, os, arch, gpu_hint);
+        let selectable = spec.id == "cpu" || spec.id == "auto" || compiled_in_ort;
+        providers.push(json!({
+            "id": spec.id,
+            "label": spec.label,
+            "ort_name": spec.ort_name,
+            "accelerator_kind": spec.accelerator_kind,
+            "os_targets": spec.os_targets,
+            "hardware_detected": hw_detected,
+            "compiled_in_ort": compiled_in_ort,
+            "selectable": selectable,
+            "install_hint": spec.install_hint,
+        }));
+    }
+    json!({
+        "os": os,
+        "arch": arch,
+        "configured": configured_norm,
+        "auto_resolved": auto_resolved,
+        "active": active_ep,
+        "ort_available_providers": ort_available,
+        "providers": providers,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn register_coreml_v1_legacy(
+    dylib_path: &Path,
+    builder: &mut ort::session::builder::SessionBuilder,
+    target_ep: &str,
+) -> Result<()> {
+    use ort::AsPointer as _;
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    // Verified against ORT 1.20.1 `coreml_provider_factory.h` / `CoreMLExecutionProvider(uint32_t)`:
+    // bit 2 (0x004) = COREML_FLAG_ONLY_ENABLE_DEVICE_WITH_ANE
+    // bit 4 (0x010) = COREML_FLAG_CREATE_MLPROGRAM
+    // bit 5 (0x020) = COREML_FLAG_USE_CPU_AND_GPU
+    const COREML_FLAG_ONLY_ENABLE_DEVICE_WITH_ANE: u32 = 0x004;
+    const COREML_FLAG_CREATE_MLPROGRAM: u32 = 0x010;
+    const COREML_FLAG_USE_CPU_AND_GPU: u32 = 0x020;
+
+    let flags: u32 = match target_ep {
+        "coreml" => COREML_FLAG_CREATE_MLPROGRAM,
+        "coreml-gpu" => COREML_FLAG_CREATE_MLPROGRAM | COREML_FLAG_USE_CPU_AND_GPU,
+        "coreml-ane" => COREML_FLAG_CREATE_MLPROGRAM | COREML_FLAG_ONLY_ENABLE_DEVICE_WITH_ANE,
+        _ => return Err(anyhow!("not a CoreML provider: {target_ep}")),
+    };
+
+    let c_path = CString::new(dylib_path.as_os_str().as_bytes())
+        .map_err(|e| anyhow!("invalid dylib path for CoreML V1 lookup: {e}"))?;
+    let c_sym = CString::new("OrtSessionOptionsAppendExecutionProvider_CoreML").unwrap();
+
+    // RTLD_NOLOAD grabs the handle ORT already opened (even if opened with RTLD_LOCAL)
+    // without loading a second copy; remember to dlclose if non-null.
+    let (handle, should_close) = unsafe {
+        let h = libc::dlopen(c_path.as_ptr(), libc::RTLD_LAZY | libc::RTLD_NOLOAD);
+        if !h.is_null() {
+            (h, true)
+        } else {
+            (libc::RTLD_DEFAULT, false)
+        }
+    };
+
+    let sym = unsafe { libc::dlsym(handle, c_sym.as_ptr()) };
+    if should_close {
+        unsafe {
+            libc::dlclose(handle);
+        }
+    }
+    if sym.is_null() {
+        return Err(anyhow!(
+            "OrtSessionOptionsAppendExecutionProvider_CoreML symbol not found in {}",
+            dylib_path.display()
+        ));
+    }
+
+    type AppendCoreMlFn =
+        unsafe extern "C" fn(*mut ort::sys::OrtSessionOptions, u32) -> ort::sys::OrtStatusPtr;
+    let append_fn: AppendCoreMlFn = unsafe { std::mem::transmute(sym) };
+    let status = unsafe { append_fn(builder.ptr_mut(), flags) };
+    if !status.0.is_null() {
+        let msg = unsafe {
+            let api = ort::api();
+            let ptr = (api.GetErrorMessage)(status.0);
+            let s = if ptr.is_null() {
+                "unknown CoreML V1 status error".to_string()
+            } else {
+                CStr::from_ptr(ptr).to_string_lossy().into_owned()
+            };
+            (api.ReleaseStatus)(status.0);
+            s
+        };
+        return Err(anyhow!(
+            "OrtSessionOptionsAppendExecutionProvider_CoreML({target_ep}) failed: {msg}"
+        ));
+    }
+    Ok(())
+}
+
+fn build_ep_dispatch(ep_id: &str, device_id: i32) -> Option<ExecutionProviderDispatch> {
+    let dev = device_id.max(0);
+    match ep_id {
+        "coreml" => Some(
+            ep::CoreML::default()
+                .with_compute_units(ep::coreml::ComputeUnits::All)
+                .build(),
+        ),
+        "coreml-gpu" => Some(
+            ep::CoreML::default()
+                .with_compute_units(ep::coreml::ComputeUnits::CPUAndGPU)
+                .build(),
+        ),
+        "coreml-ane" => Some(
+            ep::CoreML::default()
+                .with_compute_units(ep::coreml::ComputeUnits::CPUAndNeuralEngine)
+                .build(),
+        ),
+        "cuda" => Some(ep::CUDA::default().with_device_id(dev).build()),
+        "tensorrt" => Some(ep::TensorRT::default().with_device_id(dev).build()),
+        "rocm" => Some(ep::ROCm::default().with_device_id(dev).build()),
+        "migraphx" => Some(ep::MIGraphX::default().with_device_id(dev).build()),
+        "directml" => Some(ep::DirectML::default().with_device_id(dev).build()),
+        "directml-npu" => Some(
+            ep::DirectML::default()
+                .with_device_filter(ep::directml::DeviceFilter::Npu)
+                .build(),
+        ),
+        "openvino" => Some(ep::OpenVINO::default().build()),
+        "qnn" => Some(ep::QNN::default().with_device_id(dev).build()),
+        "onednn" => Some(ep::OneDNN::default().build()),
+        "acl" => Some(ep::ACL::default().build()),
+        "xnnpack" => Some(ep::XNNPACK::default().build()),
+        "webgpu" => Some(ep::WebGPU::default().with_device_id(dev).build()),
+        _ => None,
+    }
+}
 
 /// Retrieval instruction the English BGE v1.5 models expect on queries (never on documents).
 pub const BGE_EN_QUERY_PREFIX: &str = "Represent this sentence for searching relevant passages: ";
@@ -1299,6 +1785,11 @@ pub trait Embedder: Send + Sync {
     fn embed_query(&self, text: &str) -> Result<Vec<f32>> {
         self.embed_document(text)
     }
+    /// Actual runtime execution provider active for this embedder (e.g. `"cpu"`, `"coreml"`,
+    /// `"cuda"`, or `"cpu (fallback from cuda)"`). Returns `None` for non-ONNX backends.
+    fn active_execution_provider(&self) -> Option<String> {
+        None
+    }
 }
 
 pub fn encode_vector(vec: &[f32]) -> Vec<u8> {
@@ -1708,6 +2199,8 @@ pub struct OnnxEmbedder {
     micro_batch_size: usize,
     intra_threads: usize,
     num_sessions: usize,
+    execution_provider: String,
+    device_id: i32,
     prefixes: EmbedPrefixes,
     inner: OnceLock<Result<OnnxRuntimePool, String>>,
 }
@@ -1723,6 +2216,7 @@ struct OnnxRuntimePool {
     tokenizer: Tokenizer,
     sessions: Vec<Mutex<OnnxSessionSlot>>,
     has_token_type_ids: bool,
+    active_ep: String,
 }
 
 impl OnnxEmbedder {
@@ -1763,6 +2257,8 @@ impl OnnxEmbedder {
             micro_batch_size: spec.micro_batch_size.max(1),
             intra_threads: intra_threads.clamp(1, 16),
             num_sessions: 1,
+            execution_provider: "cpu".to_string(),
+            device_id: 0,
             prefixes,
             inner: OnceLock::new(),
         }
@@ -1770,6 +2266,12 @@ impl OnnxEmbedder {
 
     pub fn with_num_sessions(mut self, num_sessions: usize) -> Self {
         self.num_sessions = num_sessions.clamp(1, 4);
+        self
+    }
+
+    pub fn with_execution_provider(mut self, execution_provider: &str, device_id: i32) -> Self {
+        self.execution_provider = normalize_execution_provider(execution_provider);
+        self.device_id = device_id.max(0);
         self
     }
 
@@ -1800,6 +2302,8 @@ impl OnnxEmbedder {
                 self.max_length,
                 self.intra_threads,
                 self.num_sessions,
+                &self.execution_provider,
+                self.device_id,
             )
             .map_err(|e| format!("{e:#}"))
         });
@@ -1809,6 +2313,136 @@ impl OnnxEmbedder {
         }
     }
 
+    fn build_cpu_session(
+        env: &Environment,
+        onnx_path: &Path,
+        intra_threads: usize,
+    ) -> Result<Session> {
+        Session::builder(env)
+            .map_err(|e| anyhow!("Session::builder: {e}"))?
+            .with_optimization_level(GraphOptimizationLevel::All)
+            .map_err(|e| anyhow!("with_optimization_level: {e}"))?
+            .with_intra_threads(intra_threads)
+            .map_err(|e| anyhow!("with_intra_threads: {e}"))?
+            .with_inter_threads(1)
+            .map_err(|e| anyhow!("with_inter_threads: {e}"))?
+            .with_memory_pattern(false)
+            .map_err(|e| anyhow!("with_memory_pattern: {e}"))?
+            .commit_from_file(onnx_path)
+            .map_err(|e| anyhow!("load ONNX model {}: {e}", onnx_path.display()))
+    }
+
+    fn build_session_with_ep(
+        env: &Environment,
+        dylib_path: &Path,
+        onnx_path: &Path,
+        intra_threads: usize,
+        target_ep: &str,
+        device_id: i32,
+    ) -> Result<(Session, String)> {
+        let _ = dylib_path;
+        if target_ep == "cpu" {
+            let sess = Self::build_cpu_session(env, onnx_path, intra_threads)?;
+            return Ok((sess, "cpu".to_string()));
+        }
+        if let Some(hw_ep) = build_ep_dispatch(target_ep, device_id) {
+            let try_hw = Session::builder(env)
+                .map_err(|e| anyhow!("Session::builder: {e}"))
+                .and_then(|b| {
+                    b.with_optimization_level(GraphOptimizationLevel::All)
+                        .map_err(|e| anyhow!("with_optimization_level: {e}"))
+                })
+                .and_then(|b| {
+                    b.with_intra_threads(intra_threads)
+                        .map_err(|e| anyhow!("with_intra_threads: {e}"))
+                })
+                .and_then(|b| {
+                    b.with_inter_threads(1)
+                        .map_err(|e| anyhow!("with_inter_threads: {e}"))
+                })
+                .and_then(|b| {
+                    b.with_memory_pattern(false)
+                        .map_err(|e| anyhow!("with_memory_pattern: {e}"))
+                })
+                .and_then(|b| {
+                    b.with_execution_providers([
+                        hw_ep.error_on_failure(),
+                        ep::CPU::default().build(),
+                    ])
+                    .map_err(|e| anyhow!("register execution provider '{target_ep}': {e}"))
+                })
+                .and_then(|mut b| {
+                    b.commit_from_file(onnx_path)
+                        .map_err(|e| anyhow!("commit ONNX session with '{target_ep}': {e}"))
+                });
+            match try_hw {
+                Ok(sess) => return Ok((sess, target_ep.to_string())),
+                Err(v2_err) => {
+                    // ORT 1.16–1.20.x (including Kiroku's bundled ORT 1.20.1) does not accept
+                    // "CoreML" in generic SessionOptionsAppendExecutionProvider; fall back to
+                    // the exported V1 C symbol OrtSessionOptionsAppendExecutionProvider_CoreML.
+                    #[cfg(target_os = "macos")]
+                    if matches!(target_ep, "coreml" | "coreml-gpu" | "coreml-ane")
+                        && v2_err.to_string().contains("Unknown provider name")
+                    {
+                        let try_v1 = Session::builder(env)
+                            .map_err(|e| anyhow!("Session::builder: {e}"))
+                            .and_then(|b| {
+                                b.with_optimization_level(GraphOptimizationLevel::All)
+                                    .map_err(|e| anyhow!("with_optimization_level: {e}"))
+                            })
+                            .and_then(|b| {
+                                b.with_intra_threads(intra_threads)
+                                    .map_err(|e| anyhow!("with_intra_threads: {e}"))
+                            })
+                            .and_then(|b| {
+                                b.with_inter_threads(1)
+                                    .map_err(|e| anyhow!("with_inter_threads: {e}"))
+                            })
+                            .and_then(|b| {
+                                b.with_memory_pattern(false)
+                                    .map_err(|e| anyhow!("with_memory_pattern: {e}"))
+                            })
+                            .and_then(|mut b| {
+                                register_coreml_v1_legacy(dylib_path, &mut b, target_ep)?;
+                                Ok(b)
+                            })
+                            .and_then(|b| {
+                                b.with_execution_providers([ep::CPU::default().build()])
+                                    .map_err(|e| anyhow!("register CPU fallback: {e}"))
+                            })
+                            .and_then(|mut b| {
+                                b.commit_from_file(onnx_path).map_err(|e| {
+                                    anyhow!("commit ONNX session with CoreML V1 '{target_ep}': {e}")
+                                })
+                            });
+                        match try_v1 {
+                            Ok(sess) => return Ok((sess, target_ep.to_string())),
+                            Err(v1_err) => {
+                                eprintln!(
+                                    "[kiroku] WARNING: ONNX execution provider '{target_ep}' unavailable or incompatible with {} ({v1_err}); falling back cleanly to CPU.",
+                                    onnx_path.display()
+                                );
+                                let cpu_sess =
+                                    Self::build_cpu_session(env, onnx_path, intra_threads)?;
+                                return Ok((cpu_sess, format!("cpu (fallback from {target_ep})")));
+                            }
+                        }
+                    }
+                    eprintln!(
+                        "[kiroku] WARNING: ONNX execution provider '{target_ep}' unavailable or incompatible with {} ({v2_err}); falling back cleanly to CPU.",
+                        onnx_path.display()
+                    );
+                    let cpu_sess = Self::build_cpu_session(env, onnx_path, intra_threads)?;
+                    return Ok((cpu_sess, format!("cpu (fallback from {target_ep})")));
+                }
+            }
+        }
+        let cpu_sess = Self::build_cpu_session(env, onnx_path, intra_threads)?;
+        Ok((cpu_sess, format!("cpu (fallback from {target_ep})")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn init_pool(
         model_dir: &Path,
         onnx_filename: &str,
@@ -1816,25 +2450,10 @@ impl OnnxEmbedder {
         max_length: usize,
         intra_threads: usize,
         num_sessions: usize,
+        configured_ep: &str,
+        device_id: i32,
     ) -> Result<OnnxRuntimePool> {
-        static ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
-        let ort_res = ORT_ENV.get_or_init(|| {
-            if !dylib_path.exists() {
-                return Err(format!(
-                    "ONNXRuntime library not found at {} (run `kiroku init` to download)",
-                    dylib_path.display()
-                ));
-            }
-            let builder =
-                ort::init_from(dylib_path).map_err(|e| format!("ort::init_from failed: {e}"))?;
-            builder
-                .build()
-                .map_err(|e| format!("ort env build failed: {e}"))
-        });
-        let env = match ort_res {
-            Ok(e) => e,
-            Err(msg) => return Err(anyhow!("{msg}")),
-        };
+        let env = get_or_init_ort_env(dylib_path)?;
 
         let mut onnx_path = model_dir.join(onnx_filename);
         if !onnx_path.exists() {
@@ -1854,22 +2473,35 @@ impl OnnxEmbedder {
             ));
         }
 
+        let norm_ep = normalize_execution_provider(configured_ep);
+        let target_ep = if norm_ep == "auto" {
+            let avail = probe_ort_available_providers(dylib_path);
+            resolve_auto_execution_provider(std::env::consts::OS, &avail).to_string()
+        } else {
+            norm_ep
+        };
+
         let mut sessions = Vec::with_capacity(num_sessions);
         let mut has_token_type_ids = false;
+        let mut active_ep = "cpu".to_string();
         for idx in 0..num_sessions {
-            let session = Session::builder(env)
-                .map_err(|e| anyhow!("Session::builder: {e}"))?
-                .with_optimization_level(GraphOptimizationLevel::All)
-                .map_err(|e| anyhow!("with_optimization_level: {e}"))?
-                .with_intra_threads(intra_threads)
-                .map_err(|e| anyhow!("with_intra_threads: {e}"))?
-                .with_inter_threads(1)
-                .map_err(|e| anyhow!("with_inter_threads: {e}"))?
-                .with_memory_pattern(false)
-                .map_err(|e| anyhow!("with_memory_pattern: {e}"))?
-                .commit_from_file(&onnx_path)
-                .map_err(|e| anyhow!("load ONNX model {}: {e}", onnx_path.display()))?;
+            let ep_for_slot = if idx == 0 {
+                target_ep.as_str()
+            } else if active_ep.starts_with("cpu") {
+                "cpu"
+            } else {
+                active_ep.as_str()
+            };
+            let (session, resolved_ep) = Self::build_session_with_ep(
+                env,
+                dylib_path,
+                &onnx_path,
+                intra_threads,
+                ep_for_slot,
+                device_id,
+            )?;
             if idx == 0 {
+                active_ep = resolved_ep;
                 has_token_type_ids = session
                     .inputs()
                     .iter()
@@ -1892,6 +2524,7 @@ impl OnnxEmbedder {
             tokenizer,
             sessions,
             has_token_type_ids,
+            active_ep,
         })
     }
 
@@ -2217,6 +2850,10 @@ impl Embedder for OnnxEmbedder {
         let mut res = self.embed_raw(&[format!("{}{text}", self.prefixes.query)])?;
         res.pop().ok_or_else(|| anyhow!("empty embedding output"))
     }
+
+    fn active_execution_provider(&self) -> Option<String> {
+        self.get_or_init().ok().map(|p| p.active_ep.clone())
+    }
 }
 
 /// Construct the configured embedder.
@@ -2284,6 +2921,10 @@ pub fn create_embedder(config: &ChronicleConfig) -> Option<Box<dyn Embedder>> {
                     threads,
                 )
                 .with_num_sessions(sessions)
+                .with_execution_provider(
+                    &config.embedding_execution_provider,
+                    config.embedding_device_id,
+                )
                 .with_prefixes(prefixes),
             ))
         }

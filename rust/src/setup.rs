@@ -49,6 +49,10 @@ pub struct InitOptions<'a> {
     pub embed_dims: Option<usize>,
     /// Optional OpenAI-compatible HTTP endpoint URL when `embed_model == Some("http")`.
     pub embed_http_url: Option<&'a str>,
+    /// Optional ONNX Runtime execution provider (`"cpu"` | `"auto"` | `"coreml"` | `"cuda"` | `"directml"` | etc.).
+    pub embed_ep: Option<&'a str>,
+    /// Optional accelerator device ordinal for multi-GPU hosts (default `0`).
+    pub embed_device_id: Option<i32>,
 }
 
 /// Read-only hardware & local inference environment snapshot for model tier selection.
@@ -672,7 +676,20 @@ pub fn run_hardware_probe(config: &ChronicleConfig) -> Value {
         local_llm_processes: probe_local_llm_processes(),
         local_http_endpoints: probe_local_http_endpoints(),
     };
-    recommend_from_hardware(&snap)
+    let mut report = recommend_from_hardware(&snap);
+    let ort_avail = crate::embedder::probe_ort_available_providers(&config.ort_dylib_path());
+    let ep_catalog = crate::embedder::build_execution_provider_catalog_json(
+        &snap.os,
+        &snap.arch,
+        snap.gpu_hint.as_deref(),
+        &ort_avail,
+        &config.embedding_execution_provider,
+        None,
+    );
+    if let Some(obj) = report.as_object_mut() {
+        obj.insert("execution_providers".into(), ep_catalog);
+    }
+    report
 }
 
 fn download_file_atomic(url: &str, dst: &Path, expected_sha256: Option<&str>) -> Result<u64> {
@@ -997,6 +1014,8 @@ pub fn write_default_config_toml_with_options(
         default_spec.model_id,
         None,
         None,
+        None,
+        None,
     )
 }
 
@@ -1012,6 +1031,8 @@ fn write_config_toml_full(
     embed_model: &str,
     embed_dims: Option<usize>,
     embed_http_url: Option<&str>,
+    embed_ep: Option<&str>,
+    embed_device_id: Option<i32>,
 ) -> Result<bool> {
     let cfg_path = config.config_toml_path();
     if cfg_path.exists() && !force {
@@ -1046,6 +1067,17 @@ fn write_config_toml_full(
         Some(d) => format!("dims = {d}"),
         None => "# dims = 768  (MRL truncation override for ONNX, or auto-detected for HTTP)"
             .to_string(),
+    };
+    let ep_line = match embed_ep.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ep) => format!(
+            "execution_provider = {:?}",
+            crate::config::normalize_execution_provider(ep)
+        ),
+        None => "# execution_provider = \"cpu\"  (\"cpu\" | \"auto\" | \"coreml\" | \"cuda\" | \"rocm\" | \"directml\" | \"openvino\" | \"qnn\" | \"xnnpack\" | \"webgpu\")".to_string(),
+    };
+    let device_id_line = match embed_device_id {
+        Some(id) if id > 0 => format!("device_id = {id}"),
+        _ => "# device_id = 0  (optional multi-GPU accelerator ordinal)".to_string(),
     };
     let tmpl = format!(
         r#"# Kiroku (記録) local configuration
@@ -1082,6 +1114,8 @@ model = "{embed_model}"
 # Optional OpenAI-compatible local endpoint when backend = "http":
 {http_url_line}
 {dims_line}
+{ep_line}
+{device_id_line}
 # Query/document prefixes (unset: model-specific defaults apply; "" disables):
 # query_prefix = "search_query: "
 # doc_prefix = "search_document: "
@@ -1241,12 +1275,15 @@ pub fn run_init_with_watcher(
 /// Update `[embedder]` keys in an existing `config.toml` atomically (`0600` tmp+rename)
 /// without wiping unrelated user settings. When switching to a different model or backend,
 /// clears stale model-specific pins/thresholds/prefixes so old settings never poison the new tier.
+#[allow(clippy::too_many_arguments)]
 fn update_existing_config_embedder(
     cfg_path: &Path,
     backend: &str,
     model: &str,
     dims: Option<usize>,
     http_url: Option<&str>,
+    embed_ep: Option<&str>,
+    embed_device_id: Option<i32>,
     embed_new_turns: bool,
 ) -> Result<bool> {
     let raw = fs::read_to_string(cfg_path)?;
@@ -1303,6 +1340,18 @@ fn update_existing_config_embedder(
         } else if backend_changed {
             t.remove("http_url");
         }
+        if let Some(ep) = embed_ep.map(str::trim).filter(|s| !s.is_empty()) {
+            t.insert(
+                "execution_provider".into(),
+                toml::Value::String(crate::config::normalize_execution_provider(ep)),
+            );
+        }
+        if let Some(dev_id) = embed_device_id {
+            t.insert(
+                "device_id".into(),
+                toml::Value::Integer(dev_id.max(0) as i64),
+            );
+        }
         if model_changed || backend_changed {
             // Clear stale model-specific pins, cosine thresholds, and prefixes from the prior backend/model.
             t.remove("model_sha256");
@@ -1357,6 +1406,8 @@ pub fn run_init_with_options(
             embed_model: None,
             embed_dims: None,
             embed_http_url: None,
+            embed_ep: None,
+            embed_device_id: None,
         },
     )
 }
@@ -1408,8 +1459,11 @@ pub fn run_init_full(config: &ChronicleConfig, opts: InitOptions<'_>) -> Result<
 
     // Resolve requested embedder mode & spec
     let raw_choice = opts.embed_model.map(str::trim).filter(|s| !s.is_empty());
-    let explicit_embed_switch =
-        raw_choice.is_some() || opts.embed_dims.is_some() || opts.embed_http_url.is_some();
+    let explicit_embed_switch = raw_choice.is_some()
+        || opts.embed_dims.is_some()
+        || opts.embed_http_url.is_some()
+        || opts.embed_ep.is_some()
+        || opts.embed_device_id.is_some();
     let upgrading_from_none = existing_backend
         .as_deref()
         .is_some_and(|b| b == "none" || b == "disabled")
@@ -1710,13 +1764,15 @@ pub fn run_init_full(config: &ChronicleConfig, opts: InitOptions<'_>) -> Result<
         &effective_model,
         effective_dims,
         effective_http_url.as_deref(),
+        opts.embed_ep,
+        opts.embed_device_id,
     )?;
 
     if !cfg_created && let Some(raw_aliases) = opts.user_aliases {
         let _ = run_set_user_aliases(config, raw_aliases)?;
     }
 
-    // If upgrading an existing `--skip-model` install OR explicitly switching `--embed-model`/`--embed-dims`,
+    // If upgrading an existing `--skip-model` install OR explicitly switching `--embed-model`/`--embed-dims`/`--embed-ep`,
     // update `[embedder]` atomically in existing config.toml so disk and config stay 100% consistent.
     let mut cfg_upgraded_to_onnx = false;
     let mut cfg_embedder_updated = false;
@@ -1727,6 +1783,8 @@ pub fn run_init_full(config: &ChronicleConfig, opts: InitOptions<'_>) -> Result<
             &effective_model,
             effective_dims,
             effective_http_url.as_deref(),
+            opts.embed_ep,
+            opts.embed_device_id,
             effective_embed,
         )?;
         cfg_upgraded_to_onnx = effective_backend == "onnx";
@@ -1812,7 +1870,7 @@ pub fn run_init_full(config: &ChronicleConfig, opts: InitOptions<'_>) -> Result<
 
 /// Concise capability rundown for the current binary release (surfaced in `kiroku doctor`
 /// and once per lineage in `[UPGRADED: ...]` on the first `kiroku_boot` after an upgrade).
-pub const RELEASE_HIGHLIGHTS: &str = "Dead-PID sleep recovery & Claude subscription auth_error detection (#27), built-in helium/carbon Gemini lineages (#28), T3 Code thread-title enrichment (#29), strict <10 KiB inline kiroku_pending (#30), and causal_links validation + orphan embedding pruning (#31)";
+pub const RELEASE_HIGHLIGHTS: &str = "Bulk parallel embedding in backfill-prepare & index_raw_turns (#32) + cross-platform configurable ONNX hardware execution providers (CoreML/ANE, CUDA, TensorRT, ROCm, DirectML, OpenVINO, QNN, XNNPACK, WebGPU) in config/hardware/doctor (#33)";
 
 /// Fast (~50 ms) health check across SQLite integrity, FTS/embedding coverage, ONNX assets,
 /// live daemon state, socket permissions, and backup freshness.
@@ -2186,6 +2244,9 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
             "model_sha256_pinned": config.embedding_model_sha256,
             "ort_sha256": ort_sha256,
             "ort_sha256_pinned": config.ort_sha256,
+            "execution_provider_configured": config.embedding_execution_provider,
+            "device_id": config.embedding_device_id,
+            "execution_providers": hardware_report["execution_providers"],
             "http_url": config.embedding_http_url,
             "min_similarity": ((min_similarity(
                 config,
@@ -8636,7 +8697,11 @@ pub fn run_backfill_prepare_with_options(
 
     let mut index_summary = json!({"skipped": true});
     if index_raw && !turns.is_empty() {
-        let store = ChronicleStore::open(config.clone())?;
+        let mut bulk_cfg = config.clone();
+        if embed {
+            crate::embedder::apply_bulk_embed_tuning(&mut bulk_cfg);
+        }
+        let store = ChronicleStore::open(bulk_cfg)?;
         index_summary = store.index_raw_turns(&turns, embed)?;
     }
 
