@@ -2277,6 +2277,25 @@ impl ChronicleConfig {
     }
 
     pub fn models_dir(&self) -> PathBuf {
+        if crate::embedder::lookup_onnx_model(&self.embedding_model).is_none() {
+            let trimmed = self.embedding_model.trim();
+            if !trimmed.is_empty()
+                && !trimmed.contains("..")
+                && !trimmed.contains('/')
+                && !trimmed.contains('\\')
+            {
+                let custom_local = self.data_dir.join("models").join(trimmed);
+                if custom_local.is_dir() {
+                    return custom_local;
+                }
+            }
+            if !trimmed.is_empty() {
+                let explicit = expand_tilde(trimmed);
+                if explicit.is_dir() && explicit.join("tokenizer.json").is_file() {
+                    return explicit;
+                }
+            }
+        }
         let spec = crate::embedder::lookup_onnx_model(&self.embedding_model)
             .unwrap_or_else(crate::embedder::default_onnx_spec);
         let local = self.data_dir.join("models").join(spec.dir_slug);

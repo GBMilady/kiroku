@@ -398,6 +398,15 @@ pub struct ExecutionProviderCatalog {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomEmbedderModelInfo {
+    pub id: String,
+    pub path: String,
+    pub onnx_file: String,
+    pub dims_hint: Option<usize>,
+    pub disk_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EmbedderCatalogSnapshot {
     pub hardware: HardwareProbeSummary,
     pub recommended_en: String,
@@ -406,7 +415,9 @@ pub struct EmbedderCatalogSnapshot {
     pub http_available: bool,
     pub rationale: String,
     pub kiroku_bin: Option<String>,
+    pub models_dir: String,
     pub models: Vec<EmbedderModelSpecInfo>,
+    pub custom_models: Vec<CustomEmbedderModelInfo>,
     pub execution_providers: ExecutionProviderCatalog,
 }
 
@@ -3467,6 +3478,8 @@ impl DesktopStore {
         let execution_providers =
             parse_execution_provider_catalog(ep_val, &cfg_ep, &hardware.os, &hardware.arch);
 
+        let custom_models = scan_custom_onnx_models(&models_root);
+
         Ok(EmbedderCatalogSnapshot {
             hardware,
             recommended_en,
@@ -3475,13 +3488,16 @@ impl DesktopStore {
             http_available,
             rationale,
             kiroku_bin: kiroku_bin.map(|p| p.to_string_lossy().into_owned()),
+            models_dir: models_root.display().to_string(),
             models,
+            custom_models,
             execution_providers,
         })
     }
 
-    /// Download and activate a canonical ONNX embedding model preset via the installed
-    /// `kiroku` CLI (`kiroku init --embed-model <preset>`), enforcing SHA-256 verification.
+    /// Download a canonical ONNX embedding model preset into `<data_dir>/models/<slug>` via
+    /// the installed `kiroku` CLI (preserving SHA-256 verification) WITHOUT mutating `config.toml`
+    /// or disrupting the active daemon — selection happens explicitly in the Active Model dropdown.
     pub fn download_embedder_model(&self, preset: &str) -> Result<EmbedderDownloadResult> {
         let norm = preset.trim().to_ascii_lowercase();
         let spec = BUILTIN_ONNX_MODELS
@@ -3500,50 +3516,87 @@ impl DesktopStore {
                 spec.model_id
             )
         })?;
-        let out = std::process::Command::new(&bin)
-            .arg("--data-dir")
-            .arg(data_dir)
-            .args(["init", "--embed-model", spec.preset])
-            .output()
-            .with_context(|| format!("failed to launch {}", bin.display()))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let detail = if !stderr.is_empty() { stderr } else { stdout };
-            anyhow::bail!("kiroku init --embed-model {} failed: {detail}", spec.preset);
+        let stage_dir = data_dir.join(format!(
+            ".model-stage-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&stage_dir)
+            .with_context(|| format!("failed to create staging dir {}", stage_dir.display()))?;
+
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.arg("--data-dir")
+            .arg(&stage_dir)
+            .args(["init", "--embed-model", spec.preset, "--no-watcher"])
+            .env("KIROKU_NO_DAEMON", "1");
+        let existing_ort = find_existing_ort_dylib(data_dir);
+        if let Some(ort) = &existing_ort {
+            cmd.env("ORT_DYLIB_PATH", ort);
         }
-        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
-        let mdir = data_dir.join("models").join(spec.dir_slug);
-        let installed =
-            mdir.join(spec.onnx_local_name).is_file() && mdir.join("tokenizer.json").is_file();
-        let daemon_reloaded = parsed
-            .get("daemon_reloaded")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let needs_reembed = parsed
-            .get("next_steps")
-            .and_then(|v| v.as_array())
-            .is_some_and(|arr| {
-                arr.iter()
-                    .filter_map(|x| x.as_str())
-                    .any(|s| s.contains("embed-missing"))
-            });
-        let summary = if needs_reembed {
-            format!(
-                "{} ready. Run `kiroku embed-missing --rechunk` to re-index existing turns.",
-                spec.model_id
-            )
-        } else {
-            format!("{} downloaded & activated.", spec.model_id)
-        };
-        Ok(EmbedderDownloadResult {
-            preset: spec.preset.to_string(),
-            model_id: spec.model_id.to_string(),
-            installed,
-            daemon_reloaded,
-            needs_reembed,
-            summary,
-        })
+
+        let out = cmd
+            .output()
+            .with_context(|| format!("failed to launch {}", bin.display()));
+        let res = (|| -> Result<EmbedderDownloadResult> {
+            let out = out?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let detail = if !stderr.is_empty() { stderr } else { stdout };
+                anyhow::bail!("kiroku init --embed-model {} failed: {detail}", spec.preset);
+            }
+            let staged_model = stage_dir.join("models").join(spec.dir_slug);
+            let dest_models_root = data_dir.join("models");
+            let dest_model = dest_models_root.join(spec.dir_slug);
+            if !staged_model.join(spec.onnx_local_name).is_file()
+                || !staged_model.join("tokenizer.json").is_file()
+            {
+                anyhow::bail!(
+                    "downloaded preset {} is missing expected ONNX/tokenizer files",
+                    spec.preset
+                );
+            }
+            std::fs::create_dir_all(&dest_models_root)?;
+            if dest_model.exists() {
+                std::fs::remove_dir_all(&dest_model)?;
+            }
+            std::fs::rename(&staged_model, &dest_model)?;
+
+            // Also move ORT runtime into <data_dir>/lib if none was present before.
+            let staged_lib = stage_dir.join("lib");
+            if existing_ort.is_none() && staged_lib.is_dir() {
+                let dest_lib = data_dir.join("lib");
+                std::fs::create_dir_all(&dest_lib)?;
+                if let Ok(entries) = std::fs::read_dir(&staged_lib) {
+                    for entry in entries.flatten() {
+                        let target = dest_lib.join(entry.file_name());
+                        if !target.exists() {
+                            let _ = std::fs::rename(entry.path(), target);
+                        }
+                    }
+                }
+            }
+
+            let installed = dest_model.join(spec.onnx_local_name).is_file()
+                && dest_model.join("tokenizer.json").is_file();
+            Ok(EmbedderDownloadResult {
+                preset: spec.preset.to_string(),
+                model_id: spec.model_id.to_string(),
+                installed,
+                daemon_reloaded: false,
+                needs_reembed: false,
+                summary: format!(
+                    "{} downloaded. Select it in Active Embedding Model to switch.",
+                    spec.model_id
+                ),
+            })
+        })();
+
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        res
     }
 
     /// Atomically apply an allowlisted, comment-preserving `toml_edit` patch to `config.toml`
@@ -8014,6 +8067,90 @@ fn read_embedder_progress_config(data_dir: &Path) -> (String, String, i64) {
     (backend, model, dims)
 }
 
+fn find_existing_ort_dylib(data_dir: &Path) -> Option<PathBuf> {
+    let lib_name = if cfg!(target_os = "macos") {
+        "libonnxruntime.dylib"
+    } else if cfg!(target_os = "windows") {
+        "onnxruntime.dll"
+    } else {
+        "libonnxruntime.so"
+    };
+    let p = data_dir.join("lib").join(lib_name);
+    p.is_file().then_some(p)
+}
+
+fn scan_custom_onnx_models(models_root: &Path) -> Vec<CustomEmbedderModelInfo> {
+    let Ok(entries) = std::fs::read_dir(models_root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        if BUILTIN_ONNX_MODELS
+            .iter()
+            .any(|spec| spec.dir_slug.eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
+        if !path.join("tokenizer.json").is_file() {
+            continue;
+        }
+        let mut onnx_file: Option<String> =
+            ["model_int8.onnx", "model_optimized.onnx", "model.onnx"]
+                .iter()
+                .find(|cand| path.join(cand).is_file())
+                .map(|s| (*s).to_string());
+        if onnx_file.is_none()
+            && let Ok(sub) = std::fs::read_dir(&path)
+        {
+            let mut found: Vec<String> = sub
+                .flatten()
+                .filter_map(|e| {
+                    let p = e.path();
+                    (p.is_file()
+                        && p.extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("onnx")))
+                    .then(|| e.file_name().to_string_lossy().into_owned())
+                })
+                .collect();
+            found.sort();
+            onnx_file = found.into_iter().next();
+        }
+        let Some(onnx_file) = onnx_file else {
+            continue;
+        };
+        let dims_hint = std::fs::read_to_string(path.join("config.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|v| {
+                v.get("hidden_size")
+                    .or_else(|| v.get("d_model"))
+                    .or_else(|| v.get("embedding_size"))
+                    .and_then(|n| n.as_u64())
+                    .map(|n| n as usize)
+            });
+        out.push(CustomEmbedderModelInfo {
+            id: name.to_string(),
+            path: path.display().to_string(),
+            onnx_file,
+            dims_hint,
+            disk_bytes: dir_size_bytes(&path),
+        });
+    }
+    out.sort_by_key(|a| a.id.to_lowercase());
+    out
+}
+
 fn canonical_execution_provider(raw: &str) -> Option<&'static str> {
     let norm = raw.trim().to_ascii_lowercase().replace('_', "-");
     match norm.as_str() {
@@ -10188,6 +10325,28 @@ old-alias = "neon"
         let fallback = parse_execution_provider_catalog(None, "cpu", "macos", "aarch64");
         assert_eq!(fallback.providers.len(), 1);
         assert_eq!(fallback.providers[0].id, "cpu");
+
+        // Custom ONNX model discovery under <data_dir>/models/
+        let models_root = dir.join("models");
+        let custom_ok = models_root.join("qwen3-embed-fp16");
+        std::fs::create_dir_all(&custom_ok).unwrap();
+        std::fs::write(custom_ok.join("model_fp16.onnx"), b"fake-onnx").unwrap();
+        std::fs::write(custom_ok.join("tokenizer.json"), b"{}").unwrap();
+        std::fs::write(custom_ok.join("config.json"), r#"{"hidden_size": 1024}"#).unwrap();
+        // Built-in slug & incomplete dir must be ignored
+        let builtin_dir = models_root.join("bge-base-en-v1.5-onnx-int8");
+        std::fs::create_dir_all(&builtin_dir).unwrap();
+        std::fs::write(builtin_dir.join("model_int8.onnx"), b"x").unwrap();
+        std::fs::write(builtin_dir.join("tokenizer.json"), b"{}").unwrap();
+        let incomplete = models_root.join("missing-tokenizer");
+        std::fs::create_dir_all(&incomplete).unwrap();
+        std::fs::write(incomplete.join("model.onnx"), b"x").unwrap();
+
+        let customs = scan_custom_onnx_models(&models_root);
+        assert_eq!(customs.len(), 1);
+        assert_eq!(customs[0].id, "qwen3-embed-fp16");
+        assert_eq!(customs[0].onnx_file, "model_fp16.onnx");
+        assert_eq!(customs[0].dims_hint, Some(1024));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

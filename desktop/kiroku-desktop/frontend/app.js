@@ -6301,13 +6301,7 @@
     showToast(`Downloading ${model.model_id} (~${model.approx_disk_mb} MB)…`);
     try {
       const res = await invoke('download_embedder_model', { preset: model.preset });
-      const [cfg, cat] = await Promise.all([
-        invoke('get_config_redacted'),
-        invoke('get_embedder_catalog'),
-      ]);
-      state.embedderCatalog = cat;
-      state.configOriginal = cfg;
-      state.configDraft = JSON.parse(JSON.stringify(cfg));
+      state.embedderCatalog = await invoke('get_embedder_catalog');
       renderConfigPath(cfg);
       showToast(res.summary);
       if (res.needs_reembed) {
@@ -6324,26 +6318,49 @@
   }
 
   function embedderSelectOptions(d, cat) {
-    const models = (cat && cat.models) || [
-      { preset: 'balanced', model_id: 'BAAI/bge-base-en-v1.5', dims: 768, installed: false, recommended_en: true },
-      { preset: 'fast', model_id: 'BAAI/bge-small-en-v1.5', dims: 384, installed: false },
-      { preset: 'multilingual', model_id: 'Snowflake/snowflake-arctic-embed-m-v2.0', dims: 256, installed: false },
-      { preset: 'heavy', model_id: 'BAAI/bge-m3', dims: 1024, installed: false },
-    ];
-    const opts = models.map((m) => {
-      const tags = [];
+    const models = (cat && cat.models) || [];
+    const installedBuiltins = models.filter((m) => m.installed);
+    const opts = installedBuiltins.map((m) => {
+      const mb = m.disk_bytes > 0 ? `${Math.round(m.disk_bytes / (1024 * 1024))} MB` : `${m.approx_disk_mb || '?'} MB`;
+      const tags = [m.preset.toUpperCase(), `${m.dims}D`];
       if (m.recommended_en) tags.push('REC');
       else if (m.recommended_cjk) tags.push('CJK');
-      tags.push(m.installed ? 'ON DISK' : `${m.approx_disk_mb || '?'} MB`);
+      tags.push(mb);
       return {
         value: `onnx:${m.model_id}`,
         label: m.model_id,
-        sub: `${m.preset.toUpperCase()} · ${m.dims}D · ${tags.join(' · ')}`,
-        color: m.installed ? token('emerald') : m.recommended_en ? token('cyan') : token('text-muted'),
+        sub: tags.join(' · '),
+        color: token('emerald'),
       };
     });
-    if (d.embedder_backend === 'onnx' && d.embedder_model && !opts.some((o) => o.value.toLowerCase() === `onnx:${d.embedder_model.toLowerCase()}`)) {
-      opts.unshift({ value: `onnx:${d.embedder_model}`, label: d.embedder_model, sub: 'CUSTOM ONNX', color: token('cyan') });
+
+    const customs = (cat && cat.custom_models) || [];
+    customs.forEach((c) => {
+      const mb = c.disk_bytes > 0 ? `${Math.max(1, Math.round(c.disk_bytes / (1024 * 1024)))} MB` : '';
+      const tags = ['CUSTOM'];
+      if (c.dims_hint) tags.push(`${c.dims_hint}D`);
+      if (mb) tags.push(mb);
+      opts.push({
+        value: `onnx:${c.id}`,
+        label: c.id,
+        sub: tags.join(' · '),
+        title: `${c.path} (${c.onnx_file})`,
+        color: token('cyan'),
+      });
+    });
+
+    if (
+      (d.embedder_backend || 'onnx').toLowerCase() === 'onnx'
+      && d.embedder_model
+      && !opts.some((o) => o.value.toLowerCase() === `onnx:${d.embedder_model.toLowerCase()}`)
+    ) {
+      const stockMatch = models.find((m) => m.model_id.toLowerCase() === d.embedder_model.toLowerCase());
+      opts.unshift({
+        value: `onnx:${d.embedder_model}`,
+        label: d.embedder_model,
+        sub: stockMatch ? 'NOT DOWNLOADED' : 'CONFIGURED CUSTOM',
+        color: stockMatch ? token('amber') : token('cyan'),
+      });
     }
     opts.push(
       { value: 'http:', label: 'HTTP / OpenAI-Compatible Endpoint', sub: 'LOCAL GPU / REMOTE', color: token('amber') },
@@ -6536,16 +6553,6 @@
         if (m.installed) {
           if (isSelected) {
             act.appendChild(el('span', 'wired-pill', 'ACTIVE'));
-          } else {
-            const btnSel = el('button', 'mini-btn', 'SELECT');
-            btnSel.type = 'button';
-            btnSel.addEventListener('click', () => {
-              d.embedder_backend = 'onnx';
-              d.embedder_model = m.model_id;
-              renderSettingsPanel();
-              renderSettingsDiff();
-            });
-            act.appendChild(btnSel);
           }
           const mb = m.disk_bytes > 0 ? ` · ${Math.round(m.disk_bytes / (1024 * 1024))} MB` : '';
           act.appendChild(el('span', 'embed-installed', `INSTALLED ✓${mb}`));
@@ -6553,7 +6560,7 @@
           const label = isBusy
             ? 'DOWNLOADING…'
             : cat.kiroku_bin
-              ? `DOWNLOAD & APPLY (${m.approx_disk_mb} MB)`
+              ? `DOWNLOAD (${m.approx_disk_mb} MB)`
               : `COPY CMD (${m.approx_disk_mb} MB)`;
           const btnDl = el('button', 'mini-btn' + (m.recommended_en ? ' accent' : ''), label);
           btnDl.type = 'button';

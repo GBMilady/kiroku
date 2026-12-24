@@ -1698,6 +1698,22 @@ pub fn resolve_onnx_model_path(model_dir: &Path, spec: Option<&OnnxModelSpec>) -
             return p;
         }
     }
+    if let Ok(entries) = std::fs::read_dir(model_dir) {
+        let mut onnx_files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("onnx"))
+            })
+            .collect();
+        onnx_files.sort();
+        if let Some(first) = onnx_files.into_iter().next() {
+            return first;
+        }
+    }
     model_dir.join(spec.map_or("model_int8.onnx", |s| s.onnx_local_name))
 }
 
