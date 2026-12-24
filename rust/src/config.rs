@@ -685,6 +685,22 @@ pub struct EmbedderSection {
     pub execution_provider: Option<String>,
     /// Optional accelerator device ordinal for multi-GPU hosts (`KIROKU_EMBED_DEVICE_ID`, default `0`).
     pub device_id: Option<i32>,
+    /// On-disk vector storage format in SQLite `embeddings.vector` (`KIROKU_EMBED_STORAGE_QUANT`):
+    /// `"auto"` (default: symmetric `i8` for `raw_index` [3.97× smaller] and IEEE-754 `f16` for
+    /// `episodes`/`chapters`/`facts` [2× smaller, 10/10 recall]), `"i8"`, `"f16"`, or `"f32"`.
+    /// Legacy `f32` rows remain readable transparently in every mode.
+    pub storage_quant: Option<String>,
+}
+
+/// Normalize `[embedder] storage_quant` (`"auto"` | `"i8"` | `"f16"` | `"f32"`).
+pub fn normalize_storage_quant(raw: &str) -> String {
+    match raw.trim().to_lowercase().as_str() {
+        "" | "auto" => "auto".to_string(),
+        "i8" | "int8" | "q8" => "i8".to_string(),
+        "f16" | "fp16" | "half" => "f16".to_string(),
+        "f32" | "fp32" | "float32" | "off" | "none" => "f32".to_string(),
+        _ => "auto".to_string(),
+    }
 }
 
 /// Canonicalize an ONNX Runtime execution provider identifier or friendly alias
@@ -724,6 +740,28 @@ pub fn resolve_vector_cache_int8(mode: &str, chunk_count: usize) -> bool {
         "int8" | "i8" => true,
         "f32" | "float32" | "off" => false,
         _ => chunk_count >= AUTO_INT8_VECTOR_THRESHOLD,
+    }
+}
+
+/// Scope-aware in-RAM slab quantization: under `vector_cache_quant = "auto"`, scopes stored on
+/// disk as `i8` (e.g. `raw_index` under `storage_quant = "auto"`) load straight into
+/// `SlabVectors::Int8` via zero-conversion memcpy instead of expanding 4× back to `f32`.
+pub fn resolve_scope_cache_int8(
+    cache_mode: &str,
+    storage_mode: &str,
+    scope: &str,
+    chunk_count: usize,
+) -> bool {
+    match cache_mode.trim().to_lowercase().as_str() {
+        "int8" | "i8" => true,
+        "f32" | "float32" | "off" => false,
+        _ => {
+            if chunk_count >= AUTO_INT8_VECTOR_THRESHOLD {
+                return true;
+            }
+            let sq = normalize_storage_quant(storage_mode);
+            sq == "i8" || (sq == "auto" && scope == "raw_index")
+        }
     }
 }
 
@@ -1353,6 +1391,8 @@ pub struct ChronicleConfig {
     pub embedding_execution_provider: String,
     /// Optional accelerator device ordinal for multi-GPU/NPU hosts (default `0`).
     pub embedding_device_id: i32,
+    /// On-disk vector storage quantization mode (`"auto"` default, `"i8"`, `"f16"`, `"f32"`).
+    pub embedding_storage_quant: String,
     pub default_agent_id: String,
     pub user_aliases: Vec<String>,
     pub agent_aliases: HashMap<String, String>,
@@ -1810,6 +1850,10 @@ impl ChronicleConfig {
             embedding_min_similarity: min_similarity,
             embedding_execution_provider,
             embedding_device_id,
+            embedding_storage_quant: env_kiroku("EMBED_STORAGE_QUANT")
+                .or(file_cfg.embedder.storage_quant)
+                .map(|s| normalize_storage_quant(&s))
+                .unwrap_or_else(|| "auto".to_string()),
             default_agent_id: resolved_agent,
             user_aliases,
             agent_aliases: aliases,
@@ -1871,6 +1915,7 @@ impl ChronicleConfig {
             embedding_min_similarity: None,
             embedding_execution_provider: "cpu".to_string(),
             embedding_device_id: 0,
+            embedding_storage_quant: "auto".to_string(),
             default_agent_id: DEFAULT_AGENT_ID.to_string(),
             user_aliases: vec![USER_SCOPE.to_string()],
             agent_aliases: HashMap::new(),

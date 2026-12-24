@@ -2317,6 +2317,7 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
         "harness_sync": harness_sync,
         "search": {
             "vector_cache_quant": config.vector_cache_quant,
+            "storage_quant": config.embedding_storage_quant,
             "auto_int8_threshold": crate::config::AUTO_INT8_VECTOR_THRESHOLD,
         },
         "backups": backup_status_report(config),

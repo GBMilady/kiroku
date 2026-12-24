@@ -445,6 +445,12 @@ enum Commands {
         /// Also re-embed existing single-vector (chunk_ix = 0 only) items whose text exceeds chunk_chars (useful after upgrading Schema v2 -> v3)
         #[arg(long)]
         rechunk: bool,
+        /// Convert existing on-disk embeddings in place to the configured `[embedder] storage_quant` format (`i8`/`f16`/`f32`) without re-running ONNX inference
+        #[arg(long)]
+        repack: bool,
+        /// Run SQLite `VACUUM` after `--repack` to reclaim freed pages on disk immediately
+        #[arg(long)]
+        vacuum: bool,
     },
 
     /// Check settled unreviewed sessions for first-person sleep consolidation (per-lineage or all lineages)
@@ -1178,6 +1184,8 @@ fn run_cli() -> Result<()> {
             scopes,
             batch_size,
             rechunk,
+            repack,
+            vacuum,
         } => {
             let mut bulk_cfg = cfg;
             apply_bulk_embed_tuning(&mut bulk_cfg);
@@ -1186,6 +1194,11 @@ fn run_cli() -> Result<()> {
                 Some(v) => v.iter().map(String::as_str).collect(),
                 None => VALID_SCOPES.to_vec(),
             };
+            if repack {
+                let repack_res = store.repack_embeddings(&sc_refs, vacuum)?;
+                println!("{}", serde_json::to_string_pretty(&repack_res)?);
+                return Ok(());
+            }
             let report = store.embed_missing_report_with_options(&sc_refs, batch_size, rechunk)?;
             if report.skipped_locked {
                 eprintln!(

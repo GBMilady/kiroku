@@ -1792,6 +1792,136 @@ pub trait Embedder: Send + Sync {
     }
 }
 
+/// On-disk binary format for a vector BLOB stored in SQLite `embeddings.vector` (Issue #35).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VectorStorageFormat {
+    /// Legacy/lossless little-endian `f32` (`dims * 4` bytes, no header).
+    F32,
+    /// Compact IEEE-754 `f16` (`"KH"` magic + `dims * 2` bytes; `2.0×` smaller, 10/10 recall).
+    F16,
+    /// Compact symmetric per-vector `i8` (`"K8"` magic + `f32` scale + `dims` bytes; `3.97×` smaller).
+    Int8,
+}
+
+impl VectorStorageFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::F16 => "f16",
+            Self::Int8 => "i8",
+        }
+    }
+}
+
+/// Minimum vector dimension for compact tagged on-disk formats (`f16` / `i8`). Below 8 dims
+/// (only synthetic toy tests), `encode_vector_with_format` falls back to plain `f32` so the
+/// byte lengths `dims + 6 < dims * 2 + 2 < dims * 4` are strictly disjoint and unambiguous.
+const COMPACT_VECTOR_MIN_DIMS: usize = 8;
+const MAGIC_F16: [u8; 2] = *b"KH";
+const MAGIC_I8: [u8; 2] = *b"K8";
+
+/// Resolve the target on-disk vector format for a given `[embedder] storage_quant` mode and scope.
+pub fn resolve_storage_vector_format(storage_quant: &str, scope: &str) -> VectorStorageFormat {
+    match crate::config::normalize_storage_quant(storage_quant).as_str() {
+        "f32" => VectorStorageFormat::F32,
+        "f16" => VectorStorageFormat::F16,
+        "i8" => VectorStorageFormat::Int8,
+        // "auto": raw_index -> i8 (3.97x smaller, 94.7% of all vectors);
+        // episodes/chapters/facts -> f16 (2x smaller, 10/10 top-10 recall).
+        _ => {
+            if scope == "raw_index" {
+                VectorStorageFormat::Int8
+            } else {
+                VectorStorageFormat::F16
+            }
+        }
+    }
+}
+
+/// Detect the on-disk format of a stored `embeddings.vector` BLOB.
+pub fn detect_vector_format(blob: &[u8], dims: usize) -> Option<VectorStorageFormat> {
+    if dims == 0 {
+        return None;
+    }
+    if blob.len() == dims * 4 {
+        Some(VectorStorageFormat::F32)
+    } else if dims >= COMPACT_VECTOR_MIN_DIMS
+        && blob.len() == dims * 2 + 2
+        && blob[0..2] == MAGIC_F16
+    {
+        Some(VectorStorageFormat::F16)
+    } else if dims >= COMPACT_VECTOR_MIN_DIMS && blob.len() == dims + 6 && blob[0..2] == MAGIC_I8 {
+        Some(VectorStorageFormat::Int8)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn f32_to_f16(v: f32) -> u16 {
+    if !v.is_finite() {
+        return 0;
+    }
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let frac = bits & 0x007f_ffff;
+    if exp == 0 {
+        return sign;
+    }
+    let unb = exp - 127;
+    if unb > 15 {
+        return sign | 0x7bff;
+    }
+    if unb < -24 {
+        return sign;
+    }
+    if unb < -14 {
+        let mant = 0x0080_0000 | frac;
+        let shift = (-14 - unb) as u32 + 13;
+        let half_lsb = 1u32 << (shift - 1);
+        let rounded = mant + half_lsb + ((mant >> shift) & 1) - 1;
+        return sign | ((rounded >> shift) as u16);
+    }
+    let f16_exp = (unb + 15) as u32;
+    let round_bit = 0x0000_1000u32;
+    let rounded = frac + round_bit - 1 + ((frac >> 13) & 1);
+    if rounded >= 0x0080_0000 {
+        let next_exp = f16_exp + 1;
+        if next_exp >= 31 {
+            return sign | 0x7bff;
+        }
+        return sign | ((next_exp as u16) << 10);
+    }
+    sign | ((f16_exp as u16) << 10) | ((rounded >> 13) as u16)
+}
+
+#[inline]
+fn f16_to_f32(h: u16) -> f32 {
+    let sign = ((h as u32) & 0x8000) << 16;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let frac = (h & 0x03ff) as u32;
+    let bits = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let mut m = frac;
+            let mut e: i32 = -14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03ff;
+            sign | (((e + 127) as u32) << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        0
+    } else {
+        sign | ((exp + 112) << 23) | (frac << 13)
+    };
+    f32::from_bits(bits)
+}
+
 pub fn encode_vector(vec: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(vec.len() * 4);
     for &f in vec {
@@ -1800,49 +1930,133 @@ pub fn encode_vector(vec: &[f32]) -> Vec<u8> {
     out
 }
 
-pub fn decode_vector_into(blob: &[u8], dims: usize, dst: &mut Vec<f32>) -> bool {
-    if blob.len() != dims * 4 {
-        return false;
+/// Encode `vec` into the requested on-disk binary format (`f32`, `f16`, or `i8`).
+pub fn encode_vector_with_format(vec: &[f32], fmt: VectorStorageFormat) -> Vec<u8> {
+    if vec.len() < COMPACT_VECTOR_MIN_DIMS {
+        return encode_vector(vec);
     }
-    dst.reserve(dims);
-    for chunk in blob.chunks_exact(4) {
-        dst.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    match fmt {
+        VectorStorageFormat::F32 => encode_vector(vec),
+        VectorStorageFormat::F16 => {
+            let mut out = Vec::with_capacity(2 + vec.len() * 2);
+            out.extend_from_slice(&MAGIC_F16);
+            for &f in vec {
+                out.extend_from_slice(&f32_to_f16(f).to_le_bytes());
+            }
+            out
+        }
+        VectorStorageFormat::Int8 => {
+            let (q, scale) = quantize_f32_to_i8(vec);
+            let mut out = Vec::with_capacity(6 + q.len());
+            out.extend_from_slice(&MAGIC_I8);
+            out.extend_from_slice(&scale.to_le_bytes());
+            for b in q {
+                out.push(b as u8);
+            }
+            out
+        }
     }
-    true
 }
 
-/// Symmetric per-vector int8 quantization of a little-endian `f32` vector blob directly into
-/// a contiguous `i8` slab + per-row `f32` dequant scale (`max_abs / 127.0`), with zero temporary
-/// heap allocation. Keeps SQLite ground-truth `f32` untouched while cutting RAM & DRAM bandwidth 4x.
+/// Decode any supported on-disk vector BLOB (`f32`, `f16`, or `i8`) into `dst` as `f32`.
+pub fn decode_vector_into(blob: &[u8], dims: usize, dst: &mut Vec<f32>) -> bool {
+    match detect_vector_format(blob, dims) {
+        Some(VectorStorageFormat::F32) => {
+            dst.reserve(dims);
+            for chunk in blob.chunks_exact(4) {
+                dst.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
+            true
+        }
+        Some(VectorStorageFormat::F16) => {
+            dst.reserve(dims);
+            for chunk in blob[2..].chunks_exact(2) {
+                let h = u16::from_le_bytes([chunk[0], chunk[1]]);
+                dst.push(f16_to_f32(h));
+            }
+            true
+        }
+        Some(VectorStorageFormat::Int8) => {
+            let scale = f32::from_le_bytes([blob[2], blob[3], blob[4], blob[5]]);
+            if !scale.is_finite() {
+                return false;
+            }
+            dst.reserve(dims);
+            for &b in &blob[6..] {
+                dst.push((b as i8) as f32 * scale);
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+/// Decode any supported on-disk vector BLOB (`i8`, `f16`, or `f32`) directly into a contiguous
+/// `i8` slab + per-row `f32` dequant scale. On-disk `i8` (`"K8"`) takes a pure zero-math memcpy
+/// fast path with zero quantization CPU overhead.
 pub fn decode_vector_into_i8(
     blob: &[u8],
     dims: usize,
     dst: &mut Vec<i8>,
     scales: &mut Vec<f32>,
 ) -> bool {
-    if blob.len() != dims * 4 {
-        return false;
-    }
-    let mut max_abs = 0.0f32;
-    for chunk in blob.chunks_exact(4) {
-        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        if !v.is_finite() {
-            return false;
+    match detect_vector_format(blob, dims) {
+        Some(VectorStorageFormat::Int8) => {
+            let scale = f32::from_le_bytes([blob[2], blob[3], blob[4], blob[5]]);
+            if !scale.is_finite() {
+                return false;
+            }
+            dst.reserve(dims);
+            dst.extend(blob[6..].iter().map(|&b| b as i8));
+            scales.push(scale);
+            true
         }
-        let a = v.abs();
-        if a > max_abs {
-            max_abs = a;
+        Some(VectorStorageFormat::F16) => {
+            let mut max_abs = 0.0f32;
+            for chunk in blob[2..].chunks_exact(2) {
+                let v = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+                if !v.is_finite() {
+                    return false;
+                }
+                let a = v.abs();
+                if a > max_abs {
+                    max_abs = a;
+                }
+            }
+            let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 1.0 };
+            let inv = 1.0 / scale;
+            dst.reserve(dims);
+            for chunk in blob[2..].chunks_exact(2) {
+                let v = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+                dst.push((v * inv).round().clamp(-127.0, 127.0) as i8);
+            }
+            scales.push(scale);
+            true
         }
+        Some(VectorStorageFormat::F32) => {
+            let mut max_abs = 0.0f32;
+            for chunk in blob.chunks_exact(4) {
+                let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                if !v.is_finite() {
+                    return false;
+                }
+                let a = v.abs();
+                if a > max_abs {
+                    max_abs = a;
+                }
+            }
+            let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 1.0 };
+            let inv = 1.0 / scale;
+            dst.reserve(dims);
+            for chunk in blob.chunks_exact(4) {
+                let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                dst.push((v * inv).round().clamp(-127.0, 127.0) as i8);
+            }
+            scales.push(scale);
+            true
+        }
+        None => false,
     }
-    let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 1.0 };
-    let inv = 1.0 / scale;
-    dst.reserve(dims);
-    for chunk in blob.chunks_exact(4) {
-        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        dst.push((v * inv).round().clamp(-127.0, 127.0) as i8);
-    }
-    scales.push(scale);
-    true
 }
 
 /// Quantize a query `f32` slice into symmetric `i8` + dequant scale for integer SIMD dot products.

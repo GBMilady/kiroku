@@ -19430,3 +19430,292 @@ fn test_v1410_issues_32_33_bulk_embed_and_cross_platform_execution_providers() {
     assert_eq!(idx["indexed"], json!(20));
     assert_eq!(idx["embedded"], json!(20));
 }
+
+#[test]
+fn test_issue_35_on_disk_i8_f16_vectors_repack_and_incremental_vec_cache() {
+    use kiroku::embedder::{
+        VectorStorageFormat, decode_vector_into, decode_vector_into_i8, detect_vector_format,
+        encode_vector, encode_vector_with_format,
+    };
+
+    // 1. Round-trip precision & disjoint length/magic detection across f32, f16, and i8
+    let dims = 64usize;
+    let mut unit = vec![0.0f32; dims];
+    for (i, slot) in unit.iter_mut().enumerate() {
+        *slot = ((i as f32 * 0.37).sin() - 0.15 * (i as f32 * 0.13).cos()) / 8.0;
+    }
+    let norm = unit.iter().map(|x| x * x).sum::<f32>().sqrt();
+    for x in &mut unit {
+        *x /= norm;
+    }
+
+    let b_f32 = encode_vector_with_format(&unit, VectorStorageFormat::F32);
+    let b_f16 = encode_vector_with_format(&unit, VectorStorageFormat::F16);
+    let b_i8 = encode_vector_with_format(&unit, VectorStorageFormat::Int8);
+    assert_eq!(b_f32.len(), dims * 4);
+    assert_eq!(b_f16.len(), dims * 2 + 2);
+    assert_eq!(b_i8.len(), dims + 6);
+    assert_eq!(
+        detect_vector_format(&b_f32, dims),
+        Some(VectorStorageFormat::F32)
+    );
+    assert_eq!(
+        detect_vector_format(&b_f16, dims),
+        Some(VectorStorageFormat::F16)
+    );
+    assert_eq!(
+        detect_vector_format(&b_i8, dims),
+        Some(VectorStorageFormat::Int8)
+    );
+
+    let cos = |a: &[f32], b: &[f32]| -> f32 {
+        let d: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+        let na = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let nb = b.iter().map(|x| x * x).sum::<f32>().sqrt();
+        d / (na * nb)
+    };
+    let mut dec_f16 = Vec::new();
+    let mut dec_i8 = Vec::new();
+    assert!(decode_vector_into(&b_f16, dims, &mut dec_f16));
+    assert!(decode_vector_into(&b_i8, dims, &mut dec_i8));
+    assert!(
+        (cos(&unit, &dec_f16) - 1.0).abs() < 0.0005,
+        "f16 cosine drift too high"
+    );
+    assert!(
+        (cos(&unit, &dec_i8) - 1.0).abs() < 0.005,
+        "i8 cosine drift too high"
+    );
+
+    // Fast-path i8 decode directly into SlabVectors::Int8 buffers matches f32->i8 quantization
+    let mut slab_i8_direct = Vec::new();
+    let mut scales_direct = Vec::new();
+    assert!(decode_vector_into_i8(
+        &b_i8,
+        dims,
+        &mut slab_i8_direct,
+        &mut scales_direct
+    ));
+    let mut slab_i8_from_f32 = Vec::new();
+    let mut scales_from_f32 = Vec::new();
+    assert!(decode_vector_into_i8(
+        &b_f32,
+        dims,
+        &mut slab_i8_from_f32,
+        &mut scales_from_f32
+    ));
+    assert_eq!(slab_i8_direct, slab_i8_from_f32);
+    assert!((scales_direct[0] - scales_from_f32[0]).abs() < 1e-6);
+
+    // Toy dims < 8 fall back cleanly to plain f32
+    let tiny = vec![0.5f32, -0.5, 0.25, 0.0];
+    let b_tiny = encode_vector_with_format(&tiny, VectorStorageFormat::Int8);
+    assert_eq!(b_tiny.len(), 16);
+    assert_eq!(
+        detect_vector_format(&b_tiny, 4),
+        Some(VectorStorageFormat::F32)
+    );
+
+    // 2. Default storage_quant="auto": raw_index -> i8, episodes/facts -> f16, mixed legacy f32 + repack
+    let td = tempfile::tempdir().unwrap();
+    let mut cfg = ChronicleConfig::for_test(td.path().to_path_buf());
+    cfg.embedding_backend = "hash".into();
+    cfg.embedding_dims = Some(64);
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+
+    let ep = store
+        .record_episode(
+            "Quantum silicon vector test",
+            "On-disk f16 episode vector precision verification",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let turns_init: Vec<RawTurn> = (0..3)
+        .map(|i| RawTurn {
+            id: format!("q35:c1:{i}"),
+            conversation_id: "q35:c1".into(),
+            step_index: i,
+            role: "user".into(),
+            occurred_at: format!("2026-12-24T10:00:0{i}Z"),
+            local_date: "2026-12-24".into(),
+            thread_title: "Quantization test".into(),
+            workspace: "Kiroku".into(),
+            content: format!(
+                "Raw transcript turn {i} discussing silicon quantization and incremental slabs."
+            ),
+            author_agent: "neon".into(),
+            model_name: "gemini-4-neon".into(),
+            thread_kind: "direct".into(),
+            is_subagent: false,
+            char_count: 80,
+        })
+        .collect();
+    store.index_raw_turns(&turns_init, true).unwrap();
+
+    // Verify on-disk formats under default storage_quant="auto"
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        let ep_blob: Vec<u8> = raw_conn
+            .query_row(
+                "SELECT vector FROM embeddings WHERE item_type='episodes' AND item_id=?1 AND chunk_ix=0",
+                rusqlite::params![ep.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            detect_vector_format(&ep_blob, 64),
+            Some(VectorStorageFormat::F16)
+        );
+        assert_eq!(ep_blob.len(), 64 * 2 + 2);
+
+        let raw_blob: Vec<u8> = raw_conn
+            .query_row(
+                "SELECT vector FROM embeddings WHERE item_type='raw_index' AND item_id='q35:c1:0' AND chunk_ix=0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            detect_vector_format(&raw_blob, 64),
+            Some(VectorStorageFormat::Int8)
+        );
+        assert_eq!(raw_blob.len(), 64 + 6);
+
+        // Overwrite one row with legacy f32 to verify mixed-table read + in-place repack
+        let mut legacy_f32 = Vec::new();
+        assert!(decode_vector_into(&raw_blob, 64, &mut legacy_f32));
+        raw_conn
+            .execute(
+                "UPDATE embeddings SET vector = ?1 WHERE item_type='raw_index' AND item_id='q35:c1:0' AND chunk_ix=0",
+                rusqlite::params![encode_vector(&legacy_f32)],
+            )
+            .unwrap();
+    }
+
+    // Repack converts only the legacy f32 row in place (zero ONNX re-embed) and is idempotent
+    let repack1 = store
+        .repack_embeddings(kiroku::storage::VALID_SCOPES, true)
+        .unwrap();
+    assert_eq!(repack1["repacked"], json!(1));
+    assert_eq!(repack1["vacuumed"], json!(true));
+    assert!(repack1["bytes_saved"].as_u64().unwrap() > 150);
+    let repack2 = store
+        .repack_embeddings(kiroku::storage::VALID_SCOPES, false)
+        .unwrap();
+    assert_eq!(repack2["repacked"], json!(0));
+
+    // 3. Incremental vec_cache slab append (no full reload on additive turns!) + overlap fallback
+    let hits1 = store
+        .search(
+            "silicon quantization incremental slabs",
+            SearchOpts {
+                caller_agent: Some("neon"),
+                mode: "semantic",
+                scopes: Some(vec!["raw_index".into()]),
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(!hits1.is_empty());
+    let stats1 = store.vector_cache_stats();
+    assert_eq!(stats1["scopes"]["raw_index"]["mode"], "int8");
+    assert_eq!(stats1["scopes"]["raw_index"]["rows"], json!(3));
+    assert_eq!(
+        stats1["scopes"]["raw_index"]["incremental_appends"],
+        json!(0)
+    );
+
+    // Backdate existing raw_index embedding updated_at so the newly added turns have strictly greater timestamp
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE embeddings SET updated_at = '2026-12-24T00:00:00Z' WHERE item_type = 'raw_index'",
+                [],
+            )
+            .unwrap();
+    }
+    // Re-warm slab with the backdated max_updated timestamp
+    let _ = store.repack_embeddings(&[], false); // no-op
+    let store2 = ChronicleStore::open(cfg.clone()).unwrap();
+    let _ = store2
+        .search(
+            "silicon quantization",
+            SearchOpts {
+                caller_agent: Some("neon"),
+                mode: "semantic",
+                scopes: Some(vec!["raw_index".into()]),
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store2.vector_cache_stats()["scopes"]["raw_index"]["incremental_appends"],
+        json!(0)
+    );
+
+    // Add 2 brand-new turns -> search MUST hit the O(delta) incremental append path!
+    let new_turns = vec![
+        RawTurn {
+            id: "q35:c1:3".into(),
+            conversation_id: "q35:c1".into(),
+            step_index: 3,
+            role: "assistant".into(),
+            occurred_at: "2026-12-24T11:00:00Z".into(),
+            local_date: "2026-12-24".into(),
+            thread_title: "Quantization test".into(),
+            workspace: "Kiroku".into(),
+            content: "Brand new xylophone telemetry turn appended incrementally to slab.".into(),
+            author_agent: "neon".into(),
+            model_name: "gemini-4-neon".into(),
+            thread_kind: "direct".into(),
+            is_subagent: false,
+            char_count: 66,
+        },
+        RawTurn {
+            id: "q35:c1:4".into(),
+            conversation_id: "q35:c1".into(),
+            step_index: 4,
+            role: "user".into(),
+            occurred_at: "2026-12-24T11:00:05Z".into(),
+            local_date: "2026-12-24".into(),
+            thread_title: "Quantization test".into(),
+            workspace: "Kiroku".into(),
+            content: "Second incrementally appended turn about cobalt resonators.".into(),
+            author_agent: "neon".into(),
+            model_name: "gemini-4-neon".into(),
+            thread_kind: "direct".into(),
+            is_subagent: false,
+            char_count: 58,
+        },
+    ];
+    store2.index_raw_turns(&new_turns, true).unwrap();
+    let hits2 = store2
+        .search(
+            "xylophone telemetry appended incrementally",
+            SearchOpts {
+                caller_agent: Some("neon"),
+                mode: "semantic",
+                scopes: Some(vec!["raw_index".into()]),
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        hits2.iter().any(|h| h.item_id == "q35:c1:3"),
+        "incrementally appended turn must be immediately searchable: {hits2:?}"
+    );
+    let stats2 = store2.vector_cache_stats();
+    assert_eq!(stats2["scopes"]["raw_index"]["rows"], json!(5));
+    assert_eq!(
+        stats2["scopes"]["raw_index"]["incremental_appends"],
+        json!(1)
+    );
+}

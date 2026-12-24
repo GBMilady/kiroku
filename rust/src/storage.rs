@@ -18,8 +18,9 @@ use uuid::Uuid;
 use crate::config::{ChronicleConfig, GROUP_SCOPE, USER_SCOPE, normalize_agent_id};
 use crate::embedder::{
     EmbedErrorKind, Embedder, MIN_CHUNK_CHARS, chunk_params, chunk_text, create_embedder,
-    decode_vector_into, decode_vector_into_i8, embed_documents_isolated, embed_error_kind,
-    embed_item_chunks, encode_vector, min_similarity, quantize_f32_to_i8,
+    decode_vector_into, decode_vector_into_i8, detect_vector_format, embed_documents_isolated,
+    embed_error_kind, embed_item_chunks, encode_vector_with_format, min_similarity,
+    quantize_f32_to_i8, resolve_storage_vector_format,
 };
 use crate::models::{
     AgentProfile, Chapter, CoreSection, EPISODE_CATEGORIES, Episode, Fact, RAW_THREAD_KINDS,
@@ -325,6 +326,7 @@ CREATE TABLE IF NOT EXISTS embeddings (
     PRIMARY KEY (item_type, item_id, chunk_ix)
 );
 CREATE INDEX IF NOT EXISTS idx_embeddings_type_model ON embeddings(item_type, model);
+CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_type, model, updated_at);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(
     id UNINDEXED,
@@ -693,7 +695,7 @@ const MAINTENANCE_CACHE_TTL_SECS: i64 = 900;
 static MAINTENANCE_REFRESH_IN_FLIGHT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// In-RAM vector storage for a cached scope slab (SQLite `embeddings.vector` always stays exact `f32`).
+/// In-RAM vector storage for a cached scope slab (decodes on-disk `f32`, `f16`, or `i8` blobs).
 enum SlabVectors {
     /// Lossless contiguous `N * dims` f32 buffer.
     F32(Vec<f32>),
@@ -740,9 +742,13 @@ struct CachedScopeSlab {
     sig: CacheSig,
     dims: usize,
     ids: Vec<String>,
+    /// Distinct parent `item_id`s currently represented in this slab (guards exact incremental appends).
+    item_ids: HashSet<String>,
     /// Flat contiguous N * dims buffer (`f32` or 4×-compact `int8`) for cache-friendly SIMD dot products.
     vectors: SlabVectors,
     meta: Vec<ScopeMeta>,
+    /// Telemetry counter: number of O(delta) incremental appends applied without full slab reload.
+    incremental_appends: u64,
 }
 
 #[derive(Debug, Default)]
@@ -949,6 +955,7 @@ impl ChronicleStore {
                                         &job.item_id,
                                         &model,
                                         &vecs,
+                                        &worker_store.config.embedding_storage_quant,
                                     )
                                     .is_ok()
                                 {
@@ -960,7 +967,7 @@ impl ChronicleStore {
                                 false
                             };
                             if committed {
-                                worker_store.invalidate_vec_cache(job.item_type);
+                                worker_store.mark_vec_cache_dirty(job.item_type);
                             }
                         }
                         worker_store
@@ -1025,7 +1032,15 @@ impl ChronicleStore {
         if let Some((model, vecs)) = self.embed_item_live(item_type, header, body)
             && let Ok(conn) = self.conn.lock()
             && let Ok(tx) = conn.unchecked_transaction()
-            && Self::replace_embeddings_conn(&tx, item_type, item_id, &model, &vecs).is_ok()
+            && Self::replace_embeddings_conn(
+                &tx,
+                item_type,
+                item_id,
+                &model,
+                &vecs,
+                &self.config.embedding_storage_quant,
+            )
+            .is_ok()
         {
             let _ = tx.commit();
         }
@@ -1122,8 +1137,10 @@ impl ChronicleStore {
                     max_updated: mx,
                     state_extra,
                 };
-                let use_int8 = crate::config::resolve_vector_cache_int8(
+                let use_int8 = crate::config::resolve_scope_cache_int8(
                     &self.config.vector_cache_quant,
+                    &self.config.embedding_storage_quant,
+                    scope,
                     cnt.max(0) as usize,
                 );
                 match Self::load_scope_slab(
@@ -1477,6 +1494,7 @@ impl ChronicleStore {
                         SELECT item_type, item_id, 0, model, dims, vector, updated_at FROM embeddings_v2_single;
                     DROP TABLE embeddings_v2_single;
                     CREATE INDEX IF NOT EXISTS idx_embeddings_type_model ON embeddings(item_type, model);
+CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_type, model, updated_at);
                     "#,
                 )?;
             }
@@ -1503,6 +1521,12 @@ impl ChronicleStore {
                 [],
             )?;
         }
+
+        // Additive covering index for O(log N + K) incremental vec_cache delta appends (Issue #35).
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_type, model, updated_at)",
+            [],
+        )?;
 
         Ok(())
     }
@@ -3219,7 +3243,14 @@ impl ChronicleStore {
                 ],
             )?;
             if let Some((model, vecs)) = embed_vec {
-                Self::replace_embeddings_conn(&tx, "episodes", &ep.id, &model, &vecs)?;
+                Self::replace_embeddings_conn(
+                    &tx,
+                    "episodes",
+                    &ep.id,
+                    &model,
+                    &vecs,
+                    &self.config.embedding_storage_quant,
+                )?;
             }
             crate::integrity::seal_episode_by_id(
                 &tx,
@@ -3255,7 +3286,7 @@ impl ChronicleStore {
         {
             self.embed_and_store_sync("episodes", &ep.id, &header, &ep.narrative);
         }
-        self.invalidate_vec_cache("episodes");
+        self.mark_vec_cache_dirty("episodes");
         self.write_episode_markdown(&ep)?;
         Ok(ep)
     }
@@ -3585,7 +3616,14 @@ impl ChronicleStore {
                 params![ch.id, ch.title, ch.summary, ch.tags.join(" "), ch.start_date, ch.end_date],
             )?;
             if let Some((model, vecs)) = embed_vec {
-                Self::replace_embeddings_conn(&tx, "chapters", &ch.id, &model, &vecs)?;
+                Self::replace_embeddings_conn(
+                    &tx,
+                    "chapters",
+                    &ch.id,
+                    &model,
+                    &vecs,
+                    &self.config.embedding_storage_quant,
+                )?;
             }
             if ch.author_agent != GROUP_SCOPE {
                 tx.execute(
@@ -3620,7 +3658,7 @@ impl ChronicleStore {
         {
             self.embed_and_store_sync("chapters", &ch.id, &header, &ch.summary);
         }
-        self.invalidate_vec_cache("chapters");
+        self.mark_vec_cache_dirty("chapters");
         self.write_chapter_markdown(&ch)?;
         Ok(ch)
     }
@@ -3916,7 +3954,14 @@ impl ChronicleStore {
                 params![fact.id, fact.subject, fact.predicate, fact.object, fact.notes],
             )?;
             if let Some((ref model, ref vecs)) = embed_vec {
-                Self::replace_embeddings_conn(&tx, "facts", &fact.id, model, vecs)?;
+                Self::replace_embeddings_conn(
+                    &tx,
+                    "facts",
+                    &fact.id,
+                    model,
+                    vecs,
+                    &self.config.embedding_storage_quant,
+                )?;
             }
 
             // Advisory 1: Sibling-predicate echo when inserting a brand-new active predicate on an
@@ -4276,19 +4321,22 @@ impl ChronicleStore {
     // ------------------------------------------------------------------
     // Raw Index & Embeddings
     // ------------------------------------------------------------------
-    /// Replace every stored chunk vector of one item with `vecs` (chunks `0..n`) under `model`.
+    /// Replace every stored chunk vector of one item with `vecs` (chunks `0..n`) under `model`,
+    /// encoded using the configured on-disk `storage_quant` format (`i8`/`f16`/`f32`, Issue #35).
     fn replace_embeddings_conn(
         conn: &Connection,
         item_type: &str,
         item_id: &str,
         model: &str,
         vecs: &[Vec<f32>],
+        storage_quant: &str,
     ) -> Result<()> {
         conn.execute(
             "DELETE FROM embeddings WHERE item_type = ?1 AND item_id = ?2",
             params![item_type, item_id],
         )?;
         let now = now_utc_iso();
+        let fmt = resolve_storage_vector_format(storage_quant, item_type);
         let mut stmt = conn.prepare_cached(
             "INSERT INTO embeddings(item_type, item_id, chunk_ix, model, dims, vector, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )?;
@@ -4299,7 +4347,7 @@ impl ChronicleStore {
                 ix as i64,
                 model,
                 vec.len() as i64,
-                encode_vector(vec),
+                encode_vector_with_format(vec, fmt),
                 now
             ])?;
         }
@@ -4739,7 +4787,7 @@ impl ChronicleStore {
             }
         }
         if changed > 0 {
-            self.invalidate_vec_cache("raw_index");
+            self.mark_vec_cache_dirty("raw_index");
         }
         let embedded = if embed {
             self.embed_missing(&["raw_index"], 64)?
@@ -5048,13 +5096,24 @@ impl ChronicleStore {
                 let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
                 let tx = conn.transaction()?;
                 for (id, vecs) in &ready {
-                    Self::replace_embeddings_conn(&tx, itype, id, &model_name, vecs)?;
+                    Self::replace_embeddings_conn(
+                        &tx,
+                        itype,
+                        id,
+                        &model_name,
+                        vecs,
+                        &self.config.embedding_storage_quant,
+                    )?;
                     report.chunks += vecs.len();
                 }
                 tx.commit()?;
                 report.embedded += ready.len();
             }
-            self.invalidate_vec_cache(itype);
+            if rechunk {
+                self.invalidate_vec_cache(itype);
+            } else {
+                self.mark_vec_cache_dirty(itype);
+            }
         }
         // Prune any orphaned embedding rows whose parent item was deleted (Issue #31).
         let pruned_orphans = {
@@ -5167,9 +5226,136 @@ impl ChronicleStore {
         }))
     }
 
+    /// Repack existing `embeddings.vector` BLOBs in place to the configured `[embedder] storage_quant`
+    /// format (`i8` / `f16` / `f32`) without re-running ONNX inference (Issue #35).
+    /// Optionally runs `VACUUM` afterward to reclaim freed SQLite pages on disk.
+    pub fn repack_embeddings(&self, scopes: &[&str], vacuum: bool) -> Result<Value> {
+        let mut total_repacked = 0usize;
+        let mut total_skipped = 0usize;
+        let mut bytes_before = 0u64;
+        let mut bytes_after = 0u64;
+        let mut by_scope = serde_json::Map::new();
+
+        for &scope in scopes {
+            if !VALID_SCOPES.contains(&scope) {
+                continue;
+            }
+            let target_fmt =
+                resolve_storage_vector_format(&self.config.embedding_storage_quant, scope);
+            let mut scope_repacked = 0usize;
+            let mut scope_skipped = 0usize;
+            let mut scope_before = 0u64;
+            let mut scope_after = 0u64;
+
+            let rows: Vec<(String, i64, i64, Vec<u8>)> = {
+                let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+                let mut stmt = conn.prepare(
+                    "SELECT item_id, chunk_ix, dims, vector FROM embeddings WHERE item_type = ?1 ORDER BY item_id, chunk_ix",
+                )?;
+                let mapped = stmt.query_map(params![scope], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, Vec<u8>>(3)?,
+                    ))
+                })?;
+                mapped.collect::<std::result::Result<Vec<_>, _>>()?
+            };
+
+            let mut updates: Vec<(String, i64, Vec<u8>)> = Vec::new();
+            let mut f32_buf: Vec<f32> = Vec::new();
+            for (item_id, chunk_ix, dims_i64, blob) in rows {
+                let dims = dims_i64.max(0) as usize;
+                let cur_len = blob.len() as u64;
+                scope_before += cur_len;
+                let cur_fmt = detect_vector_format(&blob, dims);
+                if cur_fmt == Some(target_fmt) || dims < 8 {
+                    scope_skipped += 1;
+                    scope_after += cur_len;
+                    continue;
+                }
+                f32_buf.clear();
+                if !decode_vector_into(&blob, dims, &mut f32_buf) || f32_buf.len() != dims {
+                    scope_skipped += 1;
+                    scope_after += cur_len;
+                    continue;
+                }
+                let encoded = encode_vector_with_format(&f32_buf, target_fmt);
+                scope_after += encoded.len() as u64;
+                scope_repacked += 1;
+                updates.push((item_id, chunk_ix, encoded));
+            }
+
+            // Apply in bounded 1,000-row transactions so WAL growth stays modest.
+            for chunk in updates.chunks(1000) {
+                let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+                let tx = conn.transaction()?;
+                {
+                    let mut stmt = tx.prepare_cached(
+                        "UPDATE embeddings SET vector = ?1 WHERE item_type = ?2 AND item_id = ?3 AND chunk_ix = ?4",
+                    )?;
+                    for (item_id, chunk_ix, vec_blob) in chunk {
+                        stmt.execute(params![vec_blob, scope, item_id, chunk_ix])?;
+                    }
+                }
+                tx.commit()?;
+            }
+
+            if scope_repacked > 0 {
+                self.invalidate_vec_cache(scope);
+            }
+            total_repacked += scope_repacked;
+            total_skipped += scope_skipped;
+            bytes_before += scope_before;
+            bytes_after += scope_after;
+            by_scope.insert(
+                scope.to_string(),
+                json!({
+                    "target_format": target_fmt.as_str(),
+                    "repacked": scope_repacked,
+                    "skipped": scope_skipped,
+                    "bytes_before": scope_before,
+                    "bytes_after": scope_after,
+                    "bytes_saved": scope_before.saturating_sub(scope_after),
+                }),
+            );
+        }
+
+        let mut vacuumed = false;
+        if vacuum && total_repacked > 0 {
+            let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+            conn.execute_batch("VACUUM;")?;
+            vacuumed = true;
+        }
+
+        Ok(json!({
+            "storage_quant": self.config.embedding_storage_quant,
+            "repacked": total_repacked,
+            "skipped": total_skipped,
+            "bytes_before": bytes_before,
+            "bytes_after": bytes_after,
+            "bytes_saved": bytes_before.saturating_sub(bytes_after),
+            "vacuumed": vacuumed,
+            "by_scope": by_scope,
+        }))
+    }
+
     fn invalidate_vec_cache(&self, scope: &str) {
         if let Ok(mut guard) = self.vec_cache.lock() {
             guard.remove(scope);
+        }
+        self.bump_boot_cache_gen();
+    }
+
+    /// Mark an active scope slab's `db_stamp` stale without evicting it from RAM, allowing
+    /// the next semantic search to hit the O(delta) incremental append path instead of a full
+    /// SQLite table scan (Issue #35).
+    fn mark_vec_cache_dirty(&self, scope: &str) {
+        if let Ok(mut guard) = self.vec_cache.lock()
+            && let Some(slab) = guard.get_mut(scope)
+        {
+            slab.db_stamp = (0, 0);
         }
         self.bump_boot_cache_gen();
     }
@@ -6783,18 +6969,55 @@ impl ChronicleStore {
                     state_extra,
                 }
             };
-            let needs_reload = match cache.get_mut(scope) {
-                Some(slab) if slab.sig == sig && slab.dims == dims => {
+            let use_int8 = crate::config::resolve_scope_cache_int8(
+                &self.config.vector_cache_quant,
+                &self.config.embedding_storage_quant,
+                scope,
+                sig.count.max(0) as usize,
+            );
+            let mut needs_reload = true;
+            if let Some(slab) = cache.get_mut(scope)
+                && slab.dims == dims
+                && slab.sig.model == sig.model
+                && matches!(slab.vectors, SlabVectors::Int8 { .. }) == use_int8
+            {
+                if slab.sig == sig {
                     slab.db_stamp = db_stamp;
-                    false
+                    needs_reload = false;
+                } else if slab.sig.state_extra == sig.state_extra
+                    && sig.count > slab.sig.count
+                    && !slab.sig.max_updated.is_empty()
+                    && sig.max_updated > slab.sig.max_updated
+                {
+                    let expected_delta = (sig.count - slab.sig.count) as usize;
+                    let delta_opt = {
+                        let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+                        Self::try_fetch_scope_slab_delta(
+                            &conn,
+                            scope,
+                            model_name,
+                            dims,
+                            &slab.sig.max_updated,
+                            &slab.item_ids,
+                            expected_delta,
+                        )?
+                    };
+                    if let Some(delta_rows) = delta_opt {
+                        for (id, blob, meta) in delta_rows {
+                            let ok = slab.vectors.decode_push(&blob, dims);
+                            debug_assert!(ok, "pre-validated vector blob failed decode");
+                            slab.item_ids.insert(id.clone());
+                            slab.ids.push(id);
+                            slab.meta.push(meta);
+                        }
+                        slab.sig = sig.clone();
+                        slab.db_stamp = db_stamp;
+                        slab.incremental_appends += 1;
+                        needs_reload = false;
+                    }
                 }
-                _ => true,
-            };
+            }
             if needs_reload {
-                let use_int8 = crate::config::resolve_vector_cache_int8(
-                    &self.config.vector_cache_quant,
-                    sig.count.max(0) as usize,
-                );
                 let slab = {
                     let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
                     Self::load_scope_slab(&conn, scope, model_name, dims, db_stamp, sig, use_int8)?
@@ -7036,15 +7259,192 @@ impl ChronicleStore {
                         "rows": slab.ids.len(),
                         "dims": slab.dims,
                         "vector_bytes": slab.vectors.vector_bytes(),
+                        "incremental_appends": slab.incremental_appends,
                     }),
                 );
             }
         }
         json!({
             "configured_quant": self.config.vector_cache_quant,
+            "storage_quant": self.config.embedding_storage_quant,
             "auto_int8_threshold": crate::config::AUTO_INT8_VECTOR_THRESHOLD,
             "scopes": scopes,
         })
+    }
+
+    /// Fetch strictly additive delta rows (`updated_at > after_updated_at`) for an existing
+    /// cached scope slab. Returns `Ok(None)` if any row overlaps an already-cached `item_id`,
+    /// fails validation, or does not match `expected_delta` — guaranteeing exactness by falling
+    /// back to a clean full reload whenever a replacement/deletion/same-second write occurred.
+    fn try_fetch_scope_slab_delta(
+        conn: &Connection,
+        scope: &str,
+        model_name: &str,
+        dims: usize,
+        after_updated_at: &str,
+        existing_ids: &HashSet<String>,
+        expected_delta: usize,
+    ) -> Result<Option<Vec<(String, Vec<u8>, ScopeMeta)>>> {
+        let mut out: Vec<(String, Vec<u8>, ScopeMeta)> = Vec::with_capacity(expected_delta);
+        match scope {
+            "episodes" => {
+                let mut stmt = conn.prepare(
+                    "SELECT em.item_id, em.dims, em.vector, e.author_agent, e.visibility, e.category, e.local_date, e.archived FROM embeddings em JOIN episodes e ON e.id = em.item_id WHERE em.item_type = 'episodes' AND em.model = ?1 AND em.updated_at > ?2 ORDER BY em.item_id, em.chunk_ix",
+                )?;
+                let mut rows = stmt.query(params![model_name, after_updated_at])?;
+                while let Some(r) = rows.next()? {
+                    let d: i64 = r.get(1)?;
+                    if d as usize != dims {
+                        return Ok(None);
+                    }
+                    let id: String = r.get(0)?;
+                    if existing_ids.contains(&id) {
+                        return Ok(None);
+                    }
+                    let blob: Vec<u8> = r.get(2)?;
+                    if detect_vector_format(&blob, dims).is_none() {
+                        return Ok(None);
+                    }
+                    out.push((
+                        id,
+                        blob,
+                        ScopeMeta::Episode {
+                            author: r
+                                .get::<_, Option<String>>(3)?
+                                .unwrap_or_else(|| "neon".to_string()),
+                            visibility: r
+                                .get::<_, Option<String>>(4)?
+                                .unwrap_or_else(|| "group".to_string()),
+                            category: r
+                                .get::<_, Option<String>>(5)?
+                                .unwrap_or_else(|| "engineering".to_string()),
+                            local_date: r.get(6)?,
+                            archived: r.get::<_, i64>(7)? != 0,
+                        },
+                    ));
+                }
+            }
+            "chapters" => {
+                let mut stmt = conn.prepare(
+                    "SELECT em.item_id, em.dims, em.vector, c.author_agent, c.start_date, c.end_date, c.archived FROM embeddings em JOIN chapters c ON c.id = em.item_id WHERE em.item_type = 'chapters' AND em.model = ?1 AND em.updated_at > ?2 ORDER BY em.item_id, em.chunk_ix",
+                )?;
+                let mut rows = stmt.query(params![model_name, after_updated_at])?;
+                while let Some(r) = rows.next()? {
+                    let d: i64 = r.get(1)?;
+                    if d as usize != dims {
+                        return Ok(None);
+                    }
+                    let id: String = r.get(0)?;
+                    if existing_ids.contains(&id) {
+                        return Ok(None);
+                    }
+                    let blob: Vec<u8> = r.get(2)?;
+                    if detect_vector_format(&blob, dims).is_none() {
+                        return Ok(None);
+                    }
+                    out.push((
+                        id,
+                        blob,
+                        ScopeMeta::Chapter {
+                            author: r
+                                .get::<_, Option<String>>(3)?
+                                .unwrap_or_else(|| "neon".to_string()),
+                            start_date: r.get(4)?,
+                            end_date: r.get(5)?,
+                            archived: r.get::<_, i64>(6)? != 0,
+                        },
+                    ));
+                }
+            }
+            "facts" => {
+                let mut stmt = conn.prepare(
+                    "SELECT em.item_id, em.dims, em.vector, f.scope, f.author_agent, f.valid_from, f.valid_to, f.superseded_by FROM embeddings em JOIN facts f ON f.id = em.item_id WHERE em.item_type = 'facts' AND em.model = ?1 AND em.updated_at > ?2 ORDER BY em.item_id, em.chunk_ix",
+                )?;
+                let mut rows = stmt.query(params![model_name, after_updated_at])?;
+                while let Some(r) = rows.next()? {
+                    let d: i64 = r.get(1)?;
+                    if d as usize != dims {
+                        return Ok(None);
+                    }
+                    let id: String = r.get(0)?;
+                    if existing_ids.contains(&id) {
+                        return Ok(None);
+                    }
+                    let blob: Vec<u8> = r.get(2)?;
+                    if detect_vector_format(&blob, dims).is_none() {
+                        return Ok(None);
+                    }
+                    out.push((
+                        id,
+                        blob,
+                        ScopeMeta::Fact {
+                            scope: r
+                                .get::<_, Option<String>>(3)?
+                                .unwrap_or_else(|| GROUP_SCOPE.to_string()),
+                            author: r
+                                .get::<_, Option<String>>(4)?
+                                .unwrap_or_else(|| "default".to_string()),
+                            valid_from: r.get(5)?,
+                            valid_to: r.get(6)?,
+                            superseded_by: r.get(7)?,
+                        },
+                    ));
+                }
+            }
+            "raw_index" => {
+                let mut stmt = conn.prepare(
+                    "SELECT em.item_id, em.dims, em.vector, r.author_agent, r.local_date, r.char_count, r.thread_kind FROM embeddings em JOIN raw_index r ON r.id = em.item_id WHERE em.item_type = 'raw_index' AND em.model = ?1 AND em.updated_at > ?2 ORDER BY em.item_id, em.chunk_ix",
+                )?;
+                let mut rows = stmt.query(params![model_name, after_updated_at])?;
+                while let Some(r) = rows.next()? {
+                    let d: i64 = r.get(1)?;
+                    if d as usize != dims {
+                        return Ok(None);
+                    }
+                    let id: String = r.get(0)?;
+                    if existing_ids.contains(&id) {
+                        return Ok(None);
+                    }
+                    let blob: Vec<u8> = r.get(2)?;
+                    if detect_vector_format(&blob, dims).is_none() {
+                        return Ok(None);
+                    }
+                    let cc: i64 = r.get(5)?;
+                    let mut w: f32 = if cc < 30 {
+                        0.65
+                    } else if cc < 80 {
+                        0.85
+                    } else {
+                        1.0
+                    };
+                    let tk = r
+                        .get::<_, Option<String>>(6)?
+                        .unwrap_or_else(|| "direct".to_string());
+                    if tk == "delegated" {
+                        w *= 0.88;
+                    } else if tk == "subagent" {
+                        w *= 0.80;
+                    }
+                    out.push((
+                        id,
+                        blob,
+                        ScopeMeta::RawIndex {
+                            author: r
+                                .get::<_, Option<String>>(3)?
+                                .unwrap_or_else(|| "neon".to_string()),
+                            local_date: r.get(4)?,
+                            thread_kind: tk,
+                            weight: w,
+                        },
+                    ));
+                }
+            }
+            _ => return Ok(None),
+        }
+        if out.len() != expected_delta {
+            return Ok(None);
+        }
+        Ok(Some(out))
     }
 
     fn load_scope_slab(
@@ -7189,13 +7589,16 @@ impl ChronicleStore {
             _ => {}
         }
 
+        let item_ids: HashSet<String> = ids.iter().cloned().collect();
         Ok(CachedScopeSlab {
             db_stamp,
             sig,
             dims,
             ids,
+            item_ids,
             vectors,
             meta,
+            incremental_appends: 0,
         })
     }
 
@@ -8600,7 +9003,14 @@ impl ChronicleStore {
                 {
                     let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
                     let tx = conn.unchecked_transaction()?;
-                    Self::replace_embeddings_conn(&tx, "episodes", &ep.id, &model, &vecs)?;
+                    Self::replace_embeddings_conn(
+                        &tx,
+                        "episodes",
+                        &ep.id,
+                        &model,
+                        &vecs,
+                        &self.config.embedding_storage_quant,
+                    )?;
                     tx.commit()?;
                 } else {
                     let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
@@ -8758,7 +9168,14 @@ impl ChronicleStore {
             {
                 let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
                 let tx = conn.unchecked_transaction()?;
-                Self::replace_embeddings_conn(&tx, "chapters", &ch.id, &model, &vecs)?;
+                Self::replace_embeddings_conn(
+                    &tx,
+                    "chapters",
+                    &ch.id,
+                    &model,
+                    &vecs,
+                    &self.config.embedding_storage_quant,
+                )?;
                 tx.commit()?;
             } else {
                 let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
@@ -8768,7 +9185,7 @@ impl ChronicleStore {
                 )?;
             }
         }
-        self.invalidate_vec_cache("chapters");
+        self.mark_vec_cache_dirty("chapters");
         self.write_chapter_markdown(&ch)?;
         Ok(json!({
             "amended": true,
