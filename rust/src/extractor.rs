@@ -218,6 +218,10 @@ pub fn infer_agent_from_model(model_name: Option<&str>, default: &str) -> String
     // Gemini lineages (default rigs: neon, argon, hydrogen, helium, titanium, carbon, plus generic gemini)
     if has_model_token(&m, "neon") {
         "neon".to_string()
+    } else if has_model_token(&m, "helium") {
+        "helium".to_string()
+    } else if has_model_token(&m, "carbon") {
+        "carbon".to_string()
     } else if has_model_token(&m, "argon") {
         "argon".to_string()
     } else if has_model_token(&m, "hydrogen") {
@@ -539,6 +543,7 @@ pub fn extract_antigravity_transcripts(
         }
     }
 
+    let t3_titles = t3_native_title_map(&config.t3_userdata_dir);
     let mut turns: Vec<RawTurn> = files
         .par_iter()
         .flat_map(|(cid, fp)| {
@@ -547,10 +552,17 @@ pub fn extract_antigravity_transcripts(
             if is_sub && !include_subagents {
                 return Vec::new();
             }
-            let title = meta
+            let t3_title = t3_titles
+                .get(cid)
+                .filter(|t| !is_boilerplate_thread_title(t))
+                .cloned();
+            let meta_title = meta
                 .map(|m| m.title.as_str())
-                .filter(|t| !t.is_empty())
-                .map(str::to_string)
+                .filter(|t| !is_boilerplate_thread_title(t))
+                .map(str::to_string);
+            let needs_title_fallback = t3_title.is_none() && meta_title.is_none();
+            let title = t3_title
+                .or(meta_title)
                 .unwrap_or_else(|| format!("Thread {}", &cid[..cid.len().min(8)]));
             let workspace = meta
                 .map(|m| m.workspace.clone())
@@ -671,6 +683,16 @@ pub fn extract_antigravity_transcripts(
                     local_turns[i].author_agent =
                         resolve_extracted_agent(Some(&inherited), &config.default_agent_id, config);
                     local_turns[i].model_name = inherited;
+                }
+            }
+            if needs_title_fallback
+                && let Some(derived) = local_turns
+                    .iter()
+                    .find(|t| t.role == "user" && !t.content.trim().is_empty())
+                    .and_then(|t| synthesize_fallback_thread_title(&t.content))
+            {
+                for t in &mut local_turns {
+                    t.thread_title = derived.clone();
                 }
             }
             local_turns
@@ -2629,6 +2651,117 @@ pub fn extract_pi_omp_transcripts(
     turns
 }
 
+/// Returns `true` if a thread title is empty or a known harness/T3 boilerplate summary
+/// (such as Antigravity's auto-titler summarizing T3's `<t3_code_instructions>` preamble).
+pub fn is_boilerplate_thread_title(title: &str) -> bool {
+    let low = title.trim().to_lowercase();
+    if low.is_empty() {
+        return true;
+    }
+    matches!(
+        low.as_str(),
+        "configure t3 code interaction mode"
+            | "review t3 code interaction mode"
+            | "t3 code interaction mode"
+            | "new thread"
+            | "untitled"
+            | "untitled thread"
+    ) || low.starts_with("t3 code instructions")
+        || low.starts_with("t3 code browser")
+        || low.starts_with("<t3_code_instructions>")
+        || (low.contains("t3 code interaction mode") && low.len() <= 96)
+}
+
+fn synthesize_fallback_thread_title(cleaned_user_text: &str) -> Option<String> {
+    let first_line = cleaned_user_text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !is_boilerplate_thread_title(l))?;
+    let collapsed = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() || is_boilerplate_thread_title(&collapsed) {
+        return None;
+    }
+    let clipped: String = collapsed.chars().take(72).collect();
+    Some(clipped.trim().to_string())
+}
+
+/// Read T3 Code's `orchestration_v2_projection_threads` + `orchestration_v2_projection_provider_threads`
+/// (read-only) and map every T3 `thread_id`, `nativeThreadRef.nativeId`, and `active_provider_thread_id`
+/// token to its clean, non-boilerplate T3 thread title so provider-native extractors inherit real
+/// titles instead of poisoned auto-summaries (Issue #29).
+pub fn t3_native_title_map(t3_userdata_dir: &Path) -> HashMap<String, String> {
+    let db_path = t3_userdata_dir.join("statev2.sqlite");
+    let mut map: HashMap<String, String> = HashMap::new();
+    if !db_path.is_file() {
+        return map;
+    }
+    let Ok(conn) = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return map;
+    };
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(3));
+    let mut thread_titles: HashMap<String, String> = HashMap::new();
+    let t_sql = "SELECT thread_id, title, COALESCE(active_provider_thread_id, '') \
+                 FROM orchestration_v2_projection_threads \
+                 WHERE deleted_at IS NULL AND thread_id IS NOT NULL";
+    if let Ok(mut stmt) = conn.prepare(t_sql)
+        && let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+    {
+        for (tid, title, ptid) in rows.flatten() {
+            let clean = title.trim();
+            if is_boilerplate_thread_title(clean) {
+                continue;
+            }
+            let title_s = clean.to_string();
+            thread_titles.insert(tid.clone(), title_s.clone());
+            map.insert(tid, title_s.clone());
+            let ptid_t = ptid.trim();
+            if !ptid_t.is_empty() {
+                map.insert(ptid_t.to_string(), title_s.clone());
+                if let Some(last) = ptid_t.rsplit(':').next()
+                    && last.len() >= 8
+                {
+                    map.insert(last.to_string(), title_s.clone());
+                }
+            }
+        }
+    }
+    if thread_titles.is_empty() {
+        return map;
+    }
+    let p_sql = "SELECT thread_id, COALESCE(json_extract(payload_json, '$.nativeThreadRef.nativeId'), '') \
+                 FROM orchestration_v2_projection_provider_threads \
+                 WHERE thread_id IS NOT NULL";
+    if let Ok(mut stmt) = conn.prepare(p_sql)
+        && let Ok(rows) =
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+    {
+        for (tid, nid) in rows.flatten() {
+            let nid_t = nid.trim();
+            if nid_t.is_empty() {
+                continue;
+            }
+            if let Some(title_s) = thread_titles.get(&tid) {
+                map.insert(nid_t.to_string(), title_s.clone());
+                if let Some((_, bare)) = nid_t.split_once(':')
+                    && !bare.is_empty()
+                {
+                    map.insert(bare.to_string(), title_s.clone());
+                }
+            }
+        }
+    }
+    map
+}
+
 /// Read T3 Code's `orchestration_v2_projection_provider_threads` table (read-only) and map each
 /// T3 `thread_id` to its native provider session ID(s) (`$.nativeThreadRef.nativeId`), so we can
 /// deduplicate `t3:` threads against provider-native extractors (`ag`, `cc`, `oc`, `gk`, `cx`).
@@ -3027,14 +3160,35 @@ pub fn extract_all_harnesses_with_known(
     date_to: Option<&str>,
     extra_known_cids: Option<&std::collections::HashSet<String>>,
 ) -> AllHarnessesResult {
-    let ag = extract_antigravity_transcripts(config, include_subagents, date_from, date_to);
-    let cc = extract_claude_transcripts(config, include_subagents, date_from, date_to);
-    let oc = extract_opencode_transcripts(config, include_subagents, date_from, date_to);
+    let mut ag = extract_antigravity_transcripts(config, include_subagents, date_from, date_to);
+    let mut cc = extract_claude_transcripts(config, include_subagents, date_from, date_to);
+    let mut oc = extract_opencode_transcripts(config, include_subagents, date_from, date_to);
     let hm = extract_hermes_transcripts(config, include_subagents, date_from, date_to);
-    let gk = extract_grok_transcripts(config, date_from, date_to);
-    let cx = extract_codex_transcripts(config, include_subagents, date_from, date_to);
+    let mut gk = extract_grok_transcripts(config, date_from, date_to);
+    let mut cx = extract_codex_transcripts(config, include_subagents, date_from, date_to);
     let cur = extract_cursor_transcripts(config, date_from, date_to);
-    let pi = extract_pi_omp_transcripts(config, date_from, date_to);
+    let mut pi = extract_pi_omp_transcripts(config, date_from, date_to);
+
+    // Enrich any native provider session hosted inside T3 Code with its clean title from
+    // `orchestration_v2_projection_threads` whenever the native title is empty or boilerplate (Issue #29).
+    let t3_titles = t3_native_title_map(&config.t3_userdata_dir);
+    if !t3_titles.is_empty() {
+        for slice in [&mut ag, &mut cc, &mut oc, &mut gk, &mut cx, &mut pi] {
+            for t in slice.iter_mut() {
+                let lookup = t3_titles.get(&t.conversation_id).or_else(|| {
+                    t.conversation_id
+                        .split_once(':')
+                        .and_then(|(_, bare)| t3_titles.get(bare))
+                });
+                if let Some(clean_title) = lookup
+                    && (is_boilerplate_thread_title(&t.thread_title)
+                        || t.thread_title.starts_with("Thread "))
+                {
+                    t.thread_title = clean_title.clone();
+                }
+            }
+        }
+    }
 
     let mut seen_cids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut seen_fps: std::collections::HashSet<(String, String, String)> =

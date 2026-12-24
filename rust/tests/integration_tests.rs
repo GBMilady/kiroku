@@ -19153,3 +19153,408 @@ fn test_v148_audit_remediation_dedup_fact_hints_async_race_redaction_and_reload(
         "hot-reload must refuse silently resetting when config.toml temporarily disappears"
     );
 }
+
+#[test]
+fn test_v149_issues_27_to_31_sleep_helium_t3_titles_pending_cap_and_hygiene() {
+    use kiroku::config::ChronicleConfig;
+    use kiroku::extractor::{
+        extract_all_harnesses, infer_agent_from_model, is_boilerplate_thread_title,
+        resolve_extracted_agent,
+    };
+    use kiroku::mcp::{CallContext, handle_jsonrpc_message};
+    use kiroku::models::RawTurn;
+    use kiroku::setup::{
+        classify_sleep_failure_status, read_sleep_state_checked, run_doctor, sleep_interval_elapsed,
+    };
+    use kiroku::storage::{ChronicleStore, RecordEpisodeOpts};
+    use serde_json::{Value, json};
+    use std::fs;
+
+    let td = tempfile::tempdir().unwrap();
+    let data_dir = td.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+
+    // --- Issue #27: Claude Code subscription/past-due auth_error + dead-PID stuck running + doctor warnings ---
+    let claude_billing_msg = "Claude Code can't use your Claude subscription, usually because your plan has ended or a payment is past due · Pay or renew at https://claude.ai/settings/billing (if you just paid, try again shortly)\n";
+    assert_eq!(
+        classify_sleep_failure_status("nonzero_exit", claude_billing_msg),
+        "auth_error"
+    );
+
+    let mut cfg = ChronicleConfig::for_test(data_dir.clone());
+    cfg.embedding_backend = "none".into();
+    cfg.agent_aliases.insert("gemini".into(), "neon".into());
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+    drop(store);
+
+    let now_iso = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    fs::write(
+        data_dir.join(".sleep_state.json"),
+        serde_json::to_string_pretty(&json!({
+            "status": "running",
+            "pid": 999_999_999u64,
+            "last_run_at": now_iso,
+            "dry_run": false,
+            "results": [
+                {"agent_id": "opus", "status": "auth_error", "error_excerpt": "Claude subscription past due"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        let checked = read_sleep_state_checked(&cfg);
+        assert_eq!(checked["status"], "interrupted_dead_pid");
+        assert_eq!(checked["stale_running_dead_pid"], json!(true));
+        assert!(
+            sleep_interval_elapsed(&cfg),
+            "dead-PID stuck running state must trigger immediate recovery on next tick"
+        );
+        let doc = run_doctor(&cfg).unwrap();
+        assert_eq!(doc["ok"], json!(false));
+        let warns: Vec<&str> = doc["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            warns.iter().any(|w| w.contains("dead PID")),
+            "doctor must warn on dead-PID stuck running state: {warns:?}"
+        );
+        assert!(
+            warns.iter().any(|w| w.contains("opus (auth_error)")),
+            "doctor must warn on failing sleep lineages: {warns:?}"
+        );
+    }
+    let _ = fs::remove_file(data_dir.join(".sleep_state.json"));
+
+    // --- Issue #28: Built-in helium & carbon Gemini lineages beat gemini='neon' alias ---
+    assert_eq!(
+        infer_agent_from_model(Some("gemini-helium-high"), "neon"),
+        "helium"
+    );
+    assert_eq!(
+        infer_agent_from_model(Some("gemini-carbon-medium"), "neon"),
+        "carbon"
+    );
+    assert_eq!(
+        resolve_extracted_agent(Some("gemini-helium-high"), "neon", &cfg),
+        "helium",
+        "gemini-helium-high must resolve to helium even with [aliases] gemini='neon'"
+    );
+
+    // --- Issue #29: T3 Code thread-title enrichment & boilerplate fallback ---
+    assert!(is_boilerplate_thread_title(
+        "Configure T3 code interaction mode"
+    ));
+    assert!(is_boilerplate_thread_title(
+        "Review T3 Code interaction mode"
+    ));
+    assert!(is_boilerplate_thread_title(
+        "T3 Code Instructions And Agent Prompt"
+    ));
+    assert!(!is_boilerplate_thread_title("Balloon #1 Helium Sprint"));
+
+    let ag_root = td.path().join("ag");
+    let t3_root = td.path().join("t3");
+    fs::create_dir_all(&ag_root).unwrap();
+    fs::create_dir_all(&t3_root).unwrap();
+
+    let cid_t3 = "11111111-2222-3333-4444-555555555555";
+    let cid_fallback = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+    // Antigravity conversation_summaries.db with poisoned boilerplate titles for both convs
+    let sdb = rusqlite::Connection::open(ag_root.join("conversation_summaries.db")).unwrap();
+    sdb.execute_batch(
+        "CREATE TABLE summaries (conversation_id TEXT PRIMARY KEY, title TEXT, workspace TEXT, is_subagent INTEGER DEFAULT 0);
+         INSERT INTO summaries VALUES ('11111111-2222-3333-4444-555555555555', 'Configure T3 code interaction mode', '/tmp/proj', 0);
+         INSERT INTO summaries VALUES ('aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', 'Configure T3 code interaction mode', '/tmp/proj', 0);",
+    )
+    .unwrap();
+    drop(sdb);
+
+    for (cid, user_raw, model) in [
+        (
+            cid_t3,
+            "<t3_code_instructions>## T3 Code interaction mode: Default</t3_code_instructions><user_request>Launch Balloon #1 Helium test</user_request>",
+            "gemini-helium-high",
+        ),
+        (
+            cid_fallback,
+            "<t3_code_instructions>## T3 Code interaction mode: Default</t3_code_instructions><user_request>Debug the RISC-V pipeline stall</user_request>",
+            "gemini-4-neon",
+        ),
+    ] {
+        let log_dir = ag_root
+            .join("brain")
+            .join(cid)
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&log_dir).unwrap();
+        let line1 = json!({
+            "step_index": 0,
+            "type": "USER_INPUT",
+            "created_at": "2026-12-24T12:00:00Z",
+            "content": user_raw,
+        });
+        let line2 = json!({
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-24T12:00:05Z",
+            "model": model,
+            "content": "Investigating now.",
+        });
+        fs::write(
+            log_dir.join("transcript.jsonl"),
+            format!("{line1}\n{line2}\n"),
+        )
+        .unwrap();
+    }
+
+    // T3 statev2.sqlite with clean title for cid_t3
+    let t3db = rusqlite::Connection::open(t3_root.join("statev2.sqlite")).unwrap();
+    t3db.execute_batch(
+        r#"
+        CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT);
+        CREATE TABLE orchestration_v2_projection_threads (
+            thread_id TEXT, project_id TEXT, title TEXT, default_provider TEXT,
+            active_provider_thread_id TEXT, payload_json TEXT, deleted_at TEXT
+        );
+        CREATE TABLE orchestration_v2_projection_provider_threads (
+            thread_id TEXT, payload_json TEXT
+        );
+        CREATE TABLE orchestration_v2_projection_thread_messages (
+            message_id TEXT, thread_id TEXT, role TEXT, text TEXT, created_at TEXT
+        );
+        INSERT INTO orchestration_v2_projection_threads VALUES (
+            't3-thread-helium-1', 'p1', 'Balloon #1 Helium Sprint', 'antigravity',
+            'provider-instance:antigravity:11111111-2222-3333-4444-555555555555', '{}', NULL
+        );
+        INSERT INTO orchestration_v2_projection_provider_threads VALUES (
+            't3-thread-helium-1', '{"nativeThreadRef":{"nativeId":"11111111-2222-3333-4444-555555555555"}}'
+        );
+        "#,
+    )
+    .unwrap();
+    drop(t3db);
+
+    let mut ext_cfg = cfg.clone();
+    ext_cfg.antigravity_dir = ag_root.clone();
+    ext_cfg.antigravity_dirs = vec![ag_root];
+    ext_cfg.t3_userdata_dir = t3_root;
+    let extracted = extract_all_harnesses(&ext_cfg, false, None, None);
+    let t3_turn = extracted
+        .turns
+        .iter()
+        .find(|t| t.conversation_id == cid_t3)
+        .expect("t3-hosted ag turn extracted");
+    assert_eq!(t3_turn.thread_title, "Balloon #1 Helium Sprint");
+    assert_eq!(t3_turn.author_agent, "helium");
+
+    let fb_turn = extracted
+        .turns
+        .iter()
+        .find(|t| t.conversation_id == cid_fallback)
+        .expect("fallback ag turn extracted");
+    assert_eq!(fb_turn.thread_title, "Debug the RISC-V pipeline stall");
+
+    // --- Issue #30: kiroku_pending(action="list") strictly <= 9_000 B + user profile include_facts=false ---
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+    let long_body =
+        "Detailed technical discussion about kernel scheduling and memory barriers. ".repeat(6);
+    let mut raw_turns = Vec::new();
+    for i in 0..10 {
+        let cid = format!("ag:busy-session-{i:02}");
+        for s in 0..4 {
+            raw_turns.push(RawTurn {
+                id: format!("{cid}:{s}"),
+                conversation_id: cid.clone(),
+                step_index: s,
+                role: if s % 2 == 0 { "user" } else { "assistant" }.into(),
+                occurred_at: format!("2026-12-20T10:{i:02}:0{s}Z"),
+                local_date: "2026-12-20".into(),
+                thread_title: format!(
+                    "Busy Engineering Session #{i:02} with Extra Descriptive Title Context"
+                ),
+                workspace: "/Users/kirtaner/Kiroku".into(),
+                content: long_body.clone(),
+                author_agent: "neon".into(),
+                model_name: "gemini-4-neon".into(),
+                thread_kind: "direct".into(),
+                is_subagent: false,
+                char_count: long_body.len(),
+            });
+        }
+    }
+    store.index_raw_turns(&raw_turns, false).unwrap();
+    for i in 0..30 {
+        store
+            .record_episode(
+                &format!(
+                    "Unconsolidated Episode #{i:02} — Detailed Architectural Milestone Summary"
+                ),
+                "Verified milestone narrative body for pending inline size stress test.",
+                RecordEpisodeOpts {
+                    occurred_at: Some("2026-12-19T00:00:00Z"),
+                    author_agent: Some("neon"),
+                    visibility: "group",
+                    embed: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    store
+        .core_update("user", "summary", "User profile summary.", Some("neon"))
+        .unwrap();
+    for i in 0..15 {
+        store
+            .fact_set(
+                "user",
+                &format!("pref_{i:02}"),
+                &format!("Preference value #{i:02} with extra details for profile sizing."),
+                "group",
+                Some("neon"),
+                None,
+                None,
+                None,
+                1.0,
+                "",
+                true,
+                false,
+            )
+            .unwrap();
+    }
+
+    let ctx = CallContext {
+        default_agent_id: "neon".into(),
+        thread_id: None,
+        brief_budget: Some(8192),
+    };
+    let pending_resp = handle_jsonrpc_message(
+        &store,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "kiroku_pending",
+                "arguments": { "action": "list", "agent_id": "neon", "idle_mins": 0 }
+            }
+        }),
+        &ctx,
+    )
+    .unwrap();
+    let pending_txt = pending_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        pending_txt.len() <= 9_000,
+        "default kiroku_pending(action='list') must stay <= 9_000 B, got {} B",
+        pending_txt.len()
+    );
+    let pending_val: Value = serde_json::from_str(pending_txt).unwrap();
+    assert_eq!(pending_val["pending_sessions_count"], json!(10));
+    assert_eq!(pending_val["unconsolidated_episodes_count"], json!(30));
+
+    let profile_compact_resp = handle_jsonrpc_message(
+        &store,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "kiroku_read",
+                "arguments": { "item_type": "user", "item_id": "profile", "include_facts": false, "agent_id": "neon" }
+            }
+        }),
+        &ctx,
+    )
+    .unwrap();
+    let prof_val: Value = serde_json::from_str(
+        profile_compact_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(prof_val["facts_omitted"], json!(true));
+    assert!(prof_val.get("facts").is_none());
+    assert!(prof_val["facts_count"].as_u64().unwrap_or(0) >= 15);
+
+    // --- Issue #31: causal_links validation (ep-<hex> resolution, drop dangling, zero private oracle) + orphan embeddings ---
+    let ep_target = store
+        .record_episode(
+            "Link Target",
+            "Real group episode target.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                visibility: "group",
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let ep_priv = store
+        .record_episode(
+            "Alice Private Secret",
+            "Strictly private.",
+            RecordEpisodeOpts {
+                author_agent: Some("alice"),
+                visibility: "private",
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let short_hex = ep_target.id.rsplit('-').next().unwrap();
+    let ep_linked = store
+        .record_episode(
+            "Link Caller",
+            "Links via ep-<hex>, dangling typo, and sibling private ID.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                visibility: "group",
+                caused_by: vec![
+                    format!("ep-{short_hex}"),
+                    "ep-nonexistent-typo".into(),
+                    ep_priv.id.clone(),
+                ],
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        ep_linked.caused_by,
+        vec![ep_target.id.clone()],
+        "ep-<hex> must resolve cleanly while nonexistent and sibling-private targets are dropped without dangling edges"
+    );
+
+    // Insert an orphaned embedding row and verify doctor reports it and prune_orphan_embeddings clears it.
+    {
+        let c = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        c.execute(
+            "INSERT INTO embeddings(item_type, item_id, chunk_ix, model, dims, vector, updated_at) VALUES ('raw_index', 'deleted:orphan:0', 0, 'test', 2, X'0000803F00000000', '2026-12-24T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    }
+    let doc_orphan = run_doctor(&cfg).unwrap();
+    assert_eq!(doc_orphan["database"]["orphan_embeddings"], json!(1));
+    assert_eq!(doc_orphan["database"]["dangling_causal_links"], json!(0));
+    assert!(
+        doc_orphan["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|w| w.contains("orphaned embedding")),
+        "doctor must surface orphaned embeddings warning"
+    );
+    let pruned = store.prune_orphan_embeddings().unwrap();
+    assert_eq!(pruned, 1);
+    let doc_clean = run_doctor(&cfg).unwrap();
+    assert_eq!(doc_clean["database"]["orphan_embeddings"], json!(0));
+}

@@ -20,6 +20,25 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ---
 
+## [1.4.9] — 2026-12-24
+
+### Fixed
+- **Sleep runner `auth_error` detection & dead-PID stuck `"running"` recovery ([#27](https://github.com/GBMilady/kiroku/issues/27), `setup.rs`):**
+  - Expanded `is_sleep_error_line` and `classify_sleep_failure_status` to classify Claude Code's subscription/past-due billing message (`"can't use your Claude subscription"`, `"plan has ended"`, `"payment is past due"`, `"/settings/billing"`, `"pay or renew"`) as `"auth_error"` instead of `"nonzero_exit"`.
+  - Added `read_sleep_state_checked` with OS PID liveness verification (`kill(pid, 0)` on Unix): dead-PID `"running"` states are annotated as `"interrupted_dead_pid"` (`stale_running_dead_pid: true`), trigger immediate recovery in `sleep_interval_elapsed`, and surface concrete `kiroku doctor` warnings alongside any failing sleep lineages (`auth_error`, `nonzero_exit`, `timeout`, `spawn_error`, `sandbox_error`).
+- **Built-in `helium` & `carbon` Gemini lineages ([#28](https://github.com/GBMilady/kiroku/issues/28), `extractor.rs`, `skills/kiroku/SKILL.md`):**
+  - Added `helium` and `carbon` to `infer_agent_from_model` before generic `"gemini"` so `gemini-helium-high` / `gemini-carbon-*` transcripts attribute directly to their own lineages instead of falling through to `[aliases] gemini = "neon"`.
+- **T3 Code thread-title poisoning (`"Configure T3 code interaction mode"`) ([#29](https://github.com/GBMilady/kiroku/issues/29), `extractor.rs`):**
+  - Added `t3_native_title_map` (reading `orchestration_v2_projection_threads` + `orchestration_v2_projection_provider_threads` read-only) and `is_boilerplate_thread_title` so T3-hosted native Antigravity (and other provider) sessions inherit T3's clean real thread titles instead of Antigravity's boilerplate auto-titles, with cleaned `<user_request>` fallback title synthesis when no T3 title exists.
+- **Strict `< 10 KiB` inline MCP ceiling for `kiroku_pending(action="list")` & compact user profile read ([#30](https://github.com/GBMilady/kiroku/issues/30), `mcp.rs`):**
+  - Replaced single-shot `active_facts_by_subject` removal with a deterministic progressive shrink loop (`fit_pending_payload_inline`, targeting `<= 9_000 B`) across `active_facts_by_subject`, `unconsolidated_episodes`, `stale_facts`, session snippets, and `pending_sessions` while always preserving exact counts.
+  - Added optional `include_facts: false` to `kiroku_read(item_type="user", item_id="profile")` for compact `< 10 KiB` profile reads.
+- **Validated `causal_links` targets & orphaned `embeddings` pruning ([#31](https://github.com/GBMilady/kiroku/issues/31), `storage.rs`, `setup.rs`):**
+  - Hardened `resolve_any_link_id_conn` to support prefixed short handles (`ep-<hex>`, `ch-<hex>`), scope exact episode lookups by visibility (`invariant.fail_closed_lineage_privacy`), and drop unresolved/invisible targets instead of persisting dangling edges.
+  - Added `prune_orphan_embeddings_conn` / `prune_orphan_embeddings` (wired automatically into `embed_missing_report_bounded`) and surfaced `orphan_embeddings` + `dangling_causal_links` in `kiroku doctor`.
+
+---
+
 ## [1.4.8] — 2026-12-23
 
 ### Fixed
