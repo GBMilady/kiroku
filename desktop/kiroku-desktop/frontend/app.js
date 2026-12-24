@@ -6569,17 +6569,19 @@
 
         const act = el('div', 'embed-model-actions');
         if (m.installed) {
+          act.appendChild(el('span', 'embed-installed', 'INSTALLED'));
           if (isSelected) {
-            act.append(
-              el('span', 'wired-pill', 'ACTIVE'),
-              el('span', 'embed-installed', 'INSTALLED')
-            );
+            act.appendChild(el('span', 'wired-pill embed-act-slot', 'ACTIVE'));
           } else {
-            act.appendChild(el('span', 'embed-installed', 'INSTALLED'));
             const isRemoving = state.embedderUninstalling === m.preset;
-            const btnDel = el('button', 'mini-btn danger', isRemoving ? 'REMOVING…' : '× UNINSTALL');
+            const btnDel = el('button', 'mini-btn danger embed-act-slot');
             btnDel.type = 'button';
             btnDel.disabled = Boolean(state.embedderDownloading || state.embedderUninstalling);
+            if (isRemoving) {
+              btnDel.textContent = 'REMOVING…';
+            } else {
+              btnDel.append(el('span', 'embed-uninstall-x', '×'), el('span', '', 'UNINSTALL'));
+            }
             btnDel.addEventListener('click', () => uninstallEmbedderModel(m));
             act.appendChild(btnDel);
           }
