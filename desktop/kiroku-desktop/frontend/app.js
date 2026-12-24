@@ -6384,7 +6384,7 @@
       if (p.id === 'auto' && epCat && epCat.auto_resolved) {
         sub = `→ ${epCat.auto_resolved.toUpperCase()}`;
       } else if (!p.selectable && p.hardware_detected && !p.compiled_in_ort) {
-        sub = 'NOT IN ORT';
+        sub = 'NOT IN RUNTIME';
       } else if (!p.selectable) {
         sub = 'UNAVAILABLE';
       } else if (p.id !== 'cpu') {
@@ -6426,30 +6426,29 @@
     );
 
     const epWrap = el('div', 'ep-ctrl-wrap');
-    // Single pixel home for active / fallback EP status readout
+    // Only render the status pill when it conveys non-redundant info (active fallback or AUTO target).
     const activeRaw = epCat && epCat.active ? String(epCat.active) : '';
     const isFallback = /fallback/i.test(activeRaw);
-    const statusText = activeRaw
-      ? activeRaw.toUpperCase()
-      : (curEp === 'auto' && epCat && epCat.auto_resolved)
-        ? `AUTO → ${epCat.auto_resolved.toUpperCase()}`
-        : `CONFIGURED · ${curEp.toUpperCase()}`;
-    const statusPill = el('span', 'ep-status-pill' + (isFallback ? ' fallback' : ''), statusText);
-    if (epCat && Array.isArray(epCat.ort_available_providers) && epCat.ort_available_providers.length) {
-      statusPill.title = `ORT providers: ${epCat.ort_available_providers.join(', ')}`;
+    const activeDiffers = Boolean(activeRaw) && activeRaw.toLowerCase() !== curEp;
+    let statusText = '';
+    if (isFallback || activeDiffers) {
+      statusText = activeRaw.toUpperCase();
+    } else if (curEp === 'auto' && epCat && epCat.auto_resolved) {
+      statusText = `→ ${epCat.auto_resolved.toUpperCase()}`;
     }
-    epWrap.append(statusPill, selEp);
+    if (statusText) {
+      const statusPill = el('span', 'ep-status-pill' + (isFallback ? ' fallback' : ''), statusText);
+      if (epCat && Array.isArray(epCat.ort_available_providers) && epCat.ort_available_providers.length) {
+        statusPill.title = `Compiled ONNX Runtime providers: ${epCat.ort_available_providers.join(', ')}`;
+      }
+      epWrap.appendChild(statusPill);
+    }
+    epWrap.appendChild(selEp);
 
     const selectedMeta = providers.find((p) => p.id === curEp);
-    const missingHw = providers.filter((p) => p.hardware_detected && !p.compiled_in_ort);
-    let epDesc = 'ONNX Runtime hardware execution provider (reloads daemon on save).';
-    if (selectedMeta && !selectedMeta.selectable && selectedMeta.install_hint) {
+    let epDesc = 'ONNX Runtime hardware accelerator (reloads daemon on save).';
+    if (selectedMeta && (!selectedMeta.selectable || selectedMeta.id !== 'cpu') && selectedMeta.install_hint) {
       epDesc = selectedMeta.install_hint;
-    } else if (selectedMeta && selectedMeta.id !== 'cpu' && selectedMeta.install_hint) {
-      epDesc = selectedMeta.install_hint;
-    } else if (missingHw.length) {
-      const names = missingHw.map((p) => p.id.toUpperCase()).join(', ');
-      epDesc = `Detected but not compiled in current ORT: ${names} (hover disabled options for build hint).`;
     }
     g2.appendChild(makeRow('Execution Provider (`embedder.execution_provider`)', epDesc, epWrap));
 
