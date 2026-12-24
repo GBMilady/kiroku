@@ -3383,23 +3383,12 @@
       }
     }
 
-    // Hairline Tabular Ledger split into Agent Lineages vs System Stores
+    // Hairline Tabular Ledger split into Agent Lineages vs System Stores (aligned column grid)
     const tbl = $('integrity-table');
     clear(tbl);
     if (!heads.length) {
       tbl.appendChild(el('div', 'empty-state', 'No seal heads yet. The chain starts with the first sealed write.'));
     } else {
-      const colHdr = el('div', 'ledger-cols');
-      colHdr.append(
-        el('span', null, 'SCOPE'),
-        el('span', 'col-r', 'SEQ'),
-        el('span', null, 'HEAD HASH'),
-        el('span', 'col-r', 'BACKLOG'),
-        el('span', 'col-r', 'LAST SEALED'),
-        el('span', null, '')
-      );
-      tbl.appendChild(colHdr);
-
       const agentHeads = [];
       const sysHeads = [];
       heads.forEach((h) => {
@@ -3434,48 +3423,7 @@
 
         const seqEl = el('span', 'seal-seq col-r', `#${h.head_seq}`);
 
-        const hashWrap = el('span', null);
-        hashWrap.style.display = 'inline-flex';
-        hashWrap.style.alignItems = 'center';
-        hashWrap.style.minWidth = '0';
-        const hashBtn = el('button', 'seal-hash-btn', shortHash(h.head_hash));
-        hashBtn.type = 'button';
-        hashBtn.title = `${h.head_hash}\nClick to copy full ${formatAlgoName(h.algo)} hash`;
-        hashBtn.addEventListener('click', () => {
-          copyText(h.head_hash, `${h.scope.toUpperCase()} SEAL HASH`);
-          hashBtn.textContent = 'COPIED ✓';
-          hashBtn.classList.add('copied');
-          setTimeout(() => {
-            hashBtn.textContent = shortHash(h.head_hash);
-            hashBtn.classList.remove('copied');
-          }, 1100);
-        });
-        hashWrap.appendChild(hashBtn);
-        if (algos.length > 1) {
-          hashWrap.appendChild(el('span', 'seal-algo-div', formatAlgoName(h.algo)));
-        }
-
-        const backlogEl = el('span', 'seal-backlog col-r');
-        if (isSys) {
-          backlogEl.textContent = '—';
-        } else {
-          const ps = Number(h.pending_sessions || 0);
-          const ue = Number(h.unconsolidated_episodes || 0);
-          if (ps > 0 || ue > 0) {
-            backlogEl.classList.add('has-pending');
-            const bits = [];
-            if (ps > 0) bits.push(`${ps}s`);
-            if (ue > 0) bits.push(`${ue}ep`);
-            backlogEl.textContent = bits.join(' · ');
-            backlogEl.title = `${ps} settled session${ps === 1 ? '' : 's'} unreviewed · ${ue} unconsolidated episode${ue === 1 ? '' : 's'}`;
-          } else {
-            backlogEl.classList.add('is-clear');
-            backlogEl.textContent = 'CLEAR';
-            backlogEl.title = 'No reflection or consolidation backlog';
-          }
-        }
-
-        const timeEl = stampEl(h.updated_at, 'short', 'seal-time col-r');
+        const hashCell = el('span', 'seal-hash-cell');
         const dot = el('span', 'seal-state-dot');
         if (state.verifyingChain) {
           dot.classList.add('busy');
@@ -3491,40 +3439,71 @@
         } else {
           dot.title = 'Pending verification';
         }
+        const hashBtn = el('button', 'seal-hash-btn', shortHash(h.head_hash));
+        hashBtn.type = 'button';
+        hashBtn.title = `${h.head_hash}\nClick to copy full ${formatAlgoName(h.algo)} hash`;
+        hashBtn.addEventListener('click', () => {
+          copyText(h.head_hash, `${h.scope.toUpperCase()} SEAL HASH`);
+          hashBtn.textContent = 'COPIED ✓';
+          hashBtn.classList.add('copied');
+          setTimeout(() => {
+            hashBtn.textContent = shortHash(h.head_hash);
+            hashBtn.classList.remove('copied');
+          }, 1100);
+        });
+        hashCell.append(dot, hashBtn);
+        if (algos.length > 1) {
+          hashCell.appendChild(el('span', 'seal-algo-div', formatAlgoName(h.algo)));
+        }
 
-        row.append(scCell, seqEl, hashWrap, backlogEl, timeEl, dot);
+        const sessEl = el('span', 'seal-num col-r');
+        const unconsEl = el('span', 'seal-num col-r');
+        if (!isSys) {
+          const ps = Number(h.pending_sessions || 0);
+          const ue = Number(h.unconsolidated_episodes || 0);
+          sessEl.textContent = String(ps);
+          if (ps > 0) sessEl.classList.add('has-pending');
+          sessEl.title = `${ps} settled session${ps === 1 ? '' : 's'} awaiting review`;
+          unconsEl.textContent = String(ue);
+          if (ue > 0) unconsEl.classList.add('has-pending');
+          unconsEl.title = `${ue} unconsolidated episode${ue === 1 ? '' : 's'}`;
+        }
+
+        const timeEl = stampEl(h.updated_at, 'short', 'seal-time col-r');
+        row.append(scCell, seqEl, hashCell, sessEl, unconsEl, timeEl);
         tbl.appendChild(row);
       };
 
       if (agentHeads.length) {
-        const sub = el('div', 'ledger-subhead');
-        sub.append(
-          el('span', null, `AGENT LINEAGES · ${agentHeads.length}`),
-          el('span', 'ledger-subhead-hint', 'BACKLOG: SESSIONS · EPISODES')
+        const hdr = el('div', 'ledger-cols sticky-top');
+        hdr.append(
+          el('span', 'ledger-sec-lbl', `AGENT LINEAGES · ${agentHeads.length}`),
+          el('span', 'col-r', 'SEQ'),
+          el('span', null, 'HEAD HASH'),
+          el('span', 'col-r', 'SESSIONS'),
+          el('span', 'col-r', 'UNCONS.'),
+          el('span', 'col-r', 'LAST SEALED')
         );
-        tbl.appendChild(sub);
+        tbl.appendChild(hdr);
         agentHeads.forEach((h) => appendRow(h, false));
       }
       if (sysHeads.length) {
-        const sub = el('div', 'ledger-subhead');
-        sub.append(
-          el('span', null, `SYSTEM STORES · ${sysHeads.length}`),
-          el('span', 'ledger-subhead-hint', 'SHARED LEDGERS')
+        const hdr = el('div', `ledger-cols${agentHeads.length ? '' : ' sticky-top'}`);
+        hdr.append(
+          el('span', 'ledger-sec-lbl', `SYSTEM STORES · ${sysHeads.length}`),
+          el('span', 'col-r', 'SEQ'),
+          el('span', null, 'HEAD HASH'),
+          el('span', null, ''),
+          el('span', null, ''),
+          el('span', 'col-r', 'LAST SEALED')
         );
-        tbl.appendChild(sub);
+        tbl.appendChild(hdr);
         sysHeads.forEach((h) => appendRow(h, true));
       }
     }
 
-    // Bottom Zone: Daemon Lifecycle, Reflection Backlog Summary & Database Path
+    // Bottom Zone: Daemon Lifecycle Buttons, Reflection Backlog Summary & Database Path
     const daemonOnline = Boolean(ops.daemon_socket_present);
-    const dDot = $('ops-daemon-dot');
-    const dTitle = $('ops-daemon-title');
-    const dMeta = $('ops-daemon-meta');
-    if (dDot) dDot.classList.toggle('offline', !daemonOnline);
-    if (dTitle) dTitle.textContent = daemonOnline ? 'DAEMON ONLINE' : 'DAEMON OFFLINE';
-    if (dMeta) dMeta.textContent = daemonOnline && ops.daemon_pid ? `PID ${ops.daemon_pid}` : (daemonOnline ? 'ACTIVE' : 'STANDALONE');
-
     const bStart = $('btn-ops-daemon-start');
     const bRestart = $('btn-ops-daemon-restart');
     const bStop = $('btn-ops-daemon-stop');
@@ -3841,9 +3820,16 @@
     }
   }
 
+  function setBtnLabel(btn, text) {
+    if (!btn) return;
+    const lbl = btn.querySelector('.btn-lbl');
+    if (lbl) lbl.textContent = text;
+    else btn.textContent = text;
+  }
+
   async function runDoctor() {
     const btn = $('btn-ops-doctor');
-    if (btn) { btn.disabled = true; btn.textContent = 'CHECKING…'; }
+    if (btn) { btn.disabled = true; setBtnLabel(btn, 'CHECKING…'); }
     try {
       const res = await invoke('run_doctor');
       const raw = res.detail || res.summary;
@@ -3857,7 +3843,7 @@
     } catch (err) {
       reportFault('DOCTOR FAILED')(err);
     } finally {
-      if (btn) { btn.disabled = false; btn.textContent = 'RUN DOCTOR'; }
+      if (btn) { btn.disabled = false; setBtnLabel(btn, 'RUN DOCTOR'); }
     }
   }
 
@@ -3892,7 +3878,7 @@
     state.backingUp = true;
     const opsBtn = $('btn-ops-backup');
     const trayBtn = $('tray-act-backup');
-    if (opsBtn) { opsBtn.disabled = true; opsBtn.textContent = 'BACKING UP…'; }
+    if (opsBtn) { opsBtn.disabled = true; setBtnLabel(opsBtn, 'BACKING UP…'); }
     if (trayBtn) { trayBtn.disabled = true; trayBtn.textContent = '↻ BACKING UP…'; }
     try {
       const res = await invoke('run_backup_now');
@@ -3901,7 +3887,7 @@
       reportFault('BACKUP FAILED')(err);
     } finally {
       state.backingUp = false;
-      if (opsBtn) { opsBtn.disabled = false; opsBtn.textContent = 'RUN BACKUP'; }
+      if (opsBtn) { opsBtn.disabled = false; setBtnLabel(opsBtn, 'RUN BACKUP'); }
       if (trayBtn) { trayBtn.disabled = false; trayBtn.textContent = '↻ RUN BACKUP NOW'; }
     }
   }

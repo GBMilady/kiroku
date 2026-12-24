@@ -358,19 +358,6 @@
             <div class="ops-ledger" id="integrity-table"></div>
 
             <div class="ops-runtime-panel" id="ops-runtime-panel">
-              <div class="ops-daemon-row">
-                <div class="ops-daemon-state">
-                  <span class="pulse-dot" id="ops-daemon-dot" aria-hidden="true"></span>
-                  <span class="ops-daemon-title" id="ops-daemon-title">DAEMON ONLINE</span>
-                  <span class="ops-daemon-meta" id="ops-daemon-meta">PID --</span>
-                </div>
-                <div class="reader-actions">
-                  <button class="mini-btn accent" id="btn-ops-daemon-start" type="button">START</button>
-                  <button class="mini-btn" id="btn-ops-daemon-restart" type="button">RESTART</button>
-                  <button class="mini-btn danger" id="btn-ops-daemon-stop" type="button">STOP</button>
-                </div>
-              </div>
-
               <div class="ops-metrics-grid">
                 <div class="ops-metric-card">
                   <span class="ops-metric-k">REFLECTION BACKLOG</span>
@@ -389,10 +376,29 @@
               </div>
 
               <div class="ops-maint-bar">
-                <span class="ops-metric-k">MAINTENANCE</span>
                 <div class="reader-actions">
-                  <button class="mini-btn" id="btn-ops-doctor" type="button">RUN DOCTOR</button>
-                  <button class="mini-btn" id="btn-ops-backup" type="button">RUN BACKUP</button>
+                  <button class="mini-btn ops-act-btn accent" id="btn-ops-daemon-start" type="button">
+                    <svg class="ops-act-ico" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><polygon points="3,2 10,6 3,10"/></svg>
+                    <span class="btn-lbl">START DAEMON</span>
+                  </button>
+                  <button class="mini-btn ops-act-btn" id="btn-ops-daemon-restart" type="button">
+                    <svg class="ops-act-ico" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" aria-hidden="true"><path d="M10.2 5.5A4.2 4.2 0 1 1 8.8 2.6"/><path d="M10.2 1.8v2.7H7.5"/></svg>
+                    <span class="btn-lbl">RESTART DAEMON</span>
+                  </button>
+                  <button class="mini-btn ops-act-btn danger" id="btn-ops-daemon-stop" type="button">
+                    <svg class="ops-act-ico" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><rect x="2.5" y="2.5" width="7" height="7"/></svg>
+                    <span class="btn-lbl">STOP DAEMON</span>
+                  </button>
+                </div>
+                <div class="reader-actions">
+                  <button class="mini-btn ops-act-btn" id="btn-ops-doctor" type="button">
+                    <svg class="ops-act-ico" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" aria-hidden="true"><path d="M1.2 6h2.2l1.3-3.4 2.4 6.8L8.5 6h2.3"/></svg>
+                    <span class="btn-lbl">RUN DOCTOR</span>
+                  </button>
+                  <button class="mini-btn ops-act-btn" id="btn-ops-backup" type="button">
+                    <svg class="ops-act-ico" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" aria-hidden="true"><path d="M6 1.5v6.2M3.3 5.2L6 7.9l2.7-2.7M2 10.2h8"/></svg>
+                    <span class="btn-lbl">RUN BACKUP</span>
+                  </button>
                 </div>
               </div>
             </div>
