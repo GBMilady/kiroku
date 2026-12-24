@@ -455,10 +455,21 @@
               </button>
             </div>
 
-            <button class="cfg-path-btn" id="btn-cfg-path" type="button" disabled>
-              <span class="cfg-path-text" id="cfg-path-label">—</span>
-              <span class="cfg-path-fault hidden" id="cfg-path-status"></span>
-            </button>
+            <div class="cfg-path-footer">
+              <button class="cfg-path-btn" id="btn-cfg-path" type="button" disabled>
+                <span class="cfg-path-head">
+                  <span class="cfg-path-k">CONFIG FILE</span>
+                  <span class="cfg-path-right">
+                    <span class="cfg-path-fault hidden" id="cfg-path-status"></span>
+                    <span class="cfg-path-copy" id="cfg-path-copy">
+                      <svg class="cfg-copy-ico" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="square" aria-hidden="true"><rect x="4" y="4" width="6.5" height="6.5"/><path d="M8 4V2H2v6h2"/></svg>
+                      <span id="cfg-path-copy-lbl">COPY</span>
+                    </span>
+                  </span>
+                </span>
+                <span class="cfg-path-text" id="cfg-path-label">—</span>
+              </button>
+            </div>
           </aside>
 
           <div class="settings-main" id="settings-main"></div>

@@ -10373,7 +10373,22 @@
       renderCoreTabs();
     }
   });
-  $('btn-cfg-path').addEventListener('click', () => copyText(state.configOriginal.config_path, 'CONFIG PATH'));
+  let cfgPathCopyTimer = null;
+  $('btn-cfg-path').addEventListener('click', () => {
+    if (!state.configOriginal || !state.configOriginal.config_path) return;
+    copyText(state.configOriginal.config_path, 'CONFIG PATH');
+    const badge = $('cfg-path-copy');
+    const lbl = $('cfg-path-copy-lbl');
+    if (badge && lbl) {
+      badge.classList.add('copied');
+      lbl.textContent = 'COPIED';
+      clearTimeout(cfgPathCopyTimer);
+      cfgPathCopyTimer = setTimeout(() => {
+        badge.classList.remove('copied');
+        lbl.textContent = 'COPY';
+      }, 1400);
+    }
+  });
   $('filter-status').addEventListener('click', () => setAuthorFilter(null));
 
   document.querySelectorAll('.nav-tab').forEach((btn) => btn.addEventListener('click', () => switchView(btn.dataset.view)));
