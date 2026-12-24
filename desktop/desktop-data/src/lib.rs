@@ -374,6 +374,30 @@ pub struct HardwareProbeSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecutionProviderOption {
+    pub id: String,
+    pub label: String,
+    pub ort_name: String,
+    pub accelerator_kind: String,
+    pub os_targets: Vec<String>,
+    pub hardware_detected: bool,
+    pub compiled_in_ort: bool,
+    pub selectable: bool,
+    pub install_hint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecutionProviderCatalog {
+    pub os: String,
+    pub arch: String,
+    pub configured: String,
+    pub auto_resolved: String,
+    pub active: Option<String>,
+    pub ort_available_providers: Vec<String>,
+    pub providers: Vec<ExecutionProviderOption>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EmbedderCatalogSnapshot {
     pub hardware: HardwareProbeSummary,
     pub recommended_en: String,
@@ -383,6 +407,7 @@ pub struct EmbedderCatalogSnapshot {
     pub rationale: String,
     pub kiroku_bin: Option<String>,
     pub models: Vec<EmbedderModelSpecInfo>,
+    pub execution_providers: ExecutionProviderCatalog,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -672,6 +697,8 @@ pub struct RedactedConfigSnapshot {
     pub watcher_embed_new_turns: bool,
     pub embedder_backend: String,
     pub embedder_model: String,
+    pub embedder_execution_provider: String,
+    pub embedder_device_id: i64,
     pub embedder_http_url: Option<String>,
     pub embedder_http_api_key_set: bool,
     pub embedder_dims: Option<i64>,
@@ -2690,6 +2717,12 @@ impl DesktopStore {
             watcher_embed_new_turns: get_bool("watcher", "embed_new_turns", true),
             embedder_backend: get_str("embedder", "backend", "onnx"),
             embedder_model: get_str("embedder", "model", "BAAI/bge-base-en-v1.5"),
+            embedder_execution_provider: normalize_execution_provider_lossy(&get_str(
+                "embedder",
+                "execution_provider",
+                "cpu",
+            )),
+            embedder_device_id: get_i64("embedder", "device_id", 0).clamp(0, 64),
             embedder_http_url: get_opt_str("embedder", "http_url")
                 .map(|u| sanitize_url_credentials(&u)),
             embedder_http_api_key_set,
@@ -3423,6 +3456,17 @@ impl DesktopStore {
             })
             .collect();
 
+        let ep_val = probe
+            .as_ref()
+            .and_then(|v| v.get("execution_providers"))
+            .or_else(|| hw_val.and_then(|h| h.get("execution_providers")));
+        let cfg_ep = self
+            .read_config_redacted()
+            .map(|c| c.embedder_execution_provider)
+            .unwrap_or_else(|_| "cpu".to_string());
+        let execution_providers =
+            parse_execution_provider_catalog(ep_val, &cfg_ep, &hardware.os, &hardware.arch);
+
         Ok(EmbedderCatalogSnapshot {
             hardware,
             recommended_en,
@@ -3432,6 +3476,7 @@ impl DesktopStore {
             rationale,
             kiroku_bin: kiroku_bin.map(|p| p.to_string_lossy().into_owned()),
             models,
+            execution_providers,
         })
     }
 
@@ -6072,6 +6117,7 @@ fn apply_validated_config_change(
             (
                 "embedder",
                 "http_url"
+                    | "device_id"
                     | "dims"
                     | "min_similarity"
                     | "chunk_chars"
@@ -6142,6 +6188,18 @@ fn apply_validated_config_change(
                 anyhow::bail!("{field} must be one of onnx, http, hash, none");
             }
             toml_edit::value(s)
+        }
+        ("embedder", "execution_provider") => {
+            let raw = json_as_str(val, &field)?;
+            let norm = validate_execution_provider(raw, &field)?;
+            toml_edit::value(norm)
+        }
+        ("embedder", "device_id") => {
+            let n = json_as_i64(val, &field)?;
+            if !(0..=64).contains(&n) {
+                anyhow::bail!("{field} must be between 0 and 64");
+            }
+            toml_edit::value(n)
         }
         (
             "embedder",
@@ -7954,6 +8012,157 @@ fn read_embedder_progress_config(data_dir: &Path) -> (String, String, i64) {
         .unwrap_or(0)
         .max(0);
     (backend, model, dims)
+}
+
+fn canonical_execution_provider(raw: &str) -> Option<&'static str> {
+    let norm = raw.trim().to_ascii_lowercase().replace('_', "-");
+    match norm.as_str() {
+        "" | "cpu" | "default" => Some("cpu"),
+        "auto" => Some("auto"),
+        "coreml" | "apple" | "apple-silicon" => Some("coreml"),
+        "coreml-ane" | "ane" | "neural-engine" | "apple-ane" => Some("coreml-ane"),
+        "coreml-gpu" | "metal" | "apple-gpu" => Some("coreml-gpu"),
+        "cuda" | "nvidia" => Some("cuda"),
+        "tensorrt" | "trt" => Some("tensorrt"),
+        "rocm" | "amd" | "hip" => Some("rocm"),
+        "migraphx" => Some("migraphx"),
+        "directml" | "dml" | "dx12" => Some("directml"),
+        "directml-npu" | "dml-npu" | "copilot-npu" => Some("directml-npu"),
+        "openvino" | "intel" | "intel-npu" => Some("openvino"),
+        "qnn" | "qualcomm" | "hexagon" | "snapdragon" => Some("qnn"),
+        "xnnpack" => Some("xnnpack"),
+        "webgpu" | "wgpu" => Some("webgpu"),
+        "onednn" | "dnnl" => Some("onednn"),
+        "acl" | "arm-compute" => Some("acl"),
+        _ => None,
+    }
+}
+
+fn normalize_execution_provider_lossy(raw: &str) -> String {
+    canonical_execution_provider(raw)
+        .unwrap_or("cpu")
+        .to_string()
+}
+
+fn validate_execution_provider(raw: &str, field: &str) -> Result<String> {
+    canonical_execution_provider(raw)
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("{field} has unsupported execution provider {raw:?}"))
+}
+
+fn parse_execution_provider_catalog(
+    ep_val: Option<&serde_json::Value>,
+    configured_fallback: &str,
+    os_fallback: &str,
+    arch_fallback: &str,
+) -> ExecutionProviderCatalog {
+    let configured_norm = normalize_execution_provider_lossy(configured_fallback);
+    let Some(obj) = ep_val.and_then(|v| v.as_object()) else {
+        return ExecutionProviderCatalog {
+            os: os_fallback.to_string(),
+            arch: arch_fallback.to_string(),
+            configured: configured_norm,
+            auto_resolved: "cpu".to_string(),
+            active: None,
+            ort_available_providers: vec!["CPUExecutionProvider".to_string()],
+            providers: vec![ExecutionProviderOption {
+                id: "cpu".to_string(),
+                label: "CPU (Default — Portable INT8)".to_string(),
+                ort_name: "CPUExecutionProvider".to_string(),
+                accelerator_kind: "cpu".to_string(),
+                os_targets: vec!["macos".into(), "linux".into(), "windows".into()],
+                hardware_detected: true,
+                compiled_in_ort: true,
+                selectable: true,
+                install_hint: "Always available in every ONNX Runtime build.".to_string(),
+            }],
+        };
+    };
+
+    let str_field = |k: &str, def: &str| {
+        obj.get(k)
+            .and_then(|v| v.as_str())
+            .unwrap_or(def)
+            .to_string()
+    };
+    let ort_available_providers = obj
+        .get("ort_available_providers")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let providers: Vec<ExecutionProviderOption> = obj
+        .get("providers")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let o = item.as_object()?;
+                    let id = o.get("id")?.as_str()?.to_string();
+                    Some(ExecutionProviderOption {
+                        id,
+                        label: o
+                            .get("label")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        ort_name: o
+                            .get("ort_name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        accelerator_kind: o
+                            .get("accelerator_kind")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("cpu")
+                            .to_string(),
+                        os_targets: o
+                            .get("os_targets")
+                            .and_then(|v| v.as_array())
+                            .map(|t| {
+                                t.iter()
+                                    .filter_map(|s| s.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        hardware_detected: o
+                            .get("hardware_detected")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                        compiled_in_ort: o
+                            .get("compiled_in_ort")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                        selectable: o
+                            .get("selectable")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                        install_hint: o
+                            .get("install_hint")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    ExecutionProviderCatalog {
+        os: str_field("os", os_fallback),
+        arch: str_field("arch", arch_fallback),
+        configured: normalize_execution_provider_lossy(&str_field("configured", &configured_norm)),
+        auto_resolved: normalize_execution_provider_lossy(&str_field("auto_resolved", "cpu")),
+        active: obj
+            .get("active")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        ort_available_providers,
+        providers,
+    }
 }
 
 fn resolve_canonical_embedder_model(raw: &str) -> String {
@@ -9852,6 +10061,133 @@ old-alias = "neon"
         assert!(store.remove_agent_avatar("neon").unwrap());
         assert!(!dir.join("avatars").join("neon.png").exists());
         assert!(!store.remove_agent_avatar("neon").unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_execution_provider_config_persistence_and_catalog_parsing() {
+        let dir = std::env::temp_dir().join(format!("kiroku-ep-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "# keep my comment\n[embedder]\nbackend = \"onnx\"\nmodel = \"BAAI/bge-base-en-v1.5\"\nexecution_provider = \"metal\"\ndevice_id = 1\n",
+        )
+        .unwrap();
+
+        let store = DesktopStore::new(dir.join("chronicle.db"));
+        let red = store.read_config_redacted().unwrap();
+        assert_eq!(red.embedder_execution_provider, "coreml-gpu");
+        assert_eq!(red.embedder_device_id, 1);
+
+        // Persist valid EP + multi-GPU device_id while preserving comments
+        let save_res = store
+            .save_config_patch(&ConfigSaveRequest {
+                expected_sha256: red.config_sha256.clone(),
+                changes: vec![
+                    ConfigChange {
+                        section: "embedder".into(),
+                        key: "execution_provider".into(),
+                        value: Some(serde_json::json!("cuda")),
+                    },
+                    ConfigChange {
+                        section: "embedder".into(),
+                        key: "device_id".into(),
+                        value: Some(serde_json::json!(2)),
+                    },
+                ],
+                sleep_agents: None,
+                reload_daemon: false,
+            })
+            .unwrap();
+        assert_eq!(save_res.applied_changes, 2);
+        let raw_after = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(raw_after.contains("# keep my comment"));
+        let red2 = store.read_config_redacted().unwrap();
+        assert_eq!(red2.embedder_execution_provider, "cuda");
+        assert_eq!(red2.embedder_device_id, 2);
+
+        // Reject unsupported EP and out-of-range device_id
+        assert!(
+            store
+                .save_config_patch(&ConfigSaveRequest {
+                    expected_sha256: red2.config_sha256.clone(),
+                    changes: vec![ConfigChange {
+                        section: "embedder".into(),
+                        key: "execution_provider".into(),
+                        value: Some(serde_json::json!("quantum-tpu")),
+                    }],
+                    sleep_agents: None,
+                    reload_daemon: false,
+                })
+                .is_err()
+        );
+        assert!(
+            store
+                .save_config_patch(&ConfigSaveRequest {
+                    expected_sha256: red2.config_sha256.clone(),
+                    changes: vec![ConfigChange {
+                        section: "embedder".into(),
+                        key: "device_id".into(),
+                        value: Some(serde_json::json!(99)),
+                    }],
+                    sleep_agents: None,
+                    reload_daemon: false,
+                })
+                .is_err()
+        );
+
+        // Parse canonical v1.4.10 execution_providers payload including fallback text & disabled EP
+        let sample = serde_json::json!({
+            "os": "linux",
+            "arch": "x86_64",
+            "configured": "cuda",
+            "auto_resolved": "cpu",
+            "active": "cpu (fallback from cuda)",
+            "ort_available_providers": ["CPUExecutionProvider"],
+            "providers": [
+                {
+                    "id": "cpu",
+                    "label": "CPU (Default — Portable INT8)",
+                    "ort_name": "CPUExecutionProvider",
+                    "accelerator_kind": "cpu",
+                    "os_targets": ["macos", "linux", "windows"],
+                    "hardware_detected": true,
+                    "compiled_in_ort": true,
+                    "selectable": true,
+                    "install_hint": "Always available."
+                },
+                {
+                    "id": "cuda",
+                    "label": "CUDA (NVIDIA GPU)",
+                    "ort_name": "CUDAExecutionProvider",
+                    "accelerator_kind": "gpu",
+                    "os_targets": ["linux", "windows"],
+                    "hardware_detected": true,
+                    "compiled_in_ort": false,
+                    "selectable": false,
+                    "install_hint": "Install CUDA-enabled libonnxruntime."
+                }
+            ]
+        });
+        let parsed = parse_execution_provider_catalog(Some(&sample), "cpu", "linux", "x86_64");
+        assert_eq!(parsed.configured, "cuda");
+        assert_eq!(parsed.active.as_deref(), Some("cpu (fallback from cuda)"));
+        assert_eq!(parsed.providers.len(), 2);
+        assert!(parsed.providers[0].selectable);
+        assert!(!parsed.providers[1].selectable);
+        assert!(parsed.providers[1].hardware_detected && !parsed.providers[1].compiled_in_ort);
+        assert_eq!(
+            parsed.providers[1].install_hint,
+            "Install CUDA-enabled libonnxruntime."
+        );
+
+        // Fallback when backend probe is absent returns minimal CPU-only catalog
+        let fallback = parse_execution_provider_catalog(None, "cpu", "macos", "aarch64");
+        assert_eq!(fallback.providers.len(), 1);
+        assert_eq!(fallback.providers[0].id, "cpu");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

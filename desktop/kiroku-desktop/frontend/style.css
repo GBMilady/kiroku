@@ -1791,6 +1791,30 @@ button:disabled { cursor: not-allowed; }
 .cselect-opt.active {
   background: var(--cyan-soft); color: var(--cyan); border-left-color: var(--cyan);
 }
+.cselect-opt.disabled {
+  color: var(--text-muted); opacity: 0.56; cursor: not-allowed;
+}
+.cselect-opt.disabled:hover, .cselect-opt.disabled.focused {
+  background: transparent; color: var(--text-muted); border-left-color: transparent;
+}
+.ep-ctrl-wrap {
+  display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end;
+}
+.ep-status-pill {
+  font-family: var(--mono); font-size: 10px; font-weight: 800; letter-spacing: 0.06em;
+  padding: 3px 7px; border: 1px solid var(--border-bright); background: var(--bg);
+  color: var(--cyan); white-space: nowrap;
+}
+.ep-status-pill.fallback {
+  border-color: var(--amber); color: var(--amber);
+}
+.ep-hint-line {
+  font-family: var(--mono); font-size: 11px; color: var(--text-dim);
+  padding: 6px 10px; border-left: 2px solid var(--border-bright); background: var(--bg);
+}
+.ep-hint-line.warn {
+  border-left-color: var(--amber); color: var(--amber);
+}
 .cselect-opt-left { display: inline-flex; align-items: center; gap: 8px; min-width: 0; white-space: nowrap; }
 .cselect-check { font-size: 11px; font-weight: 900; color: var(--cyan); opacity: 0; }
 .cselect-opt.active .cselect-check { opacity: 1; }

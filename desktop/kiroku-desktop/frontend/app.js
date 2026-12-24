@@ -5788,11 +5788,17 @@
   }
 
   function makeOptionRow(opt, active) {
-    const btn = el('button', 'cselect-opt' + (active ? ' active' : ''));
+    const disabled = Boolean(opt.disabled);
+    const btn = el('button', 'cselect-opt' + (active ? ' active' : '') + (disabled ? ' disabled' : ''));
     btn.type = 'button';
     btn.tabIndex = -1;
     btn.setAttribute('role', 'option');
     btn.setAttribute('aria-selected', String(!!active));
+    if (disabled) {
+      btn.setAttribute('aria-disabled', 'true');
+      btn.disabled = true;
+    }
+    if (opt.title) btn.title = opt.title;
     const left = el('span', 'cselect-opt-left');
     const lead = makeOptionLead(opt);
     if (lead) left.appendChild(lead);
@@ -5858,17 +5864,30 @@
       if (scroll && shown[idx]) list.children[idx].scrollIntoView({ block: 'nearest' });
     };
 
+    const nextEnabledIdx = (fromIdx, dir) => {
+      if (!shown.length) return -1;
+      for (let step = 1; step <= shown.length; step++) {
+        const cand = (fromIdx + dir * step + shown.length) % shown.length;
+        if (!shown[cand].disabled) return cand;
+      }
+      return -1;
+    };
+
     const renderList = (query) => {
       shown = query ? options.filter((o) => matchesWords(searchable(`${o.label} ${o.sub || ''}`), query)) : options;
       clear(list);
       shown.forEach((opt, idx) => {
         const btn = makeOptionRow(opt, opt.value === val);
-        btn.addEventListener('mousemove', () => { if (focusIdx !== idx) setFocus(idx); });
-        btn.addEventListener('click', () => choose(opt.value));
+        if (!opt.disabled) {
+          btn.addEventListener('mousemove', () => { if (focusIdx !== idx) setFocus(idx); });
+          btn.addEventListener('click', () => choose(opt.value));
+        }
         list.appendChild(btn);
       });
       if (!shown.length) { list.appendChild(el('div', 'cselect-none', 'No match.')); return; }
-      setFocus(query ? 0 : Math.max(0, shown.findIndex((o) => o.value === val)), true);
+      const curIdx = shown.findIndex((o) => o.value === val && !o.disabled);
+      const firstEnabled = shown.findIndex((o) => !o.disabled);
+      setFocus(query ? Math.max(0, firstEnabled) : (curIdx >= 0 ? curIdx : Math.max(0, firstEnabled)), true);
     };
 
     const onKey = (e) => {
@@ -5877,11 +5896,12 @@
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
         if (!menu) { open(); return; }
-        if (shown.length) setFocus((focusIdx + (e.key === 'ArrowDown' ? 1 : -1) + shown.length) % shown.length, true);
+        const nxt = nextEnabledIdx(focusIdx, e.key === 'ArrowDown' ? 1 : -1);
+        if (nxt >= 0) setFocus(nxt, true);
       } else if (e.key === 'Enter' || (e.key === ' ' && !typing)) {
         e.preventDefault();
         if (!menu) open();
-        else if (shown[focusIdx]) choose(shown[focusIdx].value);
+        else if (shown[focusIdx] && !shown[focusIdx].disabled) choose(shown[focusIdx].value);
       } else if (e.key === 'Escape' && menu) {
         e.preventDefault();
         e.stopPropagation();
@@ -6339,6 +6359,109 @@
     return `onnx:${d.embedder_model || 'BAAI/bge-base-en-v1.5'}`;
   }
 
+  const MULTI_DEVICE_EPS = new Set(['cuda', 'tensorrt', 'rocm', 'migraphx', 'directml', 'qnn', 'webgpu']);
+
+  function renderExecutionProviderControls(d, g2, cat) {
+    if ((d.embedder_backend || 'onnx').toLowerCase() !== 'onnx') return;
+    const epCat = cat && cat.execution_providers;
+    const providers = (epCat && Array.isArray(epCat.providers) && epCat.providers.length)
+      ? epCat.providers
+      : [{
+          id: 'cpu',
+          label: 'CPU (Default — Portable INT8)',
+          ort_name: 'CPUExecutionProvider',
+          accelerator_kind: 'cpu',
+          hardware_detected: true,
+          compiled_in_ort: true,
+          selectable: true,
+          install_hint: 'Always available in every ONNX Runtime build.',
+        }];
+
+    const curEp = (d.embedder_execution_provider || (epCat && epCat.configured) || 'cpu').toLowerCase();
+    const opts = providers.map((p) => {
+      const isDisabled = !p.selectable;
+      let sub = '';
+      if (p.id === 'auto' && epCat && epCat.auto_resolved) {
+        sub = `→ ${epCat.auto_resolved.toUpperCase()}`;
+      } else if (!p.selectable && p.hardware_detected && !p.compiled_in_ort) {
+        sub = 'NOT IN ORT';
+      } else if (!p.selectable) {
+        sub = 'UNAVAILABLE';
+      } else if (p.id !== 'cpu') {
+        sub = String(p.accelerator_kind || 'HW').replace('_', '+').toUpperCase();
+      }
+      return {
+        value: p.id,
+        label: p.label || p.id.toUpperCase(),
+        sub,
+        disabled: isDisabled,
+        title: p.install_hint || '',
+        color: !p.selectable
+          ? token('text-muted')
+          : p.id === 'cpu'
+            ? token('emerald')
+            : token('cyan'),
+      };
+    });
+
+    if (!opts.some((o) => o.value === curEp)) {
+      opts.unshift({
+        value: curEp,
+        label: `${curEp.toUpperCase()} (configured)`,
+        sub: 'CUSTOM',
+        color: token('amber'),
+      });
+    }
+
+    const selEp = makeSelect(
+      opts,
+      curEp,
+      (nextEp) => {
+        d.embedder_execution_provider = nextEp;
+        if (!MULTI_DEVICE_EPS.has(nextEp)) d.embedder_device_id = 0;
+        renderSettingsPanel();
+        renderSettingsDiff();
+      },
+      { searchable: false }
+    );
+
+    const epWrap = el('div', 'ep-ctrl-wrap');
+    // Single pixel home for active / fallback EP status readout
+    const activeRaw = epCat && epCat.active ? String(epCat.active) : '';
+    const isFallback = /fallback/i.test(activeRaw);
+    const statusText = activeRaw
+      ? activeRaw.toUpperCase()
+      : (curEp === 'auto' && epCat && epCat.auto_resolved)
+        ? `AUTO → ${epCat.auto_resolved.toUpperCase()}`
+        : `CONFIGURED · ${curEp.toUpperCase()}`;
+    const statusPill = el('span', 'ep-status-pill' + (isFallback ? ' fallback' : ''), statusText);
+    if (epCat && Array.isArray(epCat.ort_available_providers) && epCat.ort_available_providers.length) {
+      statusPill.title = `ORT providers: ${epCat.ort_available_providers.join(', ')}`;
+    }
+    epWrap.append(statusPill, selEp);
+
+    const selectedMeta = providers.find((p) => p.id === curEp);
+    const missingHw = providers.filter((p) => p.hardware_detected && !p.compiled_in_ort);
+    let epDesc = 'ONNX Runtime hardware execution provider (reloads daemon on save).';
+    if (selectedMeta && !selectedMeta.selectable && selectedMeta.install_hint) {
+      epDesc = selectedMeta.install_hint;
+    } else if (selectedMeta && selectedMeta.id !== 'cpu' && selectedMeta.install_hint) {
+      epDesc = selectedMeta.install_hint;
+    } else if (missingHw.length) {
+      const names = missingHw.map((p) => p.id.toUpperCase()).join(', ');
+      epDesc = `Detected but not compiled in current ORT: ${names} (hover disabled options for build hint).`;
+    }
+    g2.appendChild(makeRow('Execution Provider (`embedder.execution_provider`)', epDesc, epWrap));
+
+    if (MULTI_DEVICE_EPS.has(curEp)) {
+      g2.appendChild(makeRow(
+        'Accelerator Device ID (`embedder.device_id`)',
+        `Multi-GPU/NPU ordinal for ${curEp.toUpperCase()} (0 = primary device).`,
+        makeStepper(Number(d.embedder_device_id || 0), { min: 0, max: 64, step: 1 }, (v) => { d.embedder_device_id = v; })
+      ));
+    }
+  }
+
   function renderEmbedderSection(d, g2) {
     const cat = state.embedderCatalog;
     if (!cat && !state.embedderLoading) loadEmbedderCatalog();
@@ -6365,6 +6488,7 @@
       `${(d.embedder_backend || 'onnx').toUpperCase()} backend · switching models requires re-embedding existing turns.`,
       selM
     ));
+    renderExecutionProviderControls(d, g2, cat);
 
     if (cat) {
       const hw = cat.hardware;
@@ -7361,6 +7485,8 @@
       ['[watcher] embed_new_turns', orig.watcher_embed_new_turns, d.watcher_embed_new_turns],
       ['[embedder] backend', orig.embedder_backend, d.embedder_backend],
       ['[embedder] model', orig.embedder_model, d.embedder_model],
+      ['[embedder] execution_provider', orig.embedder_execution_provider || 'cpu', d.embedder_execution_provider || 'cpu'],
+      ['[embedder] device_id', Number(orig.embedder_device_id || 0), Number(d.embedder_device_id || 0)],
       ['[embedder] http_url', orig.embedder_http_url || null, d.embedder_http_url || null],
       ['[embedder] dims', orig.embedder_dims ?? null, d.embedder_dims ?? null],
       ['[embedder] min_similarity', orig.embedder_min_similarity ?? null, d.embedder_min_similarity ?? null],
@@ -7475,6 +7601,8 @@
       ['watcher', 'embed_new_turns', orig.watcher_embed_new_turns, d.watcher_embed_new_turns],
       ['embedder', 'backend', orig.embedder_backend, d.embedder_backend],
       ['embedder', 'model', orig.embedder_model, d.embedder_model],
+      ['embedder', 'execution_provider', orig.embedder_execution_provider || 'cpu', d.embedder_execution_provider || 'cpu'],
+      ['embedder', 'device_id', Number(orig.embedder_device_id || 0), Number(d.embedder_device_id || 0)],
       ['embedder', 'http_url', orig.embedder_http_url || null, d.embedder_http_url || null],
       ['embedder', 'dims', orig.embedder_dims ?? null, d.embedder_dims ?? null],
       ['embedder', 'min_similarity', orig.embedder_min_similarity ?? null, d.embedder_min_similarity ?? null],
@@ -8406,6 +8534,16 @@
         keywords: 'watcher daemon poll interval auto index transcripts raw',
         hint: 'DIAL',
         run: () => jumpToSetting('watcher', 'watcher.interval_secs'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'ONNX Hardware Execution Provider & Device ID',
+        sub: 'Watcher / Embedder · embedder.execution_provider / device_id',
+        val: d ? String(d.embedder_execution_provider || 'cpu').toUpperCase() : '',
+        valTone: d && d.embedder_execution_provider && d.embedder_execution_provider !== 'cpu' ? 'accent' : '',
+        keywords: 'execution provider ep gpu npu coreml metal ane cuda tensorrt rocm directml openvino qnn xnnpack webgpu device_id accelerator',
+        hint: 'DIAL',
+        run: () => jumpToSetting('watcher', 'embedder.execution_provider'),
       },
       {
         group: 'SETTINGS',
