@@ -2034,6 +2034,25 @@ impl ChronicleConfig {
     }
 
     pub fn models_dir(&self) -> PathBuf {
+        if crate::embedder::lookup_onnx_model(&self.embedding_model).is_none() {
+            let trimmed = self.embedding_model.trim();
+            if !trimmed.is_empty()
+                && !trimmed.contains("..")
+                && !trimmed.contains('/')
+                && !trimmed.contains('\\')
+            {
+                let custom_local = self.data_dir.join("models").join(trimmed);
+                if custom_local.is_dir() {
+                    return custom_local;
+                }
+            }
+            if !trimmed.is_empty() {
+                let explicit = expand_tilde(trimmed);
+                if explicit.is_dir() && explicit.join("tokenizer.json").is_file() {
+                    return explicit;
+                }
+            }
+        }
         let spec = crate::embedder::lookup_onnx_model(&self.embedding_model)
             .unwrap_or_else(crate::embedder::default_onnx_spec);
         let local = self.data_dir.join("models").join(spec.dir_slug);
@@ -2117,4 +2136,55 @@ impl ChronicleConfig {
     pub fn brain_dir(&self) -> PathBuf {
         self.antigravity_dir.join("brain")
     }
+}
+
+/// Canonical 8-field stored-vector fingerprint covering ONLY `[embedder]` settings that affect
+/// stored embedding vectors in SQLite (`backend`, `model`, `http_url`, `dims`, `chunk_chars`,
+/// `chunk_overlap_chars`, `doc_prefix`, `model_sha256`) (Issue #34).
+/// Explicitly excludes query-time / accelerator-only knobs (`query_prefix`, `min_similarity`,
+/// `execution_provider`, `device_id`, `ort_sha256`, `storage_quant`).
+pub fn embedder_vector_fingerprint(cfg: &ChronicleConfig) -> serde_json::Value {
+    let (chunk_chars, chunk_overlap_chars) = crate::embedder::chunk_params(cfg);
+    let effective_dims = if cfg.embedding_backend.eq_ignore_ascii_case("onnx") {
+        let spec = crate::embedder::lookup_onnx_model(&cfg.embedding_model)
+            .unwrap_or_else(crate::embedder::default_onnx_spec);
+        Some(spec.resolve_dims(cfg.embedding_dims))
+    } else {
+        cfg.embedding_dims
+    };
+    let effective_doc_prefix = match cfg.embedding_doc_prefix.as_deref() {
+        Some(p) => p.to_string(),
+        None => crate::embedder::default_doc_prefix(&cfg.embedding_model)
+            .unwrap_or("")
+            .to_string(),
+    };
+    serde_json::json!({
+        "backend": cfg.embedding_backend.to_ascii_lowercase(),
+        "model": cfg.embedding_model,
+        "http_url": cfg.embedding_http_url.as_deref().unwrap_or(""),
+        "dims": effective_dims,
+        "chunk_chars": chunk_chars,
+        "chunk_overlap_chars": chunk_overlap_chars,
+        "doc_prefix": effective_doc_prefix,
+        "model_sha256": cfg.embedding_model_sha256.as_deref().unwrap_or(""),
+    })
+}
+
+/// Short deterministic SHA-256 prefix covering ALL runtime `[embedder]` settings (including
+/// `execution_provider`, `device_id`, `query_prefix`, `min_similarity`, `ort_sha256`,
+/// `storage_quant`) so `kiroku daemon` & `kiroku doctor` detect any `[embedder]` edit (Issue #34).
+pub fn embedder_runtime_config_hash(cfg: &ChronicleConfig) -> String {
+    use sha2::{Digest, Sha256};
+    let vec_fp = embedder_vector_fingerprint(cfg);
+    let full = serde_json::json!({
+        "vector": vec_fp,
+        "query_prefix": cfg.embedding_query_prefix.as_deref(),
+        "min_similarity": cfg.embedding_min_similarity,
+        "execution_provider": cfg.embedding_execution_provider,
+        "device_id": cfg.embedding_device_id,
+        "ort_sha256": cfg.ort_sha256.as_deref().unwrap_or(""),
+        "storage_quant": cfg.embedding_storage_quant,
+    });
+    let digest = Sha256::digest(full.to_string().as_bytes());
+    hex::encode(&digest[..8])
 }

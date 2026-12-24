@@ -315,6 +315,12 @@ CREATE TABLE IF NOT EXISTS consolidation_state (
     notes TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS kv_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS embeddings (
     item_type TEXT NOT NULL,
     item_id TEXT NOT NULL,
@@ -1369,6 +1375,15 @@ impl ChronicleStore {
             config.integrity_key.as_deref(),
             allow_keyed_genesis,
         )?;
+        // Seed `embedder_vector_fingerprint` once on upgrade if embeddings already exist with no stored fingerprint.
+        if Self::kv_meta_get_conn(&conn, "embedder_vector_fingerprint")?.is_none() {
+            let emb_cnt: i64 = conn
+                .query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0))
+                .unwrap_or(0);
+            if emb_cnt > 0 {
+                Self::stamp_embedder_vector_fingerprint_conn(&conn, &config)?;
+            }
+        }
 
         if crate::integrity::has_legacy_user_lineage(&conn) {
             eprintln!(
@@ -1530,12 +1545,96 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             [],
         )?;
 
+        // Additive key-value metadata table for persisted embedder vector fingerprint & maintenance state (Issue #34).
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS kv_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)",
+            [],
+        )?;
+
         // Idempotently upgrade legacy content-storing `raw_index_fts` to `content='', contentless_delete=1`
         // (Issue #36: eliminates the redundant 100% copy of `raw_index.content` in `raw_index_fts_content`,
         // keys FTS5 directly on `raw_index.rowid`, and runs FTS5 optimize).
         Self::ensure_raw_index_fts_contentless_conn(conn)?;
 
         Ok(())
+    }
+
+    pub fn kv_meta_get_conn(conn: &Connection, key: &str) -> Result<Option<String>> {
+        let val: Option<String> = conn
+            .query_row(
+                "SELECT value FROM kv_meta WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn kv_meta_set_conn(conn: &Connection, key: &str, value: &str) -> Result<()> {
+        conn.execute(
+            "INSERT INTO kv_meta(key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![key, value, now_utc_iso()],
+        )?;
+        Ok(())
+    }
+
+    /// Persist the active 8-field stored-vector fingerprint into `kv_meta` (Issue #34).
+    pub fn stamp_embedder_vector_fingerprint_conn(
+        conn: &Connection,
+        cfg: &ChronicleConfig,
+    ) -> Result<()> {
+        let fp = crate::config::embedder_vector_fingerprint(cfg);
+        Self::kv_meta_set_conn(conn, "embedder_vector_fingerprint", &fp.to_string())
+    }
+
+    /// Compare the persisted 8-field stored-vector fingerprint in SQLite against `cfg` (Issue #34).
+    /// Returns `{ rechunk_required, changed_fields, stored, configured, remediation }`.
+    pub fn embedder_vector_drift_conn(conn: &Connection, cfg: &ChronicleConfig) -> Value {
+        let configured = crate::config::embedder_vector_fingerprint(cfg);
+        let stored_raw = Self::kv_meta_get_conn(conn, "embedder_vector_fingerprint")
+            .ok()
+            .flatten();
+        let stored_val: Option<Value> = stored_raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok());
+        let emb_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0))
+            .unwrap_or(0);
+        if emb_cnt == 0 || cfg.embedding_backend.eq_ignore_ascii_case("none") {
+            return json!({
+                "rechunk_required": false,
+                "changed_fields": [],
+                "stored": stored_val,
+                "configured": configured,
+                "remediation": null,
+            });
+        }
+        let mut changed_fields: Vec<&'static str> = Vec::new();
+        if let Some(ref st) = stored_val {
+            for field in [
+                "backend",
+                "model",
+                "http_url",
+                "dims",
+                "chunk_chars",
+                "chunk_overlap_chars",
+                "doc_prefix",
+                "model_sha256",
+            ] {
+                if st.get(field) != configured.get(field) {
+                    changed_fields.push(field);
+                }
+            }
+        }
+        let rechunk_required = !changed_fields.is_empty();
+        json!({
+            "rechunk_required": rechunk_required,
+            "changed_fields": changed_fields,
+            "stored": stored_val,
+            "configured": configured,
+            "remediation": if rechunk_required { Some("kiroku embed-missing --rechunk") } else { None },
+        })
     }
 
     fn ensure_raw_index_fts_contentless_conn(conn: &Connection) -> Result<()> {
@@ -5047,13 +5146,30 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         let model_name = emb.model_name().to_string();
         let expected_dims = emb.dims() as i64;
         let (chunk_chars, overlap_chars) = chunk_params(&self.config);
+        let drift_rechunk = {
+            let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+            Self::embedder_vector_drift_conn(&conn, &self.config)["rechunk_required"]
+                .as_bool()
+                .unwrap_or(false)
+        };
+        // Never silently blend vectors from a drifted `[embedder]` config during bounded watcher catch-up;
+        // wait for an explicit `--rechunk` pass so all vectors share one consistent fingerprint (Issue #34).
+        if !rechunk && drift_rechunk && max_items_per_scope.is_some() {
+            self.refresh_maintenance_cache_readonly_now();
+            return Ok(report);
+        }
+        let full_drift_rebuild = rechunk && drift_rechunk;
 
         for &itype in item_types {
             // (id, header, body): header is repeated in every chunk of the body.
             let mut missing: Vec<(String, String, String)> = {
                 let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
                 let filter_clause = |alias: &str| -> String {
-                    if rechunk {
+                    if full_drift_rebuild {
+                        format!(
+                            "LEFT JOIN embeddings em ON em.item_type='{itype}' AND em.item_id={alias}.id AND em.model=?1 AND em.chunk_ix=0 AND (?2 = 0 OR em.dims = ?2)"
+                        )
+                    } else if rechunk {
                         format!(
                             "LEFT JOIN embeddings em ON em.item_type='{itype}' AND em.item_id={alias}.id AND em.model=?1 AND em.chunk_ix=0 AND (?2 = 0 OR em.dims = ?2) \
                              WHERE em.item_id IS NULL OR NOT EXISTS (SELECT 1 FROM embeddings em2 WHERE em2.item_type='{itype}' AND em2.item_id={alias}.id AND em2.model=?1 AND (?2 = 0 OR em2.dims = ?2) AND em2.chunk_ix > 0)"
@@ -5067,7 +5183,9 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     }
                 };
                 let keep_row = |has_emb: bool, header: &str, body: &str| -> bool {
-                    !has_emb || chunk_text(header, body, chunk_chars, overlap_chars).len() > 1
+                    full_drift_rebuild
+                        || !has_emb
+                        || chunk_text(header, body, chunk_chars, overlap_chars).len() > 1
                 };
                 match itype {
                     "episodes" => {
@@ -5294,6 +5412,22 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         if pruned_orphans > 0 {
             for &sc in VALID_SCOPES {
                 self.invalidate_vec_cache(sc);
+            }
+        }
+        // Stamp the active 8-field embedder vector fingerprint once embeddings are initialized or cleanly rechunked (Issue #34).
+        if report.failed == 0 && max_items_per_scope.is_none() {
+            let all_scopes_covered = VALID_SCOPES.iter().all(|s| item_types.contains(s));
+            if let Ok(conn) = self.conn.lock() {
+                let missing_fp = Self::kv_meta_get_conn(&conn, "embedder_vector_fingerprint")
+                    .ok()
+                    .flatten()
+                    .is_none();
+                if (full_drift_rebuild && all_scopes_covered)
+                    || (missing_fp && report.embedded > 0)
+                    || (rechunk && all_scopes_covered)
+                {
+                    let _ = Self::stamp_embedder_vector_fingerprint_conn(&conn, &self.config);
+                }
             }
         }
         // Keep `.maintenance_cache.json` fresh off the boot hot path (separate read-only WAL handle).
@@ -5900,6 +6034,35 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 "tag": "MAINTENANCE",
                 "command": "kiroku doctor",
                 "message": "ONNX embedder inactive (running FTS-only) · run 'kiroku doctor' to inspect missing assets or checksum pin mismatch",
+            }));
+        }
+
+        let daemon_stale = crate::daemon::is_daemon_embedder_config_stale(&self.config);
+        let vec_drift = Self::embedder_vector_drift_conn(conn, &self.config);
+        if daemon_stale {
+            nudges.push(json!({
+                "kind": "embedder_daemon_stale",
+                "tag": "EMBEDDER DRIFT",
+                "command": "kiroku doctor",
+                "message": "Running daemon has a different [embedder] config than config.toml · restart daemon or reconnect MCP client to apply",
+            }));
+        } else if vec_drift["rechunk_required"].as_bool().unwrap_or(false) {
+            let fields = vec_drift["changed_fields"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            nudges.push(json!({
+                "kind": "embedder_vector_drift",
+                "tag": "EMBEDDER DRIFT",
+                "command": "kiroku embed-missing --rechunk",
+                "message": format!(
+                    "[embedder] config changed ({fields}) since vectors were built · run 'kiroku embed-missing --rechunk' for consistent semantic recall"
+                ),
             }));
         }
 

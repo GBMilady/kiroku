@@ -1698,7 +1698,65 @@ pub fn resolve_onnx_model_path(model_dir: &Path, spec: Option<&OnnxModelSpec>) -
             return p;
         }
     }
+    if let Ok(entries) = std::fs::read_dir(model_dir) {
+        let mut onnx_files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("onnx"))
+            })
+            .collect();
+        onnx_files.sort();
+        if let Some(first) = onnx_files.into_iter().next() {
+            return first;
+        }
+    }
     model_dir.join(spec.map_or("model_int8.onnx", |s| s.onnx_local_name))
+}
+
+/// Discover custom (non-stock) BYO ONNX model folders installed under `<data_dir>/models/<slug>/`
+/// containing both `tokenizer.json` and at least one `*.onnx` file (Issue #34).
+pub fn discover_custom_onnx_models(data_dir: &Path) -> Vec<Value> {
+    let models_root = data_dir.join("models");
+    let Ok(entries) = fs::read_dir(&models_root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    for dir in dirs {
+        let Some(slug) = dir.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if ONNX_CATALOG
+            .iter()
+            .any(|s| s.dir_slug.eq_ignore_ascii_case(slug))
+        {
+            continue;
+        }
+        if !dir.join("tokenizer.json").is_file() {
+            continue;
+        }
+        let onnx_path = resolve_onnx_model_path(&dir, None);
+        if !onnx_path.is_file() {
+            continue;
+        }
+        let size_bytes = fs::metadata(&onnx_path).map(|m| m.len()).unwrap_or(0);
+        out.push(json!({
+            "slug": slug,
+            "path": dir.to_string_lossy(),
+            "onnx_file": onnx_path.file_name().and_then(|s| s.to_str()).unwrap_or("model.onnx"),
+            "size_bytes": size_bytes,
+        }));
+    }
+    out
 }
 
 /// Verify pinned checksums of the ONNX model, tokenizer, and ONNX Runtime library before `dlopen`/load.

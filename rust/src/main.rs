@@ -92,6 +92,17 @@ enum AliasAction {
 }
 
 #[derive(Subcommand)]
+enum ModelsAction {
+    /// List stock ONNX presets (installed/active) and discovered custom models
+    List,
+    /// Safely uninstall a non-active model preset or custom folder slug
+    Uninstall {
+        /// Stock preset (`fast`, `balanced`, `multilingual`, `heavy`) or custom folder slug under `models/`
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum Commands {
     /// Bootstrap Kiroku: create data dir, config.toml (with background watcher enabled & `[user] aliases`), DB, and download local ONNX model + runtime
     #[command(visible_alias = "setup")]
@@ -114,6 +125,9 @@ enum Commands {
         /// Optional accelerator device ordinal for multi-GPU hosts (default 0)
         #[arg(long)]
         embed_device_id: Option<i32>,
+        /// Download the selected ONNX model & runtime assets without modifying config.toml or restarting the daemon
+        #[arg(long)]
+        download_only: bool,
         /// Read-only hardware & local LLM probe: print tailored embedding tier recommendation + catalog without modifying disk
         #[arg(long)]
         recommend: bool,
@@ -129,6 +143,12 @@ enum Commands {
         /// Optional comma-separated `[user] aliases` for Crew-Maintained User Memory (e.g. "user,senpai,kirtaner"; defaults to ["user", <os_username>])
         #[arg(long)]
         user_aliases: Option<String>,
+    },
+
+    /// List or safely uninstall local ONNX embedding models under `<data_dir>/models/`
+    Models {
+        #[command(subcommand)]
+        action: ModelsAction,
     },
 
     /// Run a fast (~50 ms) health diagnostic across DB, ONNX assets, daemon, socket, and backups
@@ -544,6 +564,7 @@ fn run_cli() -> Result<()> {
             embed_http_url,
             embed_ep,
             embed_device_id,
+            download_only,
             recommend,
             force_config,
             no_watcher,
@@ -574,8 +595,18 @@ fn run_cli() -> Result<()> {
                     embed_http_url: embed_http_url.as_deref(),
                     embed_ep: embed_ep.as_deref(),
                     embed_device_id,
+                    download_only,
                 },
             )?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::Models { action } => {
+            let res = match action {
+                ModelsAction::List => kiroku::setup::list_embedder_models(&cfg),
+                ModelsAction::Uninstall { name } => {
+                    kiroku::setup::uninstall_embedder_model(&cfg, &name)?
+                }
+            };
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
         Commands::Doctor => {

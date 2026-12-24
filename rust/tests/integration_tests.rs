@@ -19970,3 +19970,162 @@ fn test_issue_36_contentless_raw_fts_zstd_and_integrity_parity() {
         "backup must succeed cleanly with contentless raw_index_fts: {bk}"
     );
 }
+
+#[test]
+fn test_issue_34_embedder_drift_fingerprint_daemon_sig_and_cli_models() {
+    use kiroku::config::{embedder_runtime_config_hash, embedder_vector_fingerprint};
+    use kiroku::setup::{
+        InitOptions, list_embedder_models, run_doctor, run_init_full, uninstall_embedder_model,
+    };
+
+    let td = tempfile::tempdir().unwrap();
+    let mut cfg = ChronicleConfig::for_test(td.path().to_path_buf());
+    cfg.embedding_backend = "hash".into();
+    cfg.embedding_dims = Some(64);
+    cfg.embedding_chunk_chars = Some(800);
+
+    // 1. Seed initial store with 1 episode + verify fingerprint stamped with zero drift
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+    store
+        .record_episode(
+            "Initial vector fingerprint",
+            "Testing 8-field embedder drift detection and rechunk recovery.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store
+        .embed_missing(kiroku::storage::VALID_SCOPES, 32)
+        .unwrap();
+    drop(store);
+
+    // Reopen with identical config -> zero drift
+    let store_same = ChronicleStore::open(cfg.clone()).unwrap();
+    let doc_clean = run_doctor(&cfg).unwrap();
+    assert_eq!(
+        doc_clean["embedder"]["vector_drift"]["rechunk_required"],
+        json!(false)
+    );
+    drop(store_same);
+
+    // 2. Query-time / accelerator-only edits (min_similarity, execution_provider, device_id)
+    //    MUST change runtime hash (daemon rotation) WITHOUT tripping stored-vector rechunk drift!
+    let mut cfg_ep = cfg.clone();
+    cfg_ep.embedding_execution_provider = "coreml".into();
+    cfg_ep.embedding_device_id = 1;
+    cfg_ep.embedding_min_similarity = Some(0.55);
+    assert_eq!(
+        embedder_vector_fingerprint(&cfg),
+        embedder_vector_fingerprint(&cfg_ep),
+        "query-time/EP knobs must NOT change 8-field stored vector fingerprint"
+    );
+    assert_ne!(
+        embedder_runtime_config_hash(&cfg),
+        embedder_runtime_config_hash(&cfg_ep),
+        "runtime config hash MUST change on EP/device_id edit so daemon rotates"
+    );
+    let doc_ep = run_doctor(&cfg_ep).unwrap();
+    assert_eq!(
+        doc_ep["embedder"]["vector_drift"]["rechunk_required"],
+        json!(false)
+    );
+
+    // 3. Stored-vector-affecting edit (chunk_chars + doc_prefix) MUST trigger doctor warning,
+    //    boot advisory footer, and full rebuild on `embed_missing(..., rechunk=true)`!
+    let mut cfg_drifted = cfg.clone();
+    cfg_drifted.embedding_chunk_chars = Some(400);
+    cfg_drifted.embedding_doc_prefix = Some("passage: ".into());
+    let doc_drifted = run_doctor(&cfg_drifted).unwrap();
+    assert_eq!(
+        doc_drifted["embedder"]["vector_drift"]["rechunk_required"],
+        json!(true)
+    );
+    let changed: Vec<&str> = doc_drifted["embedder"]["vector_drift"]["changed_fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(changed.contains(&"chunk_chars"));
+    assert!(changed.contains(&"doc_prefix"));
+
+    let store_drifted = ChronicleStore::open(cfg_drifted.clone()).unwrap();
+    let boot_payload = store_drifted.boot(Some("neon"), 5, 5, 3, 10).unwrap();
+    let nudges = boot_payload["maintenance_nudges"].as_array().unwrap();
+    assert!(
+        nudges.iter().any(|n| n["kind"] == "embedder_vector_drift"),
+        "kiroku_boot must emit cached EMBEDDER DRIFT nudge: {nudges:?}"
+    );
+    // Bounded watcher catch-up (rechunk=false, cap=Some(16)) must NOT silently mix vectors while drifted
+    let bounded = store_drifted
+        .embed_missing_report_bounded(
+            kiroku::storage::VALID_SCOPES,
+            16,
+            false,
+            Some(16),
+            std::time::Duration::ZERO,
+        )
+        .unwrap();
+    assert_eq!(bounded.embedded, 0);
+
+    // Explicit `--rechunk` rebuilds vectors and clears drift cleanly!
+    let rebuilt = store_drifted
+        .embed_missing_report_with_options(kiroku::storage::VALID_SCOPES, 32, true)
+        .unwrap();
+    assert!(rebuilt.embedded >= 1);
+    let doc_fixed = run_doctor(&cfg_drifted).unwrap();
+    assert_eq!(
+        doc_fixed["embedder"]["vector_drift"]["rechunk_required"],
+        json!(false)
+    );
+
+    // 4. Custom <data_dir>/models/<custom>/ discovery + CLI list/uninstall + --download-only
+    let custom_dir = td.path().join("models").join("my-custom-bge");
+    fs::create_dir_all(&custom_dir).unwrap();
+    fs::write(custom_dir.join("tokenizer.json"), b"{}").unwrap();
+    fs::write(custom_dir.join("custom_quant.onnx"), b"fake-onnx").unwrap();
+
+    let mut cfg_custom = ChronicleConfig::for_test(td.path().to_path_buf());
+    cfg_custom.embedding_backend = "onnx".into();
+    cfg_custom.embedding_model = "my-custom-bge".into();
+    assert_eq!(cfg_custom.models_dir(), custom_dir);
+    assert_eq!(
+        kiroku::embedder::resolve_onnx_model_path(&custom_dir, None),
+        custom_dir.join("custom_quant.onnx")
+    );
+
+    let listed = list_embedder_models(&cfg_custom);
+    let custom_arr = listed["custom"].as_array().unwrap();
+    assert_eq!(custom_arr.len(), 1);
+    assert_eq!(custom_arr[0]["slug"], "my-custom-bge");
+    assert_eq!(custom_arr[0]["active"], json!(true));
+    // Refuses to uninstall active model!
+    assert!(uninstall_embedder_model(&cfg_custom, "my-custom-bge").is_err());
+    // Refuses path traversal!
+    assert!(uninstall_embedder_model(&cfg_custom, "../models").is_err());
+
+    // Switching active model allows clean uninstall of the non-active custom model
+    let mut cfg_other = cfg_custom.clone();
+    cfg_other.embedding_model = "BAAI/bge-base-en-v1.5".into();
+    let rm = uninstall_embedder_model(&cfg_other, "my-custom-bge").unwrap();
+    assert_eq!(rm["uninstalled"], json!(true));
+    assert!(!custom_dir.exists());
+
+    // `--download-only` with `--skip-model` must NOT create or overwrite config.toml
+    let dl_dir = tempfile::tempdir().unwrap();
+    let dl_cfg = ChronicleConfig::for_test(dl_dir.path().to_path_buf());
+    let dl_res = run_init_full(
+        &dl_cfg,
+        InitOptions {
+            skip_model: true,
+            download_only: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(dl_res["download_only"], json!(true));
+    assert!(!dl_cfg.config_toml_path().exists());
+}

@@ -66,6 +66,41 @@ pub fn run_watcher_tick(store: &ChronicleStore, config: &ChronicleConfig) -> usi
     count
 }
 
+/// Path to the daemon's active `[embedder]` runtime config hash file (`<data_dir>/.daemon_embedder_sig`).
+pub fn daemon_embedder_sig_path(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join(".daemon_embedder_sig")
+}
+
+/// Read the active `[embedder]` runtime config hash persisted by the running daemon (if any).
+pub fn read_daemon_embedder_sig(data_dir: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(daemon_embedder_sig_path(data_dir))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Returns `true` when a live daemon is running with a different `[embedder]` runtime config
+/// than the current on-disk `config.toml` (Issue #34).
+pub fn is_daemon_embedder_config_stale(config: &ChronicleConfig) -> bool {
+    if !check_daemon_alive(&config.socket_path) {
+        return false;
+    }
+    let Some(live_sig) = read_daemon_embedder_sig(&config.data_dir) else {
+        return false;
+    };
+    live_sig != crate::config::embedder_runtime_config_hash(config)
+}
+
+fn write_daemon_embedder_sig(config: &ChronicleConfig) {
+    let p = daemon_embedder_sig_path(&config.data_dir);
+    let _ = std::fs::write(&p, crate::config::embedder_runtime_config_hash(config));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
 /// Hot-reload `<data_dir>/config.toml` for background daemon loops (sleep / backup),
 /// falling back cleanly with a deduplicated stderr warning to `last_good` if a user is mid-edit.
 pub fn reload_daemon_config_or_keep(last_good: &ChronicleConfig) -> ChronicleConfig {
@@ -358,16 +393,27 @@ mod platform {
             .filter(|b| !b.is_empty())
             .map(|b| crate::integrity::key_fingerprint(Some(&b)))
             .unwrap_or_default();
-        binary_build_signature_with_kfp(&env_kfp)
+        binary_build_signature_with_kfp(&env_kfp, "")
     }
 
     pub fn binary_build_signature_for_key(key: Option<&[u8]>) -> String {
         let kfp = crate::integrity::key_fingerprint(key);
-        binary_build_signature_with_kfp(&kfp)
+        binary_build_signature_with_kfp(&kfp, "")
     }
 
-    fn binary_build_signature_with_kfp(kfp: &str) -> String {
+    pub fn binary_build_signature_for_config(config: &ChronicleConfig) -> String {
+        let kfp = crate::integrity::key_fingerprint(config.integrity_key.as_deref());
+        let emb_hash = crate::config::embedder_runtime_config_hash(config);
+        binary_build_signature_with_kfp(&kfp, &emb_hash)
+    }
+
+    fn binary_build_signature_with_kfp(kfp: &str, emb_hash: &str) -> String {
         let ver = env!("CARGO_PKG_VERSION");
+        let suffix = if emb_hash.is_empty() {
+            kfp.to_string()
+        } else {
+            format!("{kfp}:{emb_hash}")
+        };
         if let Ok(exe) = env::current_exe()
             && let Ok(meta) = fs::metadata(&exe)
         {
@@ -378,9 +424,9 @@ mod platform {
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            return format!("{ver}:{sz}:{mt}:{kfp}");
+            return format!("{ver}:{sz}:{mt}:{suffix}");
         }
-        format!("{ver}:{kfp}")
+        format!("{ver}:{suffix}")
     }
 
     #[derive(Debug, Serialize, Deserialize)]
@@ -523,9 +569,8 @@ mod platform {
             None
         };
 
-        let my_sig = Arc::new(binary_build_signature_for_key(
-            store.config.integrity_key.as_deref(),
-        ));
+        super::write_daemon_embedder_sig(&store.config);
+        let my_sig = Arc::new(binary_build_signature_for_config(&store.config));
         let active_clients = Arc::new(AtomicUsize::new(0));
         let db_path_arc = Arc::new(db_path);
 
@@ -1020,7 +1065,7 @@ mod platform {
         let _restore_sh = FileLock::acquire_shared(&restore_lock_path(&config.data_dir))?;
 
         let sock = &config.socket_path;
-        let my_sig = binary_build_signature_for_key(config.integrity_key.as_deref());
+        let my_sig = binary_build_signature_for_config(config);
 
         if let Ok(mut s) = connect_verified_unix_socket(sock) {
             // Verify daemon binary signature + health.
@@ -1235,7 +1280,7 @@ mod platform {
         // Shared daemon path with pre-flight liveness check, safe idempotent-only retry,
         // failure-cooldown circuit breaker, and non-fatal JSON-RPC error reporting so transient
         // socket/reconnect hiccups NEVER kill the `kiroku mcp` stdio bridge process (Issue #24).
-        let my_sig = binary_build_signature_for_key(config.integrity_key.as_deref());
+        let my_sig = binary_build_signature_for_config(&config);
         const CONNECT_COOLDOWN: Duration = Duration::from_secs(10);
         let mut last_connect_fail: Option<Instant> = None;
         let try_connect = |cfg: &ChronicleConfig,
@@ -1589,6 +1634,7 @@ mod platform {
         let pid_str = std::process::id().to_string();
         let _ = fs::write(&pid_path, &pid_str);
         let _ = fs::write(&hb_path, &pid_str);
+        super::write_daemon_embedder_sig(&store.config);
 
         // Release restore_sh now that DB is open; keep _daemon_lock held until exit!
         drop(restore_sh);
