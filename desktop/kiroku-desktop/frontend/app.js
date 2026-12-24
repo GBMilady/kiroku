@@ -8908,6 +8908,24 @@
       });
       items.push({
         group: 'DEV TOOLS',
+        label: 'Preview Re-Embed Chronicle Modal',
+        sub: 'Dev-only · Inspect Confirm / Live Progress / Complete modal states',
+        keywords: 'dev preview reembed re-embed modal progress embedder',
+        hint: 'DEV',
+        run: () => {
+          openReembedModal(
+            [
+              ['Model', 'BAAI/bge-base-en-v1.5', 'Snowflake/snowflake-arctic-embed-m-v2.0'],
+              ['Dimensions', '768', '256'],
+            ],
+            true
+          );
+          state.reembedModal.isPreview = true;
+          renderReembedModal();
+        },
+      });
+      items.push({
+        group: 'DEV TOOLS',
         label: `Preview Menu Bar & Dock Dot (${state.previewBadge ? state.previewBadge.toUpperCase() : 'OFF'})`,
         sub: 'Dev-only · Cycle Update (cyan) / Alert (amber) / Off notification dot',
         val: state.previewBadge ? state.previewBadge.toUpperCase() : 'OFF',
@@ -9614,6 +9632,44 @@
     rm.startedAt = Date.now();
     rm.error = null;
     rm.result = null;
+    if (rm.isPreview) {
+      const prevProg = state.indexProgress;
+      const total = 22852;
+      let step = 0;
+      const steps = [0.14, 0.39, 0.68, 0.91, 1.0];
+      const tick = () => {
+        if (!state.reembedModal || !state.reembedModal.isPreview) return;
+        const frac = steps[Math.min(step, steps.length - 1)];
+        const emb = Math.round(total * frac);
+        state.indexProgress = {
+          active: frac < 1,
+          embed_lock_active: frac < 1,
+          total_items: total,
+          embedded_items: emb,
+          missing_items: total - emb,
+          percent: frac * 100,
+          model: 'Snowflake/snowflake-arctic-embed-m-v2.0',
+          scopes: [
+            { scope: 'episodes', label: 'Episodes', embedded: Math.round(684 * frac), total: 684 },
+            { scope: 'chapters', label: 'Chapters', embedded: Math.round(99 * frac), total: 99 },
+            { scope: 'facts', label: 'Facts', embedded: Math.round(85 * frac), total: 85 },
+            { scope: 'raw_index', label: 'Raw', embedded: Math.round(21984 * frac), total: 21984 },
+          ],
+        };
+        if (frac >= 1) {
+          rm.phase = 'done';
+          rm.result = { ok: true, summary: 'Preview complete: 22,852 / 22,852 items re-embedded (256D).' };
+          renderReembedModal();
+          setTimeout(() => { state.indexProgress = prevProg; renderIndexProgress(); }, 300);
+          return;
+        }
+        renderReembedModal();
+        step += 1;
+        setTimeout(tick, 650);
+      };
+      tick();
+      return;
+    }
     renderReembedModal();
     await triggerEmbedMissing({ rechunk: rm.rechunk, fromModal: true });
   }
