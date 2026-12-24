@@ -3599,6 +3599,45 @@ impl DesktopStore {
         res
     }
 
+    /// Remove a downloaded stock ONNX model preset from `<data_dir>/models/<slug>`.
+    /// Refuses to uninstall the model currently configured as active in `config.toml`.
+    pub fn uninstall_embedder_model(&self, preset: &str) -> Result<CliActionResult> {
+        let norm = preset.trim().to_ascii_lowercase();
+        let spec = BUILTIN_ONNX_MODELS
+            .iter()
+            .find(|m| m.preset == norm)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Unsupported embedder preset {preset:?}. Allowed: balanced, fast, multilingual, heavy"
+                )
+            })?;
+        if let Ok(cfg) = self.read_config_redacted()
+            && cfg.embedder_backend.eq_ignore_ascii_case("onnx")
+            && cfg.embedder_model.eq_ignore_ascii_case(spec.model_id)
+        {
+            anyhow::bail!(
+                "Cannot uninstall active embedding model {}; switch to another model first",
+                spec.model_id
+            );
+        }
+        let data_dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+        let target = data_dir.join("models").join(spec.dir_slug);
+        if !target.exists() {
+            return Ok(CliActionResult {
+                ok: true,
+                summary: format!("{} is already uninstalled.", spec.model_id),
+                detail: None,
+            });
+        }
+        std::fs::remove_dir_all(&target)
+            .with_context(|| format!("failed to remove {}", target.display()))?;
+        Ok(CliActionResult {
+            ok: true,
+            summary: format!("Uninstalled {}.", spec.model_id),
+            detail: Some(target.display().to_string()),
+        })
+    }
+
     /// Atomically apply an allowlisted, comment-preserving `toml_edit` patch to `config.toml`
     /// with SHA-256 optimistic concurrency, symlink preservation, `0600` temp+fsync+rename,
     /// backup creation, and optional graceful daemon reload.
@@ -10351,6 +10390,16 @@ old-alias = "neon"
         assert_eq!(customs[0].id, "qwen3-embed-fp16");
         assert_eq!(customs[0].onnx_file, "model_fp16.onnx");
         assert_eq!(customs[0].dims_hint, Some(1024));
+
+        // Uninstall guard: refuse active model, remove non-active stock preset
+        let fast_dir = models_root.join("bge-small-en-v1.5-onnx-Q");
+        std::fs::create_dir_all(&fast_dir).unwrap();
+        std::fs::write(fast_dir.join("model_optimized.onnx"), b"x").unwrap();
+        std::fs::write(fast_dir.join("tokenizer.json"), b"{}").unwrap();
+        assert!(store.uninstall_embedder_model("balanced").is_err());
+        let removed = store.uninstall_embedder_model("fast").unwrap();
+        assert!(removed.ok);
+        assert!(!fast_dir.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

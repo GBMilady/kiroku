@@ -1165,6 +1165,17 @@ fn download_embedder_model(
 }
 
 #[tauri::command(async)]
+fn uninstall_embedder_model(
+    state: State<'_, AppState>,
+    preset: String,
+) -> Result<CliActionResult, String> {
+    state
+        .store
+        .uninstall_embedder_model(&preset)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
 fn save_config_patch(
     state: State<'_, AppState>,
     req: ConfigSaveRequest,
@@ -1679,6 +1690,7 @@ fn main() {
             remove_agent_avatar,
             get_embedder_catalog,
             download_embedder_model,
+            uninstall_embedder_model,
             save_config_patch,
             get_setup_status,
             run_kiroku_init,

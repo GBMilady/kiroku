@@ -195,6 +195,7 @@
     embedderCatalog: null,
     embedderLoading: false,
     embedderDownloading: null,
+    embedderUninstalling: null,
     configSaving: false,
     pendingElevatedConfirm: false,
     verifyResult: null,
@@ -6318,6 +6319,22 @@
     }
   }
 
+  async function uninstallEmbedderModel(model) {
+    if (state.embedderDownloading || state.embedderUninstalling) return;
+    state.embedderUninstalling = model.preset;
+    renderSettingsPanel();
+    try {
+      const res = await invoke('uninstall_embedder_model', { preset: model.preset });
+      state.embedderCatalog = await invoke('get_embedder_catalog');
+      showToast(res.summary, !res.ok);
+    } catch (err) {
+      reportFault('MODEL UNINSTALL FAILED')(err);
+    } finally {
+      state.embedderUninstalling = null;
+      if (state.view === 'settings') { renderSettingsPanel(); renderSettingsDiff(); }
+    }
+  }
+
   function embedderSelectOptions(d, cat) {
     const models = (cat && cat.models) || [];
     const installedBuiltins = models.filter((m) => m.installed);
@@ -6553,10 +6570,19 @@
         const act = el('div', 'embed-model-actions');
         if (m.installed) {
           if (isSelected) {
-            act.appendChild(el('span', 'wired-pill', 'ACTIVE'));
+            act.append(
+              el('span', 'wired-pill', 'ACTIVE'),
+              el('span', 'embed-installed', 'INSTALLED')
+            );
+          } else {
+            act.appendChild(el('span', 'embed-installed', 'INSTALLED'));
+            const isRemoving = state.embedderUninstalling === m.preset;
+            const btnDel = el('button', 'mini-btn danger', isRemoving ? 'REMOVING…' : '× UNINSTALL');
+            btnDel.type = 'button';
+            btnDel.disabled = Boolean(state.embedderDownloading || state.embedderUninstalling);
+            btnDel.addEventListener('click', () => uninstallEmbedderModel(m));
+            act.appendChild(btnDel);
           }
-          const mb = m.disk_bytes > 0 ? ` · ${Math.round(m.disk_bytes / (1024 * 1024))} MB` : '';
-          act.appendChild(el('span', 'embed-installed', `INSTALLED ✓${mb}`));
         } else {
           const label = isBusy
             ? 'DOWNLOADING…'
@@ -6565,7 +6591,7 @@
               : `COPY CMD (${m.approx_disk_mb} MB)`;
           const btnDl = el('button', 'mini-btn' + (m.recommended_en ? ' accent' : ''), label);
           btnDl.type = 'button';
-          btnDl.disabled = Boolean(state.embedderDownloading);
+          btnDl.disabled = Boolean(state.embedderDownloading || state.embedderUninstalling);
           btnDl.addEventListener('click', () => downloadEmbedderModel(m));
           act.appendChild(btnDl);
         }
@@ -8908,15 +8934,15 @@
       });
       items.push({
         group: 'DEV TOOLS',
-        label: 'Preview Re-Embed Chronicle Modal',
+        label: 'Preview Re-Embed Memories Modal',
         sub: 'Dev-only · Inspect Confirm / Live Progress / Complete modal states',
-        keywords: 'dev preview reembed re-embed modal progress embedder',
+        keywords: 'dev preview reembed re-embed modal progress embedder memories',
         hint: 'DEV',
         run: () => {
           openReembedModal(
             [
               ['Model', 'BAAI/bge-base-en-v1.5', 'Snowflake/snowflake-arctic-embed-m-v2.0'],
-              ['Dimensions', '768', '256'],
+              ['Dimensions', '768D', '256D'],
             ],
             true
           );
@@ -9460,36 +9486,43 @@
     const nextBackend = (next.embedder_backend || 'onnx').toLowerCase();
     if (nextBackend === 'none') return null;
     const items = [];
-    let rechunk = false;
-    const fmt = (v) => (v === null || v === undefined || v === '' ? 'default' : String(v));
+    const fmt = (v, unit = '') => (v === null || v === undefined || v === '' ? 'default' : `${v}${unit}`);
     if ((prev.embedder_backend || 'onnx').toLowerCase() !== nextBackend) {
       items.push(['Backend', fmt(prev.embedder_backend).toUpperCase(), nextBackend.toUpperCase()]);
-      rechunk = true;
     }
     if ((prev.embedder_model || '') !== (next.embedder_model || '')) {
       items.push(['Model', fmt(prev.embedder_model), fmt(next.embedder_model)]);
-      rechunk = true;
+    }
+    if (nextBackend === 'http' && (prev.embedder_http_url || null) !== (next.embedder_http_url || null)) {
+      items.push(['Endpoint', fmt(prev.embedder_http_url), fmt(next.embedder_http_url)]);
     }
     if ((prev.embedder_dims ?? null) !== (next.embedder_dims ?? null)) {
-      items.push(['Dimensions', fmt(prev.embedder_dims), fmt(next.embedder_dims)]);
-      rechunk = true;
+      items.push(['Dimensions', fmt(prev.embedder_dims, 'D'), fmt(next.embedder_dims, 'D')]);
     }
     if ((prev.embedder_chunk_chars ?? null) !== (next.embedder_chunk_chars ?? null)) {
-      items.push(['Chunk Window', fmt(prev.embedder_chunk_chars), fmt(next.embedder_chunk_chars)]);
-      rechunk = true;
+      items.push(['Chunk Window', fmt(prev.embedder_chunk_chars, ' ch'), fmt(next.embedder_chunk_chars, ' ch')]);
     }
     if ((prev.embedder_chunk_overlap_chars ?? null) !== (next.embedder_chunk_overlap_chars ?? null)) {
-      items.push(['Chunk Overlap', fmt(prev.embedder_chunk_overlap_chars), fmt(next.embedder_chunk_overlap_chars)]);
-      rechunk = true;
-    }
-    if ((prev.embedder_query_prefix || null) !== (next.embedder_query_prefix || null)) {
-      items.push(['Query Prefix', fmt(prev.embedder_query_prefix), fmt(next.embedder_query_prefix)]);
+      items.push(['Chunk Overlap', fmt(prev.embedder_chunk_overlap_chars, ' ch'), fmt(next.embedder_chunk_overlap_chars, ' ch')]);
     }
     if ((prev.embedder_doc_prefix || null) !== (next.embedder_doc_prefix || null)) {
       items.push(['Doc Prefix', fmt(prev.embedder_doc_prefix), fmt(next.embedder_doc_prefix)]);
-      rechunk = true;
     }
-    return items.length ? { items, rechunk } : null;
+    if (nextBackend === 'onnx' && (prev.embedder_model_sha256 || null) !== (next.embedder_model_sha256 || null)) {
+      const shortHex = (v) => (v ? `${String(v).slice(0, 12)}…` : 'catalog pin');
+      items.push(['Model SHA-256', shortHex(prev.embedder_model_sha256), shortHex(next.embedder_model_sha256)]);
+    }
+    return items.length ? { items, rechunk: true } : null;
+  }
+
+  function fmtDurShort(secs) {
+    const s = Math.max(0, Math.round(secs));
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    if (m < 60) return `${m}m ${String(r).padStart(2, '0')}s`;
+    const h = Math.floor(m / 60);
+    return `${h}h ${m % 60}m`;
   }
 
   const reembedOpen = () => !$('reembed-backdrop').classList.contains('hidden');
@@ -9504,6 +9537,7 @@
       rechunk: Boolean(rechunk),
       phase: state.localIndexing ? 'running' : 'confirm',
       startedAt: Date.now(),
+      baselineEmbedded: null,
       result: null,
       error: null,
     };
@@ -9518,28 +9552,31 @@
   function renderReembedModal() {
     const rm = state.reembedModal;
     const body = $('reembed-modal-body');
-    const footStatus = $('reembed-foot-status');
     const footActs = $('reembed-foot-actions');
     const title = $('reembed-modal-title');
-    const meta = $('reembed-modal-meta');
     if (!rm || !body || !footActs) return;
     clear(body);
     clear(footActs);
 
     title.textContent = rm.phase === 'running'
-      ? 'RE-EMBEDDING CHRONICLE'
+      ? 'RE-EMBEDDING MEMORIES'
       : rm.phase === 'done'
         ? 'RE-EMBED COMPLETE'
         : rm.phase === 'error'
           ? 'RE-EMBED FAILED'
-          : 'RE-EMBED CHRONICLE';
-    meta.textContent = rm.rechunk ? 'MODE · --RECHUNK' : 'MODE · MISSING';
+          : 'RE-EMBED MEMORIES';
 
     if (rm.changes.length) {
       const box = el('div', 'reembed-changes');
       rm.changes.forEach(([k, a, b]) => {
         const row = el('div', 'reembed-change-row');
-        row.append(el('span', 'mono-dim', k), el('span', 'mono-strong', `${a} → ${b}`));
+        const val = el('div', 'reembed-change-val');
+        val.append(
+          el('span', 'reembed-old', a),
+          el('span', 'reembed-arrow', '→'),
+          el('span', 'reembed-new', b)
+        );
+        row.append(el('span', 'reembed-change-key', k), val);
         box.appendChild(row);
       });
       body.appendChild(box);
@@ -9549,11 +9586,8 @@
       body.appendChild(el(
         'div',
         'cfg-desc',
-        rm.rechunk
-          ? 'Existing vectors were built with your previous embedder settings. Re-embedding with --rechunk rebuilds vectors across episodes, chapters, facts, and raw turns in the background.'
-          : 'Run embed-missing now so semantic search reflects your updated embedder configuration.'
+        'Existing vectors were built under your previous embedder settings. Re-embedding rebuilds vectors across episodes, chapters, facts, and raw transcripts in the background.'
       ));
-      footStatus.textContent = 'Safe to run in background · progress also mirrors in the top search bar.';
       const btnLater = el('button', 'mini-btn', 'LATER');
       btnLater.type = 'button';
       btnLater.addEventListener('click', closeReembedModal);
@@ -9570,12 +9604,23 @@
       const embedded = p ? Number(p.embedded_items || 0) : 0;
       const missing = p ? Number(p.missing_items || 0) : 0;
       const pct = total > 0 ? Math.max(0, Math.min(100, Number(p.percent || 0))) : 0;
-      const elapsedSec = Math.max(0, Math.floor((Date.now() - (rm.startedAt || Date.now())) / 1000));
+      if (rm.baselineEmbedded === null && total > 0) {
+        rm.baselineEmbedded = rm.rechunk ? 0 : embedded;
+      }
+      const elapsedSec = Math.max(0.1, (Date.now() - (rm.startedAt || Date.now())) / 1000);
+      const doneDelta = rm.baselineEmbedded !== null ? Math.max(0, embedded - rm.baselineEmbedded) : 0;
+      const rate = doneDelta >= 5 && elapsedSec >= 0.5 ? doneDelta / elapsedSec : 0;
+      const etaSec = rate > 0 && missing > 0 ? missing / rate : null;
+
+      const statsBits = [fmtDurShort(elapsedSec)];
+      if (rate > 0) statsBits.push(`${rate >= 10 ? Math.round(rate) : rate.toFixed(1)}/s`);
+      if (etaSec !== null) statsBits.push(`ETA ${fmtDurShort(etaSec)}`);
+
       const meter = el('div', 'reembed-meter');
       const top = el('div', 'reembed-meter-top');
       top.append(
         el('span', 'mono-bright', total > 0 ? `${fmtNum(embedded)} / ${fmtNum(total)} · ${fmtIndexPercent(pct, missing)}` : 'INITIALIZING EMBEDDER…'),
-        el('span', 'mono-dim', `${elapsedSec}s elapsed`)
+        el('span', 'mono-dim', statsBits.join(' · '))
       );
       const track = el('div', 'reembed-track');
       const fill = el('div', 'reembed-fill');
@@ -9596,7 +9641,6 @@
         meter.appendChild(scopes);
       }
       body.appendChild(meter);
-      footStatus.textContent = 'Synced live with topbar search progress rail.';
       const btnBg = el('button', 'mini-btn accent', 'RUN IN BACKGROUND');
       btnBg.type = 'button';
       btnBg.addEventListener('click', closeReembedModal);
@@ -9605,8 +9649,10 @@
     }
 
     if (rm.phase === 'done') {
-      body.appendChild(el('div', 'mono-bright', (rm.result && rm.result.summary) || 'Chronicle re-embedding complete ✓'));
-      footStatus.textContent = 'Hybrid semantic search is now synced to your active embedder.';
+      const doneText = (rm.result && rm.result.summary)
+        ? String(rm.result.summary).replace(/\s*✓\s*$/u, '')
+        : 'Memories re-embedded.';
+      body.appendChild(el('div', 'mono-bright', doneText));
       const btnDone = el('button', 'inv-btn', 'DONE');
       btnDone.type = 'button';
       btnDone.addEventListener('click', closeReembedModal);
@@ -9615,7 +9661,6 @@
     }
 
     body.appendChild(el('div', 'fault-msg', rm.error || 'Re-embedding failed.'));
-    footStatus.textContent = 'Check daemon logs or run `kiroku embed-missing --rechunk` in a terminal.';
     const btnClose = el('button', 'mini-btn', 'CLOSE');
     btnClose.type = 'button';
     btnClose.addEventListener('click', closeReembedModal);
@@ -9630,6 +9675,7 @@
     const rm = state.reembedModal;
     rm.phase = 'running';
     rm.startedAt = Date.now();
+    rm.baselineEmbedded = 0;
     rm.error = null;
     rm.result = null;
     if (rm.isPreview) {
@@ -9658,7 +9704,7 @@
         };
         if (frac >= 1) {
           rm.phase = 'done';
-          rm.result = { ok: true, summary: 'Preview complete: 22,852 / 22,852 items re-embedded (256D).' };
+          rm.result = { ok: true, summary: 'Memories re-embedded: 22,852 / 22,852 indexed (256D)' };
           renderReembedModal();
           setTimeout(() => { state.indexProgress = prevProg; renderIndexProgress(); }, 300);
           return;
