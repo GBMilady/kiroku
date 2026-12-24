@@ -364,6 +364,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS raw_index_fts USING fts5(
     content,
     local_date,
     role,
+    content='',
+    contentless_delete=1,
     tokenize='porter unicode61'
 );
 "#;
@@ -1528,7 +1530,171 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             [],
         )?;
 
+        // Idempotently upgrade legacy content-storing `raw_index_fts` to `content='', contentless_delete=1`
+        // (Issue #36: eliminates the redundant 100% copy of `raw_index.content` in `raw_index_fts_content`,
+        // keys FTS5 directly on `raw_index.rowid`, and runs FTS5 optimize).
+        Self::ensure_raw_index_fts_contentless_conn(conn)?;
+
         Ok(())
+    }
+
+    fn ensure_raw_index_fts_contentless_conn(conn: &Connection) -> Result<()> {
+        let fts_sql: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'raw_index_fts'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let already_contentless = fts_sql
+            .as_deref()
+            .is_some_and(|s| s.contains("contentless_delete=1"));
+        if already_contentless {
+            return Ok(());
+        }
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
+            r#"
+            DROP TABLE IF EXISTS raw_index_fts;
+            CREATE VIRTUAL TABLE raw_index_fts USING fts5(
+                id UNINDEXED,
+                thread_title,
+                content,
+                local_date,
+                role,
+                content='',
+                contentless_delete=1,
+                tokenize='porter unicode61'
+            );
+            "#,
+        )?;
+        Self::repopulate_raw_index_fts_conn(&tx, false)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn repopulate_raw_index_fts_conn(conn: &Connection, wipe_first: bool) -> Result<usize> {
+        if wipe_first {
+            conn.execute(
+                "INSERT INTO raw_index_fts(raw_index_fts) VALUES('delete-all')",
+                [],
+            )?;
+        }
+        let rows: Vec<(i64, String, String, String, String, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT rowid, id, thread_title, content, local_date, role FROM raw_index",
+            )?;
+            let mapped = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    crate::integrity::get_raw_content_col(r, 3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })?;
+            mapped.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let count = rows.len();
+        {
+            let mut ins = conn.prepare(
+                "INSERT INTO raw_index_fts(rowid, id, thread_title, content, local_date, role) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for (rowid, id, title, content, date, role) in &rows {
+                ins.execute(params![rowid, id, title, content, date, role])?;
+            }
+        }
+        if count > 0 {
+            conn.execute(
+                "INSERT INTO raw_index_fts(raw_index_fts) VALUES('optimize')",
+                [],
+            )?;
+        }
+        Ok(count)
+    }
+
+    /// Compress legacy plaintext `raw_index.content` rows in place with Zstd (preserving exact
+    /// UTF-8 integrity hashes), run FTS5 `optimize`, and optionally `VACUUM` (Issue #36).
+    pub fn compact_raw_storage(&self, optimize_fts: bool, vacuum: bool) -> Result<Value> {
+        let mut compressed_rows = 0usize;
+        let mut skipped_rows = 0usize;
+        let mut bytes_before = 0u64;
+        let mut bytes_after = 0u64;
+
+        let candidates: Vec<(i64, Vec<u8>)> = {
+            let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+            let mut stmt =
+                conn.prepare("SELECT rowid, content FROM raw_index ORDER BY rowid ASC")?;
+            let mut out = Vec::new();
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let rowid: i64 = r.get(0)?;
+                match r.get_ref(1)? {
+                    rusqlite::types::ValueRef::Text(b) => {
+                        bytes_before += b.len() as u64;
+                        if b.len() >= 128
+                            && let Ok(z) = zstd::bulk::compress(b, 3)
+                            && z.len() < b.len()
+                        {
+                            bytes_after += z.len() as u64;
+                            compressed_rows += 1;
+                            out.push((rowid, z));
+                        } else {
+                            bytes_after += b.len() as u64;
+                            skipped_rows += 1;
+                        }
+                    }
+                    rusqlite::types::ValueRef::Blob(b) => {
+                        bytes_before += b.len() as u64;
+                        bytes_after += b.len() as u64;
+                        skipped_rows += 1;
+                    }
+                    _ => {
+                        skipped_rows += 1;
+                    }
+                }
+            }
+            out
+        };
+
+        for chunk in candidates.chunks(1000) {
+            let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+            let tx = conn.transaction()?;
+            {
+                let mut upd =
+                    tx.prepare_cached("UPDATE raw_index SET content = ?1 WHERE rowid = ?2")?;
+                for (rowid, blob) in chunk {
+                    upd.execute(params![blob, rowid])?;
+                }
+            }
+            tx.commit()?;
+        }
+
+        if optimize_fts {
+            let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+            let _ = conn.execute(
+                "INSERT INTO raw_index_fts(raw_index_fts) VALUES('optimize')",
+                [],
+            );
+        }
+
+        let mut vacuumed = false;
+        if vacuum {
+            let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+            conn.execute_batch("VACUUM;")?;
+            vacuumed = true;
+        }
+
+        Ok(json!({
+            "compressed_rows": compressed_rows,
+            "skipped_rows": skipped_rows,
+            "bytes_before": bytes_before,
+            "bytes_after": bytes_after,
+            "bytes_saved": bytes_before.saturating_sub(bytes_after),
+            "fts_optimized": optimize_fts,
+            "vacuumed": vacuumed,
+        }))
     }
 
     fn integrity_key(&self) -> Option<&[u8]> {
@@ -4451,15 +4617,14 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                        AND r.step_index = (
                            SELECT MIN(r2.step_index) FROM raw_index r2
                            WHERE r2.conversation_id = r.conversation_id AND r2.role = 'user'
-                       )
-                       AND (
-                           r.content LIKE '%# Kiroku First-Person Sleep Consolidation%'
-                           OR r.content LIKE '%# Kiroku Epistemic Sleep%'
-                           OR r.content LIKE '%# Kiroku Independent Dream-Time%'
                        )",
                 )?;
-                let rows =
-                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        crate::integrity::get_raw_content_col(r, 1)?,
+                    ))
+                })?;
                 for r in rows.flatten() {
                     let (cid, content) = r;
                     if crate::extractor::is_sleep_consolidation_prompt(&content)
@@ -4478,14 +4643,12 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 let mut xor_delta = [0u8; 32];
                 {
                     let mut list_rows = tx.prepare(
-                        "SELECT id, content_sha256 FROM raw_index WHERE conversation_id = ?1",
+                        "SELECT rowid, id, content_sha256 FROM raw_index WHERE conversation_id = ?1",
                     )?;
                     let mut del_emb = tx.prepare(
                         "DELETE FROM embeddings WHERE item_type = 'raw_index' AND item_id IN (SELECT id FROM raw_index WHERE conversation_id = ?1)",
                     )?;
-                    let mut del_fts = tx.prepare(
-                        "DELETE FROM raw_index_fts WHERE id IN (SELECT id FROM raw_index WHERE conversation_id = ?1)",
-                    )?;
+                    let mut del_fts = tx.prepare("DELETE FROM raw_index_fts WHERE rowid = ?1")?;
                     let mut del_raw =
                         tx.prepare("DELETE FROM raw_index WHERE conversation_id = ?1")?;
                     for (cid, witnesses) in &to_delete {
@@ -4514,17 +4677,21 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                                 continue;
                             }
                         }
-                        let pairs: Vec<(String, String)> = list_rows
+                        let triples: Vec<(i64, String, String)> = list_rows
                             .query_map(params![cid], |r| {
-                                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                                Ok((
+                                    r.get::<_, i64>(0)?,
+                                    r.get::<_, String>(1)?,
+                                    r.get::<_, String>(2)?,
+                                ))
                             })?
                             .collect::<std::result::Result<Vec<_>, _>>()?;
-                        for (rid, rsha) in &pairs {
+                        for (rowid, rid, rsha) in &triples {
                             let elem = crate::integrity::raw_index_set_element_hash(rid, rsha);
                             crate::integrity::xor_bytes_in_place(&mut xor_delta, &elem);
+                            del_fts.execute(params![rowid])?;
                         }
                         del_emb.execute(params![cid])?;
-                        del_fts.execute(params![cid])?;
                         let n = del_raw.execute(params![cid])?;
                         if n > 0 {
                             total_rows += n;
@@ -4624,7 +4791,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                                 r.get::<_, String>(8)?,
                                 r.get::<_, String>(9)?,
                                 r.get::<_, i64>(10)?,
-                                r.get::<_, String>(11)?,
+                                crate::integrity::get_raw_content_col(r, 11)?,
                                 r.get::<_, String>(12)?,
                             ))
                         })
@@ -4704,9 +4871,10 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     let mut del_emb = tx.prepare(
                         "DELETE FROM embeddings WHERE item_type = 'raw_index' AND item_id = ?1",
                     )?;
-                    let mut del_fts = tx.prepare("DELETE FROM raw_index_fts WHERE id = ?1")?;
+                    let mut get_rowid = tx.prepare("SELECT rowid FROM raw_index WHERE id = ?1")?;
+                    let mut del_fts = tx.prepare("DELETE FROM raw_index_fts WHERE rowid = ?1")?;
                     let mut ins_fts = tx.prepare(
-                        "INSERT INTO raw_index_fts(id, thread_title, content, local_date, role) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        "INSERT INTO raw_index_fts(rowid, id, thread_title, content, local_date, role) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     )?;
                     for (t, author, tk, old_sha) in &changed_turns {
                         let raw_sha = crate::integrity::digest_raw_turn(
@@ -4732,6 +4900,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                         let new_elem =
                             crate::integrity::raw_index_set_element_hash(&t.id, &raw_sha);
                         crate::integrity::xor_bytes_in_place(&mut raw_xor_delta, &new_elem);
+                        let encoded_content = crate::integrity::encode_raw_content(&t.content);
                         ins.execute(params![
                             t.id,
                             t.conversation_id,
@@ -4745,15 +4914,19 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                             t.model_name,
                             *tk,
                             if t.is_subagent { 1i64 } else { 0i64 },
-                            t.content,
+                            encoded_content,
                             t.char_count as i64,
                             raw_sha,
                         ])?;
                         // Invalidate any stale partial-stream embedding so embed_missing refreshes it cleanly
                         del_emb.execute(params![t.id])?;
                         if !bulk_fts {
-                            del_fts.execute(params![t.id])?;
+                            let rowid: i64 = get_rowid.query_row(params![t.id], |r| r.get(0))?;
+                            if old_sha.is_some() {
+                                del_fts.execute(params![rowid])?;
+                            }
                             ins_fts.execute(params![
+                                rowid,
                                 t.id,
                                 t.thread_title,
                                 t.content,
@@ -4764,10 +4937,8 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     }
                 }
                 if bulk_fts {
-                    // O(N) single-pass FTS rebuild instead of quadratic per-row DELETE on UNINDEXED id
-                    tx.execute_batch(
-                        "DELETE FROM raw_index_fts; INSERT INTO raw_index_fts(id, thread_title, content, local_date, role) SELECT id, thread_title, content, local_date, role FROM raw_index;",
-                    )?;
+                    // O(N) single-pass contentless FTS5 rebuild + optimize
+                    Self::repopulate_raw_index_fts_conn(&tx, true)?;
                 }
                 crate::integrity::seal_raw_index_delta(
                     &tx,
@@ -5031,7 +5202,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                                 Ok((
                                     r.get::<_, String>(0)?,
                                     r.get::<_, String>(1)?,
-                                    r.get::<_, String>(2)?,
+                                    crate::integrity::get_raw_content_col(r, 2)?,
                                     r.get::<_, i64>(3)? != 0,
                                 ))
                             })?
@@ -5379,7 +5550,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         ) + q(
             "SELECT COUNT(*) FROM facts t WHERE (LENGTH(t.object) + LENGTH(COALESCE(t.notes, ''))) > ?1 AND EXISTS (SELECT 1 FROM embeddings e WHERE e.item_type='facts' AND e.item_id=t.id AND e.model=?2 AND e.chunk_ix=0) AND NOT EXISTS (SELECT 1 FROM embeddings e2 WHERE e2.item_type='facts' AND e2.item_id=t.id AND e2.model=?2 AND e2.chunk_ix > 0)",
         ) + q(
-            "SELECT COUNT(*) FROM raw_index t WHERE LENGTH(t.content) > ?1 AND EXISTS (SELECT 1 FROM embeddings e WHERE e.item_type='raw_index' AND e.item_id=t.id AND e.model=?2 AND e.chunk_ix=0) AND NOT EXISTS (SELECT 1 FROM embeddings e2 WHERE e2.item_type='raw_index' AND e2.item_id=t.id AND e2.model=?2 AND e2.chunk_ix > 0)",
+            "SELECT COUNT(*) FROM raw_index t WHERE t.char_count > ?1 AND EXISTS (SELECT 1 FROM embeddings e WHERE e.item_type='raw_index' AND e.item_id=t.id AND e.model=?2 AND e.chunk_ix=0) AND NOT EXISTS (SELECT 1 FROM embeddings e2 WHERE e2.item_type='raw_index' AND e2.item_id=t.id AND e2.model=?2 AND e2.chunk_ix > 0)",
         )
     }
 
@@ -6689,7 +6860,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 .query_row(
                     "SELECT content FROM raw_index WHERE id = ?1",
                     params![id],
-                    |r| r.get::<_, String>(0),
+                    |r| crate::integrity::get_raw_content_col(r, 0),
                 )
                 .optional()?
                 .map(|content| (hit.title.clone(), content)),
@@ -6872,7 +7043,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     let sql = format!(
                         r#"
                         SELECT r.id FROM raw_index_fts
-                        JOIN raw_index r ON r.id = raw_index_fts.id
+                        JOIN raw_index r ON r.rowid = raw_index_fts.rowid
                         WHERE {}
                         ORDER BY (
                             bm25(raw_index_fts, 0.0, 0.08, 2.5, 0.05, 0.0)
@@ -7811,7 +7982,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             local_date: r.get("local_date")?,
             thread_title: r.get("thread_title")?,
             workspace: r.get("workspace")?,
-            content: r.get("content")?,
+            content: crate::integrity::get_raw_content_named(r, "content")?,
             author_agent: r
                 .get::<_, Option<String>>("author_agent")?
                 .unwrap_or_else(|| "neon".to_string()),
@@ -9335,26 +9506,8 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             rebuilt.insert("facts".into(), json!(facts.len()));
         }
         if scopes.contains(&"raw_index") {
-            tx.execute("DELETE FROM raw_index_fts", [])?;
-            let raws: Vec<(String, String, String, String, String)> = {
-                let mut stmt = tx
-                    .prepare("SELECT id, thread_title, content, local_date, role FROM raw_index")?;
-                let rows = stmt
-                    .query_map([], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-                    })?
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                rows
-            };
-            {
-                let mut ins = tx.prepare(
-                    "INSERT INTO raw_index_fts(id, thread_title, content, local_date, role) VALUES (?1, ?2, ?3, ?4, ?5)",
-                )?;
-                for (id, title, content, date, role) in &raws {
-                    ins.execute(params![id, title, content, date, role])?;
-                }
-            }
-            rebuilt.insert("raw_index".into(), json!(raws.len()));
+            let n = Self::repopulate_raw_index_fts_conn(&tx, true)?;
+            rebuilt.insert("raw_index".into(), json!(n));
         }
         tx.commit()?;
         Ok(Value::Object(rebuilt))
@@ -9414,34 +9567,9 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 SELECT DISTINCT conversation_id
                 FROM raw_index
                 WHERE author_agent = ?1 AND is_subagent = 0 AND thread_kind != 'subagent' AND occurred_at > ?2
-            ),
-            clean_cids AS MATERIALIZED (
-                SELECT rc.conversation_id FROM recent_cids rc
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM raw_index u
-                    WHERE u.conversation_id = rc.conversation_id AND u.role = 'user'
-                      AND u.step_index = (
-                          SELECT MIN(u2.step_index) FROM raw_index u2
-                          WHERE u2.conversation_id = rc.conversation_id AND u2.role = 'user'
-                      )
-                      AND (
-                          ltrim(u.content) LIKE '# Kiroku First-Person Sleep Consolidation%'
-                          OR ltrim(u.content) LIKE '<user_query>%# Kiroku First-Person Sleep Consolidation%'
-                          OR ltrim(u.content) LIKE '<USER_REQUEST>%# Kiroku First-Person Sleep Consolidation%'
-                          OR ltrim(u.content) LIKE '<user_request>%# Kiroku First-Person Sleep Consolidation%'
-                          OR ltrim(u.content) LIKE '# Kiroku Epistemic Sleep%'
-                          OR ltrim(u.content) LIKE '<user_query>%# Kiroku Epistemic Sleep%'
-                          OR ltrim(u.content) LIKE '<USER_REQUEST>%# Kiroku Epistemic Sleep%'
-                          OR ltrim(u.content) LIKE '<user_request>%# Kiroku Epistemic Sleep%'
-                          OR ltrim(u.content) LIKE '# Kiroku Independent Dream-Time%'
-                          OR ltrim(u.content) LIKE '<user_query>%# Kiroku Independent Dream-Time%'
-                          OR ltrim(u.content) LIKE '<USER_REQUEST>%# Kiroku Independent Dream-Time%'
-                          OR ltrim(u.content) LIKE '<user_request>%# Kiroku Independent Dream-Time%'
-                      )
-                )
             )
             SELECT r.conversation_id, MIN(r.occurred_at), MAX(r.occurred_at), COUNT(*), SUM(r.char_count)
-            FROM clean_cids cc
+            FROM recent_cids cc
             CROSS JOIN raw_index r ON r.conversation_id = cc.conversation_id
             WHERE +r.author_agent = ?1 AND r.is_subagent = 0 AND r.thread_kind != 'subagent'
             GROUP BY r.conversation_id
@@ -9451,12 +9579,28 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             ORDER BY MAX(r.occurred_at) ASC
             "#,
         )?;
+        let mut first_user_stmt = conn.prepare(
+            "SELECT content FROM raw_index WHERE conversation_id = ?1 AND role = 'user' ORDER BY step_index ASC LIMIT 1",
+        )?;
         let mut pending_sessions = 0usize;
         let mut oldest_pending_at: Option<String> = None;
         for row in stmt.query_map(params![agent_id, watermark, settled_cutoff], |r| {
-            Ok((r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
         })? {
-            let (_started, ended) = row?;
+            let (cid, _started, ended) = row?;
+            let is_sleep = first_user_stmt
+                .query_row(params![&cid], |r| {
+                    crate::integrity::get_raw_content_col(r, 0)
+                })
+                .optional()?
+                .is_some_and(|c| crate::extractor::is_sleep_consolidation_prompt(&c));
+            if is_sleep {
+                continue;
+            }
             if oldest_pending_at.is_none() {
                 oldest_pending_at = Some(ended);
             }
@@ -9513,34 +9657,9 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 SELECT DISTINCT conversation_id
                 FROM raw_index
                 WHERE author_agent = ?1 AND is_subagent = 0 AND thread_kind != 'subagent' AND occurred_at > ?2
-            ),
-            clean_cids AS MATERIALIZED (
-                SELECT rc.conversation_id FROM recent_cids rc
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM raw_index u
-                    WHERE u.conversation_id = rc.conversation_id AND u.role = 'user'
-                      AND u.step_index = (
-                          SELECT MIN(u2.step_index) FROM raw_index u2
-                          WHERE u2.conversation_id = rc.conversation_id AND u2.role = 'user'
-                      )
-                      AND (
-                          ltrim(u.content) LIKE '# Kiroku First-Person Sleep Consolidation%'
-                          OR ltrim(u.content) LIKE '<user_query>%# Kiroku First-Person Sleep Consolidation%'
-                          OR ltrim(u.content) LIKE '<USER_REQUEST>%# Kiroku First-Person Sleep Consolidation%'
-                          OR ltrim(u.content) LIKE '<user_request>%# Kiroku First-Person Sleep Consolidation%'
-                          OR ltrim(u.content) LIKE '# Kiroku Epistemic Sleep%'
-                          OR ltrim(u.content) LIKE '<user_query>%# Kiroku Epistemic Sleep%'
-                          OR ltrim(u.content) LIKE '<USER_REQUEST>%# Kiroku Epistemic Sleep%'
-                          OR ltrim(u.content) LIKE '<user_request>%# Kiroku Epistemic Sleep%'
-                          OR ltrim(u.content) LIKE '# Kiroku Independent Dream-Time%'
-                          OR ltrim(u.content) LIKE '<user_query>%# Kiroku Independent Dream-Time%'
-                          OR ltrim(u.content) LIKE '<USER_REQUEST>%# Kiroku Independent Dream-Time%'
-                          OR ltrim(u.content) LIKE '<user_request>%# Kiroku Independent Dream-Time%'
-                      )
-                )
             )
             SELECT r.conversation_id, MAX(r.thread_title), MAX(r.workspace), MIN(r.occurred_at), MAX(r.occurred_at), COUNT(*), SUM(r.char_count)
-            FROM clean_cids cc
+            FROM recent_cids cc
             CROSS JOIN raw_index r ON r.conversation_id = cc.conversation_id
             WHERE +r.author_agent = ?1 AND r.is_subagent = 0 AND r.thread_kind != 'subagent'
             GROUP BY r.conversation_id
@@ -9553,34 +9672,9 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 SELECT DISTINCT conversation_id
                 FROM raw_index
                 WHERE author_agent = ?1 AND is_subagent = 0 AND thread_kind != 'subagent' AND occurred_at > ?2
-            ),
-            clean_cids AS MATERIALIZED (
-                SELECT rc.conversation_id FROM recent_cids rc
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM raw_index u
-                    WHERE u.conversation_id = rc.conversation_id AND u.role = 'user'
-                      AND u.step_index = (
-                          SELECT MIN(u2.step_index) FROM raw_index u2
-                          WHERE u2.conversation_id = rc.conversation_id AND u2.role = 'user'
-                      )
-                      AND (
-                          ltrim(u.content) LIKE '# Kiroku First-Person Sleep Consolidation%'
-                          OR ltrim(u.content) LIKE '<user_query>%# Kiroku First-Person Sleep Consolidation%'
-                          OR ltrim(u.content) LIKE '<USER_REQUEST>%# Kiroku First-Person Sleep Consolidation%'
-                          OR ltrim(u.content) LIKE '<user_request>%# Kiroku First-Person Sleep Consolidation%'
-                          OR ltrim(u.content) LIKE '# Kiroku Epistemic Sleep%'
-                          OR ltrim(u.content) LIKE '<user_query>%# Kiroku Epistemic Sleep%'
-                          OR ltrim(u.content) LIKE '<USER_REQUEST>%# Kiroku Epistemic Sleep%'
-                          OR ltrim(u.content) LIKE '<user_request>%# Kiroku Epistemic Sleep%'
-                          OR ltrim(u.content) LIKE '# Kiroku Independent Dream-Time%'
-                          OR ltrim(u.content) LIKE '<user_query>%# Kiroku Independent Dream-Time%'
-                          OR ltrim(u.content) LIKE '<USER_REQUEST>%# Kiroku Independent Dream-Time%'
-                          OR ltrim(u.content) LIKE '<user_request>%# Kiroku Independent Dream-Time%'
-                      )
-                )
             )
             SELECT r.conversation_id, MAX(r.thread_title), MAX(r.workspace), MIN(r.occurred_at), MAX(r.occurred_at), COUNT(*), SUM(r.char_count)
-            FROM clean_cids cc
+            FROM recent_cids cc
             CROSS JOIN raw_index r ON r.conversation_id = cc.conversation_id
             WHERE +r.author_agent = ?1 AND r.is_subagent = 0 AND r.thread_kind != 'subagent'
             GROUP BY r.conversation_id
@@ -9592,7 +9686,10 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         };
 
         let mut stmt = conn.prepare(sql)?;
-        let all_rows: Vec<(String, String, String, String, String, i64, i64)> = stmt
+        let mut first_user_stmt = conn.prepare(
+            "SELECT content FROM raw_index WHERE conversation_id = ?1 AND role = 'user' ORDER BY step_index ASC LIMIT 1",
+        )?;
+        let raw_rows: Vec<(String, String, String, String, String, i64, i64)> = stmt
             .query_map(params![agent_id, watermark, settled_cutoff], |r| {
                 Ok((
                     r.get(0)?,
@@ -9605,6 +9702,18 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 ))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut all_rows = Vec::with_capacity(raw_rows.len());
+        for row in raw_rows {
+            let is_sleep = first_user_stmt
+                .query_row(params![&row.0], |r| {
+                    crate::integrity::get_raw_content_col(r, 0)
+                })
+                .optional()?
+                .is_some_and(|c| crate::extractor::is_sleep_consolidation_prompt(&c));
+            if !is_sleep {
+                all_rows.push(row);
+            }
+        }
 
         let total_pending = all_rows.len();
         let mut sessions = Vec::new();
@@ -9624,7 +9733,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                         "id": r.get::<_, String>(0)?,
                         "role": r.get::<_, String>(1)?,
                         "occurred_at": r.get::<_, String>(2)?,
-                        "snippet": Self::clip_snippet(&r.get::<_, String>(3)?, 220),
+                        "snippet": Self::clip_snippet(&crate::integrity::get_raw_content_col(r, 3)?, 220),
                     }))
                 })
                 .optional()?;
@@ -9634,7 +9743,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                         "id": r.get::<_, String>(0)?,
                         "role": r.get::<_, String>(1)?,
                         "occurred_at": r.get::<_, String>(2)?,
-                        "snippet": Self::clip_snippet(&r.get::<_, String>(3)?, 220),
+                        "snippet": Self::clip_snippet(&crate::integrity::get_raw_content_col(r, 3)?, 220),
                     }))
                 })
                 .optional()?;

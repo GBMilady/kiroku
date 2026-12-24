@@ -1420,6 +1420,68 @@ fn verify_raw_turn_stored_digest(
     }
 }
 
+/// Zstd frame magic header (`28 B5 2F FD`) used to transparently detect compressed `raw_index.content` BLOBs (Issue #36).
+pub const RAW_CONTENT_ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+const RAW_CONTENT_COMPRESS_MIN_BYTES: usize = 128;
+
+/// Compress `raw_index.content` with Zstd level 3 when it saves bytes (>= 128 B); otherwise store plaintext `TEXT`.
+/// Existing integrity digests ALWAYS hash the decompressed canonical UTF-8 so chains verify identically.
+pub fn encode_raw_content(text: &str) -> rusqlite::types::Value {
+    if text.len() < RAW_CONTENT_COMPRESS_MIN_BYTES {
+        return rusqlite::types::Value::Text(text.to_string());
+    }
+    if let Ok(compressed) = zstd::bulk::compress(text.as_bytes(), 3)
+        && compressed.len() < text.len()
+    {
+        return rusqlite::types::Value::Blob(compressed);
+    }
+    rusqlite::types::Value::Text(text.to_string())
+}
+
+/// Decode a `raw_index.content` SQLite cell transparently whether stored as legacy plaintext `TEXT`
+/// or Zstd-compressed `BLOB` (Issue #36).
+pub fn decode_raw_content_ref(val: rusqlite::types::ValueRef<'_>) -> rusqlite::Result<String> {
+    match val {
+        rusqlite::types::ValueRef::Text(bytes) => Ok(String::from_utf8_lossy(bytes).into_owned()),
+        rusqlite::types::ValueRef::Blob(bytes) => {
+            if bytes.len() >= 4 && bytes[0..4] == RAW_CONTENT_ZSTD_MAGIC {
+                let decoded = zstd::stream::decode_all(bytes).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Blob,
+                        Box::new(e),
+                    )
+                })?;
+                String::from_utf8(decoded).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Blob,
+                        Box::new(e),
+                    )
+                })
+            } else {
+                Ok(String::from_utf8_lossy(bytes).into_owned())
+            }
+        }
+        rusqlite::types::ValueRef::Null => Ok(String::new()),
+        other => Err(rusqlite::Error::InvalidColumnType(
+            0,
+            "content".to_string(),
+            other.data_type(),
+        )),
+    }
+}
+
+/// Read and transparently decompress a positional `raw_index.content` column.
+pub fn get_raw_content_col(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<String> {
+    decode_raw_content_ref(row.get_ref(idx)?)
+}
+
+/// Read and transparently decompress a named `raw_index.content` column.
+pub fn get_raw_content_named(row: &rusqlite::Row<'_>, name: &str) -> rusqlite::Result<String> {
+    decode_raw_content_ref(row.get_ref(name)?)
+}
+
 /// Verify every `raw_index` row belonging to `conversation_id` passes its stored SHA-256 / HMAC digest.
 /// Used before intentional deduplication purges so tampered/unsealed rows are NEVER silently deleted.
 pub fn verify_raw_conversation_intact(
@@ -1443,7 +1505,7 @@ pub fn verify_raw_conversation_intact(
             r.get::<_, String>(6)?,
             r.get::<_, String>(7)?,
             r.get::<_, String>(8)?,
-            r.get::<_, String>(9)?,
+            get_raw_content_col(r, 9)?,
             r.get::<_, String>(10)?,
         ))
     })?;
@@ -3526,6 +3588,7 @@ pub fn genesis_seal_v1_upgrade(
         )?;
         let rows = stmt.query_map([], |r| {
             let id: String = r.get(0)?;
+            let content = get_raw_content_col(r, 9)?;
             let d = digest_raw_turn(
                 key,
                 &id,
@@ -3537,7 +3600,7 @@ pub fn genesis_seal_v1_upgrade(
                 &r.get::<_, String>(6)?,
                 &r.get::<_, String>(7)?,
                 &r.get::<_, String>(8)?,
-                &r.get::<_, String>(9)?,
+                &content,
             );
             Ok((id, d))
         })?;
@@ -4281,7 +4344,7 @@ fn verify_integrity_inner(
                 r.get::<_, String>(6)?,
                 r.get::<_, String>(7)?,
                 r.get::<_, String>(8)?,
-                r.get::<_, String>(9)?,
+                get_raw_content_col(r, 9)?,
                 r.get::<_, String>(10)?,
             ))
         })?;
@@ -5148,7 +5211,7 @@ pub fn verify_single_item(
                         r.get::<_, String>(6)?,
                         r.get::<_, String>(7)?,
                         r.get::<_, String>(8)?,
-                        r.get::<_, String>(9)?,
+                        get_raw_content_col(r, 9)?,
                         r.get::<_, String>(10)?,
                     ))
                 },
@@ -5608,6 +5671,7 @@ pub fn reseal_integrity(
                 let id: String = r.get(0)?;
                 let author: String = r.get(5)?;
                 let stored: String = r.get(10)?;
+                let content = get_raw_content_col(r, 9)?;
                 let d = digest_raw_turn(
                     key,
                     &id,
@@ -5619,7 +5683,7 @@ pub fn reseal_integrity(
                     &r.get::<_, String>(6)?,
                     &r.get::<_, String>(7)?,
                     &r.get::<_, String>(8)?,
-                    &r.get::<_, String>(9)?,
+                    &content,
                 );
                 Ok((id, author, stored, d))
             })?;
@@ -5939,7 +6003,7 @@ pub fn reseal_integrity(
                 r.get::<_, String>(6)?,
                 r.get::<_, String>(7)?,
                 r.get::<_, String>(8)?,
-                r.get::<_, String>(9)?,
+                get_raw_content_col(r, 9)?,
                 r.get::<_, String>(10)?,
             ))
         })?;

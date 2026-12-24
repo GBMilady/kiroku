@@ -19719,3 +19719,254 @@ fn test_issue_35_on_disk_i8_f16_vectors_repack_and_incremental_vec_cache() {
         json!(1)
     );
 }
+
+#[test]
+fn test_issue_36_contentless_raw_fts_zstd_and_integrity_parity() {
+    let td = tempfile::tempdir().unwrap();
+    let mut cfg = ChronicleConfig::for_test(td.path().to_path_buf());
+    cfg.integrity_key = Some(b"issue-36-hmac-secret-key".to_vec());
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+
+    // 1. Verify raw_index_fts is contentless-delete (no raw_index_fts_content shadow table)
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        let fts_sql: String = raw_conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='raw_index_fts'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(fts_sql.contains("content=''"));
+        assert!(fts_sql.contains("contentless_delete=1"));
+        let has_content_shadow: i64 = raw_conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name='raw_index_fts_content'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            has_content_shadow, 0,
+            "contentless raw_index_fts must not allocate raw_index_fts_content"
+        );
+    }
+
+    // 2. Index compressible (>= 128 B) and short (< 128 B) raw turns + sleep consolidation turn
+    let long_body = "Kiroku Zstd transparent raw_index compression preserves canonical UTF-8 integrity digests byte-for-byte across repeated storage sweeps. ".repeat(6);
+    let turns = vec![
+        RawTurn {
+            id: "z36:c1:0".into(),
+            conversation_id: "z36:c1".into(),
+            step_index: 0,
+            role: "user".into(),
+            occurred_at: "2026-12-24T10:00:00Z".into(),
+            local_date: "2026-12-24".into(),
+            thread_title: "Zstd contentless FTS test".into(),
+            workspace: "Kiroku".into(),
+            content: long_body.clone(),
+            author_agent: "neon".into(),
+            model_name: "gemini-4-neon".into(),
+            thread_kind: "direct".into(),
+            is_subagent: false,
+            char_count: long_body.chars().count(),
+        },
+        RawTurn {
+            id: "z36:c1:1".into(),
+            conversation_id: "z36:c1".into(),
+            step_index: 1,
+            role: "assistant".into(),
+            occurred_at: "2026-12-24T10:00:10Z".into(),
+            local_date: "2026-12-24".into(),
+            thread_title: "Zstd contentless FTS test".into(),
+            workspace: "Kiroku".into(),
+            content: "short ok".into(),
+            author_agent: "neon".into(),
+            model_name: "gemini-4-neon".into(),
+            thread_kind: "direct".into(),
+            is_subagent: false,
+            char_count: 8,
+        },
+        RawTurn {
+            id: "z36:sleep:0".into(),
+            conversation_id: "z36:sleep".into(),
+            step_index: 0,
+            role: "user".into(),
+            occurred_at: "2026-12-24T10:05:00Z".into(),
+            local_date: "2026-12-24".into(),
+            thread_title: "Sleep consolidation run".into(),
+            workspace: "Kiroku".into(),
+            content: format!("# Kiroku First-Person Sleep Consolidation\n\n{long_body}"),
+            author_agent: "neon".into(),
+            model_name: "gemini-4-neon".into(),
+            thread_kind: "direct".into(),
+            is_subagent: false,
+            char_count: long_body.chars().count() + 44,
+        },
+    ];
+    store.index_raw_turns(&turns, false).unwrap();
+
+    // Verify long turn is stored as Zstd BLOB on disk while short turn remains TEXT
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        let long_type: String = raw_conn
+            .query_row(
+                "SELECT typeof(content) FROM raw_index WHERE id='z36:c1:0'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let long_blob: Vec<u8> = raw_conn
+            .query_row(
+                "SELECT content FROM raw_index WHERE id='z36:c1:0'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(long_type, "blob");
+        assert_eq!(&long_blob[0..4], &kiroku::integrity::RAW_CONTENT_ZSTD_MAGIC);
+        assert!(long_blob.len() < long_body.len() / 2);
+
+        let short_type: String = raw_conn
+            .query_row(
+                "SELECT typeof(content) FROM raw_index WHERE id='z36:c1:1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(short_type, "text");
+    }
+
+    // 3. FTS5 search, read_item, pending_consolidation (filtering compressed sleep prompt!), and HMAC verify
+    let fts_hits = store
+        .search(
+            "transparent raw_index compression",
+            SearchOpts {
+                caller_agent: Some("neon"),
+                mode: "fts",
+                scopes: Some(vec!["raw_index".into()]),
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(fts_hits.iter().any(|h| h.item_id == "z36:c1:0"));
+
+    let read_back = store
+        .read_item("raw_index", "z36:c1:0", 1, false, Some("neon"))
+        .unwrap();
+    assert_eq!(read_back["item"]["content"].as_str().unwrap(), long_body);
+
+    let pending = store
+        .pending_consolidation(Some("neon"), 0, 10, true)
+        .unwrap();
+    let pending_cids: Vec<&str> = pending["pending_sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["conversation_id"].as_str())
+        .collect();
+    assert!(pending_cids.contains(&"z36:c1"));
+    assert!(
+        !pending_cids.contains(&"z36:sleep"),
+        "Zstd-compressed sleep prompt conversation must still be filtered from pending_consolidation"
+    );
+
+    let ver = store.verify_integrity(Some("neon"), true).unwrap();
+    assert_eq!(ver["ok"], json!(true));
+    assert_eq!(ver["anomaly_count"], json!(0));
+
+    // 4. Update existing turn (exercises contentless DELETE WHERE rowid + re-INSERT)
+    let mut updated = turns[0].clone();
+    updated.content = "Updated quartz resonator verification payload repeated cleanly. ".repeat(5);
+    updated.char_count = updated.content.chars().count();
+    store.index_raw_turns(&[updated], false).unwrap();
+    let old_hits = store
+        .search(
+            "transparent raw_index compression",
+            SearchOpts {
+                caller_agent: Some("neon"),
+                mode: "fts",
+                scopes: Some(vec!["raw_index".into()]),
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        !old_hits.iter().any(|h| h.item_id == "z36:c1:0"),
+        "stale FTS entry must be deleted on update"
+    );
+    let new_hits = store
+        .search(
+            "quartz resonator verification",
+            SearchOpts {
+                caller_agent: Some("neon"),
+                mode: "fts",
+                scopes: Some(vec!["raw_index".into()]),
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(new_hits.iter().any(|h| h.item_id == "z36:c1:0"));
+
+    // 5. Simulate legacy plaintext row + compact_raw_storage in place -> HMAC integrity remains 100% ok!
+    let legacy_text =
+        "Legacy uncompressed transcript payload that compact_raw_storage should compress cleanly. "
+            .repeat(5);
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        let row_sha = kiroku::integrity::digest_raw_turn(
+            cfg.integrity_key.as_deref(),
+            "z36:c1:0",
+            "z36:c1",
+            0,
+            "user",
+            "2026-12-24T10:00:00Z",
+            "neon",
+            "gemini-4-neon",
+            "Zstd contentless FTS test",
+            "Kiroku",
+            &legacy_text,
+        );
+        // Update via store first so ledger raw_xor stays intact, then overwrite column with plaintext TEXT
+        drop(raw_conn);
+        let mut t_leg = turns[0].clone();
+        t_leg.content = legacy_text.clone();
+        t_leg.char_count = legacy_text.chars().count();
+        store.index_raw_turns(&[t_leg], false).unwrap();
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE raw_index SET content = ?1 WHERE id = 'z36:c1:0'",
+                rusqlite::params![&legacy_text],
+            )
+            .unwrap();
+        let stored_sha: String = raw_conn
+            .query_row(
+                "SELECT content_sha256 FROM raw_index WHERE id='z36:c1:0'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_sha, row_sha);
+    }
+    let comp = store.compact_raw_storage(true, true).unwrap();
+    assert_eq!(comp["compressed_rows"], json!(1));
+    assert!(comp["bytes_saved"].as_u64().unwrap() > 150);
+    let ver_after = store.verify_integrity(Some("neon"), true).unwrap();
+    assert_eq!(ver_after["ok"], json!(true));
+    assert_eq!(ver_after["anomaly_count"], json!(0));
+
+    // 6. rebuild_fts + backup/restore slim DB compatibility with contentless raw_index_fts
+    let rb = store.rebuild_fts(&["raw_index"]).unwrap();
+    assert_eq!(rb["raw_index"], json!(3));
+    let bk_dir = td.path().join("bk");
+    let bk = kiroku::backup::backup_chronicle(&cfg, &[bk_dir], 2, 1, true).unwrap();
+    assert_eq!(
+        bk["destinations"][0]["status"],
+        json!("ok"),
+        "backup must succeed cleanly with contentless raw_index_fts: {bk}"
+    );
+}

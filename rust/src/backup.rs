@@ -326,7 +326,25 @@ fn make_slim_db(full_db: &Path, slim_db: &Path) -> Result<u64> {
         "raw_index_fts",
     ] {
         if tables.contains(tbl) {
-            conn.execute(&format!("DELETE FROM {tbl}"), [])?;
+            if tbl == "raw_index_fts" {
+                let sql: Option<String> = conn
+                    .query_row(
+                        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'raw_index_fts'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                if sql.as_deref().is_some_and(|s| s.contains("content=''")) {
+                    conn.execute(
+                        "INSERT INTO raw_index_fts(raw_index_fts) VALUES('delete-all')",
+                        [],
+                    )?;
+                } else {
+                    conn.execute("DELETE FROM raw_index_fts", [])?;
+                }
+            } else {
+                conn.execute(&format!("DELETE FROM {tbl}"), [])?;
+            }
         }
     }
     conn.execute_batch("VACUUM;")?;

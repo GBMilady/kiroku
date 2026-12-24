@@ -453,6 +453,16 @@ enum Commands {
         vacuum: bool,
     },
 
+    /// Compact SQLite storage in place: repack embeddings (`i8`/`f16`), Zstd-compress legacy `raw_index.content`, optimize FTS5, and reclaim freed pages
+    Compact {
+        /// Skip repacking embeddings (`i8`/`f16`)
+        #[arg(long)]
+        no_repack_embeddings: bool,
+        /// Skip SQLite `VACUUM` at the end
+        #[arg(long)]
+        no_vacuum: bool,
+    },
+
     /// Check settled unreviewed sessions for first-person sleep consolidation (per-lineage or all lineages)
     Pending {
         /// Lineage agent_id to inspect (omit to summarize all lineages)
@@ -1214,6 +1224,25 @@ fn run_cli() -> Result<()> {
                     "rechunk": rechunk,
                     "skipped_locked": report.skipped_locked,
                     "scopes": sc_refs,
+                }))?
+            );
+        }
+        Commands::Compact {
+            no_repack_embeddings,
+            no_vacuum,
+        } => {
+            let store = ChronicleStore::open(cfg)?;
+            let emb_res = if no_repack_embeddings {
+                serde_json::Value::Null
+            } else {
+                store.repack_embeddings(VALID_SCOPES, false)?
+            };
+            let raw_res = store.compact_raw_storage(true, !no_vacuum)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "embeddings": emb_res,
+                    "raw_index": raw_res,
                 }))?
             );
         }
