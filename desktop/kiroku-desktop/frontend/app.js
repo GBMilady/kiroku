@@ -207,6 +207,7 @@
     buildInfo: { title: 'KIROKU', detail: '', channel: 'release', debug_tools: false },
     indexProgress: null,
     localIndexing: null,
+    reembedModal: null, // { changes: [[label, before, after]], rechunk: bool, phase: 'confirm'|'running'|'done'|'error', startedAt: number, result: null, error: null }
     previewIndexing: false,
     updateInfo: null,
     updateInstalling: false,
@@ -7248,33 +7249,57 @@
       ));
       g1.appendChild(makeRow('Embed New Turns Automatically', 'Computes local ONNX vectors for new raw turns off the request path.', makeToggle(d.watcher_embed_new_turns, (v) => { d.watcher_embed_new_turns = v; })));
 
+      const embedBackend = (d.embedder_backend || 'onnx').toLowerCase();
       const g2 = el('div', 'cfg-group');
       const g2Head = makeGroupTitle('EMBEDDER & MODEL CATALOG (`[embedder]`)');
-      g2Head.classList.add('with-action');
-      const btnAdv = el('button', 'mini-btn', state.embedderAdvOpen ? 'HIDE TUNING' : 'ADVANCED TUNING');
-      btnAdv.type = 'button';
-      btnAdv.addEventListener('click', () => { state.embedderAdvOpen = !state.embedderAdvOpen; renderSettingsPanel(); });
-      g2Head.appendChild(btnAdv);
+      if (embedBackend !== 'none') {
+        g2Head.classList.add('with-action');
+        const btnAdv = el('button', 'mini-btn', state.embedderAdvOpen ? 'HIDE TUNING' : 'ADVANCED TUNING');
+        btnAdv.type = 'button';
+        btnAdv.addEventListener('click', () => { state.embedderAdvOpen = !state.embedderAdvOpen; renderSettingsPanel(); });
+        g2Head.appendChild(btnAdv);
+      }
       g2.appendChild(g2Head);
       renderEmbedderSection(d, g2);
 
-      if ((d.embedder_backend || '').toLowerCase() === 'http') {
+      if (embedBackend === 'http') {
         g2.appendChild(makeRow(
           'HTTP Embeddings URL (`embedder.http_url`)',
           d.embedder_http_api_key_set ? 'API key configured (redacted; never shown in UI).' : 'OpenAI-compatible `/v1/embeddings` endpoint.',
           makeTextInput(d.embedder_http_url, 'http://127.0.0.1:11434/v1/embeddings', (v) => { d.embedder_http_url = v; }, { optional: true })
         ));
+        g2.appendChild(makeRow(
+          'HTTP Model Name (`embedder.model`)',
+          'Model string passed in the `/v1/embeddings` request payload.',
+          makeTextInput(d.embedder_model, 'nomic-embed-text', (v) => { d.embedder_model = v; })
+        ));
       }
 
-      if (state.embedderAdvOpen) {
-        g2.appendChild(makeRow('Output Dimensions / MRL (`embedder.dims`)', 'Optional Matryoshka override (e.g. `256` or `768` for Arctic v2).', makeOptNumInput(d.embedder_dims, { placeholder: 'model default', min: 64, max: 4096, unit: 'D' }, (v) => { d.embedder_dims = v; })));
+      if (state.embedderAdvOpen && embedBackend !== 'none') {
+        const activeOnnxModel = embedBackend === 'onnx' && state.embedderCatalog
+          ? (state.embedderCatalog.models || []).find((m) => m.model_id.toLowerCase() === (d.embedder_model || '').toLowerCase())
+          : null;
+        const showDims = embedBackend === 'http'
+          || !activeOnnxModel
+          || (Array.isArray(activeOnnxModel.mrl_dims) && activeOnnxModel.mrl_dims.length > 1)
+          || d.embedder_dims !== null;
+        if (showDims) {
+          const dimsHint = activeOnnxModel && Array.isArray(activeOnnxModel.mrl_dims) && activeOnnxModel.mrl_dims.length > 1
+            ? `Matryoshka override (${activeOnnxModel.mrl_dims.join(' / ')}D supported).`
+            : embedBackend === 'http'
+              ? 'Optional output vector dimension passed to the HTTP endpoint.'
+              : 'Optional output dimension override for custom ONNX models.';
+          g2.appendChild(makeRow('Output Dimensions (`embedder.dims`)', dimsHint, makeOptNumInput(d.embedder_dims, { placeholder: 'model default', min: 64, max: 4096, unit: 'D' }, (v) => { d.embedder_dims = v; })));
+        }
         g2.appendChild(makeRow('Cosine Similarity Floor (`embedder.min_similarity`)', 'Minimum cosine score (`0.0–1.0`); empty uses model default.', makeOptNumInput(d.embedder_min_similarity, { placeholder: 'auto', min: 0, max: 1, isFloat: true }, (v) => { d.embedder_min_similarity = v; })));
         g2.appendChild(makeRow('Chunk Window (`embedder.chunk_chars`)', 'Max characters per embedded chunk (default `1500`; lower for CJK).', makeOptNumInput(d.embedder_chunk_chars, { placeholder: '1500', min: 200, max: 8192, unit: 'ch' }, (v) => { d.embedder_chunk_chars = v; })));
         g2.appendChild(makeRow('Chunk Overlap (`embedder.chunk_overlap_chars`)', 'Overlap between adjacent chunks (default 15% of window).', makeOptNumInput(d.embedder_chunk_overlap_chars, { placeholder: '15%', min: 0, max: 2048, unit: 'ch' }, (v) => { d.embedder_chunk_overlap_chars = v; })));
         g2.appendChild(makeRow('Query Prefix (`embedder.query_prefix`)', 'Optional retrieval instruction prepended to search queries.', makeTextInput(d.embedder_query_prefix, 'model default', (v) => { d.embedder_query_prefix = v; }, { optional: true })));
         g2.appendChild(makeRow('Document Prefix (`embedder.doc_prefix`)', 'Optional prefix prepended to indexed chunks (e.g. `search_document: `).', makeTextInput(d.embedder_doc_prefix, 'none', (v) => { d.embedder_doc_prefix = v; }, { optional: true })));
-        g2.appendChild(makeRow('Pinned ONNX SHA-256 (`embedder.model_sha256`)', 'Optional hex checksum lock for custom local ONNX models.', makeTextInput(d.embedder_model_sha256, 'built-in catalog pin', (v) => { d.embedder_model_sha256 = v; }, { optional: true })));
-        g2.appendChild(makeRow('Pinned ORT SHA-256 (`embedder.ort_sha256`)', 'Optional hex checksum lock for `libonnxruntime`.', makeTextInput(d.embedder_ort_sha256, 'built-in pin', (v) => { d.embedder_ort_sha256 = v; }, { optional: true })));
+        if (embedBackend === 'onnx') {
+          g2.appendChild(makeRow('Pinned ONNX SHA-256 (`embedder.model_sha256`)', 'Optional hex checksum lock for custom local ONNX models.', makeTextInput(d.embedder_model_sha256, 'built-in catalog pin', (v) => { d.embedder_model_sha256 = v; }, { optional: true })));
+          g2.appendChild(makeRow('Pinned ORT SHA-256 (`embedder.ort_sha256`)', 'Optional hex checksum lock for `libonnxruntime`.', makeTextInput(d.embedder_ort_sha256, 'built-in pin', (v) => { d.embedder_ort_sha256 = v; }, { optional: true })));
+        }
       }
 
       const gSearch = el('div', 'cfg-group');
@@ -7752,6 +7777,7 @@
     state.pendingElevatedConfirm = false;
     state.configSaving = true;
     renderSettingsDiff();
+    const prevCfg = state.configOriginal ? JSON.parse(JSON.stringify(state.configOriginal)) : null;
     try {
       const res = await invoke('save_config_patch', { req });
       const [cfg, ops, rig, ids] = await Promise.all([
@@ -7780,6 +7806,13 @@
         ? ` · Daemon reloaded${res.daemon_pid ? ` (PID ${res.daemon_pid})` : ''}`
         : (res.warning ? ` · ${res.warning}` : '');
       showToast(`Saved ${res.applied_changes} change${res.applied_changes === 1 ? '' : 's'} to config.toml${reloadNote}`);
+
+      // Offer guided re-embedding whenever the active embedder model, backend, dims, or chunking changed
+      const reembedChanges = detectReembedChanges(prevCfg, cfg);
+      if (reembedChanges && reembedChanges.items.length) {
+        refreshIndexProgress();
+        openReembedModal(reembedChanges.items, reembedChanges.rechunk);
+      }
     } catch (err) {
       reportFault('CONFIG SAVE FAILED')(err);
     } finally {
@@ -7903,8 +7936,8 @@
   const KEYBINDS_STORAGE_KEY = 'kiroku.keybinds.v1';
   const KEYBIND_DEFS = [
     { id: 'cmdk', label: 'Command Palette', desc: 'Open semantic command & settings palette', def: 'Mod+k', global: true },
-    { id: 'spotlight', label: 'Search All Memory', desc: 'Open Spotlight search across all memory tiers', def: '/', global: false },
-    { id: 'spotlight_mod', label: 'Search All Memory (Chord)', desc: 'Modifier shortcut for Spotlight search', def: 'Mod+f', global: true },
+    { id: 'spotlight', label: 'Search All Memory', desc: 'Open global search across all memory tiers', def: '/', global: false },
+    { id: 'spotlight_mod', label: 'Search All Memory (Chord)', desc: 'Modifier shortcut for global memory search', def: 'Mod+f', global: true },
     { id: 'view_chronicle', label: 'View: 01 Chronicle', desc: 'Switch to Chronicle feed & reader', def: '1', global: false },
     { id: 'view_graph', label: 'View: 02 Causal Graph', desc: 'Switch to 2D/3D Causal Graph', def: '2', global: false },
     { id: 'view_memory', label: 'View: 03 Memory & Facts', desc: 'Switch to Core Memory & Facts Ledger', def: '3', global: false },
@@ -8797,7 +8830,7 @@
       { group: 'NAVIGATION', label: 'Dreaming · Sleep, Permissions & Rigor', sub: '04 · Autonomous sleep cycles, tool sandboxes & schema v4 rigor', keywords: 'sleep dream rigor epistemic permissions agenda', hint: formatKeybind(getKeybind('view_dreaming')), run: () => switchView('dreaming') },
       { group: 'NAVIGATION', label: 'Ops · Seal Heads & MCP Wiring', sub: '05 · Daemon telemetry, integrity chains & harness configs', keywords: 'ops daemon mcp verify doctor backup harness', hint: formatKeybind(getKeybind('view_ops')), run: () => switchView('ops') },
       { group: 'NAVIGATION', label: 'Settings · config.toml', sub: '06 · Atomic TOML editor with live diff', keywords: 'config settings preferences toml options', hint: formatKeybind(getKeybind('view_settings')), run: () => switchView('settings') },
-      { group: 'NAVIGATION', label: 'Search All Memory (Spotlight)', sub: 'Search episodes, chapters, facts, core & raw turns', keywords: 'find query spotlight search lookup', hint: formatKeybind(getKeybind('spotlight')), run: () => openSpotlight() },
+      { group: 'NAVIGATION', label: 'Search All Memory', sub: 'Search episodes, chapters, facts, core & raw turns', keywords: 'find query global search lookup', hint: formatKeybind(getKeybind('spotlight')), run: () => openSpotlight() },
       { group: 'NAVIGATION', label: 'Show Episodes Feed', sub: '01 Chronicle › Episodes', keywords: 'episodes memories feed', hint: 'FEED', run: () => { switchView('chronicle'); setFeedMode('episodes'); } },
       { group: 'NAVIGATION', label: 'Show Chapters & Eras Feed', sub: '01 Chronicle › Chapters', keywords: 'chapters eras arcs consolidated summaries', hint: 'FEED', run: () => { switchView('chronicle'); setFeedMode('chapters'); } },
       { group: 'NAVIGATION', label: 'Show Raw Transcripts Feed', sub: '01 Chronicle › Raw Index', keywords: 'raw transcripts chat history logs sessions', hint: 'FEED', run: () => { switchView('chronicle'); setFeedMode('raw'); } },
@@ -9199,12 +9232,12 @@
       });
       scored.sort((a, b) => b.score - a.score);
       matches = scored.map((s) => s.item);
-      // Always offer seamless handoff to Spotlight memory search at bottom when typing
+      // Always offer seamless handoff to Global Memory Search at bottom when typing
       matches.push({
         group: 'MEMORY SEARCH',
         label: `Search All Memory for "${raw}"`,
-        sub: 'Hand off query to Spotlight across episodes, chapters, facts, core & raw turns',
-        hint: 'SPOTLIGHT /',
+        sub: 'Search across episodes, chapters, facts, core & raw turns',
+        hint: 'SEARCH /',
         run: () => openSpotlight(raw),
       });
     }
@@ -9401,16 +9434,209 @@
       spotBtn.classList.toggle('hidden', info.live || info.missing <= 0);
       spotBtn.disabled = Boolean(state.localIndexing);
     }
+    if (reembedOpen()) renderReembedModal();
   }
 
-  async function triggerEmbedMissing() {
+  function detectReembedChanges(prev, next) {
+    if (!prev || !next) return null;
+    const nextBackend = (next.embedder_backend || 'onnx').toLowerCase();
+    if (nextBackend === 'none') return null;
+    const items = [];
+    let rechunk = false;
+    const fmt = (v) => (v === null || v === undefined || v === '' ? 'default' : String(v));
+    if ((prev.embedder_backend || 'onnx').toLowerCase() !== nextBackend) {
+      items.push(['Backend', fmt(prev.embedder_backend).toUpperCase(), nextBackend.toUpperCase()]);
+      rechunk = true;
+    }
+    if ((prev.embedder_model || '') !== (next.embedder_model || '')) {
+      items.push(['Model', fmt(prev.embedder_model), fmt(next.embedder_model)]);
+      rechunk = true;
+    }
+    if ((prev.embedder_dims ?? null) !== (next.embedder_dims ?? null)) {
+      items.push(['Dimensions', fmt(prev.embedder_dims), fmt(next.embedder_dims)]);
+      rechunk = true;
+    }
+    if ((prev.embedder_chunk_chars ?? null) !== (next.embedder_chunk_chars ?? null)) {
+      items.push(['Chunk Window', fmt(prev.embedder_chunk_chars), fmt(next.embedder_chunk_chars)]);
+      rechunk = true;
+    }
+    if ((prev.embedder_chunk_overlap_chars ?? null) !== (next.embedder_chunk_overlap_chars ?? null)) {
+      items.push(['Chunk Overlap', fmt(prev.embedder_chunk_overlap_chars), fmt(next.embedder_chunk_overlap_chars)]);
+      rechunk = true;
+    }
+    if ((prev.embedder_query_prefix || null) !== (next.embedder_query_prefix || null)) {
+      items.push(['Query Prefix', fmt(prev.embedder_query_prefix), fmt(next.embedder_query_prefix)]);
+    }
+    if ((prev.embedder_doc_prefix || null) !== (next.embedder_doc_prefix || null)) {
+      items.push(['Doc Prefix', fmt(prev.embedder_doc_prefix), fmt(next.embedder_doc_prefix)]);
+      rechunk = true;
+    }
+    return items.length ? { items, rechunk } : null;
+  }
+
+  const reembedOpen = () => !$('reembed-backdrop').classList.contains('hidden');
+
+  function openReembedModal(changes, rechunk) {
+    closeActiveDropdown();
+    closeCmdk();
+    closeSpotlight();
+    $('tray-popover').classList.add('hidden');
+    state.reembedModal = {
+      changes: changes || [],
+      rechunk: Boolean(rechunk),
+      phase: state.localIndexing ? 'running' : 'confirm',
+      startedAt: Date.now(),
+      result: null,
+      error: null,
+    };
+    $('reembed-backdrop').classList.remove('hidden');
+    renderReembedModal();
+  }
+
+  function closeReembedModal() {
+    $('reembed-backdrop').classList.add('hidden');
+  }
+
+  function renderReembedModal() {
+    const rm = state.reembedModal;
+    const body = $('reembed-modal-body');
+    const footStatus = $('reembed-foot-status');
+    const footActs = $('reembed-foot-actions');
+    const title = $('reembed-modal-title');
+    const meta = $('reembed-modal-meta');
+    if (!rm || !body || !footActs) return;
+    clear(body);
+    clear(footActs);
+
+    title.textContent = rm.phase === 'running'
+      ? 'RE-EMBEDDING CHRONICLE'
+      : rm.phase === 'done'
+        ? 'RE-EMBED COMPLETE'
+        : rm.phase === 'error'
+          ? 'RE-EMBED FAILED'
+          : 'RE-EMBED CHRONICLE';
+    meta.textContent = rm.rechunk ? 'MODE · --RECHUNK' : 'MODE · MISSING';
+
+    if (rm.changes.length) {
+      const box = el('div', 'reembed-changes');
+      rm.changes.forEach(([k, a, b]) => {
+        const row = el('div', 'reembed-change-row');
+        row.append(el('span', 'mono-dim', k), el('span', 'mono-strong', `${a} → ${b}`));
+        box.appendChild(row);
+      });
+      body.appendChild(box);
+    }
+
+    if (rm.phase === 'confirm') {
+      body.appendChild(el(
+        'div',
+        'cfg-desc',
+        rm.rechunk
+          ? 'Existing vectors were built with your previous embedder settings. Re-embedding with --rechunk rebuilds vectors across episodes, chapters, facts, and raw turns in the background.'
+          : 'Run embed-missing now so semantic search reflects your updated embedder configuration.'
+      ));
+      footStatus.textContent = 'Safe to run in background · progress also mirrors in the top search bar.';
+      const btnLater = el('button', 'mini-btn', 'LATER');
+      btnLater.type = 'button';
+      btnLater.addEventListener('click', closeReembedModal);
+      const btnGo = el('button', 'inv-btn', 'RE-EMBED NOW');
+      btnGo.type = 'button';
+      btnGo.addEventListener('click', () => runReembedFromModal());
+      footActs.append(btnLater, btnGo);
+      return;
+    }
+
+    if (rm.phase === 'running') {
+      const p = state.indexProgress;
+      const total = p ? Number(p.total_items || 0) : 0;
+      const embedded = p ? Number(p.embedded_items || 0) : 0;
+      const missing = p ? Number(p.missing_items || 0) : 0;
+      const pct = total > 0 ? Math.max(0, Math.min(100, Number(p.percent || 0))) : 0;
+      const elapsedSec = Math.max(0, Math.floor((Date.now() - (rm.startedAt || Date.now())) / 1000));
+      const meter = el('div', 'reembed-meter');
+      const top = el('div', 'reembed-meter-top');
+      top.append(
+        el('span', 'mono-bright', total > 0 ? `${fmtNum(embedded)} / ${fmtNum(total)} · ${fmtIndexPercent(pct, missing)}` : 'INITIALIZING EMBEDDER…'),
+        el('span', 'mono-dim', `${elapsedSec}s elapsed`)
+      );
+      const track = el('div', 'reembed-track');
+      const fill = el('div', 'reembed-fill');
+      fill.style.width = total > 0 ? `${Math.max(2, pct).toFixed(2)}%` : '18%';
+      track.appendChild(fill);
+      meter.append(top, track);
+
+      if (p && Array.isArray(p.scopes) && p.scopes.length) {
+        const scopes = el('div', 'reembed-scopes');
+        p.scopes.forEach((sc) => {
+          const rem = Math.max(0, Number(sc.total || 0) - Number(sc.embedded || 0));
+          scopes.appendChild(el(
+            'span',
+            `diag-pill ${rem === 0 ? 'ok' : ''}`,
+            `${sc.label}: ${fmtNum(sc.embedded)} / ${fmtNum(sc.total)}`
+          ));
+        });
+        meter.appendChild(scopes);
+      }
+      body.appendChild(meter);
+      footStatus.textContent = 'Synced live with topbar search progress rail.';
+      const btnBg = el('button', 'mini-btn accent', 'RUN IN BACKGROUND');
+      btnBg.type = 'button';
+      btnBg.addEventListener('click', closeReembedModal);
+      footActs.appendChild(btnBg);
+      return;
+    }
+
+    if (rm.phase === 'done') {
+      body.appendChild(el('div', 'mono-bright', (rm.result && rm.result.summary) || 'Chronicle re-embedding complete ✓'));
+      footStatus.textContent = 'Hybrid semantic search is now synced to your active embedder.';
+      const btnDone = el('button', 'inv-btn', 'DONE');
+      btnDone.type = 'button';
+      btnDone.addEventListener('click', closeReembedModal);
+      footActs.appendChild(btnDone);
+      return;
+    }
+
+    body.appendChild(el('div', 'fault-msg', rm.error || 'Re-embedding failed.'));
+    footStatus.textContent = 'Check daemon logs or run `kiroku embed-missing --rechunk` in a terminal.';
+    const btnClose = el('button', 'mini-btn', 'CLOSE');
+    btnClose.type = 'button';
+    btnClose.addEventListener('click', closeReembedModal);
+    const btnRetry = el('button', 'inv-btn', 'RETRY');
+    btnRetry.type = 'button';
+    btnRetry.addEventListener('click', () => runReembedFromModal());
+    footActs.append(btnClose, btnRetry);
+  }
+
+  async function runReembedFromModal() {
+    if (!state.reembedModal || state.localIndexing) return;
+    const rm = state.reembedModal;
+    rm.phase = 'running';
+    rm.startedAt = Date.now();
+    rm.error = null;
+    rm.result = null;
+    renderReembedModal();
+    await triggerEmbedMissing({ rechunk: rm.rechunk, fromModal: true });
+  }
+
+  async function triggerEmbedMissing({ rechunk = false, fromModal = false } = {}) {
     if (state.localIndexing) return;
-    setLocalIndexing('EMBEDDING', false);
+    setLocalIndexing(rechunk ? 'RE-EMBEDDING' : 'EMBEDDING', false);
     try {
-      const res = await invoke('run_embed_missing');
+      const res = await invoke('run_embed_missing', { rechunk });
       await refreshIndexProgress();
+      if (state.reembedModal && (fromModal || reembedOpen())) {
+        state.reembedModal.phase = res.ok ? 'done' : 'error';
+        state.reembedModal.result = res;
+        if (!res.ok) state.reembedModal.error = res.summary || 'Re-embedding failed';
+        renderReembedModal();
+      }
       showToast(res.summary, !res.ok);
     } catch (err) {
+      if (state.reembedModal && (fromModal || reembedOpen())) {
+        state.reembedModal.phase = 'error';
+        state.reembedModal.error = errText(err);
+        renderReembedModal();
+      }
       reportFault('EMBED MISSING FAILED')(err);
     } finally {
       setLocalIndexing(null);
@@ -10728,6 +10954,7 @@
 
   $('btn-update-avail').addEventListener('click', () => openUpdateModal());
   $('update-backdrop').addEventListener('click', (e) => { if (e.target === $('update-backdrop')) closeUpdateModal(); });
+  $('reembed-backdrop').addEventListener('click', (e) => { if (e.target === $('reembed-backdrop')) closeReembedModal(); });
   $('post-update-backdrop').addEventListener('click', (e) => { if (e.target === $('post-update-backdrop')) closePostUpdateModal(true); });
   $('report-backdrop').addEventListener('click', (e) => { if (e.target === $('report-backdrop')) closeReportModal(); });
 
@@ -10822,7 +11049,7 @@
       }
     }
     const inInput = document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'TEXTAREA');
-    const anyModal = cmdkOpen() || spotOpen() || setupOpen() || updateOpen() || postUpdateOpen() || reportOpen() || avatarCropOpen();
+    const anyModal = cmdkOpen() || spotOpen() || setupOpen() || updateOpen() || reembedOpen() || postUpdateOpen() || reportOpen() || avatarCropOpen();
     const hasMod = e.metaKey || e.ctrlKey || e.altKey;
 
     if (matchesKeybind(e, 'cmdk') && (hasMod || (!inInput && !anyModal))) {
@@ -10851,6 +11078,7 @@
       else if (avatarCropOpen()) closeAvatarCropper();
       else if (reportOpen()) closeReportModal();
       else if (updateOpen()) closeUpdateModal();
+      else if (reembedOpen()) closeReembedModal();
       else if (postUpdateOpen()) closePostUpdateModal(true);
       else if (cmdkOpen()) closeCmdk();
       else if (spotOpen()) closeSpotlight();

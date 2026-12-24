@@ -4346,7 +4346,7 @@ impl DesktopStore {
         })
     }
 
-    pub fn run_embed_missing(&self) -> Result<CliActionResult> {
+    pub fn run_embed_missing(&self, rechunk: bool) -> Result<CliActionResult> {
         let data_dir = self.data_dir();
         let bin = locate_kiroku_binary(data_dir).ok_or_else(|| {
             anyhow::anyhow!(
@@ -4354,11 +4354,15 @@ impl DesktopStore {
                 data_dir.parent().unwrap_or(data_dir).display()
             )
         })?;
-        let out = std::process::Command::new(&bin)
-            .env("KIROKU_DATA_DIR", data_dir)
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.env("KIROKU_DATA_DIR", data_dir)
             .arg("--data-dir")
             .arg(data_dir)
-            .arg("embed-missing")
+            .arg("embed-missing");
+        if rechunk {
+            cmd.arg("--rechunk");
+        }
+        let out = cmd
             .output()
             .with_context(|| format!("failed to launch {}", bin.display()))?;
         if !out.status.success() {

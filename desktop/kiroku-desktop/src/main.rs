@@ -1258,8 +1258,14 @@ fn run_sync_markdown(state: State<'_, AppState>) -> Result<CliActionResult, Stri
 }
 
 #[tauri::command(async)]
-fn run_embed_missing(state: State<'_, AppState>) -> Result<CliActionResult, String> {
-    state.store.run_embed_missing().map_err(|e| e.to_string())
+fn run_embed_missing(
+    state: State<'_, AppState>,
+    rechunk: Option<bool>,
+) -> Result<CliActionResult, String> {
+    state
+        .store
+        .run_embed_missing(rechunk.unwrap_or(false))
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command(async)]
