@@ -1812,7 +1812,7 @@ pub fn run_init_full(config: &ChronicleConfig, opts: InitOptions<'_>) -> Result<
 
 /// Concise capability rundown for the current binary release (surfaced in `kiroku doctor`
 /// and once per lineage in `[UPGRADED: ...]` on the first `kiroku_boot` after an upgrade).
-pub const RELEASE_HIGHLIGHTS: &str = "Private episode pending filter (#23), async daemon write embedding + idempotency + resilient MCP bridge (#24), hot-reloaded daemon config + per-agent sleep timeout & batch consolidation (#25), and sanitized sleep error_excerpt / auth_error status (#26)";
+pub const RELEASE_HIGHLIGHTS: &str = "Dead-PID sleep recovery & Claude subscription auth_error detection (#27), built-in helium/carbon Gemini lineages (#28), T3 Code thread-title enrichment (#29), strict <10 KiB inline kiroku_pending (#30), and causal_links validation + orphan embedding pruning (#31)";
 
 /// Fast (~50 ms) health check across SQLite integrity, FTS/embedding coverage, ONNX assets,
 /// live daemon state, socket permissions, and backup freshness.
@@ -1823,6 +1823,8 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
     let mut schema_version: i64 = 0;
     let mut counts = json!({});
     let mut missing_embeddings = json!({});
+    let mut orphan_embeddings: i64 = 0;
+    let mut dangling_causal_links: i64 = 0;
     let mut rechunk_pending: i64 = 0;
     let mut dims_mismatch_count: i64 = 0;
     let mut epistemic_integrity: Option<Value> = None;
@@ -1877,6 +1879,18 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
             "facts": (q("SELECT COUNT(*) FROM facts") - f_emb).max(0),
             "raw_index": (raw_cnt - raw_emb).max(0),
         });
+        orphan_embeddings = q(
+            "SELECT COUNT(*) FROM embeddings e WHERE e.item_type = 'episodes' AND NOT EXISTS (SELECT 1 FROM episodes x WHERE x.id = e.item_id)",
+        ) + q(
+            "SELECT COUNT(*) FROM embeddings e WHERE e.item_type = 'chapters' AND NOT EXISTS (SELECT 1 FROM chapters x WHERE x.id = e.item_id)",
+        ) + q(
+            "SELECT COUNT(*) FROM embeddings e WHERE e.item_type = 'facts' AND NOT EXISTS (SELECT 1 FROM facts x WHERE x.id = e.item_id)",
+        ) + q(
+            "SELECT COUNT(*) FROM embeddings e WHERE e.item_type = 'raw_index' AND NOT EXISTS (SELECT 1 FROM raw_index x WHERE x.id = e.item_id)",
+        );
+        dangling_causal_links = q("SELECT COUNT(*) FROM causal_links c WHERE \
+             NOT EXISTS (SELECT 1 FROM episodes e WHERE e.id = c.target_id) AND \
+             NOT EXISTS (SELECT 1 FROM chapters ch WHERE ch.id = c.target_id)");
         if schema_version >= 3 {
             let active_model = match config.embedding_backend.trim().to_lowercase().as_str() {
                 "none" | "disabled" => None,
@@ -2085,6 +2099,53 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
         ));
     }
 
+    if orphan_embeddings > 0 {
+        warnings.push(format!(
+            "{orphan_embeddings} orphaned embedding row(s) have no parent record — run `kiroku embed-missing` to prune automatically."
+        ));
+    }
+    if dangling_causal_links > 0 {
+        warnings.push(format!(
+            "{dangling_causal_links} dangling causal_links edge(s) point to nonexistent target IDs."
+        ));
+    }
+
+    let sleep_last_state = read_sleep_state_checked(config);
+    if sleep_last_state["stale_running_dead_pid"]
+        .as_bool()
+        .unwrap_or(false)
+    {
+        let dead_pid = sleep_last_state["pid"].as_u64().unwrap_or(0);
+        let since = sleep_last_state["last_run_at"]
+            .as_str()
+            .unwrap_or("unknown");
+        warnings.push(format!(
+            "Sleep runner is stuck in status='running' with dead PID {dead_pid} since {since} (unclean exit/reboot); next sleep tick will recover or run `kiroku sleep`."
+        ));
+    }
+    if !sleep_last_state["dry_run"].as_bool().unwrap_or(false)
+        && let Some(results) = sleep_last_state["results"].as_array()
+    {
+        let mut failed_summary: Vec<String> = Vec::new();
+        for item in results {
+            let st = item["status"].as_str().unwrap_or("");
+            if matches!(
+                st,
+                "auth_error" | "nonzero_exit" | "timeout" | "spawn_error" | "sandbox_error"
+            ) {
+                let ag = item["agent_id"].as_str().unwrap_or("unknown");
+                failed_summary.push(format!("{ag} ({st})"));
+            }
+        }
+        if !failed_summary.is_empty() {
+            warnings.push(format!(
+                "Last sleep run had {} failing lineage(s): {}.",
+                failed_summary.len(),
+                failed_summary.join(", ")
+            ));
+        }
+    }
+
     Ok(json!({
         "ok": warnings.is_empty(),
         "version": env!("CARGO_PKG_VERSION"),
@@ -2103,6 +2164,8 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
             "pre_migration_backups": pre_migration_backups,
             "counts": counts,
             "missing_embeddings": missing_embeddings,
+            "orphan_embeddings": orphan_embeddings,
+            "dangling_causal_links": dangling_causal_links,
             "rechunk_pending": rechunk_pending,
         },
         "epistemic_integrity": epistemic_integrity,
@@ -2163,7 +2226,7 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
             "sleep_interval_hours": config.sleep.interval_hours,
             "sleep_agents": config.sleep.agents.iter().map(|a| a.agent_id.clone()).collect::<Vec<_>>(),
             "sleep_agents_paused": sleep_agents_paused,
-            "sleep_last_state": read_sleep_state(config),
+            "sleep_last_state": sleep_last_state,
             "backup_enabled": config.backup.enabled,
             "backup_interval_hours": config.backup.interval_hours,
             "backup_dest_count": crate::backup::configured_backup_dests(config).len(),
@@ -5123,9 +5186,53 @@ pub fn read_sleep_state(config: &ChronicleConfig) -> Value {
         .unwrap_or_else(|| json!({"last_run_at": null, "results": []}))
 }
 
-/// True when `interval_hours` has elapsed since `.sleep_state.json`'s `last_run_at` (or never run).
+#[cfg(unix)]
+fn is_process_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
+        return true;
+    }
+    matches!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::EPERM)
+    )
+}
+
+#[cfg(not(unix))]
+fn is_process_pid_alive(pid: u32) -> bool {
+    pid > 0
+}
+
+/// Read `.sleep_state.json` and annotate dead-PID stuck `"running"` states (Issue #27)
+/// so `kiroku doctor` and the daemon scheduler can detect uncleanly interrupted sleep runs.
+pub fn read_sleep_state_checked(config: &ChronicleConfig) -> Value {
+    let mut st = read_sleep_state(config);
+    if st.get("status").and_then(Value::as_str) == Some("running")
+        && let Some(pid_u64) = st.get("pid").and_then(Value::as_u64)
+        && let Ok(pid) = u32::try_from(pid_u64)
+        && !is_process_pid_alive(pid)
+        && let Some(obj) = st.as_object_mut()
+    {
+        obj.insert(
+            "status".into(),
+            Value::String("interrupted_dead_pid".into()),
+        );
+        obj.insert("pid_alive".into(), Value::Bool(false));
+        obj.insert("stale_running_dead_pid".into(), Value::Bool(true));
+    }
+    st
+}
+
+/// True when `interval_hours` has elapsed since `.sleep_state.json`'s `last_run_at`,
+/// never run, OR the previous run was stuck in `status="running"` with a dead PID (Issue #27).
 pub fn sleep_interval_elapsed(config: &ChronicleConfig) -> bool {
-    let st = read_sleep_state(config);
+    let st = read_sleep_state_checked(config);
+    if st["stale_running_dead_pid"].as_bool().unwrap_or(false) {
+        return true;
+    }
     let Some(last_s) = st.get("last_run_at").and_then(Value::as_str) else {
         return true;
     };
@@ -6416,6 +6523,10 @@ fn is_sleep_error_line(line: &str) -> bool {
         "exception",
         "rate limit",
         "payment required",
+        "payment is past due",
+        "past due",
+        "plan has ended",
+        "pay or renew",
         "account paused",
         "setup-token",
         "http/1.1 401",
@@ -6581,6 +6692,12 @@ pub fn classify_sleep_failure_status(base_status: &str, log_tail: &str) -> Strin
                 "insufficient_quota",
                 "insufficient credits",
                 "payment required",
+                "payment is past due",
+                "plan has ended",
+                "pay or renew",
+                "/settings/billing",
+                "can't use your claude subscription",
+                "cannot use your claude subscription",
                 "http 402",
                 "status 402",
                 "billing error",

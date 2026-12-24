@@ -2415,41 +2415,72 @@ impl ChronicleStore {
         if trimmed.is_empty() {
             return Ok(String::new());
         }
-        for table in ["episodes", "chapters"] {
-            let exact: Option<String> = conn
-                .query_row(
-                    &format!("SELECT id FROM {table} WHERE id = ?1"),
-                    params![trimmed],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(id) = exact {
-                return Ok(id);
-            }
+        // 1. Exact ID lookup (strictly visibility-scoped on episodes so siblings cannot probe
+        //    private episode IDs across lineages).
+        let exact_ep: Option<String> = if let Some(c) = caller {
+            conn.query_row(
+                "SELECT id FROM episodes WHERE id = ?1 AND (visibility != 'private' OR author_agent = ?2)",
+                params![trimmed, c],
+                |r| r.get(0),
+            )
+            .optional()?
+        } else {
+            conn.query_row(
+                "SELECT id FROM episodes WHERE id = ?1 AND visibility != 'private'",
+                params![trimmed],
+                |r| r.get(0),
+            )
+            .optional()?
+        };
+        if let Some(id) = exact_ep {
+            return Ok(id);
         }
-        let clean = trimmed.trim_start_matches('#');
+        let exact_ch: Option<String> = conn
+            .query_row(
+                "SELECT id FROM chapters WHERE id = ?1",
+                params![trimmed],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = exact_ch {
+            return Ok(id);
+        }
+
+        // 2. Short handle lookup: supports `#<5..8hex>`, `ep-<5..8hex>`, `ch-<5..8hex>`, or bare `<5..8hex>`.
+        let lower_t = trimmed.to_lowercase();
+        let (want_ep, want_ch, clean) = if let Some(rest) = lower_t.strip_prefix("ep-") {
+            (true, false, rest)
+        } else if let Some(rest) = lower_t.strip_prefix("ch-") {
+            (false, true, rest)
+        } else {
+            (true, true, lower_t.trim_start_matches('#'))
+        };
         if (5..=8).contains(&clean.len()) && clean.bytes().all(|b| b.is_ascii_hexdigit()) {
             let mut matches: Vec<String> = Vec::new();
-            if let Some(c) = caller {
-                let mut ep_stmt = conn.prepare(
-                    "SELECT id FROM episodes WHERE lower(id) LIKE '%-' || lower(?1) AND (visibility != 'private' OR author_agent = ?2) LIMIT 5",
-                )?;
-                for id in ep_stmt.query_map(params![clean, c], |r| r.get::<_, String>(0))? {
-                    matches.push(id?);
-                }
-            } else {
-                let mut ep_stmt = conn.prepare(
-                    "SELECT id FROM episodes WHERE lower(id) LIKE '%-' || lower(?1) AND visibility != 'private' LIMIT 5",
-                )?;
-                for id in ep_stmt.query_map(params![clean], |r| r.get::<_, String>(0))? {
-                    matches.push(id?);
+            if want_ep {
+                if let Some(c) = caller {
+                    let mut ep_stmt = conn.prepare(
+                        "SELECT id FROM episodes WHERE lower(id) LIKE '%-' || lower(?1) AND (visibility != 'private' OR author_agent = ?2) LIMIT 5",
+                    )?;
+                    for id in ep_stmt.query_map(params![clean, c], |r| r.get::<_, String>(0))? {
+                        matches.push(id?);
+                    }
+                } else {
+                    let mut ep_stmt = conn.prepare(
+                        "SELECT id FROM episodes WHERE lower(id) LIKE '%-' || lower(?1) AND visibility != 'private' LIMIT 5",
+                    )?;
+                    for id in ep_stmt.query_map(params![clean], |r| r.get::<_, String>(0))? {
+                        matches.push(id?);
+                    }
                 }
             }
-            let mut ch_stmt = conn.prepare(
-                "SELECT id FROM chapters WHERE lower(id) LIKE '%-' || lower(?1) LIMIT 5",
-            )?;
-            for id in ch_stmt.query_map(params![clean], |r| r.get::<_, String>(0))? {
-                matches.push(id?);
+            if want_ch {
+                let mut ch_stmt = conn.prepare(
+                    "SELECT id FROM chapters WHERE lower(id) LIKE '%-' || lower(?1) LIMIT 5",
+                )?;
+                for id in ch_stmt.query_map(params![clean], |r| r.get::<_, String>(0))? {
+                    matches.push(id?);
+                }
             }
             if matches.len() == 1 {
                 return Ok(matches[0].clone());
@@ -2460,7 +2491,9 @@ impl ChronicleStore {
                 ));
             }
         }
-        Ok(trimmed.to_string())
+        // Unresolved or invisible target: return empty string so `replace_causal_links` skips it
+        // instead of inserting a dangling edge (and without leaking private sibling ID existence).
+        Ok(String::new())
     }
 
     fn replace_causal_links(
@@ -5023,9 +5056,53 @@ impl ChronicleStore {
             }
             self.invalidate_vec_cache(itype);
         }
+        // Prune any orphaned embedding rows whose parent item was deleted (Issue #31).
+        let pruned_orphans = {
+            let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+            Self::prune_orphan_embeddings_conn(&conn).unwrap_or(0)
+        };
+        if pruned_orphans > 0 {
+            for &sc in VALID_SCOPES {
+                self.invalidate_vec_cache(sc);
+            }
+        }
         // Keep `.maintenance_cache.json` fresh off the boot hot path (separate read-only WAL handle).
         self.refresh_maintenance_cache_readonly_now();
         Ok(report)
+    }
+
+    /// Delete any `embeddings` rows whose `(item_type, item_id)` no longer exist in their parent table
+    /// (`episodes`, `chapters`, `facts`, `raw_index`) (Issue #31).
+    pub fn prune_orphan_embeddings_conn(conn: &Connection) -> Result<usize> {
+        let mut total = 0usize;
+        for (itype, table) in [
+            ("episodes", "episodes"),
+            ("chapters", "chapters"),
+            ("facts", "facts"),
+            ("raw_index", "raw_index"),
+        ] {
+            total += conn.execute(
+                &format!(
+                    "DELETE FROM embeddings WHERE item_type = '{itype}' AND NOT EXISTS (SELECT 1 FROM {table} x WHERE x.id = embeddings.item_id)"
+                ),
+                [],
+            )?;
+        }
+        Ok(total)
+    }
+
+    /// Prune orphaned embedding rows and invalidate in-RAM vector caches if any were removed.
+    pub fn prune_orphan_embeddings(&self) -> Result<usize> {
+        let n = {
+            let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+            Self::prune_orphan_embeddings_conn(&conn)?
+        };
+        if n > 0 {
+            for &sc in VALID_SCOPES {
+                self.invalidate_vec_cache(sc);
+            }
+        }
+        Ok(n)
     }
 
     /// Non-blocking housekeeping advisory for Tier 1 always-hot core memory (`self_core + user.summary + group_core`).

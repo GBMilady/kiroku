@@ -98,6 +98,7 @@ pub fn list_tools_json() -> Value {
                         "offset": { "type": "integer", "default": 0 },
                         "max_chars": { "type": ["integer", "null"] },
                         "include_source_episodes": { "type": "boolean", "default": false },
+                        "include_facts": { "type": "boolean", "default": true, "description": "For item_type='user' profile reads, set false to omit the inline facts array and keep the response compact (<10 KiB)." },
                         "depth": { "type": "integer", "enum": [1, 2], "default": 1 },
                         "agent_id": { "type": ["string", "null"] }
                     },
@@ -823,6 +824,7 @@ pub fn call_tool(
                     .map(|n| (n as usize).clamp(200, 50_000))
                     .unwrap_or(default_raw_cap);
                 let raw_offset = usize_or(args, "offset", 0);
+                let include_facts = bool_or(args, "include_facts", true);
                 match store.read_item_with_options(
                     item_type,
                     item_id,
@@ -834,7 +836,17 @@ pub fn call_tool(
                     raw_offset,
                     Some(ag),
                 ) {
-                    Ok(p) => Ok(serde_json::to_string(&p).unwrap_or_default()),
+                    Ok(mut p) => {
+                        if !include_facts
+                            && let Some(obj) = p.as_object_mut()
+                            && let Some(facts_val) = obj.remove("facts")
+                        {
+                            let cnt = facts_val.as_array().map(|a| a.len()).unwrap_or(0);
+                            obj.insert("facts_count".into(), json!(cnt));
+                            obj.insert("facts_omitted".into(), Value::Bool(true));
+                        }
+                        Ok(serde_json::to_string(&p).unwrap_or_default())
+                    }
                     Err(e) => Ok(serde_json::to_string(&json!({
                         "found": false,
                         "item_type": item_type,
@@ -1177,24 +1189,7 @@ pub fn call_tool(
                     let include_trivial = bool_or(args, "include_trivial", false);
                     store
                         .pending_consolidation(Some(ag), idle_mins, lim, include_trivial)
-                        .map(|mut r| {
-                            let s = serde_json::to_string(&r).unwrap_or_default();
-                            if s.len() > 9_000
-                                && let Some(obj) = r.as_object_mut()
-                            {
-                                obj.remove("active_facts_by_subject");
-                                obj.insert(
-                                    "active_facts_by_subject_omitted".into(),
-                                    Value::Bool(true),
-                                );
-                                obj.insert(
-                                    "active_facts_by_subject_note".into(),
-                                    json!("Omitted to keep MCP response under 10 KiB inline limit; inspect facts via kiroku_search(scopes=['facts']) or `kiroku pending --emit-prompt`."),
-                                );
-                                return serde_json::to_string(&r).unwrap_or_default();
-                            }
-                            s
-                        })
+                        .map(|mut r| fit_pending_payload_inline(&mut r, 9_000))
                 })
             }
         }
@@ -1205,6 +1200,126 @@ pub fn call_tool(
         Ok(text) => (text, false),
         Err(e) => (format!("Error: {e}"), true),
     }
+}
+
+/// Deterministically shrink a `kiroku_pending(action="list")` JSON payload so the serialized
+/// response stays strictly <= `max_bytes` (below Antigravity & Codex's 10 KiB inline MCP cliff)
+/// while always preserving exact counts (`pending_sessions_count`, `unconsolidated_episodes_count`,
+/// `stale_facts_count`, `active_facts_total`) (Issue #30).
+fn fit_pending_payload_inline(r: &mut Value, max_bytes: usize) -> String {
+    let mut s = serde_json::to_string(r).unwrap_or_default();
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let Some(obj) = r.as_object_mut() else {
+        return s;
+    };
+
+    // Pass 1: Omit grouped active facts (keep `active_facts_total`).
+    if obj.remove("active_facts_by_subject").is_some() {
+        obj.insert("active_facts_by_subject_omitted".into(), Value::Bool(true));
+        obj.insert(
+            "active_facts_by_subject_note".into(),
+            json!("Omitted to stay under 10 KiB inline MCP limit; use kiroku_search(scopes=['facts']) or `kiroku pending --emit-prompt`."),
+        );
+        s = serde_json::to_string(obj).unwrap_or_default();
+        if s.len() <= max_bytes {
+            return s;
+        }
+    }
+
+    // Pass 2: Progressively cap `unconsolidated_episodes` (preserving `unconsolidated_episodes_count`).
+    for cap in [12usize, 8, 5, 3, 0] {
+        let shrunk = obj
+            .get_mut("unconsolidated_episodes")
+            .and_then(Value::as_array_mut)
+            .map(|arr| {
+                if arr.len() > cap {
+                    arr.truncate(cap);
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if shrunk {
+            obj.insert(
+                "unconsolidated_episodes_truncated".into(),
+                Value::Bool(true),
+            );
+            s = serde_json::to_string(obj).unwrap_or_default();
+            if s.len() <= max_bytes {
+                return s;
+            }
+        }
+    }
+
+    // Pass 3: Trim `stale_facts` (preserving `stale_facts_count`).
+    for cap in [5usize, 2, 0] {
+        let shrunk = obj
+            .get_mut("stale_facts")
+            .and_then(Value::as_array_mut)
+            .map(|arr| {
+                if arr.len() > cap {
+                    arr.truncate(cap);
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if shrunk {
+            obj.insert("stale_facts_truncated".into(), Value::Bool(true));
+            s = serde_json::to_string(obj).unwrap_or_default();
+            if s.len() <= max_bytes {
+                return s;
+            }
+        }
+    }
+
+    // Pass 4: Tighten `opening_turn`/`closing_turn` snippet lengths inside `pending_sessions`.
+    for max_chars in [120usize, 60] {
+        if let Some(arr) = obj
+            .get_mut("pending_sessions")
+            .and_then(Value::as_array_mut)
+        {
+            for sess in arr.iter_mut() {
+                for key in ["opening_turn", "closing_turn"] {
+                    if let Some(sn) = sess
+                        .get_mut(key)
+                        .and_then(Value::as_object_mut)
+                        .and_then(|t| t.get_mut("snippet"))
+                        && let Some(txt) = sn.as_str()
+                        && txt.chars().count() > max_chars
+                    {
+                        *sn = Value::String(crate::brief::clip_text(txt, max_chars));
+                    }
+                }
+            }
+        }
+        s = serde_json::to_string(obj).unwrap_or_default();
+        if s.len() <= max_bytes {
+            return s;
+        }
+    }
+
+    // Pass 5: Pop trailing `pending_sessions` entries until serialized JSON fits <= `max_bytes`.
+    loop {
+        let popped = obj
+            .get_mut("pending_sessions")
+            .and_then(Value::as_array_mut)
+            .and_then(|arr| if arr.is_empty() { None } else { arr.pop() })
+            .is_some();
+        if !popped {
+            break;
+        }
+        obj.insert("pending_sessions_truncated".into(), Value::Bool(true));
+        s = serde_json::to_string(obj).unwrap_or_default();
+        if s.len() <= max_bytes {
+            return s;
+        }
+    }
+    s
 }
 
 /// Handle a single MCP JSON-RPC 2.0 request against a live ChronicleStore.
