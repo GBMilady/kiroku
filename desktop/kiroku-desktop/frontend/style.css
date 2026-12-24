@@ -329,7 +329,7 @@ button:disabled { cursor: not-allowed; }
 
 /* TOP BAR */
 .topbar {
-  height: 50px;
+  height: 54px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -340,20 +340,25 @@ button:disabled { cursor: not-allowed; }
   flex-shrink: 0;
 }
 
-.brand { display: flex; align-items: center; gap: 10px; font-family: var(--mono); }
+.brand { display: flex; align-items: center; gap: 11px; font-family: var(--mono); flex-shrink: 0; }
 
-.brand-kanji {
-  display: inline-flex; align-items: center; justify-content: center;
-  height: 26px; padding: 0 7px; white-space: nowrap; line-height: 1;
-  background: var(--inv-bg); color: var(--inv-fg);
-  font-family: "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Yu Gothic", "Noto Sans CJK JP", "Noto Sans JP", "Meiryo", var(--sans);
-  font-weight: 800; font-size: 13px; letter-spacing: 0.1em;
+.brand-mark {
+  width: 34px; height: 34px; display: block; flex-shrink: 0;
   box-shadow: 0 0 12px var(--cyan-soft);
 }
 
+.brand-stack {
+  display: flex; flex-direction: column; justify-content: center; gap: 3px; min-width: 0;
+}
+
 .brand-name {
-  font-family: var(--display); font-weight: 900; font-size: 18px;
+  font-family: var(--display); font-weight: 900; font-size: 18px; line-height: 1;
   letter-spacing: 0.16em; color: var(--white);
+}
+
+.brand-sub {
+  font-family: var(--mono); font-size: 8.5px; font-weight: 700; line-height: 1;
+  letter-spacing: 0.14em; color: var(--text-dim); white-space: nowrap;
 }
 .sep { color: var(--border-bright); }
 .search-wrap {
@@ -678,15 +683,9 @@ button:disabled { cursor: not-allowed; }
 .hero-left, .hero-spark, .hero-card { position: relative; z-index: 2; }
 .hero-left { flex: 1; min-width: 260px; }
 
-.hero-eyebrow {
-  font-family: var(--mono); font-size: 10.5px; font-weight: 700; letter-spacing: 0.16em;
-  color: var(--text-dim); display: flex; align-items: center; gap: 7px; margin-bottom: 4px;
-}
-.reticle { color: var(--cyan); text-shadow: 0 0 10px var(--cyan-glow); font-weight: 900; }
-
 .hero-title {
-  margin: 0; font-family: var(--display); font-size: 40px; font-weight: 900;
-  letter-spacing: 0.1em; line-height: 0.98; color: var(--white);
+  margin: 0; font-family: var(--display); font-size: clamp(44px, 4.2vw, 56px); font-weight: 900;
+  letter-spacing: 0.08em; line-height: 0.94; color: var(--white);
   text-shadow: 0 0 28px rgb(var(--cyan-rgb) / 0.16);
 }
 
@@ -698,7 +697,8 @@ button:disabled { cursor: not-allowed; }
 @keyframes blink { 0%, 55% { opacity: 1; } 56%, 100% { opacity: 0.16; } }
 
 .hero-sub {
-  margin: 6px 0 0; font-size: 12.5px; font-weight: 500; color: var(--text-dim); font-family: var(--mono);
+  margin: 8px 0 0; font-size: 11px; font-weight: 700; letter-spacing: 0.14em;
+  text-transform: uppercase; color: var(--text-dim); font-family: var(--mono);
 }
 
 /* 30-DAY ACTIVITY SPARKLINE */

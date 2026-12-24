@@ -139,12 +139,12 @@
   }
 
   const VIEW_META = {
-    chronicle: { title: 'CHRONICLE', sub: 'Episodes, chapters, and raw transcripts across every lineage.' },
-    graph:     { title: 'CAUSAL GRAPH', sub: 'Causal links and evidence chains across recorded memory.' },
-    memory:    { title: 'MEMORY CORE', sub: 'Always-hot core sections and bi-temporal facts.' },
-    dreaming:  { title: 'DREAMING', sub: 'Sleep consolidation, per-agent permissions, and research rigor.' },
-    ops:       { title: 'OPS & MCP', sub: 'Cryptographic chain seals, daemon status, and harness setup.' },
-    settings:  { title: 'SETTINGS', sub: 'Defaults, watcher, backups, and transport security.' },
+    chronicle: { title: 'CHRONICLE', sub: 'EPISODES, CHAPTERS, AND RAW TRANSCRIPTS ACROSS EVERY LINEAGE' },
+    graph:     { title: 'CAUSAL GRAPH', sub: 'CAUSAL LINKS AND EVIDENCE CHAINS ACROSS RECORDED MEMORY' },
+    memory:    { title: 'MEMORY CORE', sub: 'ALWAYS-HOT CORE SECTIONS AND BI-TEMPORAL FACTS' },
+    dreaming:  { title: 'DREAMING', sub: 'SLEEP CONSOLIDATION, PER-AGENT PERMISSIONS, AND RESEARCH RIGOR' },
+    ops:       { title: 'OPS & MCP', sub: 'CRYPTOGRAPHIC CHAIN SEALS, DAEMON STATUS, AND HARNESS SETUP' },
+    settings:  { title: 'SETTINGS', sub: 'DEFAULTS, WATCHER, BACKUPS, AND TRANSPORT SECURITY' },
   };
 
   const state = {
