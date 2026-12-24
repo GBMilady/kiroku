@@ -3282,9 +3282,9 @@
 
   // ---- OPS & VISUAL MCP WIZARD ----
   const SYSTEM_SCOPES = {
-    raw_index: { label: 'RAW TRANSCRIPTS', tag: 'SYS', desc: 'Tamper-evident chain over raw_index turns (scope: raw_index)' },
-    group:     { label: 'SHARED GROUP CORE', tag: 'SYS', desc: 'Tamper-evident chain over group core & shared facts (scope: group)' },
-    user:      { label: 'USER PROFILE', tag: 'SYS', desc: 'Tamper-evident chain over user profile & user facts (scope: user)' },
+    raw_index: { label: 'RAW TRANSCRIPTS', desc: 'Tamper-evident chain over raw_index turns (scope: raw_index)' },
+    group:     { label: 'GROUP CORE', desc: 'Tamper-evident chain over group core & shared facts (scope: group)' },
+    user:      { label: 'USER PROFILE', desc: 'Tamper-evident chain over user profile & user facts (scope: user)' },
   };
 
   function syncHeroChainBadge() {
@@ -3409,11 +3409,11 @@
 
         const scCell = el('span', 'seal-scope-cell');
         if (isSys) {
-          scCell.appendChild(makeAgentAvatar(h.scope, { size: 17 }));
+          scCell.appendChild(makeAgentAvatar(h.scope, { size: 18 }));
           const nameEl = el('span', 'seal-scope-name', sysMeta.label);
           nameEl.style.color = 'var(--text)';
           nameEl.title = sysMeta.desc;
-          scCell.append(nameEl, el('span', 'seal-sys-tag', sysMeta.tag));
+          scCell.appendChild(nameEl);
         } else {
           scCell.appendChild(makeAgentAvatar(h.scope, { size: 18 }));
           const nameEl = el('span', 'seal-scope-name', h.scope.toUpperCase());
@@ -3456,21 +3456,31 @@
           hashCell.appendChild(el('span', 'seal-algo-div', formatAlgoName(h.algo)));
         }
 
-        const sessEl = el('span', 'seal-num col-r');
-        const unconsEl = el('span', 'seal-num col-r');
+        const queueCell = el('span', 'seal-queue-cell');
         if (!isSys) {
           const ps = Number(h.pending_sessions || 0);
           const ue = Number(h.unconsolidated_episodes || 0);
-          sessEl.textContent = String(ps);
-          if (ps > 0) sessEl.classList.add('has-pending');
-          sessEl.title = `${ps} settled session${ps === 1 ? '' : 's'} awaiting review`;
-          unconsEl.textContent = String(ue);
-          if (ue > 0) unconsEl.classList.add('has-pending');
-          unconsEl.title = `${ue} unconsolidated episode${ue === 1 ? '' : 's'}`;
+          if (ps > 0) {
+            const chip = el('span', 'seal-q-chip');
+            chip.title = `${ps} settled session${ps === 1 ? '' : 's'} awaiting review`;
+            chip.append(document.createTextNode(`${ps} `), el('span', 'q-u', 'SESS'));
+            queueCell.appendChild(chip);
+          }
+          if (ue > 0) {
+            const chip = el('span', 'seal-q-chip ep');
+            chip.title = `${ue} unconsolidated episode${ue === 1 ? '' : 's'}`;
+            chip.append(document.createTextNode(`${ue} `), el('span', 'q-u', 'EP'));
+            queueCell.appendChild(chip);
+          }
+          if (ps === 0 && ue === 0) {
+            const idle = el('span', 'seal-q-idle', '—');
+            idle.title = 'No pending reflection or consolidation backlog';
+            queueCell.appendChild(idle);
+          }
         }
 
         const timeEl = stampEl(h.updated_at, 'short', 'seal-time col-r');
-        row.append(scCell, seqEl, hashCell, sessEl, unconsEl, timeEl);
+        row.append(scCell, seqEl, hashCell, queueCell, timeEl);
         tbl.appendChild(row);
       };
 
@@ -3480,8 +3490,7 @@
           el('span', 'ledger-sec-lbl', `AGENT LINEAGES · ${agentHeads.length}`),
           el('span', 'col-r', 'SEQ'),
           el('span', null, 'HEAD HASH'),
-          el('span', 'col-r', 'SESSIONS'),
-          el('span', 'col-r', 'UNCONS.'),
+          el('span', null, 'PENDING QUEUE'),
           el('span', 'col-r', 'LAST SEALED')
         );
         tbl.appendChild(hdr);
@@ -3490,10 +3499,9 @@
       if (sysHeads.length) {
         const hdr = el('div', `ledger-cols${agentHeads.length ? '' : ' sticky-top'}`);
         hdr.append(
-          el('span', 'ledger-sec-lbl', `SYSTEM STORES · ${sysHeads.length}`),
+          el('span', 'ledger-sec-lbl', 'SYSTEM STORES'),
           el('span', 'col-r', 'SEQ'),
           el('span', null, 'HEAD HASH'),
-          el('span', null, ''),
           el('span', null, ''),
           el('span', 'col-r', 'LAST SEALED')
         );
