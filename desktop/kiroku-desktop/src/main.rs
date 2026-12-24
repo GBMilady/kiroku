@@ -1155,12 +1155,15 @@ fn get_embedder_catalog(state: State<'_, AppState>) -> Result<EmbedderCatalogSna
 
 #[tauri::command(async)]
 fn download_embedder_model(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     preset: String,
 ) -> Result<EmbedderDownloadResult, String> {
     state
         .store
-        .download_embedder_model(&preset)
+        .download_embedder_model_with_progress(&preset, move |prog| {
+            let _ = app.emit("kiroku-model-download-progress", &prog);
+        })
         .map_err(|e| e.to_string())
 }
 

@@ -5,6 +5,8 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 use rusqlite::types::Value;
@@ -429,6 +431,17 @@ pub struct EmbedderDownloadResult {
     pub daemon_reloaded: bool,
     pub needs_reembed: bool,
     pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelDownloadProgress {
+    pub preset: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: f64,
+    pub speed_bps: f64,
+    pub eta_secs: Option<u64>,
+    pub phase: String, // "downloading" | "verifying"
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3499,6 +3512,19 @@ impl DesktopStore {
     /// the installed `kiroku` CLI (preserving SHA-256 verification) WITHOUT mutating `config.toml`
     /// or disrupting the active daemon — selection happens explicitly in the Active Model dropdown.
     pub fn download_embedder_model(&self, preset: &str) -> Result<EmbedderDownloadResult> {
+        self.download_embedder_model_with_progress(preset, |_| {})
+    }
+
+    /// Same as [`Self::download_embedder_model`], emitting real-time disk byte progress,
+    /// transfer speed (`B/s`), and ETA to `on_progress` while the staged download runs.
+    pub fn download_embedder_model_with_progress<F>(
+        &self,
+        preset: &str,
+        on_progress: F,
+    ) -> Result<EmbedderDownloadResult>
+    where
+        F: FnMut(ModelDownloadProgress) + Send + 'static,
+    {
         let norm = preset.trim().to_ascii_lowercase();
         let spec = BUILTIN_ONNX_MODELS
             .iter()
@@ -3531,15 +3557,81 @@ impl DesktopStore {
         cmd.arg("--data-dir")
             .arg(&stage_dir)
             .args(["init", "--embed-model", spec.preset, "--no-watcher"])
-            .env("KIROKU_NO_DAEMON", "1");
+            .env("KIROKU_NO_DAEMON", "1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
         let existing_ort = find_existing_ort_dylib(data_dir);
         if let Some(ort) = &existing_ort {
             cmd.env("ORT_DYLIB_PATH", ort);
         }
 
+        let stop_poll = Arc::new(AtomicBool::new(false));
+        let stop_poll_bg = Arc::clone(&stop_poll);
+        let stage_models_bg = stage_dir.join("models");
+        let preset_bg = spec.preset.to_string();
+        let expected_bytes = spec.approx_disk_mb.max(1) * 1024 * 1024;
+        let mut cb = on_progress;
+        let poll_handle = std::thread::spawn(move || {
+            let t_start = std::time::Instant::now();
+            let mut last_bytes = 0u64;
+            let mut last_t = t_start;
+            let mut ema_bps = 0.0f64;
+            let mut stalled_ticks = 0u32;
+            while !stop_poll_bg.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                if stop_poll_bg.load(Ordering::SeqCst) {
+                    break;
+                }
+                let now = std::time::Instant::now();
+                let bytes = dir_size_bytes(&stage_models_bg);
+                let dt = now.duration_since(last_t).as_secs_f64().max(0.05);
+                let delta = bytes.saturating_sub(last_bytes);
+                if delta > 0 {
+                    let inst = delta as f64 / dt;
+                    ema_bps = if ema_bps <= 0.0 {
+                        inst
+                    } else {
+                        ema_bps * 0.65 + inst * 0.35
+                    };
+                    stalled_ticks = 0;
+                } else if bytes > 0 {
+                    stalled_ticks = stalled_ticks.saturating_add(1);
+                }
+                last_bytes = bytes;
+                last_t = now;
+
+                let total = expected_bytes.max(bytes);
+                let pct = ((bytes as f64 / total as f64) * 100.0).clamp(0.0, 99.5);
+                let phase = if bytes > 0 && pct >= 97.5 && stalled_ticks >= 3 {
+                    "verifying"
+                } else {
+                    "downloading"
+                };
+                let rem = total.saturating_sub(bytes);
+                let eta_secs = if phase == "downloading" && ema_bps > 1024.0 && rem > 0 {
+                    Some((rem as f64 / ema_bps).ceil() as u64)
+                } else {
+                    None
+                };
+                cb(ModelDownloadProgress {
+                    preset: preset_bg.clone(),
+                    downloaded_bytes: bytes,
+                    total_bytes: total,
+                    percent: pct,
+                    speed_bps: ema_bps,
+                    eta_secs,
+                    phase: phase.to_string(),
+                });
+            }
+        });
+
         let out = cmd
-            .output()
-            .with_context(|| format!("failed to launch {}", bin.display()));
+            .spawn()
+            .with_context(|| format!("failed to launch {}", bin.display()))
+            .and_then(|child| child.wait_with_output().map_err(Into::into));
+        stop_poll.store(true, Ordering::SeqCst);
+        let _ = poll_handle.join();
+
         let res = (|| -> Result<EmbedderDownloadResult> {
             let out = out?;
             if !out.status.success() {

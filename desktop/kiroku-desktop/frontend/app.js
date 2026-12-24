@@ -195,7 +195,9 @@
     embedderCatalog: null,
     embedderLoading: false,
     embedderDownloading: null,
+    embedderDownloadProgress: null,
     embedderUninstalling: null,
+    embedderConfirm: null, // { kind: 'download'|'uninstall', preset: string }
     configSaving: false,
     pendingElevatedConfirm: false,
     verifyResult: null,
@@ -6297,30 +6299,37 @@
       await copyText(model.init_command, `Copied: ${model.init_command}`);
       return;
     }
+    state.embedderConfirm = null;
     state.embedderDownloading = model.preset;
+    state.embedderDownloadProgress = {
+      preset: model.preset,
+      downloaded_bytes: 0,
+      total_bytes: (model.approx_disk_mb || 1) * 1024 * 1024,
+      percent: 0,
+      speed_bps: 0,
+      eta_secs: null,
+      phase: 'downloading',
+    };
     setLocalIndexing(`LOADING ${shortEmbedderModel(model.model_id)}`, true);
     renderSettingsPanel();
     showToast(`Downloading ${model.model_id} (~${model.approx_disk_mb} MB)…`);
     try {
       const res = await invoke('download_embedder_model', { preset: model.preset });
       state.embedderCatalog = await invoke('get_embedder_catalog');
-      renderConfigPath(cfg);
-      showToast(res.summary);
-      if (res.needs_reembed) {
-        await copyText('kiroku embed-missing --rechunk', res.summary);
-      }
-      refreshIndexProgress();
+      showToast(res.summary, !res.ok);
     } catch (err) {
       reportFault('MODEL DOWNLOAD FAILED')(err);
     } finally {
       setLocalIndexing(null);
       state.embedderDownloading = null;
+      state.embedderDownloadProgress = null;
       if (state.view === 'settings') { renderSettingsPanel(); renderSettingsDiff(); }
     }
   }
 
   async function uninstallEmbedderModel(model) {
     if (state.embedderDownloading || state.embedderUninstalling) return;
+    state.embedderConfirm = null;
     state.embedderUninstalling = model.preset;
     renderSettingsPanel();
     try {
@@ -6568,33 +6577,103 @@
         info.append(head, specs, sum);
 
         const act = el('div', 'embed-model-actions');
+        const cfm = state.embedderConfirm && state.embedderConfirm.preset === m.preset
+          ? state.embedderConfirm.kind
+          : null;
         if (m.installed) {
-          act.appendChild(el('span', 'embed-installed', 'INSTALLED'));
-          if (isSelected) {
-            act.appendChild(el('span', 'wired-pill embed-act-slot', 'ACTIVE'));
+          if (cfm === 'uninstall' && !isSelected) {
+            const mb = m.disk_bytes > 0 ? ` ${Math.max(1, Math.round(m.disk_bytes / (1024 * 1024)))} MB` : '';
+            act.appendChild(el('span', 'embed-confirm-lbl danger', `REMOVE${mb}?`));
+            const btnNo = el('button', 'mini-btn embed-act-pill', 'CANCEL');
+            btnNo.type = 'button';
+            btnNo.addEventListener('click', () => { state.embedderConfirm = null; renderSettingsPanel(); });
+            const btnYes = el('button', 'mini-btn danger-solid embed-act-pill', 'UNINSTALL');
+            btnYes.type = 'button';
+            btnYes.addEventListener('click', () => uninstallEmbedderModel(m));
+            act.append(btnNo, btnYes);
           } else {
-            const isRemoving = state.embedderUninstalling === m.preset;
-            const btnDel = el('button', 'mini-btn danger embed-act-slot');
-            btnDel.type = 'button';
-            btnDel.disabled = Boolean(state.embedderDownloading || state.embedderUninstalling);
-            if (isRemoving) {
-              btnDel.textContent = 'REMOVING…';
+            act.appendChild(el('span', 'embed-installed', 'INSTALLED'));
+            if (isSelected) {
+              act.appendChild(el('span', 'wired-pill embed-act-pill', 'ACTIVE'));
             } else {
-              btnDel.append(el('span', 'embed-uninstall-x', '×'), el('span', '', 'UNINSTALL'));
+              const isRemoving = state.embedderUninstalling === m.preset;
+              const btnDel = el('button', 'mini-btn danger embed-act-pill');
+              btnDel.type = 'button';
+              btnDel.disabled = Boolean(state.embedderDownloading || state.embedderUninstalling);
+              if (isRemoving) {
+                btnDel.textContent = 'REMOVING…';
+              } else {
+                btnDel.append(el('span', 'embed-uninstall-x', '×'), el('span', '', 'UNINSTALL'));
+              }
+              btnDel.addEventListener('click', () => {
+                state.embedderConfirm = { kind: 'uninstall', preset: m.preset };
+                renderSettingsPanel();
+              });
+              act.appendChild(btnDel);
             }
-            btnDel.addEventListener('click', () => uninstallEmbedderModel(m));
-            act.appendChild(btnDel);
           }
+        } else if (isBusy) {
+          const prog = state.embedderDownloadProgress && state.embedderDownloadProgress.preset === m.preset
+            ? state.embedderDownloadProgress
+            : null;
+          const pct = prog ? Math.max(0, Math.min(100, Number(prog.percent || 0))) : 0;
+          const dlMb = prog ? (Number(prog.downloaded_bytes || 0) / (1024 * 1024)) : 0;
+          const totMb = prog && prog.total_bytes ? (Number(prog.total_bytes) / (1024 * 1024)) : (m.approx_disk_mb || 0);
+          const bps = prog ? Number(prog.speed_bps || 0) : 0;
+          const speedTxt = bps >= 1024 * 1024
+            ? `${(bps / (1024 * 1024)).toFixed(1)} MB/s`
+            : bps >= 1024
+              ? `${Math.round(bps / 1024)} KB/s`
+              : '';
+          const etaTxt = prog && prog.eta_secs !== null && prog.eta_secs !== undefined
+            ? `ETA ${fmtDurShort(prog.eta_secs)}`
+            : '';
+          const leftTxt = prog && prog.phase === 'verifying'
+            ? 'VERIFYING SHA-256…'
+            : `${pct.toFixed(0)}% · ${Math.round(dlMb)} / ${Math.round(totMb)} MB`;
+          const rightTxt = prog && prog.phase === 'verifying'
+            ? ''
+            : [speedTxt, etaTxt].filter(Boolean).join(' · ') || 'CONNECTING…';
+          const box = el('div', 'embed-dl-progress');
+          const top = el('div', 'embed-dl-top');
+          top.append(el('span', 'embed-dl-pct', leftTxt), el('span', 'embed-dl-meta', rightTxt));
+          const track = el('div', 'embed-dl-track');
+          const fill = el('div', 'embed-dl-fill');
+          fill.style.width = `${Math.max(4, pct).toFixed(1)}%`;
+          track.appendChild(fill);
+          box.append(top, track);
+          act.appendChild(box);
+        } else if (cfm === 'download' && cat.kiroku_bin) {
+          act.appendChild(el('span', 'embed-confirm-lbl', `INSTALL ${m.approx_disk_mb} MB?`));
+          const btnNo = el('button', 'mini-btn embed-act-pill', 'CANCEL');
+          btnNo.type = 'button';
+          btnNo.addEventListener('click', () => { state.embedderConfirm = null; renderSettingsPanel(); });
+          const btnYes = el('button', 'mini-btn accent embed-act-pill', 'CONFIRM');
+          btnYes.type = 'button';
+          btnYes.addEventListener('click', () => downloadEmbedderModel(m));
+          act.append(btnNo, btnYes);
         } else {
-          const label = isBusy
-            ? 'DOWNLOADING…'
-            : cat.kiroku_bin
-              ? `DOWNLOAD (${m.approx_disk_mb} MB)`
-              : `COPY CMD (${m.approx_disk_mb} MB)`;
-          const btnDl = el('button', 'mini-btn' + (m.recommended_en ? ' accent' : ''), label);
+          const btnDl = el('button', 'mini-btn embed-act-pill' + (m.recommended_en ? ' accent' : ''));
           btnDl.type = 'button';
           btnDl.disabled = Boolean(state.embedderDownloading || state.embedderUninstalling);
-          btnDl.addEventListener('click', () => downloadEmbedderModel(m));
+          if (cat.kiroku_bin) {
+            const ico = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+            ico.setAttribute('viewBox', '0 0 16 16');
+            ico.setAttribute('class', 'embed-dl-ico');
+            ico.setAttribute('fill', 'none');
+            ico.setAttribute('stroke', 'currentColor');
+            ico.setAttribute('stroke-width', '2');
+            ico.setAttribute('stroke-linecap', 'square');
+            ico.innerHTML = '<path d="M8 2v8M4.5 7.5 8 11l3.5-3.5M3 13.5h10"/>';
+            btnDl.append(ico, el('span', '', `DOWNLOAD (${m.approx_disk_mb} MB)`));
+            btnDl.addEventListener('click', () => {
+              state.embedderConfirm = { kind: 'download', preset: m.preset };
+              renderSettingsPanel();
+            });
+          } else {
+            btnDl.textContent = `COPY CMD (${m.approx_disk_mb} MB)`;
+            btnDl.addEventListener('click', () => downloadEmbedderModel(m));
+          }
           act.appendChild(btnDl);
         }
 
@@ -11267,6 +11346,12 @@
       if (payload === 'restart_daemon') runDaemonControl('restart');
       else if (payload === 'verify_chain') { switchView('ops'); runChainVerify({ skipRaw: true }); }
       else if (payload === 'run_backup') runBackupNow();
+    }).catch(() => {});
+
+    tauriEv.listen('kiroku-model-download-progress', ({ payload }) => {
+      if (!payload || !payload.preset) return;
+      state.embedderDownloadProgress = payload;
+      if (state.view === 'settings' && state.settingsSection === 'watcher') renderSettingsPanel();
     }).catch(() => {});
 
     tauriEv.listen('kiroku-window-focus', ({ payload }) => {
