@@ -707,6 +707,8 @@ pub struct ConfigSaveResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RedactedConfigSnapshot {
     pub config_path: String,
+    #[serde(default)]
+    pub config_path_display: String,
     pub exists: bool,
     pub config_sha256: String,
     pub config_error: Option<String>,
@@ -2727,6 +2729,7 @@ impl DesktopStore {
 
         Ok(RedactedConfigSnapshot {
             config_path: cfg_path.display().to_string(),
+            config_path_display: format_config_path_display(&cfg_path),
             exists,
             config_sha256,
             config_error,
@@ -6148,6 +6151,27 @@ fn load_existing_backfill_prompts(data_dir: &Path) -> Vec<BackfillPromptItem> {
         .collect();
     out.sort_by(|a, b| a.lineage.cmp(&b.lineage));
     out
+}
+
+fn format_config_path_with_home(path: &Path, home: Option<&Path>, is_unix: bool) -> String {
+    if is_unix
+        && let Some(home_path) = home.filter(|h| !h.as_os_str().is_empty())
+        && let Ok(rel) = path.strip_prefix(home_path)
+    {
+        return if rel.as_os_str().is_empty() {
+            "~".to_string()
+        } else {
+            format!("~/{}", rel.display())
+        };
+    }
+    path.display().to_string()
+}
+
+fn format_config_path_display(path: &Path) -> String {
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    format_config_path_with_home(path, home.as_deref(), cfg!(unix))
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -10492,6 +10516,40 @@ old-alias = "neon"
         let removed = store.uninstall_embedder_model("fast").unwrap();
         assert!(removed.ok);
         assert!(!fast_dir.exists());
+
+        // Cross-OS config path display shortening
+        assert_eq!(
+            format_config_path_with_home(
+                Path::new("/Users/kirtaner/Kiroku/data/config.toml"),
+                Some(Path::new("/Users/kirtaner")),
+                true,
+            ),
+            "~/Kiroku/data/config.toml"
+        );
+        assert_eq!(
+            format_config_path_with_home(
+                Path::new("/home/alice/.config/kiroku/config.toml"),
+                Some(Path::new("/home/alice")),
+                true,
+            ),
+            "~/.config/kiroku/config.toml"
+        );
+        assert_eq!(
+            format_config_path_with_home(
+                Path::new("/etc/kiroku/config.toml"),
+                Some(Path::new("/home/alice")),
+                true,
+            ),
+            "/etc/kiroku/config.toml"
+        );
+        assert_eq!(
+            format_config_path_with_home(
+                Path::new(r"C:\Users\alice\Kiroku\data\config.toml"),
+                Some(Path::new(r"C:\Users\alice")),
+                false,
+            ),
+            r"C:\Users\alice\Kiroku\data\config.toml"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

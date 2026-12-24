@@ -816,18 +816,66 @@ button:disabled { cursor: not-allowed; }
 }
 /* DIAGONAL HATCH BAR */
 .hatch-bar-wrap {
-  padding: 6px 20px; border-bottom: 1px solid var(--border); background: var(--bg); flex-shrink: 0;
+  padding: 5px 20px; border-bottom: 1px solid var(--border); background: var(--bg); flex-shrink: 0;
+  display: flex; align-items: center; gap: 12px; min-width: 0;
+}
+.hatch-k {
+  font-family: var(--mono); font-size: 9.5px; font-weight: 800; letter-spacing: 0.12em;
+  color: var(--text-dim); white-space: nowrap; flex-shrink: 0;
 }
 .hatch-bar {
-  height: 11px; display: flex; gap: 2px;
+  position: relative; flex: 1 1 180px; min-width: 100px; height: 12px; display: flex; gap: 2px;
+  background: var(--surface); border: 1px solid var(--border-bright); padding: 1px; overflow: hidden;
+}
+.hatch-bar::after {
+  content: ''; position: absolute; inset: 1px; pointer-events: none;
   background-image: repeating-linear-gradient(
-    -55deg, var(--hatch-line) 0px, var(--hatch-line) 2px, transparent 2px, transparent 6px
+    -55deg, rgba(0, 0, 0, 0.24) 0px, rgba(0, 0, 0, 0.24) 2px, transparent 2px, transparent 6px
   );
-  border: 1px solid var(--border-bright); padding: 1px;
+}
+[data-theme="light"] .hatch-bar::after {
+  background-image: repeating-linear-gradient(
+    -55deg, rgba(255, 255, 255, 0.28) 0px, rgba(255, 255, 255, 0.28) 2px, transparent 2px, transparent 6px
+  );
 }
 .hatch-bar.dense { gap: 0; }
-.hatch-seg { height: 100%; flex: 1 1 0; min-width: 1px; transition: opacity 120ms ease, filter 120ms ease; cursor: pointer; }
-.hatch-seg:hover { opacity: 1 !important; filter: brightness(1.3) drop-shadow(0 0 6px currentColor); }
+.hatch-seg {
+  height: 100%; flex: 1 1 0; min-width: 2px; padding: 0; border: none;
+  transition: opacity 120ms ease, filter 120ms ease; cursor: pointer;
+}
+.hatch-bar:hover .hatch-seg:not(:hover) { opacity: 0.42 !important; }
+.hatch-seg:hover, .hatch-seg:focus-visible {
+  opacity: 1 !important; filter: brightness(1.22); outline: none;
+}
+.hatch-seg.selected { box-shadow: inset 0 0 0 1px var(--white); }
+.hatch-readout {
+  display: inline-flex; align-items: center; justify-content: flex-end; gap: 10px;
+  flex: 0 0 300px; overflow: hidden;
+  font-family: var(--mono); font-size: 10.5px; font-weight: 700; font-variant-numeric: tabular-nums;
+  white-space: nowrap; color: var(--text-dim);
+}
+.hatch-chip {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 0; border: none; background: transparent; color: var(--text);
+  font-family: inherit; font-size: inherit; font-weight: 700; cursor: pointer; white-space: nowrap;
+}
+.hatch-chip:hover { color: var(--cyan); }
+.hatch-chip-pct { color: var(--text-dim); font-weight: 600; }
+.hatch-chip-more { color: var(--text-muted); font-size: 10px; font-weight: 700; }
+.hatch-sw {
+  width: 7px; height: 7px; flex-shrink: 0; display: inline-block;
+}
+.hatch-live {
+  display: inline-flex; align-items: center; gap: 6px; color: var(--white);
+  overflow: hidden; text-overflow: ellipsis;
+}
+.hatch-live-meta { color: var(--text-dim); font-weight: 600; }
+.hatch-live-clear {
+  display: inline-flex; align-items: center; gap: 6px; padding: 1px 6px;
+  border: 1px solid var(--cyan); background: var(--cyan-soft); color: var(--cyan);
+  font-family: inherit; font-size: 10px; font-weight: 800; cursor: pointer; white-space: nowrap;
+}
+.hatch-live-clear:hover { background: var(--cyan); color: var(--on-accent); }
 
 /* WORKSPACE + VIEW TRANSITION SCAN-WIPE */
 .workspace { flex: 1; min-height: 0; position: relative; overflow: hidden; }
@@ -2242,22 +2290,24 @@ button:disabled { cursor: not-allowed; }
   align-items: center;
   gap: 4px;
   font-size: 9.5px;
-  font-weight: 800;
+  font-weight: 700;
   letter-spacing: 0.1em;
-  color: var(--cyan);
+  color: var(--text-dim);
   white-space: nowrap;
+  transition: color 120ms ease;
 }
-.cfg-path-copy.copied { color: var(--green); }
+.cfg-path-btn:not(:disabled):hover .cfg-path-copy { color: var(--cyan); }
+.cfg-path-copy.copied { color: var(--green) !important; }
 .cfg-copy-ico { width: 10px; height: 10px; flex-shrink: 0; }
 .cfg-path-text {
   display: block;
   width: 100%;
-  font-size: 11px;
-  font-weight: 700;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.38;
   color: var(--text);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: break-word;
   min-width: 0;
 }
 .cfg-path-fault {

@@ -2027,20 +2027,81 @@
     $('spark-hover').textContent = summary;
   }
 
+  function renderHatchReadout(lineages, hovered) {
+    const out = $('hatch-readout');
+    if (!out) return;
+    clear(out);
+    if (!lineages || !lineages.length) {
+      out.appendChild(el('span', 'hatch-chip-more', 'NO EPISODES'));
+      return;
+    }
+    if (hovered) {
+      const wrap = el('span', 'hatch-live');
+      const sw = el('span', 'hatch-sw');
+      sw.style.background = colorFor(hovered.agent_id);
+      wrap.append(
+        sw,
+        el('span', null, hovered.agent_id.toUpperCase()),
+        el('span', 'hatch-live-meta', `· ${fmtNum(hovered.episodes)} EP (${hovered.pct}%)`)
+      );
+      out.appendChild(wrap);
+      return;
+    }
+    if (state.selectedAuthor) {
+      const sel = lineages.find((x) => x.agent_id === state.selectedAuthor);
+      const btn = el('button', 'hatch-live-clear');
+      btn.type = 'button';
+      btn.title = 'Clear lineage filter';
+      const sw = el('span', 'hatch-sw');
+      sw.style.background = colorFor(state.selectedAuthor);
+      const detail = sel ? ` · ${fmtNum(sel.episodes)} EP (${sel.pct}%)` : '';
+      btn.append(sw, el('span', null, `${state.selectedAuthor.toUpperCase()}${detail} ×`));
+      btn.addEventListener('click', () => setAuthorFilter(null));
+      out.appendChild(btn);
+      return;
+    }
+    const top = lineages.slice(0, 3);
+    top.forEach((l) => {
+      const chip = el('button', 'hatch-chip');
+      chip.type = 'button';
+      chip.title = `Filter chronicle to ${l.agent_id} (${fmtNum(l.episodes)} episodes, ${l.pct}%)`;
+      const sw = el('span', 'hatch-sw');
+      sw.style.background = colorFor(l.agent_id);
+      chip.append(
+        sw,
+        el('span', null, l.agent_id.toUpperCase()),
+        el('span', 'hatch-chip-pct', `${Math.round(l.pct)}%`)
+      );
+      chip.addEventListener('click', () => { switchView('chronicle'); toggleAuthorFilter(l.agent_id); });
+      out.appendChild(chip);
+    });
+    if (lineages.length > 3) {
+      out.appendChild(el('span', 'hatch-chip-more', `+${lineages.length - 3}`));
+    }
+  }
+
   function renderHatchBar(lineages) {
     const bar = $('lineage-hatch-bar');
     clear(bar);
     bar.classList.toggle('dense', lineages.length > 40);
+    const lbl = $('hatch-label');
+    if (lbl) lbl.textContent = lineages.length ? `LINEAGE SHARE · ${lineages.length}` : 'LINEAGE SHARE';
     lineages.forEach((l) => {
-      const seg = el('div', 'hatch-seg');
+      const seg = el('button', `hatch-seg${state.selectedAuthor === l.agent_id ? ' selected' : ''}`);
+      seg.type = 'button';
       seg.style.flexGrow = String(Math.max(0.4, l.pct));
       seg.style.background = colorFor(l.agent_id);
       seg.style.color = colorFor(l.agent_id);
       seg.style.opacity = state.selectedAuthor && state.selectedAuthor !== l.agent_id ? '0.22' : '0.92';
-      seg.title = `${l.agent_id}: ${l.episodes} episodes (${l.pct}%)`;
+      seg.setAttribute('aria-label', `${l.agent_id}: ${l.episodes} episodes (${l.pct}%) — click to filter`);
+      seg.addEventListener('mouseenter', () => renderHatchReadout(lineages, l));
+      seg.addEventListener('focus', () => renderHatchReadout(lineages, l));
+      seg.addEventListener('mouseleave', () => renderHatchReadout(lineages, null));
+      seg.addEventListener('blur', () => renderHatchReadout(lineages, null));
       seg.addEventListener('click', () => { switchView('chronicle'); toggleAuthorFilter(l.agent_id); });
       bar.appendChild(seg);
     });
+    renderHatchReadout(lineages, null);
   }
 
   const LINEAGE_PREVIEW = 8;
@@ -5744,11 +5805,27 @@
     }
   }
 
+  function formatConfigPathDisplay(full, serverDisplay) {
+    if (serverDisplay) return serverDisplay;
+    if (!full) return '—';
+    // Fallback for POSIX home paths when mocked; preserve Windows paths verbatim.
+    if (/^[A-Za-z]:\\|^\\\\/.test(full)) return full;
+    return full.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, '~');
+  }
+
   function renderConfigPath(cfg) {
     const full = cfg.config_path || '';
-    const parts = full.split(/[\\/]/).filter(Boolean);
-    $('cfg-path-label').textContent = parts.length > 2 ? `…/${parts.slice(-2).join('/')}` : full || '—';
-    $('btn-cfg-path').title = full ? `${full}\nClick to copy` : '';
+    const display = formatConfigPathDisplay(full, cfg.config_path_display || '');
+    const lbl = $('cfg-path-label');
+    clear(lbl);
+    // Insert <wbr> after path separators so long POSIX/Windows paths wrap cleanly at segment boundaries.
+    const segs = display.split(/([\\/])/);
+    segs.forEach((part) => {
+      if (!part) return;
+      lbl.appendChild(document.createTextNode(part));
+      if (part === '/' || part === '\\') lbl.appendChild(document.createElement('wbr'));
+    });
+    $('btn-cfg-path').title = full ? `${full}\nClick to copy full path` : '';
     $('btn-cfg-path').disabled = !full;
     const fault = cfg.config_error ? 'PARSE ERROR' : cfg.exists ? '' : 'NOT FOUND';
     $('cfg-path-status').textContent = fault;

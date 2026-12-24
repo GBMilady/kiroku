@@ -167,7 +167,9 @@
 
     <!-- Diagonal Hatch Lineage Proportion Bar -->
     <div class="hatch-bar-wrap">
-      <div class="hatch-bar" id="lineage-hatch-bar"></div>
+      <span class="hatch-k" id="hatch-label">LINEAGE SHARE</span>
+      <div class="hatch-bar" id="lineage-hatch-bar" role="group" aria-label="Episode share by lineage"></div>
+      <div class="hatch-readout" id="hatch-readout"></div>
     </div>
 
     <!-- Main Dynamic View Area -->
@@ -458,7 +460,7 @@
             <div class="cfg-path-footer">
               <button class="cfg-path-btn" id="btn-cfg-path" type="button" disabled>
                 <span class="cfg-path-head">
-                  <span class="cfg-path-k">CONFIG FILE</span>
+                  <span class="cfg-path-k">CONFIG PATH</span>
                   <span class="cfg-path-right">
                     <span class="cfg-path-fault hidden" id="cfg-path-status"></span>
                     <span class="cfg-path-copy" id="cfg-path-copy">
