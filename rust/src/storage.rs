@@ -5843,7 +5843,7 @@ impl ChronicleStore {
             self.invalidate_vec_cache("raw_index");
         }
         let embedded = if embed {
-            self.embed_missing(&["raw_index"], 8)?
+            self.embed_missing(&["raw_index"], 64)?
         } else {
             0
         };

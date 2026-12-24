@@ -846,6 +846,40 @@ pub struct EmbedderSection {
     /// Model-specific: unset means 0.62 for `bge-{small,base,large}-en*`, 0.05 for `hash` and
     /// 0.30 for any other model (bge-m3 scores correct matches around 0.43-0.59).
     pub min_similarity: Option<f32>,
+    /// ONNX Runtime execution provider (`KIROKU_EMBED_EP` / `KIROKU_EMBED_DEVICE`):
+    /// `"cpu"` (default), `"auto"`, `"coreml"`, `"coreml-ane"`, `"coreml-gpu"`, `"cuda"`,
+    /// `"tensorrt"`, `"rocm"`, `"migraphx"`, `"directml"`, `"directml-npu"`, `"openvino"`,
+    /// `"qnn"`, `"xnnpack"`, `"webgpu"`, `"onednn"`, or `"acl"`.
+    pub execution_provider: Option<String>,
+    /// Optional accelerator device ordinal for multi-GPU hosts (`KIROKU_EMBED_DEVICE_ID`, default `0`).
+    pub device_id: Option<i32>,
+}
+
+/// Canonicalize an ONNX Runtime execution provider identifier or friendly alias
+/// (e.g. `"metal"` -> `"coreml-gpu"`, `"ane"` -> `"coreml-ane"`, `"dml"` -> `"directml"`,
+/// `"trt"` -> `"tensorrt"`, `"hexagon"` -> `"qnn"`). Defaults unknown/empty inputs to `"cpu"`.
+pub fn normalize_execution_provider(raw: &str) -> String {
+    let norm = raw.trim().to_lowercase().replace('_', "-");
+    match norm.as_str() {
+        "" | "cpu" | "default" => "cpu".to_string(),
+        "auto" => "auto".to_string(),
+        "coreml" | "apple" | "apple-silicon" => "coreml".to_string(),
+        "coreml-ane" | "ane" | "neural-engine" | "apple-ane" => "coreml-ane".to_string(),
+        "coreml-gpu" | "metal" | "apple-gpu" => "coreml-gpu".to_string(),
+        "cuda" | "nvidia" => "cuda".to_string(),
+        "tensorrt" | "trt" => "tensorrt".to_string(),
+        "rocm" | "amd" | "hip" => "rocm".to_string(),
+        "migraphx" => "migraphx".to_string(),
+        "directml" | "dml" | "dx12" => "directml".to_string(),
+        "directml-npu" | "dml-npu" | "copilot-npu" => "directml-npu".to_string(),
+        "openvino" | "intel" | "intel-npu" => "openvino".to_string(),
+        "qnn" | "qualcomm" | "hexagon" | "snapdragon" => "qnn".to_string(),
+        "xnnpack" => "xnnpack".to_string(),
+        "webgpu" | "wgpu" => "webgpu".to_string(),
+        "onednn" | "dnnl" => "onednn".to_string(),
+        "acl" | "arm-compute" => "acl".to_string(),
+        _ => "cpu".to_string(),
+    }
 }
 
 /// Chunk count threshold at which `[search] vector_cache_quant = "auto"` automatically switches
@@ -1483,6 +1517,10 @@ pub struct ChronicleConfig {
     /// binaries that do not match Kiroku's built-in default SHA-256 pins. Default: false.
     pub allow_unverified_onnx: bool,
     pub embedding_min_similarity: Option<f32>,
+    /// Configured ONNX Runtime execution provider (`"cpu"` default, `"auto"`, `"coreml"`, `"cuda"`, `"directml"`, etc.).
+    pub embedding_execution_provider: String,
+    /// Optional accelerator device ordinal for multi-GPU/NPU hosts (default `0`).
+    pub embedding_device_id: i32,
     pub default_agent_id: String,
     pub user_aliases: Vec<String>,
     pub agent_aliases: HashMap<String, String>,
@@ -1670,6 +1708,18 @@ impl ChronicleConfig {
         let min_similarity = env_kiroku("EMBED_MIN_SIMILARITY")
             .and_then(|s| s.trim().parse::<f32>().ok())
             .or(file_cfg.embedder.min_similarity);
+        let embedding_execution_provider = normalize_execution_provider(
+            env_kiroku("EMBED_EP")
+                .or_else(|| env_kiroku("EMBED_DEVICE"))
+                .or(file_cfg.embedder.execution_provider.clone())
+                .as_deref()
+                .unwrap_or("cpu"),
+        );
+        let embedding_device_id = env_kiroku("EMBED_DEVICE_ID")
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .or(file_cfg.embedder.device_id)
+            .unwrap_or(0)
+            .max(0);
 
         let env_agent = env_kiroku("AGENT_ID");
         let fallback_agent = file_cfg
@@ -1985,6 +2035,8 @@ impl ChronicleConfig {
             ort_sha256,
             allow_unverified_onnx,
             embedding_min_similarity: min_similarity,
+            embedding_execution_provider,
+            embedding_device_id,
             default_agent_id: resolved_agent,
             user_aliases,
             agent_aliases: aliases,
@@ -2046,6 +2098,8 @@ impl ChronicleConfig {
             ort_sha256: None,
             allow_unverified_onnx: false,
             embedding_min_similarity: None,
+            embedding_execution_provider: "cpu".to_string(),
+            embedding_device_id: 0,
             default_agent_id: DEFAULT_AGENT_ID.to_string(),
             user_aliases: vec![USER_SCOPE.to_string()],
             agent_aliases: HashMap::new(),
