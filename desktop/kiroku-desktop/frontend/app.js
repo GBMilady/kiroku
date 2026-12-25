@@ -449,6 +449,18 @@
     return state.agentIdentities[k] || null;
   }
 
+  function displayNameFor(agentId) {
+    const raw = String(agentId || '').trim();
+    if (!raw) return '';
+    const k = raw.toLowerCase();
+    const ident = agentIdentityFor(k);
+    if (ident && ident.display_name) return ident.display_name;
+    const lineages = (state.overview && Array.isArray(state.overview.lineages)) ? state.overview.lineages : [];
+    const ov = lineages.find((l) => String(l.agent_id || '').toLowerCase() === k);
+    if (ov && ov.display_name) return ov.display_name;
+    return raw;
+  }
+
   function makeAgentAvatar(agentId, opts = {}) {
     const size = opts.size || 24;
     const showCornerHarness = !!opts.cornerBadge;
@@ -7199,46 +7211,46 @@
     const policy = legacyAuto ? 'autonomous' : (sa.tool_policy || 'kiroku_only');
 
     const dreamIdle = policy === 'kiroku_only'
-      ? { on: false, locked: true, title: 'Disabled in KIROKU_ONLY (Pass 2 requires READ_ONLY or AUTONOMOUS)' }
+      ? { on: false, locked: true, title: 'Disabled in REFLECTION ONLY (Pass 2 requires SCOPED / CUSTOM or FULLY AUTONOMOUS)' }
       : { on: Boolean(sa.dream_on_idle), locked: false, title: 'Run Pass 2 dream-time even when no new sessions need consolidation' };
 
     let allowWeb;
     if (policy === 'autonomous') {
-      allowWeb = { on: true, locked: true, title: 'Forced ON by AUTONOMOUS policy' };
+      allowWeb = { on: true, locked: true, title: 'Forced ON by FULLY AUTONOMOUS policy' };
     } else if (policy === 'read_only') {
       allowWeb = webWired
-        ? { on: Boolean(sa.allow_web), locked: false, title: 'Allow read-only web lookup during epistemic verification' }
+        ? { on: Boolean(sa.allow_web), locked: false, title: 'Allow read-only web lookup during Pass 2' }
         : { on: false, locked: true, title: 'Read-only web scoping is only wired for Claude and Hermes' };
     } else {
-      allowWeb = { on: false, locked: true, title: 'Disabled in KIROKU_ONLY' };
+      allowWeb = { on: false, locked: true, title: 'Disabled in REFLECTION ONLY' };
     }
 
     let unscoped;
     if (policy === 'autonomous') {
-      unscoped = { on: true, locked: true, needsWaiver: false, title: 'Forced ON by AUTONOMOUS policy' };
+      unscoped = { on: true, locked: true, needsWaiver: false, title: 'Forced ON by FULLY AUTONOMOUS policy' };
     } else if (policy === 'read_only') {
       unscoped = mechReadOnly
-        ? { on: false, locked: true, needsWaiver: false, title: `Harness "${h || 'unknown'}" mechanically enforces READ_ONLY` }
+        ? { on: false, locked: true, needsWaiver: false, title: `Harness "${h || 'unknown'}" mechanically enforces read-only scoping` }
         : {
           on: Boolean(sa.allow_unrestricted_tools),
           locked: false,
           needsWaiver: !sa.allow_unrestricted_tools,
-          title: 'Harness cannot mechanically enforce READ_ONLY — enable to waive or switch to Claude/Hermes/Codex',
+          title: 'Harness cannot mechanically enforce read-only scoping — enable to waive or switch to Claude/Hermes/Codex',
         };
     } else {
       unscoped = mechScoped
-        ? { on: false, locked: true, needsWaiver: false, title: `Harness "${h || 'unknown'}" mechanically enforces KIROKU_ONLY` }
+        ? { on: false, locked: true, needsWaiver: false, title: `Harness "${h || 'unknown'}" mechanically enforces REFLECTION ONLY` }
         : {
           on: Boolean(sa.allow_unrestricted_tools),
           locked: false,
           needsWaiver: !sa.allow_unrestricted_tools,
-          title: 'Harness cannot mechanically enforce KIROKU_ONLY — enable to waive or switch to a scoped harness',
+          title: 'Harness cannot mechanically enforce REFLECTION ONLY — enable to waive or switch to a scoped harness',
         };
     }
 
     let singlePass;
     if (policy === 'kiroku_only') {
-      singlePass = { on: true, locked: true, title: 'Forced ON in KIROKU_ONLY (always single-pass memory consolidation)' };
+      singlePass = { on: true, locked: true, title: 'Forced ON in REFLECTION ONLY (always single-pass memory consolidation)' };
     } else if (!mechScoped) {
       singlePass = { on: true, locked: true, title: 'Forced ON — harness lacks a mechanically scoped Pass 1 sandbox' };
     } else {
@@ -7553,19 +7565,19 @@
           [
             {
               value: 'kiroku_only',
-              label: 'MEMORY ONLY',
-              desc: 'Consolidate memories via Kiroku MCP only — no files, shell, or web',
+              label: 'REFLECTION ONLY',
+              desc: 'Memory consolidation via Kiroku MCP only — no files, shell, or web',
               color: token('emerald'),
             },
             {
               value: 'read_only',
-              label: 'INSPECT ONLY',
-              desc: 'Read files & verify claims in workdir — no edits or shell writes',
+              label: 'SCOPED / CUSTOM',
+              desc: 'Read-only workspace base with optional web, idle-dream & tool overrides',
               color: token('cyan'),
             },
             {
               value: 'autonomous',
-              label: 'AUTONOMOUS',
+              label: 'FULLY AUTONOMOUS',
               desc: 'Full tools in workdir — explore, prototype & leave morning notes',
               color: token('amber'),
             },
