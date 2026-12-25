@@ -2824,8 +2824,12 @@ impl DesktopStore {
                     _ => "gzip".into(),
                 }
             },
-            backup_pre_migration_retention_days: get_i64("backup", "pre_migration_retention_days", 3)
-                .clamp(0, 365),
+            backup_pre_migration_retention_days: get_i64(
+                "backup",
+                "pre_migration_retention_days",
+                3,
+            )
+            .clamp(0, 365),
             backup_include_slim: get_bool("backup", "include_slim", false),
             backup_include_transcripts: get_bool("backup", "include_transcripts", false),
             backup_include_markdown: get_bool("backup", "include_markdown", true),
