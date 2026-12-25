@@ -1485,6 +1485,43 @@ button:disabled { cursor: not-allowed; }
   font-family: var(--mono); font-size: 9px; font-weight: 800; letter-spacing: 0.08em;
   color: var(--amber); text-transform: uppercase;
 }
+.limit-ctrl-pair {
+  display: inline-flex; align-items: center; gap: 7px; flex-shrink: 0;
+}
+.mode-seg {
+  display: inline-flex; align-items: stretch; border: 1px solid var(--border-bright);
+  background: var(--bg); height: 30px; flex-shrink: 0;
+}
+.mode-seg-btn {
+  padding: 0 9px; border: none; background: transparent; color: var(--text-dim);
+  font-family: var(--mono); font-size: 10px; font-weight: 800; letter-spacing: 0.08em;
+  text-transform: uppercase; cursor: pointer; transition: background 110ms ease, color 110ms ease;
+}
+.mode-seg-btn + .mode-seg-btn { border-left: 1px solid var(--border); }
+.mode-seg-btn:hover:not(:disabled):not(.active) { color: var(--white); background: var(--surface-2); }
+.mode-seg-btn.active { background: var(--cyan-soft); color: var(--cyan); }
+.mode-seg-btn.active.hard { background: rgb(var(--amber-rgb) / 0.16); color: var(--amber); }
+.mode-seg-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.cfg-row.is-locked { opacity: 0.44; }
+.cfg-row.is-locked button,
+.cfg-row.is-locked input { cursor: not-allowed; }
+.dream-overrides-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding-top: 7px; border-top: 1px solid var(--border);
+}
+.dream-overrides-head {
+  display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap;
+}
+.dream-overrides-panel {
+  display: flex; flex-direction: column; gap: 7px;
+  padding: 8px 10px; border: 1px solid var(--border); background: var(--surface);
+}
+.dream-override-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+}
+.dream-override-row.locked { opacity: 0.42; }
+.dream-override-row.locked button,
+.dream-override-row.locked input { cursor: not-allowed; }
 .rigor-status-banner {
   border: 1px solid var(--border-bright); border-left: 3px solid var(--cyan);
   background: var(--bg); padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; flex-shrink: 0;

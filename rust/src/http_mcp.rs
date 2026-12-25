@@ -1915,8 +1915,12 @@ pub fn run_mcp_http_bridge_with_options(
             Ok(v) => v,
             Err(_) => continue,
         };
+        let is_tools_call = req.get("method").and_then(Value::as_str) == Some("tools/call");
         match forward_jsonrpc_over_http(&agent, &mcp_url, token, &ctx, &mut session_id, &req) {
-            Ok(Some(resp)) => {
+            Ok(Some(mut resp)) => {
+                if is_tools_call {
+                    crate::mcp::append_sleep_clock_notice_to_response(&mut resp);
+                }
                 let s = serde_json::to_string(&resp)?;
                 writeln!(out_lock, "{s}")?;
                 out_lock.flush()?;

@@ -7030,6 +7030,10 @@
         dream_on_idle: false,
         workdir: null,
         agenda: null,
+        timeout_secs: null,
+        timeout_mode: null,
+        pass2_timeout_secs: null,
+        pass2_timeout_mode: null,
       });
     state.agentPickerOpen = false;
     renderDreaming();
@@ -7328,6 +7332,38 @@
     await loadFeed();
   }
 
+  function makeTimeoutModeSeg(mode, onChange, { disabled = false, label = 'Timeout mode' } = {}) {
+    const cur = String(mode || 'soft').toLowerCase() === 'hard' ? 'hard' : 'soft';
+    const wrap = el('div', 'mode-seg');
+    wrap.setAttribute('role', 'group');
+    wrap.setAttribute('aria-label', label);
+    [
+      ['soft', 'SOFT', 'Soft target — live MCP wrap-up clock + grace window'],
+      ['hard', 'HARD', 'Hard wall-clock cutoff — terminates subprocess at limit'],
+    ].forEach(([val, text, tip]) => {
+      const btn = el('button', 'mode-seg-btn' + (cur === val ? ` active ${val}` : ''), text);
+      btn.type = 'button';
+      btn.disabled = disabled;
+      btn.title = tip;
+      btn.setAttribute('aria-pressed', String(cur === val));
+      btn.addEventListener('click', () => {
+        if (disabled || cur === val) return;
+        onChange(val);
+      });
+      wrap.appendChild(btn);
+    });
+    return wrap;
+  }
+
+  function hasCustomSleepLimits(sa) {
+    return sa && (
+      sa.timeout_secs != null
+      || sa.timeout_mode != null
+      || sa.pass2_timeout_secs != null
+      || sa.pass2_timeout_mode != null
+    );
+  }
+
   function renderDreaming() {
     closeActiveDropdown();
     const d = state.configDraft;
@@ -7368,11 +7404,65 @@
       'Minutes of silence before an active transcript is considered settled.',
       makeStepper(d.sleep_idle_mins, { min: 0, max: 240, step: 5, unit: 'm' }, (v) => { d.sleep_idle_mins = v; })
     ));
+    const p1Mode = String(d.sleep_timeout_mode || 'soft').toLowerCase() === 'hard' ? 'hard' : 'soft';
+    const p2Mode = String(d.sleep_pass2_timeout_mode || p1Mode).toLowerCase() === 'hard' ? 'hard' : 'soft';
+    const p1Secs = Number(d.sleep_timeout_secs || 300);
+    const p2Secs = Number(d.sleep_pass2_timeout_secs != null ? d.sleep_pass2_timeout_secs : p1Secs);
+
+    const p1Ctrl = el('div', 'limit-ctrl-pair');
+    p1Ctrl.append(
+      makeTimeoutModeSeg(p1Mode, (nextMode) => {
+        d.sleep_timeout_mode = nextMode;
+        renderDreaming();
+      }, { label: 'Pass 1 timeout mode' }),
+      makeStepper(p1Secs, { min: 30, max: 86400, step: 30, unit: 's' }, (v) => {
+        d.sleep_timeout_secs = v;
+        renderSettingsDiff();
+      })
+    );
     gCadence.appendChild(makeRow(
-      'Per-Lineage Subprocess Timeout (`sleep.timeout_secs`)',
-      'Hard wall-clock cap per headless sleep pass (min 30s).',
-      makeStepper(d.sleep_timeout_secs || 300, { min: 30, max: 3600, step: 30, unit: 's' }, (v) => { d.sleep_timeout_secs = v; })
+      'Pass 1 Consolidation Limit (`sleep.timeout_secs`)',
+      'Soft sends live MCP wrap-up cues; Hard cuts off the subprocess at the limit.',
+      p1Ctrl
     ));
+
+    const p2Ctrl = el('div', 'limit-ctrl-pair');
+    p2Ctrl.append(
+      makeTimeoutModeSeg(p2Mode, (nextMode) => {
+        d.sleep_pass2_timeout_mode = nextMode;
+        renderDreaming();
+      }, { label: 'Pass 2 dream timeout mode' }),
+      makeStepper(p2Secs, { min: 30, max: 86400, step: 30, unit: 's' }, (v) => {
+        d.sleep_pass2_timeout_secs = v;
+        renderSettingsDiff();
+      })
+    );
+    gCadence.appendChild(makeRow(
+      'Pass 2 Dream-Time Limit (`sleep.pass2_timeout_secs`)',
+      'Separate budget for independent dream-time (`read_only` / `autonomous`). Defaults to Pass 1 if unset.',
+      p2Ctrl
+    ));
+
+    const anySoft = p1Mode === 'soft' || p2Mode === 'soft'
+      || (d.sleep_agents || []).some((sa) => sa.timeout_mode === 'soft' || sa.pass2_timeout_mode === 'soft');
+    const graceVal = d.sleep_soft_grace_secs != null ? Number(d.sleep_soft_grace_secs) : 300;
+    const graceStepper = makeStepper(graceVal, { min: 0, max: 7200, step: 30, unit: 's' }, (v) => {
+      d.sleep_soft_grace_secs = v;
+      renderSettingsDiff();
+    });
+    if (!anySoft) {
+      graceStepper.querySelectorAll('button, input').forEach((n) => { n.disabled = true; });
+    }
+    const graceRow = makeRow(
+      'Soft Wrap-Up Grace (`sleep.soft_grace_secs`)',
+      'Extra window past soft limit before runaway kill (`0s` = no hard cutoff, stall-reap only if silent 5m).',
+      graceStepper
+    );
+    if (!anySoft) {
+      graceRow.classList.add('is-locked');
+      graceRow.title = 'Inactive while both Pass 1 and Pass 2 are set to HARD';
+    }
+    gCadence.appendChild(graceRow);
 
     const sandboxInp = el('input', 'tact-input');
     sandboxInp.type = 'text';
@@ -7495,6 +7585,9 @@
           const whenIso = run.finished_at || run.started_at || (state.sleepState && state.sleepState.last_run_at) || '';
           const rel = formatSleepRelTime(whenIso);
           const dur = Number.isFinite(run.duration_secs) ? fmtDurShort(run.duration_secs) : '';
+          const overrun = Number.isFinite(run.soft_overrun_secs) && run.soft_overrun_secs > 0
+            ? `(+${fmtDurShort(run.soft_overrun_secs)} grace)`
+            : '';
           let tone = 'idle';
           let glyph = '○';
           let label = stCode.replace(/_/g, ' ').toUpperCase();
@@ -7508,13 +7601,15 @@
             tone = 'idle'; glyph = '◎'; label = 'DRY RUN';
           } else if (stCode === 'auth_error') {
             tone = 'err'; glyph = '⚠'; label = 'AUTH ERROR';
+          } else if (stCode === 'stalled_timeout') {
+            tone = 'err'; glyph = '⚠'; label = 'STALLED';
           } else if (stCode === 'blocked_unrestricted_harness' || stCode === 'workspace_busy') {
             tone = 'warn'; glyph = '⚠';
           } else {
             tone = 'err'; glyph = '⚠';
           }
           runPill.classList.add(tone);
-          runPill.textContent = [ `${glyph} ${label}`, rel, dur ].filter(Boolean).join(' · ');
+          runPill.textContent = [ `${glyph} ${label}`, rel, dur, overrun ].filter(Boolean).join(' · ');
           const metaParts = [];
           if (whenIso) metaParts.push(`Last run: ${whenIso}`);
           if (run.execution_mode) metaParts.push(`Mode: ${run.execution_mode}`);
@@ -7637,13 +7732,88 @@
         agWrap.appendChild(agInp);
 
         fields.append(wdWrap, agWrap);
+
+        // Toggleable per-agent time-limit overrides (hidden unless toggled on)
+        const customOn = hasCustomSleepLimits(sa);
+        const ovBar = el('div', 'dream-overrides-bar');
+        const ovHead = el('div', 'dream-overrides-head');
+        ovHead.appendChild(el('span', 'meta-k', 'CUSTOM TIME LIMITS'));
+        const effP1S = sa.timeout_secs != null ? sa.timeout_secs : p1Secs;
+        const effP1M = (sa.timeout_mode || p1Mode).toUpperCase();
+        const effP2S = sa.pass2_timeout_secs != null ? sa.pass2_timeout_secs : p2Secs;
+        const effP2M = (sa.pass2_timeout_mode || p2Mode).toUpperCase();
+        const summaryText = customOn
+          ? `P1 ${fmtDurShort(effP1S)} ${effP1M}` + (eff.pass2Locked ? '' : ` · P2 ${fmtDurShort(effP2S)} ${effP2M}`)
+          : 'INHERITING GLOBAL CADENCE';
+        ovHead.appendChild(el('span', 'mono-dim', summaryText));
+        const ovToggle = makeToggle(customOn, (nextOn) => {
+          if (nextOn) {
+            sa.timeout_secs = p1Secs;
+            sa.timeout_mode = p1Mode;
+            sa.pass2_timeout_secs = p2Secs;
+            sa.pass2_timeout_mode = p2Mode;
+          } else {
+            sa.timeout_secs = null;
+            sa.timeout_mode = null;
+            sa.pass2_timeout_secs = null;
+            sa.pass2_timeout_mode = null;
+          }
+          renderDreaming();
+        });
+        ovToggle.setAttribute('aria-label', `Custom time limits for ${sa.agent_id}`);
+        ovBar.append(ovHead, ovToggle);
+
+        let ovPanel = null;
+        if (customOn) {
+          ovPanel = el('div', 'dream-overrides-panel');
+
+          const r1 = el('div', 'dream-override-row');
+          r1.appendChild(el('span', 'meta-k', 'PASS 1 CONSOLIDATION'));
+          const c1 = el('div', 'limit-ctrl-pair');
+          c1.append(
+            makeTimeoutModeSeg(sa.timeout_mode || p1Mode, (nextMode) => {
+              sa.timeout_mode = nextMode;
+              renderDreaming();
+            }, { label: `Pass 1 timeout mode for ${sa.agent_id}` }),
+            makeStepper(Number(sa.timeout_secs != null ? sa.timeout_secs : p1Secs), { min: 30, max: 86400, step: 30, unit: 's' }, (v) => {
+              sa.timeout_secs = v;
+              renderSettingsDiff();
+            })
+          );
+          r1.appendChild(c1);
+
+          const r2 = el('div', 'dream-override-row' + (eff.pass2Locked ? ' locked' : ''));
+          r2.appendChild(el('span', 'meta-k', 'PASS 2 DREAM-TIME'));
+          const c2 = el('div', 'limit-ctrl-pair');
+          const p2Step = makeStepper(Number(sa.pass2_timeout_secs != null ? sa.pass2_timeout_secs : p2Secs), { min: 30, max: 86400, step: 30, unit: 's' }, (v) => {
+            sa.pass2_timeout_secs = v;
+            renderSettingsDiff();
+          });
+          if (eff.pass2Locked) {
+            p2Step.querySelectorAll('button, input').forEach((n) => { n.disabled = true; });
+            r2.title = 'Pass 2 is inactive in KIROKU_ONLY mode';
+          }
+          c2.append(
+            makeTimeoutModeSeg(sa.pass2_timeout_mode || p2Mode, (nextMode) => {
+              sa.pass2_timeout_mode = nextMode;
+              renderDreaming();
+            }, { disabled: eff.pass2Locked, label: `Pass 2 timeout mode for ${sa.agent_id}` }),
+            p2Step
+          );
+          r2.appendChild(c2);
+
+          ovPanel.append(r1, r2);
+        }
+
         card.append(
           head,
           statusStrip,
           ...(errBox ? [errBox] : []),
           ...(hermesRow ? [hermesRow] : []),
           perms,
-          fields
+          fields,
+          ovBar,
+          ...(ovPanel ? [ovPanel] : [])
         );
         gAgents.appendChild(card);
       });
@@ -10121,6 +10291,10 @@
     ['single_pass', (sa) => !!sa.single_pass],
     ['workdir', (sa) => sa.workdir || null],
     ['agenda', (sa) => sa.agenda || null],
+    ['timeout_secs', (sa) => (sa.timeout_secs != null ? Number(sa.timeout_secs) : null)],
+    ['timeout_mode', (sa) => sa.timeout_mode || null],
+    ['pass2_timeout_secs', (sa) => (sa.pass2_timeout_secs != null ? Number(sa.pass2_timeout_secs) : null)],
+    ['pass2_timeout_mode', (sa) => sa.pass2_timeout_mode || null],
   ];
 
   // Keyed by agent_id; a config that lists one id twice keeps both, the second as "id (2)".
@@ -10186,6 +10360,10 @@
       ['[sleep] interval_hours', orig.sleep_interval_hours, d.sleep_interval_hours],
       ['[sleep] idle_mins', orig.sleep_idle_mins, d.sleep_idle_mins],
       ['[sleep] timeout_secs', orig.sleep_timeout_secs, d.sleep_timeout_secs],
+      ['[sleep] timeout_mode', orig.sleep_timeout_mode || 'soft', d.sleep_timeout_mode || 'soft'],
+      ['[sleep] pass2_timeout_secs', orig.sleep_pass2_timeout_secs ?? null, d.sleep_pass2_timeout_secs ?? null],
+      ['[sleep] pass2_timeout_mode', orig.sleep_pass2_timeout_mode || null, d.sleep_pass2_timeout_mode || null],
+      ['[sleep] soft_grace_secs', orig.sleep_soft_grace_secs ?? 300, d.sleep_soft_grace_secs ?? 300],
       ['[sleep] sandbox_dir', orig.sleep_sandbox_dir || null, d.sleep_sandbox_dir || null],
       ['[sleep] shared_workspace', Boolean(orig.sleep_shared_workspace), Boolean(d.sleep_shared_workspace)],
       ['[markdown] enabled', orig.markdown_enabled, d.markdown_enabled],
@@ -10311,6 +10489,10 @@
       ['sleep', 'interval_hours', orig.sleep_interval_hours, d.sleep_interval_hours],
       ['sleep', 'idle_mins', orig.sleep_idle_mins, d.sleep_idle_mins],
       ['sleep', 'timeout_secs', orig.sleep_timeout_secs, d.sleep_timeout_secs],
+      ['sleep', 'timeout_mode', orig.sleep_timeout_mode || 'soft', d.sleep_timeout_mode || 'soft'],
+      ['sleep', 'pass2_timeout_secs', orig.sleep_pass2_timeout_secs ?? null, d.sleep_pass2_timeout_secs ?? null],
+      ['sleep', 'pass2_timeout_mode', orig.sleep_pass2_timeout_mode || null, d.sleep_pass2_timeout_mode || null],
+      ['sleep', 'soft_grace_secs', orig.sleep_soft_grace_secs ?? 300, d.sleep_soft_grace_secs ?? 300],
       ['sleep', 'sandbox_dir', orig.sleep_sandbox_dir || null, d.sleep_sandbox_dir || null],
       ['sleep', 'shared_workspace', Boolean(orig.sleep_shared_workspace), Boolean(d.sleep_shared_workspace)],
       ['markdown', 'enabled', orig.markdown_enabled, d.markdown_enabled],
@@ -11577,7 +11759,7 @@
         sub: '04 Dreaming · [sleep] & [[sleep.agents]]',
         val: d ? (d.sleep_enabled ? `ON · ${d.sleep_interval_hours}h` : 'OFF') : '',
         valTone: d ? onTone(d.sleep_enabled) : '',
-        keywords: 'sleep dreaming consolidation tool_policy kiroku_only read_only autonomous sandbox sandbox_dir shared_workspace two pass agenda workdir dream logs',
+        keywords: 'sleep dreaming consolidation tool_policy kiroku_only read_only autonomous sandbox sandbox_dir shared_workspace two pass agenda workdir dream logs soft hard timeout grace limit',
         hint: 'DREAM',
         run: () => jumpToDreaming('sleep'),
       },

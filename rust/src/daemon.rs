@@ -1662,6 +1662,7 @@ mod platform {
                 Err(_) => continue,
             };
             let req_id = req.get("id").cloned();
+            let is_tools_call = req.get("method").and_then(Value::as_str) == Some("tools/call");
             let idempotent = is_idempotent_mcp_request(&req);
 
             // Pre-flight check: if daemon already exited or we have no live socket, reconnect
@@ -1754,11 +1755,15 @@ mod platform {
 
             match serde_json::from_str::<DaemonReply>(&reply_line) {
                 Ok(reply) => {
-                    if let Some(resp) = reply.response
-                        && let Ok(s) = serde_json::to_string(&resp)
-                        && (writeln!(out_lock, "{s}").is_err() || out_lock.flush().is_err())
-                    {
-                        break;
+                    if let Some(mut resp) = reply.response {
+                        if is_tools_call {
+                            crate::mcp::append_sleep_clock_notice_to_response(&mut resp);
+                        }
+                        if let Ok(s) = serde_json::to_string(&resp)
+                            && (writeln!(out_lock, "{s}").is_err() || out_lock.flush().is_err())
+                        {
+                            break;
+                        }
                     }
                 }
                 Err(e) => {

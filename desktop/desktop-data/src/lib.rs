@@ -466,6 +466,14 @@ pub struct SleepAgentPreview {
     pub dream_on_idle: bool,
     pub workdir: Option<String>,
     pub agenda: Option<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<i64>,
+    #[serde(default)]
+    pub timeout_mode: Option<String>,
+    #[serde(default)]
+    pub pass2_timeout_secs: Option<i64>,
+    #[serde(default)]
+    pub pass2_timeout_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -875,6 +883,8 @@ pub struct SleepAgentRunStatus {
     #[serde(default)]
     pub duration_secs: Option<u64>,
     #[serde(default)]
+    pub soft_overrun_secs: Option<u64>,
+    #[serde(default)]
     pub pending_sessions: Option<u64>,
     #[serde(default)]
     pub unconsolidated_episodes: Option<u64>,
@@ -942,6 +952,14 @@ pub struct RedactedConfigSnapshot {
     pub sleep_interval_hours: i64,
     pub sleep_idle_mins: i64,
     pub sleep_timeout_secs: i64,
+    #[serde(default)]
+    pub sleep_timeout_mode: String,
+    #[serde(default)]
+    pub sleep_pass2_timeout_secs: Option<i64>,
+    #[serde(default)]
+    pub sleep_pass2_timeout_mode: Option<String>,
+    #[serde(default)]
+    pub sleep_soft_grace_secs: i64,
     #[serde(default)]
     pub sleep_sandbox_dir: Option<String>,
     #[serde(default)]
@@ -1845,6 +1863,7 @@ impl DesktopStore {
                         .and_then(|v| v.as_str())
                         .map(str::to_string),
                     duration_secs: item.get("duration_secs").and_then(|v| v.as_u64()),
+                    soft_overrun_secs: item.get("soft_overrun_secs").and_then(|v| v.as_u64()),
                     pending_sessions: item.get("pending_sessions").and_then(|v| v.as_u64()),
                     unconsolidated_episodes: item
                         .get("unconsolidated_episodes")
@@ -2461,6 +2480,20 @@ impl DesktopStore {
                             .and_then(|v| v.as_str())
                             .map(str::to_string),
                         agenda: t.get("agenda").and_then(|v| v.as_str()).map(str::to_string),
+                        timeout_secs: t.get("timeout_secs").and_then(|v| v.as_integer()),
+                        timeout_mode: t
+                            .get("timeout_mode")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| matches!(s.as_str(), "soft" | "hard")),
+                        pass2_timeout_secs: t
+                            .get("pass2_timeout_secs")
+                            .and_then(|v| v.as_integer()),
+                        pass2_timeout_mode: t
+                            .get("pass2_timeout_mode")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| matches!(s.as_str(), "soft" | "hard")),
                     })
                     .collect()
             })
@@ -2557,6 +2590,18 @@ impl DesktopStore {
             sleep_interval_hours: get_i64("sleep", "interval_hours", 12),
             sleep_idle_mins: get_i64("sleep", "idle_mins", 15),
             sleep_timeout_secs: get_i64("sleep", "timeout_secs", 300),
+            sleep_timeout_mode: {
+                let raw = get_str("sleep", "timeout_mode", "soft");
+                match raw.trim().to_ascii_lowercase().as_str() {
+                    "hard" => "hard".to_string(),
+                    _ => "soft".to_string(),
+                }
+            },
+            sleep_pass2_timeout_secs: get_opt_i64("sleep", "pass2_timeout_secs"),
+            sleep_pass2_timeout_mode: get_opt_str("sleep", "pass2_timeout_mode")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| matches!(s.as_str(), "soft" | "hard")),
+            sleep_soft_grace_secs: get_i64("sleep", "soft_grace_secs", 300).clamp(0, 7200),
             sleep_sandbox_dir: get_opt_str("sleep", "sandbox_dir")
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
@@ -6653,7 +6698,10 @@ fn apply_validated_config_change(
                     | "ort_sha256"
             ) | ("reranker", "url" | "model")
                 | ("backup", "vault_dir")
-                | ("sleep", "sandbox_dir")
+                | (
+                    "sleep",
+                    "sandbox_dir" | "pass2_timeout_secs" | "pass2_timeout_mode"
+                )
                 | (
                     "paths",
                     "t3_userdata_dir"
@@ -6839,10 +6887,24 @@ fn apply_validated_config_change(
             }
             toml_edit::value(n)
         }
-        ("sleep", "timeout_secs") => {
+        ("sleep", "timeout_secs" | "pass2_timeout_secs") => {
             let n = json_as_i64(val, &field)?;
-            if !(30..=3600).contains(&n) {
-                anyhow::bail!("{field} must be between 30 and 3600");
+            if !(30..=86_400).contains(&n) {
+                anyhow::bail!("{field} must be between 30 and 86400");
+            }
+            toml_edit::value(n)
+        }
+        ("sleep", "timeout_mode" | "pass2_timeout_mode") => {
+            let s = json_as_str(val, &field)?.trim().to_ascii_lowercase();
+            if !matches!(s.as_str(), "soft" | "hard") {
+                anyhow::bail!("{field} must be one of soft, hard");
+            }
+            toml_edit::value(s)
+        }
+        ("sleep", "soft_grace_secs") => {
+            let n = json_as_i64(val, &field)?;
+            if !(0..=7200).contains(&n) {
+                anyhow::bail!("{field} must be between 0 and 7200");
             }
             toml_edit::value(n)
         }
@@ -7077,6 +7139,42 @@ fn apply_sleep_agents_patch(
             .filter(|s| !s.is_empty())
         {
             tbl["agenda"] = toml_edit::value(ag);
+        }
+        if let Some(ts) = sa.timeout_secs {
+            if !(30..=86_400).contains(&ts) {
+                anyhow::bail!("timeout_secs for sleep agent {aid} must be between 30 and 86400");
+            }
+            tbl["timeout_secs"] = toml_edit::value(ts);
+        }
+        if let Some(tm) = sa
+            .timeout_mode
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+        {
+            if !matches!(tm.as_str(), "soft" | "hard") {
+                anyhow::bail!("invalid timeout_mode {tm:?} for sleep agent {aid}");
+            }
+            tbl["timeout_mode"] = toml_edit::value(tm);
+        }
+        if let Some(p2s) = sa.pass2_timeout_secs {
+            if !(30..=86_400).contains(&p2s) {
+                anyhow::bail!(
+                    "pass2_timeout_secs for sleep agent {aid} must be between 30 and 86400"
+                );
+            }
+            tbl["pass2_timeout_secs"] = toml_edit::value(p2s);
+        }
+        if let Some(p2m) = sa
+            .pass2_timeout_mode
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+        {
+            if !matches!(p2m.as_str(), "soft" | "hard") {
+                anyhow::bail!("invalid pass2_timeout_mode {p2m:?} for sleep agent {aid}");
+            }
+            tbl["pass2_timeout_mode"] = toml_edit::value(p2m);
         }
         arr.push(tbl);
     }
@@ -10019,6 +10117,10 @@ old-alias = "neon"
                     dream_on_idle: true,
                     workdir: None,
                     agenda: None,
+                    timeout_secs: None,
+                    timeout_mode: None,
+                    pass2_timeout_secs: None,
+                    pass2_timeout_mode: None,
                 }]),
                 reload_daemon: false,
             })
@@ -11605,6 +11707,69 @@ harness = "claude"
             .unwrap();
         let snap3 = store.read_config_redacted().unwrap();
         assert_eq!(snap3.sleep_sandbox_dir, None);
+        assert_eq!(snap3.sleep_timeout_mode, "soft");
+        assert_eq!(snap3.sleep_soft_grace_secs, 300);
+
+        // 2b. Patch Pass 1 & Pass 2 soft/hard limits + per-agent overrides
+        let res_lim = store
+            .save_config_patch(&ConfigSaveRequest {
+                expected_sha256: snap3.config_sha256.clone(),
+                changes: vec![
+                    ConfigChange {
+                        section: "sleep".into(),
+                        key: "timeout_mode".into(),
+                        value: Some(serde_json::json!("hard")),
+                    },
+                    ConfigChange {
+                        section: "sleep".into(),
+                        key: "pass2_timeout_secs".into(),
+                        value: Some(serde_json::json!(1800)),
+                    },
+                    ConfigChange {
+                        section: "sleep".into(),
+                        key: "pass2_timeout_mode".into(),
+                        value: Some(serde_json::json!("soft")),
+                    },
+                    ConfigChange {
+                        section: "sleep".into(),
+                        key: "soft_grace_secs".into(),
+                        value: Some(serde_json::json!(0)),
+                    },
+                ],
+                sleep_agents: Some(vec![SleepAgentPreview {
+                    agent_id: "neon".into(),
+                    harness: "agy".into(),
+                    model: "gemini-4-neon".into(),
+                    profile: None,
+                    tool_policy: "autonomous".into(),
+                    allow_web: false,
+                    allow_unrestricted_tools: false,
+                    single_pass: false,
+                    dream_on_idle: true,
+                    workdir: None,
+                    agenda: None,
+                    timeout_secs: Some(600),
+                    timeout_mode: Some("soft".into()),
+                    pass2_timeout_secs: Some(2400),
+                    pass2_timeout_mode: Some("hard".into()),
+                }]),
+                reload_daemon: false,
+            })
+            .unwrap();
+        let snap4 = store.read_config_redacted().unwrap();
+        assert_eq!(snap4.sleep_timeout_mode, "hard");
+        assert_eq!(snap4.sleep_pass2_timeout_secs, Some(1800));
+        assert_eq!(snap4.sleep_pass2_timeout_mode.as_deref(), Some("soft"));
+        assert_eq!(snap4.sleep_soft_grace_secs, 0);
+        assert_eq!(snap4.sleep_agents.len(), 1);
+        assert_eq!(snap4.sleep_agents[0].timeout_secs, Some(600));
+        assert_eq!(snap4.sleep_agents[0].timeout_mode.as_deref(), Some("soft"));
+        assert_eq!(snap4.sleep_agents[0].pass2_timeout_secs, Some(2400));
+        assert_eq!(
+            snap4.sleep_agents[0].pass2_timeout_mode.as_deref(),
+            Some("hard")
+        );
+        let _ = res_lim;
 
         // 3. Sleep state parsing + allowlisted sleep_log:<name> validation
         let empty_state = store.read_sleep_state().unwrap();

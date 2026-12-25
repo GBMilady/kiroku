@@ -533,6 +533,36 @@ fn load_integrity_key(
     (None, None)
 }
 
+/// How Kiroku enforces a sleep pass time limit (`[sleep]` or per-agent override).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SleepTimeoutMode {
+    /// Target budget with live MCP wrap-up clock cues and a grace / stall-reap ceiling.
+    #[default]
+    Soft,
+    /// Strict wall-clock cutoff (`SIGTERM` -> `SIGKILL` at the limit).
+    Hard,
+}
+
+impl SleepTimeoutMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Soft => "soft",
+            Self::Hard => "hard",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> anyhow::Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "soft" => Ok(Self::Soft),
+            "hard" => Ok(Self::Hard),
+            other => Err(anyhow::anyhow!(
+                "Invalid sleep timeout_mode {other:?}; expected one of: \"soft\", \"hard\""
+            )),
+        }
+    }
+}
+
 /// Per-agent tool capability policy for unattended sleep consolidation & independent dream-time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -608,9 +638,18 @@ pub struct SleepAgentConfig {
     /// Optional user-defined sleep/dream-time agenda or focus instructions for Pass 2.
     #[serde(default)]
     pub agenda: Option<String>,
-    /// Optional per-lineage subprocess timeout override in seconds (defaults to `[sleep].timeout_secs`).
+    /// Optional per-lineage Pass 1 subprocess timeout override in seconds (defaults to `[sleep].timeout_secs`).
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// Optional per-lineage Pass 1 timeout enforcement mode override (`"soft"` | `"hard"`).
+    #[serde(default)]
+    pub timeout_mode: Option<SleepTimeoutMode>,
+    /// Optional per-lineage Pass 2 (dream-time) subprocess timeout override in seconds.
+    #[serde(default)]
+    pub pass2_timeout_secs: Option<u64>,
+    /// Optional per-lineage Pass 2 (dream-time) timeout enforcement mode override (`"soft"` | `"hard"`).
+    #[serde(default)]
+    pub pass2_timeout_mode: Option<SleepTimeoutMode>,
 }
 
 impl SleepAgentConfig {
@@ -620,6 +659,35 @@ impl SleepAgentConfig {
         self.timeout_secs
             .unwrap_or(global_timeout_secs)
             .clamp(30, 86_400)
+    }
+
+    /// Resolve this lineage's effective Pass 1 (consolidation) timeout and enforcement mode.
+    pub fn effective_pass1_limit(&self, sleep: &SleepSection) -> (u64, SleepTimeoutMode) {
+        let secs = self
+            .timeout_secs
+            .unwrap_or(sleep.timeout_secs)
+            .clamp(30, 86_400);
+        let mode = self.timeout_mode.unwrap_or(sleep.timeout_mode);
+        (secs, mode)
+    }
+
+    /// Resolve this lineage's effective Pass 2 (dream-time) timeout and enforcement mode.
+    /// Precedence:
+    /// - duration: `self.pass2_timeout_secs` -> `sleep.pass2_timeout_secs` -> `self.timeout_secs` -> `sleep.timeout_secs` (clamped `30..=86_400`)
+    /// - mode: `self.pass2_timeout_mode` -> `sleep.pass2_timeout_mode` -> `self.timeout_mode` -> `sleep.timeout_mode`
+    pub fn effective_pass2_limit(&self, sleep: &SleepSection) -> (u64, SleepTimeoutMode) {
+        let secs = self
+            .pass2_timeout_secs
+            .or(sleep.pass2_timeout_secs)
+            .or(self.timeout_secs)
+            .unwrap_or(sleep.timeout_secs)
+            .clamp(30, 86_400);
+        let mode = self
+            .pass2_timeout_mode
+            .or(sleep.pass2_timeout_mode)
+            .or(self.timeout_mode)
+            .unwrap_or(sleep.timeout_mode);
+        (secs, mode)
     }
 }
 
@@ -634,9 +702,22 @@ pub struct SleepSection {
     /// Minimum session idle minutes before a session is considered settled (default 15m).
     #[serde(default = "default_sleep_idle_mins")]
     pub idle_mins: i64,
-    /// Per-lineage subprocess timeout in seconds (default 300s).
+    /// Per-lineage Pass 1 consolidation subprocess timeout in seconds (default 300s).
     #[serde(default = "default_sleep_timeout_secs")]
     pub timeout_secs: u64,
+    /// Pass 1 timeout enforcement mode: `"soft"` (default) or `"hard"`.
+    #[serde(default)]
+    pub timeout_mode: SleepTimeoutMode,
+    /// Optional separate Pass 2 (dream-time) subprocess timeout in seconds (defaults to `timeout_secs`).
+    #[serde(default)]
+    pub pass2_timeout_secs: Option<u64>,
+    /// Optional separate Pass 2 (dream-time) timeout enforcement mode (defaults to `timeout_mode`).
+    #[serde(default)]
+    pub pass2_timeout_mode: Option<SleepTimeoutMode>,
+    /// Grace ceiling in seconds after a soft timeout before forced termination (default 300s;
+    /// `0` = no hard timer cutoff, stall-reap only).
+    #[serde(default = "default_sleep_soft_grace_secs")]
+    pub soft_grace_secs: u64,
     /// Configurable root sleep sandbox directory (supports `~`; defaults to `<data_dir>/.sleep_sandbox`).
     #[serde(default)]
     pub sandbox_dir: Option<String>,
@@ -658,6 +739,9 @@ fn default_sleep_idle_mins() -> i64 {
 fn default_sleep_timeout_secs() -> u64 {
     300
 }
+fn default_sleep_soft_grace_secs() -> u64 {
+    300
+}
 
 impl Default for SleepSection {
     fn default() -> Self {
@@ -666,6 +750,10 @@ impl Default for SleepSection {
             interval_hours: default_sleep_interval_hours(),
             idle_mins: default_sleep_idle_mins(),
             timeout_secs: default_sleep_timeout_secs(),
+            timeout_mode: SleepTimeoutMode::Soft,
+            pass2_timeout_secs: None,
+            pass2_timeout_mode: None,
+            soft_grace_secs: default_sleep_soft_grace_secs(),
             sandbox_dir: None,
             shared_workspace: false,
             agents: Vec::new(),
@@ -674,6 +762,17 @@ impl Default for SleepSection {
 }
 
 impl SleepSection {
+    /// Resolve the global effective Pass 2 (dream-time) timeout in seconds, clamped to `[30, 86_400]`.
+    pub fn effective_pass2_timeout_secs(&self) -> u64 {
+        self.pass2_timeout_secs
+            .unwrap_or(self.timeout_secs)
+            .clamp(30, 86_400)
+    }
+
+    /// Resolve the global effective Pass 2 (dream-time) timeout enforcement mode.
+    pub fn effective_pass2_timeout_mode(&self) -> SleepTimeoutMode {
+        self.pass2_timeout_mode.unwrap_or(self.timeout_mode)
+    }
     /// Sanitize an agent/lineage ID into a single safe ASCII path segment (`[a-z0-9_-]`),
     /// stripping/collapsing everything else and falling back to `"default"` if empty.
     /// Never returns `.`, `..`, or any path separator.
@@ -2025,7 +2124,9 @@ impl ChronicleConfig {
         let mut sleep = file_cfg.sleep;
         sleep.interval_hours = sleep.interval_hours.max(1);
         sleep.idle_mins = sleep.idle_mins.max(0);
-        sleep.timeout_secs = sleep.timeout_secs.max(30);
+        sleep.timeout_secs = sleep.timeout_secs.clamp(30, 86_400);
+        sleep.pass2_timeout_secs = sleep.pass2_timeout_secs.map(|v| v.clamp(30, 86_400));
+        sleep.soft_grace_secs = sleep.soft_grace_secs.min(86_400);
         if let Some(v) = env_kiroku("SLEEP_ENABLED") {
             sleep.enabled =
                 v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes");
@@ -2861,6 +2962,147 @@ mod tests {
         assert_eq!(
             SleepSection::sanitize_sandbox_segment("Opus 4.5 / Dreamer_1"),
             "opus-4-5-dreamer_1"
+        );
+    }
+
+    #[test]
+    fn test_sleep_timeout_mode_and_pass1_pass2_precedence() {
+        assert_eq!(SleepTimeoutMode::default(), SleepTimeoutMode::Soft);
+        assert_eq!(SleepTimeoutMode::Soft.as_str(), "soft");
+        assert_eq!(SleepTimeoutMode::Hard.as_str(), "hard");
+        assert_eq!(
+            SleepTimeoutMode::parse_str(" SOFT ").unwrap(),
+            SleepTimeoutMode::Soft
+        );
+        assert_eq!(
+            SleepTimeoutMode::parse_str("Hard").unwrap(),
+            SleepTimeoutMode::Hard
+        );
+        assert!(SleepTimeoutMode::parse_str("invalid").is_err());
+
+        // Defaults: Soft, 300s Pass 1, 300s Pass 2 fallback, 300s grace
+        let def = SleepSection::default();
+        assert_eq!(def.timeout_secs, 300);
+        assert_eq!(def.timeout_mode, SleepTimeoutMode::Soft);
+        assert_eq!(def.pass2_timeout_secs, None);
+        assert_eq!(def.pass2_timeout_mode, None);
+        assert_eq!(def.soft_grace_secs, 300);
+        assert_eq!(def.effective_pass2_timeout_secs(), 300);
+        assert_eq!(def.effective_pass2_timeout_mode(), SleepTimeoutMode::Soft);
+
+        // Global Pass 2 overrides
+        let sleep_global = SleepSection {
+            timeout_secs: 420,
+            timeout_mode: SleepTimeoutMode::Hard,
+            pass2_timeout_secs: Some(900),
+            pass2_timeout_mode: Some(SleepTimeoutMode::Soft),
+            soft_grace_secs: 0,
+            ..Default::default()
+        };
+        assert_eq!(sleep_global.effective_pass2_timeout_secs(), 900);
+        assert_eq!(
+            sleep_global.effective_pass2_timeout_mode(),
+            SleepTimeoutMode::Soft
+        );
+
+        // Agent with no overrides inherits global Pass 1 and global Pass 2 separately
+        let plain_agent = SleepAgentConfig {
+            agent_id: "neon".into(),
+            harness: "claude".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            plain_agent.effective_pass1_limit(&sleep_global),
+            (420, SleepTimeoutMode::Hard)
+        );
+        assert_eq!(
+            plain_agent.effective_pass2_limit(&sleep_global),
+            (900, SleepTimeoutMode::Soft)
+        );
+
+        // When sleep.pass2_* is None, agent.timeout_* flows into Pass 2 fallback
+        let sleep_no_p2 = SleepSection {
+            timeout_secs: 300,
+            timeout_mode: SleepTimeoutMode::Soft,
+            pass2_timeout_secs: None,
+            pass2_timeout_mode: None,
+            ..Default::default()
+        };
+        let p1_override_agent = SleepAgentConfig {
+            agent_id: "opus".into(),
+            harness: "claude".into(),
+            timeout_secs: Some(600),
+            timeout_mode: Some(SleepTimeoutMode::Hard),
+            ..Default::default()
+        };
+        assert_eq!(
+            p1_override_agent.effective_pass1_limit(&sleep_no_p2),
+            (600, SleepTimeoutMode::Hard)
+        );
+        assert_eq!(
+            p1_override_agent.effective_pass2_limit(&sleep_no_p2),
+            (600, SleepTimeoutMode::Hard)
+        );
+        // When sleep.pass2_* IS set, it takes precedence over agent.timeout_* for Pass 2
+        assert_eq!(
+            p1_override_agent.effective_pass2_limit(&sleep_global),
+            (900, SleepTimeoutMode::Soft)
+        );
+
+        // Explicit agent.pass2_* overrides everything and clamps to [30, 86_400]
+        let full_override_agent = SleepAgentConfig {
+            agent_id: "mythos".into(),
+            harness: "claude".into(),
+            timeout_secs: Some(10),
+            timeout_mode: Some(SleepTimeoutMode::Soft),
+            pass2_timeout_secs: Some(999_999),
+            pass2_timeout_mode: Some(SleepTimeoutMode::Hard),
+            ..Default::default()
+        };
+        assert_eq!(
+            full_override_agent.effective_pass1_limit(&sleep_global),
+            (30, SleepTimeoutMode::Soft)
+        );
+        assert_eq!(
+            full_override_agent.effective_pass2_limit(&sleep_global),
+            (86_400, SleepTimeoutMode::Hard)
+        );
+
+        // TOML roundtrip with snake_case timeout_mode / pass2_timeout_mode
+        let parsed: FileConfig = toml::from_str(
+            r#"
+[sleep]
+enabled = true
+timeout_secs = 360
+timeout_mode = "hard"
+pass2_timeout_secs = 1200
+pass2_timeout_mode = "soft"
+soft_grace_secs = 0
+
+[[sleep.agents]]
+agent_id = "neon"
+harness = "agy"
+timeout_mode = "soft"
+pass2_timeout_secs = 1800
+pass2_timeout_mode = "hard"
+"#,
+        )
+        .expect("parse sleep timeout config");
+        assert_eq!(parsed.sleep.timeout_secs, 360);
+        assert_eq!(parsed.sleep.timeout_mode, SleepTimeoutMode::Hard);
+        assert_eq!(parsed.sleep.pass2_timeout_secs, Some(1200));
+        assert_eq!(
+            parsed.sleep.pass2_timeout_mode,
+            Some(SleepTimeoutMode::Soft)
+        );
+        assert_eq!(parsed.sleep.soft_grace_secs, 0);
+        assert_eq!(
+            parsed.sleep.agents[0].effective_pass1_limit(&parsed.sleep),
+            (360, SleepTimeoutMode::Soft)
+        );
+        assert_eq!(
+            parsed.sleep.agents[0].effective_pass2_limit(&parsed.sleep),
+            (1800, SleepTimeoutMode::Hard)
         );
     }
 }

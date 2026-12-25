@@ -19,8 +19,8 @@ use tar::Archive;
 
 use crate::backup::backup_status_report;
 use crate::config::{
-    ChronicleConfig, SleepAgentConfig, SleepToolPolicy, detect_local_timezone, expand_tilde,
-    home_dir, ort_library_filename,
+    ChronicleConfig, SleepAgentConfig, SleepTimeoutMode, SleepToolPolicy, detect_local_timezone,
+    expand_tilde, home_dir, ort_library_filename,
 };
 use crate::daemon::check_daemon_alive;
 use crate::embedder::{
@@ -30,7 +30,7 @@ use crate::embedder::{
     verify_onnx_checksums,
 };
 use crate::extractor::{extract_all_harnesses, write_lineage_digests};
-use crate::storage::ChronicleStore;
+use crate::storage::{ChronicleStore, format_sleep_time_budget_note};
 
 const ORT_VERSION: &str = "1.20.1";
 
@@ -1189,6 +1189,10 @@ enabled = false
 interval_hours = 12
 idle_mins = 15
 timeout_secs = 300
+# timeout_mode = "soft"        # "soft" (default: live MCP wrap-up clock + grace) | "hard" (strict wall-clock cutoff)
+# pass2_timeout_secs = 600     # optional separate Pass 2 (dream-time) limit in seconds (defaults to timeout_secs)
+# pass2_timeout_mode = "soft"  # optional separate Pass 2 enforcement mode ("soft" | "hard"; defaults to timeout_mode)
+# soft_grace_secs = 300        # grace ceiling after a soft limit (0 = no hard timer cutoff, 5m output-stall reaper only)
 # sandbox_dir = ""             # optional root sleep sandbox directory (supports `~`; defaults to <data_dir>/.sleep_sandbox)
 # shared_workspace = false     # experimental: agents without explicit `workdir` sequentially share <sandbox_root>/shared for Pass 2
 # Opt in per lineage so you control which models run unattended.
@@ -1204,6 +1208,10 @@ timeout_secs = 300
 # dream_on_idle = false        # optional for read_only/autonomous: run Pass 2 dream-time even on idle cycles
 # workdir = "~/Projects/lab"   # optional working directory for Pass 2 (Pass 1 always runs in .sleep_sandbox)
 # agenda = ""                  # optional sleep/dream-time focus instructions for Pass 2
+# timeout_secs = 300           # optional per-agent Pass 1 limit override
+# timeout_mode = "soft"        # optional per-agent Pass 1 mode override ("soft" | "hard")
+# pass2_timeout_secs = 600     # optional per-agent Pass 2 limit override
+# pass2_timeout_mode = "soft"  # optional per-agent Pass 2 mode override ("soft" | "hard")
 # allow_unrestricted_tools = false
 
 [backup]
@@ -7124,6 +7132,16 @@ pub fn build_grok_sleep_config_toml(
     data_dir: Option<&str>,
     agent_id: &str,
 ) -> String {
+    build_grok_sleep_config_toml_with_envs(command, args, data_dir, agent_id, &[])
+}
+
+fn build_grok_sleep_config_toml_with_envs(
+    command: &str,
+    args: &[&str],
+    data_dir: Option<&str>,
+    agent_id: &str,
+    extra_envs: &[(&str, &str)],
+) -> String {
     let mut root = toml::map::Map::new();
 
     let mut compat = toml::map::Map::new();
@@ -7154,6 +7172,9 @@ pub fn build_grok_sleep_config_toml(
         "KIROKU_BRIEF_BUDGET".into(),
         toml::Value::String("16384".into()),
     );
+    for (k, v) in extra_envs {
+        kiroku_env.insert((*k).into(), toml::Value::String((*v).into()));
+    }
 
     let mut kiroku_srv = toml::map::Map::new();
     kiroku_srv.insert("command".into(), toml::Value::String(command.into()));
@@ -7183,6 +7204,16 @@ pub fn build_opencode_sleep_config_json(
     data_dir: Option<&str>,
     agent_id: &str,
 ) -> Value {
+    build_opencode_sleep_config_json_with_envs(existing_raw, command, data_dir, agent_id, &[])
+}
+
+fn build_opencode_sleep_config_json_with_envs(
+    existing_raw: Option<&str>,
+    command: &[&str],
+    data_dir: Option<&str>,
+    agent_id: &str,
+    extra_envs: &[(&str, &str)],
+) -> Value {
     let mut out = serde_json::Map::new();
     out.insert("$schema".into(), json!("https://opencode.ai/config.json"));
 
@@ -7203,6 +7234,9 @@ pub fn build_opencode_sleep_config_json(
     }
     env_map.insert("KIROKU_AGENT_ID".into(), json!(agent_id));
     env_map.insert("KIROKU_BRIEF_BUDGET".into(), json!("16384"));
+    for (k, v) in extra_envs {
+        env_map.insert((*k).into(), json!(v));
+    }
 
     out.insert(
         "mcp".into(),
@@ -7389,7 +7423,7 @@ pub fn prepare_grok_sleep_sandbox(
     data_dir: &str,
     agent_id: &str,
 ) -> Result<HermeticSleepSandbox> {
-    prepare_grok_sleep_sandbox_in(real_home, kiroku_bin, data_dir, agent_id, None)
+    prepare_grok_sleep_sandbox_in(real_home, kiroku_bin, data_dir, agent_id, None, &[])
 }
 
 fn prepare_grok_sleep_sandbox_in(
@@ -7398,6 +7432,7 @@ fn prepare_grok_sleep_sandbox_in(
     data_dir: &str,
     agent_id: &str,
     sandbox_parent: Option<&Path>,
+    extra_mcp_envs: &[(&str, &str)],
 ) -> Result<HermeticSleepSandbox> {
     let td = match sandbox_parent {
         Some(parent) => create_sleep_sandbox_tempdir_in(Some(parent), "kiroku-grok-sleep-", true)?,
@@ -7421,7 +7456,13 @@ fn prepare_grok_sleep_sandbox_in(
     );
 
     let config_path = grok_home.join("config.toml");
-    let toml_body = build_grok_sleep_config_toml(kiroku_bin, &["mcp"], Some(data_dir), agent_id);
+    let toml_body = build_grok_sleep_config_toml_with_envs(
+        kiroku_bin,
+        &["mcp"],
+        Some(data_dir),
+        agent_id,
+        extra_mcp_envs,
+    );
     fs::write(&config_path, toml_body)?;
     #[cfg(unix)]
     let _ = fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600));
@@ -7470,7 +7511,7 @@ pub fn prepare_opencode_sleep_sandbox(
     data_dir: &str,
     agent_id: &str,
 ) -> Result<HermeticSleepSandbox> {
-    prepare_opencode_sleep_sandbox_in(real_home, kiroku_bin, data_dir, agent_id, None)
+    prepare_opencode_sleep_sandbox_in(real_home, kiroku_bin, data_dir, agent_id, None, &[])
 }
 
 fn prepare_opencode_sleep_sandbox_in(
@@ -7479,6 +7520,7 @@ fn prepare_opencode_sleep_sandbox_in(
     data_dir: &str,
     agent_id: &str,
     sandbox_parent: Option<&Path>,
+    extra_mcp_envs: &[(&str, &str)],
 ) -> Result<HermeticSleepSandbox> {
     let td = match sandbox_parent {
         Some(parent) => {
@@ -7517,11 +7559,12 @@ fn prepare_opencode_sleep_sandbox_in(
         .or_else(|_| fs::read_to_string(user_cfg_dir.join("opencode.json")))
         .ok();
 
-    let cfg_json = build_opencode_sleep_config_json(
+    let cfg_json = build_opencode_sleep_config_json_with_envs(
         existing_raw.as_deref(),
         &[kiroku_bin, "mcp"],
         Some(data_dir),
         agent_id,
+        extra_mcp_envs,
     );
     let config_path = oc_config_dir.join("opencode.jsonc");
     fs::write(&config_path, serde_json::to_string_pretty(&cfg_json)?)?;
@@ -7590,12 +7633,25 @@ pub fn build_pi_sleep_mcp_json(
     data_dir: Option<&str>,
     agent_id: &str,
 ) -> Value {
+    build_pi_sleep_mcp_json_with_envs(command, args, data_dir, agent_id, &[])
+}
+
+fn build_pi_sleep_mcp_json_with_envs(
+    command: &str,
+    args: &[&str],
+    data_dir: Option<&str>,
+    agent_id: &str,
+    extra_envs: &[(&str, &str)],
+) -> Value {
     let mut env_map = serde_json::Map::new();
     if let Some(dd) = data_dir {
         env_map.insert("KIROKU_DATA_DIR".into(), json!(dd));
     }
     env_map.insert("KIROKU_AGENT_ID".into(), json!(agent_id));
     env_map.insert("KIROKU_BRIEF_BUDGET".into(), json!("16384"));
+    for (k, v) in extra_envs {
+        env_map.insert((*k).into(), json!(v));
+    }
     json!({
         "mcpServers": {
             "kiroku": {
@@ -7618,7 +7674,7 @@ pub fn prepare_pi_sleep_sandbox(
     data_dir: &str,
     agent_id: &str,
 ) -> Result<HermeticSleepSandbox> {
-    prepare_pi_sleep_sandbox_in(real_home, kiroku_bin, data_dir, agent_id, None)
+    prepare_pi_sleep_sandbox_in(real_home, kiroku_bin, data_dir, agent_id, None, &[])
 }
 
 fn prepare_pi_sleep_sandbox_in(
@@ -7627,6 +7683,7 @@ fn prepare_pi_sleep_sandbox_in(
     data_dir: &str,
     agent_id: &str,
     sandbox_parent: Option<&Path>,
+    extra_mcp_envs: &[(&str, &str)],
 ) -> Result<HermeticSleepSandbox> {
     let td = match sandbox_parent {
         Some(parent) => create_sleep_sandbox_tempdir_in(Some(parent), "kiroku-pi-sleep-", false)?,
@@ -7650,7 +7707,13 @@ fn prepare_pi_sleep_sandbox_in(
     }
 
     let config_path = pi_agent.join("mcp.json");
-    let mcp_json = build_pi_sleep_mcp_json(kiroku_bin, &["mcp"], Some(data_dir), agent_id);
+    let mcp_json = build_pi_sleep_mcp_json_with_envs(
+        kiroku_bin,
+        &["mcp"],
+        Some(data_dir),
+        agent_id,
+        extra_mcp_envs,
+    );
     fs::write(&config_path, serde_json::to_string_pretty(&mcp_json)?)?;
     #[cfg(unix)]
     let _ = fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600));
@@ -7694,6 +7757,16 @@ pub fn build_agy_sleep_agent_md(
     data_dir: Option<&str>,
     agent_id: &str,
 ) -> String {
+    build_agy_sleep_agent_md_with_envs(command, args, data_dir, agent_id, &[])
+}
+
+fn build_agy_sleep_agent_md_with_envs(
+    command: &str,
+    args: &[&str],
+    data_dir: Option<&str>,
+    agent_id: &str,
+    extra_envs: &[(&str, &str)],
+) -> String {
     let q = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string());
     let args_yaml = format!(
         "[{}]",
@@ -7705,6 +7778,9 @@ pub fn build_agy_sleep_agent_md(
     }
     env_lines.push_str(&format!("      KIROKU_AGENT_ID: {}\n", q(agent_id)));
     env_lines.push_str("      KIROKU_BRIEF_BUDGET: \"8192\"\n");
+    for (k, v) in extra_envs {
+        env_lines.push_str(&format!("      {k}: {}\n", q(v)));
+    }
 
     format!(
         "---\n\
@@ -7749,7 +7825,7 @@ pub fn prepare_agy_sleep_sandbox(
     data_dir: &str,
     agent_id: &str,
 ) -> Result<HermeticSleepSandbox> {
-    prepare_agy_sleep_sandbox_in(kiroku_bin, data_dir, agent_id, None)
+    prepare_agy_sleep_sandbox_in(kiroku_bin, data_dir, agent_id, None, &[])
 }
 
 fn prepare_agy_sleep_sandbox_in(
@@ -7757,6 +7833,7 @@ fn prepare_agy_sleep_sandbox_in(
     data_dir: &str,
     agent_id: &str,
     sandbox_parent: Option<&Path>,
+    extra_mcp_envs: &[(&str, &str)],
 ) -> Result<HermeticSleepSandbox> {
     let td = match sandbox_parent {
         Some(parent) => create_sleep_sandbox_tempdir_in(Some(parent), "kiroku-agy-sleep-", false)?,
@@ -7774,7 +7851,13 @@ fn prepare_agy_sleep_sandbox_in(
     }
 
     let config_path = agent_dir.join("agent.md");
-    let body = build_agy_sleep_agent_md(kiroku_bin, &["mcp"], Some(data_dir), agent_id);
+    let body = build_agy_sleep_agent_md_with_envs(
+        kiroku_bin,
+        &["mcp"],
+        Some(data_dir),
+        agent_id,
+        extra_mcp_envs,
+    );
     fs::write(&config_path, body)?;
     #[cfg(unix)]
     let _ = fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600));
@@ -7789,6 +7872,7 @@ fn prepare_agy_sleep_sandbox_in(
     })
 }
 
+#[allow(dead_code)]
 fn prepare_hermetic_sleep_sandbox_in(
     harness: &str,
     policy: SleepToolPolicy,
@@ -7796,6 +7880,26 @@ fn prepare_hermetic_sleep_sandbox_in(
     data_dir: &str,
     agent_id: &str,
     sandbox_parent: &Path,
+) -> Result<Option<HermeticSleepSandbox>> {
+    prepare_hermetic_sleep_sandbox_with_envs(
+        harness,
+        policy,
+        kiroku_bin,
+        data_dir,
+        agent_id,
+        sandbox_parent,
+        &[],
+    )
+}
+
+fn prepare_hermetic_sleep_sandbox_with_envs(
+    harness: &str,
+    policy: SleepToolPolicy,
+    kiroku_bin: &str,
+    data_dir: &str,
+    agent_id: &str,
+    sandbox_parent: &Path,
+    extra_mcp_envs: &[(&str, &str)],
 ) -> Result<Option<HermeticSleepSandbox>> {
     if policy != SleepToolPolicy::KirokuOnly {
         return Ok(None);
@@ -7808,6 +7912,7 @@ fn prepare_hermetic_sleep_sandbox_in(
             data_dir,
             agent_id,
             Some(sandbox_parent),
+            extra_mcp_envs,
         )?)),
         "opencode" => Ok(Some(prepare_opencode_sleep_sandbox_in(
             &real_home,
@@ -7815,6 +7920,7 @@ fn prepare_hermetic_sleep_sandbox_in(
             data_dir,
             agent_id,
             Some(sandbox_parent),
+            extra_mcp_envs,
         )?)),
         "pi" => Ok(Some(prepare_pi_sleep_sandbox_in(
             &real_home,
@@ -7822,12 +7928,14 @@ fn prepare_hermetic_sleep_sandbox_in(
             data_dir,
             agent_id,
             Some(sandbox_parent),
+            extra_mcp_envs,
         )?)),
         "agy" | "antigravity" => Ok(Some(prepare_agy_sleep_sandbox_in(
             kiroku_bin,
             data_dir,
             agent_id,
             Some(sandbox_parent),
+            extra_mcp_envs,
         )?)),
         _ => Ok(None),
     }
@@ -7839,12 +7947,25 @@ fn build_claude_sleep_mcp_config(
     data_dir: Option<&str>,
     agent_id: &str,
 ) -> String {
+    build_claude_sleep_mcp_config_with_envs(command, args, data_dir, agent_id, &[])
+}
+
+fn build_claude_sleep_mcp_config_with_envs(
+    command: &str,
+    args: &[&str],
+    data_dir: Option<&str>,
+    agent_id: &str,
+    extra_envs: &[(&str, &str)],
+) -> String {
     let mut env_map = serde_json::Map::new();
     if let Some(dd) = data_dir {
         env_map.insert("KIROKU_DATA_DIR".into(), json!(dd));
     }
     env_map.insert("KIROKU_AGENT_ID".into(), json!(agent_id));
     env_map.insert("KIROKU_BRIEF_BUDGET".into(), json!("16384"));
+    for (k, v) in extra_envs {
+        env_map.insert((*k).into(), json!(v));
+    }
     json!({
         "mcpServers": {
             "kiroku": {
@@ -8539,11 +8660,47 @@ pub fn acquire_workspace_lock(
     }
 }
 
-fn write_last_dreamer_atomic(workdir: &Path, agent_id: &str, started_at: &str, policy: &str) {
+fn read_last_dreamer(workdir: &Path) -> Option<(String, String)> {
+    let raw = fs::read_to_string(workdir.join(".last_dreamer")).ok()?;
+    let mut agent_id: Option<String> = None;
+    let mut started_at: Option<String> = None;
+    for line in raw.lines() {
+        if let Some(val) = line.strip_prefix("agent_id=") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                agent_id = Some(trimmed.to_string());
+            }
+        } else if let Some(val) = line.strip_prefix("started_at=") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                started_at = Some(trimmed.to_string());
+            }
+        }
+    }
+    Some((agent_id?, started_at.unwrap_or_default()))
+}
+
+fn write_last_dreamer_atomic(
+    workdir: &Path,
+    agent_id: &str,
+    started_at: &str,
+    policy: &str,
+    previous: Option<(&str, &str)>,
+) {
     let _ = fs::create_dir_all(workdir);
     let target = workdir.join(".last_dreamer");
     let tmp = workdir.join(format!(".last_dreamer.tmp.{}", std::process::id()));
-    let body = format!("agent_id={agent_id}\nstarted_at={started_at}\npolicy={policy}\n");
+    let mut body = format!("agent_id={agent_id}\nstarted_at={started_at}\npolicy={policy}\n");
+    if let Some((prev_agent, prev_started)) = previous {
+        let pa = prev_agent.trim();
+        if !pa.is_empty() {
+            body.push_str(&format!("previous_agent={pa}\n"));
+            let ps = prev_started.trim();
+            if !ps.is_empty() {
+                body.push_str(&format!("previous_started_at={ps}\n"));
+            }
+        }
+    }
     if fs::write(&tmp, body).is_ok() {
         #[cfg(unix)]
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
@@ -8648,7 +8805,78 @@ fn inspect_sleep_log_failure(log_path: &Path, base_status: &str) -> (String, Opt
     (classified, excerpt)
 }
 
-#[allow(clippy::too_many_arguments)]
+fn build_sleep_clock_envs(
+    limit_secs: u64,
+    mode: SleepTimeoutMode,
+    phase: &str,
+) -> Vec<(String, String)> {
+    if mode != SleepTimeoutMode::Soft {
+        return Vec::new();
+    }
+    let now_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let deadline_epoch = now_epoch.saturating_add(limit_secs);
+    vec![
+        (
+            "KIROKU_SLEEP_SOFT_DEADLINE_EPOCH".to_string(),
+            deadline_epoch.to_string(),
+        ),
+        (
+            "KIROKU_SLEEP_SOFT_BUDGET_SECS".to_string(),
+            limit_secs.to_string(),
+        ),
+        ("KIROKU_SLEEP_PHASE".to_string(), phase.to_string()),
+    ]
+}
+
+fn harness_command_timeout_secs(
+    limit_secs: u64,
+    mode: SleepTimeoutMode,
+    soft_grace_secs: u64,
+) -> u64 {
+    match mode {
+        SleepTimeoutMode::Hard => limit_secs,
+        SleepTimeoutMode::Soft => {
+            if soft_grace_secs == 0 {
+                86_400
+            } else {
+                limit_secs.saturating_add(soft_grace_secs).min(86_400)
+            }
+        }
+    }
+}
+
+fn terminate_child_gracefully(child: &mut std::process::Child, term_grace: Duration) {
+    #[cfg(unix)]
+    unsafe {
+        let pgid = -(child.id() as libc::pid_t);
+        libc::kill(pgid, libc::SIGTERM);
+    }
+    #[cfg(not(unix))]
+    let _ = child.kill();
+
+    let term_deadline = std::time::Instant::now() + term_grace;
+    loop {
+        if let Ok(Some(_)) = child.try_wait() {
+            return;
+        }
+        if std::time::Instant::now() >= term_deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    #[cfg(unix)]
+    unsafe {
+        let pgid = -(child.id() as libc::pid_t);
+        libc::kill(pgid, libc::SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[allow(clippy::too_many_arguments, dead_code)]
 fn spawn_with_timeout(
     program: &str,
     args: &[String],
@@ -8659,6 +8887,34 @@ fn spawn_with_timeout(
     log_path: &Path,
     timeout_secs: u64,
 ) -> Result<(String, Option<i32>)> {
+    let (status, code, _overrun) = spawn_with_limit(
+        program,
+        args,
+        envs,
+        env_removes,
+        work_dir,
+        private_sandbox,
+        log_path,
+        timeout_secs.max(30),
+        SleepTimeoutMode::Hard,
+        0,
+    )?;
+    Ok((status, code))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_with_limit(
+    program: &str,
+    args: &[String],
+    envs: &[(&str, &str)],
+    env_removes: &[String],
+    work_dir: &Path,
+    private_sandbox: bool,
+    log_path: &Path,
+    limit_secs: u64,
+    mode: SleepTimeoutMode,
+    soft_grace_secs: u64,
+) -> Result<(String, Option<i32>, Option<u64>)> {
     if let Some(p) = log_path.parent() {
         fs::create_dir_all(p)?;
     }
@@ -8712,7 +8968,13 @@ fn spawn_with_timeout(
     let mut child = cmd
         .spawn()
         .with_context(|| format!("Failed to spawn harness CLI `{program}`"))?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs.max(30));
+    let start = std::time::Instant::now();
+    let soft_deadline = start + Duration::from_secs(limit_secs.max(1));
+    let emergency_cap = start + Duration::from_secs(86_400);
+    const STALL_REAP_WINDOW: Duration = Duration::from_secs(300);
+    const TERM_GRACE: Duration = Duration::from_secs(5);
+    let mut stall_anchor: Option<(u64, Option<std::time::SystemTime>, std::time::Instant)> = None;
+
     loop {
         if let Some(status) = child.try_wait()? {
             let code = status.code();
@@ -8721,19 +8983,66 @@ fn spawn_with_timeout(
             } else {
                 "nonzero_exit"
             };
-            return Ok((label.to_string(), code));
+            let now = std::time::Instant::now();
+            let overrun = (mode == SleepTimeoutMode::Soft && now >= soft_deadline).then(|| {
+                now.saturating_duration_since(soft_deadline)
+                    .as_secs()
+                    .max(1)
+            });
+            return Ok((label.to_string(), code, overrun));
         }
-        if std::time::Instant::now() >= deadline {
-            #[cfg(unix)]
-            unsafe {
-                let pgid = -(child.id() as libc::pid_t);
-                libc::kill(pgid, libc::SIGKILL);
+
+        let now = std::time::Instant::now();
+        match mode {
+            SleepTimeoutMode::Hard => {
+                if now >= soft_deadline {
+                    terminate_child_gracefully(&mut child, TERM_GRACE);
+                    return Ok(("timeout".to_string(), None, None));
+                }
             }
-            let _ = child.kill();
-            let _ = child.wait();
-            return Ok(("timeout".to_string(), None));
+            SleepTimeoutMode::Soft => {
+                if soft_grace_secs > 0 {
+                    let hard_ceiling = soft_deadline + Duration::from_secs(soft_grace_secs);
+                    if now >= hard_ceiling {
+                        let overrun = Some(
+                            now.saturating_duration_since(soft_deadline)
+                                .as_secs()
+                                .max(1),
+                        );
+                        terminate_child_gracefully(&mut child, TERM_GRACE);
+                        return Ok(("timeout".to_string(), None, overrun));
+                    }
+                } else if now >= soft_deadline {
+                    let (len, mtime) = fs::metadata(log_path)
+                        .map(|m| (m.len(), m.modified().ok()))
+                        .unwrap_or((0, None));
+                    let stalled = match stall_anchor {
+                        None => {
+                            stall_anchor = Some((len, mtime, now));
+                            false
+                        }
+                        Some((prev_len, prev_mtime, since)) => {
+                            if len != prev_len || mtime != prev_mtime {
+                                stall_anchor = Some((len, mtime, now));
+                                false
+                            } else {
+                                now.saturating_duration_since(since) >= STALL_REAP_WINDOW
+                            }
+                        }
+                    };
+                    if stalled || now >= emergency_cap {
+                        let overrun = Some(
+                            now.saturating_duration_since(soft_deadline)
+                                .as_secs()
+                                .max(1),
+                        );
+                        terminate_child_gracefully(&mut child, TERM_GRACE);
+                        return Ok(("stalled_timeout".to_string(), None, overrun));
+                    }
+                }
+            }
         }
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(200));
     }
 }
 
@@ -8956,8 +9265,6 @@ pub fn run_sleep_consolidation(
         let hermes_activity_wd = (!activity_is_sandbox).then_some(activity_workdir.as_path());
 
         let bin = current_bin_path();
-        let claude_mcp_cfg =
-            build_claude_sleep_mcp_config(&bin, &["mcp"], Some(&data_dir_str), &ag);
         let can_scope_pass1 = sleep_harness_is_mechanically_scoped(&entry.harness);
         let use_two_pass =
             has_activity_policy && consolidation_due && can_scope_pass1 && !entry.single_pass;
@@ -8970,7 +9277,13 @@ pub fn run_sleep_consolidation(
             "single_pass"
         };
 
-        let agent_timeout = entry.effective_timeout_secs(config.sleep.timeout_secs);
+        let (p1_timeout_secs, p1_timeout_mode) = entry.effective_pass1_limit(&config.sleep);
+        let (p2_timeout_secs, p2_timeout_mode) = entry.effective_pass2_limit(&config.sleep);
+        let soft_grace_secs = config.sleep.soft_grace_secs;
+        let p1_cmd_timeout =
+            harness_command_timeout_secs(p1_timeout_secs, p1_timeout_mode, soft_grace_secs);
+        let p2_cmd_timeout =
+            harness_command_timeout_secs(p2_timeout_secs, p2_timeout_mode, soft_grace_secs);
         let envs = [
             ("KIROKU_DATA_DIR", data_dir_str.as_str()),
             ("KIROKU_AGENT_ID", ag.as_str()),
@@ -8978,26 +9291,40 @@ pub fn run_sleep_consolidation(
         let mut pass_ok = false;
 
         if use_two_pass {
-            let p1_prompt = ChronicleStore::render_reflection_prompt(&pend);
-            let p2_prompt = ChronicleStore::render_sleep_activity_prompt_with_shared(
+            let mut p1_prompt = ChronicleStore::render_reflection_prompt(&pend);
+            p1_prompt.push_str(&format_sleep_time_budget_note(
+                "Pass 1 — Memory Consolidation",
+                p1_timeout_secs,
+                p1_timeout_mode,
+                soft_grace_secs,
+            ));
+            let p1_clock_envs = if dry_run {
+                Vec::new()
+            } else {
+                build_sleep_clock_envs(p1_timeout_secs, p1_timeout_mode, "pass1_consolidation")
+            };
+            let p1_clock_refs: Vec<(&str, &str)> = p1_clock_envs
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let p1_claude_mcp_cfg = build_claude_sleep_mcp_config_with_envs(
+                &bin,
+                &["mcp"],
+                Some(&data_dir_str),
                 &ag,
-                policy,
-                entry.allow_web,
-                &activity_workdir,
-                entry.agenda.as_deref(),
-                true,
-                is_shared_workspace,
+                &p1_clock_refs,
             );
             let p1_hermetic = if dry_run {
                 None
             } else {
-                match prepare_hermetic_sleep_sandbox_in(
+                match prepare_hermetic_sleep_sandbox_with_envs(
                     &entry.harness,
                     SleepToolPolicy::KirokuOnly,
                     &bin,
                     &data_dir_str,
                     &ag,
                     &agent_sandbox_dir,
+                    &p1_clock_refs,
                 ) {
                     Ok(sb) => sb,
                     Err(e) => {
@@ -9008,6 +9335,10 @@ pub fn run_sleep_consolidation(
                                 "model": entry.model,
                                 "tool_policy": policy.as_str(),
                                 "execution_mode": execution_mode,
+                                "timeout_secs": p1_timeout_secs,
+                                "timeout_mode": p1_timeout_mode.as_str(),
+                                "pass2_timeout_secs": p2_timeout_secs,
+                                "pass2_timeout_mode": p2_timeout_mode.as_str(),
                                 "status": "sandbox_error",
                                 "error": e.to_string(),
                             }),
@@ -9029,8 +9360,8 @@ pub fn run_sleep_consolidation(
                 &entry.harness,
                 entry.model.as_deref(),
                 entry.profile.as_deref(),
-                agent_timeout,
-                Some(&claude_mcp_cfg),
+                p1_cmd_timeout,
+                Some(&p1_claude_mcp_cfg),
                 p1_grok_sock_owned.as_deref(),
                 SleepToolPolicy::KirokuOnly,
                 false,
@@ -9051,34 +9382,57 @@ pub fn run_sleep_consolidation(
                     continue;
                 }
             };
-            let (p2_prog, p2_args) = match build_harness_sleep_command(
-                &entry.harness,
-                entry.model.as_deref(),
-                entry.profile.as_deref(),
-                agent_timeout,
-                Some(&claude_mcp_cfg),
-                None,
-                policy,
-                entry.allow_web,
-                hermes_activity_wd,
-                &p2_prompt,
-            ) {
-                Ok(v) => v,
-                Err(e) => {
-                    results.push(stamp_result(
-                        json!({
-                            "agent_id": ag,
-                            "harness": entry.harness,
-                            "status": "invalid_harness",
-                            "error": e.to_string(),
-                        }),
-                        is_shared_workspace,
-                    ));
-                    continue;
-                }
-            };
 
             if dry_run {
+                let dry_prev_dreamer = is_shared_workspace
+                    .then(|| read_last_dreamer(&activity_workdir))
+                    .flatten();
+                let mut p2_prompt = ChronicleStore::render_sleep_activity_prompt_with_options(
+                    &ag,
+                    policy,
+                    entry.allow_web,
+                    &activity_workdir,
+                    entry.agenda.as_deref(),
+                    true,
+                    is_shared_workspace,
+                    dry_prev_dreamer
+                        .as_ref()
+                        .map(|(a, t)| (a.as_str(), t.as_str())),
+                );
+                p2_prompt.push_str(&format_sleep_time_budget_note(
+                    "Pass 2 — Dream-Time",
+                    p2_timeout_secs,
+                    p2_timeout_mode,
+                    soft_grace_secs,
+                ));
+                let p2_claude_mcp_cfg =
+                    build_claude_sleep_mcp_config(&bin, &["mcp"], Some(&data_dir_str), &ag);
+                let (_p2_prog, p2_args) = match build_harness_sleep_command(
+                    &entry.harness,
+                    entry.model.as_deref(),
+                    entry.profile.as_deref(),
+                    p2_cmd_timeout,
+                    Some(&p2_claude_mcp_cfg),
+                    None,
+                    policy,
+                    entry.allow_web,
+                    hermes_activity_wd,
+                    &p2_prompt,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        results.push(stamp_result(
+                            json!({
+                                "agent_id": ag,
+                                "harness": entry.harness,
+                                "status": "invalid_harness",
+                                "error": e.to_string(),
+                            }),
+                            is_shared_workspace,
+                        ));
+                        continue;
+                    }
+                };
                 let mut row = json!({
                     "agent_id": ag,
                     "harness": entry.harness,
@@ -9087,7 +9441,10 @@ pub fn run_sleep_consolidation(
                     "execution_mode": execution_mode,
                     "allow_web": entry.allow_web,
                     "dream_on_idle": entry.dream_on_idle,
-                    "timeout_secs": agent_timeout,
+                    "timeout_secs": p1_timeout_secs,
+                    "timeout_mode": p1_timeout_mode.as_str(),
+                    "pass2_timeout_secs": p2_timeout_secs,
+                    "pass2_timeout_mode": p2_timeout_mode.as_str(),
                     "workdir": activity_workdir.to_string_lossy(),
                     "status": "would_run",
                     "program": p1_prog,
@@ -9122,6 +9479,7 @@ pub fn run_sleep_consolidation(
                 logs_dir.join(format!("sleep-{ag}-p2-{stamp}.log"))
             };
             let mut p1_envs: Vec<(&str, &str)> = envs.to_vec();
+            p1_envs.extend_from_slice(&p1_clock_refs);
             if let Some(ref sb) = p1_hermetic {
                 for (k, v) in &sb.env_overrides {
                     p1_envs.push((k.as_str(), v.as_str()));
@@ -9135,7 +9493,7 @@ pub fn run_sleep_consolidation(
                 .as_ref()
                 .map(|sb| sb.work_dir.as_path())
                 .unwrap_or(agent_sandbox_dir.as_path());
-            let p1_outcome = spawn_with_timeout(
+            let p1_outcome = spawn_with_limit(
                 &p1_prog,
                 &p1_args,
                 &p1_envs,
@@ -9143,13 +9501,28 @@ pub fn run_sleep_consolidation(
                 p1_work_dir,
                 true,
                 &p1_log,
-                agent_timeout,
+                p1_timeout_secs,
+                p1_timeout_mode,
+                soft_grace_secs,
             );
             drop(p1_hermetic);
             match p1_outcome {
-                Ok((p1_raw_status, p1_code)) => {
+                Ok((p1_raw_status, p1_code, p1_overrun)) => {
                     let (p1_status, p1_excerpt) =
                         inspect_sleep_log_failure(&p1_log, &p1_raw_status);
+                    let mut p1_obj = json!({
+                        "status": p1_status,
+                        "exit_code": p1_code,
+                        "log_file": p1_log.to_string_lossy(),
+                        "timeout_secs": p1_timeout_secs,
+                        "timeout_mode": p1_timeout_mode.as_str(),
+                    });
+                    if let Some(ov) = p1_overrun.filter(|&v| v > 0) {
+                        p1_obj["soft_overrun_secs"] = json!(ov);
+                    }
+                    if let Some(ref ex) = p1_excerpt {
+                        p1_obj["error_excerpt"] = json!(ex);
+                    }
                     if p1_status == "ok" {
                         pass_ok = true;
                         let ws_lock = if is_shared_workspace {
@@ -9157,46 +9530,36 @@ pub fn run_sleep_consolidation(
                                 &activity_workdir,
                                 std::time::Duration::from_secs(60),
                             ) {
-                                Ok(Some(guard)) => {
-                                    let p2_started =
-                                        chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-                                    write_last_dreamer_atomic(
-                                        &activity_workdir,
-                                        &ag,
-                                        &p2_started,
-                                        policy.as_str(),
-                                    );
-                                    Some(guard)
-                                }
+                                Ok(Some(guard)) => Some(guard),
                                 Ok(None) => {
-                                    results.push(stamp_result(
-                                        json!({
-                                            "agent_id": ag,
-                                            "harness": entry.harness,
-                                            "model": entry.model,
-                                            "tool_policy": policy.as_str(),
-                                            "execution_mode": execution_mode,
-                                            "timeout_secs": agent_timeout,
-                                            "workdir": activity_workdir.to_string_lossy(),
+                                    let mut row = json!({
+                                        "agent_id": ag,
+                                        "harness": entry.harness,
+                                        "model": entry.model,
+                                        "tool_policy": policy.as_str(),
+                                        "execution_mode": execution_mode,
+                                        "timeout_secs": p1_timeout_secs,
+                                        "timeout_mode": p1_timeout_mode.as_str(),
+                                        "pass2_timeout_secs": p2_timeout_secs,
+                                        "pass2_timeout_mode": p2_timeout_mode.as_str(),
+                                        "workdir": activity_workdir.to_string_lossy(),
+                                        "status": "workspace_busy",
+                                        "error": format!(
+                                            "Shared dream workspace {} remained locked by another lineage after 60s.",
+                                            activity_workdir.display()
+                                        ),
+                                        "pending_sessions": sess_cnt,
+                                        "unconsolidated_episodes": ep_cnt,
+                                        "log_file": p1_log.to_string_lossy(),
+                                        "pass1": p1_obj,
+                                        "pass2": {
                                             "status": "workspace_busy",
-                                            "error": format!(
-                                                "Shared dream workspace {} remained locked by another lineage after 60s.",
-                                                activity_workdir.display()
-                                            ),
-                                            "pending_sessions": sess_cnt,
-                                            "unconsolidated_episodes": ep_cnt,
-                                            "log_file": p1_log.to_string_lossy(),
-                                            "pass1": {
-                                                "status": p1_status,
-                                                "exit_code": p1_code,
-                                                "log_file": p1_log.to_string_lossy(),
-                                            },
-                                            "pass2": {
-                                                "status": "workspace_busy",
-                                            },
-                                        }),
-                                        is_shared_workspace,
-                                    ));
+                                        },
+                                    });
+                                    if let Some(ov) = p1_overrun.filter(|&v| v > 0) {
+                                        row["soft_overrun_secs"] = json!(ov);
+                                    }
+                                    results.push(stamp_result(row, is_shared_workspace));
                                     let progress = json!({
                                         "status": "running",
                                         "pid": std::process::id(),
@@ -9209,34 +9572,34 @@ pub fn run_sleep_consolidation(
                                     continue;
                                 }
                                 Err(e) => {
-                                    results.push(stamp_result(
-                                        json!({
-                                            "agent_id": ag,
-                                            "harness": entry.harness,
-                                            "model": entry.model,
-                                            "tool_policy": policy.as_str(),
-                                            "execution_mode": execution_mode,
-                                            "timeout_secs": agent_timeout,
-                                            "workdir": activity_workdir.to_string_lossy(),
+                                    let mut row = json!({
+                                        "agent_id": ag,
+                                        "harness": entry.harness,
+                                        "model": entry.model,
+                                        "tool_policy": policy.as_str(),
+                                        "execution_mode": execution_mode,
+                                        "timeout_secs": p1_timeout_secs,
+                                        "timeout_mode": p1_timeout_mode.as_str(),
+                                        "pass2_timeout_secs": p2_timeout_secs,
+                                        "pass2_timeout_mode": p2_timeout_mode.as_str(),
+                                        "workdir": activity_workdir.to_string_lossy(),
+                                        "status": "workspace_busy",
+                                        "error": format!(
+                                            "Failed to lock shared dream workspace {}: {e}",
+                                            activity_workdir.display()
+                                        ),
+                                        "pending_sessions": sess_cnt,
+                                        "unconsolidated_episodes": ep_cnt,
+                                        "log_file": p1_log.to_string_lossy(),
+                                        "pass1": p1_obj,
+                                        "pass2": {
                                             "status": "workspace_busy",
-                                            "error": format!(
-                                                "Failed to lock shared dream workspace {}: {e}",
-                                                activity_workdir.display()
-                                            ),
-                                            "pending_sessions": sess_cnt,
-                                            "unconsolidated_episodes": ep_cnt,
-                                            "log_file": p1_log.to_string_lossy(),
-                                            "pass1": {
-                                                "status": p1_status,
-                                                "exit_code": p1_code,
-                                                "log_file": p1_log.to_string_lossy(),
-                                            },
-                                            "pass2": {
-                                                "status": "workspace_busy",
-                                            },
-                                        }),
-                                        is_shared_workspace,
-                                    ));
+                                        },
+                                    });
+                                    if let Some(ov) = p1_overrun.filter(|&v| v > 0) {
+                                        row["soft_overrun_secs"] = json!(ov);
+                                    }
+                                    results.push(stamp_result(row, is_shared_workspace));
                                     let progress = json!({
                                         "status": "running",
                                         "pid": std::process::id(),
@@ -9252,92 +9615,174 @@ pub fn run_sleep_consolidation(
                         } else {
                             None
                         };
-                        let p2_outcome = spawn_with_timeout(
+                        let prev_dreamer = is_shared_workspace
+                            .then(|| read_last_dreamer(&activity_workdir))
+                            .flatten();
+                        let prev_dreamer_ref =
+                            prev_dreamer.as_ref().map(|(a, t)| (a.as_str(), t.as_str()));
+                        let mut p2_prompt =
+                            ChronicleStore::render_sleep_activity_prompt_with_options(
+                                &ag,
+                                policy,
+                                entry.allow_web,
+                                &activity_workdir,
+                                entry.agenda.as_deref(),
+                                true,
+                                is_shared_workspace,
+                                prev_dreamer_ref,
+                            );
+                        p2_prompt.push_str(&format_sleep_time_budget_note(
+                            "Pass 2 — Dream-Time",
+                            p2_timeout_secs,
+                            p2_timeout_mode,
+                            soft_grace_secs,
+                        ));
+                        let p2_clock_envs =
+                            build_sleep_clock_envs(p2_timeout_secs, p2_timeout_mode, "pass2_dream");
+                        let p2_clock_refs: Vec<(&str, &str)> = p2_clock_envs
+                            .iter()
+                            .map(|(k, v)| (k.as_str(), v.as_str()))
+                            .collect();
+                        let p2_claude_mcp_cfg = build_claude_sleep_mcp_config_with_envs(
+                            &bin,
+                            &["mcp"],
+                            Some(&data_dir_str),
+                            &ag,
+                            &p2_clock_refs,
+                        );
+                        let (p2_prog, p2_args) = match build_harness_sleep_command(
+                            &entry.harness,
+                            entry.model.as_deref(),
+                            entry.profile.as_deref(),
+                            p2_cmd_timeout,
+                            Some(&p2_claude_mcp_cfg),
+                            None,
+                            policy,
+                            entry.allow_web,
+                            hermes_activity_wd,
+                            &p2_prompt,
+                        ) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                drop(ws_lock);
+                                results.push(stamp_result(
+                                    json!({
+                                        "agent_id": ag,
+                                        "harness": entry.harness,
+                                        "status": "invalid_harness",
+                                        "error": e.to_string(),
+                                        "pass1": p1_obj,
+                                    }),
+                                    is_shared_workspace,
+                                ));
+                                continue;
+                            }
+                        };
+                        if is_shared_workspace {
+                            let p2_started =
+                                chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                            write_last_dreamer_atomic(
+                                &activity_workdir,
+                                &ag,
+                                &p2_started,
+                                policy.as_str(),
+                                prev_dreamer_ref,
+                            );
+                        }
+                        let mut p2_envs: Vec<(&str, &str)> = envs.to_vec();
+                        p2_envs.extend_from_slice(&p2_clock_refs);
+                        let p2_outcome = spawn_with_limit(
                             &p2_prog,
                             &p2_args,
-                            &envs,
+                            &p2_envs,
                             &[],
                             &activity_workdir,
                             activity_is_sandbox,
                             &p2_log,
-                            agent_timeout,
+                            p2_timeout_secs,
+                            p2_timeout_mode,
+                            soft_grace_secs,
                         );
                         drop(ws_lock);
                         match p2_outcome {
-                            Ok((p2_raw_status, p2_code)) => {
+                            Ok((p2_raw_status, p2_code, p2_overrun)) => {
                                 let (p2_status, p2_excerpt) =
                                     inspect_sleep_log_failure(&p2_log, &p2_raw_status);
                                 let mut p2_obj = json!({
                                     "status": p2_status,
                                     "exit_code": p2_code,
                                     "log_file": p2_log.to_string_lossy(),
+                                    "timeout_secs": p2_timeout_secs,
+                                    "timeout_mode": p2_timeout_mode.as_str(),
                                 });
+                                if let Some(ov) = p2_overrun.filter(|&v| v > 0) {
+                                    p2_obj["soft_overrun_secs"] = json!(ov);
+                                }
                                 if let Some(ref ex) = p2_excerpt {
                                     p2_obj["error_excerpt"] = json!(ex);
                                 }
+                                let total_overrun =
+                                    p1_overrun.unwrap_or(0) + p2_overrun.unwrap_or(0);
                                 let mut row = json!({
                                     "agent_id": ag,
                                     "harness": entry.harness,
                                     "model": entry.model,
                                     "tool_policy": policy.as_str(),
                                     "execution_mode": execution_mode,
-                                    "timeout_secs": agent_timeout,
+                                    "timeout_secs": p1_timeout_secs,
+                                    "timeout_mode": p1_timeout_mode.as_str(),
+                                    "pass2_timeout_secs": p2_timeout_secs,
+                                    "pass2_timeout_mode": p2_timeout_mode.as_str(),
                                     "workdir": activity_workdir.to_string_lossy(),
                                     "status": p2_status,
                                     "exit_code": p2_code,
                                     "pending_sessions": sess_cnt,
                                     "unconsolidated_episodes": ep_cnt,
                                     "log_file": p2_log.to_string_lossy(),
-                                    "pass1": {
-                                        "status": p1_status,
-                                        "exit_code": p1_code,
-                                        "log_file": p1_log.to_string_lossy(),
-                                    },
+                                    "pass1": p1_obj,
                                     "pass2": p2_obj,
                                 });
+                                if total_overrun > 0 {
+                                    row["soft_overrun_secs"] = json!(total_overrun);
+                                }
                                 if let Some(ref ex) = p2_excerpt {
                                     row["error_excerpt"] = json!(ex);
                                 }
                                 results.push(stamp_result(row, is_shared_workspace));
                             }
                             Err(e) => {
-                                results.push(stamp_result(
-                                    json!({
-                                        "agent_id": ag,
-                                        "harness": entry.harness,
-                                        "model": entry.model,
-                                        "tool_policy": policy.as_str(),
-                                        "execution_mode": execution_mode,
-                                        "timeout_secs": agent_timeout,
-                                        "status": "spawn_error",
-                                        "error": e.to_string(),
-                                        "log_file": p2_log.to_string_lossy(),
-                                        "pass1": {
-                                            "status": p1_status,
-                                            "exit_code": p1_code,
-                                            "log_file": p1_log.to_string_lossy(),
-                                        },
-                                    }),
-                                    is_shared_workspace,
-                                ));
+                                let mut row = json!({
+                                    "agent_id": ag,
+                                    "harness": entry.harness,
+                                    "model": entry.model,
+                                    "tool_policy": policy.as_str(),
+                                    "execution_mode": execution_mode,
+                                    "timeout_secs": p1_timeout_secs,
+                                    "timeout_mode": p1_timeout_mode.as_str(),
+                                    "pass2_timeout_secs": p2_timeout_secs,
+                                    "pass2_timeout_mode": p2_timeout_mode.as_str(),
+                                    "status": "spawn_error",
+                                    "error": e.to_string(),
+                                    "log_file": p2_log.to_string_lossy(),
+                                    "pass1": p1_obj,
+                                });
+                                if let Some(ov) = p1_overrun.filter(|&v| v > 0) {
+                                    row["soft_overrun_secs"] = json!(ov);
+                                }
+                                results.push(stamp_result(row, is_shared_workspace));
                             }
                         }
                     } else {
-                        let mut p1_obj = json!({
-                            "status": p1_status,
-                            "exit_code": p1_code,
-                            "log_file": p1_log.to_string_lossy(),
-                        });
-                        if let Some(ref ex) = p1_excerpt {
-                            p1_obj["error_excerpt"] = json!(ex);
-                        }
                         let mut row = json!({
                             "agent_id": ag,
                             "harness": entry.harness,
                             "model": entry.model,
                             "tool_policy": policy.as_str(),
                             "execution_mode": execution_mode,
-                            "timeout_secs": agent_timeout,
+                            "timeout_secs": p1_timeout_secs,
+                            "timeout_mode": p1_timeout_mode.as_str(),
+                            "pass2_timeout_secs": p2_timeout_secs,
+                            "pass2_timeout_mode": p2_timeout_mode.as_str(),
                             "status": p1_status,
                             "exit_code": p1_code,
                             "pending_sessions": sess_cnt,
@@ -9348,6 +9793,9 @@ pub fn run_sleep_consolidation(
                                 "status": "skipped_pass1_failed",
                             },
                         });
+                        if let Some(ov) = p1_overrun.filter(|&v| v > 0) {
+                            row["soft_overrun_secs"] = json!(ov);
+                        }
                         if let Some(ref ex) = p1_excerpt {
                             row["error_excerpt"] = json!(ex);
                         }
@@ -9362,6 +9810,10 @@ pub fn run_sleep_consolidation(
                             "model": entry.model,
                             "tool_policy": policy.as_str(),
                             "execution_mode": execution_mode,
+                            "timeout_secs": p1_timeout_secs,
+                            "timeout_mode": p1_timeout_mode.as_str(),
+                            "pass2_timeout_secs": p2_timeout_secs,
+                            "pass2_timeout_mode": p2_timeout_mode.as_str(),
                             "status": "spawn_error",
                             "error": e.to_string(),
                             "log_file": p1_log.to_string_lossy(),
@@ -9371,154 +9823,35 @@ pub fn run_sleep_consolidation(
                 }
             }
         } else {
-            let prompt = if dream_only {
-                ChronicleStore::render_sleep_activity_prompt_with_shared(
-                    &ag,
-                    policy,
-                    entry.allow_web,
-                    &activity_workdir,
-                    entry.agenda.as_deref(),
-                    false,
-                    is_shared_workspace,
+            let (run_limit_secs, run_limit_mode, run_phase, run_phase_label) = if dream_only {
+                (
+                    p2_timeout_secs,
+                    p2_timeout_mode,
+                    "pass2_dream",
+                    "Dream-Time",
                 )
             } else {
-                let mut base = ChronicleStore::render_reflection_prompt(&pend);
-                if has_activity_policy {
-                    base.push_str(&ChronicleStore::render_sleep_activity_addendum_with_shared(
-                        &ag,
-                        policy,
-                        entry.allow_web,
-                        &activity_workdir,
-                        entry.agenda.as_deref(),
-                        is_shared_workspace,
-                    ));
-                }
-                base
+                (
+                    p1_timeout_secs,
+                    p1_timeout_mode,
+                    "pass1_consolidation",
+                    "Memory Consolidation",
+                )
             };
+            let run_cmd_timeout =
+                harness_command_timeout_secs(run_limit_secs, run_limit_mode, soft_grace_secs);
             let run_dir = if has_activity_policy {
                 &activity_workdir
             } else {
                 &agent_sandbox_dir
             };
             let run_is_sandbox = !has_activity_policy || activity_is_sandbox;
-            let hermetic_sb = if dry_run {
-                None
-            } else {
-                match prepare_hermetic_sleep_sandbox_in(
-                    &entry.harness,
-                    policy,
-                    &bin,
-                    &data_dir_str,
-                    &ag,
-                    &agent_sandbox_dir,
-                ) {
-                    Ok(sb) => sb,
-                    Err(e) => {
-                        results.push(stamp_result(
-                            json!({
-                                "agent_id": ag,
-                                "harness": entry.harness,
-                                "model": entry.model,
-                                "tool_policy": policy.as_str(),
-                                "execution_mode": execution_mode,
-                                "status": "sandbox_error",
-                                "error": e.to_string(),
-                            }),
-                            is_shared_workspace,
-                        ));
-                        continue;
-                    }
-                }
-            };
-            let grok_sock_owned = hermetic_sb
-                .as_ref()
-                .and_then(|sb| sb.leader_socket.as_ref())
-                .map(|p| p.to_string_lossy().into_owned())
-                .or_else(|| {
-                    (dry_run
-                        && policy == SleepToolPolicy::KirokuOnly
-                        && entry.harness.trim().eq_ignore_ascii_case("grok"))
-                    .then(|| "<ephemeral>/leader.sock".to_string())
-                });
-            let (program, args) = match build_harness_sleep_command(
-                &entry.harness,
-                entry.model.as_deref(),
-                entry.profile.as_deref(),
-                agent_timeout,
-                Some(&claude_mcp_cfg),
-                grok_sock_owned.as_deref(),
-                policy,
-                entry.allow_web,
-                if has_activity_policy {
-                    hermes_activity_wd
-                } else {
-                    None
-                },
-                &prompt,
-            ) {
-                Ok(v) => v,
-                Err(e) => {
-                    results.push(stamp_result(
-                        json!({
-                            "agent_id": ag,
-                            "harness": entry.harness,
-                            "status": "invalid_harness",
-                            "error": e.to_string(),
-                        }),
-                        is_shared_workspace,
-                    ));
-                    continue;
-                }
-            };
 
-            if dry_run {
-                let mut row = json!({
-                    "agent_id": ag,
-                    "harness": entry.harness,
-                    "model": entry.model,
-                    "tool_policy": policy.as_str(),
-                    "execution_mode": execution_mode,
-                    "allow_web": entry.allow_web,
-                    "dream_on_idle": entry.dream_on_idle,
-                    "timeout_secs": agent_timeout,
-                    "workdir": run_dir.to_string_lossy(),
-                    "status": "would_run",
-                    "program": program,
-                    "pending_sessions": sess_cnt,
-                    "unconsolidated_episodes": ep_cnt,
-                    "prompt_chars": prompt.chars().count(),
-                });
-                if let Some(p) = entry.profile.as_deref().filter(|s| !s.trim().is_empty()) {
-                    row["profile"] = json!(p);
-                }
-                if let Some(ap) = preview_args(&entry.harness, &args) {
-                    row["args_preview"] = ap;
-                }
-                results.push(stamp_result(row, is_shared_workspace));
-                continue;
-            }
-
-            let suffix = if dream_only { "-dream" } else { "" };
-            let log_path = if targets.len() > 1 {
-                logs_dir.join(format!("sleep-{ag}-{idx}{suffix}-{stamp}.log"))
-            } else {
-                logs_dir.join(format!("sleep-{ag}{suffix}-{stamp}.log"))
-            };
-            let ws_lock = if has_activity_policy && is_shared_workspace {
+            let ws_lock = if !dry_run && has_activity_policy && is_shared_workspace {
                 match acquire_workspace_lock(&activity_workdir, std::time::Duration::from_secs(60))
                 {
-                    Ok(Some(guard)) => {
-                        let started = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-                        write_last_dreamer_atomic(
-                            &activity_workdir,
-                            &ag,
-                            &started,
-                            policy.as_str(),
-                        );
-                        Some(guard)
-                    }
+                    Ok(Some(guard)) => Some(guard),
                     Ok(None) => {
-                        drop(hermetic_sb);
                         results.push(stamp_result(
                             json!({
                                 "agent_id": ag,
@@ -9526,7 +9859,10 @@ pub fn run_sleep_consolidation(
                                 "model": entry.model,
                                 "tool_policy": policy.as_str(),
                                 "execution_mode": execution_mode,
-                                "timeout_secs": agent_timeout,
+                                "timeout_secs": run_limit_secs,
+                                "timeout_mode": run_limit_mode.as_str(),
+                                "pass2_timeout_secs": p2_timeout_secs,
+                                "pass2_timeout_mode": p2_timeout_mode.as_str(),
                                 "workdir": activity_workdir.to_string_lossy(),
                                 "status": "workspace_busy",
                                 "error": format!(
@@ -9550,7 +9886,6 @@ pub fn run_sleep_consolidation(
                         continue;
                     }
                     Err(e) => {
-                        drop(hermetic_sb);
                         results.push(stamp_result(
                             json!({
                                 "agent_id": ag,
@@ -9558,7 +9893,10 @@ pub fn run_sleep_consolidation(
                                 "model": entry.model,
                                 "tool_policy": policy.as_str(),
                                 "execution_mode": execution_mode,
-                                "timeout_secs": agent_timeout,
+                                "timeout_secs": run_limit_secs,
+                                "timeout_mode": run_limit_mode.as_str(),
+                                "pass2_timeout_secs": p2_timeout_secs,
+                                "pass2_timeout_mode": p2_timeout_mode.as_str(),
                                 "workdir": activity_workdir.to_string_lossy(),
                                 "status": "workspace_busy",
                                 "error": format!(
@@ -9585,7 +9923,188 @@ pub fn run_sleep_consolidation(
             } else {
                 None
             };
+
+            let prev_dreamer = (has_activity_policy && is_shared_workspace)
+                .then(|| read_last_dreamer(&activity_workdir))
+                .flatten();
+            let prev_dreamer_ref = prev_dreamer.as_ref().map(|(a, t)| (a.as_str(), t.as_str()));
+
+            let mut prompt = if dream_only {
+                ChronicleStore::render_sleep_activity_prompt_with_options(
+                    &ag,
+                    policy,
+                    entry.allow_web,
+                    &activity_workdir,
+                    entry.agenda.as_deref(),
+                    false,
+                    is_shared_workspace,
+                    prev_dreamer_ref,
+                )
+            } else {
+                let mut base = ChronicleStore::render_reflection_prompt(&pend);
+                if has_activity_policy {
+                    base.push_str(
+                        &ChronicleStore::render_sleep_activity_addendum_with_options(
+                            &ag,
+                            policy,
+                            entry.allow_web,
+                            &activity_workdir,
+                            entry.agenda.as_deref(),
+                            is_shared_workspace,
+                            prev_dreamer_ref,
+                        ),
+                    );
+                }
+                base
+            };
+            prompt.push_str(&format_sleep_time_budget_note(
+                run_phase_label,
+                run_limit_secs,
+                run_limit_mode,
+                soft_grace_secs,
+            ));
+
+            let run_clock_envs = if dry_run {
+                Vec::new()
+            } else {
+                build_sleep_clock_envs(run_limit_secs, run_limit_mode, run_phase)
+            };
+            let run_clock_refs: Vec<(&str, &str)> = run_clock_envs
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let run_claude_mcp_cfg = build_claude_sleep_mcp_config_with_envs(
+                &bin,
+                &["mcp"],
+                Some(&data_dir_str),
+                &ag,
+                &run_clock_refs,
+            );
+            let hermetic_sb = if dry_run {
+                None
+            } else {
+                match prepare_hermetic_sleep_sandbox_with_envs(
+                    &entry.harness,
+                    policy,
+                    &bin,
+                    &data_dir_str,
+                    &ag,
+                    &agent_sandbox_dir,
+                    &run_clock_refs,
+                ) {
+                    Ok(sb) => sb,
+                    Err(e) => {
+                        drop(ws_lock);
+                        results.push(stamp_result(
+                            json!({
+                                "agent_id": ag,
+                                "harness": entry.harness,
+                                "model": entry.model,
+                                "tool_policy": policy.as_str(),
+                                "execution_mode": execution_mode,
+                                "timeout_secs": run_limit_secs,
+                                "timeout_mode": run_limit_mode.as_str(),
+                                "pass2_timeout_secs": p2_timeout_secs,
+                                "pass2_timeout_mode": p2_timeout_mode.as_str(),
+                                "status": "sandbox_error",
+                                "error": e.to_string(),
+                            }),
+                            is_shared_workspace,
+                        ));
+                        continue;
+                    }
+                }
+            };
+            let grok_sock_owned = hermetic_sb
+                .as_ref()
+                .and_then(|sb| sb.leader_socket.as_ref())
+                .map(|p| p.to_string_lossy().into_owned())
+                .or_else(|| {
+                    (dry_run
+                        && policy == SleepToolPolicy::KirokuOnly
+                        && entry.harness.trim().eq_ignore_ascii_case("grok"))
+                    .then(|| "<ephemeral>/leader.sock".to_string())
+                });
+            let (program, args) = match build_harness_sleep_command(
+                &entry.harness,
+                entry.model.as_deref(),
+                entry.profile.as_deref(),
+                run_cmd_timeout,
+                Some(&run_claude_mcp_cfg),
+                grok_sock_owned.as_deref(),
+                policy,
+                entry.allow_web,
+                if has_activity_policy {
+                    hermes_activity_wd
+                } else {
+                    None
+                },
+                &prompt,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    drop(ws_lock);
+                    results.push(stamp_result(
+                        json!({
+                            "agent_id": ag,
+                            "harness": entry.harness,
+                            "status": "invalid_harness",
+                            "error": e.to_string(),
+                        }),
+                        is_shared_workspace,
+                    ));
+                    continue;
+                }
+            };
+
+            if dry_run {
+                let mut row = json!({
+                    "agent_id": ag,
+                    "harness": entry.harness,
+                    "model": entry.model,
+                    "tool_policy": policy.as_str(),
+                    "execution_mode": execution_mode,
+                    "allow_web": entry.allow_web,
+                    "dream_on_idle": entry.dream_on_idle,
+                    "timeout_secs": run_limit_secs,
+                    "timeout_mode": run_limit_mode.as_str(),
+                    "pass2_timeout_secs": p2_timeout_secs,
+                    "pass2_timeout_mode": p2_timeout_mode.as_str(),
+                    "workdir": run_dir.to_string_lossy(),
+                    "status": "would_run",
+                    "program": program,
+                    "pending_sessions": sess_cnt,
+                    "unconsolidated_episodes": ep_cnt,
+                    "prompt_chars": prompt.chars().count(),
+                });
+                if let Some(p) = entry.profile.as_deref().filter(|s| !s.trim().is_empty()) {
+                    row["profile"] = json!(p);
+                }
+                if let Some(ap) = preview_args(&entry.harness, &args) {
+                    row["args_preview"] = ap;
+                }
+                results.push(stamp_result(row, is_shared_workspace));
+                continue;
+            }
+
+            let suffix = if dream_only { "-dream" } else { "" };
+            let log_path = if targets.len() > 1 {
+                logs_dir.join(format!("sleep-{ag}-{idx}{suffix}-{stamp}.log"))
+            } else {
+                logs_dir.join(format!("sleep-{ag}{suffix}-{stamp}.log"))
+            };
+            if has_activity_policy && is_shared_workspace {
+                let started = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                write_last_dreamer_atomic(
+                    &activity_workdir,
+                    &ag,
+                    &started,
+                    policy.as_str(),
+                    prev_dreamer_ref,
+                );
+            }
             let mut run_envs: Vec<(&str, &str)> = envs.to_vec();
+            run_envs.extend_from_slice(&run_clock_refs);
             if let Some(ref sb) = hermetic_sb {
                 for (k, v) in &sb.env_overrides {
                     run_envs.push((k.as_str(), v.as_str()));
@@ -9599,7 +10118,7 @@ pub fn run_sleep_consolidation(
                 .as_ref()
                 .map(|sb| sb.work_dir.as_path())
                 .unwrap_or(run_dir.as_path());
-            let run_outcome = spawn_with_timeout(
+            let run_outcome = spawn_with_limit(
                 &program,
                 &args,
                 &run_envs,
@@ -9607,12 +10126,14 @@ pub fn run_sleep_consolidation(
                 effective_run_dir,
                 run_is_sandbox,
                 &log_path,
-                agent_timeout,
+                run_limit_secs,
+                run_limit_mode,
+                soft_grace_secs,
             );
             drop(ws_lock);
             drop(hermetic_sb);
             match run_outcome {
-                Ok((raw_status, exit_code)) => {
+                Ok((raw_status, exit_code, run_overrun)) => {
                     let (status, error_excerpt) = inspect_sleep_log_failure(&log_path, &raw_status);
                     pass_ok = !dream_only && status == "ok";
                     let mut row = json!({
@@ -9621,7 +10142,10 @@ pub fn run_sleep_consolidation(
                         "model": entry.model,
                         "tool_policy": policy.as_str(),
                         "execution_mode": execution_mode,
-                        "timeout_secs": agent_timeout,
+                        "timeout_secs": run_limit_secs,
+                        "timeout_mode": run_limit_mode.as_str(),
+                        "pass2_timeout_secs": p2_timeout_secs,
+                        "pass2_timeout_mode": p2_timeout_mode.as_str(),
                         "workdir": run_dir.to_string_lossy(),
                         "status": status,
                         "exit_code": exit_code,
@@ -9630,6 +10154,9 @@ pub fn run_sleep_consolidation(
                         "unconsolidated_episodes": ep_cnt,
                         "log_file": log_path.to_string_lossy(),
                     });
+                    if let Some(ov) = run_overrun.filter(|&v| v > 0) {
+                        row["soft_overrun_secs"] = json!(ov);
+                    }
                     if let Some(ref ex) = error_excerpt {
                         row["error_excerpt"] = json!(ex);
                     }
@@ -9643,6 +10170,10 @@ pub fn run_sleep_consolidation(
                             "model": entry.model,
                             "tool_policy": policy.as_str(),
                             "execution_mode": execution_mode,
+                            "timeout_secs": run_limit_secs,
+                            "timeout_mode": run_limit_mode.as_str(),
+                            "pass2_timeout_secs": p2_timeout_secs,
+                            "pass2_timeout_mode": p2_timeout_mode.as_str(),
                             "status": "spawn_error",
                             "error": e.to_string(),
                             "log_file": log_path.to_string_lossy(),
@@ -9672,19 +10203,39 @@ pub fn run_sleep_consolidation(
                 // Nothing left, or the sleeper never called mark_reviewed: retry next cycle.
                 break;
             }
-            let next_prompt = ChronicleStore::render_reflection_prompt(&next);
+            let mut next_prompt = ChronicleStore::render_reflection_prompt(&next);
+            next_prompt.push_str(&format_sleep_time_budget_note(
+                "Pass 1 — Memory Consolidation (Drain)",
+                p1_timeout_secs,
+                p1_timeout_mode,
+                soft_grace_secs,
+            ));
             let drain_policy = if has_activity_policy && !use_two_pass {
                 policy
             } else {
                 SleepToolPolicy::KirokuOnly
             };
-            let drain_hermetic = match prepare_hermetic_sleep_sandbox_in(
+            let drain_clock_envs =
+                build_sleep_clock_envs(p1_timeout_secs, p1_timeout_mode, "pass1_consolidation");
+            let drain_clock_refs: Vec<(&str, &str)> = drain_clock_envs
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let drain_claude_mcp_cfg = build_claude_sleep_mcp_config_with_envs(
+                &bin,
+                &["mcp"],
+                Some(&data_dir_str),
+                &ag,
+                &drain_clock_refs,
+            );
+            let drain_hermetic = match prepare_hermetic_sleep_sandbox_with_envs(
                 &entry.harness,
                 drain_policy,
                 &bin,
                 &data_dir_str,
                 &ag,
                 &agent_sandbox_dir,
+                &drain_clock_refs,
             ) {
                 Ok(sb) => sb,
                 Err(_) => break,
@@ -9697,8 +10248,8 @@ pub fn run_sleep_consolidation(
                 &entry.harness,
                 entry.model.as_deref(),
                 entry.profile.as_deref(),
-                agent_timeout,
-                Some(&claude_mcp_cfg),
+                p1_cmd_timeout,
+                Some(&drain_claude_mcp_cfg),
                 drain_grok_sock.as_deref(),
                 drain_policy,
                 false,
@@ -9713,6 +10264,7 @@ pub fn run_sleep_consolidation(
                 logs_dir.join(format!("sleep-{ag}-{stamp}-p{pass}.log"))
             };
             let mut drain_envs: Vec<(&str, &str)> = envs.to_vec();
+            drain_envs.extend_from_slice(&drain_clock_refs);
             if let Some(ref sb) = drain_hermetic {
                 for (k, v) in &sb.env_overrides {
                     drain_envs.push((k.as_str(), v.as_str()));
@@ -9726,7 +10278,7 @@ pub fn run_sleep_consolidation(
                 .as_ref()
                 .map(|sb| sb.work_dir.as_path())
                 .unwrap_or(agent_sandbox_dir.as_path());
-            let drain_outcome = spawn_with_timeout(
+            let drain_outcome = spawn_with_limit(
                 &program_n,
                 &args_n,
                 &drain_envs,
@@ -9734,13 +10286,15 @@ pub fn run_sleep_consolidation(
                 drain_work_dir,
                 true,
                 &log_path_n,
-                agent_timeout,
+                p1_timeout_secs,
+                p1_timeout_mode,
+                soft_grace_secs,
             );
             drop(drain_hermetic);
             let drain_finished_iso = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
             let drain_duration_secs = drain_started_instant.elapsed().as_secs();
             match drain_outcome {
-                Ok((status, exit_code)) => {
+                Ok((status, exit_code, drain_overrun)) => {
                     pass_ok = status == "ok";
                     let (final_status, error_excerpt) =
                         inspect_sleep_log_failure(&log_path_n, &status);
@@ -9749,6 +10303,10 @@ pub fn run_sleep_consolidation(
                         "harness": entry.harness,
                         "model": entry.model,
                         "tool_policy": drain_policy.as_str(),
+                        "timeout_secs": p1_timeout_secs,
+                        "timeout_mode": p1_timeout_mode.as_str(),
+                        "pass2_timeout_secs": p2_timeout_secs,
+                        "pass2_timeout_mode": p2_timeout_mode.as_str(),
                         "status": final_status,
                         "exit_code": exit_code,
                         "pass": pass,
@@ -9760,6 +10318,9 @@ pub fn run_sleep_consolidation(
                         "duration_secs": drain_duration_secs,
                         "shared_workspace": false,
                     });
+                    if let Some(ov) = drain_overrun.filter(|&v| v > 0) {
+                        entry_json["soft_overrun_secs"] = json!(ov);
+                    }
                     if let Some(ex) = error_excerpt
                         && let Some(obj) = entry_json.as_object_mut()
                     {
@@ -9774,6 +10335,10 @@ pub fn run_sleep_consolidation(
                         "harness": entry.harness,
                         "model": entry.model,
                         "tool_policy": drain_policy.as_str(),
+                        "timeout_secs": p1_timeout_secs,
+                        "timeout_mode": p1_timeout_mode.as_str(),
+                        "pass2_timeout_secs": p2_timeout_secs,
+                        "pass2_timeout_mode": p2_timeout_mode.as_str(),
                         "status": "spawn_error",
                         "pass": pass,
                         "error": e.to_string(),
@@ -9904,7 +10469,12 @@ pub fn emit_docker_sleep_host_helper(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(expand_tilde);
-        let helper_timeout = entry.effective_timeout_secs(config.sleep.timeout_secs);
+        let (helper_limit_secs, helper_limit_mode) = entry.effective_pass1_limit(&config.sleep);
+        let helper_timeout = harness_command_timeout_secs(
+            helper_limit_secs,
+            helper_limit_mode,
+            config.sleep.soft_grace_secs,
+        );
         let (prog, args) = build_harness_sleep_command(
             &entry.harness,
             entry.model.as_deref(),
@@ -11459,5 +12029,196 @@ mod release_hygiene_and_upgrade_tests {
                 .is_some_and(|s| s.ends_with('Z'))
         );
         assert!(rows[1]["duration_secs"].as_u64().is_some());
+    }
+
+    #[test]
+    fn test_last_dreamer_read_before_write_and_enhanced_shared_prompt() {
+        let td = tempfile::tempdir().unwrap();
+        let ws = td.path().join("shared");
+        fs::create_dir_all(&ws).unwrap();
+
+        // No file yet -> None
+        assert_eq!(read_last_dreamer(&ws), None);
+
+        // First dreamer writes .last_dreamer with no previous
+        write_last_dreamer_atomic(&ws, "opus", "2026-12-25T01:00:00Z", "autonomous", None);
+        assert_eq!(
+            read_last_dreamer(&ws),
+            Some(("opus".to_string(), "2026-12-25T01:00:00Z".to_string()))
+        );
+
+        // Second dreamer reads previous BEFORE overwriting, then records previous_* metadata
+        let prev = read_last_dreamer(&ws).expect("previous dreamer");
+        let prompt = ChronicleStore::render_sleep_activity_prompt_with_options(
+            "neon",
+            SleepToolPolicy::Autonomous,
+            false,
+            &ws,
+            None,
+            true,
+            true,
+            Some((prev.0.as_str(), prev.1.as_str())),
+        );
+        assert!(prompt.contains("sleep.shared_workspace = true"));
+        assert!(prompt.contains("Previous dreamer: **opus** (2026-12-25T01:00:00Z)"));
+        assert!(prompt.contains("intentional collaborative artifacts"));
+        assert!(prompt.contains("signed `neon`"));
+
+        let addendum = ChronicleStore::render_sleep_activity_addendum_with_options(
+            "neon",
+            SleepToolPolicy::ReadOnly,
+            false,
+            &ws,
+            None,
+            true,
+            Some((prev.0.as_str(), prev.1.as_str())),
+        );
+        assert!(addendum.contains("sleep.shared_workspace = true"));
+        assert!(addendum.contains("Previous dreamer: **opus** (2026-12-25T01:00:00Z)"));
+        assert!(addendum.contains("intentional collaborative artifacts"));
+
+        write_last_dreamer_atomic(
+            &ws,
+            "neon",
+            "2026-12-25T02:30:00Z",
+            "autonomous",
+            Some((prev.0.as_str(), prev.1.as_str())),
+        );
+        let raw = fs::read_to_string(ws.join(".last_dreamer")).unwrap();
+        assert!(raw.contains("agent_id=neon\n"));
+        assert!(raw.contains("started_at=2026-12-25T02:30:00Z\n"));
+        assert!(raw.contains("previous_agent=opus\n"));
+        assert!(raw.contains("previous_started_at=2026-12-25T01:00:00Z\n"));
+        assert_eq!(
+            read_last_dreamer(&ws),
+            Some(("neon".to_string(), "2026-12-25T02:30:00Z".to_string()))
+        );
+
+        // Time budget notes for Soft (with grace), Soft (stall-reap only), and Hard modes
+        let soft_note =
+            format_sleep_time_budget_note("Pass 2 — Dream-Time", 600, SleepTimeoutMode::Soft, 300);
+        assert!(soft_note.contains("Soft Target: 10m"));
+        assert!(soft_note.contains("5m safety grace"));
+
+        let stall_note =
+            format_sleep_time_budget_note("Pass 2 — Dream-Time", 900, SleepTimeoutMode::Soft, 0);
+        assert!(stall_note.contains("Soft Target: 15m"));
+        assert!(stall_note.contains("soft_grace_secs = 0"));
+
+        let hard_note = format_sleep_time_budget_note(
+            "Pass 1 — Memory Consolidation",
+            300,
+            SleepTimeoutMode::Hard,
+            300,
+        );
+        assert!(hard_note.contains("Hard Cutoff: 5m"));
+        assert!(hard_note.contains("hard wall-clock cutoff"));
+    }
+
+    #[test]
+    fn test_soft_clock_env_propagation_and_harness_command_timeout() {
+        assert_eq!(
+            harness_command_timeout_secs(300, SleepTimeoutMode::Hard, 300),
+            300
+        );
+        assert_eq!(
+            harness_command_timeout_secs(300, SleepTimeoutMode::Soft, 300),
+            600
+        );
+        assert_eq!(
+            harness_command_timeout_secs(300, SleepTimeoutMode::Soft, 0),
+            86_400
+        );
+
+        let clock_envs = build_sleep_clock_envs(300, SleepTimeoutMode::Soft, "pass2_dream");
+        assert_eq!(clock_envs.len(), 3);
+        let clock_refs: Vec<(&str, &str)> = clock_envs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert!(build_sleep_clock_envs(300, SleepTimeoutMode::Hard, "pass1").is_empty());
+
+        let claude_cfg: Value = serde_json::from_str(&build_claude_sleep_mcp_config_with_envs(
+            "/bin/kiroku",
+            &["mcp"],
+            Some("/tmp/data"),
+            "neon",
+            &clock_refs,
+        ))
+        .unwrap();
+        assert_eq!(
+            claude_cfg["mcpServers"]["kiroku"]["env"]["KIROKU_SLEEP_SOFT_BUDGET_SECS"],
+            "300"
+        );
+        assert_eq!(
+            claude_cfg["mcpServers"]["kiroku"]["env"]["KIROKU_SLEEP_PHASE"],
+            "pass2_dream"
+        );
+
+        let td = tempfile::tempdir().unwrap();
+        let sb = prepare_hermetic_sleep_sandbox_with_envs(
+            "agy",
+            SleepToolPolicy::KirokuOnly,
+            "/bin/kiroku",
+            &td.path().to_string_lossy(),
+            "neon",
+            td.path(),
+            &clock_refs,
+        )
+        .unwrap()
+        .expect("agy sandbox");
+        let agent_md = fs::read_to_string(&sb.config_path).unwrap();
+        assert!(agent_md.contains("KIROKU_SLEEP_SOFT_DEADLINE_EPOCH:"));
+        assert!(agent_md.contains("KIROKU_SLEEP_SOFT_BUDGET_SECS: \"300\""));
+        assert!(agent_md.contains("KIROKU_SLEEP_PHASE: \"pass2_dream\""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_spawn_with_limit_soft_overrun_vs_hard_timeout() {
+        let td = tempfile::tempdir().unwrap();
+        let work_dir = td.path().join("work");
+        fs::create_dir_all(&work_dir).unwrap();
+
+        // Soft mode: 1s soft limit, 5s grace; child runs ~1.4s and exits 0 -> "ok" with overrun > 0
+        let soft_log = td.path().join("soft.log");
+        let (soft_status, soft_code, soft_overrun) = spawn_with_limit(
+            "/bin/sh",
+            &["-c".to_string(), "sleep 1.4; echo done".to_string()],
+            &[],
+            &[],
+            &work_dir,
+            false,
+            &soft_log,
+            1,
+            SleepTimeoutMode::Soft,
+            5,
+        )
+        .unwrap();
+        assert_eq!(soft_status, "ok");
+        assert_eq!(soft_code, Some(0));
+        assert!(
+            soft_overrun.is_some_and(|ov| ov >= 1),
+            "expected positive soft_overrun_secs, got {soft_overrun:?}"
+        );
+
+        // Hard mode: 1s hard limit; child sleeps 10s -> SIGTERM/reaped as "timeout" with None overrun
+        let hard_log = td.path().join("hard.log");
+        let (hard_status, hard_code, hard_overrun) = spawn_with_limit(
+            "/bin/sh",
+            &["-c".to_string(), "sleep 10".to_string()],
+            &[],
+            &[],
+            &work_dir,
+            false,
+            &hard_log,
+            1,
+            SleepTimeoutMode::Hard,
+            5,
+        )
+        .unwrap();
+        assert_eq!(hard_status, "timeout");
+        assert_eq!(hard_code, None);
+        assert_eq!(hard_overrun, None);
     }
 }

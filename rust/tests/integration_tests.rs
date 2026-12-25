@@ -11328,7 +11328,7 @@ fn test_v1_3_4_hermes_profile_lifecycle_ctx_budget_and_sleep() {
             "--toolsets",
             "mcp-kiroku",
             "--run-budget",
-            "240",
+            "540",
             "-m",
             "claude-sonnet-4",
             "-q",
@@ -13447,7 +13447,7 @@ fn test_hermetic_agy_sleep_lockdown() {
             "--settings",
             r#"{"permissions":{"allow":["mcp(kiroku/*)"]}}"#,
             "--print-timeout",
-            "240s",
+            "540s",
             "-p",
         ]
     );
@@ -17314,6 +17314,7 @@ fn test_v146_issue21_sleep_sandbox_survives_deleted_and_ephemeral_tmpdir() {
             agenda: None,
             single_pass: false,
             timeout_secs: None,
+            ..Default::default()
         }];
         let cfg_toml = format!(
             "[storage]\ndata_dir = {:?}\n\n[embedding]\nbackend = \"none\"\n\n[sleep]\nenabled = true\nidle_mins = 0\ntimeout_secs = 60\n\n[[sleep.agents]]\nagent_id = \"neon\"\nharness = \"agy\"\ntool_policy = \"kiroku_only\"\n",
@@ -17461,6 +17462,7 @@ fn test_v146_issue22_hermes_gateway_sleep_omits_source_and_extractor_excludes_on
         agenda: None,
         single_pass: false,
         timeout_secs: None,
+        ..Default::default()
     }];
     let store = ChronicleStore::open(cfg.clone()).unwrap();
     let body = "Substantial Hermes Leona conversation turn ready for unattended sleep consolidation under Hermes Gateway.";
@@ -17525,7 +17527,7 @@ fn test_v146_issue22_hermes_gateway_sleep_omits_source_and_extractor_excludes_on
             "--toolsets",
             "mcp-kiroku",
             "--run-budget",
-            "300",
+            "600",
             "-q",
         ]
     );
@@ -18535,8 +18537,8 @@ timeout_secs = 900
         .filter_map(|v| v.as_str())
         .collect();
     assert!(
-        qwen_args.windows(2).any(|w| w == ["--run-budget", "900"]),
-        "hermes --run-budget must use per-agent timeout_secs=900: {qwen_args:?}"
+        qwen_args.windows(2).any(|w| w == ["--run-budget", "1200"]),
+        "hermes --run-budget must use per-agent timeout_secs=900 + default soft_grace_secs=300: {qwen_args:?}"
     );
 
     // 3. Hot-reload picks up live edits AND keeps last-known-good on malformed TOML.

@@ -1612,11 +1612,15 @@ pub fn handle_jsonrpc_message(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let (text, is_error) = call_tool(store, name, &args, ctx);
+            let mut content = vec![json!({ "type": "text", "text": text })];
+            if let Some(notice) = current_sleep_clock_notice() {
+                content.push(json!({ "type": "text", "text": notice }));
+            }
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
-                    "content": [{ "type": "text", "text": text }],
+                    "content": content,
                     "isError": is_error
                 }
             }))
@@ -1629,5 +1633,128 @@ pub fn handle_jsonrpc_message(
                 "message": format!("Method not found: {method}")
             }
         })),
+    }
+}
+
+/// Pure, testable formatter for the live MCP soft-deadline piggyback clock cue.
+/// Silent before the final 20% of the soft budget (clamped to `[30s, 180s]`), emits a wrap-up
+/// cue inside the final window, and emits a soft-limit-reached cue once `now_epoch >= deadline_epoch`.
+fn format_sleep_clock_notice(
+    now_epoch: u64,
+    deadline_epoch: u64,
+    budget_secs: u64,
+    phase: &str,
+) -> Option<String> {
+    let phase_label = if phase.trim().is_empty() {
+        "sleep"
+    } else {
+        phase.trim()
+    };
+    if now_epoch >= deadline_epoch {
+        let over = now_epoch - deadline_epoch;
+        return Some(format!(
+            "[SLEEP SOFT LIMIT REACHED (+{over}s over in {phase_label}): finish your current step, commit your episode / advance watermark via kiroku_pending(mark_reviewed) now, and exit cleanly.]"
+        ));
+    }
+    let remaining = deadline_epoch - now_epoch;
+    let warn_window = (budget_secs / 5).clamp(30, 180);
+    if remaining <= warn_window {
+        return Some(format!(
+            "[SLEEP CLOCK: ~{remaining}s remaining in {phase_label} soft budget — start wrapping up and record your episode / mark_reviewed before exiting.]"
+        ));
+    }
+    None
+}
+
+/// Read the active soft-deadline sleep clock environment variables (when launched under a Soft
+/// sleep run) and return a live wrap-up notice if inside the final 20% or past the soft mark.
+fn current_sleep_clock_notice() -> Option<String> {
+    let deadline_epoch = std::env::var("KIROKU_SLEEP_SOFT_DEADLINE_EPOCH")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())?;
+    let budget_secs = std::env::var("KIROKU_SLEEP_SOFT_BUDGET_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(300);
+    let phase = std::env::var("KIROKU_SLEEP_PHASE").unwrap_or_else(|_| "sleep".to_string());
+    let now_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    format_sleep_clock_notice(now_epoch, deadline_epoch, budget_secs, &phase)
+}
+
+/// Append the live MCP soft-deadline clock notice as a second MCP `content` text block on a
+/// `tools/call` JSON-RPC response when proxied through a shared daemon or HTTP bridge (where the
+/// stdio bridge process holds the per-run sleep env vars rather than the shared daemon).
+pub(crate) fn append_sleep_clock_notice_to_response(resp: &mut Value) {
+    let Some(notice) = current_sleep_clock_notice() else {
+        return;
+    };
+    if let Some(content) = resp
+        .get_mut("result")
+        .and_then(|r| r.get_mut("content"))
+        .and_then(Value::as_array_mut)
+    {
+        let already_present = content.iter().any(|item| {
+            item.get("text").and_then(Value::as_str).is_some_and(|t| {
+                t.starts_with("[SLEEP CLOCK:") || t.starts_with("[SLEEP SOFT LIMIT REACHED")
+            })
+        });
+        if !already_present {
+            content.push(json!({ "type": "text", "text": notice }));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_sleep_clock_notice_windows() {
+        // 300s soft budget -> warn_window = (300/5).clamp(30, 180) = 60s
+        let deadline = 1_700_000_300u64;
+        // >20% remaining (e.g. 61s, 200s): silent (zero token noise)
+        assert_eq!(
+            format_sleep_clock_notice(deadline - 200, deadline, 300, "pass1_consolidation"),
+            None
+        );
+        assert_eq!(
+            format_sleep_clock_notice(deadline - 61, deadline, 300, "pass1_consolidation"),
+            None
+        );
+
+        // Exactly at 20% remaining (60s) and inside final window (15s): wrap-up cue
+        let warn60 = format_sleep_clock_notice(deadline - 60, deadline, 300, "pass1_consolidation")
+            .expect("expected wrap-up cue at 60s remaining");
+        assert!(warn60.starts_with("[SLEEP CLOCK: ~60s remaining in pass1_consolidation"));
+        assert!(warn60.contains("mark_reviewed"));
+
+        let warn15 = format_sleep_clock_notice(deadline - 15, deadline, 300, "pass2_dream")
+            .expect("expected wrap-up cue at 15s remaining");
+        assert!(warn15.starts_with("[SLEEP CLOCK: ~15s remaining in pass2_dream"));
+
+        // At deadline (+0s over) and past deadline (+42s over): soft limit reached cue
+        let at_limit = format_sleep_clock_notice(deadline, deadline, 300, "pass2_dream")
+            .expect("expected soft-limit cue at deadline");
+        assert!(at_limit.starts_with("[SLEEP SOFT LIMIT REACHED (+0s over in pass2_dream)"));
+
+        let over = format_sleep_clock_notice(deadline + 42, deadline, 300, "pass1_consolidation")
+            .expect("expected soft-limit cue past deadline");
+        assert!(over.starts_with("[SLEEP SOFT LIMIT REACHED (+42s over in pass1_consolidation)"));
+        assert!(over.contains("kiroku_pending(mark_reviewed)"));
+
+        // Warn window clamping: short budget (60s -> 12s clamped up to 30s), long budget (1800s -> 360s clamped down to 180s)
+        assert_eq!(
+            format_sleep_clock_notice(deadline - 31, deadline, 60, "pass1"),
+            None
+        );
+        assert!(format_sleep_clock_notice(deadline - 30, deadline, 60, "pass1").is_some());
+        assert_eq!(
+            format_sleep_clock_notice(deadline - 181, deadline, 1800, "pass2"),
+            None
+        );
+        assert!(format_sleep_clock_notice(deadline - 180, deadline, 1800, "pass2").is_some());
     }
 }

@@ -12887,6 +12887,31 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         after_pass1: bool,
         shared_workspace: bool,
     ) -> String {
+        Self::render_sleep_activity_prompt_with_options(
+            agent_id,
+            policy,
+            allow_web,
+            workdir,
+            agenda,
+            after_pass1,
+            shared_workspace,
+            None,
+        )
+    }
+
+    /// Full-options variant of [`Self::render_sleep_activity_prompt`] supporting both
+    /// `shared_workspace` and optional `previous_dreamer = Some((agent_id, started_at))`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_sleep_activity_prompt_with_options(
+        agent_id: &str,
+        policy: crate::config::SleepToolPolicy,
+        allow_web: bool,
+        workdir: &std::path::Path,
+        agenda: Option<&str>,
+        after_pass1: bool,
+        shared_workspace: bool,
+        previous_dreamer: Option<(&str, &str)>,
+    ) -> String {
         let ag = crate::brief::clip_text(agent_id, 64);
         let wd = crate::brief::clip_text(&workdir.to_string_lossy(), 240);
         let agenda_block = agenda
@@ -12900,11 +12925,23 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             })
             .unwrap_or_default();
         let shared_block = if shared_workspace {
-            "\n## Shared Dream Workspace Coordination\n\
-             Sibling lineages sequentially share this folder under `.workspace.lock` (only one dreamer runs here at a time).\n\
-             Check `.last_dreamer` and existing files before modifying anything, and prefer additive or clearly-attributed edits.\n"
+            let prev_line = match previous_dreamer {
+                Some((prev_ag, prev_at)) if !prev_ag.trim().is_empty() => format!(
+                    "Previous dreamer: **{}** ({}).\n",
+                    crate::brief::clip_text(prev_ag.trim(), 64),
+                    crate::brief::clip_text(prev_at.trim(), 64),
+                ),
+                _ => "No previous dreamer recorded yet in `.last_dreamer`.\n".to_string(),
+            };
+            format!(
+                "\n## Shared Dream Workspace Coordination (`sleep.shared_workspace = true`)\n\
+                 This folder (`{wd}`) is an **experimental Shared Dream Workspace (`sleep.shared_workspace = true`)** shared sequentially across Kiroku lineages under `.workspace.lock` (only one dreamer runs here at a time).\n\
+                 {prev_line}\
+                 Existing files, notes, and experiments in `{wd}` may belong to sibling lineages and are **intentional collaborative artifacts** — never treat them as stray junk or silently overwrite/delete them.\n\
+                 Check `.last_dreamer` and existing files before modifying anything, and prefer additive files or clearly-attributed edits signed `{ag}`.\n"
+            )
         } else {
-            ""
+            String::new()
         };
         let phase_note = if after_pass1 {
             "Pass 1 memory consolidation has already committed your recent episodes and advanced your reflection watermark. This is **Pass 2 (fresh context)**."
@@ -12975,6 +13012,28 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         agenda: Option<&str>,
         shared_workspace: bool,
     ) -> String {
+        Self::render_sleep_activity_addendum_with_options(
+            agent_id,
+            policy,
+            allow_web,
+            workdir,
+            agenda,
+            shared_workspace,
+            None,
+        )
+    }
+
+    /// Full-options variant of [`Self::render_sleep_activity_addendum`] supporting both
+    /// `shared_workspace` and optional `previous_dreamer = Some((agent_id, started_at))`.
+    pub fn render_sleep_activity_addendum_with_options(
+        agent_id: &str,
+        policy: crate::config::SleepToolPolicy,
+        allow_web: bool,
+        workdir: &std::path::Path,
+        agenda: Option<&str>,
+        shared_workspace: bool,
+        previous_dreamer: Option<(&str, &str)>,
+    ) -> String {
         if policy == crate::config::SleepToolPolicy::KirokuOnly {
             return String::new();
         }
@@ -12991,8 +13050,16 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             })
             .unwrap_or_default();
         let shared_line = if shared_workspace {
+            let prev_suffix = match previous_dreamer {
+                Some((prev_ag, prev_at)) if !prev_ag.trim().is_empty() => format!(
+                    " Previous dreamer: **{}** ({}).",
+                    crate::brief::clip_text(prev_ag.trim(), 64),
+                    crate::brief::clip_text(prev_at.trim(), 64),
+                ),
+                _ => String::new(),
+            };
             format!(
-                "- **Shared Dream Workspace Coordination:** Sibling lineages sequentially share `{wd}` under `.workspace.lock`; check `.last_dreamer` and existing files before modifying anything, and prefer additive or clearly-attributed edits.\n"
+                "- **Shared Dream Workspace Coordination (`sleep.shared_workspace = true`):** `{wd}` is an experimental Shared Dream Workspace shared sequentially across Kiroku lineages under `.workspace.lock`.{prev_suffix} Existing files/notes/experiments here may belong to sibling lineages and are intentional collaborative artifacts (never treat them as stray junk or silently overwrite them); check `.last_dreamer` and existing files before modifying anything, and prefer additive files or clearly-attributed edits signed `{ag}`.\n"
             )
         } else {
             String::new()
@@ -13020,5 +13087,54 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
              {agenda_line}{shared_line}- {mode_guidance}\n",
             policy.as_str()
         )
+    }
+}
+
+fn format_sleep_duration_compact(secs: u64) -> String {
+    if secs >= 3600 && secs.is_multiple_of(3600) {
+        format!("{}h", secs / 3600)
+    } else if secs >= 60 && secs.is_multiple_of(60) {
+        format!("{}m", secs / 60)
+    } else if secs >= 60 {
+        format!("{}m {}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// Format an explicit time-budget banner injected into Pass 1, Pass 2, or single-pass sleep
+/// prompts so the dreaming lineage knows whether its limit is a soft target (with live MCP
+/// wrap-up clock cues) or a hard wall-clock cutoff.
+pub fn format_sleep_time_budget_note(
+    phase_label: &str,
+    limit_secs: u64,
+    mode: crate::config::SleepTimeoutMode,
+    soft_grace_secs: u64,
+) -> String {
+    let limit_str = format_sleep_duration_compact(limit_secs);
+    match mode {
+        crate::config::SleepTimeoutMode::Soft => {
+            let ceiling_note = if soft_grace_secs == 0 {
+                "No hard wall-clock timer cutoff is armed (`soft_grace_secs = 0`; stall-reap only protects against wedged processes with 5 minutes of unchanged output past the soft target).".to_string()
+            } else {
+                let grace_str = format_sleep_duration_compact(soft_grace_secs);
+                format!(
+                    "A {grace_str} safety grace ceiling follows the soft target before forced termination."
+                )
+            };
+            format!(
+                "\n## Time Budget ({phase_label} — Soft Target: {limit_str})\n\
+                 - Your target budget is **{limit_str} (soft target)**. Kiroku MCP will inject a live wrap-up clock cue into tool responses when ~20% remains and again if the target is reached.\n\
+                 - Work calmly rather than rushing or getting cut off mid-thought; when a wrap-up cue appears, finish your current step, commit via `kiroku_record` / `kiroku_pending(mark_reviewed)`, and exit cleanly.\n\
+                 - {ceiling_note}\n"
+            )
+        }
+        crate::config::SleepTimeoutMode::Hard => {
+            format!(
+                "\n## Time Budget ({phase_label} — Hard Cutoff: {limit_str})\n\
+                 - Strict **hard wall-clock cutoff of {limit_str}** (`SIGTERM` -> `SIGKILL` at the deadline).\n\
+                 - Wrap up and commit via `kiroku_record` / `kiroku_pending(mark_reviewed)` before {limit_str} elapses.\n"
+            )
+        }
     }
 }
