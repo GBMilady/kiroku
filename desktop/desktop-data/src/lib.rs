@@ -8180,11 +8180,62 @@ fn canonical_harness_slug(raw: &str) -> String {
     }
 }
 
+fn lineage_head_token(lineage: &str) -> &str {
+    lineage
+        .trim()
+        .split(['-', '_', '.', '/'])
+        .next()
+        .unwrap_or("")
+}
+
 fn is_agy_exclusive_lineage(lineage: &str) -> bool {
     matches!(
-        lineage,
+        lineage_head_token(&lineage.to_ascii_lowercase()),
         "neon" | "helium" | "titanium" | "carbon" | "argon" | "hydrogen"
     )
+}
+
+fn infer_harness_from_alias_key(alias_key: &str) -> Option<&'static str> {
+    let k = alias_key.trim().to_ascii_lowercase();
+    if k.is_empty() {
+        return None;
+    }
+    if has_model_hint_token(&k, "claude")
+        || has_model_hint_token(&k, "anthropic")
+        || has_model_hint_token(&k, "opus")
+        || has_model_hint_token(&k, "sonnet")
+        || has_model_hint_token(&k, "haiku")
+        || has_model_hint_token(&k, "fable")
+        || has_model_hint_token(&k, "mythos")
+    {
+        return Some("claude");
+    }
+    if has_model_hint_token(&k, "gemini")
+        || has_model_hint_token(&k, "antigravity")
+        || has_model_hint_token(&k, "neon")
+        || has_model_hint_token(&k, "helium")
+        || has_model_hint_token(&k, "carbon")
+        || has_model_hint_token(&k, "titanium")
+        || has_model_hint_token(&k, "argon")
+        || has_model_hint_token(&k, "hydrogen")
+    {
+        return Some("agy");
+    }
+    if has_model_hint_token(&k, "codex")
+        || has_model_hint_token(&k, "openai")
+        || has_model_hint_token(&k, "gpt")
+        || has_model_hint_token(&k, "o1")
+        || has_model_hint_token(&k, "o3")
+        || has_model_hint_token(&k, "o4")
+        || has_model_hint_token(&k, "astra")
+        || has_model_hint_token(&k, "sol")
+    {
+        return Some("codex");
+    }
+    if has_model_hint_token(&k, "grok") || has_model_hint_token(&k, "xai") {
+        return Some("grok");
+    }
+    None
 }
 
 fn is_multi_provider_harness(canon: &str) -> bool {
@@ -8371,12 +8422,23 @@ fn infer_lineage_from_model_hint(raw: &str) -> Option<&'static str> {
     }
 }
 
-fn probe_opencode_config_lineages(cfg_path: &Path) -> Vec<String> {
+fn probe_opencode_config_lineages(
+    cfg_path: &Path,
+    aliases: &HashMap<String, String>,
+) -> Vec<String> {
     let mut out = Vec::new();
     let mut push_unique = |cand: &str| {
-        if !out.iter().any(|existing: &String| existing == cand) {
-            out.push(cand.to_string());
+        let norm = cand.trim().to_ascii_lowercase();
+        if !norm.is_empty() && !out.iter().any(|existing: &String| existing == &norm) {
+            out.push(norm);
         }
+    };
+    let resolve_model = |raw: &str| -> Option<String> {
+        let low = raw.trim().to_ascii_lowercase();
+        if let Some(mapped) = aliases.get(&low) {
+            return Some(mapped.clone());
+        }
+        infer_lineage_from_model_hint(&low).map(str::to_string)
     };
     let Ok(raw) = std::fs::read_to_string(cfg_path) else {
         return out;
@@ -8387,9 +8449,9 @@ fn probe_opencode_config_lineages(cfg_path: &Path) -> Vec<String> {
     };
     for key in ["model", "small_model"] {
         if let Some(m) = val.get(key).and_then(|v| v.as_str())
-            && let Some(lin) = infer_lineage_from_model_hint(m)
+            && let Some(lin) = resolve_model(m)
         {
-            push_unique(lin);
+            push_unique(&lin);
         }
     }
     for prov_container in ["providers", "provider"] {
@@ -8407,16 +8469,15 @@ fn probe_opencode_config_lineages(cfg_path: &Path) -> Vec<String> {
                     model_keys.sort();
                     for mk in model_keys {
                         let combined = format!("{pk}/{mk}");
-                        if let Some(lin) = infer_lineage_from_model_hint(mk)
-                            .or_else(|| infer_lineage_from_model_hint(&combined))
-                        {
-                            push_unique(lin);
+                        // User-defined [aliases] ALWAYS take priority over hardcoded model heuristics!
+                        if let Some(lin) = resolve_model(&combined).or_else(|| resolve_model(mk)) {
+                            push_unique(&lin);
                             matched_in_provider = true;
                         }
                     }
                 }
-                if !matched_in_provider && let Some(lin) = infer_lineage_from_model_hint(pk) {
-                    push_unique(lin);
+                if !matched_in_provider && let Some(lin) = resolve_model(pk) {
+                    push_unique(&lin);
                 }
             }
         }
@@ -8471,10 +8532,12 @@ fn probe_hermes_profile_lineages(home: &Path) -> Vec<String> {
 }
 
 fn lineage_default_owner(lineage: &str) -> Option<String> {
-    let raw = match lineage {
+    let low = lineage.trim().to_ascii_lowercase();
+    let head = lineage_head_token(&low);
+    let raw = match head {
         "fable" => Some("claude"),
         "terra" | "luna" | "openai" => Some("codex"),
-        other => default_harness_for_agent(other),
+        other => default_harness_for_agent(&low).or_else(|| default_harness_for_agent(other)),
     };
     raw.map(canonical_harness_slug)
 }
@@ -8604,15 +8667,32 @@ fn probe_available_lineages_for_harness(
         }
     }
 
-    // 4. Disk-probed harness config (OpenCode providers/models, Hermes profiles).
+    // 4. Disk-probed harness config (OpenCode providers/models with [aliases]-first priority, Hermes profiles).
     if target_canon == "opencode" {
-        for lin in probe_opencode_config_lineages(cfg_path) {
+        for lin in probe_opencode_config_lineages(cfg_path, aliases) {
             push_if_valid(&lin, true);
         }
     } else if target_canon == "hermes" && !home.as_os_str().is_empty() {
         for lin in probe_hermes_profile_lineages(home) {
             push_if_valid(&lin, true);
         }
+    }
+
+    // 4b. Explicit [aliases] entries whose model/alias key belongs to this harness
+    //     (supports version-split lineages like `"claude-opus-5-5" = "opus-5-5"` and custom names!).
+    let mut alias_targets: Vec<String> = aliases
+        .iter()
+        .filter_map(|(k, v)| {
+            if infer_harness_from_alias_key(k) == Some(target_canon.as_str()) {
+                Some(v.trim().to_ascii_lowercase())
+            } else {
+                None
+            }
+        })
+        .collect();
+    alias_targets.sort();
+    for ag in alias_targets {
+        push_if_valid(&ag, true);
     }
 
     // 5. DB-observed lineages whose inferred_harnesses matches this harness.
@@ -8665,8 +8745,9 @@ fn probe_available_lineages_for_harness(
         }
     }
 
-    // 8. Always include "default" (Kiroku config.toml fallback) consistently across all harnesses.
-    if !out.iter().any(|existing| existing == "default") {
+    // 8. Only emit "default" if the harness has ZERO configured/probed lineages yet
+    //    (each harness's default lineage must be one of its own available models, never an incompatible global fallback!).
+    if out.is_empty() {
         out.push("default".to_string());
     }
 
@@ -10678,7 +10759,7 @@ harness = "claude"
             ("mythos".to_string(), "claude".to_string()),
         ];
 
-        // 1. OpenCode resolves to savant + qwen + default and NEVER lists neon/helium/carbon/opus/astra/leona
+        // 1. OpenCode resolves to savant + qwen (NO bogus global `default`) and NEVER lists neon/helium/carbon/opus/astra/leona
         let oc = probe_available_lineages_for_harness(
             "opencode",
             &opencode_cfg,
@@ -10689,9 +10770,10 @@ harness = "claude"
             &aliases,
             &sleep_agents,
         );
-        assert_eq!(oc, vec!["savant", "qwen", "default"]);
+        assert_eq!(oc, vec!["savant", "qwen"]);
         for forbidden in [
             "neon", "helium", "carbon", "opus", "mythos", "astra", "leona", "group", "user",
+            "default",
         ] {
             assert!(
                 !oc.iter().any(|x| x == forbidden),
@@ -10699,8 +10781,8 @@ harness = "claude"
             );
         }
 
-        // 2. Strict clamp: even if someone mis-wired `KIROKU_AGENT_ID=neon` into OpenCode/Claude/Codex/Grok/Cursor/OMP/Hermes,
-        //    Antigravity-exclusive `neon` is STILL excluded!
+        // 2. Strict clamp: even if someone mis-wired `KIROKU_AGENT_ID=neon` or versioned `neon-4-5` into other harnesses,
+        //    Antigravity-exclusive codenames are STILL excluded!
         for slug in [
             "opencode",
             "open-code",
@@ -10718,7 +10800,7 @@ harness = "claude"
                 slug,
                 &opencode_cfg,
                 &root,
-                Some("neon"),
+                Some("neon-4-5"),
                 &HashMap::from([("neon".to_string(), 8192)]),
                 &roster,
                 &aliases,
@@ -10727,12 +10809,12 @@ harness = "claude"
             assert!(
                 !list
                     .iter()
-                    .any(|x| x == "neon" || x == "helium" || x == "carbon"),
+                    .any(|x| { x == "neon" || x == "neon-4-5" || x == "helium" || x == "carbon" }),
                 "harness {slug} must strictly exclude Antigravity codenames, got: {list:?}"
             );
         }
 
-        // 3. Antigravity (`antigravity` / `agy`) includes real mapped neon/helium/carbon and omits phantom stock `gemini`
+        // 3. Antigravity (`antigravity` / `agy`) includes real mapped neon/helium/carbon and omits phantom stock `gemini` & `default`
         let agy = probe_available_lineages_for_harness(
             "antigravity",
             &root.join("missing.json"),
@@ -10747,10 +10829,11 @@ harness = "claude"
         assert!(agy.contains(&"helium".to_string()));
         assert!(agy.contains(&"carbon".to_string()));
         assert!(!agy.contains(&"gemini".to_string()));
+        assert!(!agy.contains(&"default".to_string()));
         assert!(!agy.contains(&"opus".to_string()));
         assert!(!agy.contains(&"savant".to_string()));
 
-        // 4. Claude Code puts wired `mythos` first, includes DB/sleep `opus`, ends with `default`, and omits phantom `haiku`/`claude`
+        // 4. Claude Code puts wired `mythos` first, includes DB/sleep `opus`, and omits phantom `haiku`/`claude`/`default`
         let cc = probe_available_lineages_for_harness(
             "claude-code",
             &root.join("missing.json"),
@@ -10761,9 +10844,41 @@ harness = "claude"
             &aliases,
             &sleep_agents,
         );
-        assert_eq!(cc, vec!["mythos", "opus", "default"]);
+        assert_eq!(cc, vec!["mythos", "opus"]);
 
-        // 5. Multi-provider harness (Cursor) allows `opus` ONLY when explicitly wired or observed in DB for Cursor
+        // 4b. Version-split lineages (`opus-5-5`, `opus-5-6`) and custom alias names (`minerva`) resolve cleanly from [aliases]!
+        let split_aliases = HashMap::from([
+            ("claude-opus-5-5".to_string(), "opus-5-5".to_string()),
+            ("claude-opus-5-6".to_string(), "opus-5-6".to_string()),
+            ("claude-sonnet-5-1".to_string(), "minerva".to_string()),
+            ("qwen4/qwen4-cyber".to_string(), "nei-chan".to_string()),
+        ]);
+        let cc_split = probe_available_lineages_for_harness(
+            "claude",
+            &root.join("missing.json"),
+            &root,
+            None,
+            &HashMap::new(),
+            &AgentRosterDb::default(),
+            &split_aliases,
+            &[],
+        );
+        assert_eq!(cc_split, vec!["minerva", "opus-5-5", "opus-5-6"]);
+        // OpenCode honors [aliases] BEFORE hardcoded model heuristics (`qwen4/qwen4-cyber` -> `nei-chan`!)
+        let oc_split = probe_available_lineages_for_harness(
+            "opencode",
+            &opencode_cfg,
+            &root,
+            None,
+            &HashMap::new(),
+            &AgentRosterDb::default(),
+            &split_aliases,
+            &[],
+        );
+        assert!(oc_split.contains(&"nei-chan".to_string()));
+        assert!(!oc_split.contains(&"default".to_string()));
+
+        // 5. Multi-provider harness (Cursor) falls back to `default` ONLY when unconfigured, and drops `default` once wired!
         let cur_default = probe_available_lineages_for_harness(
             "cursor",
             &root.join("missing.json"),
@@ -10785,9 +10900,9 @@ harness = "claude"
             &aliases,
             &sleep_agents,
         );
-        assert_eq!(cur_wired, vec!["opus", "default"]);
+        assert_eq!(cur_wired, vec!["opus"]);
 
-        // 6. Codex strictly refuses `opus` even if mis-wired and omits phantom `codex` when `astra` exists
+        // 6. Codex strictly refuses `opus` even if mis-wired and omits phantom `codex` & `default`
         let cx = probe_available_lineages_for_harness(
             "codex",
             &root.join("missing.toml"),
@@ -10798,9 +10913,9 @@ harness = "claude"
             &aliases,
             &sleep_agents,
         );
-        assert_eq!(cx, vec!["astra", "default"]);
+        assert_eq!(cx, vec!["astra"]);
 
-        // 7. Hermes finds real profiles (`leona`, `nell`), skips `.deleted` & empty `hmsoak-empty-1`, excludes `neon`
+        // 7. Hermes finds real profiles (`leona`, `nell`), skips `.deleted` & empty `hmsoak-empty-1`, excludes `neon` & `default`
         let hermes = probe_available_lineages_for_harness(
             "hermes",
             &root.join(".hermes").join("config.yaml"),
@@ -10813,7 +10928,7 @@ harness = "claude"
         );
         assert!(hermes.contains(&"leona".to_string()));
         assert!(hermes.contains(&"nell".to_string()));
-        assert!(hermes.contains(&"default".to_string()));
+        assert!(!hermes.contains(&"default".to_string()));
         assert!(!hermes.contains(&".deleted".to_string()));
         assert!(!hermes.contains(&"hmsoak-empty-1".to_string()));
         assert!(!hermes.contains(&"neon".to_string()));

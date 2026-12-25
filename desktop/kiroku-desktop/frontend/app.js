@@ -8112,6 +8112,7 @@
       opus: 'Opus',
       mythos: 'Mythos-chan',
       sonnet: 'Sonnet',
+      haiku: 'Haiku',
       grok: 'Grok',
       savant: 'SubQ Savant',
       astra: 'Sol / Astra',
@@ -8123,13 +8124,14 @@
     const cfg = state.configOriginal;
     const overviewLineages = (state.overview && Array.isArray(state.overview.lineages)) ? state.overview.lineages : [];
     const sleepAgents = (cfg && Array.isArray(cfg.sleep_agents)) ? cfg.sleep_agents : [];
+    const prettyFallbackName = (slug) => slug.replace(/[-_]+/g, ' ').replace(/\b[a-z]/g, (c) => c.toUpperCase());
     const lineageNameFor = (id) => {
       const k = String(id || '').toLowerCase();
       const ov = overviewLineages.find((l) => String(l.agent_id || '').toLowerCase() === k);
       if (ov && ov.display_name) return ov.display_name;
       const ident = agentIdentityFor(k);
       if (ident && ident.display_name) return ident.display_name;
-      return knownNames[k] || k;
+      return knownNames[k] || prettyFallbackName(k);
     };
     const mappedModelFor = (id, harnessSlug) => {
       const k = String(id || '').toLowerCase();
@@ -8146,7 +8148,6 @@
     }
     const curHarness = selectedHarness();
     const curSlug = curHarness ? curHarness.slug : '';
-    const fallbackAgentId = ((cfg && cfg.default_agent_id) || 'default').toLowerCase();
 
     const seen = new Set();
     const opts = [];
@@ -8155,15 +8156,12 @@
       if (!k || k === 'group' || k === 'user' || k === 'raw_index' || seen.has(k)) return;
       seen.add(k);
       if (k === 'default') {
-        const targetLabel = fallbackAgentId && fallbackAgentId !== 'default'
-          ? `→ ${lineageNameFor(fallbackAgentId)} (${fallbackAgentId})`
-          : 'config fallback';
         opts.push({
           value: 'default',
-          label: 'Default',
-          sub: targetLabel,
-          color: fallbackAgentId && fallbackAgentId !== 'default' ? colorFor(fallbackAgentId) : token('text-muted'),
-          agentId: fallbackAgentId && fallbackAgentId !== 'default' ? fallbackAgentId : null,
+          label: 'Unassigned',
+          sub: 'default',
+          color: token('text-muted'),
+          agentId: null,
         });
         return;
       }
@@ -8185,9 +8183,8 @@
       : null;
 
     if (probed) {
-      // Strictly clamp selectable lineages to those probed/available for this harness (always includes `default`!)
+      // Strictly clamp to the models/lineages available in THIS harness (never inject an incompatible global default!)
       probed.forEach(pushAgent);
-      pushAgent('default');
       const allowedSet = new Set(opts.map((o) => o.value));
       if (!state.wizardAgent || !allowedSet.has(state.wizardAgent)) {
         const wired = curHarness && curHarness.wired_agent_id ? curHarness.wired_agent_id.toLowerCase() : '';
@@ -8195,12 +8192,11 @@
       }
     } else {
       if (!state.wizardAgent) {
-        state.wizardAgent = fallbackAgentId || 'default';
+        state.wizardAgent = ((cfg && cfg.default_agent_id) || 'default').toLowerCase();
       }
       pushAgent(state.wizardAgent);
       overviewLineages.forEach((l) => pushAgent(l.agent_id));
       Object.keys(state.agentIdentities).forEach(pushAgent);
-      pushAgent('default');
     }
 
     mount.appendChild(makeSelect(opts, state.wizardAgent, (nextVal) => {
