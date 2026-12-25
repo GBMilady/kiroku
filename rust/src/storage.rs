@@ -556,6 +556,61 @@ pub fn parse_timestamp_utc(ts: &str) -> Result<DateTime<Utc>> {
     Ok(dt.with_timezone(&Utc))
 }
 
+/// Maximum allowed forward clock skew (+5 minutes) on caller-supplied historical timestamps
+/// (`occurred_at`, `valid_from`, `retire_fact` `valid_to`) to tolerate minor NTP/VM drift while
+/// rejecting hallucinated future timestamps that would pin records to the top of timelines.
+pub const MAX_FUTURE_CLOCK_SKEW_SECS: i64 = 300;
+
+/// Normalize an optional caller-supplied timestamp that represents an event or fact start that has
+/// already occurred (not in the future). Omitted/blank values stamp `now` verbatim. Date-only
+/// `YYYY-MM-DD` values for today (local or UTC) clamp to `now` when `T12:00:00Z` would exceed
+/// `now`, while dates strictly after `max(today_local, today_utc)` and explicit timestamps beyond
+/// `now + MAX_FUTURE_CLOCK_SKEW_SECS` are rejected with actionable guidance.
+pub fn resolve_non_future_timestamp(
+    ts: Option<&str>,
+    field_name: &str,
+    tz_name: &str,
+    now: DateTime<Utc>,
+) -> Result<String> {
+    let now_iso = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let Some(raw) = ts.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(now_iso);
+    };
+    let tz: Tz = tz_name.parse().unwrap_or(chrono_tz::UTC);
+    let today_utc = now.date_naive();
+    let today_local = now.with_timezone(&tz).date_naive();
+    let max_allowed_date = today_utc.max(today_local);
+
+    if raw.len() == 10 && raw.as_bytes()[4] == b'-' && raw.as_bytes()[7] == b'-' {
+        let d = NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+            .with_context(|| format!("invalid date for {field_name}: {raw:?}"))?;
+        if d > max_allowed_date {
+            return Err(anyhow!(
+                "{field_name} ({raw}) is in the future (today is {today_local} local / {today_utc} UTC). For current events, omit {field_name} so Kiroku stamps the exact server UTC clock; only pass {field_name} for historical backfills, initial seeding, or past events."
+            ));
+        }
+        let noon = DateTime::<Utc>::from_naive_utc_and_offset(
+            d.and_hms_opt(12, 0, 0)
+                .ok_or_else(|| anyhow!("invalid date for {field_name}: {raw:?}"))?,
+            Utc,
+        );
+        if noon > now {
+            return Ok(now_iso);
+        }
+        return Ok(format!("{raw}T12:00:00Z"));
+    }
+
+    let parsed = parse_timestamp_utc(raw)?;
+    let max_allowed = now + chrono::Duration::seconds(MAX_FUTURE_CLOCK_SKEW_SECS);
+    if parsed > max_allowed {
+        let parsed_iso = parsed.format("%Y-%m-%dT%H:%M:%SZ");
+        return Err(anyhow!(
+            "{field_name} ({parsed_iso}) is in the future relative to server UTC ({now_iso}; max clock-skew tolerance +5m). For current events, omit {field_name} so Kiroku stamps the exact server UTC clock automatically; only pass explicit {field_name} for historical backfills, initial seeding, or past events using the source timestamp."
+        ));
+    }
+    Ok(parsed.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+}
+
 pub fn normalize_iso(ts: Option<&str>) -> Result<String> {
     match ts {
         None => Ok(now_utc_iso()),
@@ -910,6 +965,57 @@ struct CachedScopeSlab {
     meta: Vec<ScopeMeta>,
     /// Telemetry counter: number of O(delta) incremental appends applied without full slab reload.
     incremental_appends: u64,
+}
+
+/// Minimum existing section length (chars) before the soft major-rewrite confirmation guard
+/// inspects shrink ratio / token retention on `kiroku_core_update`.
+pub const CORE_REWRITE_MIN_CHARS: usize = 160;
+/// Threshold below which a content shrink (`new_chars / old_chars < 0.50`) requires confirmation.
+pub const CORE_REWRITE_SHRINK_THRESHOLD: f64 = 0.50;
+/// Threshold below which token overlap (`kept_tokens / old_tokens < 0.35`) requires confirmation.
+pub const CORE_REWRITE_RETENTION_THRESHOLD: f64 = 0.35;
+
+#[derive(Debug, Default, Clone)]
+pub struct CoreUpdateOpts<'a> {
+    pub scope: Option<&'a str>,
+    pub caller_agent: Option<&'a str>,
+    pub source_episode_id: Option<&'a str>,
+    pub confirm_rewrite: bool,
+    pub expected_version: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub enum CoreUpdateOutcome {
+    Updated(CoreSection),
+    ConfirmationRequired(Value),
+    VersionConflict(Value),
+}
+
+fn core_content_tokens(text: &str) -> std::collections::HashSet<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .map(|w| w.to_lowercase())
+        .filter(|w| w.chars().count() >= 3)
+        .collect()
+}
+
+/// Compute `(old_chars, new_chars, shrink_pct, token_retention_pct)` for major-rewrite detection.
+fn core_rewrite_metrics(old: &str, new: &str) -> (usize, usize, f64, f64) {
+    let old_chars = old.chars().count();
+    let new_chars = new.chars().count();
+    let shrink_pct = if old_chars == 0 || new_chars >= old_chars {
+        0.0
+    } else {
+        ((old_chars - new_chars) as f64 / old_chars as f64) * 100.0
+    };
+    let old_tokens = core_content_tokens(old);
+    let retention_pct = if old_tokens.is_empty() {
+        100.0
+    } else {
+        let new_tokens = core_content_tokens(new);
+        let kept = old_tokens.intersection(&new_tokens).count();
+        (kept as f64 / old_tokens.len() as f64) * 100.0
+    };
+    (old_chars, new_chars, shrink_pct, retention_pct)
 }
 
 #[derive(Debug, Default)]
@@ -1726,6 +1832,10 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             "CREATE TABLE IF NOT EXISTS kv_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)",
             [],
         )?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_episodes_author_created ON episodes(author_agent, created_at)",
+            [],
+        )?;
 
         if from_ver < 4 {
             // v4 (shipped in v1.4.11): Compact storage & contentless-delete `raw_index_fts` (Issues #34/#35/#36).
@@ -2012,9 +2122,19 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             .optional()?;
         let already_contentless = fts_sql
             .as_deref()
-            .is_some_and(|s| s.contains("contentless_delete=1"));
+            .is_some_and(|s| s.to_ascii_lowercase().contains("contentless_delete=1"));
         if already_contentless {
-            return Ok(());
+            let raw_cnt: i64 = conn
+                .query_row("SELECT COUNT(*) FROM raw_index", [], |r| r.get(0))
+                .unwrap_or(0);
+            let fts_cnt: i64 = conn
+                .query_row("SELECT COUNT(*) FROM raw_index_fts_docsize", [], |r| {
+                    r.get(0)
+                })
+                .unwrap_or(-1);
+            if raw_cnt == 0 || fts_cnt == raw_cnt {
+                return Ok(());
+            }
         }
         let tx = conn.unchecked_transaction()?;
         tx.execute_batch(
@@ -2819,6 +2939,45 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         Ok(map)
     }
 
+    /// Resolve effective `[core]` settings dynamically from `<data_dir>/config.toml` when present
+    /// (falling back to `self.config.core`) so UI/editor toggles take effect without a daemon restart.
+    fn effective_core_config(&self) -> crate::config::CoreSection {
+        let cfg_path = self.config.config_toml_path();
+        if cfg_path.is_file()
+            && let Ok(raw) = fs::read_to_string(&cfg_path)
+            && let Ok(parsed) = toml::from_str::<crate::config::FileConfig>(&raw)
+        {
+            let mut core = parsed.core;
+            core.shared_writers =
+                crate::config::normalize_core_shared_writers(&core.shared_writers);
+            return core;
+        }
+        let mut core = self.config.core.clone();
+        core.shared_writers = crate::config::normalize_core_shared_writers(&core.shared_writers);
+        core
+    }
+
+    fn usual_core_maintainers_conn(conn: &Connection, scope: &str, section: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT author_agent, COUNT(*) AS edits \
+             FROM core_memory_history \
+             WHERE scope = ?1 AND section = ?2 \
+               AND author_agent IS NOT NULL AND trim(author_agent) != '' \
+             GROUP BY author_agent \
+             ORDER BY edits DESC, MAX(version) DESC \
+             LIMIT 3",
+        ) && let Ok(rows) = stmt.query_map(params![scope, section], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        }) {
+            for (agent, edits) in rows.flatten() {
+                let unit = if edits == 1 { "edit" } else { "edits" };
+                out.push(format!("{agent} ({edits} {unit})"));
+            }
+        }
+        out
+    }
+
     pub fn core_update(
         &self,
         section: &str,
@@ -2849,14 +3008,61 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         caller_agent: Option<&str>,
         source_episode_id: Option<&str>,
     ) -> Result<CoreSection> {
-        let resolved_scope = self.resolve_core_scope(scope);
+        match self.core_update_guarded(
+            section,
+            content,
+            reason,
+            CoreUpdateOpts {
+                scope,
+                caller_agent,
+                source_episode_id,
+                confirm_rewrite: true,
+                expected_version: None,
+            },
+        )? {
+            CoreUpdateOutcome::Updated(sec) => Ok(sec),
+            CoreUpdateOutcome::ConfirmationRequired(v) | CoreUpdateOutcome::VersionConflict(v) => {
+                Err(anyhow!(
+                    "{}",
+                    v["reason"]
+                        .as_str()
+                        .unwrap_or("core update requires confirmation")
+                ))
+            }
+        }
+    }
+
+    pub fn core_update_guarded(
+        &self,
+        section: &str,
+        content: &str,
+        reason: &str,
+        opts: CoreUpdateOpts<'_>,
+    ) -> Result<CoreUpdateOutcome> {
+        let resolved_scope = self.resolve_core_scope(opts.scope);
         let is_shared = resolved_scope == GROUP_SCOPE || resolved_scope == USER_SCOPE;
-        let resolved_caller = caller_agent.map(|ca| self.resolve_agent(Some(ca)));
+        let resolved_caller = opts.caller_agent.map(|ca| self.resolve_agent(Some(ca)));
         if let Some(ref caller) = resolved_caller {
             assert_not_reserved_lineage(caller, "agent_id")?;
             if !is_shared && resolved_scope != *caller {
                 return Err(anyhow!(
                     "Cannot update another lineage's self_core (scope='{resolved_scope}', caller='{caller}'); if running in a multi-model harness, pass explicit agent_id='{resolved_scope}' alongside scope='{resolved_scope}', or use scope='group' / scope='user' for neutral shared context"
+                ));
+            }
+        }
+        let core_cfg = self.effective_core_config();
+        if is_shared && !core_cfg.shared_writers.is_empty() {
+            let effective_caller = resolved_caller
+                .clone()
+                .unwrap_or_else(|| self.resolve_agent(None));
+            if !core_cfg
+                .shared_writers
+                .iter()
+                .any(|w| w.eq_ignore_ascii_case(&effective_caller))
+            {
+                let stewards = core_cfg.shared_writers.join(", ");
+                return Err(anyhow!(
+                    "Tier 1 shared scope='{resolved_scope}' is curated by [{stewards}] ([core] shared_writers in config.toml); caller '{effective_caller}' cannot directly overwrite it. Persist your discovery via kiroku_record or kiroku_fact_set instead so a steward incorporates it cleanly."
                 ));
             }
         }
@@ -2886,7 +3092,8 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             if let Some(ref ha) = history_author {
                 Self::ensure_agent_exists(&tx, ha, self.integrity_key())?;
             }
-            let resolved_source_ep: Option<String> = match source_episode_id
+            let resolved_source_ep: Option<String> = match opts
+                .source_episode_id
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
@@ -2938,13 +3145,14 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 "core_memory",
                 &format!("{resolved_scope}:{sec_key}"),
             )?;
-            let prev_ver: Option<i64> = tx
+            let prev_row: Option<(i64, String)> = tx
                 .query_row(
-                    "SELECT version FROM core_memory WHERE scope = ?1 AND section = ?2",
+                    "SELECT version, content FROM core_memory WHERE scope = ?1 AND section = ?2",
                     params![resolved_scope, sec_key],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
+            let prev_ver = prev_row.as_ref().map(|(v, _)| *v);
             if resolved_scope == USER_SCOPE
                 && prev_ver.is_some()
                 && crate::integrity::has_legacy_user_lineage(&tx)
@@ -2957,6 +3165,93 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 return Err(anyhow!(
                     "Cannot overwrite legacy 'user' lineage section '{sec_key}' while a legacy 'user' agent/episodes exist in this store; migrate or remove the legacy 'user' lineage first"
                 ));
+            }
+            if let Some(exp_ver) = opts.expected_version {
+                let actual_ver = prev_ver.unwrap_or(0);
+                if actual_ver != exp_ver {
+                    let maintainers = if is_shared {
+                        Self::usual_core_maintainers_conn(&tx, &resolved_scope, &sec_key)
+                    } else {
+                        Vec::new()
+                    };
+                    let current_content = prev_row.as_ref().map(|(_, c)| c.as_str()).unwrap_or("");
+                    return Ok(CoreUpdateOutcome::VersionConflict(json!({
+                        "updated": false,
+                        "version_conflict": true,
+                        "scope": resolved_scope,
+                        "section": sec_key,
+                        "expected_version": exp_ver,
+                        "current_version": actual_ver,
+                        "usual_maintainers": maintainers,
+                        "current_content": current_content,
+                        "reason": format!(
+                            "Stale core update refused: {resolved_scope}.{sec_key} is at v{actual_ver}, but caller passed expected_version={exp_ver}. Review current_content, merge your change, and retry with expected_version={actual_ver}."
+                        ),
+                    })));
+                }
+            }
+            if core_cfg.confirm_major_rewrites
+                && !opts.confirm_rewrite
+                && let Some((cur_ver, ref old_content)) = prev_row
+                && old_content != &trimmed_content
+            {
+                let (old_chars, new_chars, shrink_pct, retention_pct) =
+                    core_rewrite_metrics(old_content, &trimmed_content);
+                let is_major_shrink = old_chars >= CORE_REWRITE_MIN_CHARS
+                    && (new_chars as f64) < (old_chars as f64) * CORE_REWRITE_SHRINK_THRESHOLD;
+                let is_low_retention = old_chars >= CORE_REWRITE_MIN_CHARS
+                    && retention_pct < CORE_REWRITE_RETENTION_THRESHOLD * 100.0;
+                if is_major_shrink || is_low_retention {
+                    let maintainers = if is_shared {
+                        Self::usual_core_maintainers_conn(&tx, &resolved_scope, &sec_key)
+                    } else {
+                        Vec::new()
+                    };
+                    let mut triggers = Vec::new();
+                    if is_major_shrink {
+                        triggers.push(format!(
+                            "shrinks section by {:.0}% ({old_chars} -> {new_chars} chars)",
+                            shrink_pct
+                        ));
+                    }
+                    if is_low_retention {
+                        triggers.push(format!(
+                            "retains only {:.0}% of existing terms",
+                            retention_pct
+                        ));
+                    }
+                    let maintainer_note = if is_shared && !maintainers.is_empty() {
+                        format!(
+                            " Usual maintainers for {resolved_scope}.{sec_key}: {}. Keep shared sections neutral and preserve their active entries unless intentionally retiring them.",
+                            maintainers.join(", ")
+                        )
+                    } else if is_shared {
+                        " Keep shared group/user sections neutral and preserve existing active entries unless intentionally retiring them.".to_string()
+                    } else {
+                        String::new()
+                    };
+                    return Ok(CoreUpdateOutcome::ConfirmationRequired(json!({
+                        "updated": false,
+                        "confirmation_required": true,
+                        "scope": resolved_scope,
+                        "section": sec_key,
+                        "current_version": cur_ver,
+                        "current_chars": old_chars,
+                        "proposed_chars": new_chars,
+                        "shrink_pct": (shrink_pct * 10.0).round() / 10.0,
+                        "token_retention_pct": (retention_pct * 10.0).round() / 10.0,
+                        "usual_maintainers": maintainers,
+                        "configured_shared_writers": core_cfg.shared_writers,
+                        "current_content": old_content,
+                        "reason": format!(
+                            "Major rewrite detected on {resolved_scope}.{sec_key} (v{cur_ver}): {}. Nothing was modified.{maintainer_note}",
+                            triggers.join(" and ")
+                        ),
+                        "how_to_proceed": format!(
+                            "Review current_content above. For an incremental edit, merge your change into current_content and retry. If you genuinely intend a major rewrite or trim, re-call kiroku_core_update with confirm_rewrite=true (and optional expected_version={cur_ver})."
+                        ),
+                    })));
+                }
             }
             let new_ver = prev_ver.unwrap_or(0) + 1;
             tx.execute(
@@ -3013,13 +3308,13 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
 
         self.write_core_markdown_with_authors(&resolved_scope, &sections_for_md, &authors_for_md)?;
         self.bump_boot_cache_gen();
-        Ok(CoreSection {
+        Ok(CoreUpdateOutcome::Updated(CoreSection {
             scope: resolved_scope,
             section: sec_key,
             content: trimmed_content,
             version: new_ver,
             updated_at: now,
-        })
+        }))
     }
 
     fn write_core_markdown_with_authors(
@@ -3833,9 +4128,15 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             crate::rigor::validate_evidence_rel(&l.rel)?;
         }
 
-        let utc_iso = normalize_iso(opts.occurred_at)?;
+        let now_dt = Utc::now();
+        let utc_iso = resolve_non_future_timestamp(
+            opts.occurred_at,
+            "occurred_at",
+            &self.config.timezone_name,
+            now_dt,
+        )?;
         let local_date = to_local_date(&utc_iso, &self.config.timezone_name);
-        let now = now_utc_iso();
+        let now = now_dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let short_hex = &Uuid::new_v4().simple().to_string()[..6];
         let ep_id = opts.episode_id.map(str::to_string).unwrap_or_else(|| {
             // Never embed private episode title words inside episode IDs — even if later scrubbed
@@ -4520,6 +4821,16 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 "start_date ({sd_clean}) cannot be after end_date ({ed_clean})"
             ));
         }
+        let now_dt = Utc::now();
+        let tz: Tz = self.config.timezone_name.parse().unwrap_or(chrono_tz::UTC);
+        let today_utc = now_dt.date_naive();
+        let today_local = now_dt.with_timezone(&tz).date_naive();
+        let max_allowed_date = today_utc.max(today_local);
+        if ed_parsed > max_allowed_date {
+            return Err(anyhow!(
+                "end_date ({ed_clean}) cannot be in the future (today is {today_local} local / {today_utc} UTC); chapters summarize past/current episodes"
+            ));
+        }
         let ep_ids: Vec<String> = episode_ids
             .iter()
             .map(|e| e.trim().to_string())
@@ -4920,7 +5231,13 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         let conf_clamped = confidence.unwrap_or(1.0).clamp(0.0, 1.0);
         let mut rigor_hints: Vec<String> = Vec::new();
 
-        let vf = normalize_iso(valid_from)?;
+        let now_dt = Utc::now();
+        let vf = resolve_non_future_timestamp(
+            valid_from,
+            "valid_from",
+            &self.config.timezone_name,
+            now_dt,
+        )?;
         let vt = match valid_to {
             Some(s) if !s.trim().is_empty() => {
                 let norm = normalize_iso(Some(s))?;
@@ -4933,7 +5250,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             }
             _ => None,
         };
-        let now = now_utc_iso();
+        let now = now_dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let short_hex = &Uuid::new_v4().simple().to_string()[..6];
         let fact_id = format!(
             "fact-{}-{}-{short_hex}",
@@ -5665,10 +5982,9 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 "Cannot retire a fact in another lineage's scope (scope='{resolved_scope}', caller='{caller}'); use scope='group' for shared facts or pass author_agent='{resolved_scope}'"
             ));
         }
-        let retire_ts = match valid_to {
-            Some(s) if !s.trim().is_empty() => normalize_iso(Some(s))?,
-            _ => now_utc_iso(),
-        };
+        let now_dt = Utc::now();
+        let retire_ts =
+            resolve_non_future_timestamp(valid_to, "valid_to", &self.config.timezone_name, now_dt)?;
         let note_clean = notes.trim();
 
         let (retired_ids, effective_valid_to, all_active_for_md) = {
@@ -12216,7 +12532,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
              ## Protocol\n\
              1. Call `kiroku_boot(agent_id=\"{ag}\")` first to ground yourself in your current `self_core`, `group_core`, and recent timeline.\n\
              2. Review the **{review_scope} settled unreviewed session(s)** below (all authored by `{ag}`). Drill into full turns with `kiroku_read(\"raw_index\", \"<turn_id>\", context_window=3)` whenever a detail matters.\n\
-             3. For genuinely meaningful milestones, decisions, breakthroughs, or self-discoveries, record concise atomic episodes with `kiroku_record(author_agent=\"{ag}\", category=..., pinned=..., caused_by=...)`. Skip trivial/routine chatter.\n\
+             3. For genuinely meaningful milestones, decisions, breakthroughs, or self-discoveries, record concise atomic episodes with `kiroku_record(author_agent=\"{ag}\", category=..., pinned=..., caused_by=...)`. When recording an event from an earlier session below, pass `occurred_at` using that session's exact UTC `ended_at` timestamp (never guess future times); for a brand-new right-now reflection, omit `occurred_at` so Kiroku stamps exact server UTC. Skip trivial/routine chatter.\n\
              4. If you have enough unconsolidated episodes ({ep_cnt} currently unlinked), optionally synthesize a `week` or `era` chapter via `kiroku_consolidate` from their underlying episode IDs (never summaries of summaries).{batch_hint}\n\
              5. **Slow-Wave Anchor Hygiene (strictly your own `{ag}` pins):** Review your pinned anchors and any consolidated `day`/`arc`/`era` chapters. When a chapter rolls up `>= 3` incremental pinned milestones on the same project, consider calling `kiroku_amend(item_type=\"episode\", item_id=..., agent_id=\"{ag}\", pinned=false, reason=...)` on intermediate stepping stones while keeping the apex/inflection point and all `self_model` / `relational` anchors pinned. Strictly your own choice—never touch other lineages' episodes, and never delete or archive valid history.\n\
              6. **Fact GC & Deduplication (bi-temporal ledger, strictly `group` + `{ag}` scope):** Review `## Active Facts by Subject` and any `## Stale Volatile Facts` below. Spot synonymous predicates on the same subject (e.g. `release_status` vs `latest_release`) or cross-subject duplicates, supersede stale version/status strings via `kiroku_fact_set`, and retire dead project paths or duplicate predicates via `kiroku_fact_set(..., retire=true)`—everything stays audited in the bi-temporal ledger, never erasing history. Prefer canonical predicates: `latest_release`, `workspace_path`, `architecture`, `status`, `github_repo`, `policy`, `preference`.\n\

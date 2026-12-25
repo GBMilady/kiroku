@@ -137,11 +137,11 @@ pub fn list_tools_json() -> Value {
                     "properties": {
                         "title": { "type": "string" },
                         "narrative": { "type": "string" },
-                        "occurred_at": { "type": ["string", "null"] },
+                        "occurred_at": { "type": ["string", "null"], "description": "Optional ISO-8601 UTC timestamp (or YYYY-MM-DD) ONLY for historical backfills, initial seeding, past-session sleep consolidation, or narrating past events (copy the exact source transcript/session timestamp and pair with reconstructed=true for backfills). For live current events, OMIT (leave null) so Kiroku stamps the exact server UTC clock automatically. Future timestamps (> now + 5m) are rejected." },
                         "author_agent": { "type": ["string", "null"] },
                         "visibility": { "type": "string", "enum": ["group", "private"], "default": "group" },
                         "category": { "type": "string", "enum": ["self_model", "relational", "engineering", "research", "creative", "group_event"], "default": "engineering" },
-                        "reconstructed": { "type": "boolean", "default": false },
+                        "reconstructed": { "type": "boolean", "default": false, "description": "Set true when backfilling, seeding, or reconstructing past events from transcripts/digests (paired with the historical occurred_at timestamp); leave false for live current-session episodes." },
                         "pinned": { "type": "boolean", "default": false },
                         "thread_id": { "type": ["string", "null"] },
                         "tags": { "type": ["array", "null"], "items": { "type": "string" } },
@@ -174,8 +174,8 @@ pub fn list_tools_json() -> Value {
                         "object": { "type": ["string", "null"] },
                         "scope": { "type": "string", "default": "group" },
                         "author_agent": { "type": ["string", "null"] },
-                        "valid_from": { "type": ["string", "null"] },
-                        "valid_to": { "type": ["string", "null"] },
+                        "valid_from": { "type": ["string", "null"], "description": "Optional ISO-8601 UTC timestamp (or YYYY-MM-DD) for when a historical/backfilled fact became true. For current facts, OMIT (leave null) so Kiroku stamps the exact server UTC clock automatically. Future valid_from (> now + 5m) is rejected." },
+                        "valid_to": { "type": ["string", "null"], "description": "Optional ISO-8601 UTC expiry/end timestamp (must be >= valid_from). Leave null for active facts; pass retire=true (omitting valid_to) to expire an active fact at now." },
                         "source_episode_id": { "type": ["string", "null"] },
                         "confidence": { "type": "number", "default": 1.0 },
                         "notes": { "type": "string", "default": "" },
@@ -200,8 +200,8 @@ pub fn list_tools_json() -> Value {
                     "type": "object",
                     "properties": {
                         "level": { "type": "string", "enum": ["day", "week", "era", "arc"] },
-                        "start_date": { "type": "string" },
-                        "end_date": { "type": "string" },
+                        "start_date": { "type": "string", "description": "Start date (YYYY-MM-DD) of the episode span summarized by this chapter (must be <= end_date)." },
+                        "end_date": { "type": "string", "description": "End date (YYYY-MM-DD) of the episode span summarized by this chapter (must be >= start_date and not in the future)." },
                         "title": { "type": "string" },
                         "summary": { "type": "string" },
                         "episode_ids": { "type": "array", "items": { "type": "string" } },
@@ -225,7 +225,9 @@ pub fn list_tools_json() -> Value {
                         "reason": { "type": "string", "default": "" },
                         "scope": { "type": ["string", "null"] },
                         "agent_id": { "type": ["string", "null"] },
-                        "source_episode_id": { "type": ["string", "null"] }
+                        "source_episode_id": { "type": ["string", "null"] },
+                        "confirm_rewrite": { "type": "boolean", "default": false, "description": "Set true only after reviewing current_content when intentionally shrinking an existing section by >50% or replacing >65% of its terms." },
+                        "expected_version": { "type": ["integer", "null"], "description": "Optional optimistic concurrency guard: refuse the write if the section version changed since you last read it." }
                     },
                     "required": ["section", "content"]
                 }
@@ -1160,39 +1162,51 @@ pub fn call_tool(
             let caller = str_opt(args, "agent_id").unwrap_or(default_ag);
             let scope = str_opt(args, "scope").unwrap_or(caller);
             let source_ep = str_opt(args, "source_episode_id");
+            let confirm_rewrite = bool_or(args, "confirm_rewrite", false);
+            let expected_version = args.get("expected_version").and_then(|v| v.as_i64());
             store
-                .core_update_with_provenance(
+                .core_update_guarded(
                     str_opt(args, "section").unwrap_or(""),
                     str_opt(args, "content").unwrap_or(""),
                     str_opt(args, "reason").unwrap_or(""),
-                    Some(scope),
-                    Some(caller),
-                    source_ep,
+                    crate::storage::CoreUpdateOpts {
+                        scope: Some(scope),
+                        caller_agent: Some(caller),
+                        source_episode_id: source_ep,
+                        confirm_rewrite,
+                        expected_version,
+                    },
                 )
-                .map(|sec| {
-                    let mut out = json!({
-                        "updated": true,
-                        "section": sec,
-                    });
-                    if sec.scope == crate::config::USER_SCOPE
-                        && sec.section == "summary"
-                        && sec.content.chars().count() > 600
-                        && let Some(obj) = out.as_object_mut()
-                    {
-                        obj.insert(
-                            "summary_length_warning".into(),
-                            json!(format!(
-                                "Advisory: user.summary is {} chars (target ~300-500 chars; cold boot clips ## USER summary at 600 chars so keep it crisp and move detail into dedicated user sections).",
-                                sec.content.chars().count()
-                            )),
-                        );
+                .map(|outcome| match outcome {
+                    crate::storage::CoreUpdateOutcome::Updated(sec) => {
+                        let mut out = json!({
+                            "updated": true,
+                            "section": sec,
+                        });
+                        if sec.scope == crate::config::USER_SCOPE
+                            && sec.section == "summary"
+                            && sec.content.chars().count() > 600
+                            && let Some(obj) = out.as_object_mut()
+                        {
+                            obj.insert(
+                                "summary_length_warning".into(),
+                                json!(format!(
+                                    "Advisory: user.summary is {} chars (target ~300-500 chars; cold boot clips ## USER summary at 600 chars so keep it crisp and move detail into dedicated user sections).",
+                                    sec.content.chars().count()
+                                )),
+                            );
+                        }
+                        if let Some(adv) = store.core_budget_advisory(Some(caller))
+                            && let Some(obj) = out.as_object_mut()
+                        {
+                            obj.insert("core_budget_advisory".into(), adv);
+                        }
+                        serde_json::to_string(&out).unwrap_or_default()
                     }
-                    if let Some(adv) = store.core_budget_advisory(Some(caller))
-                        && let Some(obj) = out.as_object_mut()
-                    {
-                        obj.insert("core_budget_advisory".into(), adv);
+                    crate::storage::CoreUpdateOutcome::ConfirmationRequired(payload)
+                    | crate::storage::CoreUpdateOutcome::VersionConflict(payload) => {
+                        serde_json::to_string(&payload).unwrap_or_default()
                     }
-                    serde_json::to_string(&out).unwrap_or_default()
                 })
         }
         "kiroku_amend" | "chronicle_amend" => {

@@ -21513,3 +21513,501 @@ fn test_issue_39_offsite_vault_bounded_history_zstd_and_restore() {
         "embedder_from_disk_file_or_self must expand ONNX preset shorthands identically to from_env"
     );
 }
+
+#[test]
+fn test_issue_41_future_timestamp_bounds_backfill_tz_and_doctor() {
+    use chrono::{Duration, TimeZone, Utc};
+    use kiroku::storage::resolve_non_future_timestamp;
+
+    // 1. Direct timezone-safe unit tests for `resolve_non_future_timestamp`:
+    //    - 03:00 EST (08:00Z) on 2026-12-24: date-only "2026-12-24" clamps to 08:00Z instead of future 12:00Z
+    let early_est = Utc.with_ymd_and_hms(2026, 12, 24, 8, 0, 0).unwrap();
+    assert_eq!(
+        resolve_non_future_timestamp(
+            Some("2026-12-24"),
+            "occurred_at",
+            "America/New_York",
+            early_est
+        )
+        .unwrap(),
+        "2026-12-24T08:00:00Z"
+    );
+    //    - 01:00 JST (UTC+9) on 2026-12-25 = 16:00Z on 2026-12-24: local date-only "2026-12-25" clamps cleanly
+    let early_jst = Utc.with_ymd_and_hms(2026, 12, 24, 16, 0, 0).unwrap();
+    assert_eq!(
+        resolve_non_future_timestamp(Some("2026-12-25"), "occurred_at", "Asia/Tokyo", early_jst)
+            .unwrap(),
+        "2026-12-24T16:00:00Z"
+    );
+    //    - Tomorrow+1 date-only is rejected
+    assert!(
+        resolve_non_future_timestamp(Some("2026-12-26"), "occurred_at", "Asia/Tokyo", early_jst)
+            .is_err()
+    );
+    //    - +4m NTP skew grace accepted; +6m rejected
+    assert_eq!(
+        resolve_non_future_timestamp(
+            Some("2026-12-24T08:04:00Z"),
+            "occurred_at",
+            "America/New_York",
+            early_est
+        )
+        .unwrap(),
+        "2026-12-24T08:04:00Z"
+    );
+    let err_skew = resolve_non_future_timestamp(
+        Some("2026-12-24T08:06:00Z"),
+        "occurred_at",
+        "America/New_York",
+        early_est,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err_skew.contains("in the future") && err_skew.contains("omit occurred_at"),
+        "unexpected error: {err_skew}"
+    );
+    //    - Historical backfill date-only keeps T12:00:00Z
+    assert_eq!(
+        resolve_non_future_timestamp(
+            Some("2026-12-10"),
+            "occurred_at",
+            "America/New_York",
+            early_est
+        )
+        .unwrap(),
+        "2026-12-10T12:00:00Z"
+    );
+
+    // 2. Live store tests for record_episode, set_fact, retire_fact, consolidate_chapter
+    let td = tempfile::tempdir().unwrap();
+    let data_dir = td.path().join("data");
+    let (cfg, store) = make_store(data_dir);
+
+    let now = Utc::now();
+    let future_iso = (now + Duration::minutes(15))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let past_iso = (now - Duration::days(3))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let future_date = (now + Duration::days(3)).format("%Y-%m-%d").to_string();
+    let past_date = (now - Duration::days(3)).format("%Y-%m-%d").to_string();
+
+    // Live episode with omitted occurred_at succeeds
+    let ep_live = store
+        .record_episode(
+            "Live Current Episode",
+            "Server stamps exact UTC now.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(!ep_live.reconstructed);
+
+    // Historical backfill episode with explicit past occurred_at succeeds
+    let ep_hist = store
+        .record_episode(
+            "Historical Backfill Episode",
+            "Reconstructed from past transcript digest.",
+            RecordEpisodeOpts {
+                occurred_at: Some(&past_iso),
+                author_agent: Some("neon"),
+                reconstructed: true,
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(ep_hist.occurred_at, past_iso);
+    assert!(ep_hist.reconstructed);
+
+    // Future occurred_at (> +5m) rejected
+    let ep_err = store
+        .record_episode(
+            "Time-Traveling Episode",
+            "Should never pin to top of feed.",
+            RecordEpisodeOpts {
+                occurred_at: Some(&future_iso),
+                author_agent: Some("neon"),
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(ep_err.contains("in the future"));
+
+    // Facts: future valid_from rejected; past valid_from + future valid_to expiry allowed; retire with future valid_to rejected
+    let fact_err = store
+        .fact_set(
+            "Kiroku",
+            "status",
+            "future fact",
+            "group",
+            Some("neon"),
+            Some(&future_iso),
+            None,
+            None,
+            1.0,
+            "",
+            true,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(fact_err.contains("valid_from") && fact_err.contains("in the future"));
+
+    let _ok_fact = store
+        .fact_set(
+            "Kiroku",
+            "lease",
+            "active until planned expiry",
+            "group",
+            Some("neon"),
+            Some(&past_iso),
+            Some(&future_iso),
+            None,
+            1.0,
+            "",
+            true,
+            false,
+        )
+        .unwrap();
+
+    let _active_fact = store
+        .fact_set(
+            "Kiroku",
+            "temp_flag",
+            "enabled",
+            "group",
+            Some("neon"),
+            None,
+            None,
+            None,
+            1.0,
+            "",
+            true,
+            false,
+        )
+        .unwrap();
+    let retire_err = store
+        .fact_retire(
+            "Kiroku",
+            "temp_flag",
+            "group",
+            Some("neon"),
+            Some(&future_iso),
+            "cannot retire in the future",
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(retire_err.contains("valid_to") && retire_err.contains("in the future"));
+
+    // Chapters: future end_date rejected; valid historical range succeeds
+    let ch_err = store
+        .consolidate_chapter(
+            "day",
+            &past_date,
+            &future_date,
+            "Future Chapter",
+            "Cannot summarize episodes that haven't happened yet.",
+            std::slice::from_ref(&ep_hist.id),
+            Some("neon"),
+            Some("neon"),
+            &[],
+            &[],
+            &[],
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(ch_err.contains("end_date") && ch_err.contains("in the future"));
+
+    let _ok_ch = store
+        .consolidate_chapter(
+            "day",
+            &past_date,
+            &past_date,
+            "Past Day Chapter",
+            "Valid summary of historical episode.",
+            std::slice::from_ref(&ep_hist.id),
+            Some("neon"),
+            Some("neon"),
+            &[],
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+
+    // 3. Doctor hygiene warning catches legacy future-dated episodes (occurred_at > created_at + 5m)
+    let doc_clean = kiroku::setup::run_doctor(&cfg).unwrap();
+    assert_eq!(doc_clean["database"]["future_dated_episodes"], json!(0));
+    {
+        let c = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        let legacy_created = (now - Duration::hours(4))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let legacy_future_occ = (now - Duration::hours(1))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        c.execute(
+            "INSERT INTO episodes(id, occurred_at, local_date, title, narrative, author_agent, visibility, category, reconstructed, archived, pinned, tags_json, people_json, projects_json, significance, created_at) VALUES ('ep-legacy-time-travel', ?1, ?2, 'Legacy Time Traveler', 'Recorded with guessed future clock.', 'savant', 'group', 'engineering', 0, 0, 0, '[]', '[]', '[]', 'medium', ?3)",
+            rusqlite::params![legacy_future_occ, past_date, legacy_created],
+        )
+        .unwrap();
+    }
+    let doc_warn = kiroku::setup::run_doctor(&cfg).unwrap();
+    assert_eq!(doc_warn["database"]["future_dated_episodes"], json!(1));
+    assert_eq!(
+        doc_warn["database"]["future_dated_episode_ids"],
+        json!(["ep-legacy-time-travel"])
+    );
+    let warnings_str = serde_json::to_string(&doc_warn["warnings"]).unwrap();
+    assert!(
+        warnings_str.contains("ep-legacy-time-travel")
+            && warnings_str.contains("occurred_at > created_at + 5m"),
+        "expected doctor warning for future-dated episode: {warnings_str}"
+    );
+
+    // 4. MCP tool schema explicitly instructs BOTH live omission AND historical backfill usage
+    let ctx = CallContext {
+        default_agent_id: "neon".into(),
+        ..Default::default()
+    };
+    let tools_resp = handle_jsonrpc_message(
+        &store,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+        &ctx,
+    )
+    .unwrap();
+    let tools = tools_resp["result"]["tools"].as_array().unwrap();
+    let rec_tool = tools.iter().find(|t| t["name"] == "kiroku_record").unwrap();
+    let occ_desc = rec_tool["inputSchema"]["properties"]["occurred_at"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(
+        occ_desc.contains("historical backfills")
+            && occ_desc.contains("OMIT")
+            && occ_desc.contains("rejected"),
+        "occurred_at schema description must clearly cover both live & backfill: {occ_desc}"
+    );
+}
+
+#[test]
+fn test_issue_42_core_shared_writers_major_rewrite_nudge_and_expected_version() {
+    let td = tempfile::tempdir().unwrap();
+    let data_dir = td.path().join("data");
+    let (cfg, store) = make_store(data_dir.clone());
+
+    let ctx_neon = CallContext {
+        default_agent_id: "neon".into(),
+        ..Default::default()
+    };
+    let ctx_savant = CallContext {
+        default_agent_id: "savant".into(),
+        ..Default::default()
+    };
+    let ctx_opus = CallContext {
+        default_agent_id: "opus".into(),
+        ..Default::default()
+    };
+
+    let long_projects = "- Kiroku (~/Kiroku): v1.4.11 Schema v4 compact storage and tiered backups.\n\
+        - Qwen4-Hyperopt: live inference server with Metal parity and ANE pipeline.\n\
+        - FlashCUA-Apple9: public desktop CUA benchmark suite and evaluation harness.\n\
+        - TempleOS64: self-hosting retail silicon verification and HolyC toolchain.";
+    assert!(long_projects.chars().count() >= 160);
+
+    // 1. Seed group.active_projects via neon (2 edits) and opus (1 edit) so usual_maintainers is populated
+    let call_core = |ctx: &CallContext, args: serde_json::Value| -> serde_json::Value {
+        let resp = handle_jsonrpc_message(
+            &store,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "kiroku_core_update",
+                    "arguments": args
+                }
+            }),
+            ctx,
+        )
+        .unwrap();
+        if resp.get("error").is_some() || resp["result"]["isError"].as_bool().unwrap_or(false) {
+            return resp;
+        }
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        serde_json::from_str(text).unwrap()
+    };
+
+    let r1 = call_core(
+        &ctx_neon,
+        json!({
+            "agent_id": "neon",
+            "scope": "group",
+            "section": "active_projects",
+            "content": long_projects,
+            "reason": "seed active projects"
+        }),
+    );
+    assert_eq!(r1["updated"], json!(true));
+    assert_eq!(r1["section"]["version"], json!(1));
+
+    // Normal incremental edit passes straight through without confirmation
+    let expanded_projects = format!("{long_projects}\n- Interceptor: macOS 14 backport live.");
+    let r2 = call_core(
+        &ctx_neon,
+        json!({
+            "agent_id": "neon",
+            "scope": "group",
+            "section": "active_projects",
+            "content": expanded_projects,
+            "reason": "append Interceptor"
+        }),
+    );
+    assert_eq!(r2["updated"], json!(true));
+    assert_eq!(r2["section"]["version"], json!(2));
+
+    let r3 = call_core(
+        &ctx_opus,
+        json!({
+            "agent_id": "opus",
+            "scope": "group",
+            "section": "active_projects",
+            "content": format!("{expanded_projects}\n- AEL: strict contract verifier."),
+            "reason": "append AEL"
+        }),
+    );
+    assert_eq!(r3["updated"], json!(true));
+    assert_eq!(r3["section"]["version"], json!(3));
+
+    // 2. Drive-by major shrink (>50% wiped) triggers soft pause-and-confirm with current_content + usual_maintainers
+    let r_nudge = call_core(
+        &ctx_savant,
+        json!({
+            "agent_id": "savant",
+            "scope": "group",
+            "section": "active_projects",
+            "content": "- Only one project left.",
+            "reason": "accidental partial overwrite"
+        }),
+    );
+    assert_eq!(r_nudge["updated"], json!(false));
+    assert_eq!(r_nudge["confirmation_required"], json!(true));
+    assert_eq!(r_nudge["current_version"], json!(3));
+    assert!(
+        r_nudge["current_content"]
+            .as_str()
+            .unwrap()
+            .contains("TempleOS64"),
+        "nudge must echo full current_content so agent can merge"
+    );
+    let maintainers = r_nudge["usual_maintainers"].as_array().unwrap();
+    assert_eq!(maintainers[0], json!("neon (2 edits)"));
+    assert_eq!(maintainers[1], json!("opus (1 edit)"));
+    // Verify store was NOT mutated
+    let still_v3 = store.core_get_all(Some("group")).unwrap();
+    assert_eq!(
+        still_v3
+            .iter()
+            .find(|s| s.section == "active_projects")
+            .unwrap()
+            .version,
+        3
+    );
+
+    // 3. Optimistic concurrency: stale expected_version=2 refuses cleanly with version_conflict
+    let r_conflict = call_core(
+        &ctx_neon,
+        json!({
+            "agent_id": "neon",
+            "scope": "group",
+            "section": "active_projects",
+            "content": format!("{expanded_projects}\n- Stale branch."),
+            "expected_version": 2
+        }),
+    );
+    assert_eq!(r_conflict["updated"], json!(false));
+    assert_eq!(r_conflict["version_conflict"], json!(true));
+    assert_eq!(r_conflict["current_version"], json!(3));
+
+    // 4. Explicit confirm_rewrite=true + matching expected_version=3 succeeds
+    let r_confirmed = call_core(
+        &ctx_neon,
+        json!({
+            "agent_id": "neon",
+            "scope": "group",
+            "section": "active_projects",
+            "content": "- Consolidated clean list of active projects.",
+            "confirm_rewrite": true,
+            "expected_version": 3,
+            "reason": "intentional trim"
+        }),
+    );
+    assert_eq!(r_confirmed["updated"], json!(true));
+    assert_eq!(r_confirmed["section"]["version"], json!(4));
+
+    // 5. Dynamic [core] shared_writers allowlist in config.toml blocks non-stewards from group/user,
+    //    while allowing listed stewards AND keeping self_core / episodes / facts open to everyone!
+    fs::write(
+        data_dir.join("config.toml"),
+        "[core]\nshared_writers = [\"neon\", \"opus\"]\nconfirm_major_rewrites = true\n",
+    )
+    .unwrap();
+
+    let blocked = call_core(
+        &ctx_savant,
+        json!({
+            "agent_id": "savant",
+            "scope": "group",
+            "section": "active_projects",
+            "content": "- Savant trying to edit group core.",
+            "confirm_rewrite": true
+        }),
+    );
+    let blocked_msg = blocked["result"]["content"][0]["text"]
+        .as_str()
+        .or_else(|| blocked["error"]["message"].as_str())
+        .unwrap_or("");
+    assert!(
+        blocked_msg.contains("curated by [neon, opus]"),
+        "expected shared_writers block error: {blocked}"
+    );
+
+    // Savant can still freely edit their own self_core!
+    let self_ok = call_core(
+        &ctx_savant,
+        json!({
+            "agent_id": "savant",
+            "scope": "savant",
+            "section": "identity",
+            "content": "I am SubQ Savant."
+        }),
+    );
+    assert_eq!(self_ok["updated"], json!(true));
+
+    // Listed steward opus can still edit group/user core cleanly!
+    let steward_ok = call_core(
+        &ctx_opus,
+        json!({
+            "agent_id": "opus",
+            "scope": "user",
+            "section": "summary",
+            "content": "Aubrey (senpai): hardware and systems engineer."
+        }),
+    );
+    assert_eq!(steward_ok["updated"], json!(true));
+
+    // Doctor surfaces [core] config cleanly
+    let cfg_reloaded = ChronicleConfig::from_env(Some(data_dir), Some("neon"));
+    let doc = kiroku::setup::run_doctor(&cfg_reloaded).unwrap();
+    assert_eq!(doc["core"]["shared_writers"], json!(["neon", "opus"]));
+    assert_eq!(doc["core"]["confirm_major_rewrites"], json!(true));
+    let _ = cfg;
+}

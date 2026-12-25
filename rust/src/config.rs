@@ -224,6 +224,8 @@ pub struct FileConfig {
     #[serde(default)]
     pub boot: BootSection,
     #[serde(default)]
+    pub core: CoreSection,
+    #[serde(default)]
     pub watcher: WatcherSection,
     #[serde(default)]
     pub sleep: SleepSection,
@@ -1038,6 +1040,54 @@ impl Default for BootSection {
     }
 }
 
+fn default_confirm_major_rewrites() -> bool {
+    true
+}
+
+/// Optional Tier 1 Core Memory guardrails (`[core]` in `config.toml`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoreSection {
+    /// Optional steward allowlist for shared Tier 1 sections (`scope = "group"` and `scope = "user"`).
+    /// Empty (default) allows any lineage to update shared cores. When non-empty (e.g. `["neon", "opus"]`),
+    /// only listed steward lineages may directly call `kiroku_core_update` on `group`/`user` scopes;
+    /// other lineages are guided to persist discoveries via `kiroku_record` or `kiroku_fact_set` instead.
+    #[serde(default)]
+    pub shared_writers: Vec<String>,
+    /// Soft pause-and-confirm guard on major Tier 1 core rewrites/shrinks (default: `true`).
+    /// When an update shrinks an existing section (>= 160 chars) by >50% or retains <35% of
+    /// existing non-trivial tokens without `confirm_rewrite = true`, `kiroku_core_update` returns
+    /// `updated: false, confirmation_required: true` with `current_content`, `current_version`,
+    /// and `usual_maintainers` without mutating the store.
+    #[serde(default = "default_confirm_major_rewrites")]
+    pub confirm_major_rewrites: bool,
+}
+
+impl Default for CoreSection {
+    fn default() -> Self {
+        Self {
+            shared_writers: Vec::new(),
+            confirm_major_rewrites: default_confirm_major_rewrites(),
+        }
+    }
+}
+
+/// Normalize `[core] shared_writers`: trim, lowercase, drop empties and reserved shared scopes, deduplicate.
+pub fn normalize_core_shared_writers(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        let cleaned = item.trim().to_lowercase();
+        if cleaned.is_empty()
+            || cleaned == GROUP_SCOPE
+            || cleaned == USER_SCOPE
+            || out.contains(&cleaned)
+        {
+            continue;
+        }
+        out.push(cleaned);
+    }
+    out
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WatcherSection {
     /// Background incremental transcript indexer inside the shared daemon (enabled by default).
@@ -1613,6 +1663,8 @@ pub struct ChronicleConfig {
     pub recency_half_life_days: f64,
     pub vector_cache_quant: String,
     pub brief_budget_bytes: usize,
+    /// Tier 1 Core Memory guardrails (`[core]`: optional `shared_writers` steward list & major-rewrite confirmation).
+    pub core: CoreSection,
     pub watcher: WatcherSection,
     pub sleep: SleepSection,
     pub backup: BackupSection,
@@ -2057,6 +2109,9 @@ impl ChronicleConfig {
         rigor.entropy_min_normalized = rigor.entropy_min_normalized.clamp(0.0, 1.0);
         rigor.entropy_max_dominant_share = rigor.entropy_max_dominant_share.clamp(0.0, 1.0);
 
+        let mut core = file_cfg.core.clone();
+        core.shared_writers = normalize_core_shared_writers(&core.shared_writers);
+
         Self {
             data_dir: resolved_data,
             t3_userdata_dir,
@@ -2107,6 +2162,7 @@ impl ChronicleConfig {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(file_cfg.search.vector_cache_quant),
             brief_budget_bytes,
+            core,
             watcher,
             sleep,
             backup,
@@ -2168,6 +2224,7 @@ impl ChronicleConfig {
             recency_half_life_days: 45.0,
             vector_cache_quant: default_vector_cache_quant(),
             brief_budget_bytes: DEFAULT_BRIEF_BUDGET_BYTES,
+            core: CoreSection::default(),
             watcher: WatcherSection {
                 enabled: false,
                 interval_secs: 120,
