@@ -260,6 +260,8 @@ pub struct HmacProvisionResult {
 pub struct RigorSnapshot {
     pub has_schema: bool,
     pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_error: Option<String>,
     pub tagged_episodes: i64,
     pub tagged_facts: i64,
     pub evidence_links: i64,
@@ -432,6 +434,8 @@ pub struct SpotlightResponse {
     pub total: usize,
     pub counts: HashMap<String, usize>,
     pub hits: Vec<SpotlightHit>,
+    #[serde(default)]
+    pub corrupt_raw_skipped: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1166,7 +1170,7 @@ pub fn detect_dual_db_conflict(dir: &Path) -> Option<String> {
 
 fn resolve_db_in_dir(dir: &Path) -> PathBuf {
     let primary = dir.join("chronicle.db");
-    let legacy = dir.join("kiroku.db");
+    let modern = dir.join("kiroku.db");
     if let Some(msg) = detect_dual_db_conflict(dir) {
         eprintln!("[kiroku-chronicle] Warning: {msg}");
         return primary;
@@ -1174,17 +1178,18 @@ fn resolve_db_in_dir(dir: &Path) -> PathBuf {
     if is_nonempty_db_file(&primary) {
         return primary;
     }
-    // Never let a 0-byte stub `chronicle.db` shadow a populated legacy `kiroku.db`.
-    if is_nonempty_db_file(&legacy) {
-        return legacy;
+    // Never let a 0-byte stub `chronicle.db` shadow a populated `kiroku.db`.
+    if is_nonempty_db_file(&modern) {
+        return modern;
     }
     if primary.exists() {
         return primary;
     }
-    if legacy.exists() {
-        return legacy;
+    if modern.exists() {
+        return modern;
     }
-    primary
+    // Brand-new directories default to `kiroku.db`, matching `rust/src/config.rs::db_path()`.
+    modern
 }
 
 pub fn os_kiroku_config_dir() -> Option<PathBuf> {
@@ -1286,7 +1291,10 @@ pub fn save_preferred_data_dir(data_dir: &Path) -> Result<PathBuf> {
     Ok(prefs_file)
 }
 
-fn select_existing_db_candidate(candidates: &[PathBuf]) -> Option<PathBuf> {
+fn select_existing_db_candidate(
+    candidates: &[PathBuf],
+    default_dir: Option<&Path>,
+) -> Option<PathBuf> {
     let existing: Vec<PathBuf> = candidates
         .iter()
         .filter(|p| is_nonempty_db_file(p))
@@ -1295,7 +1303,34 @@ fn select_existing_db_candidate(candidates: &[PathBuf]) -> Option<PathBuf> {
     if existing.is_empty() {
         return None;
     }
-    // 1. Live running daemon always wins (never attach to a stale/test DB over an active daemon).
+    // 0. If the CLI default directory already has a non-empty DB, prefer it over a stray live
+    //    daemon in a secondary path (follow a secondary live daemon only when default_dir has no store).
+    if let Some(def_dir) = default_dir {
+        let same_dir = |a: &Path, b: &Path| -> bool {
+            if a == b {
+                return true;
+            }
+            match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+                (Ok(ca), Ok(cb)) => ca == cb,
+                _ => false,
+            }
+        };
+        let in_default: Vec<PathBuf> = existing
+            .iter()
+            .filter(|p| p.parent().is_some_and(|dir| same_dir(dir, def_dir)))
+            .cloned()
+            .collect();
+        if !in_default.is_empty() {
+            if let Some(chronicle) = in_default
+                .iter()
+                .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("chronicle.db"))
+            {
+                return Some(chronicle.clone());
+            }
+            return in_default.into_iter().next();
+        }
+    }
+    // 1. Live running daemon wins when the CLI default directory has no store.
     if let Some(live) = existing
         .iter()
         .find(|p| p.parent().is_some_and(|dir| probe_daemon_live(dir).0))
@@ -1316,14 +1351,14 @@ fn select_existing_db_candidate(candidates: &[PathBuf]) -> Option<PathBuf> {
     }) {
         return Some(cfg_any.clone());
     }
-    // 3. Any canonical `chronicle.db` before legacy `kiroku.db`.
+    // 3. Any canonical `chronicle.db` before `kiroku.db`.
     if let Some(chronicle) = existing
         .iter()
         .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("chronicle.db"))
     {
         return Some(chronicle.clone());
     }
-    // 4. First remaining existing legacy DB.
+    // 4. First remaining existing DB.
     existing.into_iter().next()
 }
 
@@ -1390,7 +1425,7 @@ pub fn resolve_db_path() -> PathBuf {
         return resolve_db_in_dir(&pref_dir);
     }
 
-    // Standard creation default matching rust/src/config.rs::default_data_dir()
+    // Standard creation default matching rust/src/config.rs::default_data_dir() + db_path() (`kiroku.db`)
     let sibling_dirs = cli_sibling_data_dirs();
     let exe_in_root_bin_data = std::env::current_exe().ok().and_then(|exe| {
         let parent = exe.parent()?;
@@ -1401,32 +1436,56 @@ pub fn resolve_db_path() -> PathBuf {
             None
         }
     });
+    let bin_name = if cfg!(windows) {
+        "kiroku.exe"
+    } else {
+        "kiroku"
+    };
+    let path_cli_portable_data = find_in_path(bin_name).and_then(|bin| {
+        let resolved = std::fs::canonicalize(&bin).unwrap_or(bin);
+        let parent = resolved.parent()?;
+        if parent
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("bin"))
+        {
+            let data = parent.parent()?.join("data");
+            data.is_dir().then_some(data)
+        } else {
+            None
+        }
+    });
 
     let default_target = if let Some(ref data) = exe_in_root_bin_data {
-        data.join("chronicle.db")
+        data.join("kiroku.db")
     } else if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
         && !xdg.trim().is_empty()
     {
         expand_tilde_path(xdg.trim(), home.as_deref())
             .join("kiroku")
-            .join("chronicle.db")
+            .join("kiroku.db")
     } else if cfg!(windows)
         && let Ok(local_app) = std::env::var("LOCALAPPDATA")
         && !local_app.trim().is_empty()
     {
         PathBuf::from(local_app.trim())
             .join("kiroku")
-            .join("chronicle.db")
+            .join("kiroku.db")
     } else if let Some(ref h) = home {
         h.join(".local")
             .join("share")
             .join("kiroku")
-            .join("chronicle.db")
+            .join("kiroku.db")
     } else {
-        PathBuf::from("chronicle.db")
+        PathBuf::from("kiroku.db")
     };
 
-    // Check existing stores (CLI Rule 1 `<root>/data`, canonical XDG/LocalAppData, portable ~/Kiroku/data, and legacy kiroku.db)
+    let cli_default_dir = exe_in_root_bin_data
+        .clone()
+        .or(path_cli_portable_data)
+        .or_else(|| default_target.parent().map(Path::to_path_buf));
+
+    // Check existing stores (CLI Rule 1 `<root>/data`, canonical XDG/LocalAppData, portable ~/Kiroku/data, and kiroku.db)
     let mut existing_candidates: Vec<PathBuf> = Vec::new();
     let mut push_unique = |p: PathBuf| {
         if !existing_candidates.contains(&p) {
@@ -1436,7 +1495,9 @@ pub fn resolve_db_path() -> PathBuf {
     for sdir in &sibling_dirs {
         push_unique(sdir.join("chronicle.db"));
     }
-    push_unique(default_target.clone());
+    if let Some(parent) = default_target.parent() {
+        push_unique(parent.join("chronicle.db"));
+    }
     if let Some(ref h) = home {
         push_unique(h.join("Kiroku").join("data").join("chronicle.db"));
         push_unique(
@@ -1449,9 +1510,7 @@ pub fn resolve_db_path() -> PathBuf {
     for sdir in &sibling_dirs {
         push_unique(sdir.join("kiroku.db"));
     }
-    if let Some(parent) = default_target.parent() {
-        push_unique(parent.join("kiroku.db"));
-    }
+    push_unique(default_target.clone());
     if let Some(ref h) = home {
         push_unique(h.join("Kiroku").join("data").join("kiroku.db"));
         push_unique(
@@ -1461,7 +1520,9 @@ pub fn resolve_db_path() -> PathBuf {
                 .join("kiroku.db"),
         );
     }
-    if let Some(selected) = select_existing_db_candidate(&existing_candidates) {
+    if let Some(selected) =
+        select_existing_db_candidate(&existing_candidates, cli_default_dir.as_deref())
+    {
         if let Some(dir) = selected.parent()
             && let Some(msg) = detect_dual_db_conflict(dir)
         {
@@ -1575,6 +1636,33 @@ impl DesktopStore {
         *guard = new_db_path;
     }
 
+    /// Re-check `self.data_dir()` when the cached `self.db_path()` is missing or 0 bytes:
+    /// if a non-empty sibling `kiroku.db` or `chronicle.db` now exists (e.g. initialized by
+    /// `kiroku init` or Autonomous Agent Handoff), immediately repoint `self` so polls detect
+    /// the new store without requiring an app restart.
+    pub fn refresh_db_path_in_data_dir(&self) -> PathBuf {
+        let current = self.db_path();
+        if is_nonempty_db_file(&current) {
+            return current;
+        }
+        let dir = self.data_dir();
+        let modern = dir.join("kiroku.db");
+        let legacy = dir.join("chronicle.db");
+        let replacement = match (is_nonempty_db_file(&modern), is_nonempty_db_file(&legacy)) {
+            (true, false) => Some(modern),
+            (false, true) => Some(legacy),
+            (true, true) => Some(legacy),
+            (false, false) => None,
+        };
+        if let Some(next) = replacement {
+            if next != current {
+                self.repoint(next.clone());
+            }
+            return next;
+        }
+        current
+    }
+
     /// Validate a user-selected directory (or DB file path), reject dual-DB ambiguity or missing DB,
     /// persist `preferred_data_dir` in the OS config dir `desktop_prefs.json`, and re-point `self`.
     pub fn locate_and_repoint_store(&self, selected_path: &Path) -> LocateStoreResult {
@@ -1649,7 +1737,9 @@ impl DesktopStore {
             };
         };
 
-        let canon_dir = std::fs::canonicalize(&target_dir).unwrap_or_else(|_| target_dir.clone());
+        let canon_dir = simplify_windows_verbatim_path(
+            &std::fs::canonicalize(&target_dir).unwrap_or_else(|_| target_dir.clone()),
+        );
         let canon_db = if let Some(fname) = chosen_db.file_name() {
             canon_dir.join(fname)
         } else {
@@ -1685,7 +1775,7 @@ impl DesktopStore {
     /// & standalone CLI sync state, live daemon protocol version, and detected local AI harnesses
     /// without touching SQLite directly.
     pub fn boot_preflight(&self) -> BootPreflightStatus {
-        let db_path = self.db_path();
+        let db_path = self.refresh_db_path_in_data_dir();
         let data_dir = self.data_dir();
         let store_exists = is_nonempty_db_file(&db_path);
         let cfg_path = data_dir.join("config.toml");
@@ -1830,7 +1920,47 @@ impl DesktopStore {
         on_progress(1, TOTAL, s1_label, "run", "Checking active daemon socket…");
         let (was_live, old_pid, old_proto) = probe_daemon_live_detail(data_dir);
         let lock_held = daemon_lock_is_held(data_dir);
-        let (s1_status, s1_detail) = if was_live || lock_held {
+        let bin_ver = detect_binary_version(&bin);
+        let last_synced_version = read_last_synced_version(data_dir);
+        let version_drifted = match (bin_ver.as_deref(), last_synced_version.as_deref()) {
+            (Some(bv), Some(sv)) => bv != sv,
+            _ => false,
+        };
+        let sidecar_for_check = locate_bundled_sidecar();
+        let cli_out_of_sync = sidecar_for_check.as_deref().is_some_and(|sc| {
+            let sc_ver = if sc == bin.as_path() {
+                bin_ver.clone()
+            } else {
+                detect_binary_version(sc)
+            };
+            find_out_of_sync_standalone_cli(sc, sc_ver.as_deref()).is_some()
+        });
+        let live_daemon_ver = if was_live && old_proto >= 3 {
+            self.daemon_rpc("daemon/status", serde_json::json!({}))
+                .ok()
+                .and_then(|res| {
+                    res.get("daemon_sig")
+                        .and_then(|v| v.as_str())
+                        .and_then(|sig| sanitize_semver_tag(sig.split(':').next().unwrap_or("")))
+                })
+        } else {
+            None
+        };
+        let daemon_ver_matches_bin = match (live_daemon_ver.as_deref(), bin_ver.as_deref()) {
+            (Some(dv), Some(bv)) => dv == bv,
+            _ => true,
+        };
+        let reuse_live_proto_v3 = was_live
+            && old_proto >= 3
+            && !ignore_env_override
+            && !version_drifted
+            && !cli_out_of_sync
+            && last_synced_version.is_none()
+            && daemon_ver_matches_bin;
+
+        let (s1_status, s1_detail) = if reuse_live_proto_v3 {
+            ("ok", "SKIPPED — proto v3 daemon already online".to_string())
+        } else if was_live || lock_held {
             let disp_proto = if old_proto == 0 { 2 } else { old_proto };
             on_progress(
                 1,
@@ -1850,6 +1980,28 @@ impl DesktopStore {
                             .unwrap_or_default()
                     ),
                 )
+            } else if old_proto < 3 {
+                let detail = format!(
+                    "Legacy daemon{} (proto v{disp_proto}) did not drain within timeout; refusing to verify or migrate while legacy daemon holds the store.",
+                    old_pid
+                        .as_deref()
+                        .map(|p| format!(" PID {p}"))
+                        .unwrap_or_default()
+                );
+                on_progress(1, TOTAL, s1_label, "err", &detail);
+                steps.push(SplashSyncStep {
+                    id: "drain".into(),
+                    label: s1_label.into(),
+                    status: "err".into(),
+                    detail: detail.clone(),
+                });
+                return SplashSyncResult {
+                    ok: false,
+                    steps,
+                    daemon_pid: old_pid,
+                    daemon_protocol: old_proto,
+                    error: Some(detail),
+                };
             } else {
                 (
                     "warn",
@@ -1993,10 +2145,35 @@ impl DesktopStore {
 
         // Step 4/4: Launch Kiroku daemon (proto v3)
         let s4_label = "Launch Kiroku daemon (proto v3)";
-        on_progress(4, TOTAL, s4_label, "run", "Launching Kiroku daemon…");
-        let (started, spawn_pid, spawn_warn) = spawn_detached_daemon_with_bin(data_dir, &bin);
-        let (live, live_pid, proto) = probe_daemon_live_detail(data_dir);
-        let final_pid = live_pid.or(spawn_pid);
+        let (started, final_pid, live, proto, spawn_warn) = if reuse_live_proto_v3 {
+            on_progress(
+                4,
+                TOTAL,
+                s4_label,
+                "run",
+                "Verifying active proto v3 daemon…",
+            );
+            let (still_live, live_pid, live_proto) = probe_daemon_live_detail(data_dir);
+            if still_live && live_proto >= 3 {
+                (
+                    true,
+                    live_pid.or_else(|| old_pid.clone()),
+                    true,
+                    live_proto,
+                    None,
+                )
+            } else {
+                on_progress(4, TOTAL, s4_label, "run", "Launching Kiroku daemon…");
+                let (st, sp_pid, sp_warn) = spawn_detached_daemon_with_bin(data_dir, &bin);
+                let (lv, lv_pid, pr) = probe_daemon_live_detail(data_dir);
+                (st, lv_pid.or(sp_pid), lv, pr, sp_warn)
+            }
+        } else {
+            on_progress(4, TOTAL, s4_label, "run", "Launching Kiroku daemon…");
+            let (st, sp_pid, sp_warn) = spawn_detached_daemon_with_bin(data_dir, &bin);
+            let (lv, lv_pid, pr) = probe_daemon_live_detail(data_dir);
+            (st, lv_pid.or(sp_pid), lv, pr, sp_warn)
+        };
 
         if !started || !live || proto < 3 {
             let detail = if !live {
@@ -2025,21 +2202,17 @@ impl DesktopStore {
             };
         }
 
-        let synced_ver =
-            detect_binary_version(&bin).unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+        let synced_ver = bin_ver.unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
         let _ = write_last_synced_version(data_dir, &synced_ver);
-        let _ = write_desktop_state(data_dir, &synced_ver, true);
         let app_ver = env!("CARGO_PKG_VERSION");
-        if app_ver != synced_ver {
-            let _ = write_desktop_state(data_dir, app_ver, true);
-        }
+        let _ = write_desktop_state(data_dir, app_ver, true);
         let pending_path = data_dir.join(".desktop_pending_update.json");
         if let Ok(raw_pending) = std::fs::read_to_string(&pending_path) {
             let satisfied = serde_json::from_str::<serde_json::Value>(&raw_pending)
                 .ok()
                 .and_then(|p| {
                     p.get("to_version").and_then(|v| v.as_str()).map(|to_v| {
-                        !is_newer_semver(to_v, &synced_ver) || !is_newer_semver(to_v, app_ver)
+                        !is_newer_semver(to_v, &synced_ver) && !is_newer_semver(to_v, app_ver)
                     })
                 })
                 .unwrap_or(true);
@@ -2147,6 +2320,20 @@ impl DesktopStore {
 
     pub fn resolve_kiroku_binary(&self) -> Option<PathBuf> {
         locate_kiroku_binary(&self.data_dir())
+    }
+
+    /// Resolve a persistent `kiroku` daemon binary suitable for OS login/autostart registration.
+    /// Inside a Linux AppImage (`APPIMAGE` set or binary mounted under `/tmp/.mount_*`), provisions
+    /// `~/.local/bin/kiroku` instead of writing a transient FUSE mount path into systemd/XDG units.
+    pub fn resolve_persistent_daemon_binary(&self) -> Result<PathBuf> {
+        let resolved = self.resolve_kiroku_binary().ok_or_else(|| {
+            anyhow::anyhow!("kiroku server binary not found on PATH or alongside app")
+        })?;
+        provision_persistent_appimage_cli_if_needed(
+            &resolved,
+            std::env::var_os("APPIMAGE").is_some_and(|v| !v.is_empty()),
+            user_home_dir().as_deref(),
+        )
     }
 
     pub fn open_default() -> Self {
@@ -2579,6 +2766,34 @@ impl DesktopStore {
         let agy_detected = !home.as_os_str().is_empty()
             && (agy_standalone_dir.exists() || agy_cfg.exists() || t3_agy_dir.exists());
 
+        let omp_cfg = home.join(".omp").join("agent").join("mcp.json");
+        let pi_cfg = home.join(".pi").join("agent").join("mcp.json");
+        let has_omp =
+            !home.as_os_str().is_empty() && (home.join(".omp").exists() || omp_cfg.exists());
+        let has_pi = !home.as_os_str().is_empty() && (home.join(".pi").exists() || pi_cfg.exists());
+        let (omp_pi_slug, omp_pi_cfg, omp_pi_cmd) = if is_kiroku_mcp_wired("omp", &omp_cfg) {
+            (
+                "omp",
+                omp_cfg.clone(),
+                "kiroku install-mcp --harness omp --agent-id default --apply",
+            )
+        } else if is_kiroku_mcp_wired("pi", &pi_cfg)
+            || (has_pi && !has_omp)
+            || (pi_cfg.exists() && !omp_cfg.exists())
+        {
+            (
+                "pi",
+                pi_cfg.clone(),
+                "kiroku install-mcp --harness pi --agent-id default --apply",
+            )
+        } else {
+            (
+                "omp",
+                omp_cfg.clone(),
+                "kiroku install-mcp --harness omp --agent-id default --apply",
+            )
+        };
+
         let harness_defs: [(&str, &str, bool, PathBuf, &str); 8] = [
             (
                 "Claude Code",
@@ -2641,12 +2856,10 @@ impl DesktopStore {
             ),
             (
                 "Pi / Oh My Pi",
-                "omp",
-                !home.as_os_str().is_empty()
-                    && (home.join(".omp").exists()
-                        || home.join(".omp").join("agent").join("mcp.json").exists()),
-                home.join(".omp").join("agent").join("mcp.json"),
-                "kiroku install-mcp --harness omp --agent-id default --apply",
+                omp_pi_slug,
+                has_omp || has_pi,
+                omp_pi_cfg,
+                omp_pi_cmd,
             ),
         ];
         let cfg_aliases: HashMap<String, String> = cfg_redacted
@@ -2782,6 +2995,7 @@ impl DesktopStore {
     }
 
     pub fn ops_snapshot(&self) -> Result<OpsSnapshot> {
+        self.refresh_db_path_in_data_dir();
         let db_snap: OpsDbSnapshot =
             self.daemon_rpc_typed("chronicle/ops_db_snapshot", serde_json::json!({}))?;
         let db_roster: AgentRosterDb = self
@@ -4004,6 +4218,85 @@ impl DesktopStore {
             });
         }
 
+        // Cross-validate final `[integrity].key_file` against final `[backup].dest`,
+        // `[backup].transcript_dest`, and `[backup].vault_dir` so backup/vault edits
+        // (or patch ordering) can never encompass the external HMAC key!
+        if let Some(raw_kf) = doc
+            .get("integrity")
+            .and_then(|v| v.as_table())
+            .and_then(|t| t.get("key_file"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let touches_key_or_backup = req.changes.iter().any(|c| {
+                let sec = c.section.trim();
+                let key = c.key.trim();
+                (sec == "integrity" && key == "key_file")
+                    || (sec == "backup" && matches!(key, "dest" | "transcript_dest" | "vault_dir"))
+            });
+            if touches_key_or_backup {
+                let home = user_home_dir();
+                let expanded = expand_tilde_path(raw_kf, home.as_deref());
+                if Path::new(raw_kf)
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                    || expanded
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    anyhow::bail!("[integrity].key_file cannot contain parent traversal (`..`)");
+                }
+                if !expanded.is_absolute() {
+                    anyhow::bail!(
+                        "[integrity].key_file must be an absolute path (e.g. ~/.config/kiroku/hmac.key)"
+                    );
+                }
+                reject_symlink(&expanded)?;
+                let resolved_key = resolve_lexical_canonical(&expanded)?;
+                let mut effective_cfg = match cfg_snap {
+                    Some(s) => s,
+                    None => self.read_config_redacted()?,
+                };
+                if let Some(backup_tbl) = doc.get("backup").and_then(|v| v.as_table()) {
+                    effective_cfg.backup_dests_configured = backup_tbl
+                        .get("dest")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    effective_cfg.backup_transcript_dests = backup_tbl
+                        .get("transcript_dest")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    effective_cfg.backup_vault_dir = backup_tbl
+                        .get("vault_dir")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                } else {
+                    effective_cfg.backup_dests_configured.clear();
+                    effective_cfg.backup_transcript_dests.clear();
+                    effective_cfg.backup_vault_dir = None;
+                }
+                validate_safe_hmac_key_path(
+                    &resolved_key,
+                    data_dir,
+                    &effective_cfg,
+                    home.as_deref(),
+                )?;
+            }
+        }
+
         let mut rendered = doc.to_string();
         if !rendered.ends_with('\n') {
             rendered.push('\n');
@@ -4042,7 +4335,7 @@ impl DesktopStore {
 
     /// Read-only onboarding & backfill readiness snapshot (works even before `chronicle.db` exists).
     pub fn setup_status(&self) -> Result<SetupStatusSnapshot> {
-        let db_path = self.db_path();
+        let db_path = self.refresh_db_path_in_data_dir();
         let data_dir_buf = self.data_dir();
         let data_dir = data_dir_buf.as_path();
         let config_exists = data_dir.join("config.toml").is_file();
@@ -4188,27 +4481,69 @@ impl DesktopStore {
             anyhow::bail!("kiroku init failed: {}", cli_error_detail(&out));
         }
 
-        // Apply optional explicit timezone override cleanly via toml_edit.
-        if let Some(tz) = req
-            .timezone
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && let Ok(snap) = self.read_config_redacted()
+        // Reconcile any changed config keys when `config.toml` already exists (e.g. `RE-RUN INIT`
+        // without `--force-config`) plus `defaults.timezone` and cleared `user.aliases`.
+        if let Ok(snap) = self.read_config_redacted()
+            && snap.exists
             && snap.config_error.is_none()
-            && snap.timezone != tz
         {
-            let _ = self.save_config_patch(&ConfigSaveRequest {
-                expected_sha256: snap.config_sha256,
-                changes: vec![ConfigChange {
+            let mut changes: Vec<ConfigChange> = Vec::new();
+            if snap.default_agent_id != agent {
+                changes.push(ConfigChange {
+                    section: "defaults".into(),
+                    key: "agent_id".into(),
+                    value: Some(serde_json::json!(agent)),
+                });
+            }
+            if let Some(tz) = req
+                .timezone
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && snap.timezone != tz
+            {
+                changes.push(ConfigChange {
                     section: "defaults".into(),
                     key: "timezone".into(),
                     value: Some(serde_json::json!(tz)),
-                }],
-                sleep_agents: None,
-                reload_daemon: false,
-            });
+                });
+            }
+            if snap.watcher_enabled != req.watcher_enabled {
+                changes.push(ConfigChange {
+                    section: "watcher".into(),
+                    key: "enabled".into(),
+                    value: Some(serde_json::json!(req.watcher_enabled)),
+                });
+            }
+            if snap.watcher_interval_secs != interval {
+                changes.push(ConfigChange {
+                    section: "watcher".into(),
+                    key: "interval_secs".into(),
+                    value: Some(serde_json::json!(interval)),
+                });
+            }
+            if snap.user_aliases != aliases {
+                changes.push(ConfigChange {
+                    section: "user".into(),
+                    key: "aliases".into(),
+                    value: Some(serde_json::json!(aliases)),
+                });
+            }
+            if !changes.is_empty() {
+                self.save_config_patch(&ConfigSaveRequest {
+                    expected_sha256: snap.config_sha256,
+                    changes,
+                    sleep_agents: None,
+                    reload_daemon: probe_daemon_live(data_dir).0,
+                })?;
+            }
         }
+
+        self.refresh_db_path_in_data_dir();
+        let synced_ver =
+            detect_binary_version(&bin).unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+        let _ = write_last_synced_version(data_dir, &synced_ver);
+        let _ = write_desktop_state(data_dir, env!("CARGO_PKG_VERSION"), true);
 
         let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
         let fallback_model = embed_preset_opt
@@ -4940,13 +5275,13 @@ impl DesktopStore {
             }
             _ => data_dir.join(".http_token"),
         };
-        if !token_path.is_file() {
+        if token_path.symlink_metadata().is_err() {
             anyhow::bail!(
                 "HTTP bearer token file not found at {} (start the daemon with http.enabled = true to auto-generate it).",
                 format_config_path_display(&token_path)
             );
         }
-        let raw = std::fs::read_to_string(&token_path)
+        let raw = read_file_nofollow_string(&token_path)
             .with_context(|| format!("failed to read {}", token_path.display()))?;
         let token = raw.trim().to_string();
         if token.is_empty() {
@@ -5013,6 +5348,9 @@ impl DesktopStore {
                     format_config_path_display(&resolved)
                 );
             }
+            if let Some(parent) = resolved.parent() {
+                ensure_safe_hmac_parent_dir(parent, data_dir)?;
+            }
             let existing = read_file_nofollow_string(&resolved).with_context(|| {
                 format!("failed to read existing key file {}", resolved.display())
             })?;
@@ -5048,7 +5386,7 @@ impl DesktopStore {
             .expected_config_sha256
             .clone()
             .unwrap_or_else(|| cfg.config_sha256.clone());
-        let _ = self.save_config_patch(&ConfigSaveRequest {
+        let save_res = self.save_config_patch(&ConfigSaveRequest {
             expected_sha256: expected_sha,
             changes: vec![ConfigChange {
                 section: "integrity".into(),
@@ -5119,7 +5457,7 @@ impl DesktopStore {
             key_path: resolved.display().to_string(),
             key_path_display: stored_path,
             created_new,
-            config_updated: true,
+            config_updated: save_res.applied_changes > 0,
             backup_summary,
             reseal_ok,
             reseal_detail,
@@ -6746,7 +7084,7 @@ fn parse_backup_output_json(stdout: &str) -> Result<BackupRunResult> {
             skipped: true,
             reason,
             warnings: Vec::new(),
-            error: Some(msg.clone()),
+            error: None,
             summary: msg,
             detail: trimmed.to_string(),
             raw,
@@ -7122,33 +7460,30 @@ fn select_platform_installer_asset_for(
         }
         let lc = name.to_ascii_lowercase();
         let arch_match = arch_hints.iter().any(|h| lc.contains(h));
+        if !arch_match {
+            continue;
+        }
         let score: Option<i32> = match target_os {
-            "macos" => {
-                if lc.ends_with(".dmg") {
-                    Some(if arch_match { 100 } else { 70 })
-                } else {
-                    None
-                }
-            }
+            "macos" => lc.ends_with(".dmg").then_some(100),
             "windows" => {
                 // Score current-user NSIS `-setup.exe` ABOVE `.msi` so elevation-free user installs win.
                 if lc.ends_with("-setup.exe") {
-                    Some(if arch_match { 110 } else { 85 })
+                    Some(110)
                 } else if lc.ends_with(".msi") {
-                    Some(if arch_match { 95 } else { 75 })
+                    Some(95)
                 } else if lc.ends_with(".exe") {
-                    Some(if arch_match { 80 } else { 60 })
+                    Some(80)
                 } else {
                     None
                 }
             }
             "linux" => {
                 if lc.ends_with(".appimage") {
-                    Some(if arch_match { 100 } else { 75 })
+                    Some(100)
                 } else if lc.ends_with(".deb") {
-                    Some(if arch_match { 88 } else { 65 })
+                    Some(88)
                 } else if lc.ends_with(".rpm") {
-                    Some(if arch_match { 85 } else { 62 })
+                    Some(85)
                 } else {
                     None
                 }
@@ -7229,15 +7564,38 @@ fn parse_github_release_json(
 
 fn validate_verified_github_url(url: &str) -> Result<()> {
     const PINNED_REPO_PREFIX: &str = "https://github.com/GBMilady/kiroku/";
+    let has_bad_chars = |s: &str| -> bool {
+        s.contains("..")
+            || s.contains('\\')
+            || s.chars().any(|c| {
+                c.is_control()
+                    || c.is_whitespace()
+                    || matches!(c, '"' | '\'' | '<' | '>' | '|' | '&' | '^' | '`' | '$')
+            })
+    };
+    let has_encoded_traversal_or_sep = |s: &str| -> bool {
+        let lc = s.to_ascii_lowercase();
+        lc.contains("%2e") || lc.contains("%2f") || lc.contains("%5c")
+    };
     if !url.starts_with(PINNED_REPO_PREFIX)
         || url.len() > 2048
-        || url.contains("..")
-        || url.contains('\\')
-        || url.chars().any(|c| {
-            c.is_control()
-                || c.is_whitespace()
-                || matches!(c, '"' | '\'' | '<' | '>' | '|' | '&' | '^' | '`' | '$')
-        })
+        || has_bad_chars(url)
+        || has_encoded_traversal_or_sep(url)
+    {
+        anyhow::bail!("refusing to open URL outside {PINNED_REPO_PREFIX}");
+    }
+    let Some(decoded) = percent_decode_utf8(url) else {
+        anyhow::bail!("refusing to open malformed percent-encoded URL");
+    };
+    if !decoded.starts_with(PINNED_REPO_PREFIX)
+        || has_bad_chars(&decoded)
+        || has_encoded_traversal_or_sep(&decoded)
+        || decoded[PINNED_REPO_PREFIX.len()..]
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .split('/')
+            .any(|seg| seg == "." || seg == "..")
     {
         anyhow::bail!("refusing to open URL outside {PINNED_REPO_PREFIX}");
     }
@@ -8368,18 +8726,25 @@ fn clear_os_clipboard_if_matches(expected: &str) {
 
     if current.as_deref() == Some(expected) {
         #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            if std::env::var_os("WAYLAND_DISPLAY")
+        let cleared = {
+            let wl_ok = std::env::var_os("WAYLAND_DISPLAY")
                 .filter(|v| !v.is_empty())
                 .is_some()
-            {
-                let _ = external_host_command("wl-copy").arg("--clear").status();
-            }
-            let _ = external_host_command("xsel")
-                .args(["--clipboard", "--clear"])
-                .status();
+                && external_host_command("wl-copy")
+                    .arg("--clear")
+                    .status()
+                    .is_ok_and(|s| s.success());
+            wl_ok
+                || external_host_command("xsel")
+                    .args(["--clipboard", "--clear"])
+                    .status()
+                    .is_ok_and(|s| s.success())
+        };
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        let cleared = false;
+        if !cleared {
+            let _ = copy_secret_to_os_clipboard("");
         }
-        let _ = copy_secret_to_os_clipboard("");
         record_ephemeral_clipboard_secret(None);
     }
 }
@@ -9384,9 +9749,7 @@ fn daemon_lock_is_held(data_dir: &Path) -> bool {
             .open(&lock_path)
         {
             Ok(_) => false,
-            Err(e) => {
-                e.raw_os_error() == Some(32) || e.kind() == std::io::ErrorKind::PermissionDenied
-            }
+            Err(e) => matches!(e.raw_os_error(), Some(32) | Some(33)),
         }
     }
     #[cfg(not(any(unix, windows)))]
@@ -9679,6 +10042,8 @@ fn spawn_detached_daemon_with_bin(
         .env_remove("KIROKU_EMBED_ORT_SHA256")
         .env_remove("KIROKU_EMBED_STORAGE_QUANT")
         .env_remove("KIROKU_EMBED_IDLE_UNLOAD_SECS")
+        .env_remove("KIROKU_EMBED_THREADS")
+        .env_remove("KIROKU_ALLOW_UNVERIFIED_ONNX")
         .env_remove("KIROKU_TZ")
         .env_remove("KIROKU_VECTOR_CACHE_QUANT")
         .env_remove("NEON_CHRONICLE_EMBEDDER")
@@ -9689,6 +10054,9 @@ fn spawn_detached_daemon_with_bin(
         .env_remove("NEON_CHRONICLE_EMBED_MODEL_SHA256")
         .env_remove("NEON_CHRONICLE_EMBED_ORT_SHA256")
         .env_remove("NEON_CHRONICLE_EMBED_IDLE_UNLOAD_SECS")
+        .env_remove("NEON_CHRONICLE_EMBED_THREADS")
+        .env_remove("NEON_CHRONICLE_ALLOW_UNVERIFIED_ONNX")
+        .env_remove("NEON_CHRONICLE_VECTOR_CACHE_QUANT")
         .env_remove("NEON_CHRONICLE_TZ")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -10030,17 +10398,35 @@ fn sync_standalone_cli_with_sidecar(sidecar: &Path) -> (Vec<String>, bool) {
                 let Some(name) = cand.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                let staged = parent.join(format!("{name}.new.{}", std::process::id()));
-                let backup = parent.join(format!("{name}.old"));
+                let pid = std::process::id();
+                let staged = parent.join(format!("{name}.new.{pid}"));
+                let backup = parent.join(format!("{name}.old.{pid}"));
                 let _ = std::fs::remove_file(&staged);
                 let _ = std::fs::remove_file(&backup);
+                if let Ok(rd) = std::fs::read_dir(parent) {
+                    let old_prefix = format!("{name}.old.");
+                    for ent in rd.flatten() {
+                        if ent
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|s| s.starts_with(&old_prefix))
+                        {
+                            let _ = std::fs::remove_file(ent.path());
+                        }
+                    }
+                }
+                let had_existing = cand.exists() || is_dangling_symlink(&cand);
                 let res = std::fs::copy(sidecar, &staged).and_then(|_| {
-                    let had_existing = cand.exists() || is_dangling_symlink(&cand);
                     if had_existing {
                         std::fs::rename(&cand, &backup)?;
                     }
                     match std::fs::rename(&staged, &cand) {
-                        Ok(()) => Ok(()),
+                        Ok(()) => {
+                            if had_existing {
+                                let _ = std::fs::remove_file(&backup);
+                            }
+                            Ok(())
+                        }
                         Err(e) => {
                             if had_existing {
                                 let _ = std::fs::rename(&backup, &cand);
@@ -10187,6 +10573,82 @@ fn sync_standalone_cli_with_sidecar(sidecar: &Path) -> (Vec<String>, bool) {
 
         (notes, had_warn)
     }
+}
+
+fn is_ephemeral_appimage_mount_path(path: &Path) -> bool {
+    let is_temp_mount = |s: &str| -> bool {
+        s.starts_with("/tmp/.mount_") || s.starts_with("/tmp/appimage_extracted_")
+    };
+    if is_temp_mount(&path.to_string_lossy()) {
+        return true;
+    }
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return is_temp_mount(&canon.to_string_lossy());
+    }
+    false
+}
+
+fn provision_persistent_appimage_cli_if_needed(
+    resolved: &Path,
+    appimage_env_set: bool,
+    home: Option<&Path>,
+) -> Result<PathBuf> {
+    let resolved_ephemeral = is_ephemeral_appimage_mount_path(resolved);
+    if !appimage_env_set && !resolved_ephemeral {
+        return Ok(resolved.to_path_buf());
+    }
+    let home_dir = home.ok_or_else(|| {
+        anyhow::anyhow!("HOME is not set; cannot provision persistent ~/.local/bin/kiroku")
+    })?;
+    let local_bin = home_dir.join(".local").join("bin");
+    let persistent = local_bin.join("kiroku");
+    if !resolved_ephemeral && paths_refer_to_same_file(resolved, &persistent) {
+        return Ok(persistent);
+    }
+    if !resolved_ephemeral && !appimage_env_set {
+        return Ok(resolved.to_path_buf());
+    }
+    // If `APPIMAGE` is set, still keep an already-persistent system/cargo binary outside `/tmp/.mount_*`
+    // unless `resolved` itself came from the ephemeral AppImage mount!
+    if !resolved_ephemeral {
+        return Ok(resolved.to_path_buf());
+    }
+
+    std::fs::create_dir_all(&local_bin)
+        .with_context(|| format!("failed to create {}", local_bin.display()))?;
+    let resolved_ver = detect_binary_version(resolved);
+    let needs_install = if is_dangling_symlink(&persistent)
+        || !persistent.is_file()
+        || is_ephemeral_appimage_mount_path(&persistent)
+    {
+        true
+    } else {
+        is_cli_out_of_sync(resolved, resolved_ver.as_deref(), &persistent)
+    };
+
+    if needs_install {
+        let staged = local_bin.join(format!("kiroku.new.{}", std::process::id()));
+        let _ = std::fs::remove_file(&staged);
+        let copy_res = std::fs::copy(resolved, &staged).and_then(|_| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
+            }
+            std::fs::rename(&staged, &persistent)
+        });
+        if let Err(e) = copy_res {
+            let _ = std::fs::remove_file(&staged);
+            return Err(e).with_context(|| {
+                format!(
+                    "failed to provision persistent daemon binary at {}",
+                    persistent.display()
+                )
+            });
+        }
+    }
+
+    Ok(persistent)
 }
 
 fn locate_kiroku_binary(data_dir: &Path) -> Option<PathBuf> {
@@ -10525,7 +10987,7 @@ fn is_kiroku_mcp_wired(slug: &str, cfg_path: &Path) -> bool {
         return false;
     };
     match slug {
-        "claude" | "antigravity" | "cursor" | "omp" => {
+        "claude" | "antigravity" | "agy" | "gemini" | "cursor" | "omp" | "pi" => {
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
                 if val
                     .get("mcpServers")
@@ -11315,7 +11777,7 @@ fn probe_daemon_live_detail(data_dir: &Path) -> (bool, Option<String>, u64) {
             let proto = res
                 .get("protocol_version")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(3);
+                .unwrap_or(2);
             return (true, pid, proto);
         }
         (false, None, 0)
@@ -14115,8 +14577,9 @@ harness = "claude"
         std::fs::write(&real_chronicle, b"real").unwrap();
 
         // Canonical `chronicle.db` beats unconfigured legacy `kiroku.db` even when listed later
-        let picked = select_existing_db_candidate(&[stale_legacy.clone(), real_chronicle.clone()])
-            .expect("should select candidate");
+        let picked =
+            select_existing_db_candidate(&[stale_legacy.clone(), real_chronicle.clone()], None)
+                .expect("should select candidate");
         assert_eq!(picked, real_chronicle);
 
         // Configured directory (`config.toml`) beats unconfigured canonical DB
@@ -14124,12 +14587,12 @@ harness = "claude"
         let stale_chronicle = stale_xdg.join("chronicle.db");
         std::fs::write(&stale_chronicle, b"configured").unwrap();
         let picked2 =
-            select_existing_db_candidate(&[real_chronicle.clone(), stale_chronicle.clone()])
+            select_existing_db_candidate(&[real_chronicle.clone(), stale_chronicle.clone()], None)
                 .expect("should prefer configured dir");
         assert_eq!(picked2, stale_chronicle);
 
         // Empty list returns None (falls back to canonical default_target for fresh install)
-        assert!(select_existing_db_candidate(&[root.join("missing.db")]).is_none());
+        assert!(select_existing_db_candidate(&[root.join("missing.db")], None).is_none());
 
         #[cfg(unix)]
         {
@@ -15511,14 +15974,14 @@ harness = "claude"
 
     #[test]
     fn test_run_backup_now_json_error_skip_and_warning_parsing() {
-        // 1. Single-flight lock contention (`skipped: true`) -> ok: false, skipped: true
+        // 1. Single-flight lock contention (`skipped: true`) -> ok: false, skipped: true, error: None
         let skipped =
             parse_backup_output_json(r#"{"skipped": true, "reason": "backup_already_running"}"#)
                 .unwrap();
         assert!(!skipped.ok);
         assert!(skipped.skipped);
         assert_eq!(skipped.reason.as_deref(), Some("backup_already_running"));
-        assert!(skipped.error.is_some());
+        assert!(skipped.error.is_none());
 
         // 2. Destination error (`status == "error"`) -> ok: false, error surfaced
         let dest_err = parse_backup_output_json(
@@ -15702,6 +16165,246 @@ harness = "claude"
         assert_eq!(res["protocol_version"], 3);
         assert_eq!(res["embedder_loaded"], false);
         srv.join().unwrap();
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_r2_lane_c_regressions() {
+        let root = temp_dir("r2_lane_c");
+
+        // 1. Brand-new empty directory resolves to `kiroku.db` (`resolve_db_in_dir`), and
+        //    `refresh_db_path_in_data_dir()` repoints cached `chronicle.db` -> `kiroku.db` immediately!
+        let fresh_dir = root.join("fresh");
+        std::fs::create_dir_all(&fresh_dir).unwrap();
+        assert_eq!(resolve_db_in_dir(&fresh_dir), fresh_dir.join("kiroku.db"));
+
+        let store = DesktopStore::new(fresh_dir.join("chronicle.db"));
+        assert!(!store.boot_preflight().store_exists);
+        std::fs::write(fresh_dir.join("kiroku.db"), b"SQLite format 3\0fresh").unwrap();
+        assert!(store.boot_preflight().store_exists);
+        assert_eq!(store.db_path(), fresh_dir.join("kiroku.db"));
+
+        // 2. `select_existing_db_candidate`: populated `default_dir` beats secondary path!
+        let def_dir = root.join("cli_default");
+        let sec_dir = root.join("secondary");
+        std::fs::create_dir_all(&def_dir).unwrap();
+        std::fs::create_dir_all(&sec_dir).unwrap();
+        let def_kiroku = def_dir.join("kiroku.db");
+        let sec_chronicle = sec_dir.join("chronicle.db");
+        std::fs::write(&def_kiroku, b"SQLite format 3\0def").unwrap();
+        std::fs::write(&sec_chronicle, b"SQLite format 3\0sec").unwrap();
+        std::fs::write(sec_dir.join("config.toml"), b"[defaults]\n").unwrap();
+        let picked_def = select_existing_db_candidate(
+            &[sec_chronicle.clone(), def_kiroku.clone()],
+            Some(&def_dir),
+        )
+        .unwrap();
+        assert_eq!(picked_def, def_kiroku);
+
+        let empty_def = root.join("empty_default");
+        std::fs::create_dir_all(&empty_def).unwrap();
+        let picked_sec =
+            select_existing_db_candidate(std::slice::from_ref(&sec_chronicle), Some(&empty_def))
+                .unwrap();
+        assert_eq!(picked_sec, sec_chronicle);
+
+        // 3. `select_platform_installer_asset_for`: strict `arch_match` (no amd64 AppImage on aarch64!)
+        let amd64_only = vec![serde_json::json!({
+            "name": "Kiroku-Chronicle_1.5.0_amd64.AppImage",
+            "browser_download_url": "https://github.com/GBMilady/kiroku/releases/download/v1.5.0/Kiroku-Chronicle_1.5.0_amd64.AppImage",
+            "size": 75000000
+        })];
+        assert!(select_platform_installer_asset_for(&amd64_only, "linux", "aarch64").is_none());
+        assert!(select_platform_installer_asset_for(&amd64_only, "linux", "x86_64").is_some());
+
+        // 4. `validate_verified_github_url`: reject percent-encoded traversal (`%2e%2e`, `%2f`, `%5c`, `%252e`)
+        for bad_encoded in [
+            "https://github.com/GBMilady/kiroku/%2e%2e/attacker/evil",
+            "https://github.com/GBMilady/kiroku/%2E%2E/attacker/evil",
+            "https://github.com/GBMilady/kiroku/.%2e/attacker/evil",
+            "https://github.com/GBMilady/kiroku/releases%2f..%2fattacker",
+            "https://github.com/GBMilady/kiroku/releases%5cevil",
+            "https://github.com/GBMilady/kiroku/%252e%252e/attacker/evil",
+        ] {
+            assert!(
+                validate_verified_github_url(bad_encoded).is_err(),
+                "expected encoded traversal URL {bad_encoded} to be rejected"
+            );
+        }
+
+        // 5. `save_config_patch`: cross-validate final `integrity.key_file` against `backup.dest`,
+        //    `backup.transcript_dest`, and `backup.vault_dir`!
+        let cfg_dir = root.join("cfg_store");
+        let hmac_dir = root.join("hmac_secret");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&hmac_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hmac_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let key_file = hmac_dir.join("hmac.key");
+        std::fs::write(
+            &key_file,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
+        )
+        .unwrap();
+        let cfg_store = DesktopStore::new(cfg_dir.join("kiroku.db"));
+        std::fs::write(
+            cfg_dir.join("config.toml"),
+            format!(
+                "[defaults]\nagent_id = \"neon\"\n\n[integrity]\nkey_file = {:?}\n",
+                key_file.display().to_string()
+            ),
+        )
+        .unwrap();
+        let snap = cfg_store.read_config_redacted().unwrap();
+        for (bkey, bval) in [
+            ("dest", serde_json::json!([hmac_dir.display().to_string()])),
+            (
+                "transcript_dest",
+                serde_json::json!([root.display().to_string()]),
+            ),
+            (
+                "vault_dir",
+                serde_json::json!(hmac_dir.display().to_string()),
+            ),
+        ] {
+            let res = cfg_store.save_config_patch(&ConfigSaveRequest {
+                expected_sha256: snap.config_sha256.clone(),
+                changes: vec![ConfigChange {
+                    section: "backup".into(),
+                    key: bkey.into(),
+                    value: Some(bval),
+                }],
+                sleep_agents: None,
+                reload_daemon: false,
+            });
+            assert!(
+                res.is_err(),
+                "expected [backup].{bkey} encompassing [integrity].key_file to fail"
+            );
+        }
+
+        // 6. `provision_hmac_key`: `use_existing = true` enforces `ensure_safe_hmac_parent_dir`
+        //    AND propagates stale `expected_config_sha256` errors!
+        assert!(
+            cfg_store
+                .provision_hmac_key(&HmacProvisionRequest {
+                    key_path: Some(key_file.display().to_string()),
+                    use_existing: true,
+                    run_reseal: false,
+                    expected_config_sha256: Some("deadbeef".into()),
+                })
+                .is_err(),
+            "stale config sha256 must fail provision_hmac_key instead of reporting config_updated: true"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ww_dir = root.join("world_writable_keys");
+            std::fs::create_dir_all(&ww_dir).unwrap();
+            std::fs::set_permissions(&ww_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+            let ww_key = ww_dir.join("hmac.key");
+            std::fs::write(
+                &ww_key,
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
+            )
+            .unwrap();
+            assert!(
+                cfg_store
+                    .provision_hmac_key(&HmacProvisionRequest {
+                        key_path: Some(ww_key.display().to_string()),
+                        use_existing: true,
+                        run_reseal: false,
+                        expected_config_sha256: None,
+                    })
+                    .is_err(),
+                "world-writable parent directory must be rejected on use_existing=true"
+            );
+
+            // Symlinked `.http_token` must be rejected by `copy_http_token_ephemeral`!
+            let outside_secret = root.join("outside_secret.txt");
+            std::fs::write(&outside_secret, "topsecret\n").unwrap();
+            std::os::unix::fs::symlink(&outside_secret, cfg_dir.join(".http_token")).unwrap();
+            assert!(cfg_store.copy_http_token_ephemeral().is_err());
+
+            // AppImage ephemeral `/tmp/.mount_*` symlink / binary provisions `~/.local/bin/kiroku`
+            let fake_home = root.join("appimage_home");
+            std::fs::create_dir_all(&fake_home).unwrap();
+            let fake_mount_dir =
+                PathBuf::from(format!("/tmp/.mount_kiroku_test_{}", std::process::id()));
+            if std::fs::create_dir_all(&fake_mount_dir).is_ok() {
+                let fake_sidecar = fake_mount_dir.join("kiroku");
+                std::fs::write(&fake_sidecar, "#!/bin/sh\necho 'kiroku 1.5.0'\n").unwrap();
+                std::fs::set_permissions(&fake_sidecar, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                let provisioned = provision_persistent_appimage_cli_if_needed(
+                    &fake_sidecar,
+                    true,
+                    Some(&fake_home),
+                )
+                .unwrap();
+                assert_eq!(provisioned, fake_home.join(".local/bin/kiroku"));
+                assert!(provisioned.is_file());
+                let _ = std::fs::remove_dir_all(&fake_mount_dir);
+            }
+        }
+
+        // 7. `is_kiroku_mcp_wired` recognizes `"pi"` and `"gemini"`
+        let pi_mcp = root.join("pi_mcp.json");
+        std::fs::write(
+            &pi_mcp,
+            r#"{"mcpServers": {"kiroku": {"command": "kiroku", "args": ["mcp"]}}}"#,
+        )
+        .unwrap();
+        assert!(is_kiroku_mcp_wired("pi", &pi_mcp));
+        assert!(is_kiroku_mcp_wired("gemini", &pi_mcp));
+
+        // 8. `RigorSnapshot.config_error` & `SpotlightResponse.corrupt_raw_skipped` deserialize cleanly
+        let rig: RigorSnapshot = serde_json::from_value(serde_json::json!({
+            "has_schema": true,
+            "mode": "off",
+            "config_error": "config.toml parse error: expected `=`",
+            "tagged_episodes": 0,
+            "tagged_facts": 0,
+            "evidence_links": 0,
+            "transitions_count": 0,
+            "open_cues_count": 0,
+            "eureka_open": 0,
+            "drift_open": 0,
+            "cues": [],
+            "entropy": {
+                "total_tagged": 0,
+                "confirmed": 0,
+                "inferred": 0,
+                "speculation": 0,
+                "refuted": 0,
+                "parked": 0,
+                "reopened": 0,
+                "closed": 0,
+                "normalized_entropy": 0.0,
+                "dominant_tag": null,
+                "dominant_share": 0.0,
+                "collapsed": false
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            rig.config_error.as_deref(),
+            Some("config.toml parse error: expected `=`")
+        );
+
+        let spot: SpotlightResponse = serde_json::from_value(serde_json::json!({
+            "query": "test",
+            "total": 0,
+            "counts": {},
+            "hits": [],
+            "corrupt_raw_skipped": 3
+        }))
+        .unwrap();
+        assert_eq!(spot.corrupt_raw_skipped, 3);
 
         let _ = std::fs::remove_dir_all(&root);
     }

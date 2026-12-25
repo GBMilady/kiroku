@@ -4739,6 +4739,11 @@ mark.hl { background: rgb(var(--cyan-rgb) / 0.2); color: var(--white); font-weig
 }
 
 /* Pause ambient GPU keyframe layers when window is unfocused/hidden so idle GPU burn stays zero */
+body.window-inactive .boot-bar.shimmer,
+body.window-inactive .boot-cursor,
+body.window-inactive .idx-indeterminate .search-idx-fill,
+body.window-inactive .idx-indeterminate .spot-idx-fill,
+body.window-inactive .icon-btn.busy svg,
 body.window-inactive .chain-health-track.busy::after,
 body.window-inactive .chain-pill.busy .cp-dot,
 body.window-inactive .chain-status-strip.busy .chain-dot,

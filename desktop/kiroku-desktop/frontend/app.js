@@ -2540,7 +2540,12 @@
     // Reflect real verification status & O(1) integrity health bar in the twin hero HUD card.
     syncHeroChainBadge();
     const ramMb = (state.ops && state.ops.rss_mb > 0) ? state.ops.rss_mb : ov.rss_mb;
-    $('footer-rss').textContent = `RAM ${Number(ramMb || 0).toFixed(1)} MB`;
+    const rssEl = $('footer-rss');
+    rssEl.textContent = `RAM ${Number(ramMb || 0).toFixed(1)} MB`;
+    const embLoaded = state.ops ? state.ops.embedder_loaded : null;
+    rssEl.title = embLoaded === true
+      ? 'Daemon RSS · ONNX embedder loaded'
+      : (embLoaded === false ? 'Daemon RSS · ONNX embedder unloaded (idle)' : 'Daemon RSS footprint');
 
     const online = !!(state.ops && state.ops.daemon_socket_present);
     $('footer-daemon').textContent = online ? 'DAEMON ONLINE' : 'DAEMON OFFLINE';
@@ -2715,7 +2720,7 @@
         $('fault-panel').classList.remove('hidden');
         invoke('get_setup_status').then((st) => {
           state.setup.status = st;
-          if (!bootSplash.active && st && !st.db_exists && st.needs_onboarding) openSetupWizard('choose');
+          if (!bootSplash.active && !hasBlockingModal() && st && !st.db_exists && st.needs_onboarding) openSetupWizard('choose');
         }).catch(() => {});
       }
     } finally {
@@ -4076,7 +4081,16 @@
     }
     const openBtn = el('button', 'mini-btn', 'OPEN IN FEED →');
     openBtn.type = 'button';
-    openBtn.addEventListener('click', () => openSpotHit({ kind, id: n.id, title, author_agent: author, date }));
+    const occurredAt = (detail && detail.occurred_at) || n.occurred_at || date;
+    openBtn.addEventListener('click', () => openSpotHit({
+      kind,
+      id: n.id,
+      title,
+      excerpt: fullText.slice(0, 240),
+      author_agent: author,
+      date,
+      occurred_at: occurredAt,
+    }));
     actions.appendChild(openBtn);
     host.appendChild(actions);
 
@@ -6564,16 +6578,16 @@
     try {
       const res = await invoke('run_backup_now');
       const warns = (res && Array.isArray(res.warnings)) ? res.warnings.filter(Boolean) : [];
-      const rawText = String((res && (res.raw || res.detail)) || '');
-      const pushPending = Boolean(res && res.push_pending)
-        || warns.some((w) => /push_pending|push pending|vault push/i.test(String(w)))
-        || /"push_pending"\s*:\s*true|\bpush_pending\b/i.test(rawText);
-      if (!res || res.ok === false || res.error) {
-        const errMsg = (res && (res.error || res.reason || res.detail || res.summary)) || 'Backup failed';
-        showToast(`Backup failed: ${errMsg}`, true);
+      const pushPending = Boolean(res && (res.push_pending || res.raw?.offsite_vault?.push_pending === true))
+        || warns.some((w) => /push_pending|push pending|vault push/i.test(String(w)));
+      if (!res) {
+        showToast('Backup failed: empty response', true);
       } else if (res.skipped) {
-        const why = res.reason || res.detail || res.summary || 'no destinations written';
-        showToast(`Backup skipped: ${why}`, true);
+        const why = res.reason || res.summary || 'no destinations written';
+        showToast(res.reason ? `Backup skipped: ${res.reason}` : why, true);
+      } else if (res.ok === false || res.error) {
+        const errMsg = res.error || res.reason || res.summary || 'Backup failed';
+        showToast(`Backup failed: ${errMsg}`, true);
       } else if (warns.length) {
         const head = pushPending
           ? 'Backup saved (vault push pending)'
@@ -6582,7 +6596,7 @@
       } else if (pushPending) {
         showToast('Backup saved · offsite Git vault push pending', true);
       } else {
-        showToast(res.detail || res.summary || 'Backup complete');
+        showToast(res.summary || 'Backup complete');
       }
       invoke('get_ops_snapshot').then((ops) => {
         if (ops) {
@@ -7355,6 +7369,7 @@
   }
 
   async function openSetupWizard(step) {
+    closeActiveDropdown();
     closeCmdk();
     closeSpotlight(false);
     $('tray-popover').classList.add('hidden');
@@ -7447,13 +7462,24 @@
     if (s.busy || !s.initDraft) return;
     const d = s.initDraft;
     const cleanAgent = sanitizeAgentSlug(d.agent_id) || (d.lineage_mode === 'single' ? '' : 'default');
-    if (!cleanAgent || cleanAgent === 'group' || cleanAgent === 'user' || cleanAgent === 'raw_index') {
-      showToast('Enter a valid lineage ID (group, user, and raw_index are reserved scopes).', true);
+    if (
+      !cleanAgent
+      || cleanAgent === 'group'
+      || cleanAgent === 'user'
+      || cleanAgent === 'raw_index'
+      || (d.lineage_mode === 'single' && cleanAgent === 'default')
+    ) {
+      showToast(
+        d.lineage_mode === 'single' && cleanAgent === 'default'
+          ? 'Single-lineage mode requires a specific lineage ID (cannot be "default").'
+          : 'Enter a valid lineage ID (group, user, and raw_index are reserved scopes).',
+        true
+      );
       return;
     }
     d.agent_id = cleanAgent;
     s.backfillMode = d.lineage_mode === 'single' ? 'single' : 'multi-lineage';
-    if (d.lineage_mode === 'single') s.backfillTarget = cleanAgent;
+    s.backfillTarget = d.lineage_mode === 'single' ? cleanAgent : '';
     if (isFreshPreviewMode()) {
       if (s.status) s.status.db_exists = true;
       showToast('Preview mode: initialized Kiroku store & config.toml');
@@ -7646,7 +7672,7 @@
         ? 'AGENT HANDOFF'
         : 'KIROKU SETUP & BACKPROPAGATION';
     }
-    const needsInitFirst = Boolean(!isFreshPreviewMode() && st && !st.db_exists);
+    const needsInitFirst = Boolean(!isFreshPreviewMode() && (!st || !st.db_exists));
     const GATED_STEPS = new Set(['harnesses', 'backfill', 'finish']);
     document.querySelectorAll('.setup-step').forEach((b) => {
       const stepId = b.dataset.step;
@@ -7892,12 +7918,17 @@
           (v) => {
             d.lineage_mode = v;
             s.backfillMode = v === 'single' ? 'single' : 'multi-lineage';
-            if (v === 'single' && (!d.agent_id || d.agent_id === 'default')) {
-              const firstProbed = wizardHarnesses()
-                .flatMap((h) => Array.isArray(h.available_lineages) ? h.available_lineages : [])
-                .map((x) => sanitizeAgentSlug(x))
-                .find((x) => x && x !== 'default' && !NON_AGENTS.has(x));
-              d.agent_id = firstProbed || 'opus';
+            if (v === 'single') {
+              if (!d.agent_id || d.agent_id === 'default') {
+                const firstProbed = wizardHarnesses()
+                  .flatMap((h) => Array.isArray(h.available_lineages) ? h.available_lineages : [])
+                  .map((x) => sanitizeAgentSlug(x))
+                  .find((x) => x && x !== 'default' && !NON_AGENTS.has(x));
+                d.agent_id = firstProbed || 'opus';
+              }
+              s.backfillTarget = d.agent_id;
+            } else {
+              s.backfillTarget = '';
             }
             renderSetupWizard();
           },
@@ -7949,19 +7980,19 @@
       );
       customAgInp.addEventListener('change', () => {
         const clean = sanitizeAgentSlug(customAgInp.value);
+        d.agent_id = customAgInp.value.trim() ? clean : activeSelectVal;
+        if (d.lineage_mode === 'single') {
+          s.backfillTarget = (clean && !NON_AGENTS.has(clean)) ? clean : '';
+        }
         if (clean && !NON_AGENTS.has(clean)) {
-          d.agent_id = clean;
-          if (d.lineage_mode === 'single') s.backfillTarget = clean;
           renderSetupWizard();
-        } else if (!customAgInp.value.trim()) {
-          d.agent_id = activeSelectVal;
         }
       });
       customAgInp.addEventListener('input', () => {
         const clean = sanitizeAgentSlug(customAgInp.value);
-        if (clean && !NON_AGENTS.has(clean)) {
-          d.agent_id = clean;
-          if (d.lineage_mode === 'single') s.backfillTarget = clean;
+        d.agent_id = customAgInp.value.trim() ? clean : activeSelectVal;
+        if (d.lineage_mode === 'single') {
+          s.backfillTarget = (clean && !NON_AGENTS.has(clean)) ? clean : '';
         }
       });
       agentCtrl.append(agSel, customAgInp);
@@ -8699,6 +8730,7 @@
           (v) => {
             s.backfillMode = v;
             s.confirmSingleAgent = false;
+            if (v !== 'single') s.backfillTarget = '';
             renderSetupWizard();
           },
           { searchable: false }
@@ -9840,6 +9872,17 @@
     // RIGHT COLUMN: Live Research Rigor Telemetry + [rigor] Configuration
     const rightHost = $('dream-rigor-host');
     clear(rightHost);
+
+    const dreamCfgError = (rig && rig.config_error) || d.config_error;
+    if (dreamCfgError) {
+      const errBanner = el('div', 'rigor-status-banner');
+      errBanner.style.borderLeftColor = 'var(--orange)';
+      errBanner.append(
+        el('div', 'mono-strong', 'CONFIG.TOML PARSE ERROR — DEFAULTS SHOWN (SAVING BLOCKED)'),
+        el('div', 'mono-dim', dreamCfgError)
+      );
+      rightHost.appendChild(errBanner);
+    }
 
     const rigorMode = String(d.rigor_mode || 'off').toLowerCase();
     const rigorOff = rigorMode === 'off';
@@ -13931,8 +13974,12 @@
         group: 'SETTINGS',
         label: 'Idle ONNX Unload (embedder.idle_unload_secs)',
         sub: 'Watcher / Embedder · embedder.idle_unload_secs',
-        val: d ? (Number(d.embedder_idle_unload_secs ?? 300) > 0 ? `${Number(d.embedder_idle_unload_secs ?? 300)}s` : 'NEVER') : '',
-        valTone: d && Number(d.embedder_idle_unload_secs ?? 300) > 0 ? 'on' : '',
+        val: d
+          ? (String(d.embedder_backend || 'onnx').toLowerCase() !== 'onnx'
+            ? 'N/A'
+            : (Number(d.embedder_idle_unload_secs ?? 300) > 0 ? `${Number(d.embedder_idle_unload_secs ?? 300)}s` : 'NEVER'))
+          : '',
+        valTone: d && String(d.embedder_backend || 'onnx').toLowerCase() === 'onnx' && Number(d.embedder_idle_unload_secs ?? 300) > 0 ? 'on' : '',
         keywords: 'idle_unload_secs idle unload onnx ram diet memory session reclaim',
         hint: 'DIAL',
         run: () => { state.embedderAdvOpen = true; jumpToSetting('watcher', 'embedder.idle_unload_secs'); },
@@ -15184,7 +15231,7 @@
     ['fact', 'FACTS', 'FACT'], ['core', 'CORE', 'CORE'], ['raw', 'RAW', 'RAW'],
   ];
   const SPOT_LIMIT = 60;
-  const spot = { kind: null, hits: [], counts: null, rows: [], idx: 0, seq: 0, timer: null, ranQuery: '', returnFocus: null };
+  const spot = { kind: null, hits: [], counts: null, corruptRawSkipped: 0, rows: [], idx: 0, seq: 0, timer: null, ranQuery: '', returnFocus: null };
   const spotOpen = () => !$('spotlight-backdrop').classList.contains('hidden');
   const spotQuery = () => $('spotlight-input').value.trim();
 
@@ -15221,7 +15268,7 @@
     clearTimeout(spot.timer);
     spot.seq++; // typing invalidates the running search right away, not after the debounce
     if (!spotQuery()) {
-      Object.assign(spot, { hits: [], counts: null, ranQuery: '' });
+      Object.assign(spot, { hits: [], counts: null, corruptRawSkipped: 0, ranQuery: '' });
       renderSpotKinds();
       renderSpotHits();
       return;
@@ -15237,12 +15284,17 @@
     try {
       const res = await invoke('spotlight_search', { query, kind: spot.kind, limit: SPOT_LIMIT });
       if (seq !== spot.seq) return;
-      Object.assign(spot, { hits: res.hits || [], counts: res.counts || {}, ranQuery: query });
+      Object.assign(spot, {
+        hits: res.hits || [],
+        counts: res.counts || {},
+        corruptRawSkipped: Number(res.corrupt_raw_skipped || 0),
+        ranQuery: query,
+      });
       renderSpotKinds();
       renderSpotHits();
     } catch (err) {
       if (seq !== spot.seq) return;
-      Object.assign(spot, { hits: [], counts: null, ranQuery: query });
+      Object.assign(spot, { hits: [], counts: null, corruptRawSkipped: 0, ranQuery: query });
       renderSpotKinds();
       renderSpotHits(`Search failed: ${errText(err)}`);
     }
@@ -15300,7 +15352,18 @@
     spot.rows = [];
     $('spotlight-input').removeAttribute('aria-activedescendant');
     const total = spot.counts ? spotCount(spot.kind) : 0;
-    $('spotlight-total').textContent = spot.hits.length && total > spot.hits.length ? `TOP ${spot.hits.length} OF ${fmtNum(total)}` : '';
+    const totalParts = [];
+    if (spot.hits.length && total > spot.hits.length) {
+      totalParts.push(`TOP ${spot.hits.length} OF ${fmtNum(total)}`);
+    }
+    if (spot.corruptRawSkipped > 0) {
+      totalParts.push(`${fmtNum(spot.corruptRawSkipped)} CORRUPT RAW SKIPPED`);
+    }
+    const spotTotalEl = $('spotlight-total');
+    spotTotalEl.textContent = totalParts.join(' · ');
+    spotTotalEl.title = spot.corruptRawSkipped > 0
+      ? `${fmtNum(spot.corruptRawSkipped)} corrupt raw_index row(s) skipped during Zstd decode`
+      : '';
     if (fault || !spot.hits.length) {
       const idle = 'Searches episodes, chapters, facts, core memory and raw turns.';
       const box = el('div', 'spot-empty' + (fault ? ' fault' : ''), fault || (spot.ranQuery ? `Nothing matches “${spot.ranQuery}”.` : idle));
@@ -17351,24 +17414,27 @@
         return 'hydrated';
       }
 
-      // 1. Corrupt config.toml — fail closed immediately with surgical fix action (no fake progress bar)
+      // 1. Corrupt config.toml or dual-DB ambiguity — fail closed immediately with surgical fix action (no fake progress bar)
       if (pf.config_error) {
+        const isDualDb = /both non-empty chronicle\.db and kiroku\.db|ambiguous kiroku store/i.test(pf.config_error);
         setBootSeq({
           showBox: true,
-          title: 'CONFIGURATION ERROR',
-          badge: 'SYNTAX ERROR',
+          title: isDualDb ? 'DUAL DATABASE CONFLICT' : 'CONFIGURATION ERROR',
+          badge: isDualDb ? 'AMBIGUOUS STORE' : 'SYNTAX ERROR',
           badgeCls: 'err',
           bar: { visible: false },
           hold: true,
           steps: [
-            ['01', 'Config file', 'INVALID TOML', 'err', shortenSplashPath(pf.config_path || 'config.toml')],
+            isDualDb
+              ? ['01', 'Data directory', 'DUAL DB DETECTED', 'err', shortenSplashPath(pf.data_dir_path || '')]
+              : ['01', 'Config file', 'INVALID TOML', 'err', shortenSplashPath(pf.config_path || 'config.toml')],
           ],
           errorDetail: pf.config_error,
           actions: [
             {
-              label: 'OPEN CONFIG',
+              label: isDualDb ? 'OPEN DATA FOLDER' : 'OPEN CONFIG',
               cls: 'mini-btn accent',
-              onClick: () => invoke('open_local_path', { target: 'config' }).catch(() => {}),
+              onClick: () => invoke('open_local_path', { target: isDualDb ? 'data_dir' : 'config' }).catch(() => {}),
             },
             { label: 'RETRY', cls: 'mini-btn', onClick: retryBootFlow },
           ],

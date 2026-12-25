@@ -643,9 +643,26 @@ fn windows_set_run_key(value_name: &str, command: Option<&str>) -> Result<(), St
 }
 
 fn probe_autostart_status(store: &DesktopStore) -> AutostartStatus {
-    let daemon_bin = store
-        .resolve_kiroku_binary()
-        .map(|p| p.display().to_string());
+    let daemon_bin = {
+        let raw = store.resolve_kiroku_binary();
+        #[cfg(target_os = "linux")]
+        let raw = raw.map(|p| {
+            let s = p.to_string_lossy();
+            let in_appimage = std::env::var_os("APPIMAGE").is_some_and(|v| !v.is_empty());
+            if (in_appimage
+                || s.starts_with("/tmp/.mount_")
+                || s.starts_with("/tmp/appimage_extracted_"))
+                && let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty())
+            {
+                let persistent = std::path::PathBuf::from(home).join(".local/bin/kiroku");
+                if persistent.is_file() {
+                    return persistent;
+                }
+            }
+            p
+        });
+        raw.map(|p| p.display().to_string())
+    };
 
     #[cfg(target_os = "macos")]
     {
@@ -938,9 +955,9 @@ fn apply_autostart_toggle(
                         .output()
                         .is_ok_and(|o| o.status.success());
                 if enabled {
-                    let kiroku_bin = store.resolve_kiroku_binary().ok_or_else(|| {
-                        "kiroku server binary not found on PATH or alongside app".to_string()
-                    })?;
+                    let kiroku_bin = store
+                        .resolve_persistent_daemon_binary()
+                        .map_err(|e| e.to_string())?;
                     if has_sysd {
                         std::fs::create_dir_all(&sysd_dir)
                             .map_err(|e| format!("failed to create systemd user dir: {e}"))?;
@@ -1374,40 +1391,43 @@ async fn run_splash_upgrade_sync(
     .map_err(|e| format!("splash upgrade sync task failed: {e}"))
 }
 
-#[tauri::command(async)]
-fn locate_existing_store(
+#[tauri::command]
+async fn locate_existing_store(
+    window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     path: Option<String>,
-) -> LocateStoreResult {
+) -> Result<LocateStoreResult, String> {
     let target_path = match path {
         Some(raw) => {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
-                return LocateStoreResult {
+                return Ok(LocateStoreResult {
                     ok: false,
                     cancelled: false,
                     data_dir: None,
                     db_path: None,
                     error: Some("Store directory path cannot be empty.".to_string()),
-                };
+                });
             }
             std::path::PathBuf::from(trimmed)
         }
         None => {
-            let picked = rfd::FileDialog::new()
+            let picked = rfd::AsyncFileDialog::new()
                 .set_title("Locate Existing Kiroku Store")
-                .pick_folder();
+                .set_parent(&window)
+                .pick_folder()
+                .await;
             let Some(folder) = picked else {
-                return LocateStoreResult {
+                return Ok(LocateStoreResult {
                     ok: false,
                     cancelled: true,
                     data_dir: None,
                     db_path: None,
                     error: None,
-                };
+                });
             };
-            folder
+            folder.path().to_path_buf()
         }
     };
 
@@ -1437,7 +1457,7 @@ fn locate_existing_store(
         }
         apply_tray_and_dock_visuals(&app, &new_prefs, &new_badge);
     }
-    res
+    Ok(res)
 }
 
 #[tauri::command]
