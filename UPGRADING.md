@@ -25,6 +25,8 @@ Useful flags:
 - `--no-restart` — skip automatic daemon respawn and `sync-harnesses --apply`.
 - `--allow-downgrade` — permit an older tag (**still hard-refuses** if live DB `PRAGMA user_version` is newer than the target binary's supported schema; see [Rollback](#5-rollback--downgrade-procedure)).
 
+> **Important `v1.4.12` upgrade workaround:** The `v1.4.12` CLI binary had a swapped-argument bug in `kiroku upgrade`'s daemon-stop step (`stop_daemon_if_running(&config.data_dir, &config.socket_path)`). When upgrading **FROM `v1.4.12`** to `v1.5.0`, stop the daemon and use [Manual Upgrade](#2-manual--airgapped--from-source-upgrade) (binary swap + `kiroku verify`) **or** let **Kiroku Chronicle** run its 4-step Splash Upgrade Sync. Fixed for `v1.5.0+` onward.
+
 > **After upgrading:** Restart long-lived MCP harness sessions (Claude Code, Codex, Cursor, Antigravity, OpenCode, Grok, Hermes) so their stdio MCP shims reload the new binary.
 
 ---
@@ -131,22 +133,45 @@ Before any schema migration (`v1 → v2`, `v2 → v3`, `v3 → v4`, `v4 → v5`)
 
 > **Retention note:** `[backup] pre_migration_retention_days` defaults to **`3` days** (enforced under 3 safety gates: age, live `verify` clean, and a newer verified regular backup). If you want to hold a pre-migration snapshot longer during a major leap, copy it elsewhere or set `pre_migration_retention_days = 0` in `config.toml`.
 
-To roll back across a one-way schema boundary (e.g., `v4` back to `v1.4.10` `v3`):
+To roll back across a one-way schema boundary (e.g., `v5` back to `v1.4.12` `v4`, or `v4` back to `v1.4.10` `v3`):
 1. Stop open harness sessions and the daemon (`kiroku verify` / stop daemon).
-2. Restore the matching pre-migration snapshot using the newer binary (or matching archive):
+2. **Swap the older `kiroku` binary back into place FIRST** (critical: running `v1.5.0 restore` followed by `v1.5.0 verify` or spawning the `v1.5.0` daemon would immediately re-migrate the restored DB back to `v5`!):
    ```bash
-   kiroku restore "<data_dir>/backups/pre-migration/v3-to-v4-<timestamp>"
+   cp /path/to/older/kiroku /path/to/bin/kiroku.new
+   chmod +x /path/to/bin/kiroku.new
+   mv -f /path/to/bin/kiroku.new /path/to/bin/kiroku
+   ```
+3. Restore the matching pre-migration snapshot **using the older binary**:
+   ```bash
+   kiroku restore "<data_dir>/backups/pre-migration/v4-to-v5-<timestamp>"
    ```
    *(Note: writes recorded after the pre-migration snapshot was created are not present in the restored snapshot.)*
-3. Atomically swap the older `kiroku` binary back into place (`cp ... kiroku.new && mv -f kiroku.new kiroku`).
 4. Run `kiroku verify` and `kiroku doctor` with the older binary, then restart your harnesses.
+
+### CLI → Kiroku Chronicle Desktop Migration & Rollback
+
+Kiroku Chronicle (`v1.5.0+`, Tauri v2) shares the exact same SQLite store, `config.toml`, and `kiroku` daemon as the CLI:
+
+- **Store discovery order (`resolve_db_path()`):**
+  1. `KIROKU_DESKTOP_DB` (existing DB file only)
+  2. `KIROKU_DATA_DIR` / `NEON_CHRONICLE_DATA_DIR` (works for both fresh and existing stores; prefers `chronicle.db`, falls back to legacy `kiroku.db`)
+  3. Default platform target (`$XDG_DATA_HOME/kiroku/chronicle.db`, `%LOCALAPPDATA%\kiroku\chronicle.db`, or `~/.local/share/kiroku/chronicle.db`) and existing candidates (`~/Kiroku/data/chronicle.db`, legacy `kiroku.db` in default dir, `~/Kiroku/data/kiroku.db`, `~/.local/share/kiroku/kiroku.db`)
+- **4-step Splash Upgrade Sync:** On launch, Chronicle detects older daemons/schemas and runs:
+  1. **Drain legacy daemon** (stops any running proto `< 3` daemon)
+  2. **Verify store & schema migrations** (fail-closed `kiroku verify`, creating `v4-to-v5` rollback snapshot automatically)
+  3. **Sync CLI binary & AI harnesses** (AMFI-safe stage-and-rename sync from bundled sidecar to standalone CLI candidates when out of sync, plus `kiroku sync-harnesses --apply`)
+  4. **Launch Kiroku daemon (proto v3)**
+- **`KIROKU_BIN` override:** Chronicle checks `KIROKU_BIN` first, then its bundled sidecar alongside `kiroku-chronicle`, then standalone CLI paths (`<parent>/bin/kiroku`, `~/Kiroku/bin/kiroku`, `~/.local/bin/kiroku`, `~/.cargo/bin/kiroku`, Homebrew/system paths, `PATH`). If `KIROKU_BIN` points to an older proto `< 3` binary, Splash Sync flags a `KIROKU_BIN OVERRIDE MISMATCH` so you can update `KIROKU_BIN` or switch to the bundled sidecar.
+- **Markdown mirror hygiene:** Whenever `[markdown]` toggles change or a store is restored, run `kiroku sync-markdown` to regenerate `<data_dir>/markdown/` and prune stale `.md` files (including private files if privacy toggles are off).
+- **Rolling back Desktop + CLI (`v5 → v4`):** Quit **Kiroku Chronicle**, follow the 4-step rollback above (swap the `v1.4.12` CLI binary first, then `kiroku restore "<data_dir>/backups/pre-migration/v4-to-v5-<timestamp>"`), and install/launch the matching older app if you previously upgraded Chronicle.
 
 ---
 
 ## 6. Release Maintainer Rule (Zero-Lapse Contract)
 
-Every new release MUST update all four in lockstep (mechanically enforced by `cargo test --locked` `test_zero_lapse_release_hygiene_contract`, `scripts/e2e_release_gate.py --hygiene-only`, `.github/workflows/ci.yml`, and `.github/workflows/release.yml`):
+Every new release MUST update all versions and docs in lockstep (core CLI lockstep mechanically enforced by `cargo test --locked` `test_zero_lapse_release_hygiene_contract`, `scripts/e2e_release_gate.py --hygiene-only`, `.github/workflows/ci.yml`, and `.github/workflows/release.yml`):
 1. `rust/Cargo.toml` `[package].version`
-2. `rust/src/setup.rs` `UPGRADE_MILESTONES` (new entry matching `CARGO_PKG_VERSION` + `CURRENT_SCHEMA_VERSION` + unique `highlights <= 280` chars)
-3. `CHANGELOG.md` (`## [X.Y.Z]` section at top)
-4. `UPGRADING.md` (new `| \`vX.Y.Z\` | \`v<schema>\` | ... |` row in Section 4)
+2. `desktop/desktop-data/Cargo.toml` and `desktop/kiroku-desktop/Cargo.toml` `[package].version` (plus Desktop installer packaging when shipping Chronicle)
+3. `rust/src/setup.rs` `UPGRADE_MILESTONES` (new entry matching `CARGO_PKG_VERSION` + `CURRENT_SCHEMA_VERSION` + unique `highlights <= 280` chars)
+4. `CHANGELOG.md` (`## [X.Y.Z]` section at top)
+5. `UPGRADING.md` (new `| \`vX.Y.Z\` | \`v<schema>\` | ... |` row in Section 4)

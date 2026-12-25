@@ -8,9 +8,18 @@ Contributions are welcome! Kiroku is a pure-Rust, local-first project designed a
 2. Run the full test suite and formatting check:
 
 ```bash
+# Core CLI / daemon / MCP workspace
 cd rust
 cargo fmt --check
 cargo test --locked
+
+# Kiroku Chronicle desktop workspace (when touching desktop/)
+cd ../desktop
+cargo fmt --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+cd ..
+node --check desktop/kiroku-desktop/frontend/app.js
 ```
 
 3. Build a release binary:
@@ -39,5 +48,5 @@ cargo build --release --locked
 
 - Target **`dev`** by default (use **`main`** only for urgent security hotfixes or release PRs).
 - Keep PRs focused and include an integration test in `rust/tests/integration_tests.rs` for new behavior or bug fixes.
-- Ensure `cargo fmt --check`, `cargo test --locked`, and `cargo build --release --locked` succeed with zero compiler warnings.
+- Ensure `cargo fmt --check`, `cargo test --locked`, and `cargo build --release --locked` succeed with zero compiler warnings (plus the `desktop/` workspace checks and `node --check desktop/kiroku-desktop/frontend/app.js` for desktop changes).
 - By submitting a contribution, you agree that it is dual-licensed under **MIT OR Apache-2.0**.

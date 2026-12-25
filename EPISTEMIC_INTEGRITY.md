@@ -23,7 +23,7 @@ Giving coding agents persistent, voice-isolated autobiographical memory changes 
 Kiroku seals every tier of memory inside the same atomic SQLite transactions that perform writes:
 
 ### 1. Per-Agent Append-Only Hash Chain (`kiroku-chain-v2`)
-Every write to semantic tables—`core_memory`, `episodes`, `chapters`, `facts`, `agents`, and `amendment_history`—computes a strictly typed canonical digest (`NULL` vs `""` distinguished, bit-exact IEEE-754 floats, every semantic column included) and appends a chained entry to `integrity_ledger` + `integrity_heads`:
+Every write to semantic tables—`core_memory`, `episodes`, `chapters`, `facts`, `agents`, `amendment_history`, and `epistemic_transitions` (plus hash-bound outgoing `evidence_links` on Rigor-tagged episodes/facts under `episode:v2+rigor1` / `fact:v2+rigor1`)—computes a strictly typed canonical digest (`NULL` vs `""` distinguished, bit-exact IEEE-754 floats, every semantic column included) and appends a chained entry to `integrity_ledger` + `integrity_heads`:
 
 ```text
 chain_hash = H(
@@ -102,12 +102,12 @@ Why Stage 2 matters: if someone runs `kiroku verify --reseal --reason "fixed a t
 
 ---
 
-## Schema v4 Opt-In Research Rigor & Evidence Genealogy Sealing
+## Schema v5 Opt-In Research Rigor & Evidence Genealogy Sealing
 
-When **Opt-In Research Rigor** (`[rigor]` in `config.toml`, `mode = "off"` by default) is enabled (`advisory` or `strict`), Kiroku extends tamper-evidence cleanly to empirical metadata and belief-rank transitions with **zero resealing of legacy v2/v3 rows**:
+When **Opt-In Research Rigor** (`[rigor]` in `config.toml`, `mode = "off"` by default) is enabled (`advisory` or `strict`), Kiroku extends tamper-evidence cleanly to empirical metadata and belief-rank transitions with **zero resealing of legacy v2/v3/v4 rows**:
 
 - **Conditional `v2+rigor1` Digests (`episodes` & `facts`):**
-  - Any episode or fact where all 6 nullable rigor columns (`epistemic_status`, `investigation_status`, `evidence_basis`, `evidence_ref`, `rival_refutation`, `reconsider_if`) are `NULL` and no outgoing evidence links exist hashes under the **bit-identical** `episode:v2` / `fact:v2` domain tag—existing stores upgrade from Schema v3 → v4 with zero chain rebuilds and zero `manual_reseal` noise.
+  - Any episode or fact where all 6 nullable rigor columns (`epistemic_status`, `investigation_status`, `evidence_basis`, `evidence_ref`, `rival_refutation`, `reconsider_if`) are `NULL` and no outgoing evidence links exist hashes under the **bit-identical** `episode:v2` / `fact:v2` domain tag—existing stores upgrade from Schema v4 → v5 with zero chain rebuilds and zero `manual_reseal` noise.
   - Whenever any rigor column or outgoing evidence link (`derived_from`, `independently_reproduced`, `contradicts`, `supersedes`) is present, Kiroku hashes under `episode:v2+rigor1` / `fact:v2+rigor1` and binds the canonical sorted outgoing `evidence_links` directly into the owning item's digest and `snapshot_gz`.
   - Directly editing SQLite to strip `epistemic_status` to `NULL`, inject a rigor tag onto a `NULL` row, or flip a `causal_links` edge from `derived_from` to `independently_reproduced` immediately triggers `content_tampered` with exact before/after diffs in `kiroku_pending(action="integrity")`.
 - **First-Class Status Transitions (`epistemic_transitions`):**

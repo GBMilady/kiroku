@@ -20,6 +20,14 @@ cd rust
 cargo fmt --check
 cargo test --locked
 cargo build --release --locked
+
+# Kiroku Chronicle desktop workspace (when touching desktop/)
+cd ../desktop
+cargo fmt --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+cd ..
+node --check desktop/kiroku-desktop/frontend/app.js
 ```
 
 - All tests use temp directories, and nothing reads the real `~/.claude`, `~/.codex`, `~/.hermes` or `<data_dir>`.
@@ -134,9 +142,10 @@ time "$BIN" --data-dir "$STAGE" pending >/dev/null
 time "$BIN" --data-dir "$STAGE" embed-missing --scopes raw_index
 
 # 4. Inspect EXPLAIN QUERY PLAN for any new or modified SQL joining `embeddings` / `raw_index` / `episodes`
+# (replace `<active-model>` with your staging DB's active embedding model, e.g. `BAAI/bge-base-en-v1.5` or `BAAI/bge-small-en-v1.5`)
 sqlite3 -readonly "$STAGE/chronicle.db" \
   "EXPLAIN QUERY PLAN SELECT r.id FROM raw_index r \
-   LEFT JOIN embeddings em ON em.item_type='raw_index' AND em.item_id=r.id AND em.chunk_ix=0 AND em.model='BAAI/bge-small-en-v1.5' \
+   LEFT JOIN embeddings em ON em.item_type='raw_index' AND em.item_id=r.id AND em.chunk_ix=0 AND em.model='<active-model>' \
    WHERE em.item_id IS NULL;"
 
 # 5. Clean up staging copy
