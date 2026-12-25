@@ -29,6 +29,29 @@ pub struct CallContext {
     pub brief_budget: Option<usize>,
 }
 
+fn epistemic_status_write_schema() -> Value {
+    json!({
+        "type": ["string", "null"],
+        "enum": ["inferred", "confirmed", "speculation", "refuted", null],
+        "description": "Optional confidence tag for empirical engineering/research claims (omit for routine logs or personal/relational/creative/self_model/group_event entries). 'inferred' = static code read, diff review, unexecuted audit, or logical deduction; 'confirmed' = directly executed, reproduced, or measured with concrete output (pair with evidence_ref + evidence_basis); 'speculation' = hypothesis/unverified idea; 'refuted' = disproven."
+    })
+}
+
+fn evidence_basis_schema() -> Value {
+    json!({
+        "type": ["string", "null"],
+        "enum": ["observed_directly", "derived", "reproduced", null],
+        "description": "How the claim was established: 'observed_directly' (ran command/measured live), 'reproduced' (independently re-ran and matched), or 'derived' (static code read or deduction — usually pairs with epistemic_status='inferred', not 'confirmed')."
+    })
+}
+
+fn evidence_ref_schema() -> Value {
+    json!({
+        "type": ["string", "null"],
+        "description": "Concrete grounding pointer (commit SHA, test command + pass count, log path, benchmark output, URL, or #episode_id). Expected whenever epistemic_status='confirmed'."
+    })
+}
+
 fn evidence_links_schema() -> Value {
     json!({
         "type": ["array", "null"],
@@ -46,6 +69,9 @@ fn evidence_links_schema() -> Value {
 
 pub fn list_tools_json() -> Value {
     let ev_links = evidence_links_schema();
+    let ep_status_write = epistemic_status_write_schema();
+    let ev_basis = evidence_basis_schema();
+    let ev_ref = evidence_ref_schema();
     json!({
         "tools": [
             {
@@ -77,7 +103,7 @@ pub fn list_tools_json() -> Value {
                         "level": { "type": "string", "enum": ["all", "episodes", "chapters", "day", "week", "era", "arc"], "default": "all" },
                         "author_agent": { "type": ["string", "null"] },
                         "category": { "type": ["string", "null"], "enum": ["self_model", "relational", "engineering", "research", "creative", "group_event", null] },
-                        "epistemic_status": { "type": ["string", "null"], "enum": ["confirmed", "inferred", "speculation", "refuted", null] },
+                        "epistemic_status": { "type": ["string", "null"], "enum": ["inferred", "confirmed", "speculation", "refuted", null] },
                         "investigation_status": { "type": ["string", "null"], "enum": ["active", "parked", "closed", "reopened", null] },
                         "agent_id": { "type": ["string", "null"] },
                         "limit": { "type": "integer", "default": 8 },
@@ -97,7 +123,7 @@ pub fn list_tools_json() -> Value {
                         "author_agent": { "type": ["string", "null"] },
                         "category": { "type": ["string", "null"], "enum": ["self_model", "relational", "engineering", "research", "creative", "group_event", null] },
                         "thread_kind": { "type": ["string", "null"], "enum": ["direct", "delegated", "subagent", null] },
-                        "epistemic_status": { "type": ["string", "null"], "enum": ["confirmed", "inferred", "speculation", "refuted", null] },
+                        "epistemic_status": { "type": ["string", "null"], "enum": ["inferred", "confirmed", "speculation", "refuted", null] },
                         "investigation_status": { "type": ["string", "null"], "enum": ["active", "parked", "closed", "reopened", null] },
                         "agent_id": { "type": ["string", "null"] },
                         "date_from": { "type": ["string", "null"] },
@@ -152,10 +178,10 @@ pub fn list_tools_json() -> Value {
                         "significance": { "type": "string", "enum": ["low", "medium", "high", "critical"], "default": "medium" },
                         "mood": { "type": ["string", "null"] },
                         "idempotency_key": { "type": ["string", "null"], "description": "Optional caller-supplied deduplication key (<=128 chars) so retries after a transient timeout resolve cleanly to the existing episode." },
-                        "epistemic_status": { "type": ["string", "null"], "enum": ["confirmed", "inferred", "speculation", "refuted", null] },
+                        "epistemic_status": ep_status_write.clone(),
                         "investigation_status": { "type": ["string", "null"], "enum": ["active", "parked", "closed", "reopened", null] },
-                        "evidence_basis": { "type": ["string", "null"], "enum": ["observed_directly", "derived", "reproduced", null] },
-                        "evidence_ref": { "type": ["string", "null"] },
+                        "evidence_basis": ev_basis.clone(),
+                        "evidence_ref": ev_ref.clone(),
                         "rival_refutation": { "type": ["string", "null"] },
                         "reconsider_if": { "type": ["string", "null"] },
                         "evidence_links": ev_links.clone()
@@ -181,10 +207,10 @@ pub fn list_tools_json() -> Value {
                         "notes": { "type": "string", "default": "" },
                         "replace_existing": { "type": "boolean", "default": true },
                         "retire": { "type": "boolean", "default": false },
-                        "epistemic_status": { "type": ["string", "null"], "enum": ["confirmed", "inferred", "speculation", "refuted", null] },
+                        "epistemic_status": ep_status_write.clone(),
                         "investigation_status": { "type": ["string", "null"], "enum": ["active", "parked", "closed", "reopened", null] },
-                        "evidence_basis": { "type": ["string", "null"], "enum": ["observed_directly", "derived", "reproduced", null] },
-                        "evidence_ref": { "type": ["string", "null"] },
+                        "evidence_basis": ev_basis.clone(),
+                        "evidence_ref": ev_ref.clone(),
                         "rival_refutation": { "type": ["string", "null"] },
                         "reconsider_if": { "type": ["string", "null"] },
                         "evidence_links": ev_links.clone(),
@@ -250,10 +276,10 @@ pub fn list_tools_json() -> Value {
                         "caused_by": { "type": ["array", "null"], "items": { "type": "string" } },
                         "linked_to": { "type": ["array", "null"], "items": { "type": "string" } },
                         "archive": { "type": ["boolean", "null"] },
-                        "epistemic_status": { "type": ["string", "null"], "enum": ["confirmed", "inferred", "speculation", "refuted", null] },
+                        "epistemic_status": ep_status_write,
                         "investigation_status": { "type": ["string", "null"], "enum": ["active", "parked", "closed", "reopened", null] },
-                        "evidence_basis": { "type": ["string", "null"], "enum": ["observed_directly", "derived", "reproduced", null] },
-                        "evidence_ref": { "type": ["string", "null"] },
+                        "evidence_basis": ev_basis,
+                        "evidence_ref": ev_ref,
                         "rival_refutation": { "type": ["string", "null"] },
                         "reconsider_if": { "type": ["string", "null"] },
                         "evidence_links": ev_links.clone(),

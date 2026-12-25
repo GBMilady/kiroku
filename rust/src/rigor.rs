@@ -233,6 +233,106 @@ pub fn validate_rigor_amend_transition(
     Ok(hints)
 }
 
+/// True when an episode falls inside empirical calibration scope (respecting the Soul Boundary
+/// and configured `rigor.categories` / `rigor.projects` allowlist) regardless of whether
+/// `rigor.mode` is `"off"`, `"advisory"`, or `"strict"`.
+pub fn is_empirical_episode_scope(
+    config: &ChronicleConfig,
+    visibility: &str,
+    category: &str,
+    projects: &[String],
+) -> bool {
+    if visibility.trim().eq_ignore_ascii_case("private") {
+        return false;
+    }
+    let cat = category.trim().to_ascii_lowercase();
+    if !config.rigor.categories.iter().any(|c| c == &cat) {
+        return false;
+    }
+    if config.rigor.projects.is_empty() {
+        return true;
+    }
+    projects.iter().any(|p| {
+        let pt = p.trim();
+        !pt.is_empty()
+            && config
+                .rigor
+                .projects
+                .iter()
+                .any(|rp| rp.eq_ignore_ascii_case(pt))
+    })
+}
+
+/// True when a fact falls inside empirical calibration scope (exempting private lineage facts,
+/// `[user]` alias subjects, and `preference` predicates) regardless of `rigor.mode`.
+pub fn is_empirical_fact_scope(
+    config: &ChronicleConfig,
+    scope: &str,
+    subject: &str,
+    predicate: &str,
+) -> bool {
+    if config.rigor.fact_scope == "off" {
+        return false;
+    }
+    if !scope.trim().eq_ignore_ascii_case(GROUP_SCOPE) {
+        return false;
+    }
+    let subj = subject.trim();
+    if subj.is_empty() {
+        return false;
+    }
+    if config
+        .user_aliases
+        .iter()
+        .any(|ua| ua.eq_ignore_ascii_case(subj))
+    {
+        return false;
+    }
+    if predicate.trim().eq_ignore_ascii_case("preference") {
+        return false;
+    }
+    if config.rigor.fact_scope == "projects_only" || !config.rigor.projects.is_empty() {
+        return config
+            .rigor
+            .projects
+            .iter()
+            .any(|rp| rp.eq_ignore_ascii_case(subj));
+    }
+    true
+}
+
+/// Non-blocking write-time anti-rubber-stamping hints that fire whenever a caller explicitly
+/// stamps `epistemic_status = "confirmed"` on an in-scope empirical item without grounding or with
+/// `evidence_basis = "derived"` — even when `[rigor] mode = "off"`.
+///
+/// Soul-boundary items (`!in_scope`) and untagged writes (`epistemic_status = None`) always return
+/// an empty list so routine logs and personal/relational memories remain zero-friction.
+pub fn calibration_write_hints(
+    in_scope: bool,
+    item_kind: &str,
+    epistemic_status: Option<&str>,
+    evidence_basis: Option<&str>,
+    evidence_ref: Option<&str>,
+    existing_hints: &[String],
+) -> Vec<String> {
+    if !in_scope || epistemic_status != Some("confirmed") {
+        return Vec::new();
+    }
+    let has_ev = evidence_ref.map(|s| !s.trim().is_empty()).unwrap_or(false);
+    let mut hints = Vec::new();
+    if !has_ev && !existing_hints.iter().any(|h| h.contains("evidence_ref")) {
+        hints.push(format!(
+            "[CALIBRATION] {item_kind} tagged `epistemic_status=\"confirmed\"` without `evidence_ref` — reserve `confirmed` for directly executed, reproduced, or measured results with a concrete pointer (commit SHA, test command+output, log, or #episode_id); use `inferred` for static code reads or unexecuted audits, or omit `epistemic_status` on routine logs."
+        ));
+    }
+    if evidence_basis == Some("derived") {
+        hints.push(format!(
+            "[CALIBRATION] {item_kind} pairs `evidence_basis=\"derived\"` with `epistemic_status=\"confirmed\"` — static code reads and logical deductions usually belong in `inferred` unless backed by direct execution (`observed_directly` or `reproduced`) with `evidence_ref`."
+        ));
+    }
+    hints
+}
+
 // ---------------------------------------------------------------------------
 // Evidence Genealogy (`causal_links` typed evidence edges + circularity BFS)
 // ---------------------------------------------------------------------------
@@ -1453,6 +1553,166 @@ pub fn compute_tag_entropy(
         "dominant_status": if dominant_status.is_empty() { Value::Null } else { Value::String(dominant_status) },
         "dominant_share": dominant_share,
         "collapsed": collapsed,
+        "advisory": advisory,
+    }))
+}
+
+/// Rolling window size for per-lineage self-calibration diagnostics (`compute_agent_tag_calibration`).
+const AGENT_CALIBRATION_WINDOW: usize = 10;
+const AGENT_CALIBRATION_MIN_SAMPLES: usize = 5;
+const AGENT_CALIBRATION_SKEW_FLOOR: f64 = 0.80;
+
+/// Compute a rolling per-lineage tag-calibration summary over the most recent 10 active in-scope
+/// tagged items (`episodes` + `facts`) authored by `agent_id`.
+///
+/// Flags `skewed = true` when the lineage has at least 5 recent tagged items, one status accounts
+/// for >= 80% of them, and (if dominant is `confirmed`) fewer than 80% of those `confirmed` items
+/// carry a concrete `evidence_ref`. Private episodes and non-empirical soul-boundary categories
+/// remain excluded.
+pub fn compute_agent_tag_calibration(
+    conn: &Connection,
+    config: &ChronicleConfig,
+    agent_id: &str,
+) -> Result<Value> {
+    // Collect recent active in-scope tagged episodes and facts authored by `agent_id`.
+    let mut items: Vec<(String, String, String, bool)> = Vec::new();
+
+    {
+        let mut stmt = conn.prepare(
+            "SELECT occurred_at, id, category, projects_json, epistemic_status, evidence_ref, visibility
+             FROM episodes
+             WHERE archived = 0
+               AND epistemic_status IS NOT NULL
+               AND lower(author_agent) = lower(?1)
+             ORDER BY occurred_at DESC, id DESC
+             LIMIT 64",
+        )?;
+        for row in stmt.query_map(params![agent_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        })? {
+            let (ts, id, cat, projs_json, status, ev_ref, vis) = row?;
+            let projs: Vec<String> = serde_json::from_str(&projs_json).unwrap_or_default();
+            if is_empirical_episode_scope(config, &vis, &cat, &projs) {
+                let has_ev = ev_ref
+                    .as_deref()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+                items.push((ts, id, status, has_ev));
+            }
+        }
+    }
+
+    {
+        let mut stmt = conn.prepare(
+            "SELECT recorded_at, id, scope, subject, predicate, epistemic_status, evidence_ref
+             FROM facts
+             WHERE valid_to IS NULL
+               AND superseded_by IS NULL
+               AND epistemic_status IS NOT NULL
+               AND lower(author_agent) = lower(?1)
+             ORDER BY recorded_at DESC, id DESC
+             LIMIT 64",
+        )?;
+        for row in stmt.query_map(params![agent_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+            ))
+        })? {
+            let (ts, id, scope, subj, pred, status, ev_ref) = row?;
+            if is_empirical_fact_scope(config, &scope, &subj, &pred) {
+                let has_ev = ev_ref
+                    .as_deref()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+                items.push((ts, id, status, has_ev));
+            }
+        }
+    }
+
+    items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    items.truncate(AGENT_CALIBRATION_WINDOW);
+
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for &st in EPISTEMIC_STATUSES {
+        counts.insert(st.to_string(), 0);
+    }
+    let mut confirmed_with_evidence = 0usize;
+    for (_, _, status, has_ev) in &items {
+        if let Some(c) = counts.get_mut(status) {
+            *c += 1;
+            if status == "confirmed" && *has_ev {
+                confirmed_with_evidence += 1;
+            }
+        }
+    }
+
+    let total: usize = counts.values().sum();
+    let mut dominant_status = String::new();
+    let mut dominant_count = 0usize;
+    for &st in EPISTEMIC_STATUSES {
+        let cnt = *counts.get(st).unwrap_or(&0);
+        if cnt > dominant_count {
+            dominant_count = cnt;
+            dominant_status = st.to_string();
+        }
+    }
+    let dominant_share = if total > 0 {
+        (((dominant_count as f64) / (total as f64)) * 10_000.0).round() / 10_000.0
+    } else {
+        0.0
+    };
+    let evidenced_confirmed_ratio = if dominant_status == "confirmed" && dominant_count > 0 {
+        (((confirmed_with_evidence as f64) / (dominant_count as f64)) * 10_000.0).round() / 10_000.0
+    } else {
+        0.0
+    };
+    let well_evidenced_confirmed =
+        dominant_status == "confirmed" && evidenced_confirmed_ratio >= 0.80;
+    let skewed = total >= AGENT_CALIBRATION_MIN_SAMPLES
+        && !well_evidenced_confirmed
+        && dominant_share >= AGENT_CALIBRATION_SKEW_FLOOR;
+
+    let advisory = if skewed {
+        let pct = (dominant_share * 100.0).round();
+        if dominant_status == "confirmed" {
+            Some(format!(
+                "[CALIBRATION · {agent_id}] Your last {total} tagged claims are {pct:.0}% `confirmed` ({confirmed_with_evidence}/{dominant_count} with `evidence_ref`). Watch for rubber-stamping: tag static code reads / unexecuted audits as `inferred`, hypotheses as `speculation`, and reserve `confirmed` for directly executed/reproduced results with `evidence_ref`."
+            ))
+        } else {
+            Some(format!(
+                "[CALIBRATION · {agent_id}] Your last {total} tagged claims are {pct:.0}% `{dominant_status}` ({dominant_count}/{total}). Re-calibrate across `inferred` / `confirmed` / `speculation` / `refuted` so confidence tags carry real signal."
+            ))
+        }
+    } else {
+        None
+    };
+
+    Ok(json!({
+        "agent_id": agent_id,
+        "window_size": AGENT_CALIBRATION_WINDOW,
+        "min_samples": AGENT_CALIBRATION_MIN_SAMPLES,
+        "total_tagged": total,
+        "counts": counts,
+        "dominant_status": if dominant_status.is_empty() { Value::Null } else { Value::String(dominant_status) },
+        "dominant_count": dominant_count,
+        "dominant_share": dominant_share,
+        "confirmed_with_evidence": confirmed_with_evidence,
+        "evidenced_confirmed_ratio": evidenced_confirmed_ratio,
+        "skewed": skewed,
         "advisory": advisory,
     }))
 }

@@ -4603,6 +4603,8 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
 
         let rigor_in_scope =
             vis != "private" && self.config.rigor_applies_to_episode(&cat, &projects);
+        let calibration_in_scope =
+            crate::rigor::is_empirical_episode_scope(&self.config, &vis, &cat, &projects);
         let mut rigor_hints = crate::rigor::validate_rigor_write(
             &self.config,
             rigor_in_scope,
@@ -4614,6 +4616,14 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             reconsider_if.as_deref(),
             None,
         )?;
+        rigor_hints.extend(crate::rigor::calibration_write_hints(
+            calibration_in_scope,
+            "episode",
+            epistemic_status.as_deref(),
+            evidence_basis.as_deref(),
+            evidence_ref.as_deref(),
+            &rigor_hints,
+        ));
 
         let mut ep = Episode {
             id: ep_id,
@@ -5081,6 +5091,18 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 )?;
             }
             tx.commit()?;
+            if calibration_in_scope
+                && ep.epistemic_status.is_some()
+                && let Ok(cal) = crate::rigor::compute_agent_tag_calibration(
+                    &conn,
+                    &self.config,
+                    &ep.author_agent,
+                )
+                && cal["skewed"].as_bool().unwrap_or(false)
+                && let Some(adv) = cal["advisory"].as_str()
+            {
+                rigor_hints.push(adv.to_string());
+            }
             let _ = crate::integrity::sync_anchor_file(
                 &conn,
                 &self.config.data_dir,
@@ -5869,6 +5891,20 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                                 new_rc.as_deref(),
                             )?;
                             rigor_hints.extend(in_place_hints);
+                            let fact_cal_in_scope = crate::rigor::is_empirical_fact_scope(
+                                &self.config,
+                                &fact.scope,
+                                &fact.subject,
+                                &fact.predicate,
+                            );
+                            rigor_hints.extend(crate::rigor::calibration_write_hints(
+                                fact_cal_in_scope,
+                                "fact",
+                                new_ep.as_deref(),
+                                new_eb.as_deref(),
+                                new_er.as_deref(),
+                                &rigor_hints,
+                            ));
                             tx.execute(
                                 "UPDATE facts
                                  SET epistemic_status = ?1, investigation_status = ?2,
@@ -5968,6 +6004,22 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                                 self.config.markdown.include_private_facts,
                             )?;
                             tx.commit()?;
+                            if crate::rigor::is_empirical_fact_scope(
+                                &self.config,
+                                &fact.scope,
+                                &fact.subject,
+                                &fact.predicate,
+                            ) && updated.epistemic_status.is_some()
+                                && let Ok(cal) = crate::rigor::compute_agent_tag_calibration(
+                                    &conn,
+                                    &self.config,
+                                    &author,
+                                )
+                                && cal["skewed"].as_bool().unwrap_or(false)
+                                && let Some(adv) = cal["advisory"].as_str()
+                            {
+                                rigor_hints.push(adv.to_string());
+                            }
                             Self::redact_private_fact_links_for_caller(
                                 &conn,
                                 &mut updated,
@@ -6080,6 +6132,19 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     Some(conf_clamped),
                 )?;
                 rigor_hints.extend(write_hints);
+                rigor_hints.extend(crate::rigor::calibration_write_hints(
+                    crate::rigor::is_empirical_fact_scope(
+                        &self.config,
+                        &fact.scope,
+                        &fact.subject,
+                        &fact.predicate,
+                    ),
+                    "fact",
+                    fact.epistemic_status.as_deref(),
+                    fact.evidence_basis.as_deref(),
+                    fact.evidence_ref.as_deref(),
+                    &rigor_hints,
+                ));
                 for (old_id, vt) in &sup_pairs {
                     crate::integrity::assert_item_unmodified_before_write(
                         &tx,
@@ -6112,6 +6177,19 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     Some(conf_clamped),
                 )?;
                 rigor_hints.extend(write_hints);
+                rigor_hints.extend(crate::rigor::calibration_write_hints(
+                    crate::rigor::is_empirical_fact_scope(
+                        &self.config,
+                        &fact.scope,
+                        &fact.subject,
+                        &fact.predicate,
+                    ),
+                    "fact",
+                    fact.epistemic_status.as_deref(),
+                    fact.evidence_basis.as_deref(),
+                    fact.evidence_ref.as_deref(),
+                    &rigor_hints,
+                ));
             }
 
             tx.execute(
@@ -6348,6 +6426,19 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 self.config.markdown.include_private_facts,
             )?;
             tx.commit()?;
+            if crate::rigor::is_empirical_fact_scope(
+                &self.config,
+                &fact.scope,
+                &fact.subject,
+                &fact.predicate,
+            ) && fact.epistemic_status.is_some()
+                && let Ok(cal) =
+                    crate::rigor::compute_agent_tag_calibration(&conn, &self.config, &author)
+                && cal["skewed"].as_bool().unwrap_or(false)
+                && let Some(adv) = cal["advisory"].as_str()
+            {
+                rigor_hints.push(adv.to_string());
+            }
             let _ = crate::integrity::sync_anchor_file(
                 &conn,
                 &self.config.data_dir,
@@ -11701,7 +11792,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                         None,
                     )?;
                 }
-                let amend_rigor_hints = crate::rigor::validate_rigor_amend_transition(
+                let mut amend_rigor_hints = crate::rigor::validate_rigor_amend_transition(
                     &self.config,
                     rigor_in_scope,
                     "episode",
@@ -11713,6 +11804,26 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     effective_rival.as_deref(),
                     effective_recon.as_deref(),
                 )?;
+                let amend_cal_in_scope = crate::rigor::is_empirical_episode_scope(
+                    &self.config,
+                    effective_vis,
+                    &ep.category,
+                    &ep.projects,
+                );
+                let post_ev_basis = new_ev_basis.as_deref().or(ep.evidence_basis.as_deref());
+                if opts.epistemic_status.is_some()
+                    || opts.evidence_basis.is_some()
+                    || opts.evidence_ref.is_some()
+                {
+                    amend_rigor_hints.extend(crate::rigor::calibration_write_hints(
+                        amend_cal_in_scope,
+                        "episode",
+                        post_ep_status.as_deref(),
+                        post_ev_basis,
+                        effective_ev_ref.as_deref(),
+                        &amend_rigor_hints,
+                    ));
+                }
 
                 if let Some(t) = opts.title {
                     ep.title = t.trim().to_string();
@@ -11917,6 +12028,16 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     |r| r.get(0),
                 )?;
                 tx.commit()?;
+                if amend_cal_in_scope
+                    && opts.epistemic_status.is_some()
+                    && ep.epistemic_status.is_some()
+                    && let Ok(cal) =
+                        crate::rigor::compute_agent_tag_calibration(&conn, &self.config, &caller)
+                    && cal["skewed"].as_bool().unwrap_or(false)
+                    && let Some(adv) = cal["advisory"].as_str()
+                {
+                    amend_rigor_hints.push(adv.to_string());
+                }
                 let _ = crate::integrity::sync_anchor_file(
                     &conn,
                     &self.config.data_dir,
@@ -12836,6 +12957,8 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         }
         let active_facts_omitted = active_facts_total.saturating_sub(active_facts_shown);
 
+        let agent_calibration =
+            crate::rigor::compute_agent_tag_calibration(conn, &self.config, &agent_id)?;
         let rigor_payload: Option<(Value, bool)> = if self.config.rigor.is_enabled() {
             let drift = if self.config.rigor.sleep_drift_audit {
                 crate::rigor::compute_drift_audit(conn, &self.config, &agent_id)?
@@ -12864,6 +12987,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     "open_cues": open_cues,
                     "drift_audit": drift,
                     "tag_entropy": entropy,
+                    "agent_calibration": agent_calibration.clone(),
                     "eureka_candidates": eureka,
                 }),
                 eureka_wake,
@@ -12900,6 +13024,10 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             && let Some(obj) = out.as_object_mut()
         {
             obj.insert("rigor".into(), rp);
+        } else if agent_calibration["skewed"].as_bool().unwrap_or(false)
+            && let Some(obj) = out.as_object_mut()
+        {
+            obj.insert("self_calibration".into(), agent_calibration);
         }
         Ok(out)
         })
@@ -12920,6 +13048,8 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             let open_summary = crate::rigor::open_rigor_cue_summary(conn, &agent_id)?;
             let drift = crate::rigor::compute_drift_audit(conn, &self.config, &agent_id)?;
             let entropy = crate::rigor::compute_tag_entropy(conn, &self.config, Some(&agent_id))?;
+            let agent_calibration =
+                crate::rigor::compute_agent_tag_calibration(conn, &self.config, &agent_id)?;
             let emb_model = self.embedder.as_ref().map(|e| e.model_name());
             let eureka = crate::rigor::compute_eureka_candidates(
                 conn,
@@ -12938,6 +13068,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 "cues": cues,
                 "drift_audit": drift,
                 "tag_entropy": entropy,
+                "agent_calibration": agent_calibration,
                 "eureka_candidates": eureka,
             }))
         })
@@ -13395,6 +13526,19 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     ));
                 }
             }
+        }
+        let self_cal = pending
+            .get("rigor")
+            .and_then(|r| r.get("agent_calibration"))
+            .or_else(|| pending.get("self_calibration"));
+        if let Some(cal) = self_cal
+            && cal["skewed"].as_bool().unwrap_or(false)
+            && let Some(adv) = cal["advisory"].as_str()
+        {
+            out.push_str(&format!(
+                "\n### Self-Calibration Check ({ag})\n- {}\n",
+                esc_inline(adv, 320)
+            ));
         }
         out.push_str(&format!("</{boundary_tag}>\n"));
         if let Some(rigor) = pending.get("rigor").filter(|v| v.is_object()) {

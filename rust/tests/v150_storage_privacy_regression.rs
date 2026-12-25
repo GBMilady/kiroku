@@ -1635,3 +1635,190 @@ fn test_rigor_diagnostics_read_conn_and_trim_idle_resources() {
     let _ = store.trim_idle_resources(60);
     assert!(store.is_healthy());
 }
+
+#[test]
+fn test_anti_rubber_stamping_calibration_levers_a_b_c() {
+    use kiroku::mcp::{CallContext, call_tool, list_tools_json};
+    use serde_json::json;
+
+    // Lever A: MCP schema puts `inferred` before `confirmed` and documents the rubric,
+    // and embedded SKILL.md carries the explicit anti-rubber-stamping rule.
+    let tools = list_tools_json();
+    let arr = tools["tools"].as_array().expect("tools array");
+    for name in ["kiroku_record", "kiroku_fact_set", "kiroku_amend"] {
+        let tool = arr
+            .iter()
+            .find(|t| t["name"].as_str() == Some(name))
+            .unwrap_or_else(|| panic!("missing tool {name}"));
+        let ep_prop = &tool["inputSchema"]["properties"]["epistemic_status"];
+        let variants = ep_prop["enum"].as_array().expect("epistemic_status enum");
+        assert_eq!(
+            variants[0].as_str(),
+            Some("inferred"),
+            "{name} must list inferred before confirmed: {ep_prop}"
+        );
+        let desc = ep_prop["description"]
+            .as_str()
+            .expect("epistemic_status rubric description");
+        assert!(desc.contains("unexecuted audit") && desc.contains("evidence_ref"));
+    }
+    assert!(kiroku::setup::EMBEDDED_SKILL_MD.contains("Anti-rubber-stamping rubric"));
+
+    // Lever B + C under default `rigor.mode = "off"`:
+    let td = TempDir::new().unwrap();
+    let cfg = test_cfg(&td); // default mode = "off"
+    let store = ChronicleStore::open(cfg).unwrap();
+    let ctx = CallContext {
+        default_agent_id: "neon".to_string(),
+        thread_id: None,
+        brief_budget: Some(8192),
+    };
+
+    let call_json = |tool: &str, args: serde_json::Value, agent: &str| -> serde_json::Value {
+        let c = CallContext {
+            default_agent_id: agent.to_string(),
+            ..ctx.clone()
+        };
+        let (txt, is_err) = call_tool(&store, tool, &args, &c);
+        assert!(!is_err, "{tool} unexpectedly failed: {txt}");
+        serde_json::from_str(&txt).expect("valid JSON tool output")
+    };
+
+    // 1. Untagged write in mode="off" stays 100% zero-friction.
+    let routine = call_json(
+        "kiroku_record",
+        json!({
+            "title": "Routine Build Log",
+            "narrative": "Bumped dependency lockfile.",
+            "category": "engineering"
+        }),
+        "neon",
+    );
+    assert!(routine.get("rigor_hints").is_none());
+
+    // 2. Soul-boundary & private writes NEVER trigger calibration nudges.
+    let rel = call_json(
+        "kiroku_record",
+        json!({
+            "title": "Porch Light Talk",
+            "narrative": "Quiet personal reflection.",
+            "category": "relational",
+            "epistemic_status": "confirmed"
+        }),
+        "neon",
+    );
+    assert!(rel.get("rigor_hints").is_none());
+
+    let priv_ep = call_json(
+        "kiroku_record",
+        json!({
+            "title": "Private Draft Note",
+            "narrative": "Self-only scratchpad.",
+            "visibility": "private",
+            "category": "engineering",
+            "epistemic_status": "confirmed"
+        }),
+        "neon",
+    );
+    assert!(priv_ep.get("rigor_hints").is_none());
+
+    // 3. Explicit unevidenced `confirmed` + `derived` mismatch fires loud [CALIBRATION] nudge even in mode="off".
+    let derived_conf = call_json(
+        "kiroku_record",
+        json!({
+            "title": "Static Audit #1",
+            "narrative": "Read code only; did not execute tests.",
+            "category": "engineering",
+            "epistemic_status": "confirmed",
+            "evidence_basis": "derived"
+        }),
+        "neon",
+    );
+    let hints = derived_conf["rigor_hints"]
+        .as_array()
+        .expect("calibration hints must fire on unevidenced confirmed");
+    assert!(
+        hints
+            .iter()
+            .any(|h| h.as_str().unwrap_or("").contains("[CALIBRATION]")
+                && h.as_str().unwrap_or("").contains("without `evidence_ref`"))
+    );
+    assert!(hints.iter().any(|h| {
+        h.as_str()
+            .unwrap_or("")
+            .contains("evidence_basis=\"derived\"")
+    }));
+
+    // 4. Four more unevidenced `confirmed` writes by `neon` hit the 5-item rolling streak threshold.
+    for i in 2..=4 {
+        call_json(
+            "kiroku_record",
+            json!({
+                "title": format!("Static Audit #{i}"),
+                "narrative": "Static grep only.",
+                "category": "engineering",
+                "epistemic_status": "confirmed"
+            }),
+            "neon",
+        );
+    }
+    let fifth = call_json(
+        "kiroku_fact_set",
+        json!({
+            "subject": "Kiroku",
+            "predicate": "calibration_probe",
+            "object": "unbacked claim",
+            "scope": "group",
+            "epistemic_status": "confirmed"
+        }),
+        "neon",
+    );
+    let fifth_hints = fifth["rigor_hints"]
+        .as_array()
+        .expect("5th unbacked confirmed write must include streak advisory");
+    assert!(
+        fifth_hints
+            .iter()
+            .any(|h| h.as_str().unwrap_or("").contains("[CALIBRATION · neon]")),
+        "expected per-caller streak advisory, got: {fifth_hints:?}"
+    );
+
+    // 5. `pending_consolidation` surfaces `self_calibration` in mode="off" AND sleep prompt renders self-roast.
+    let pend_neon = store
+        .pending_consolidation(Some("neon"), 0, 10, false)
+        .unwrap();
+    assert_eq!(pend_neon["self_calibration"]["skewed"], json!(true));
+    assert_eq!(pend_neon["self_calibration"]["total_tagged"], json!(5));
+    let prompt_neon = ChronicleStore::render_reflection_prompt(&pend_neon);
+    assert!(prompt_neon.contains("### Self-Calibration Check (neon)"));
+    assert!(prompt_neon.contains("[CALIBRATION · neon]"));
+
+    // 6. Sibling `opus` writing 5 `confirmed` claims WITH real `evidence_ref`s is NOT flagged skewed!
+    for i in 1..=5 {
+        let r = call_json(
+            "kiroku_record",
+            json!({
+                "title": format!("Verified Benchmark #{i}"),
+                "narrative": "Executed cargo test and captured timings.",
+                "category": "engineering",
+                "epistemic_status": "confirmed",
+                "evidence_basis": "observed_directly",
+                "evidence_ref": format!("cargo test --locked (pass #{i})")
+            }),
+            "opus",
+        );
+        assert!(
+            r.get("rigor_hints").is_none(),
+            "well-evidenced confirmed must not trigger rubber-stamp roast: {r}"
+        );
+    }
+    let pend_opus = store
+        .pending_consolidation(Some("opus"), 0, 10, false)
+        .unwrap();
+    assert!(
+        pend_opus.get("self_calibration").is_none(),
+        "well-evidenced sibling must have no self_calibration warning: {pend_opus}"
+    );
+    let rig_status = store.rigor_status(Some("neon"), None, 10).unwrap();
+    assert_eq!(rig_status["agent_calibration"]["skewed"], json!(true));
+}
