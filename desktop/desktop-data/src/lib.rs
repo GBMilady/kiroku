@@ -1194,7 +1194,7 @@ pub fn os_kiroku_config_dir() -> Option<PathBuf> {
         if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
             return Some(PathBuf::from(appdata).join("kiroku"));
         }
-        return home.map(|h| h.join("AppData").join("Roaming").join("kiroku"));
+        home.map(|h| h.join("AppData").join("Roaming").join("kiroku"))
     }
     #[cfg(not(windows))]
     {
@@ -1256,6 +1256,7 @@ pub fn read_preferred_data_dir() -> Option<PathBuf> {
 pub fn save_preferred_data_dir(data_dir: &Path) -> Result<PathBuf> {
     let cfg_dir = os_kiroku_config_dir()
         .ok_or_else(|| anyhow::anyhow!("cannot determine OS configuration directory"))?;
+    #[cfg(unix)]
     let dir_existed = cfg_dir.exists();
     std::fs::create_dir_all(&cfg_dir)
         .with_context(|| format!("failed to create {}", cfg_dir.display()))?;
