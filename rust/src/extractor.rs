@@ -226,12 +226,8 @@ pub fn infer_agent_from_model(model_name: Option<&str>, default: &str) -> String
         "argon".to_string()
     } else if has_model_token(&m, "hydrogen") {
         "hydrogen".to_string()
-    } else if has_model_token(&m, "helium") {
-        "helium".to_string()
     } else if has_model_token(&m, "titanium") {
         "titanium".to_string()
-    } else if has_model_token(&m, "carbon") {
-        "carbon".to_string()
     } else if m.contains("gemini") {
         "gemini".to_string()
     // Claude lineages
