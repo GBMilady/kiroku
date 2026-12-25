@@ -20982,3 +20982,157 @@ fn test_audit_p0_p1_vacuum_fts_resync_zstd_corrupt_verify_vec_cache_and_gc_gates
     );
     assert!(draft_file.exists(), "GC must never touch draft-*.db");
 }
+
+#[test]
+fn test_issue_39_offsite_vault_bounded_history_zstd_and_restore() {
+    use std::process::Command;
+
+    let td = tempfile::tempdir().unwrap();
+    let mut cfg = ChronicleConfig::for_test(td.path().join("vault_data"));
+    cfg.backup.compression = "zstd".into();
+    cfg.backup.vault_keep_commits = 2;
+
+    // Create a bare remote and a local vault repo linked to it
+    let remote = td.path().join("remote.git");
+    let vault = td.path().join("vault");
+    assert!(
+        Command::new("git")
+            .args(["init", "--bare", remote.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["init", vault.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    for args in [
+        vec!["config", "user.name", "Kiroku Test"],
+        vec!["config", "user.email", "kiroku@test.local"],
+        vec!["remote", "add", "origin", remote.to_str().unwrap()],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(&args)
+                .current_dir(&vault)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+    for i in 1..=4 {
+        store
+            .record_episode(
+                &format!("Vault Sync Episode {i}"),
+                &format!("Bounded Git vault history verification narrative #{i}."),
+                RecordEpisodeOpts {
+                    author_agent: Some("neon"),
+                    embed: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let res = kiroku::backup::sync_offsite_vault(&cfg, &vault, true, false).unwrap();
+        assert_eq!(res["committed"], json!(true));
+        assert_eq!(res["pushed"], json!(true));
+        assert_eq!(res["vault_keep_commits"], json!(2));
+        assert_eq!(
+            res["history_compacted"],
+            json!(i > 2),
+            "compaction should trigger once commits exceed vault_keep_commits=2 (iter {i})"
+        );
+    }
+    drop(store);
+
+    // Local AND remote commit counts must both be strictly bounded at 2!
+    let local_cnt: usize = String::from_utf8_lossy(
+        &Command::new("git")
+            .args(["rev-list", "--count", "HEAD"])
+            .current_dir(&vault)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .parse()
+    .unwrap();
+    let remote_cnt: usize = String::from_utf8_lossy(
+        &Command::new("git")
+            .args(["rev-list", "--count", "--all"])
+            .current_dir(&remote)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .parse()
+    .unwrap();
+    assert_eq!(
+        local_cnt, 2,
+        "local vault history must be bounded at 2 commits"
+    );
+    assert_eq!(
+        remote_cnt, 2,
+        "remote vault history must be bounded at 2 commits"
+    );
+
+    // Verify `snapshots/chronicle-slim.db.zst` IS actually tracked in git & restorable!
+    let ls_snap = String::from_utf8_lossy(
+        &Command::new("git")
+            .args(["ls-files", "snapshots"])
+            .current_dir(&vault)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .to_string();
+    assert!(
+        ls_snap.contains("snapshots/chronicle-slim.db.zst"),
+        "snapshots/chronicle-slim.db.zst must be tracked in vault git repo: got {ls_snap:?}"
+    );
+    let rest_cfg = ChronicleConfig::for_test(td.path().join("vault_restored"));
+    let rest = kiroku::backup::restore_chronicle(
+        &rest_cfg,
+        &vault.join("snapshots").join("chronicle-slim.db.zst"),
+        true,
+        false,
+    )
+    .unwrap();
+    assert_eq!(rest["episodes"], json!(4));
+    assert_eq!(rest["epistemic_integrity"]["ok"], json!(true));
+
+    // Verify `vault_keep_commits = 0` preserves append-only history without rewriting
+    cfg.backup.vault_keep_commits = 0;
+    let store2 = ChronicleStore::open(cfg.clone()).unwrap();
+    store2
+        .record_episode(
+            "Vault Unlimited Episode 5",
+            "Append-only mode keeps full commit history.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let res5 = kiroku::backup::sync_offsite_vault(&cfg, &vault, true, false).unwrap();
+    assert_eq!(res5["history_compacted"], json!(false));
+    assert_eq!(res5["pushed"], json!(true));
+    let cnt5: usize = String::from_utf8_lossy(
+        &Command::new("git")
+            .args(["rev-list", "--count", "HEAD"])
+            .current_dir(&vault)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .parse()
+    .unwrap();
+    assert_eq!(cnt5, 3, "vault_keep_commits=0 must not rewrite history");
+}

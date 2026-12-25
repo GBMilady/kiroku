@@ -584,6 +584,12 @@ pub struct BackupSection {
     /// delayed scheduled cleanup (default `3`, `0` = never auto-prune; Issue #38).
     #[serde(default = "default_pre_migration_retention_days")]
     pub pre_migration_retention_days: u64,
+    /// Maximum number of commits retained in the offsite Git `vault_dir` before compacting older
+    /// un-diffable binary `.db.{zst,gz}` / `.jsonl.{zst,gz}` history via `git commit-tree` +
+    /// `git gc --prune=now` + `--force-with-lease` push (`3` default; `0` = unlimited append-only
+    /// history without history rewrites; Issue #39).
+    #[serde(default = "default_vault_keep_commits")]
+    pub vault_keep_commits: usize,
 }
 
 fn default_backup_true() -> bool {
@@ -605,6 +611,9 @@ fn default_backup_compression() -> String {
     "gzip".to_string()
 }
 fn default_pre_migration_retention_days() -> u64 {
+    3
+}
+fn default_vault_keep_commits() -> usize {
     3
 }
 
@@ -633,6 +642,7 @@ impl Default for BackupSection {
             keep_full_snapshots: default_backup_keep_full_snapshots(),
             compression: default_backup_compression(),
             pre_migration_retention_days: default_pre_migration_retention_days(),
+            vault_keep_commits: default_vault_keep_commits(),
         }
     }
 }

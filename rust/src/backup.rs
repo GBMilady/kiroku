@@ -1319,6 +1319,139 @@ fn sync_dir_clean(src: &Path, dst: &Path) -> Result<usize> {
     Ok(count)
 }
 
+/// Compact a Git vault's branch history down to the newest `keep_commits` commits using
+/// conflict-free `git commit-tree` plumbing + CAS `git update-ref` + `git reflog expire` +
+/// `git gc --prune=now` so old unreachable binary DB/replay packfiles are reclaimed (Issue #39).
+/// Returns `Ok(true)` if history was compacted, `Ok(false)` if already within `keep_commits`.
+fn compact_vault_git_history(vault: &Path, keep_commits: usize) -> Result<bool> {
+    if keep_commits == 0 {
+        return Ok(false);
+    }
+    let git = |args: &[&str]| -> Result<std::process::Output> {
+        Ok(Command::new("git").args(args).current_dir(vault).output()?)
+    };
+    let cnt_out = git(&["rev-list", "--count", "HEAD"])?;
+    if !cnt_out.status.success() {
+        return Ok(false);
+    }
+    let count: usize = String::from_utf8_lossy(&cnt_out.stdout)
+        .trim()
+        .parse()
+        .unwrap_or(0);
+    if count <= keep_commits {
+        return Ok(false);
+    }
+    let br_out = git(&["symbolic-ref", "--short", "HEAD"])?;
+    if !br_out.status.success() {
+        // Detached HEAD — refuse to rewrite!
+        return Ok(false);
+    }
+    let branch = String::from_utf8_lossy(&br_out.stdout).trim().to_string();
+    if branch.is_empty() {
+        return Ok(false);
+    }
+    let old_head_out = git(&["rev-parse", "HEAD"])?;
+    if !old_head_out.status.success() {
+        return Ok(false);
+    }
+    let old_head = String::from_utf8_lossy(&old_head_out.stdout)
+        .trim()
+        .to_string();
+
+    let n_str = keep_commits.to_string();
+    let list_out = git(&["rev-list", "--reverse", "-n", &n_str, "HEAD"])?;
+    if !list_out.status.success() {
+        return Ok(false);
+    }
+    let commits: Vec<String> = String::from_utf8_lossy(&list_out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if commits.is_empty() {
+        return Ok(false);
+    }
+
+    let mut parent_sha: Option<String> = None;
+    for csha in &commits {
+        let tree_spec = format!("{csha}^{{tree}}");
+        let tree_out = git(&["rev-parse", &tree_spec])?;
+        if !tree_out.status.success() {
+            anyhow::bail!("git rev-parse {tree_spec} failed");
+        }
+        let tree = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+
+        let meta_out = git(&[
+            "log",
+            "-1",
+            "--format=%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI",
+            csha,
+        ])?;
+        if !meta_out.status.success() {
+            anyhow::bail!("git log metadata failed for {csha}");
+        }
+        let meta_str = String::from_utf8_lossy(&meta_out.stdout);
+        let parts: Vec<&str> = meta_str.trim_end_matches('\n').split('\0').collect();
+        let (an, ae, ad, cn, ce, cd) = if parts.len() >= 6 {
+            (parts[0], parts[1], parts[2], parts[3], parts[4], parts[5])
+        } else {
+            ("Kiroku", "kiroku@local", "", "Kiroku", "kiroku@local", "")
+        };
+
+        let msg_out = git(&["log", "-1", "--format=%B", csha])?;
+        if !msg_out.status.success() {
+            anyhow::bail!("git log message failed for {csha}");
+        }
+
+        let mut cmd = Command::new("git");
+        cmd.arg("commit-tree").arg(&tree).current_dir(vault);
+        if let Some(ref p) = parent_sha {
+            cmd.arg("-p").arg(p);
+        }
+        cmd.env("GIT_AUTHOR_NAME", an)
+            .env("GIT_AUTHOR_EMAIL", ae)
+            .env("GIT_COMMITTER_NAME", cn)
+            .env("GIT_COMMITTER_EMAIL", ce)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if !ad.is_empty() {
+            cmd.env("GIT_AUTHOR_DATE", ad);
+        }
+        if !cd.is_empty() {
+            cmd.env("GIT_COMMITTER_DATE", cd);
+        }
+        let mut child = cmd.spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(&msg_out.stdout)?;
+        }
+        let out = child.wait_with_output()?;
+        if !out.status.success() {
+            anyhow::bail!(
+                "git commit-tree failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        parent_sha = Some(String::from_utf8_lossy(&out.stdout).trim().to_string());
+    }
+
+    let Some(new_head) = parent_sha else {
+        return Ok(false);
+    };
+    let full_ref = format!("refs/heads/{branch}");
+    let upd = git(&["update-ref", &full_ref, &new_head, &old_head])?;
+    if !upd.status.success() {
+        anyhow::bail!(
+            "git update-ref failed: {}",
+            String::from_utf8_lossy(&upd.stderr)
+        );
+    }
+    let _ = git(&["reflog", "expire", "--expire=now", "--all"]);
+    let _ = git(&["gc", "--prune=now", "--quiet"]);
+    Ok(true)
+}
+
 pub fn sync_offsite_vault(
     config: &ChronicleConfig,
     vault_dir: &Path,
@@ -1334,6 +1467,10 @@ pub fn sync_offsite_vault(
     }
     let created_at = now_utc_iso();
     let stamp = utc_stamp();
+    let use_zstd =
+        crate::config::normalize_backup_compression(&config.backup.compression) == "zstd";
+    let ext = if use_zstd { "zst" } else { "gz" };
+    let other_ext = if use_zstd { "gz" } else { "zst" };
 
     let md_files = sync_dir_clean(&config.markdown_dir(), &vault.join("markdown"))?;
     let snap_dir = vault.join("snapshots");
@@ -1351,15 +1488,17 @@ pub fn sync_offsite_vault(
     let snap_info = sqlite_online_backup(&config.db_path(), &full_db)?;
     let slim_db = td.path().join("chronicle-slim.db");
     let slim_uncomp = make_slim_db(&full_db, &slim_db)?;
-    let slim_gz = snap_dir.join("chronicle-slim.db.gz");
-    let slim_sz = gzip_file(&slim_db, &slim_gz)?;
+    let slim_rel = format!("snapshots/chronicle-slim.db.{ext}");
+    let slim_arc = snap_dir.join(format!("chronicle-slim.db.{ext}"));
+    let slim_sz = compress_db_file(&slim_db, &slim_arc, use_zstd)?;
+    let _ = fs::remove_file(snap_dir.join(format!("chronicle-slim.db.{other_ext}")));
 
     let mut artifacts = Map::new();
     artifacts.insert(
-        "snapshots/chronicle-slim.db.gz".into(),
+        slim_rel,
         json!({
             "size_bytes": slim_sz,
-            "sha256": sha256_file(&slim_gz)?,
+            "sha256": sha256_file(&slim_arc)?,
             "uncompressed_bytes": slim_uncomp,
         }),
     );
@@ -1368,9 +1507,19 @@ pub fn sync_offsite_vault(
         let multi = extract_all_harnesses(config, false, None, None);
         let replays_dir = vault.join("transcript-replays");
         fs::create_dir_all(&replays_dir)?;
-        let replay_gz = replays_dir.join("extracted-all-harnesses.jsonl.gz");
-        {
-            let f = File::create(&replay_gz)?;
+        let replay_rel = format!("transcript-replays/extracted-all-harnesses.jsonl.{ext}");
+        let replay_arc = replays_dir.join(format!("extracted-all-harnesses.jsonl.{ext}"));
+        if use_zstd {
+            let f = File::create(&replay_arc)?;
+            let mut enc = zstd::stream::Encoder::new(f, 3)?;
+            for turn in &multi.turns {
+                let line = serde_json::to_string(turn)?;
+                enc.write_all(line.as_bytes())?;
+                enc.write_all(b"\n")?;
+            }
+            enc.finish()?;
+        } else {
+            let f = File::create(&replay_arc)?;
             let mut enc = GzEncoder::new(f, Compression::default());
             for turn in &multi.turns {
                 let line = serde_json::to_string(turn)?;
@@ -1379,11 +1528,13 @@ pub fn sync_offsite_vault(
             }
             enc.finish()?;
         }
+        let _ =
+            fs::remove_file(replays_dir.join(format!("extracted-all-harnesses.jsonl.{other_ext}")));
         artifacts.insert(
-            "transcript-replays/extracted-all-harnesses.jsonl.gz".into(),
+            replay_rel,
             json!({
-                "size_bytes": replay_gz.metadata()?.len(),
-                "sha256": sha256_file(&replay_gz)?,
+                "size_bytes": replay_arc.metadata()?.len(),
+                "sha256": sha256_file(&replay_arc)?,
                 "turn_counts": multi.counts,
             }),
         );
@@ -1397,10 +1548,7 @@ pub fn sync_offsite_vault(
         "db_counts": snap_info["counts"],
         "artifacts": artifacts,
     });
-    fs::write(
-        vault.join("MANIFEST.json"),
-        serde_json::to_string_pretty(&manifest)?,
-    )?;
+    atomic_write_json(&vault.join("MANIFEST.json"), &manifest)?;
 
     let git = |args: &[&str]| -> Result<std::process::Output> {
         let out = Command::new("git")
@@ -1410,7 +1558,7 @@ pub fn sync_offsite_vault(
         Ok(out)
     };
 
-    let mut stage_paths = vec!["MANIFEST.json", "markdown"];
+    let mut stage_paths = vec!["MANIFEST.json", "markdown", "snapshots"];
     if vault.join("chronicle.db.gz").exists() {
         stage_paths.push("chronicle.db.gz");
     }
@@ -1420,7 +1568,7 @@ pub fn sync_offsite_vault(
     if vault.join("transcript-replays").exists() {
         stage_paths.push("transcript-replays");
     }
-    let mut add_args = vec!["add", "--"];
+    let mut add_args = vec!["add", "-A", "--"];
     add_args.extend(stage_paths);
     let _ = git(&add_args)?;
     let st_out = git(&["status", "--porcelain"])?;
@@ -1441,10 +1589,31 @@ pub fn sync_offsite_vault(
         }
         committed = true;
     }
+
+    let keep_commits = config.backup.vault_keep_commits;
+    let history_compacted = if keep_commits > 0 {
+        compact_vault_git_history(&vault, keep_commits).unwrap_or(false)
+    } else {
+        false
+    };
+
     let commit_sha = git(&["rev-parse", "--short", "HEAD"])
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+
+    let mut state = load_sync_state(config);
+    let vault_key = vault.to_string_lossy().to_string();
+    let mut prev = state["offsite_vault"]
+        .get(&vault_key)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let force_lease_needed = history_compacted
+        || prev
+            .get("history_rewritten_pending_push")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
     let mut pushed = false;
     let mut push_error: Option<String> = None;
@@ -1457,7 +1626,11 @@ pub fn sync_offsite_vault(
             .map(str::to_string)
             .collect();
         if let Some(first) = remotes.first() {
-            let p_out = git(&["push", "-u", first, "HEAD"])?;
+            let p_out = if force_lease_needed && keep_commits > 0 {
+                git(&["push", "--force-with-lease", "-u", first, "HEAD"])?
+            } else {
+                git(&["push", "-u", first, "HEAD"])?
+            };
             if p_out.status.success() {
                 pushed = true;
             } else {
@@ -1466,15 +1639,12 @@ pub fn sync_offsite_vault(
         }
     }
 
-    let mut state = load_sync_state(config);
-    let vault_key = vault.to_string_lossy().to_string();
-    let mut prev = state["offsite_vault"]
-        .get(&vault_key)
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
     prev.insert("last_attempt_at".into(), json!(created_at));
     prev.insert("last_commit".into(), json!(commit_sha));
+    prev.insert(
+        "history_rewritten_pending_push".into(),
+        json!(force_lease_needed && !pushed),
+    );
     if push && push_error.is_some() {
         prev.insert("last_status".into(), json!("push_pending"));
         prev.insert("push_pending".into(), json!(true));
@@ -1497,6 +1667,8 @@ pub fn sync_offsite_vault(
         "markdown_files": md_files,
         "artifacts": artifacts,
         "committed": committed,
+        "history_compacted": history_compacted,
+        "vault_keep_commits": keep_commits,
         "commit": commit_sha,
         "pushed": pushed,
         "push_pending": push && push_error.is_some(),
@@ -1810,6 +1982,7 @@ pub fn backup_status_report(config: &ChronicleConfig) -> Value {
                     .vault_dir
                     .as_deref()
                     .is_some_and(|s| !s.trim().is_empty()),
+                "vault_keep_commits": config.backup.vault_keep_commits,
                 "last_run_at": existing_sched.get("last_run_at").cloned().unwrap_or(Value::Null),
                 "last_status": existing_sched.get("last_status").cloned().unwrap_or(Value::Null),
                 "trigger": existing_sched.get("trigger").cloned().unwrap_or(Value::Null),
