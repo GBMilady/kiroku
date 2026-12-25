@@ -1921,6 +1921,24 @@
     animateCounter($('kpi-links'), ov.causal_links);
     animateCounter($('kpi-core'), ov.core_sections);
 
+    // Rich hover tooltips on clickable KPI tiles (zero visual clutter)
+    const days30 = (state.ops && state.ops.activity_30d) || [];
+    const last7 = days30.slice(-7).reduce((acc, d) => acc + Number(d.total || 0), 0);
+    const retiredFacts = Math.max(0, Number(ov.facts_total || 0) - Number(ov.facts_active || 0));
+    const pendingSess = Number((state.ops && state.ops.pending_sessions_hint) || 0);
+    const kEp = $('kpi-btn-episodes');
+    if (kEp) kEp.title = `${fmtNum(ov.episodes)} episodes (+${fmtNum(last7)} in last 7d) · Click to view Episodes`;
+    const kCh = $('kpi-btn-chapters');
+    if (kCh) kCh.title = `${fmtNum(ov.chapters)} chapters (${ov.chapters ? (ov.episodes / ov.chapters).toFixed(1) : '0'} ep/chapter) · Click to view Chapters`;
+    const kFa = $('kpi-btn-facts');
+    if (kFa) kFa.title = `${fmtNum(ov.facts_active)} active of ${fmtNum(ov.facts_total)} total facts (${fmtNum(retiredFacts)} retired) · Click to view Memory & Facts`;
+    const kRw = $('kpi-btn-raw');
+    if (kRw) kRw.title = `${fmtNum(ov.raw_turns)} indexed raw turns (${fmtNum(pendingSess)} settled sessions pending review) · Click to view Raw Transcripts`;
+    const kLn = $('kpi-btn-links');
+    if (kLn) kLn.title = `${fmtNum(ov.causal_links)} causal links (${ov.episodes ? (ov.causal_links / ov.episodes).toFixed(2) : '0'} links/ep) · Click to open Causal Graph`;
+    const kCo = $('kpi-btn-core');
+    if (kCo) kCo.title = `${fmtNum(ov.core_sections)} core sections across ${ov.lineages.length} lineages · Click to view Memory Core`;
+
     // Reflect real verification status when auto-verify has completed; otherwise show stored seal state.
     const sealed = ov.chain_scopes > 0;
     syncHeroChainBadge();
@@ -10720,6 +10738,12 @@
   $('subtab-episodes').addEventListener('click', () => setFeedMode('episodes'));
   $('subtab-chapters').addEventListener('click', () => setFeedMode('chapters'));
   $('subtab-raw').addEventListener('click', () => setFeedMode('raw'));
+  $('kpi-btn-episodes').addEventListener('click', () => { switchView('chronicle'); setFeedMode('episodes'); });
+  $('kpi-btn-chapters').addEventListener('click', () => { switchView('chronicle'); setFeedMode('chapters'); });
+  $('kpi-btn-facts').addEventListener('click', () => switchView('memory'));
+  $('kpi-btn-raw').addEventListener('click', () => { switchView('chronicle'); setFeedMode('raw'); });
+  $('kpi-btn-links').addEventListener('click', () => switchView('graph'));
+  $('kpi-btn-core').addEventListener('click', () => switchView('memory'));
   $('btn-theme').addEventListener('click', toggleTheme);
   $('search-idx-pill').addEventListener('click', (e) => {
     e.stopPropagation();
