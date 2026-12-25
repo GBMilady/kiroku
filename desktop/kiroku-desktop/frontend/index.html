@@ -662,10 +662,15 @@
   </div>
 
   <!-- NATIVE MENU-BAR / SYSTEM TRAY POPOVER -->
-  <div class="tray-popover hud-frame hidden" id="tray-popover">
-    <div class="hud-corner tl"></div><div class="hud-corner tr"></div>
-    <div class="hud-corner bl"></div><div class="hud-corner br"></div>
-    <div class="tray-grid" id="tray-grid"></div>
+  <div class="tray-popover hidden" id="tray-popover" role="dialog" aria-label="Daemon quick menu">
+    <div class="tray-head">
+      <div class="tray-head-l">
+        <span class="tray-dot" id="tray-dot" aria-hidden="true"></span>
+        <span class="tray-title" id="tray-title">DAEMON ONLINE</span>
+      </div>
+      <span class="tray-meta" id="tray-meta">—</span>
+    </div>
+    <div class="tray-rows" id="tray-rows"></div>
     <div class="tray-actions">
       <div class="tray-daemon-row">
         <button class="mini-btn ops-act-btn accent" id="tray-act-start" type="button">
@@ -682,8 +687,14 @@
         </button>
       </div>
       <div class="tray-quick-row">
-        <button class="mini-btn" id="tray-act-verify" type="button">VERIFY CHAIN</button>
-        <button class="mini-btn" id="tray-act-backup" type="button">BACKUP NOW</button>
+        <button class="mini-btn ops-act-btn" id="tray-act-verify" type="button">
+          <svg class="ops-act-ico" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" aria-hidden="true"><path d="M2 6.3L4.7 9 10 3"/></svg>
+          <span>VERIFY CHAIN</span>
+        </button>
+        <button class="mini-btn ops-act-btn" id="tray-act-backup" type="button">
+          <svg class="ops-act-ico" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" aria-hidden="true"><path d="M6 1.5v6.2M3.3 5.2L6 7.9l2.7-2.7M2 10.2h8"/></svg>
+          <span>BACKUP NOW</span>
+        </button>
       </div>
       <button class="tray-wizard-link" id="tray-act-setup" type="button">
         <span>Setup &amp; Backfill Wizard</span>

@@ -2412,14 +2412,34 @@
       renderIndexProgress();
       syncIndexPoller();
     }
-    // Never replace the config underneath staged edits, and avoid unnecessary path DOM churn
+    // Never replace state.configDraft when config is unchanged — replacing the object reference
+    // behind already-rendered 04 DREAMING / 06 SETTINGS controls would orphan their closures and
+    // make the first dropdown/toggle interaction silently mutate a detached copy!
     if (cfgR.v && !computeConfigDiffs().length) {
       const prevSha = state.configOriginal && state.configOriginal.config_sha256;
       const prevPath = state.configOriginal && state.configOriginal.config_path;
-      state.configOriginal = cfgR.v;
-      state.configDraft = JSON.parse(JSON.stringify(cfgR.v));
-      if (prevSha !== cfgR.v.config_sha256 || prevPath !== cfgR.v.config_path) {
-        renderConfigPath(cfgR.v);
+      const unchanged = Boolean(
+        state.configOriginal
+        && state.configDraft
+        && prevSha === cfgR.v.config_sha256
+        && prevPath === cfgR.v.config_path
+        && JSON.stringify(state.configOriginal) === JSON.stringify(cfgR.v)
+      );
+      if (!unchanged) {
+        state.configOriginal = cfgR.v;
+        const fresh = JSON.parse(JSON.stringify(cfgR.v));
+        if (state.configDraft) {
+          Object.keys(state.configDraft).forEach((k) => {
+            if (!(k in fresh)) delete state.configDraft[k];
+          });
+          Object.assign(state.configDraft, fresh);
+        } else {
+          state.configDraft = fresh;
+        }
+        state._configDiskChanged = true;
+        if (prevSha !== cfgR.v.config_sha256 || prevPath !== cfgR.v.config_path) {
+          renderConfigPath(cfgR.v);
+        }
       }
     }
     if (ovR.err) throw ovR.err;
@@ -2579,10 +2599,12 @@
           }
         }
         if (state.view === 'ops') renderOps({ live: true });
-        // Never disrupt user focus, open portaled dropdowns, agent picker, or staged edits in Dreaming during background ticks
+        // Never disrupt user focus, open portaled dropdowns, agent picker, or staged edits in Dreaming/Settings during background ticks
+        const diskCfgChanged = Boolean(state._configDiskChanged);
+        state._configDiskChanged = false;
         const nextRigorSig = computeDreamRigorSig();
         const rigorChanged = state._lastDreamRigorSig !== undefined && nextRigorSig !== state._lastDreamRigorSig;
-        if (state.view === 'dreaming' && rigorChanged && !computeConfigDiffs().length) {
+        if (state.view === 'dreaming' && (diskCfgChanged || rigorChanged) && !computeConfigDiffs().length) {
           const active = document.activeElement;
           const busyDream = Boolean(
             activeDropdownCloser
@@ -2590,6 +2612,14 @@
             || (active && $('view-dreaming').contains(active) && active !== $('view-dreaming'))
           );
           if (!busyDream) renderDreaming();
+        }
+        if (state.view === 'settings' && diskCfgChanged && !computeConfigDiffs().length) {
+          const active = document.activeElement;
+          const busySettings = Boolean(
+            activeDropdownCloser
+            || (active && $('view-settings').contains(active) && active !== $('view-settings'))
+          );
+          if (!busySettings) { renderSettingsPanel(); renderSettingsDiff(); }
         }
         await Promise.all(jobs);
       }
@@ -9405,7 +9435,16 @@
       rows = choices.map((c, i) => {
         const node = makeOptionRow(c, false);
         node.addEventListener('mousemove', () => { if (idx !== i) setIdx(i); });
-        node.addEventListener('click', () => commit(c.value));
+        node.addEventListener('mousedown', (e) => {
+          if (e.button !== 0) return;
+          e.preventDefault();
+          e.stopPropagation();
+          commit(c.value);
+        });
+        node.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+        });
         list.appendChild(node);
         return { node, value: c.value };
       });
@@ -11663,15 +11702,24 @@
     return true;
   }
 
-  let lastTrayGridSig = '';
+  let lastTrayRowsSig = '';
   function renderTrayPopover() {
     if (!state.ops) return;
     const cfg = state.configOriginal;
     const online = Boolean(state.ops.daemon_socket_present);
-    const pill = $('tray-status-pill');
-    if (pill) {
-      pill.textContent = online ? 'ONLINE' : 'OFFLINE';
-      pill.classList.toggle('muted', !online);
+    const pop = $('tray-popover');
+    if (pop) pop.classList.toggle('offline', !online);
+    const dot = $('tray-dot');
+    if (dot) dot.classList.toggle('offline', !online);
+    const titleEl = $('tray-title');
+    if (titleEl) titleEl.textContent = online ? 'DAEMON ONLINE' : 'DAEMON OFFLINE';
+    const metaEl = $('tray-meta');
+    if (metaEl) {
+      const parts = [];
+      if (online && state.ops.daemon_pid) parts.push(`PID ${state.ops.daemon_pid}`);
+      else if (!online) parts.push('STOPPED');
+      if (state.overview && state.overview.db_size_mb != null) parts.push(`${state.overview.db_size_mb} MB`);
+      metaEl.textContent = parts.join(' · ') || '—';
     }
     const btnStart = $('tray-act-start');
     const btnRestart = $('tray-act-restart');
@@ -11688,32 +11736,95 @@
       btnStop.classList.toggle('hidden', !online);
       btnStop.disabled = state.daemonBusy;
     }
-    const grid = $('tray-grid');
-    const watcherText = cfg ? (cfg.watcher_enabled ? `every ${cfg.watcher_interval_secs}s` : 'OFF') : '—';
-    const sleepText = cfg
-      ? (cfg.sleep_enabled ? `${cfg.sleep_interval_hours}h · ${cfg.sleep_agents.length} agents` : 'OFF')
+
+    const host = $('tray-rows');
+    if (!host) return;
+    const watcherOn = Boolean(cfg && cfg.watcher_enabled);
+    const watcherVal = cfg ? (watcherOn ? `${cfg.watcher_interval_secs}s poll` : 'OFF') : '—';
+
+    const sleepOn = Boolean(cfg && cfg.sleep_enabled);
+    const sleepAgents = cfg ? cfg.sleep_agents.length : 0;
+    const sleepVal = cfg
+      ? (sleepOn ? `${cfg.sleep_interval_hours}h · ${sleepAgents} ${sleepAgents === 1 ? 'agent' : 'agents'}` : 'OFF')
       : '—';
+
+    const backupOn = Boolean(cfg && cfg.backup_enabled);
     const mountedCount = cfg ? cfg.backup_dests.filter((d) => d.mounted).length : 0;
     const totalDests = cfg ? cfg.backup_dests.length : 0;
-    const backupText = cfg
-      ? (cfg.backup_enabled ? `${cfg.backup_interval_hours}h · ${mountedCount}/${totalDests}` : 'OFF')
+    const backupWarn = backupOn && totalDests > 0 && mountedCount < totalDests;
+    const backupVal = cfg
+      ? (backupOn ? `${cfg.backup_interval_hours}h · ${mountedCount}/${totalDests} mounted` : 'OFF')
       : '—';
-    const pendingParts = [`${state.ops.pending_sessions_hint} sessions`];
-    if (state.rigorSnap && state.rigorSnap.open_cues_count > 0) {
-      pendingParts.push(`${state.rigorSnap.open_cues_count} cues`);
+
+    const cv = state.chainVerify;
+    const algo = (state.ops.chain_heads || []).some((h) => String(h.algorithm || '').toLowerCase().includes('hmac'))
+      ? 'HMAC-256'
+      : 'SHA-256';
+    let chainDot = '';
+    let chainVal = 'UNVERIFIED';
+    let chainTone = 'muted';
+    if (state.verifyingChain) {
+      chainDot = 'cyan';
+      chainVal = 'VERIFYING…';
+      chainTone = '';
+    } else if (cv && cv.ok) {
+      chainDot = 'ok';
+      chainVal = `VERIFIED · ${algo}`;
+      chainTone = '';
+    } else if (cv && !cv.ok) {
+      chainDot = 'fault';
+      chainVal = 'TAMPER ALERT';
+      chainTone = 'fault';
     }
-    const rows = [
-      ['WATCHER', watcherText],
-      ['SLEEP', sleepText],
-      ['BACKUPS', backupText],
-      ['PENDING', pendingParts.join(' · ')],
+
+    const items = [
+      {
+        key: 'WATCHER',
+        val: watcherVal,
+        dot: watcherOn ? 'ok' : '',
+        tone: watcherOn ? '' : 'muted',
+        go: () => jumpToSetting('watcher'),
+      },
+      {
+        key: 'DREAMING',
+        val: sleepVal,
+        dot: sleepOn ? 'cyan' : '',
+        tone: sleepOn ? '' : 'muted',
+        go: () => switchView('dreaming'),
+      },
+      {
+        key: 'BACKUPS',
+        val: backupVal,
+        dot: !backupOn ? '' : (backupWarn ? 'warn' : 'ok'),
+        tone: !backupOn ? 'muted' : (backupWarn ? 'warn' : ''),
+        go: () => jumpToSetting('backup'),
+      },
+      {
+        key: 'INTEGRITY',
+        val: chainVal,
+        dot: chainDot,
+        tone: chainTone,
+        go: () => switchView('ops'),
+      },
     ];
-    const sig = rows.map((r) => r.join(':')).join('|');
-    if (sig === lastTrayGridSig && grid.childElementCount === rows.length) return;
-    lastTrayGridSig = sig;
-    clear(grid);
-    rows.forEach(([k, v]) => {
-      const box = el('div', 'tray-stat'); box.append(el('span', 'meta-k', k), el('span', 'mono-strong', v)); grid.appendChild(box);
+
+    const sig = items.map((r) => `${r.key}:${r.val}:${r.dot}:${r.tone}`).join('|');
+    if (sig === lastTrayRowsSig && host.childElementCount === items.length) return;
+    lastTrayRowsSig = sig;
+    clear(host);
+    items.forEach((it) => {
+      const btn = el('button', 'tray-row');
+      btn.type = 'button';
+      const l = el('span', 'tray-row-l');
+      l.append(el('span', `tray-row-dot ${it.dot}`.trim()), el('span', 'tray-row-k', it.key));
+      const r = el('span', 'tray-row-r');
+      r.append(el('span', `tray-row-v ${it.tone}`.trim(), it.val), el('span', 'tray-row-chev', '›'));
+      btn.append(l, r);
+      btn.addEventListener('click', () => {
+        if (pop) pop.classList.add('hidden');
+        it.go();
+      });
+      host.appendChild(btn);
     });
   }
 
