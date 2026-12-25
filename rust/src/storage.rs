@@ -815,6 +815,57 @@ struct CachedScopeSlab {
     incremental_appends: u64,
 }
 
+/// Minimum existing section length (chars) before the soft major-rewrite confirmation guard
+/// inspects shrink ratio / token retention on `kiroku_core_update`.
+pub const CORE_REWRITE_MIN_CHARS: usize = 160;
+/// Threshold below which a content shrink (`new_chars / old_chars < 0.50`) requires confirmation.
+pub const CORE_REWRITE_SHRINK_THRESHOLD: f64 = 0.50;
+/// Threshold below which token overlap (`kept_tokens / old_tokens < 0.35`) requires confirmation.
+pub const CORE_REWRITE_RETENTION_THRESHOLD: f64 = 0.35;
+
+#[derive(Debug, Default, Clone)]
+pub struct CoreUpdateOpts<'a> {
+    pub scope: Option<&'a str>,
+    pub caller_agent: Option<&'a str>,
+    pub source_episode_id: Option<&'a str>,
+    pub confirm_rewrite: bool,
+    pub expected_version: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub enum CoreUpdateOutcome {
+    Updated(CoreSection),
+    ConfirmationRequired(Value),
+    VersionConflict(Value),
+}
+
+fn core_content_tokens(text: &str) -> std::collections::HashSet<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .map(|w| w.to_lowercase())
+        .filter(|w| w.chars().count() >= 3)
+        .collect()
+}
+
+/// Compute `(old_chars, new_chars, shrink_pct, token_retention_pct)` for major-rewrite detection.
+fn core_rewrite_metrics(old: &str, new: &str) -> (usize, usize, f64, f64) {
+    let old_chars = old.chars().count();
+    let new_chars = new.chars().count();
+    let shrink_pct = if old_chars == 0 || new_chars >= old_chars {
+        0.0
+    } else {
+        ((old_chars - new_chars) as f64 / old_chars as f64) * 100.0
+    };
+    let old_tokens = core_content_tokens(old);
+    let retention_pct = if old_tokens.is_empty() {
+        100.0
+    } else {
+        let new_tokens = core_content_tokens(new);
+        let kept = old_tokens.intersection(&new_tokens).count();
+        (kept as f64 / old_tokens.len() as f64) * 100.0
+    };
+    (old_chars, new_chars, shrink_pct, retention_pct)
+}
+
 #[derive(Debug, Default)]
 pub struct RecordEpisodeOpts<'a> {
     pub occurred_at: Option<&'a str>,
@@ -2566,6 +2617,45 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         Ok(map)
     }
 
+    /// Resolve effective `[core]` settings dynamically from `<data_dir>/config.toml` when present
+    /// (falling back to `self.config.core`) so UI/editor toggles take effect without a daemon restart.
+    fn effective_core_config(&self) -> crate::config::CoreSection {
+        let cfg_path = self.config.config_toml_path();
+        if cfg_path.is_file()
+            && let Ok(raw) = fs::read_to_string(&cfg_path)
+            && let Ok(parsed) = toml::from_str::<crate::config::FileConfig>(&raw)
+        {
+            let mut core = parsed.core;
+            core.shared_writers =
+                crate::config::normalize_core_shared_writers(&core.shared_writers);
+            return core;
+        }
+        let mut core = self.config.core.clone();
+        core.shared_writers = crate::config::normalize_core_shared_writers(&core.shared_writers);
+        core
+    }
+
+    fn usual_core_maintainers_conn(conn: &Connection, scope: &str, section: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT author_agent, COUNT(*) AS edits \
+             FROM core_memory_history \
+             WHERE scope = ?1 AND section = ?2 \
+               AND author_agent IS NOT NULL AND trim(author_agent) != '' \
+             GROUP BY author_agent \
+             ORDER BY edits DESC, MAX(version) DESC \
+             LIMIT 3",
+        ) && let Ok(rows) = stmt.query_map(params![scope, section], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        }) {
+            for (agent, edits) in rows.flatten() {
+                let unit = if edits == 1 { "edit" } else { "edits" };
+                out.push(format!("{agent} ({edits} {unit})"));
+            }
+        }
+        out
+    }
+
     pub fn core_update(
         &self,
         section: &str,
@@ -2596,14 +2686,61 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         caller_agent: Option<&str>,
         source_episode_id: Option<&str>,
     ) -> Result<CoreSection> {
-        let resolved_scope = self.resolve_core_scope(scope);
+        match self.core_update_guarded(
+            section,
+            content,
+            reason,
+            CoreUpdateOpts {
+                scope,
+                caller_agent,
+                source_episode_id,
+                confirm_rewrite: true,
+                expected_version: None,
+            },
+        )? {
+            CoreUpdateOutcome::Updated(sec) => Ok(sec),
+            CoreUpdateOutcome::ConfirmationRequired(v) | CoreUpdateOutcome::VersionConflict(v) => {
+                Err(anyhow!(
+                    "{}",
+                    v["reason"]
+                        .as_str()
+                        .unwrap_or("core update requires confirmation")
+                ))
+            }
+        }
+    }
+
+    pub fn core_update_guarded(
+        &self,
+        section: &str,
+        content: &str,
+        reason: &str,
+        opts: CoreUpdateOpts<'_>,
+    ) -> Result<CoreUpdateOutcome> {
+        let resolved_scope = self.resolve_core_scope(opts.scope);
         let is_shared = resolved_scope == GROUP_SCOPE || resolved_scope == USER_SCOPE;
-        let resolved_caller = caller_agent.map(|ca| self.resolve_agent(Some(ca)));
+        let resolved_caller = opts.caller_agent.map(|ca| self.resolve_agent(Some(ca)));
         if let Some(ref caller) = resolved_caller {
             assert_not_reserved_lineage(caller, "agent_id")?;
             if !is_shared && resolved_scope != *caller {
                 return Err(anyhow!(
                     "Cannot update another lineage's self_core (scope='{resolved_scope}', caller='{caller}'); if running in a multi-model harness, pass explicit agent_id='{resolved_scope}' alongside scope='{resolved_scope}', or use scope='group' / scope='user' for neutral shared context"
+                ));
+            }
+        }
+        let core_cfg = self.effective_core_config();
+        if is_shared && !core_cfg.shared_writers.is_empty() {
+            let effective_caller = resolved_caller
+                .clone()
+                .unwrap_or_else(|| self.resolve_agent(None));
+            if !core_cfg
+                .shared_writers
+                .iter()
+                .any(|w| w.eq_ignore_ascii_case(&effective_caller))
+            {
+                let stewards = core_cfg.shared_writers.join(", ");
+                return Err(anyhow!(
+                    "Tier 1 shared scope='{resolved_scope}' is curated by [{stewards}] ([core] shared_writers in config.toml); caller '{effective_caller}' cannot directly overwrite it. Persist your discovery via kiroku_record or kiroku_fact_set instead so a steward incorporates it cleanly."
                 ));
             }
         }
@@ -2633,7 +2770,8 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             if let Some(ref ha) = history_author {
                 Self::ensure_agent_exists(&tx, ha, self.integrity_key())?;
             }
-            let resolved_source_ep: Option<String> = match source_episode_id
+            let resolved_source_ep: Option<String> = match opts
+                .source_episode_id
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
@@ -2685,13 +2823,14 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 "core_memory",
                 &format!("{resolved_scope}:{sec_key}"),
             )?;
-            let prev_ver: Option<i64> = tx
+            let prev_row: Option<(i64, String)> = tx
                 .query_row(
-                    "SELECT version FROM core_memory WHERE scope = ?1 AND section = ?2",
+                    "SELECT version, content FROM core_memory WHERE scope = ?1 AND section = ?2",
                     params![resolved_scope, sec_key],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
+            let prev_ver = prev_row.as_ref().map(|(v, _)| *v);
             if resolved_scope == USER_SCOPE
                 && prev_ver.is_some()
                 && crate::integrity::has_legacy_user_lineage(&tx)
@@ -2704,6 +2843,93 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 return Err(anyhow!(
                     "Cannot overwrite legacy 'user' lineage section '{sec_key}' while a legacy 'user' agent/episodes exist in this store; migrate or remove the legacy 'user' lineage first"
                 ));
+            }
+            if let Some(exp_ver) = opts.expected_version {
+                let actual_ver = prev_ver.unwrap_or(0);
+                if actual_ver != exp_ver {
+                    let maintainers = if is_shared {
+                        Self::usual_core_maintainers_conn(&tx, &resolved_scope, &sec_key)
+                    } else {
+                        Vec::new()
+                    };
+                    let current_content = prev_row.as_ref().map(|(_, c)| c.as_str()).unwrap_or("");
+                    return Ok(CoreUpdateOutcome::VersionConflict(json!({
+                        "updated": false,
+                        "version_conflict": true,
+                        "scope": resolved_scope,
+                        "section": sec_key,
+                        "expected_version": exp_ver,
+                        "current_version": actual_ver,
+                        "usual_maintainers": maintainers,
+                        "current_content": current_content,
+                        "reason": format!(
+                            "Stale core update refused: {resolved_scope}.{sec_key} is at v{actual_ver}, but caller passed expected_version={exp_ver}. Review current_content, merge your change, and retry with expected_version={actual_ver}."
+                        ),
+                    })));
+                }
+            }
+            if core_cfg.confirm_major_rewrites
+                && !opts.confirm_rewrite
+                && let Some((cur_ver, ref old_content)) = prev_row
+                && old_content != &trimmed_content
+            {
+                let (old_chars, new_chars, shrink_pct, retention_pct) =
+                    core_rewrite_metrics(old_content, &trimmed_content);
+                let is_major_shrink = old_chars >= CORE_REWRITE_MIN_CHARS
+                    && (new_chars as f64) < (old_chars as f64) * CORE_REWRITE_SHRINK_THRESHOLD;
+                let is_low_retention = old_chars >= CORE_REWRITE_MIN_CHARS
+                    && retention_pct < CORE_REWRITE_RETENTION_THRESHOLD * 100.0;
+                if is_major_shrink || is_low_retention {
+                    let maintainers = if is_shared {
+                        Self::usual_core_maintainers_conn(&tx, &resolved_scope, &sec_key)
+                    } else {
+                        Vec::new()
+                    };
+                    let mut triggers = Vec::new();
+                    if is_major_shrink {
+                        triggers.push(format!(
+                            "shrinks section by {:.0}% ({old_chars} -> {new_chars} chars)",
+                            shrink_pct
+                        ));
+                    }
+                    if is_low_retention {
+                        triggers.push(format!(
+                            "retains only {:.0}% of existing terms",
+                            retention_pct
+                        ));
+                    }
+                    let maintainer_note = if is_shared && !maintainers.is_empty() {
+                        format!(
+                            " Usual maintainers for {resolved_scope}.{sec_key}: {}. Keep shared sections neutral and preserve their active entries unless intentionally retiring them.",
+                            maintainers.join(", ")
+                        )
+                    } else if is_shared {
+                        " Keep shared group/user sections neutral and preserve existing active entries unless intentionally retiring them.".to_string()
+                    } else {
+                        String::new()
+                    };
+                    return Ok(CoreUpdateOutcome::ConfirmationRequired(json!({
+                        "updated": false,
+                        "confirmation_required": true,
+                        "scope": resolved_scope,
+                        "section": sec_key,
+                        "current_version": cur_ver,
+                        "current_chars": old_chars,
+                        "proposed_chars": new_chars,
+                        "shrink_pct": (shrink_pct * 10.0).round() / 10.0,
+                        "token_retention_pct": (retention_pct * 10.0).round() / 10.0,
+                        "usual_maintainers": maintainers,
+                        "configured_shared_writers": core_cfg.shared_writers,
+                        "current_content": old_content,
+                        "reason": format!(
+                            "Major rewrite detected on {resolved_scope}.{sec_key} (v{cur_ver}): {}. Nothing was modified.{maintainer_note}",
+                            triggers.join(" and ")
+                        ),
+                        "how_to_proceed": format!(
+                            "Review current_content above. For an incremental edit, merge your change into current_content and retry. If you genuinely intend a major rewrite or trim, re-call kiroku_core_update with confirm_rewrite=true (and optional expected_version={cur_ver})."
+                        ),
+                    })));
+                }
             }
             let new_ver = prev_ver.unwrap_or(0) + 1;
             tx.execute(
@@ -2760,13 +2986,13 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
 
         self.write_core_markdown_with_authors(&resolved_scope, &sections_for_md, &authors_for_md)?;
         self.bump_boot_cache_gen();
-        Ok(CoreSection {
+        Ok(CoreUpdateOutcome::Updated(CoreSection {
             scope: resolved_scope,
             section: sec_key,
             content: trimmed_content,
             version: new_ver,
             updated_at: now,
-        })
+        }))
     }
 
     fn write_core_markdown_with_authors(

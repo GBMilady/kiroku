@@ -186,7 +186,9 @@ pub fn list_tools_json() -> Value {
                         "reason": { "type": "string", "default": "" },
                         "scope": { "type": ["string", "null"] },
                         "agent_id": { "type": ["string", "null"] },
-                        "source_episode_id": { "type": ["string", "null"] }
+                        "source_episode_id": { "type": ["string", "null"] },
+                        "confirm_rewrite": { "type": "boolean", "default": false, "description": "Set true only after reviewing current_content when intentionally shrinking an existing section by >50% or replacing >65% of its terms." },
+                        "expected_version": { "type": ["integer", "null"], "description": "Optional optimistic concurrency guard: refuse the write if the section version changed since you last read it." }
                     },
                     "required": ["section", "content"]
                 }
@@ -996,39 +998,51 @@ pub fn call_tool(
             let caller = str_opt(args, "agent_id").unwrap_or(default_ag);
             let scope = str_opt(args, "scope").unwrap_or(caller);
             let source_ep = str_opt(args, "source_episode_id");
+            let confirm_rewrite = bool_or(args, "confirm_rewrite", false);
+            let expected_version = args.get("expected_version").and_then(|v| v.as_i64());
             store
-                .core_update_with_provenance(
+                .core_update_guarded(
                     str_opt(args, "section").unwrap_or(""),
                     str_opt(args, "content").unwrap_or(""),
                     str_opt(args, "reason").unwrap_or(""),
-                    Some(scope),
-                    Some(caller),
-                    source_ep,
+                    crate::storage::CoreUpdateOpts {
+                        scope: Some(scope),
+                        caller_agent: Some(caller),
+                        source_episode_id: source_ep,
+                        confirm_rewrite,
+                        expected_version,
+                    },
                 )
-                .map(|sec| {
-                    let mut out = json!({
-                        "updated": true,
-                        "section": sec,
-                    });
-                    if sec.scope == crate::config::USER_SCOPE
-                        && sec.section == "summary"
-                        && sec.content.chars().count() > 600
-                        && let Some(obj) = out.as_object_mut()
-                    {
-                        obj.insert(
-                            "summary_length_warning".into(),
-                            json!(format!(
-                                "Advisory: user.summary is {} chars (target ~300-500 chars; cold boot clips ## USER summary at 600 chars so keep it crisp and move detail into dedicated user sections).",
-                                sec.content.chars().count()
-                            )),
-                        );
+                .map(|outcome| match outcome {
+                    crate::storage::CoreUpdateOutcome::Updated(sec) => {
+                        let mut out = json!({
+                            "updated": true,
+                            "section": sec,
+                        });
+                        if sec.scope == crate::config::USER_SCOPE
+                            && sec.section == "summary"
+                            && sec.content.chars().count() > 600
+                            && let Some(obj) = out.as_object_mut()
+                        {
+                            obj.insert(
+                                "summary_length_warning".into(),
+                                json!(format!(
+                                    "Advisory: user.summary is {} chars (target ~300-500 chars; cold boot clips ## USER summary at 600 chars so keep it crisp and move detail into dedicated user sections).",
+                                    sec.content.chars().count()
+                                )),
+                            );
+                        }
+                        if let Some(adv) = store.core_budget_advisory(Some(caller))
+                            && let Some(obj) = out.as_object_mut()
+                        {
+                            obj.insert("core_budget_advisory".into(), adv);
+                        }
+                        serde_json::to_string(&out).unwrap_or_default()
                     }
-                    if let Some(adv) = store.core_budget_advisory(Some(caller))
-                        && let Some(obj) = out.as_object_mut()
-                    {
-                        obj.insert("core_budget_advisory".into(), adv);
+                    crate::storage::CoreUpdateOutcome::ConfirmationRequired(payload)
+                    | crate::storage::CoreUpdateOutcome::VersionConflict(payload) => {
+                        serde_json::to_string(&payload).unwrap_or_default()
                     }
-                    serde_json::to_string(&out).unwrap_or_default()
                 })
         }
         "kiroku_amend" | "chronicle_amend" => {
