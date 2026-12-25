@@ -22013,3 +22013,109 @@ fn test_issue_42_core_shared_writers_major_rewrite_nudge_and_expected_version() 
     assert_eq!(doc["core"]["confirm_major_rewrites"], json!(true));
     let _ = cfg;
 }
+
+#[test]
+fn test_issue_47_daemon_ram_diet_idle_unload_config_threshold_and_pool_trim() {
+    use kiroku::config::{
+        AUTO_INT8_VECTOR_THRESHOLD, DEFAULT_EMBEDDER_IDLE_UNLOAD_SECS, embedder_vector_fingerprint,
+        resolve_scope_cache_int8, resolve_vector_cache_int8,
+    };
+    use kiroku::embedder::{Embedder, OnnxEmbedder};
+
+    // 1. Auto int8 threshold lowered to 15,000 (Issue #47): legacy f32 scopes stay compact while
+    //    episodes/chapters/facts stay lossless f32 below 15k; raw_index stays int8 under auto.
+    assert_eq!(AUTO_INT8_VECTOR_THRESHOLD, 15_000);
+    assert!(!resolve_vector_cache_int8("auto", 14_999));
+    assert!(resolve_vector_cache_int8("auto", 15_000));
+    assert!(!resolve_scope_cache_int8(
+        "auto", "auto", "episodes", 14_999
+    ));
+    assert!(resolve_scope_cache_int8("auto", "auto", "episodes", 15_000));
+    assert!(resolve_scope_cache_int8("auto", "auto", "raw_index", 1));
+
+    // 2. [embedder] idle_unload_secs default, TOML override, hot-reload, and fingerprint stability.
+    let tmp = tempfile::TempDir::new().unwrap();
+    let data_dir = tmp.path();
+    let cfg_default = ChronicleConfig::from_env(Some(data_dir.to_path_buf()), Some("neon"));
+    assert_eq!(
+        cfg_default.embedding_idle_unload_secs,
+        DEFAULT_EMBEDDER_IDLE_UNLOAD_SECS
+    );
+    assert_eq!(DEFAULT_EMBEDDER_IDLE_UNLOAD_SECS, 300);
+
+    let fp_before = embedder_vector_fingerprint(&cfg_default);
+    fs::write(
+        data_dir.join("config.toml"),
+        "[embedder]\nbackend = \"hash\"\nidle_unload_secs = 90\n",
+    )
+    .unwrap();
+    let cfg_90 = cfg_default.reload_from_disk().unwrap();
+    assert_eq!(cfg_90.embedding_idle_unload_secs, 90);
+    let cfg_0 = {
+        fs::write(
+            data_dir.join("config.toml"),
+            "[embedder]\nbackend = \"hash\"\nidle_unload_secs = 0\n",
+        )
+        .unwrap();
+        cfg_default.reload_from_disk().unwrap()
+    };
+    assert_eq!(cfg_0.embedding_idle_unload_secs, 0);
+    // Changing idle_unload_secs must NEVER trigger a stored-vector rechunk!
+    assert_eq!(
+        embedder_vector_fingerprint(&cfg_90),
+        embedder_vector_fingerprint(&cfg_0)
+    );
+    let _ = fp_before;
+
+    // 3. OnnxEmbedder never loads on construction or active_execution_provider() telemetry checks.
+    let fake_onnx = OnnxEmbedder::new(
+        "BAAI/bge-base-en-v1.5".to_string(),
+        data_dir.join("missing_model"),
+        data_dir.join("missing_ort.dylib"),
+    )
+    .with_execution_provider("cpu", 0);
+    assert!(!fake_onnx.is_session_loaded());
+    assert_eq!(
+        fake_onnx.active_execution_provider().as_deref(),
+        Some("cpu")
+    );
+    assert!(
+        !fake_onnx.is_session_loaded(),
+        "active_execution_provider() must never wake an unloaded ONNX session"
+    );
+    assert!(!fake_onnx.unload_if_idle(std::time::Duration::from_millis(1)));
+
+    // 4. ChronicleStore::trim_idle_resources trims excess read_pool handles cleanly without breaking reads.
+    let store = ChronicleStore::open(cfg_90.clone()).unwrap();
+    assert!(!store.embedder_session_loaded());
+    let ep = store
+        .record_episode(
+            "RAM diet smoke",
+            "Verifying read_pool trim and SQLite shrink_memory leave store healthy.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(!ep.id.is_empty());
+    let doc = kiroku::setup::run_doctor(&cfg_90).unwrap();
+    assert_eq!(doc["search"]["embedder_idle_unload_secs"], json!(90));
+    assert_eq!(doc["search"]["auto_int8_threshold"], json!(15_000));
+    let _ = store.trim_idle_resources(90);
+    let hits = store
+        .search(
+            "RAM diet smoke",
+            SearchOpts {
+                scopes: Some(vec!["episodes".to_string()]),
+                limit: 5,
+                caller_agent: Some("neon"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        !hits.is_empty(),
+        "search must remain healthy after trim_idle_resources"
+    );
+}

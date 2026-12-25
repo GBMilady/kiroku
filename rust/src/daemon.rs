@@ -176,6 +176,7 @@ fn configure_spawned_daemon_embedder_env(
             "EMBED_DEVICE",
             "EMBED_DEVICE_ID",
             "EMBED_STORAGE_QUANT",
+            "EMBED_IDLE_UNLOAD_SECS",
         ] {
             cmd.env_remove(format!("KIROKU_{suffix}"))
                 .env_remove(format!("NEON_CHRONICLE_{suffix}"));
@@ -344,7 +345,7 @@ fn spawn_background_workers(
     // 4. Native in-daemon 3-2-1 backup scheduler (zero cron / zero launchd / zero Windows Task Scheduler!)
     //    Hot-reloads `<data_dir>/config.toml` on every check tick (Issue #25).
     {
-        let mut cfg_backup = config;
+        let mut cfg_backup = config.clone();
         thread::spawn(move || {
             // Startup grace period so interactive boot, cache warmup, watcher, and sleep settle first
             sleep_interruptible(45, shutdown);
@@ -356,6 +357,31 @@ fn spawn_background_workers(
                 }
                 let check_step = interval_secs.min(300);
                 sleep_interruptible(check_step, shutdown);
+            }
+        });
+    }
+
+    // 5. Idle memory diet reaper: unloads resident ONNX Runtime sessions after `[embedder] idle_unload_secs`
+    //    (hot-reloaded from config.toml) and trims excess idle SQLite read-pool caches (Issue #47).
+    {
+        let st_mem = Arc::clone(&store);
+        let mut cfg_mem = config;
+        thread::spawn(move || {
+            let initial_step = if cfg_mem.embedding_idle_unload_secs > 0 {
+                cfg_mem.embedding_idle_unload_secs.clamp(1, 30)
+            } else {
+                30
+            };
+            sleep_interruptible(initial_step, shutdown);
+            while !shutdown.load(Ordering::SeqCst) {
+                cfg_mem = reload_daemon_config_or_keep(&cfg_mem);
+                let _ = st_mem.trim_idle_resources(cfg_mem.embedding_idle_unload_secs);
+                let step = if cfg_mem.embedding_idle_unload_secs > 0 {
+                    cfg_mem.embedding_idle_unload_secs.clamp(1, 30)
+                } else {
+                    30
+                };
+                sleep_interruptible(step, shutdown);
             }
         });
     }
@@ -926,6 +952,7 @@ mod platform {
                             "rev": effective_chronicle_rev(&store),
                             "protocol_version": DAEMON_PROTOCOL_VERSION,
                             "capabilities": ["version", "status", "subscribe", "shutdown", "chronicle"],
+                            "embedder_loaded": store.embedder_session_loaded(),
                         }
                     })),
                     daemon_sig: Some(daemon_sig.to_string()),

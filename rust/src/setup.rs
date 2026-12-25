@@ -1129,6 +1129,8 @@ model = "{embed_model}"
 # ort_sha256 = "..."
 # Semantic-search cosine floor (model-specific; default 0.58 bge-base-en, 0.62 bge-small-en, 0.32 arctic-v2, 0.30 others):
 # min_similarity = 0.32
+# Unload idle ONNX Runtime session in `kiroku daemon` after N seconds to reclaim ~300+ MB RAM (0 = keep resident):
+# idle_unload_secs = 300
 
 [search]
 # Optional mild recency boost (0.0 disables; e.g. 0.08 adds a gentle boost for recent memories;
@@ -3011,6 +3013,7 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
             "vector_cache_quant": config.vector_cache_quant,
             "storage_quant": config.embedding_storage_quant,
             "auto_int8_threshold": crate::config::AUTO_INT8_VECTOR_THRESHOLD,
+            "embedder_idle_unload_secs": config.embedding_idle_unload_secs,
         },
         "core": {
             "shared_writers": config.core.shared_writers,

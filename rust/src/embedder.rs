@@ -12,8 +12,9 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use ort::environment::Environment;
@@ -1853,6 +1854,41 @@ pub trait Embedder: Send + Sync {
     fn active_execution_provider(&self) -> Option<String> {
         None
     }
+    /// Release cached inference sessions (e.g. ONNX Runtime) if unused for at least `idle_for`.
+    /// Returns `true` if a live session was unloaded. Non-ONNX backends are a no-op.
+    fn unload_if_idle(&self, _idle_for: Duration) -> bool {
+        false
+    }
+    /// Whether an in-memory inference session is currently loaded (diagnostics/telemetry).
+    fn is_session_loaded(&self) -> bool {
+        false
+    }
+}
+
+/// Hint the platform C allocator to return freed heap pages (e.g., after dropping an ONNX
+/// Runtime session or trimming SQLite caches) back to the OS kernel immediately (Issue #47).
+pub fn release_os_heap_pages() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(
+                zone: *mut libc::c_void,
+                goal: libc::size_t,
+            ) -> libc::size_t;
+        }
+        unsafe {
+            let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: libc::size_t) -> libc::c_int;
+        }
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
 }
 
 /// On-disk binary format for a vector BLOB stored in SQLite `embeddings.vector` (Issue #35).
@@ -2486,7 +2522,11 @@ pub struct OnnxEmbedder {
     execution_provider: String,
     device_id: i32,
     prefixes: EmbedPrefixes,
-    inner: OnceLock<Result<OnnxRuntimePool, String>>,
+    created_at: Instant,
+    last_used_ms: AtomicU64,
+    last_active_ep: Mutex<Option<String>>,
+    init_lock: Mutex<()>,
+    inner: RwLock<Option<Arc<OnnxRuntimePool>>>,
 }
 
 /// Backwards-compatible alias for [`OnnxEmbedder`].
@@ -2544,7 +2584,11 @@ impl OnnxEmbedder {
             execution_provider: "cpu".to_string(),
             device_id: 0,
             prefixes,
-            inner: OnceLock::new(),
+            created_at: Instant::now(),
+            last_used_ms: AtomicU64::new(0),
+            last_active_ep: Mutex::new(None),
+            init_lock: Mutex::new(()),
+            inner: RwLock::new(None),
         }
     }
 
@@ -2577,24 +2621,53 @@ impl OnnxEmbedder {
         Self::assets_present_for_spec(model_dir, dylib_path, None)
     }
 
-    fn get_or_init(&self) -> Result<&OnnxRuntimePool> {
-        let res = self.inner.get_or_init(|| {
-            Self::init_pool(
-                &self.model_dir,
-                &self.onnx_filename,
-                &self.dylib_path,
-                self.max_length,
-                self.intra_threads,
-                self.num_sessions,
-                &self.execution_provider,
-                self.device_id,
-            )
-            .map_err(|e| format!("{e:#}"))
-        });
-        match res {
-            Ok(p) => Ok(p),
-            Err(msg) => Err(anyhow!("{msg}")),
+    fn now_ms(&self) -> u64 {
+        (self.created_at.elapsed().as_millis() as u64).max(1)
+    }
+
+    fn touch_used(&self) {
+        self.last_used_ms.store(self.now_ms(), Ordering::Release);
+    }
+
+    fn get_or_init(&self) -> Result<Arc<OnnxRuntimePool>> {
+        if let Ok(guard) = self.inner.read()
+            && let Some(pool) = guard.as_ref()
+        {
+            self.touch_used();
+            return Ok(Arc::clone(pool));
         }
+
+        let _init_guard = self
+            .init_lock
+            .lock()
+            .map_err(|_| anyhow!("ONNX embedder init lock poisoned"))?;
+        if let Ok(guard) = self.inner.read()
+            && let Some(pool) = guard.as_ref()
+        {
+            self.touch_used();
+            return Ok(Arc::clone(pool));
+        }
+
+        let pool = Arc::new(Self::init_pool(
+            &self.model_dir,
+            &self.onnx_filename,
+            &self.dylib_path,
+            self.max_length,
+            self.intra_threads,
+            self.num_sessions,
+            &self.execution_provider,
+            self.device_id,
+        )?);
+        if let Ok(mut ep_guard) = self.last_active_ep.lock() {
+            *ep_guard = Some(pool.active_ep.clone());
+        }
+        let mut wguard = self
+            .inner
+            .write()
+            .map_err(|_| anyhow!("ONNX embedder state lock poisoned"))?;
+        *wguard = Some(Arc::clone(&pool));
+        self.touch_used();
+        Ok(pool)
     }
 
     fn build_cpu_session(
@@ -2612,6 +2685,10 @@ impl OnnxEmbedder {
             .map_err(|e| anyhow!("with_inter_threads: {e}"))?
             .with_memory_pattern(false)
             .map_err(|e| anyhow!("with_memory_pattern: {e}"))?
+            // Disable ORT's persistent CPU BFC memory arena so intermediate tensor buffers return
+            // to the system allocator immediately instead of pinning peak RAM forever (Issue #47).
+            .with_execution_providers([ep::CPU::default().with_arena_allocator(false).build()])
+            .map_err(|e| anyhow!("register CPU execution provider: {e}"))?
             .commit_from_file(onnx_path)
             .map_err(|e| anyhow!("load ONNX model {}: {e}", onnx_path.display()))
     }
@@ -2651,7 +2728,7 @@ impl OnnxEmbedder {
                 .and_then(|b| {
                     b.with_execution_providers([
                         hw_ep.error_on_failure(),
-                        ep::CPU::default().build(),
+                        ep::CPU::default().with_arena_allocator(false).build(),
                     ])
                     .map_err(|e| anyhow!("register execution provider '{target_ep}': {e}"))
                 })
@@ -2692,7 +2769,9 @@ impl OnnxEmbedder {
                                 Ok(b)
                             })
                             .and_then(|b| {
-                                b.with_execution_providers([ep::CPU::default().build()])
+                                b.with_execution_providers([ep::CPU::default()
+                                    .with_arena_allocator(false)
+                                    .build()])
                                     .map_err(|e| anyhow!("register CPU fallback: {e}"))
                             })
                             .and_then(|mut b| {
@@ -3048,6 +3127,7 @@ impl OnnxEmbedder {
                     restored[orig_idx] = v;
                 }
             }
+            self.touch_used();
             return Ok(restored);
         }
 
@@ -3109,6 +3189,7 @@ impl OnnxEmbedder {
                 restored[orig_idx] = v;
             }
         }
+        self.touch_used();
         Ok(restored)
     }
 }
@@ -3136,7 +3217,63 @@ impl Embedder for OnnxEmbedder {
     }
 
     fn active_execution_provider(&self) -> Option<String> {
-        self.get_or_init().ok().map(|p| p.active_ep.clone())
+        // Never wake up an idle-unloaded ONNX session purely to report telemetry (Issue #47).
+        if let Ok(guard) = self.last_active_ep.lock()
+            && let Some(ep) = guard.as_ref()
+        {
+            return Some(ep.clone());
+        }
+        Some(self.execution_provider.clone())
+    }
+
+    fn unload_if_idle(&self, idle_for: Duration) -> bool {
+        if idle_for.is_zero() {
+            return false;
+        }
+        let idle_ms = idle_for.as_millis() as u64;
+        let last = self.last_used_ms.load(Ordering::Acquire);
+        if last == 0 || self.now_ms().saturating_sub(last) < idle_ms {
+            return false;
+        }
+
+        let Ok(_init_guard) = self.init_lock.lock() else {
+            return false;
+        };
+        let dropped = {
+            let Ok(mut wguard) = self.inner.write() else {
+                return false;
+            };
+            let last_now = self.last_used_ms.load(Ordering::Acquire);
+            if last_now == 0 || self.now_ms().saturating_sub(last_now) < idle_ms {
+                return false;
+            }
+            if let Some(ref pool) = *wguard
+                && Arc::strong_count(pool) > 1
+            {
+                // An embed call is actively using the pool; defer unload to the next tick.
+                return false;
+            }
+            let taken = wguard.take();
+            if taken.is_some() {
+                self.last_used_ms.store(0, Ordering::Release);
+            }
+            taken
+        };
+        drop(_init_guard);
+
+        if let Some(pool) = dropped {
+            drop(pool);
+            release_os_heap_pages();
+            return true;
+        }
+        false
+    }
+
+    fn is_session_loaded(&self) -> bool {
+        self.inner
+            .read()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false)
     }
 }
 

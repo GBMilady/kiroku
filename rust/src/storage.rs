@@ -1183,7 +1183,9 @@ impl ChronicleStore {
                     )
                 })?;
                 let _ = c.busy_timeout(Duration::from_millis(2000));
-                c.execute_batch("PRAGMA query_only = ON;")?;
+                // Explicit 4 MiB page-cache ceiling per pooled read-only connection so idle
+                // pooled connections never retain unbounded SQLite page caches (Issue #47).
+                c.execute_batch("PRAGMA query_only = ON; PRAGMA cache_size = -4000;")?;
                 c
             }
         };
@@ -1438,14 +1440,18 @@ impl ChronicleStore {
         Some(h.finalize().into())
     }
 
-    /// Pre-warm local ONNX embedder session and in-RAM vector slabs off the request path
-    /// (called asynchronously right after daemon startup so the first `kiroku_search` hits warm speed).
+    /// Pre-warm in-RAM vector slabs off the request path (called asynchronously right after daemon
+    /// startup so the first `kiroku_search` hits warm scan speed). When `[embedder] idle_unload_secs`
+    /// is `0` (keep-resident mode), also pre-loads the ONNX session; otherwise ONNX loads lazily on
+    /// first search/embed so the daemon boots with a lean physical footprint (Issue #47).
     pub fn warmup_search_caches(&self) {
         let Some(ref emb) = self.embedder else {
             return;
         };
         let model_name = emb.model_name().to_string();
-        if self.config.embedding_backend.eq_ignore_ascii_case("onnx") {
+        if self.config.embedding_backend.eq_ignore_ascii_case("onnx")
+            && self.config.embedding_idle_unload_secs == 0
+        {
             let _ = emb.embed_query("warmup");
         }
         let mut dims = emb.dims();
@@ -1536,6 +1542,58 @@ impl ChronicleStore {
                 cache.insert(scope.to_string(), slab);
             }
         }
+    }
+
+    /// Whether the configured embedder currently holds a resident in-memory inference session.
+    pub fn embedder_session_loaded(&self) -> bool {
+        self.embedder
+            .as_deref()
+            .is_some_and(|e| e.is_session_loaded())
+    }
+
+    /// Release idle daemon memory:
+    /// 1. Unload resident ONNX Runtime sessions unused for `idle_unload_secs` (`0` disables).
+    /// 2. Trim excess idle SQLite connections from `read_pool` (keeping at most 1 warm handle)
+    ///    and ask SQLite to release spare page-cache memory (`PRAGMA shrink_memory`).
+    /// 3. Hint the OS allocator to return freed heap pages immediately (Issue #47).
+    pub fn trim_idle_resources(&self, idle_unload_secs: u64) -> bool {
+        let mut released_any = false;
+        if idle_unload_secs > 0
+            && let Some(ref emb) = self.embedder
+            && emb.unload_if_idle(Duration::from_secs(idle_unload_secs))
+        {
+            released_any = true;
+        }
+
+        // Trim idle pooled read connections down to at most 1 warm handle and shrink spare pages.
+        let dropped_conns: Vec<Connection> = if let Ok(mut pool) = self.read_pool.try_lock() {
+            let mut dropped = Vec::new();
+            while pool.len() > 1 {
+                if let Some(c) = pool.pop() {
+                    dropped.push(c);
+                }
+            }
+            for c in pool.iter() {
+                let _ = c.execute_batch("PRAGMA shrink_memory;");
+            }
+            dropped
+        } else {
+            Vec::new()
+        };
+        if !dropped_conns.is_empty() {
+            drop(dropped_conns);
+            released_any = true;
+        }
+
+        // Non-blocking shrink on primary write connection when idle (never stalls active writes).
+        if let Ok(conn) = self.conn.try_lock() {
+            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        }
+
+        if released_any {
+            crate::embedder::release_os_heap_pages();
+        }
+        released_any
     }
 
     /// Store pre-rendered Stage 2 (`stage="context"`) boot text in RAM so the follow-up call

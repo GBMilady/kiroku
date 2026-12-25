@@ -1100,7 +1100,16 @@ pub struct EmbedderSection {
     /// `episodes`/`chapters`/`facts` [2× smaller, 10/10 recall]), `"i8"`, `"f16"`, or `"f32"`.
     /// Legacy `f32` rows remain readable transparently in every mode.
     pub storage_quant: Option<String>,
+    /// Idle timeout in seconds after which the daemon drops its resident ONNX Runtime session
+    /// and returns unused heap pages to the OS (`KIROKU_EMBED_IDLE_UNLOAD_SECS`, default `300`;
+    /// `0` keeps the ONNX session permanently resident in RAM). Reloading a local ONNX model on
+    /// the next search/embed takes ~120–180 ms (Issue #47).
+    pub idle_unload_secs: Option<u64>,
 }
+
+/// Default idle timeout (seconds) before `kiroku daemon` unloads its resident ONNX embedder
+/// session to reclaim ~300+ MB of idle RAM (`0` = keep resident forever).
+pub const DEFAULT_EMBEDDER_IDLE_UNLOAD_SECS: u64 = 300;
 
 /// Normalize `[embedder] storage_quant` (`"auto"` | `"i8"` | `"f16"` | `"f32"`).
 pub fn normalize_storage_quant(raw: &str) -> String {
@@ -1141,8 +1150,10 @@ pub fn normalize_execution_provider(raw: &str) -> String {
 }
 
 /// Chunk count threshold at which `[search] vector_cache_quant = "auto"` automatically switches
-/// a scope's in-RAM scan slab from lossless `f32` to 4×-compact symmetric `int8` (SQLite stays `f32`).
-pub const AUTO_INT8_VECTOR_THRESHOLD: usize = 50_000;
+/// a scope's in-RAM scan slab from lossless `f32` to 4×-compact symmetric `int8` (Issue #47:
+/// lowered from 50,000 to 15,000 so legacy `f32` stores stay compact while normal episode/chapter/fact
+/// scopes remain lossless `f32`).
+pub const AUTO_INT8_VECTOR_THRESHOLD: usize = 15_000;
 
 /// Resolve whether an in-RAM vector cache slab of `chunk_count` rows should use symmetric `int8`.
 pub fn resolve_vector_cache_int8(mode: &str, chunk_count: usize) -> bool {
@@ -1183,9 +1194,9 @@ pub struct SearchSection {
     /// Half-life in days for mild recency boost.
     #[serde(default = "default_recency_half_life")]
     pub recency_half_life_days: f64,
-    /// In-RAM vector cache storage format: `"auto"` (default: `f32` below 50,000 chunks per scope,
-    /// automatic 4×-compact symmetric `int8` at >= 50,000 chunks), `"f32"`, or `"int8"`.
-    /// SQLite `embeddings.vector` always remains exact `f32`. Env override: `KIROKU_VECTOR_CACHE_QUANT`.
+    /// In-RAM vector cache storage format: `"auto"` (default: `f32` below 15,000 chunks per scope,
+    /// automatic 4×-compact symmetric `int8` at >= 15,000 chunks or for `i8`-stored scopes like
+    /// `raw_index`), `"f32"`, or `"int8"`. Env override: `KIROKU_VECTOR_CACHE_QUANT`.
     #[serde(default = "default_vector_cache_quant")]
     pub vector_cache_quant: String,
 }
@@ -1851,6 +1862,9 @@ pub struct ChronicleConfig {
     pub embedding_device_id: i32,
     /// On-disk vector storage quantization mode (`"auto"` default, `"i8"`, `"f16"`, `"f32"`).
     pub embedding_storage_quant: String,
+    /// Idle timeout in seconds before `kiroku daemon` unloads its resident ONNX Runtime session
+    /// (`300` default; `0` disables idle unload and pre-warms ONNX on daemon startup).
+    pub embedding_idle_unload_secs: u64,
     pub default_agent_id: String,
     pub user_aliases: Vec<String>,
     pub agent_aliases: HashMap<String, String>,
@@ -2349,6 +2363,10 @@ impl ChronicleConfig {
                 .or(file_cfg.embedder.storage_quant)
                 .map(|s| normalize_storage_quant(&s))
                 .unwrap_or_else(|| "auto".to_string()),
+            embedding_idle_unload_secs: env_kiroku("EMBED_IDLE_UNLOAD_SECS")
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .or(file_cfg.embedder.idle_unload_secs)
+                .unwrap_or(DEFAULT_EMBEDDER_IDLE_UNLOAD_SECS),
             default_agent_id: resolved_agent,
             user_aliases,
             agent_aliases: aliases,
@@ -2414,6 +2432,7 @@ impl ChronicleConfig {
             embedding_execution_provider: "cpu".to_string(),
             embedding_device_id: 0,
             embedding_storage_quant: "auto".to_string(),
+            embedding_idle_unload_secs: DEFAULT_EMBEDDER_IDLE_UNLOAD_SECS,
             default_agent_id: DEFAULT_AGENT_ID.to_string(),
             user_aliases: vec![USER_SCOPE.to_string()],
             agent_aliases: HashMap::new(),
@@ -2771,6 +2790,9 @@ impl ChronicleConfig {
             .as_deref()
             .map(normalize_storage_quant)
             .unwrap_or_else(|| "auto".to_string());
+        out.embedding_idle_unload_secs = e
+            .idle_unload_secs
+            .unwrap_or(DEFAULT_EMBEDDER_IDLE_UNLOAD_SECS);
         out
     }
 }

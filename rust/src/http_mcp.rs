@@ -1677,6 +1677,7 @@ fn dispatch_http_jsonrpc(
                     "rev": crate::daemon::effective_chronicle_rev(store),
                     "protocol_version": 3,
                     "capabilities": ["status", "chronicle"],
+                    "embedder_loaded": store.embedder_session_loaded(),
                 }
             })
         });
