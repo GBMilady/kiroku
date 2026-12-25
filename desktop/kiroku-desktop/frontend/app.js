@@ -11146,6 +11146,11 @@
         g2.appendChild(makeRow('Query Prefix (`embedder.query_prefix`)', 'Optional retrieval instruction prepended to search queries.', makeTextInput(d.embedder_query_prefix, 'model default', (v) => { d.embedder_query_prefix = v; }, { optional: true })));
         g2.appendChild(makeRow('Document Prefix (`embedder.doc_prefix`)', 'Optional prefix prepended to indexed chunks (e.g. `search_document: `).', makeTextInput(d.embedder_doc_prefix, 'none', (v) => { d.embedder_doc_prefix = v; }, { optional: true })));
         if (embedBackend === 'onnx') {
+          g2.appendChild(makeRow(
+            'Idle ONNX Unload (`embedder.idle_unload_secs`)',
+            'Seconds of embed inactivity before dropping the ONNX session to reclaim idle RAM (`0` keeps it resident; reloads in ~150 ms).',
+            makeStepper(Number(d.embedder_idle_unload_secs ?? 300), { min: 0, max: 86400, step: 60, unit: 's' }, (v) => { d.embedder_idle_unload_secs = v; })
+          ));
           g2.appendChild(makeRow('Pinned ONNX SHA-256 (`embedder.model_sha256`)', 'Optional hex checksum lock for custom local ONNX models.', makeTextInput(d.embedder_model_sha256, 'built-in catalog pin', (v) => { d.embedder_model_sha256 = v; }, { optional: true })));
           g2.appendChild(makeRow('Pinned ORT SHA-256 (`embedder.ort_sha256`)', 'Optional hex checksum lock for `libonnxruntime`.', makeTextInput(d.embedder_ort_sha256, 'built-in pin', (v) => { d.embedder_ort_sha256 = v; }, { optional: true })));
         }
@@ -11170,14 +11175,14 @@
       gSearch.appendChild(makeGroupTitle('SEARCH RANKING & VECTOR CACHE (`[search]`)'));
       const selQ = makeSelect(
         [
-          { value: 'auto', label: 'AUTO', sub: 'int8 > 50k' },
+          { value: 'auto', label: 'AUTO', sub: 'int8 > 15k' },
           { value: 'f32', label: 'F32', sub: 'Full precision' },
           { value: 'int8', label: 'INT8', sub: '4× compact' },
         ],
         d.vector_cache_quant,
         (nextVal) => { d.vector_cache_quant = nextVal; renderSettingsDiff(); }
       );
-      gSearch.appendChild(makeRow('In-RAM Vector Cache Quantization (`search.vector_cache_quant`)', '`auto` switches to 4×-compact int8 above 50,000 chunks.', selQ));
+      gSearch.appendChild(makeRow('In-RAM Vector Cache Quantization (`search.vector_cache_quant`)', '`auto` switches to 4×-compact int8 above 15,000 chunks.', selQ));
       gSearch.appendChild(makeRow('Recency Boost Weight (`search.recency_weight`)', '`0.00` disables decay. Pinned & self_model episodes are always exempt.', makeFloatStepper(d.recency_weight, { min: 0, max: 1, step: 0.05 }, (v) => { d.recency_weight = v; })));
       gSearch.appendChild(makeRow('Recency Half-Life (`search.recency_half_life_days`)', 'Days for recency boost to halve when weight > 0.', makeStepper(Math.round(d.recency_half_life_days || 45), { min: 1, max: 365, step: 5, unit: 'd' }, (v) => { d.recency_half_life_days = v; })));
 
@@ -11545,6 +11550,7 @@
       ['[embedder] model_sha256', orig.embedder_model_sha256 || null, d.embedder_model_sha256 || null],
       ['[embedder] ort_sha256', orig.embedder_ort_sha256 || null, d.embedder_ort_sha256 || null],
       ['[embedder] storage_quant', orig.embedder_storage_quant || 'auto', d.embedder_storage_quant || 'auto'],
+      ['[embedder] idle_unload_secs', Number(orig.embedder_idle_unload_secs ?? 300), Number(d.embedder_idle_unload_secs ?? 300)],
       ['[search] vector_cache_quant', orig.vector_cache_quant, d.vector_cache_quant],
       ['[search] recency_weight', orig.recency_weight, d.recency_weight],
       ['[search] recency_half_life_days', orig.recency_half_life_days, d.recency_half_life_days],
@@ -11674,6 +11680,7 @@
       ['embedder', 'model_sha256', orig.embedder_model_sha256 || null, d.embedder_model_sha256 || null],
       ['embedder', 'ort_sha256', orig.embedder_ort_sha256 || null, d.embedder_ort_sha256 || null],
       ['embedder', 'storage_quant', orig.embedder_storage_quant || 'auto', d.embedder_storage_quant || 'auto'],
+      ['embedder', 'idle_unload_secs', Number(orig.embedder_idle_unload_secs ?? 300), Number(d.embedder_idle_unload_secs ?? 300)],
       ['search', 'vector_cache_quant', orig.vector_cache_quant, d.vector_cache_quant],
       ['search', 'recency_weight', orig.recency_weight, d.recency_weight],
       ['search', 'recency_half_life_days', orig.recency_half_life_days, d.recency_half_life_days],

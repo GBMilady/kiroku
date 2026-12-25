@@ -946,6 +946,7 @@ pub struct RedactedConfigSnapshot {
     pub embedder_model_sha256: Option<String>,
     pub embedder_ort_sha256: Option<String>,
     pub embedder_storage_quant: String,
+    pub embedder_idle_unload_secs: i64,
     pub vector_cache_quant: String,
     pub recency_weight: f64,
     pub recency_half_life_days: f64,
@@ -2680,6 +2681,7 @@ impl DesktopStore {
                     _ => "auto".into(),
                 }
             },
+            embedder_idle_unload_secs: get_i64("embedder", "idle_unload_secs", 300).clamp(0, 86400),
             vector_cache_quant: get_str("search", "vector_cache_quant", "auto"),
             recency_weight: get_f64("search", "recency_weight", 0.0),
             recency_half_life_days: get_f64("search", "recency_half_life_days", 45.0),
@@ -6870,6 +6872,13 @@ fn apply_validated_config_change(
             let n = json_as_i64(val, &field)?;
             if !(0..=64).contains(&n) {
                 anyhow::bail!("{field} must be between 0 and 64");
+            }
+            toml_edit::value(n)
+        }
+        ("embedder", "idle_unload_secs") => {
+            let n = json_as_i64(val, &field)?;
+            if !(0..=86400).contains(&n) {
+                anyhow::bail!("{field} must be between 0 and 86400");
             }
             toml_edit::value(n)
         }
