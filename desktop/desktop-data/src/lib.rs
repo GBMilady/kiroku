@@ -1001,7 +1001,7 @@ impl DesktopStore {
 
         let (latest_chain_head, latest_chain_algo): (String, String) = conn
             .query_row(
-                "SELECT substr(head_hash, 1, 10), algo FROM integrity_heads ORDER BY head_seq DESC LIMIT 1",
+                "SELECT substr(head_hash, 1, 10), algo FROM integrity_heads ORDER BY updated_at DESC, head_seq DESC LIMIT 1",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )

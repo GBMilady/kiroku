@@ -117,7 +117,7 @@
         <div class="spark-bars" id="spark-bars" role="img" aria-label="Episodes recorded per day, last 30 days"></div>
       </div>
 
-      <!-- Seal Telemetry Card (Visual Twin Live Seal Matrix) -->
+      <!-- Seal Telemetry Card (Fixed-Geometry O(1) Integrity Health Instrument) -->
       <div class="hero-card hud-frame" id="btn-hero-chain" role="button" tabindex="0" title="Open 05 OPS &amp; MCP — Cryptographic Seal Chain">
         <div class="hud-corner tl"></div><div class="hud-corner tr"></div>
         <div class="hud-corner bl"></div><div class="hud-corner br"></div>
@@ -128,7 +128,10 @@
             <span id="chain-badge-text">CHAIN --</span>
           </span>
         </div>
-        <div class="seal-matrix" id="hero-seal-matrix" role="group" aria-label="Cryptographic seal heads by scope"></div>
+        <div class="chain-health-track" id="hero-chain-track" aria-hidden="true">
+          <div class="chain-health-ok" id="hero-chain-ok"></div>
+          <div class="chain-health-fault" id="hero-chain-fault"></div>
+        </div>
         <div class="seal-foot">
           <span class="seal-foot-l" id="hero-seal-foot-l">-- SCOPES · <span class="sf-hi" id="chain-head">--------</span></span>
           <span class="seal-foot-r" id="db-meta">-- MB</span>

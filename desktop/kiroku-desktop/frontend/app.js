@@ -317,14 +317,39 @@
     const raw = String(iso || '').trim();
     if (!raw) return '—';
     if (/^\d{4}-\d\d-\d\d$/.test(raw)) return raw; // already a calendar date; parsing it would shift a day
-    const zoned = /(?:Z|[+-]\d\d:?\d\d)$/i.test(raw);
-    const at = new Date(zoned ? raw.replace(' ', 'T') : `${raw.replace(' ', 'T')}Z`); // the store writes UTC
+    let at;
+    if (/^\d{9,13}$/.test(raw)) {
+      const n = Number(raw);
+      at = new Date(raw.length <= 10 ? n * 1000 : n);
+    } else {
+      const zoned = /(?:Z|[+-]\d\d:?\d\d)$/i.test(raw);
+      at = new Date(zoned ? raw.replace(' ', 'T') : `${raw.replace(' ', 'T')}Z`); // the store writes UTC
+    }
     if (Number.isNaN(at.getTime())) return raw;
     const p = {};
     STAMP_FORMAT.formatToParts(at).forEach(({ type, value }) => { p[type] = value; });
     const date = `${p.year}-${p.month}-${p.day}`;
     if (mode === 'date') return date;
     return `${date} ${p.hour}:${p.minute}${mode === 'full' ? ` ${p.timeZoneName}` : ''}`;
+  }
+
+  function fnv1a(str) {
+    let h = 2166136261;
+    const s = String(str || '');
+    for (let i = 0; i < s.length; i += 1) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(36);
+  }
+
+  let avatarRev = 0;
+  function avatarSigFor(agentId) {
+    const k = String(agentId || '').toLowerCase();
+    const ident = state.agentIdentities[k];
+    if (!ident) return `0:${avatarRev}`;
+    const src = ident.avatar_data_uri ? fnv1a(ident.avatar_data_uri.slice(0, 128) + ident.avatar_data_uri.length) : '';
+    return `${avatarRev}:${ident.harness || ''}:${ident.avatar_source || ''}:${src}`;
   }
 
   // The stored UTC string stays one hover away.
@@ -487,22 +512,78 @@
   function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); }
   function fmtNum(n) { return Number(n || 0).toLocaleString('en-US'); }
 
-  // Mechanical KPI odometer: rolls from the value already on screen, not from zero.
-  const counterRuns = new WeakMap();
+  // Mechanical vertical digit ticker: rolls ONLY changed digit slots vertically, never flickers unchanged values.
+  const tickerTimers = new WeakMap();
   function animateCounter(elNode, target) {
+    if (!elNode) return;
     const end = Number(target || 0);
-    const from = Number(elNode.textContent.replace(/,/g, '')) || 0;
-    const run = {};
-    counterRuns.set(elNode, run);
-    if (from === end || reduceMotion.matches) { elNode.textContent = fmtNum(end); return; }
-    const tStart = performance.now();
-    const step = (now) => {
-      if (counterRuns.get(elNode) !== run) return;
-      const p = Math.max(0, Math.min(1, (now - tStart) / 420));
-      elNode.textContent = fmtNum(Math.round(from + (end - from) * (1 - Math.pow(1 - p, 3))));
-      if (p < 1) requestAnimationFrame(step);
-    };
-    requestAnimationFrame(step);
+    const nextStr = fmtNum(end);
+    const prevRaw = elNode.dataset.numVal;
+    elNode.dataset.numVal = String(end);
+
+    // Unchanged value -> strict no-op (zero DOM churn, zero flicker!)
+    if (prevRaw !== undefined && Number(prevRaw) === end) return;
+
+    const prevTimer = tickerTimers.get(elNode);
+    if (prevTimer) { clearTimeout(prevTimer); tickerTimers.delete(elNode); }
+
+    // Initial mount or reduced motion -> clean static render without fake count-up
+    if (prevRaw === undefined || reduceMotion.matches) {
+      elNode.textContent = nextStr;
+      return;
+    }
+
+    const prevNum = Number(prevRaw);
+    const prevStr = fmtNum(prevNum);
+    const dir = end > prevNum ? 'up' : 'down';
+    const maxLen = Math.max(prevStr.length, nextStr.length);
+    const pPad = prevStr.padStart(maxLen, ' ');
+    const nPad = nextStr.padStart(maxLen, ' ');
+
+    clear(elNode);
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < maxLen; i++) {
+      const a = pPad[i];
+      const b = nPad[i];
+      if (b === ' ') {
+        // Reserve fixed slot width while shrinking across a digit boundary so neighboring digits don't snap early
+        const slot = el('span', 'tk-slot');
+        const reel = el('span', `tk-reel ${dir}`);
+        if (dir === 'up') reel.append(el('span', null, a), el('span', null, '\u00a0'));
+        else reel.append(el('span', null, '\u00a0'), el('span', null, a));
+        slot.appendChild(reel);
+        frag.appendChild(slot);
+        continue;
+      }
+      if (a === b || !/\d/.test(b)) {
+        frag.appendChild(el('span', 'tk-static', b));
+      } else {
+        const slot = el('span', 'tk-slot');
+        const reel = el('span', `tk-reel ${dir}`);
+        const oldCh = a === ' ' ? '\u00a0' : a;
+        if (dir === 'up') {
+          reel.append(el('span', null, oldCh), el('span', null, b));
+        } else {
+          reel.append(el('span', null, b), el('span', null, oldCh));
+        }
+        slot.appendChild(reel);
+        frag.appendChild(slot);
+      }
+    }
+    elNode.appendChild(frag);
+    elNode.classList.remove('tk-bump');
+    void elNode.offsetWidth;
+    elNode.classList.add('tk-bump');
+
+    // Settle back to plain lightweight text once both the 340ms roll and 650ms glow finish cleanly
+    const tid = setTimeout(() => {
+      tickerTimers.delete(elNode);
+      if (elNode.dataset.numVal === String(end)) {
+        elNode.textContent = nextStr;
+        elNode.classList.remove('tk-bump');
+      }
+    }, 680);
+    tickerTimers.set(elNode, tid);
   }
 
   let toastTimer = null;
@@ -1379,6 +1460,10 @@
       bootSplash.exiting = false;
       elSplash.classList.add('hidden');
       elSplash.classList.remove('exiting');
+      if (state._pendingSplashRefresh) {
+        state._pendingSplashRefresh = false;
+        refreshAll({ background: true });
+      }
     }, reduceMotion.matches ? 40 : 360);
   }
 
@@ -1891,26 +1976,34 @@
 
   // ---- VIEW SWITCHER WITH LASER SCAN-WIPE ----
   function switchView(viewName, opts = {}) {
+    const sameView = state.view === viewName;
     closeActiveDropdown();
     state.view = viewName;
     const meta = VIEW_META[viewName];
     $('hero-heading').textContent = meta.title;
     $('hero-subtitle').textContent = meta.sub;
 
-    const wipe = $('scan-wipe');
-    wipe.classList.remove('firing');
-    void wipe.offsetWidth;
-    wipe.classList.add('firing');
+    if (!sameView) {
+      const wipe = $('scan-wipe');
+      wipe.classList.remove('firing');
+      void wipe.offsetWidth;
+      wipe.classList.add('firing');
 
-    document.querySelectorAll('.view').forEach((v) => v.classList.remove('active'));
-    $('view-' + viewName).classList.add('active');
+      document.querySelectorAll('.view').forEach((v) => v.classList.remove('active'));
+      $('view-' + viewName).classList.add('active');
+    }
     document.querySelectorAll('.nav-tab').forEach((t) => {
       const on = t.dataset.view === viewName;
       t.classList.toggle('active', on);
       if (on) t.setAttribute('aria-current', 'page'); else t.removeAttribute('aria-current');
     });
 
-    if (viewName === 'graph') {
+    if (viewName === 'chronicle') {
+      if (state._feedStale && state._feedStale[state.feedMode]) {
+        state._feedStale[state.feedMode] = false;
+        loadFeed({ live: true, animate: false });
+      }
+    } else if (viewName === 'graph') {
       if (opts.load === false) return;
       if (!state.graph) {
         const ep = state.selectedEpisode;
@@ -1919,7 +2012,17 @@
         renderCausalGraph2D();
       }
     } else if (viewName === 'memory') {
-      if (opts.load !== false && !state.coreSections.length) loadMemoryAndFacts().catch(reportFault('MEMORY LOAD FAILED'));
+      const ov = state.overview;
+      const needCore = !state.coreSections.length && (!ov || ov.core_sections > 0);
+      const needFacts = !state.facts.length && (!ov || ov.facts_total > 0);
+      if (opts.load !== false && (needCore || needFacts || state._memoryStale)) {
+        state._memoryStale = false;
+        loadMemoryAndFacts({ live: true, animate: false }).catch(reportFault('MEMORY LOAD FAILED'));
+      } else {
+        renderCoreTabs();
+        renderCoreSections();
+        renderFacts();
+      }
     } else if (viewName === 'dreaming') {
       renderDreaming();
     } else if (viewName === 'ops') {
@@ -1951,14 +2054,19 @@
       renderIndexProgress();
       syncIndexPoller();
     }
-    // Never replace the config underneath staged edits
+    // Never replace the config underneath staged edits, and avoid unnecessary path DOM churn
     if (cfgR.v && !computeConfigDiffs().length) {
+      const prevSha = state.configOriginal && state.configOriginal.config_sha256;
+      const prevPath = state.configOriginal && state.configOriginal.config_path;
       state.configOriginal = cfgR.v;
       state.configDraft = JSON.parse(JSON.stringify(cfgR.v));
-      renderConfigPath(cfgR.v);
+      if (prevSha !== cfgR.v.config_sha256 || prevPath !== cfgR.v.config_path) {
+        renderConfigPath(cfgR.v);
+      }
     }
     if (ovR.err) throw ovR.err;
 
+    const prevOv = state.overview;
     const ov = ovR.v;
     state.overview = ov;
     if (opsR.v) state.ops = opsR.v;
@@ -1995,9 +2103,8 @@
     const kCo = $('kpi-btn-core');
     if (kCo) kCo.title = `${fmtNum(ov.core_sections)} core sections across ${ov.lineages.length} lineages · Click to view Memory Core`;
 
-    // Reflect real verification status & live seal matrix in the twin hero HUD card.
+    // Reflect real verification status & O(1) integrity health bar in the twin hero HUD card.
     syncHeroChainBadge();
-    renderHeroSealMatrix();
     $('footer-rss').textContent = `RAM ${ov.rss_mb} MB`;
 
     const online = !!(state.ops && state.ops.daemon_socket_present);
@@ -2008,38 +2115,130 @@
     renderLineageBars(ov.lineages);
     renderHatchBar(ov.lineages);
     renderSparkline((state.ops && state.ops.activity_30d) || []);
-    renderTrayPopover();
+    const trayPop = $('tray-popover');
+    if (trayPop && !trayPop.classList.contains('hidden')) renderTrayPopover();
+    return prevOv;
   }
 
-  // Re-read everything the user can currently see; other views reload when next opened.
-  async function refreshAll() {
+  // Re-read everything the user can currently see; background live events reconcile surgically with zero flicker.
+  let refreshInFlight = false;
+  let refreshQueuedMode = null; // null | 'background' | 'foreground'
+  let lastLiveWatermark = '';
+  function computeLiveWatermark(ov, ops) {
+    const headsSig = ((ops && ops.integrity_heads) || [])
+      .map((h) => `${h.scope}:${h.head_seq}:${h.head_hash}`)
+      .sort()
+      .join('|');
+    return [
+      headsSig,
+      ov ? ov.episodes : 0,
+      ov ? ov.chapters : 0,
+      ov ? ov.facts_active : 0,
+      ov ? ov.facts_total : 0,
+      ov ? ov.raw_turns : 0,
+      ov ? ov.causal_links : 0,
+      ov ? ov.core_sections : 0,
+      ov ? ov.rigor_tagged_count : 0,
+      ov ? ov.latest_occurred_at : '',
+    ].join('#');
+  }
+
+  async function refreshAll({ background = false } = {}) {
     const btn = $('refresh-btn');
-    if (btn.disabled) return;
-    btn.disabled = true;
-    btn.classList.add('busy');
+    if (refreshInFlight) {
+      // Foreground always upgrades a queued background refresh so manual Refresh / post-mutation reloads are never dropped
+      if (!background) refreshQueuedMode = 'foreground';
+      else if (refreshQueuedMode !== 'foreground') refreshQueuedMode = 'background';
+      return;
+    }
+    refreshInFlight = true;
+    if (!background) {
+      btn.disabled = true;
+      btn.classList.add('busy');
+    }
     try {
-      await loadOverview();
+      const prevOv = await loadOverview();
+      const ov = state.overview;
+      const nextWatermark = computeLiveWatermark(ov, state.ops);
+      const anyDataChanged = !prevOv || nextWatermark !== lastLiveWatermark;
+      lastLiveWatermark = nextWatermark;
       $('fault-panel').classList.add('hidden');
-      mountWizardControls();
-      mountStatusFilterSelect();
-      state.hubs = [];
-      state.coreSections = [];
-      state.pinnedFact = null;
-      const center = state.graph && state.graph.center_id;
-      state.graph = null;
-      readerKey += ':stale'; // re-render the open item but keep its scroll position
-      const jobs = [loadFeed()];
-      if (state.view === 'graph') jobs.push(loadGraph(center || null));
-      if (state.view === 'memory') jobs.push(loadMemoryAndFacts());
-      if (state.view === 'ops') renderOps();
-      if (state.view === 'dreaming') renderDreaming();
-      if (state.view === 'settings') { renderSettingsPanel(); renderSettingsDiff(); }
-      await Promise.all(jobs);
+      if (!background) {
+        mountWizardControls();
+        mountStatusFilterSelect();
+        state.hubs = [];
+        state.coreSections = [];
+        state.facts = [];
+        state.pinnedFact = null;
+        state._memoryStale = false;
+        state._feedStale = { episodes: false, chapters: false, raw: false };
+        readerForceGen += 1;
+        const center = state.graph && state.graph.center_id;
+        state.graph = null;
+        const jobs = [loadFeed({ live: false })];
+        if (state.view === 'graph') jobs.push(loadGraph(center || null));
+        if (state.view === 'memory') jobs.push(loadMemoryAndFacts({ live: false }));
+        if (state.view === 'ops') renderOps({ live: false });
+        if (state.view === 'dreaming') renderDreaming();
+        if (state.view === 'settings') { renderSettingsPanel(); renderSettingsDiff(); }
+        await Promise.all(jobs);
+      } else {
+        // Surgical live reconciliation: always refetch the visible pane when any sealed write/watermark moves
+        // (so in-place amends, core updates, and edge edits are never missed), and let keyed renderers no-op unchanged rows!
+        if (!state._feedStale || typeof state._feedStale !== 'object') {
+          state._feedStale = { episodes: false, chapters: false, raw: false };
+        }
+        const jobs = [];
+        if (anyDataChanged) {
+          if (state.view === 'chronicle') {
+            jobs.push(loadFeed({ live: true, animate: true }));
+            ['episodes', 'chapters', 'raw'].forEach((m) => {
+              if (m !== state.feedMode) state._feedStale[m] = true;
+            });
+          } else {
+            state._feedStale = { episodes: true, chapters: true, raw: true };
+          }
+          if (state.view === 'memory') {
+            jobs.push(loadMemoryAndFacts({ live: true, animate: true }));
+          } else {
+            state._memoryStale = true;
+          }
+          const graphChanged = !prevOv
+            || anyDataChanged
+            || prevOv.episodes !== ov.episodes
+            || prevOv.chapters !== ov.chapters
+            || prevOv.causal_links !== ov.causal_links;
+          if (graphChanged) {
+            if (state.view === 'graph') {
+              const center = state.graph && state.graph.center_id;
+              state.hubs = [];
+              jobs.push(loadGraph(center || null, undefined, { live: true }));
+            } else {
+              state.hubs = [];
+              state.graph = null;
+            }
+          }
+        }
+        if (state.view === 'ops') renderOps({ live: true });
+        // Never disrupt user focus, open portaled dropdowns, agent picker, or staged edits in Dreaming during background ticks
+        const nextRigorSig = computeDreamRigorSig();
+        const rigorChanged = state._lastDreamRigorSig !== undefined && nextRigorSig !== state._lastDreamRigorSig;
+        if (state.view === 'dreaming' && rigorChanged && !computeConfigDiffs().length) {
+          const active = document.activeElement;
+          const busyDream = Boolean(
+            activeDropdownCloser
+            || state.agentPickerOpen
+            || (active && $('view-dreaming').contains(active) && active !== $('view-dreaming'))
+          );
+          if (!busyDream) renderDreaming();
+        }
+        await Promise.all(jobs);
+      }
       syncSystemBadge();
       maybeAutoVerifyChain();
     } catch (err) {
       if (state.overview) {
-        reportFault('REFRESH FAILED')(err);
+        if (!background) reportFault('REFRESH FAILED')(err);
       } else {
         $('fault-msg').textContent = errText(err);
         $('fault-panel').classList.remove('hidden');
@@ -2049,8 +2248,16 @@
         }).catch(() => {});
       }
     } finally {
-      btn.disabled = false;
-      btn.classList.remove('busy');
+      refreshInFlight = false;
+      if (!background) {
+        btn.disabled = false;
+        btn.classList.remove('busy');
+      }
+      if (refreshQueuedMode) {
+        const nextBg = refreshQueuedMode === 'background';
+        refreshQueuedMode = null;
+        refreshAll({ background: nextBg });
+      }
     }
   }
 
@@ -2069,40 +2276,91 @@
     });
   }
 
-  function renderSparkline(activity) {
+  let sparkHoveredDate = null;
+  let sparkSummaryText = '';
+  let sparkDaysByDate = new Map();
+  function renderSparkline(activity, { forceColor = false } = {}) {
     const host = $('spark-bars');
-    clear(host);
     const days = calendarWindow(activity, 30);
     const maxDay = Math.max(1, ...days.map((d) => d.total));
     const trackH = Math.round(host.clientHeight) || 42;
-    const summary = `${fmtNum(days.reduce((n, d) => n + d.total, 0))} EPISODES`;
-    days.forEach((d) => {
-      const col = el('div', 'spark-col');
-      const stack = el('div', 'spark-stack' + (d.total ? '' : ' idle'));
-      stack.style.height = d.total ? `${Math.max(4, Math.round((d.total / maxDay) * trackH))}px` : '2px';
-      Object.entries(d.by_lineage || {}).sort((a, b) => b[1] - a[1]).forEach(([ag, cnt]) => {
-        const piece = el('div', 'spark-piece');
-        piece.style.flexGrow = String(cnt);
-        piece.style.background = colorFor(ag);
-        stack.appendChild(piece);
-      });
-      col.appendChild(stack);
-      col.addEventListener('mouseenter', () => { $('spark-hover').textContent = `${d.date.slice(5)} · ${d.total} EPISODES`; });
-      col.addEventListener('mouseleave', () => { $('spark-hover').textContent = summary; });
-      host.appendChild(col);
+    sparkSummaryText = `${fmtNum(days.reduce((n, d) => n + d.total, 0))} EPISODES`;
+    sparkDaysByDate = new Map(days.map((d) => [d.date, d]));
+
+    const existing = new Map();
+    [...host.children].forEach((n) => { if (n.dataset && n.dataset.date) existing.set(n.dataset.date, n); });
+    const wantedDates = new Set(days.map((d) => d.date));
+    existing.forEach((n, dt) => { if (!wantedDates.has(dt)) n.remove(); });
+
+    days.forEach((d, idx) => {
+      let col = existing.get(d.date);
+      const entries = Object.entries(d.by_lineage || {}).sort((a, b) => b[1] - a[1]);
+      const piecesSig = `${entries.map(([ag, cnt]) => `${ag}:${cnt}`).join('|')}|${state.theme}`;
+      const targetH = d.total ? `${Math.max(4, Math.round((d.total / maxDay) * trackH))}px` : '2px';
+
+      if (!col) {
+        col = el('div', 'spark-col');
+        col.dataset.date = d.date;
+        const stack = el('div', 'spark-stack' + (d.total ? '' : ' idle'));
+        stack.style.height = targetH;
+        col.appendChild(stack);
+        col.addEventListener('mouseenter', () => {
+          sparkHoveredDate = col.dataset.date;
+          const cur = sparkDaysByDate.get(sparkHoveredDate);
+          if (cur) $('spark-hover').textContent = `${cur.date.slice(5)} · ${cur.total} EPISODES`;
+        });
+        col.addEventListener('mouseleave', () => {
+          if (sparkHoveredDate === col.dataset.date) sparkHoveredDate = null;
+          $('spark-hover').textContent = sparkSummaryText;
+        });
+        host.appendChild(col);
+      }
+
+      const stack = col.firstElementChild;
+      stack.classList.toggle('idle', !d.total);
+      if (stack.style.height !== targetH) stack.style.height = targetH;
+      if (forceColor || stack.dataset.sig !== piecesSig) {
+        stack.dataset.sig = piecesSig;
+        clear(stack);
+        entries.forEach(([ag, cnt]) => {
+          const piece = el('div', 'spark-piece');
+          piece.style.flexGrow = String(cnt);
+          piece.style.background = colorFor(ag);
+          stack.appendChild(piece);
+        });
+      }
+
+      const curAtIdx = host.children[idx];
+      if (curAtIdx !== col) host.insertBefore(col, curAtIdx || null);
     });
-    $('spark-hover').textContent = summary;
+
+    if (sparkHoveredDate && sparkDaysByDate.has(sparkHoveredDate)) {
+      const cur = sparkDaysByDate.get(sparkHoveredDate);
+      $('spark-hover').textContent = `${cur.date.slice(5)} · ${cur.total} EPISODES`;
+    } else {
+      sparkHoveredDate = null;
+      $('spark-hover').textContent = sparkSummaryText;
+    }
   }
 
+  let hatchHoveredAgent = null;
+  let hatchLastLineages = [];
   function renderHatchReadout(lineages, hovered) {
     const out = $('hatch-readout');
     if (!out) return;
-    clear(out);
     if (!lineages || !lineages.length) {
-      out.appendChild(el('span', 'hatch-chip-more', 'NO EPISODES'));
+      if (out.dataset.sig !== 'empty') {
+        out.dataset.sig = 'empty';
+        clear(out);
+        out.appendChild(el('span', 'hatch-chip-more', 'NO EPISODES'));
+      }
       return;
     }
     if (hovered) {
+      const sig = `hov:${hovered.agent_id}:${hovered.episodes}:${hovered.pct}:${state.theme}`;
+      if (out.dataset.sig === sig) return;
+      out.dataset.sig = sig;
+      clear(out);
       const wrap = el('span', 'hatch-live');
       const sw = el('span', 'hatch-sw');
       sw.style.background = colorFor(hovered.agent_id);
@@ -2116,6 +2374,10 @@
     }
     if (state.selectedAuthor) {
       const sel = lineages.find((x) => x.agent_id === state.selectedAuthor);
+      const sig = `sel:${state.selectedAuthor}:${sel ? sel.episodes : 0}:${sel ? sel.pct : 0}:${state.theme}`;
+      if (out.dataset.sig === sig) return;
+      out.dataset.sig = sig;
+      clear(out);
       const btn = el('button', 'hatch-live-clear');
       btn.type = 'button';
       btn.title = 'Clear lineage filter';
@@ -2128,6 +2390,10 @@
       return;
     }
     const top = lineages.slice(0, 3);
+    const sig = `top:${top.map((l) => `${l.agent_id}:${l.episodes}:${l.pct}`).join('|')}:${lineages.length}:${state.theme}`;
+    if (out.dataset.sig === sig) return;
+    out.dataset.sig = sig;
+    clear(out);
     top.forEach((l) => {
       const chip = el('button', 'hatch-chip');
       chip.type = 'button';
@@ -2147,65 +2413,187 @@
     }
   }
 
+  const HATCH_MAX_SEGS = 32;
   function renderHatchBar(lineages) {
     const bar = $('lineage-hatch-bar');
-    clear(bar);
-    bar.classList.toggle('dense', lineages.length > 40);
+    hatchLastLineages = lineages;
     const lbl = $('hatch-label');
     if (lbl) lbl.textContent = lineages.length ? `LINEAGE SHARE · ${lineages.length}` : 'LINEAGE SHARE';
-    lineages.forEach((l) => {
-      const seg = el('button', `hatch-seg${state.selectedAuthor === l.agent_id ? ' selected' : ''}`);
-      seg.type = 'button';
+
+    // Bucket beyond top 32 lineages into a single OTHER (+N) segment so 500+ agents never clip or create 500 tab stops
+    const sorted = [...lineages].sort((a, b) => b.episodes - a.episodes);
+    let displaySegs = sorted;
+    if (sorted.length > HATCH_MAX_SEGS) {
+      const head = sorted.slice(0, HATCH_MAX_SEGS - 1);
+      const tail = sorted.slice(HATCH_MAX_SEGS - 1);
+      if (state.selectedAuthor && !head.some((x) => x.agent_id === state.selectedAuthor)) {
+        const selIdx = tail.findIndex((x) => x.agent_id === state.selectedAuthor);
+        if (selIdx >= 0) {
+          head.push(tail.splice(selIdx, 1)[0]);
+        }
+      }
+      const otherEp = tail.reduce((s, x) => s + Number(x.episodes || 0), 0);
+      const otherPct = Number(tail.reduce((s, x) => s + Number(x.pct || 0), 0).toFixed(1));
+      displaySegs = [
+        ...head,
+        { agent_id: '__other__', label: `OTHER (+${tail.length})`, episodes: otherEp, pct: otherPct, isOther: true },
+      ];
+    }
+    bar.classList.toggle('dense', displaySegs.length > 24);
+
+    const existing = new Map();
+    [...bar.children].forEach((n) => { if (n.dataset && n.dataset.agent) existing.set(n.dataset.agent, n); });
+    const wanted = new Set(displaySegs.map((l) => l.agent_id));
+    existing.forEach((n, aid) => { if (!wanted.has(aid)) n.remove(); });
+
+    displaySegs.forEach((l, idx) => {
+      let seg = existing.get(l.agent_id);
+      const col = l.isOther ? 'var(--text-muted)' : colorFor(l.agent_id);
+      if (!seg) {
+        seg = el('button', 'hatch-seg');
+        seg.type = 'button';
+        seg.dataset.agent = l.agent_id;
+        seg.addEventListener('mouseenter', () => {
+          hatchHoveredAgent = l.agent_id;
+          const cur = l.isOther ? l : hatchLastLineages.find((x) => x.agent_id === l.agent_id);
+          renderHatchReadout(hatchLastLineages, cur ? { ...cur, agent_id: cur.label || cur.agent_id } : null);
+        });
+        seg.addEventListener('focus', () => {
+          hatchHoveredAgent = l.agent_id;
+          const cur = l.isOther ? l : hatchLastLineages.find((x) => x.agent_id === l.agent_id);
+          renderHatchReadout(hatchLastLineages, cur ? { ...cur, agent_id: cur.label || cur.agent_id } : null);
+        });
+        seg.addEventListener('mouseleave', () => {
+          if (hatchHoveredAgent === l.agent_id) hatchHoveredAgent = null;
+          renderHatchReadout(hatchLastLineages, null);
+        });
+        seg.addEventListener('blur', () => {
+          if (hatchHoveredAgent === l.agent_id) hatchHoveredAgent = null;
+          renderHatchReadout(hatchLastLineages, null);
+        });
+        seg.addEventListener('click', () => {
+          if (l.isOther) {
+            state.lineagesExpanded = true;
+            switchView('chronicle');
+            if (state.overview) renderLineageBars(state.overview.lineages);
+          } else {
+            switchView('chronicle');
+            toggleAuthorFilter(l.agent_id);
+          }
+        });
+        bar.appendChild(seg);
+      }
+      seg.classList.toggle('selected', !l.isOther && state.selectedAuthor === l.agent_id);
       seg.style.flexGrow = String(Math.max(0.4, l.pct));
-      seg.style.background = colorFor(l.agent_id);
-      seg.style.color = colorFor(l.agent_id);
+      seg.style.background = col;
+      seg.style.color = col;
       seg.style.opacity = state.selectedAuthor && state.selectedAuthor !== l.agent_id ? '0.22' : '0.92';
-      seg.setAttribute('aria-label', `${l.agent_id}: ${l.episodes} episodes (${l.pct}%) — click to filter`);
-      seg.addEventListener('mouseenter', () => renderHatchReadout(lineages, l));
-      seg.addEventListener('focus', () => renderHatchReadout(lineages, l));
-      seg.addEventListener('mouseleave', () => renderHatchReadout(lineages, null));
-      seg.addEventListener('blur', () => renderHatchReadout(lineages, null));
-      seg.addEventListener('click', () => { switchView('chronicle'); toggleAuthorFilter(l.agent_id); });
-      bar.appendChild(seg);
+      const titleName = l.label || l.agent_id;
+      seg.setAttribute('aria-label', `${titleName}: ${l.episodes} episodes (${l.pct}%)`);
+      const curAtIdx = bar.children[idx];
+      if (curAtIdx !== seg) bar.insertBefore(seg, curAtIdx || null);
     });
-    renderHatchReadout(lineages, null);
+
+    const hoveredObj = hatchHoveredAgent
+      ? (displaySegs.find((x) => x.agent_id === hatchHoveredAgent) || null)
+      : null;
+    if (!hoveredObj) hatchHoveredAgent = null;
+    renderHatchReadout(lineages, hoveredObj ? { ...hoveredObj, agent_id: hoveredObj.label || hoveredObj.agent_id } : null);
   }
 
   const LINEAGE_PREVIEW = 8;
-  function renderLineageBars(lineages) {
+  function renderLineageBars(lineages, { forceAvatar = false } = {}) {
     const host = $('lineage-bars');
-    clear(host);
     const maxEp = Math.max(1, ...lineages.map((l) => l.episodes));
     const more = $('btn-lineage-more');
     more.classList.toggle('hidden', lineages.length <= LINEAGE_PREVIEW);
     more.textContent = state.lineagesExpanded ? 'COLLAPSE' : `SHOW ALL ${lineages.length}`;
     more.setAttribute('aria-expanded', String(state.lineagesExpanded));
-    if (!lineages.length) { host.appendChild(el('div', 'empty-state', 'No lineages recorded yet.')); return; }
+    if (!lineages.length) {
+      clear(host);
+      host.appendChild(el('div', 'empty-state', 'No lineages recorded yet.'));
+      return;
+    }
+
+    const emptyEl = host.querySelector('.empty-state');
+    if (emptyEl) emptyEl.remove();
+
     const ranked = [...lineages].sort((a, b) => b.episodes - a.episodes);
-    // The filtered lineage stays visible even when it ranks below the preview
     const shown = state.lineagesExpanded
       ? ranked
       : ranked.filter((l, i) => i < LINEAGE_PREVIEW || l.agent_id === state.selectedAuthor);
-    shown.forEach((l) => {
-      const row = el('div', 'lbar-row' + (state.selectedAuthor === l.agent_id ? ' selected' : ''));
-      row.dataset.agent = l.agent_id;
-      const identWrap = el('span', 'lbar-ident');
-      identWrap.appendChild(makeAgentAvatar(l.agent_id, { size: 20 }));
-      const name = el('span', 'lbar-name', l.agent_id);
-      name.style.color = colorFor(l.agent_id);
-      identWrap.appendChild(name);
-      const track = el('div', 'lbar-track');
-      const fill = el('div', 'lbar-fill');
-      fill.style.width = '0%';
-      fill.style.background = colorFor(l.agent_id);
-      fill.style.boxShadow = `0 0 10px ${colorFor(l.agent_id)}66`;
-      track.appendChild(fill);
-      requestAnimationFrame(() => { fill.style.width = `${Math.max(3, (l.episodes / maxEp) * 100)}%`; });
-      row.append(identWrap, track, el('span', 'lbar-count', fmtNum(l.episodes)));
-      row.title = `${l.agent_id}: ${l.pct}%`;
-      actionable(row, () => toggleAuthorFilter(l.agent_id), `Filter by ${l.agent_id}, ${l.episodes} episodes`);
-      row.setAttribute('aria-pressed', String(state.selectedAuthor === l.agent_id));
-      host.appendChild(row);
+
+    const existing = new Map();
+    [...host.children].forEach((n) => { if (n.dataset && n.dataset.agent) existing.set(n.dataset.agent, n); });
+    const wanted = new Set(shown.map((l) => l.agent_id));
+    existing.forEach((n, aid) => { if (!wanted.has(aid)) n.remove(); });
+
+    shown.forEach((l, idx) => {
+      const col = colorFor(l.agent_id);
+      const pctWidth = `${Math.max(3, (l.episodes / maxEp) * 100).toFixed(2)}%`;
+      const isSelected = state.selectedAuthor === l.agent_id;
+      const avSig = avatarSigFor(l.agent_id);
+      let row = existing.get(l.agent_id);
+
+      if (!row) {
+        row = el('div', 'lbar-row' + (isSelected ? ' selected' : ''));
+        row.dataset.agent = l.agent_id;
+        row.dataset.avSig = avSig;
+        const identWrap = el('span', 'lbar-ident');
+        identWrap.appendChild(makeAgentAvatar(l.agent_id, { size: 20 }));
+        const name = el('span', 'lbar-name', l.agent_id);
+        name.style.color = col;
+        identWrap.appendChild(name);
+        const track = el('div', 'lbar-track');
+        const fill = el('div', 'lbar-fill');
+        fill.dataset.targetW = pctWidth;
+        fill.style.width = reduceMotion.matches ? pctWidth : '0%';
+        fill.style.background = col;
+        fill.style.boxShadow = `0 0 10px ${col}66`;
+        track.appendChild(fill);
+        const countEl = el('span', 'lbar-count');
+        row.append(identWrap, track, countEl);
+        row.title = `${l.agent_id}: ${l.pct}%`;
+        actionable(row, () => toggleAuthorFilter(l.agent_id), `Filter by ${l.agent_id}, ${l.episodes} episodes`);
+        row.setAttribute('aria-pressed', String(isSelected));
+        const curAtIdx = host.children[idx];
+        host.insertBefore(row, curAtIdx || null);
+        animateCounter(countEl, l.episodes);
+        if (!reduceMotion.matches) {
+          requestAnimationFrame(() => {
+            if (fill.dataset.targetW) fill.style.width = fill.dataset.targetW;
+          });
+        }
+      } else {
+        const curAtIdx = host.children[idx];
+        if (curAtIdx !== row) {
+          const hadFocus = document.activeElement === row;
+          host.insertBefore(row, curAtIdx || null);
+          if (hadFocus) row.focus({ preventScroll: true });
+        }
+        row.classList.toggle('selected', isSelected);
+        row.setAttribute('aria-pressed', String(isSelected));
+        row.setAttribute('aria-label', `Filter by ${l.agent_id}, ${l.episodes} episodes`);
+        row.title = `${l.agent_id}: ${l.pct}%`;
+        if (forceAvatar || row.dataset.avSig !== avSig) {
+          row.dataset.avSig = avSig;
+          const identWrap = row.querySelector('.lbar-ident');
+          if (identWrap && identWrap.firstElementChild) {
+            identWrap.replaceChild(makeAgentAvatar(l.agent_id, { size: 20 }), identWrap.firstElementChild);
+          }
+        }
+        const nameEl = row.querySelector('.lbar-name');
+        if (nameEl) nameEl.style.color = col;
+        const fill = row.querySelector('.lbar-fill');
+        if (fill) {
+          fill.dataset.targetW = pctWidth;
+          fill.style.background = col;
+          fill.style.boxShadow = `0 0 10px ${col}66`;
+          if (fill.style.width !== pctWidth) fill.style.width = pctWidth;
+        }
+        const countEl = row.querySelector('.lbar-count');
+        if (countEl) animateCounter(countEl, l.episodes);
+      }
     });
   }
 
@@ -2233,14 +2621,16 @@
   const EPISODE_LIMIT = 150;
   const CHAPTER_LIMIT = 100;
   const RAW_LIMIT = 120;
+  const LIVE_MAX_KEEP = 1000;
   let feedSeq = 0;
-  async function loadFeed({ append = false } = {}) {
+  async function loadFeed({ append = false, live = false, animate = live } = {}) {
     const seq = append ? feedSeq : ++feedSeq; // a slow earlier load must not overwrite a newer one
     const mode = state.feedMode;
     const pageSize = mode === 'raw' ? RAW_LIMIT : mode === 'chapters' ? CHAPTER_LIMIT : EPISODE_LIMIT;
-    const offset = append
-      ? (mode === 'raw' ? state.rawTurns.length : mode === 'chapters' ? state.chapters.length : state.episodes.length)
-      : 0;
+    const currentLen = mode === 'raw' ? state.rawTurns.length : mode === 'chapters' ? state.chapters.length : state.episodes.length;
+    const offset = append ? currentLen : 0;
+    // Preserve loaded LOAD MORE pages during live refreshes instead of truncating back to page 1
+    const reqLimit = append ? pageSize : (live && currentLen > pageSize ? Math.min(LIVE_MAX_KEEP, currentLen) : pageSize);
     if (append) {
       if (state.feedLoadingMore) return;
       state.feedLoadingMore = true;
@@ -2249,9 +2639,9 @@
     try {
       let rows;
       if (mode === 'raw') {
-        rows = await invoke('list_raw_turns', { query: null, limit: pageSize, offset });
+        rows = await invoke('list_raw_turns', { query: null, limit: reqLimit, offset });
       } else if (mode === 'chapters') {
-        rows = (await invoke('list_chapters', { author: state.selectedAuthor, limit: pageSize, offset }))
+        rows = (await invoke('list_chapters', { author: state.selectedAuthor, limit: reqLimit, offset }))
           .map((ch) => ({ ...ch, isChapter: true }));
       } else {
         rows = await invoke('list_episodes', {
@@ -2259,22 +2649,26 @@
           author: state.selectedAuthor,
           category: null,
           epistemicStatus: state.selectedEpistemicStatus !== 'all' ? state.selectedEpistemicStatus : null,
-          limit: pageSize,
+          limit: reqLimit,
           offset,
         });
       }
-      if (seq !== feedSeq) return;
-      state.feedHasMore[mode] = rows.length >= pageSize;
+      if (seq !== feedSeq) {
+        if (append) state.feedLoadingMore = false;
+        return;
+      }
+      state.feedHasMore[mode] = rows.length >= reqLimit;
       if (mode === 'raw') state.rawTurns = append ? [...state.rawTurns, ...rows] : rows;
       else if (mode === 'chapters') state.chapters = append ? [...state.chapters, ...rows] : rows;
       else state.episodes = append ? [...state.episodes, ...rows] : rows;
       state.feedLoadingMore = false;
-      renderFeed();
+      if (state._feedStale && typeof state._feedStale === 'object') state._feedStale[mode] = false;
+      renderFeed({ animateNew: Boolean(animate) && !append, live });
     } catch (err) {
       state.feedLoadingMore = false;
       if (seq === feedSeq) {
         if (append) renderFeed();
-        reportFault('FEED LOAD FAILED')(err);
+        if (!live) reportFault('FEED LOAD FAILED')(err);
       }
     }
   }
@@ -2295,7 +2689,20 @@
     return [pin.item, ...rows];
   }
 
-  function renderFeed() {
+  let feedRenderContextKey = '';
+  function feedItemSig(r, mode) {
+    const pinMark = state.pinnedItem && state.pinnedItem.item === r ? '1' : '0';
+    const av = avatarSigFor(mode === 'raw' && r.role === 'user' ? 'user' : r.author_agent);
+    if (mode === 'raw') {
+      return `raw:${r.id}:${r.step_index}:${r.char_count}:${r.occurred_at}:${r.thread_title}:${fnv1a(r.snippet)}:${r.workspace || ''}:${r.model_name || ''}:${pinMark}:${av}:${state.theme}`;
+    }
+    if (mode === 'chapters') {
+      return `ch:${r.id}:${r.title}:${fnv1a(r.summary)}:${r.start_date}:${r.end_date}:${r.level}:${pinMark}:${av}:${state.theme}`;
+    }
+    return `ep:${r.id}:${r.title}:${r.occurred_at}:${r.category}:${r.significance}:${r.pinned ? 1 : 0}:${r.link_count || 0}:${r.epistemic_status || ''}:${r.investigation_status || ''}:${pinMark}:${av}:${state.theme}`;
+  }
+
+  function renderFeed({ animateNew = false, forceRebuild = false, live = false } = {}) {
     const mode = state.feedMode;
     const raw = mode === 'raw';
     const isChapters = mode === 'chapters';
@@ -2306,34 +2713,127 @@
     $('ep-status-filter').classList.toggle('hidden', raw || isChapters || !(state.overview && state.overview.rigor_tagged_count > 0));
 
     const list = $('episode-list');
-    const keepScroll = list.scrollTop;
-    clear(list);
+    const ctxKey = `${mode}|${state.selectedAuthor || ''}|${state.selectedEpistemicStatus || 'all'}`;
+    const sameContext = !forceRebuild && ctxKey === feedRenderContextKey;
+    feedRenderContextKey = ctxKey;
+
     if (!rows.length) {
+      clear(list);
       const filtered = state.selectedAuthor || (!raw && !isChapters && state.selectedEpistemicStatus !== 'all');
       const msg = filtered ? `No ${noun} match the current filters.` : `No ${noun} recorded yet.`;
       list.appendChild(el('div', 'empty-state', msg));
       showReaderEmpty();
       return;
     }
-    rows.forEach((r) => list.appendChild(raw ? makeRawRow(r) : r.isChapter ? makeChapterRow(r) : makeEpisodeRow(r)));
-    if (hasMore) {
-      const wrap = el('div', 'load-more-wrap');
-      const btn = el(
-        'button',
-        'load-more-btn',
-        state.feedLoadingMore
-          ? 'LOADING MORE…'
-          : `LOAD MORE ${noun.toUpperCase()} · ${fmtNum(fetched)} LOADED`
-      );
-      btn.type = 'button';
-      btn.disabled = state.feedLoadingMore;
-      btn.addEventListener('click', () => loadFeed({ append: true }));
-      wrap.appendChild(btn);
-      list.appendChild(wrap);
+
+    const existingRows = new Map();
+    let existingLoadMore = null;
+    let prevTopId = null;
+    if (sameContext) {
+      [...list.children].forEach((n) => {
+        if (n.classList.contains('ep-row') && n.dataset.id) {
+          if (!prevTopId) prevTopId = n.dataset.id;
+          existingRows.set(n.dataset.id, n);
+        } else if (n.classList.contains('load-more-wrap')) {
+          existingLoadMore = n;
+        } else {
+          n.remove();
+        }
+      });
+    } else {
+      clear(list);
     }
-    list.scrollTop = keepScroll;
-    const prev = raw ? state.selectedRaw : isChapters ? state.selectedChapter : state.selectedEpisode;
-    selectRow((prev && rows.find((r) => r.id === prev.id)) || rows[0]);
+
+    const wasScrolledDown = sameContext && list.scrollTop > 4;
+    const prevSelected = raw ? state.selectedRaw : isChapters ? state.selectedChapter : state.selectedEpisode;
+    const anchorId = prevSelected && existingRows.has(prevSelected.id) ? prevSelected.id : null;
+    const anchorRectTopBefore = anchorId && wasScrolledDown ? existingRows.get(anchorId).getBoundingClientRect().top : 0;
+
+    const wantedIds = new Set(rows.map((r) => r.id));
+    existingRows.forEach((n, id) => { if (!wantedIds.has(id)) n.remove(); });
+
+    // Gate arrival slide-in strictly to rows arriving ABOVE the previous head (never tail backfill on archive/retire!)
+    const prevTopNewIdx = prevTopId ? rows.findIndex((r) => r.id === prevTopId) : -1;
+    const newInserted = [];
+    rows.forEach((r, idx) => {
+      const sig = feedItemSig(r, mode);
+      let rowEl = existingRows.get(r.id);
+      const isHeadArrival = sameContext && animateNew && existingRows.size > 0 && !rowEl
+        && (prevTopNewIdx === -1 || idx < prevTopNewIdx);
+
+      if (!rowEl || rowEl.dataset.sig !== sig) {
+        const hadFocus = Boolean(rowEl && document.activeElement === rowEl);
+        const fresh = raw ? makeRawRow(r) : r.isChapter ? makeChapterRow(r) : makeEpisodeRow(r);
+        fresh.dataset.sig = sig;
+        if (rowEl && rowEl.parentNode === list) list.replaceChild(fresh, rowEl);
+        rowEl = fresh;
+        if (hadFocus) rowEl.focus({ preventScroll: true });
+        if (isHeadArrival && !reduceMotion.matches) {
+          rowEl.classList.add('ep-row-enter', 'ep-row-fresh');
+          newInserted.push(rowEl);
+        }
+      }
+
+      const curAtIdx = list.children[idx];
+      if (curAtIdx !== rowEl) list.insertBefore(rowEl, curAtIdx || null);
+    });
+
+    // Reconcile Load More button in place so keyboard focus & scroll position are preserved across live events
+    if (hasMore) {
+      const lblText = state.feedLoadingMore
+        ? 'LOADING MORE…'
+        : `LOAD MORE ${noun.toUpperCase()} · ${fmtNum(fetched)} LOADED`;
+      if (existingLoadMore) {
+        const btn = existingLoadMore.querySelector('.load-more-btn');
+        if (btn) {
+          if (btn.textContent !== lblText) btn.textContent = lblText;
+          btn.disabled = state.feedLoadingMore;
+        }
+        if (list.lastElementChild !== existingLoadMore) list.appendChild(existingLoadMore);
+      } else {
+        const wrap = el('div', 'load-more-wrap');
+        const btn = el('button', 'load-more-btn', lblText);
+        btn.type = 'button';
+        btn.disabled = state.feedLoadingMore;
+        btn.addEventListener('click', () => loadFeed({ append: true }));
+        wrap.appendChild(btn);
+        list.appendChild(wrap);
+      }
+    } else if (existingLoadMore) {
+      existingLoadMore.remove();
+    }
+
+    if (anchorId && wasScrolledDown) {
+      const anchorEl = [...list.children].find((n) => n.dataset && n.dataset.id === anchorId);
+      if (anchorEl) {
+        // Measure viewport-relative shift so native CSS scroll-anchoring (Chromium) doesn't double-adjust while WKWebView anchors cleanly.
+        const delta = anchorEl.getBoundingClientRect().top - anchorRectTopBefore;
+        if (Math.abs(delta) > 0.5) list.scrollTop += delta;
+      }
+    } else if (!sameContext) {
+      list.scrollTop = 0;
+    }
+
+    if (newInserted.length) {
+      // Remove .ep-row-enter as soon as the 320ms slide-in ends so :hover transform isn't blocked; fade .ep-row-fresh cleanly over 1.2s
+      setTimeout(() => newInserted.forEach((n) => n.classList.remove('ep-row-enter')), 360);
+      setTimeout(() => newInserted.forEach((n) => n.classList.remove('ep-row-fresh')), 1450);
+    }
+
+    const foundSelected = prevSelected ? rows.find((r) => r.id === prevSelected.id) : null;
+    if (foundSelected) {
+      selectRow(foundSelected);
+    } else if (live && sameContext && prevSelected) {
+      // Preserve the user's open reader instead of hijacking it to rows[0] if the open item fell past the fetched page
+      [...list.children].forEach((n) => {
+        if (!n.classList.contains('ep-row')) return;
+        n.classList.remove('active');
+        n.tabIndex = -1;
+      });
+      syncReaderActions();
+    } else {
+      selectRow(rows[0]);
+    }
   }
 
   function makeFeedRow(item, avatar, title, metaNodes, rightNodes, preview) {
@@ -2420,15 +2920,25 @@
   }
 
   // ---- READER ----
-  // Keyed by item + theme: a refresh that keeps the selection leaves the reader and its scroll alone.
+  // Fingerprinted by full item content + avatar + theme: live refreshes leave the open reader, scroll, and text selection untouched unless its data actually changed.
   let readerKey = '';
+  let readerForceGen = 0;
+  function readerFingerprint(item, raw) {
+    const av = avatarSigFor(raw && item.role === 'user' ? 'user' : item.author_agent);
+    if (raw) {
+      return `raw:${item.id}:${item.char_count}:${item.occurred_at}:${fnv1a(item.snippet)}:${state.rawViewMode}:${av}:${state.theme}:${readerForceGen}`;
+    }
+    if (item.isChapter) {
+      return `ch:${item.id}:${fnv1a(item.title)}:${fnv1a(item.summary)}:${item.start_date}:${item.end_date}:${item.level || ''}:${av}:${state.theme}:${readerForceGen}`;
+    }
+    return `ep:${item.id}:${fnv1a(item.title)}:${fnv1a(item.narrative)}:${item.occurred_at || ''}:${item.category || ''}:${item.significance || ''}:${item.mood || ''}:${(item.tags || []).join(',')}:${(item.projects || []).join(',')}:${(item.people || []).join(',')}:${item.pinned ? 1 : 0}:${item.link_count || 0}:${item.epistemic_status || ''}:${item.investigation_status || ''}:${fnv1a(item.evidence_ref || '')}:${fnv1a(item.rival_refutation || '')}:${fnv1a(item.reconsider_if || '')}:${av}:${state.theme}:${readerForceGen}`;
+  }
   function selectRow(item) {
     const mode = state.feedMode;
     const raw = mode === 'raw';
     if (raw) state.selectedRaw = item;
     else if (mode === 'chapters') state.selectedChapter = item;
     else state.selectedEpisode = item;
-    // Roving tabindex: the feed is one Tab stop, not one per row
     [...$('episode-list').children].forEach((n) => {
       if (!n.classList.contains('ep-row')) return;
       const on = n.dataset.id === item.id;
@@ -2436,8 +2946,8 @@
       n.tabIndex = on ? 0 : -1;
     });
     const itemKey = `${raw ? 'raw' : item.isChapter ? 'ch' : 'ep'}:${item.id}`;
-    const key = `${itemKey}:${state.theme}`;
-    if (key === readerKey) return;
+    const key = readerFingerprint(item, raw);
+    if (key === readerKey) { syncReaderActions(); return; }
     const body = $('reader-body');
     const keepScroll = readerKey.startsWith(`${itemKey}:`) ? body.scrollTop : 0;
     readerKey = key;
@@ -2618,7 +3128,7 @@
       makeAgentAvatar(ep.author_agent, { size: 30, cornerBadge: true }),
       makeLineageChip(ep.author_agent, 30),
       el('span', 'mono-bright', ep.category.toUpperCase()), el('span', 'dot-sep', '·'),
-      el('span', 'mono-dim', `SIG:${ep.significance.toUpperCase()}`),
+      el('span', 'mono-dim', `SIG:${String(ep.significance || '').toUpperCase()}`),
       ...rigorBadges(ep)
     );
     header.append(kicker, el('h2', 'reader-title', ep.title), makeMetaGrid([
@@ -2777,26 +3287,39 @@
   }
 
   let graphSeq = 0;
-  async function loadGraph(centerId, forceFocus) {
+  let lastGraphSig = '';
+  let lastHubsSig = '';
+  async function loadGraph(centerId, forceFocus, { live = false } = {}) {
     const seq = ++graphSeq;
     if (forceFocus === true) state.graphAllMode = false;
     else if (forceFocus === false) state.graphAllMode = true;
     if (!state.graph) setGraphNotice('Loading graph…');
+    let hubs;
+    let graph;
     try {
-      const [hubs, graph] = await Promise.all([
+      [hubs, graph] = await Promise.all([
         state.hubs.length ? state.hubs : invoke('get_top_hubs'),
         state.graphAllMode ? invoke('get_full_graph') : invoke('get_causal_graph', { centerId: centerId || null }),
       ]);
       if (seq !== graphSeq) return;
       state.hubs = hubs;
-      state.graph = graph;
     } catch (err) {
-      if (seq === graphSeq) setGraphNotice(`Graph load failed: ${errText(err)}`);
+      if (seq === graphSeq && !live) setGraphNotice(`Graph load failed: ${errText(err)}`);
       return;
     }
 
+    const nextSig = `${state.graphAllMode ? 'all' : '2h'}|${graph.center_id || ''}|${graph.nodes.map((n) => `${n.id}:${n.hop}:${n.kind || ''}:${n.author_agent || ''}:${avatarSigFor(n.author_agent)}:${n.epistemic_status || ''}:${n.investigation_status || ''}:${fnv1a(n.title)}`).join(',')}|${graph.edges.map((e) => `${e.src_id}>${e.target_id}:${e.rel_type}`).join(',')}`;
+    if (live && state.graph && nextSig === lastGraphSig) {
+      renderHubList();
+      return;
+    }
+    lastGraphSig = nextSig;
+    state.graph = graph;
+
     const g = state.graph;
+    const prevSelectedId = live ? state.orbit.selectedId : null;
     const centerNode = g.nodes.find((n) => n.id === g.center_id);
+    const keepNode = prevSelectedId ? g.nodes.find((n) => n.id === prevSelectedId) : null;
     $('btn-graph-scope').classList.toggle('active', state.graphAllMode);
     $('btn-graph-scope').setAttribute('aria-pressed', String(state.graphAllMode));
     $('graph-meta').textContent = `${g.nodes.length} NODES · ${g.edges.length} EDGES${!state.graphAllMode && centerNode ? ` · ${centerNode.title}` : ''}`;
@@ -2805,20 +3328,31 @@
     state._coords3d = build3DNodeCoords(g);
     state._labelEase = new Map();
     state.projected3d = [];
-    state.orbit.hoverId = null;
-    state.orbit.selectedId = g.center_id;
-    state.graphTransform = { x: 0, y: 0, scale: 1 };
+    if (!live) {
+      state.orbit.hoverId = null;
+      state.orbit.selectedId = g.center_id;
+      state.graphTransform = { x: 0, y: 0, scale: 1 };
+    } else {
+      state.orbit.selectedId = keepNode ? keepNode.id : g.center_id;
+    }
     if (!state.evidenceOverlayTouched && g.has_rigor_data) state.evidenceOverlay = true;
     syncEvidenceUi();
     state._syncGraphSurface();
     setGraphNotice(g.nodes.length ? '' : 'No causal links recorded yet. Links appear here once episodes use caused_by or linked_to.');
     renderHubList();
-    const initialNode = centerNode || g.nodes[0];
-    if (initialNode) showGraphNodeDetail(initialNode);
+    const initialNode = keepNode || centerNode || g.nodes[0];
+    if (initialNode && (!live || !state.graphDetailNode || state.graphDetailNode.id !== initialNode.id || state.graphDetailNode.title !== initialNode.title)) {
+      showGraphNodeDetail(initialNode);
+    }
   }
 
-  function renderHubList() {
+  function renderHubList({ force = false } = {}) {
     const host = $('hub-list');
+    const centerId = state.graph ? state.graph.center_id : '';
+    const sig = `${centerId}|${state.theme}|${state.hubs.map((h) => `${h.id}:${h.degree}:${h.date}:${avatarSigFor(h.author_agent)}:${fnv1a(h.title)}`).join('|')}`;
+    if (!force && sig === lastHubsSig && host.childElementCount > 0) return;
+    lastHubsSig = sig;
+    const keepScroll = host.scrollTop;
     clear(host);
     $('hub-count').textContent = state.hubs.length ? `${state.hubs.length} hubs` : '';
     if (!state.hubs.length) { host.appendChild(el('div', 'empty-state', 'No linked episodes yet.')); return; }
@@ -2836,6 +3370,7 @@
       item.append(top, title);
       host.appendChild(actionable(item, () => loadGraph(h.id, true)));
     });
+    host.scrollTop = keepScroll;
   }
 
   // In the full constellation Rust reuses `hop` as a connectivity tier, not a distance.
@@ -3163,24 +3698,26 @@
   }
 
   // ---- MEMORY & CORE ----
-  async function loadMemoryAndFacts() {
+  async function loadMemoryAndFacts({ live = false, animate = live } = {}) {
     state.coreSections = await invoke('list_core_sections');
     const scopes = coreScopes();
     if (!scopes.includes(state.selectedScope)) {
       const preferred = state.configOriginal && state.configOriginal.default_agent_id;
       state.selectedScope = scopes.includes(preferred) ? preferred : scopes[0] || null;
     }
+    state._memoryStale = false;
     renderCoreTabs();
     renderCoreSections();
-    await loadFacts();
+    await loadFacts({ live, animate });
   }
 
   const coreScopes = () => [...new Set(state.coreSections.map((s) => s.scope))];
   const SCOPE_FILTER_MIN = 10;
+  let lastCoreTabsSig = '';
+  let lastCoreSectionsSig = '';
 
-  function renderCoreTabs() {
+  function renderCoreTabs({ force = false } = {}) {
     const host = $('core-scope-tabs');
-    clear(host);
     const scopes = coreScopes();
     const filterable = scopes.length > SCOPE_FILTER_MIN;
     $('scope-filter').classList.toggle('hidden', !filterable);
@@ -3189,6 +3726,10 @@
     const q = state.scopeFilter.trim().toLowerCase();
     const shown = scopes.filter((sc) => sc.toLowerCase().includes(q));
     $('scope-filter-count').textContent = q ? `${shown.length} of ${scopes.length}` : `${scopes.length} scopes`;
+    const sig = `${shown.map((sc) => `${sc}:${avatarSigFor(sc)}`).join(',')}|${state.selectedScope || ''}|${state.theme}`;
+    if (!force && sig === lastCoreTabsSig && host.childElementCount > 0) return;
+    lastCoreTabsSig = sig;
+    clear(host);
     if (scopes.length && !shown.length) { host.appendChild(el('span', 'mono-dim', 'No matching scope.')); return; }
     shown.forEach((sc) => {
       const btn = el('button', 'scope-tab' + (sc === state.selectedScope ? ' active' : ''));
@@ -3207,11 +3748,16 @@
     $('core-sections').scrollTop = 0;
   }
 
-  function renderCoreSections() {
+  function renderCoreSections({ force = false } = {}) {
     const host = $('core-sections');
+    const items = state.coreSections.filter((s) => s.scope === state.selectedScope);
+    const sig = `${state.selectedScope || ''}|${state.theme}|${items.map((s) => `${s.section}:${s.version}:${s.updated_at}:${fnv1a(s.content)}`).join('|')}`;
+    if (!force && sig === lastCoreSectionsSig && host.childElementCount > 0) return;
+    lastCoreSectionsSig = sig;
+    const keepScroll = host.scrollTop;
     clear(host);
     if (!state.coreSections.length) { host.appendChild(el('div', 'empty-state', 'No core memory sections yet.')); return; }
-    state.coreSections.filter((s) => s.scope === state.selectedScope).forEach((s) => {
+    items.forEach((s) => {
       const card = el('div', 'core-card');
       card.dataset.section = s.section;
       card.style.borderLeft = `4px solid ${colorFor(s.scope)}`;
@@ -3222,28 +3768,39 @@
       card.append(head, bodyEl);
       host.appendChild(card);
     });
+    host.scrollTop = keepScroll;
   }
 
   const FACT_LIMIT = 200;
-  async function loadFacts({ append = false } = {}) {
+  let factSeq = 0;
+  async function loadFacts({ append = false, live = false, animate = live } = {}) {
     const includeRetired = state.includeRetiredFacts;
+    const seq = append ? factSeq : ++factSeq;
     const offset = append ? state.facts.length : 0;
+    const reqLimit = append
+      ? FACT_LIMIT
+      : (live && state.facts.length > FACT_LIMIT ? Math.min(LIVE_MAX_KEEP, state.facts.length) : FACT_LIMIT);
     if (append) {
       if (state.factsLoadingMore) return;
       state.factsLoadingMore = true;
       renderFacts();
     }
     try {
-      const rows = await invoke('list_facts', { includeRetired, limit: FACT_LIMIT, offset });
-      if (includeRetired !== state.includeRetiredFacts) return;
-      state.factsHasMore = rows.length >= FACT_LIMIT;
+      const rows = await invoke('list_facts', { includeRetired, limit: reqLimit, offset });
+      if (includeRetired !== state.includeRetiredFacts || seq !== factSeq) {
+        if (append) state.factsLoadingMore = false;
+        return;
+      }
+      state.factsHasMore = rows.length >= reqLimit;
       state.facts = append ? [...state.facts, ...rows] : rows;
       state.factsLoadingMore = false;
-      renderFacts();
+      renderFacts({ animateNew: Boolean(animate) && !append });
     } catch (err) {
       state.factsLoadingMore = false;
-      if (append) renderFacts();
-      throw err;
+      if (seq === factSeq) {
+        if (append) renderFacts();
+        if (!live) throw err;
+      }
     }
   }
 
@@ -3271,52 +3828,159 @@
     return card;
   }
 
-  function renderFacts() {
+  function makeFactCard(f) {
+    const card = el('div', 'fact-card' + (f.is_active ? '' : ' retired'));
+    card.dataset.id = f.id;
+    card.style.borderLeft = `4px solid ${f.is_active ? colorFor(f.author_agent) : 'var(--border-bright)'}`;
+    const spo = el('div', 'fact-spo');
+    spo.append(el('span', 'fact-subj', f.subject), el('span', 'fact-pred', f.predicate), el('span', 'fact-obj', `= ${f.object}`));
+    const meta = el('div', 'ep-meta');
+    if (!f.is_active) meta.appendChild(el('span', 'epi-pill', f.superseded_by ? 'SUPERSEDED' : 'EXPIRED'));
+    meta.append(el('span', '', `scope:${f.scope}`), el('span', '', `by:${f.author_agent}`), stampEl(f.valid_from, 'date', ''));
+    if (f.valid_to) meta.append(el('span', '', '→'), stampEl(f.valid_to, 'date', ''));
+    if (f.confidence < 1) meta.appendChild(el('span', '', `conf:${Math.round(f.confidence * 100)}%`));
+    card.append(spo, meta);
+    if (rigorBadges(f).length || f.evidence_basis) {
+      const rrow = el('div', 'fact-rigor-row');
+      rrow.append(...rigorBadges(f));
+      if (f.evidence_basis) rrow.appendChild(el('span', 'tag-chip', `basis:${f.evidence_basis}`));
+      card.appendChild(rrow);
+    }
+    if (f.evidence_ref || f.rival_refutation || f.reconsider_if) {
+      const rdet = el('div', 'fact-rigor-detail');
+      if (f.evidence_ref) rdet.appendChild(el('div', '', `REF: ${f.evidence_ref}`));
+      if (f.rival_refutation) rdet.appendChild(el('div', '', `RIVAL: ${f.rival_refutation}`));
+      if (f.reconsider_if) rdet.appendChild(el('div', '', `RECONSIDER IF: ${f.reconsider_if}`));
+      card.appendChild(rdet);
+    }
+    if (f.notes) { const n = el('div', 'mono-dim', f.notes); n.style.marginTop = '6px'; card.appendChild(n); }
+    return card;
+  }
+
+  let factsCtxKey = '';
+  function factItemSig(f) {
+    return `${f.id}:${f.is_active ? 1 : 0}:${f.superseded_by || ''}:${f.scope || ''}:${f.author_agent || ''}:${f.valid_from || ''}:${f.valid_to || ''}:${f.confidence}:${fnv1a(f.subject)}:${fnv1a(f.predicate)}:${fnv1a(f.object)}:${fnv1a(f.notes)}:${f.epistemic_status || ''}:${f.investigation_status || ''}:${f.evidence_basis || ''}:${fnv1a(f.evidence_ref)}:${fnv1a(f.rival_refutation)}:${fnv1a(f.reconsider_if)}:${state.theme}`;
+  }
+
+  function renderFacts({ animateNew = false, force = false } = {}) {
     const host = $('fact-list');
-    clear(host);
     const pin = state.pinnedFact;
-    if (pin && !state.facts.some((f) => f.id === pin.id)) host.appendChild(makeFactHitCard(pin));
-    else if (!state.facts.length) { host.appendChild(el('div', 'empty-state', 'No facts recorded yet.')); return; }
-    state.facts.forEach((f) => {
-      const card = el('div', 'fact-card' + (f.is_active ? '' : ' retired'));
-      card.dataset.id = f.id;
-      card.style.borderLeft = `4px solid ${f.is_active ? colorFor(f.author_agent) : 'var(--border-bright)'}`;
-      const spo = el('div', 'fact-spo');
-      spo.append(el('span', 'fact-subj', f.subject), el('span', 'fact-pred', f.predicate), el('span', 'fact-obj', `= ${f.object}`));
-      const meta = el('div', 'ep-meta');
-      if (!f.is_active) meta.appendChild(el('span', 'epi-pill', f.superseded_by ? 'SUPERSEDED' : 'EXPIRED'));
-      meta.append(el('span', '', `scope:${f.scope}`), el('span', '', `by:${f.author_agent}`), stampEl(f.valid_from, 'date', ''));
-      if (f.valid_to) meta.append(el('span', '', '→'), stampEl(f.valid_to, 'date', ''));
-      if (f.confidence < 1) meta.appendChild(el('span', '', `conf:${Math.round(f.confidence * 100)}%`));
-      card.append(spo, meta);
-      if (rigorBadges(f).length || f.evidence_basis) {
-        const rrow = el('div', 'fact-rigor-row');
-        rrow.append(...rigorBadges(f));
-        if (f.evidence_basis) rrow.appendChild(el('span', 'tag-chip', `basis:${f.evidence_basis}`));
-        card.appendChild(rrow);
+    const showPin = Boolean(pin && !state.facts.some((f) => f.id === pin.id));
+    const ctxKey = `${state.includeRetiredFacts ? '1' : '0'}|${showPin ? pin.id : ''}`;
+    const sameContext = !force && ctxKey === factsCtxKey;
+    factsCtxKey = ctxKey;
+
+    if (!showPin && !state.facts.length) {
+      clear(host);
+      host.appendChild(el('div', 'empty-state', 'No facts recorded yet.'));
+      return;
+    }
+
+    const existing = new Map();
+    let existingLoadMore = null;
+    let prevTopId = null;
+    if (sameContext) {
+      [...host.children].forEach((n) => {
+        if (n.classList.contains('fact-card') && n.dataset.id) {
+          if (!prevTopId) prevTopId = n.dataset.id;
+          existing.set(n.dataset.id, n);
+        } else if (n.classList.contains('load-more-wrap')) {
+          existingLoadMore = n;
+        } else {
+          n.remove();
+        }
+      });
+    } else {
+      clear(host);
+    }
+
+    // Viewport anchor for scrolled-down fact list (matches renderFeed's WKWebView-safe scroll anchoring)
+    const wasScrolledDown = sameContext && host.scrollTop > 4;
+    let anchorNode = null;
+    let anchorRectTopBefore = 0;
+    if (wasScrolledDown) {
+      const hostTop = host.getBoundingClientRect().top;
+      for (const node of existing.values()) {
+        const rTop = node.getBoundingClientRect().top;
+        if (rTop >= hostTop - 4) { anchorNode = node; anchorRectTopBefore = rTop; break; }
       }
-      if (f.evidence_ref || f.rival_refutation || f.reconsider_if) {
-        const rdet = el('div', 'fact-rigor-detail');
-        if (f.evidence_ref) rdet.appendChild(el('div', '', `REF: ${f.evidence_ref}`));
-        if (f.rival_refutation) rdet.appendChild(el('div', '', `RIVAL: ${f.rival_refutation}`));
-        if (f.reconsider_if) rdet.appendChild(el('div', '', `RECONSIDER IF: ${f.reconsider_if}`));
-        card.appendChild(rdet);
+      if (!anchorNode && existing.size) {
+        anchorNode = existing.values().next().value;
+        anchorRectTopBefore = anchorNode.getBoundingClientRect().top;
       }
-      if (f.notes) { const n = el('div', 'mono-dim', f.notes); n.style.marginTop = '6px'; card.appendChild(n); }
-      host.appendChild(card);
+    }
+
+    const desiredIds = new Set(state.facts.map((f) => f.id));
+    if (showPin) desiredIds.add(pin.id);
+    existing.forEach((n, id) => { if (!desiredIds.has(id)) n.remove(); });
+    if (anchorNode && !desiredIds.has(anchorNode.dataset.id)) anchorNode = null;
+
+    const prevTopNewIdx = prevTopId ? state.facts.findIndex((f) => f.id === prevTopId) : -1;
+    const newInserted = [];
+    let cursorIdx = 0;
+    if (showPin) {
+      let pinEl = existing.get(pin.id);
+      const pinSig = `pin:${pin.id}:${fnv1a(pin.title)}:${state.theme}`;
+      if (!pinEl || pinEl.dataset.sig !== pinSig) {
+        const fresh = makeFactHitCard(pin);
+        fresh.dataset.sig = pinSig;
+        if (pinEl && pinEl.parentNode === host) host.replaceChild(fresh, pinEl);
+        pinEl = fresh;
+      }
+      if (host.children[cursorIdx] !== pinEl) host.insertBefore(pinEl, host.children[cursorIdx] || null);
+      cursorIdx += 1;
+    }
+
+    state.facts.forEach((f, idx) => {
+      const sig = factItemSig(f);
+      let card = existing.get(f.id);
+      const isHeadArrival = sameContext && animateNew && existing.size > 0 && !card
+        && (prevTopNewIdx === -1 || idx < prevTopNewIdx);
+      if (!card || card.dataset.sig !== sig) {
+        const fresh = makeFactCard(f);
+        fresh.dataset.sig = sig;
+        if (card && card.parentNode === host) host.replaceChild(fresh, card);
+        card = fresh;
+        if (isHeadArrival && !reduceMotion.matches) {
+          card.classList.add('fact-card-enter');
+          newInserted.push(card);
+        }
+      }
+      if (host.children[cursorIdx] !== card) host.insertBefore(card, host.children[cursorIdx] || null);
+      cursorIdx += 1;
     });
+
     if (state.factsHasMore) {
-      const wrap = el('div', 'load-more-wrap');
-      const btn = el(
-        'button',
-        'load-more-btn',
-        state.factsLoadingMore ? 'LOADING MORE…' : `LOAD MORE FACTS · ${fmtNum(state.facts.length)} LOADED`
-      );
-      btn.type = 'button';
-      btn.disabled = state.factsLoadingMore;
-      btn.addEventListener('click', () => loadFacts({ append: true }).catch(reportFault('FACT LOAD FAILED')));
-      wrap.appendChild(btn);
-      host.appendChild(wrap);
+      const lblText = state.factsLoadingMore ? 'LOADING MORE…' : `LOAD MORE FACTS · ${fmtNum(state.facts.length)} LOADED`;
+      if (existingLoadMore) {
+        const btn = existingLoadMore.querySelector('.load-more-btn');
+        if (btn) {
+          if (btn.textContent !== lblText) btn.textContent = lblText;
+          btn.disabled = state.factsLoadingMore;
+        }
+        if (host.lastElementChild !== existingLoadMore) host.appendChild(existingLoadMore);
+      } else {
+        const wrap = el('div', 'load-more-wrap');
+        const btn = el('button', 'load-more-btn', lblText);
+        btn.type = 'button';
+        btn.disabled = state.factsLoadingMore;
+        btn.addEventListener('click', () => loadFacts({ append: true }).catch(reportFault('FACT LOAD FAILED')));
+        wrap.appendChild(btn);
+        host.appendChild(wrap);
+      }
+    } else if (existingLoadMore) {
+      existingLoadMore.remove();
+    }
+
+    if (anchorNode && wasScrolledDown && anchorNode.parentNode === host) {
+      const delta = anchorNode.getBoundingClientRect().top - anchorRectTopBefore;
+      if (Math.abs(delta) > 0.5) host.scrollTop += delta;
+    } else if (!sameContext) {
+      host.scrollTop = 0;
+    }
+
+    if (newInserted.length) {
+      setTimeout(() => newInserted.forEach((n) => n.classList.remove('fact-card-enter')), 360);
     }
   }
 
@@ -3357,87 +4021,102 @@
     user:      { label: 'USER PROFILE', desc: 'Tamper-evident chain over user profile & user facts (scope: user)' },
   };
 
-  function renderHeroSealFoot(hovered) {
-    const lEl = $('hero-seal-foot-l');
-    const rEl = $('db-meta');
-    const ov = state.overview;
-    if (!lEl || !rEl || !ov) return;
-    clear(lEl);
-    clear(rEl);
-    if (hovered) {
-      const key = (hovered.scope || '').toLowerCase();
-      const sysMeta = SYSTEM_SCOPES[key];
-      const sw = el('span', 'sf-sw');
-      sw.style.background = sysMeta ? 'var(--text-muted)' : colorFor(hovered.scope);
-      const label = sysMeta ? sysMeta.label : hovered.scope.toUpperCase();
-      lEl.append(
-        sw,
-        document.createTextNode(`${label} · #${hovered.head_seq} · `),
-        el('span', 'sf-hi', shortHash(hovered.head_hash))
-      );
-      if (state.verifyingChain) {
-        rEl.appendChild(el('span', 'sf-hi', 'CHECKING'));
-      } else if (state.verifyResult) {
-        const anomalyText = !state.verifyResult.ok ? (state.verifyResult.anomalies || []).join('\n').toLowerCase() : '';
-        const fault = Boolean(!state.verifyResult.ok && (!anomalyText || anomalyText.includes(key)));
-        rEl.appendChild(el('span', fault ? 'sf-fault' : 'sf-ok', fault ? 'ANOMALY' : 'INTACT'));
-      } else {
-        rEl.textContent = 'SEALED';
+  function parseFaultedScopes(vr) {
+    const out = new Set();
+    if (!vr || vr.ok) return out;
+    (vr.anomalies || []).forEach((entry) => {
+      if (!entry) return;
+      if (typeof entry === 'object' && entry.scope) {
+        out.add(String(entry.scope).toLowerCase());
+        return;
       }
-      return;
-    }
-    const sealed = ov.chain_scopes > 0;
-    lEl.append(
-      document.createTextNode(`${ov.chain_scopes} ${ov.chain_scopes === 1 ? 'SCOPE' : 'SCOPES'} · `),
-      el('span', 'sf-hi', sealed ? ov.latest_chain_head : '—')
-    );
-    rEl.textContent = `${ov.db_size_mb} MB`;
+      const s = String(entry).trim();
+      try {
+        const parsed = JSON.parse(s);
+        if (parsed && typeof parsed === 'object' && parsed.scope) {
+          out.add(String(parsed.scope).toLowerCase());
+          return;
+        }
+      } catch (_) { /* non-JSON anomaly line */ }
+      const m = s.match(/^(?:scope[:=\s]+)?([a-z0-9_-]+)\s*[:|]/i);
+      if (m) out.add(m[1].toLowerCase());
+    });
+    return out;
   }
 
-  function renderHeroSealMatrix() {
-    const host = $('hero-seal-matrix');
-    if (!host) return;
-    clear(host);
-    const heads = (state.ops && state.ops.integrity_heads) || [];
-    if (!heads.length) {
-      host.appendChild(el('div', 'seal-matrix-empty'));
-      renderHeroSealFoot(null);
-      return;
-    }
-    // Order: agent lineages first (descending seq), then system stores on the right
-    const agents = [];
-    const sys = [];
-    heads.forEach((h) => {
-      if (SYSTEM_SCOPES[(h.scope || '').toLowerCase()]) sys.push(h);
-      else agents.push(h);
-    });
-    const ordered = [...agents, ...sys];
-    host.classList.toggle('dense', ordered.length > 32);
+  let lastHeroChainSig = '';
+  let lastHeroBadgeSig = '';
+  function renderHeroChainHealth() {
+    const ov = state.overview;
+    const track = $('hero-chain-track');
+    const okEl = $('hero-chain-ok');
+    const faultEl = $('hero-chain-fault');
+    const lEl = $('hero-seal-foot-l');
+    const rEl = $('db-meta');
+    if (!ov || !track || !okEl || !faultEl || !lEl || !rEl) return;
 
-    const maxLog = Math.max(1, ...ordered.map((h) => Math.log10(Math.max(10, Number(h.head_seq || 1)))));
-    const anomalyText = (state.verifyResult && !state.verifyResult.ok)
-      ? (state.verifyResult.anomalies || []).join('\n').toLowerCase()
-      : '';
+    const total = Number(ov.chain_scopes || 0);
+    const sealed = total > 0;
+    const head = sealed ? (ov.latest_chain_head || '—') : '—';
+    const verifying = Boolean(state.verifyingChain);
+    const vr = state.verifyResult;
+    const faultedScopes = parseFaultedScopes(vr);
+    const faultScopeCount = vr && !vr.ok
+      ? Math.max(1, Math.min(total, faultedScopes.size || Number(vr.anomaly_count || 1)))
+      : 0;
+    const vrKey = vr ? `${vr.ok ? 'ok' : 'fault'}:${vr.scopes_verified}:${vr.anomaly_count}:${faultScopeCount}` : 'none';
+    const sig = `${total}|${head}|${ov.db_size_mb}|${verifying ? 1 : 0}|${vrKey}`;
+    if (sig === lastHeroChainSig) return;
+    lastHeroChainSig = sig;
 
-    ordered.forEach((h) => {
-      const key = (h.scope || '').toLowerCase();
-      const isSys = Boolean(SYSTEM_SCOPES[key]);
-      const cell = el('div', 'seal-cell');
-      const ratio = Math.log10(Math.max(10, Number(h.head_seq || 1))) / maxLog;
-      const pct = Math.round(38 + ratio * 62);
-      cell.style.height = `${pct}%`;
-      cell.style.setProperty('--cell-bg', isSys ? (state.theme === 'light' ? '#7a869a' : '#526580') : colorFor(h.scope));
-      if (state.verifyingChain) {
-        cell.classList.add('busy');
-      } else if (state.verifyResult) {
-        const fault = Boolean(!state.verifyResult.ok && (!anomalyText || anomalyText.includes(key)));
-        cell.classList.add(fault ? 'fault' : 'ok');
+    track.classList.toggle('busy', sealed && verifying);
+    track.classList.toggle('sealed', sealed && !vr && !verifying);
+
+    // Keep existing ok/fault geometry steady while verifying (never collapse 100% -> 0% -> 100% on live ticks!)
+    if (!sealed) {
+      okEl.style.width = '0%';
+      faultEl.style.width = '0%';
+      faultEl.classList.remove('has-fault');
+    } else if (vr) {
+      if (vr.ok) {
+        okEl.style.width = '100%';
+        faultEl.style.width = '0%';
+        faultEl.classList.remove('has-fault');
+      } else {
+        const faultPct = Math.min(100, (faultScopeCount / Math.max(1, total)) * 100);
+        okEl.style.width = `${Math.max(0, 100 - faultPct).toFixed(2)}%`;
+        faultEl.style.width = `${faultPct.toFixed(2)}%`;
+        faultEl.classList.add('has-fault');
       }
-      cell.addEventListener('mouseenter', () => renderHeroSealFoot(h));
-      cell.addEventListener('mouseleave', () => renderHeroSealFoot(null));
-      host.appendChild(cell);
-    });
-    renderHeroSealFoot(null);
+    } else if (!verifying) {
+      okEl.style.width = '100%';
+      faultEl.style.width = '0%';
+      faultEl.classList.remove('has-fault');
+    }
+
+    clear(lEl);
+    if (!sealed) {
+      lEl.append(document.createTextNode('0 SCOPES · '), el('span', 'sf-hi', '—'));
+    } else if (verifying && !vr) {
+      lEl.append(document.createTextNode(`${fmtNum(total)} ${total === 1 ? 'SCOPE' : 'SCOPES'} · `), el('span', 'sf-hi', head));
+    } else if (vr && vr.ok) {
+      const verified = Number(vr.scopes_verified || total);
+      lEl.append(
+        el('span', 'sf-ok', `${fmtNum(verified)} / ${fmtNum(total)} INTACT`),
+        document.createTextNode(' · '),
+        el('span', 'sf-hi', head)
+      );
+    } else if (vr && !vr.ok) {
+      const k = Number(vr.anomaly_count || 1);
+      lEl.append(
+        el('span', 'sf-fault', `${fmtNum(k)} ${k === 1 ? 'ANOMALY' : 'ANOMALIES'}`),
+        document.createTextNode(' · '),
+        el('span', 'sf-hi', head)
+      );
+    } else {
+      lEl.append(document.createTextNode(`${fmtNum(total)} ${total === 1 ? 'SCOPE' : 'SCOPES'} · `), el('span', 'sf-hi', head));
+    }
+    rEl.textContent = `${ov.db_size_mb} MB`;
   }
 
   function syncHeroChainBadge() {
@@ -3448,50 +4127,62 @@
     if (!ov || !badge || !txt) return;
     const sealed = ov.chain_scopes > 0;
     const algo = formatAlgoName(ov.latest_chain_algo || 'sha256');
-    badge.classList.remove('ok', 'busy', 'fault', 'muted');
-    if (card) card.classList.remove('fault');
+
+    let nextTone = 'muted';
+    let nextText = `SEALED · ${algo}`;
+    let nextTitle = 'Stored seal head — automatic integrity check queued · Click to open 05 OPS & MCP';
+    let cardFault = false;
 
     if (!sealed) {
-      txt.textContent = 'UNSEALED';
-      badge.classList.add('muted');
-      if (card) card.title = 'No cryptographic seal heads recorded yet · Click to open 05 OPS & MCP';
-      renderHeroSealMatrix();
-      return;
-    }
-    if (state.verifyingChain) {
-      txt.textContent = 'VERIFYING…';
-      badge.classList.add('busy');
-      if (card) card.title = 'Verifying cryptographic seal chain…';
-      renderHeroSealMatrix();
-      return;
-    }
-    if (state.verifyResult) {
+      nextTone = 'muted';
+      nextText = 'UNSEALED';
+      nextTitle = 'No cryptographic seal heads recorded yet · Click to open 05 OPS & MCP';
+    } else if (state.verifyingChain) {
+      nextTone = 'busy';
+      nextText = 'VERIFYING…';
+      nextTitle = 'Verifying cryptographic seal chain…';
+    } else if (state.verifyResult) {
       if (state.verifyResult.ok) {
-        txt.textContent = `VERIFIED · ${algo}`;
-        badge.classList.add('ok');
-        if (card) card.title = `Verified intact across ${state.verifyResult.scopes_verified} scopes (${fmtStamp(state.verifyResult.checked_at, 'full')}) · Click to open 05 OPS & MCP`;
+        nextTone = 'ok';
+        nextText = `VERIFIED · ${algo}`;
+        nextTitle = `Verified intact across ${state.verifyResult.scopes_verified} scopes (${fmtStamp(state.verifyResult.checked_at, 'full')}) · Click to open 05 OPS & MCP`;
       } else {
-        txt.textContent = `TAMPER ALERT · ${state.verifyResult.anomaly_count}`;
-        badge.classList.add('fault');
-        if (card) {
-          card.classList.add('fault');
-          card.title = 'Cryptographic integrity anomaly detected! Click to inspect in 05 OPS & MCP.';
-        }
+        nextTone = 'fault';
+        nextText = `TAMPER ALERT · ${state.verifyResult.anomaly_count}`;
+        nextTitle = 'Cryptographic integrity anomaly detected! Click to inspect in 05 OPS & MCP.';
+        cardFault = true;
       }
-      renderHeroSealMatrix();
-      return;
     }
-    txt.textContent = `SEALED · ${algo}`;
-    badge.classList.add('muted');
-    if (card) card.title = 'Stored seal head — automatic integrity check queued · Click to open 05 OPS & MCP';
-    renderHeroSealMatrix();
+
+    const badgeSig = `${nextTone}|${nextText}|${nextTitle}|${cardFault ? 1 : 0}`;
+    if (badgeSig !== lastHeroBadgeSig) {
+      lastHeroBadgeSig = badgeSig;
+      badge.classList.toggle('ok', nextTone === 'ok');
+      badge.classList.toggle('busy', nextTone === 'busy');
+      badge.classList.toggle('fault', nextTone === 'fault');
+      badge.classList.toggle('muted', nextTone === 'muted');
+      txt.textContent = nextText;
+      if (card) {
+        card.classList.toggle('fault', cardFault);
+        card.title = nextTitle;
+      }
+    }
+    renderHeroChainHealth();
   }
 
   let lastAutoVerifyKey = '';
+  let silentVerifyInFlight = false;
   function maybeAutoVerifyChain() {
     const ov = state.overview;
-    if (!ov || ov.chain_scopes <= 0 || state.verifyingChain) return;
-    const key = `${ov.chain_scopes}:${ov.latest_chain_head || ''}`;
+    if (!ov || ov.chain_scopes <= 0 || state.verifyingChain || silentVerifyInFlight) return;
+    // Key off non-raw_index scope heads so raw_index turns don't trigger pointless skipRaw re-verifies,
+    // while every agent/system write triggers an automatic silent integrity re-check!
+    const nonRawHeads = ((state.ops && state.ops.integrity_heads) || [])
+      .filter((h) => String(h.scope || '').toLowerCase() !== 'raw_index')
+      .map((h) => `${h.scope}:${h.head_seq}:${h.head_hash}`)
+      .sort()
+      .join('|');
+    const key = nonRawHeads || `${ov.chain_scopes}:${ov.latest_chain_head || ''}`;
     if (key === lastAutoVerifyKey && state.verifyResult) return;
     lastAutoVerifyKey = key;
     runChainVerify({ skipRaw: true, silent: true });
@@ -3519,33 +4210,125 @@
     return low.toUpperCase();
   }
 
-  function renderOps() {
+  let lastOpsLedgerStruct = '';
+  let lastOpsDbDisp = '';
+  function updateSealRowInPlace(row, h, isSys, algos, faultedScopes) {
+    const key = (h.scope || '').toLowerCase();
+    const hasFault = Boolean(faultedScopes && faultedScopes.has(key));
+    const skippedRaw = Boolean(state.verifyResult && state.verifyResult.skip_raw && key === 'raw_index');
+    row.classList.toggle('is-fault', hasFault);
+
+    const seqEl = row.querySelector('.seal-seq');
+    const nextSeq = `#${h.head_seq}`;
+    if (seqEl && seqEl.textContent !== nextSeq) seqEl.textContent = nextSeq;
+
+    const dot = row.querySelector('.seal-state-dot');
+    if (dot) {
+      const nextDot = state.verifyingChain
+        ? 'busy'
+        : state.verifyResult
+          ? (hasFault || (!state.verifyResult.ok && (!faultedScopes || !faultedScopes.size))
+            ? 'fault'
+            : skippedRaw ? '' : 'ok')
+          : '';
+      dot.classList.toggle('busy', nextDot === 'busy');
+      dot.classList.toggle('fault', nextDot === 'fault');
+      dot.classList.toggle('ok', nextDot === 'ok');
+      dot.title = nextDot === 'busy'
+        ? 'Verifying…'
+        : nextDot === 'fault'
+          ? 'Integrity anomaly flagged'
+          : nextDot === 'ok'
+            ? 'Verified intact'
+            : skippedRaw
+              ? 'Skipped in fast check (run full verify in CLI to audit raw_index)'
+              : 'Pending verification';
+    }
+
+    const hashBtn = row.querySelector('.seal-hash-btn');
+    if (hashBtn) {
+      hashBtn.dataset.fullHash = h.head_hash;
+      hashBtn.title = `${h.head_hash}\nClick to copy full ${formatAlgoName(h.algo)} hash`;
+      if (!hashBtn.classList.contains('copied')) {
+        const sh = shortHash(h.head_hash);
+        if (hashBtn.textContent !== sh) hashBtn.textContent = sh;
+      }
+    }
+
+    const algoDiv = row.querySelector('.seal-algo-div');
+    if (algoDiv) {
+      const nextAlgo = formatAlgoName(h.algo);
+      if (algoDiv.textContent !== nextAlgo) algoDiv.textContent = nextAlgo;
+    }
+
+    const queueCell = row.querySelector('.seal-queue-cell');
+    if (queueCell && !isSys) {
+      const ps = Number(h.pending_sessions || 0);
+      const ue = Number(h.unconsolidated_episodes || 0);
+      const qSig = `${ps}:${ue}`;
+      if (queueCell.dataset.qSig !== qSig) {
+        queueCell.dataset.qSig = qSig;
+        clear(queueCell);
+        if (ps > 0) {
+          const chip = el('span', 'seal-q-chip');
+          chip.title = `${ps} settled session${ps === 1 ? '' : 's'} awaiting review`;
+          chip.append(document.createTextNode(`${ps} `), el('span', 'q-u', 'SESS'));
+          queueCell.appendChild(chip);
+        }
+        if (ue > 0) {
+          const chip = el('span', 'seal-q-chip ep');
+          chip.title = `${ue} unconsolidated episode${ue === 1 ? '' : 's'}`;
+          chip.append(document.createTextNode(`${ue} `), el('span', 'q-u', 'EP'));
+          queueCell.appendChild(chip);
+        }
+        if (ps === 0 && ue === 0) {
+          const idle = el('span', 'seal-q-idle', '—');
+          idle.title = 'No pending reflection or consolidation backlog';
+          queueCell.appendChild(idle);
+        }
+      }
+    }
+
+    const timeEl = row.querySelector('.seal-time');
+    if (timeEl && timeEl.dataset.ts !== String(h.updated_at || '')) {
+      timeEl.dataset.ts = String(h.updated_at || '');
+      timeEl.textContent = fmtStamp(h.updated_at, 'short');
+      timeEl.title = fmtStamp(h.updated_at, 'full');
+    }
+  }
+
+  function renderOps({ live = false, force = false } = {}) {
     const ops = state.ops;
     if (!ops) return;
     const heads = ops.integrity_heads || [];
     const algos = [...new Set(heads.map((h) => formatAlgoName(h.algo)))];
     const primaryAlgo = algos.length === 1 ? algos[0] : algos.length > 1 ? 'MIXED ALGO' : 'SHA-256';
     const metaEl = $('ops-chain-meta');
-    if (metaEl) metaEl.textContent = `SCHEMA v${ops.schema_version} · ${primaryAlgo}`;
+    const nextMeta = `SCHEMA v${ops.schema_version} · ${primaryAlgo}`;
+    if (metaEl && metaEl.textContent !== nextMeta) metaEl.textContent = nextMeta;
 
     // Inline Chain Integrity Status Strip
     const strip = $('chain-status-strip');
     const stripTxt = $('chain-status-text');
     const inspectBtn = $('btn-chain-inspect');
     if (strip && stripTxt) {
-      strip.classList.remove('ok', 'fault', 'busy');
+      const nextTone = state.verifyingChain
+        ? 'busy'
+        : state.verifyResult
+          ? (state.verifyResult.ok ? 'ok' : 'fault')
+          : '';
+      strip.classList.toggle('ok', nextTone === 'ok');
+      strip.classList.toggle('fault', nextTone === 'fault');
+      strip.classList.toggle('busy', nextTone === 'busy');
       if (state.verifyingChain) {
-        strip.classList.add('busy');
         stripTxt.textContent = `Verifying ${heads.length} cryptographic seal scope${heads.length === 1 ? '' : 's'}…`;
         if (inspectBtn) inspectBtn.classList.add('hidden');
       } else if (state.verifyResult) {
         if (state.verifyResult.ok) {
-          strip.classList.add('ok');
           const checkedStr = state.verifyResult.checked_at ? ` · ${fmtStamp(state.verifyResult.checked_at, 'short')}` : '';
           stripTxt.textContent = `CHAIN VERIFIED · ${state.verifyResult.scopes_verified} SCOPES INTACT · 0 ANOMALIES${checkedStr}`;
           if (inspectBtn) inspectBtn.classList.add('hidden');
         } else {
-          strip.classList.add('fault');
           stripTxt.textContent = `TAMPER ALERT · ${state.verifyResult.anomaly_count} ANOMAL${state.verifyResult.anomaly_count === 1 ? 'Y' : 'IES'} DETECTED`;
           if (inspectBtn) inspectBtn.classList.remove('hidden');
         }
@@ -3555,11 +4338,14 @@
       }
     }
 
-    // Hairline Tabular Ledger split into Agent Lineages vs System Stores (aligned column grid)
+    // Hairline Tabular Ledger split into Agent Lineages vs System Stores (in-place keyed reconciliation, survives rank swaps!)
     const tbl = $('integrity-table');
-    clear(tbl);
     if (!heads.length) {
-      tbl.appendChild(el('div', 'empty-state', 'No seal heads yet. The chain starts with the first sealed write.'));
+      if (lastOpsLedgerStruct !== 'empty' || force) {
+        lastOpsLedgerStruct = 'empty';
+        clear(tbl);
+        tbl.appendChild(el('div', 'empty-state', 'No seal heads yet. The chain starts with the first sealed write.'));
+      }
     } else {
       const agentHeads = [];
       const sysHeads = [];
@@ -3569,116 +4355,111 @@
         else agentHeads.push(h);
       });
 
-      const anomalyText = (state.verifyResult && !state.verifyResult.ok)
-        ? (state.verifyResult.anomalies || []).join('\n').toLowerCase()
-        : '';
+      const faultedScopes = parseFaultedScopes(state.verifyResult);
+      // Key by SORTED scope set + avatar sigs so head_seq rank swaps reorder rows in place without nuking COPIED ✓!
+      const structKey = `${agentHeads.map((h) => `${h.scope}:${avatarSigFor(h.scope)}`).sort().join(',')}|${sysHeads.map((h) => `${h.scope}:${avatarSigFor(h.scope)}`).sort().join(',')}|${algos.length > 1 ? 'm' : 's'}|${state.theme}`;
 
-      const appendRow = (h, isSys) => {
-        const key = (h.scope || '').toLowerCase();
-        const sysMeta = SYSTEM_SCOPES[key];
-        const hasFault = Boolean(anomalyText && anomalyText.includes(key));
-        const row = el('div', `seal-row${isSys ? ' is-sys' : ''}${hasFault ? ' is-fault' : ''}`);
-
-        const scCell = el('span', 'seal-scope-cell');
-        if (isSys) {
-          scCell.appendChild(makeAgentAvatar(h.scope, { size: 18 }));
-          const nameEl = el('span', 'seal-scope-name', sysMeta.label);
-          nameEl.style.color = 'var(--text)';
-          nameEl.title = sysMeta.desc;
-          scCell.appendChild(nameEl);
-        } else {
-          scCell.appendChild(makeAgentAvatar(h.scope, { size: 18 }));
-          const nameEl = el('span', 'seal-scope-name', h.scope.toUpperCase());
-          nameEl.style.color = colorFor(h.scope);
-          scCell.appendChild(nameEl);
-        }
-
-        const seqEl = el('span', 'seal-seq col-r', `#${h.head_seq}`);
-
-        const hashCell = el('span', 'seal-hash-cell');
-        const dot = el('span', 'seal-state-dot');
-        if (state.verifyingChain) {
-          dot.classList.add('busy');
-          dot.title = 'Verifying…';
-        } else if (state.verifyResult) {
-          if (hasFault || (!state.verifyResult.ok && !anomalyText)) {
-            dot.classList.add('fault');
-            dot.title = 'Integrity anomaly flagged';
-          } else {
-            dot.classList.add('ok');
-            dot.title = 'Verified intact';
+      if (!force && structKey === lastOpsLedgerStruct && tbl.querySelector('.seal-row')) {
+        const byScope = new Map();
+        tbl.querySelectorAll('.seal-row[data-scope]').forEach((n) => byScope.set(n.dataset.scope, n));
+        const sysHdr = tbl.querySelector('.ledger-cols[data-sec="sys"]');
+        agentHeads.forEach((h) => {
+          const row = byScope.get(h.scope);
+          if (row) {
+            updateSealRowInPlace(row, h, false, algos, faultedScopes);
+            if (sysHdr) tbl.insertBefore(row, sysHdr);
+            else tbl.appendChild(row);
           }
-        } else {
-          dot.title = 'Pending verification';
-        }
-        const hashBtn = el('button', 'seal-hash-btn', shortHash(h.head_hash));
-        hashBtn.type = 'button';
-        hashBtn.title = `${h.head_hash}\nClick to copy full ${formatAlgoName(h.algo)} hash`;
-        hashBtn.addEventListener('click', () => {
-          copyText(h.head_hash, `${h.scope.toUpperCase()} SEAL HASH`);
-          hashBtn.textContent = 'COPIED ✓';
-          hashBtn.classList.add('copied');
-          setTimeout(() => {
-            hashBtn.textContent = shortHash(h.head_hash);
-            hashBtn.classList.remove('copied');
-          }, 1100);
         });
-        hashCell.append(dot, hashBtn);
-        if (algos.length > 1) {
-          hashCell.appendChild(el('span', 'seal-algo-div', formatAlgoName(h.algo)));
+        sysHeads.forEach((h) => {
+          const row = byScope.get(h.scope);
+          if (row) {
+            updateSealRowInPlace(row, h, true, algos, faultedScopes);
+            tbl.appendChild(row);
+          }
+        });
+      } else {
+        lastOpsLedgerStruct = structKey;
+        const keepScroll = tbl.scrollTop;
+        clear(tbl);
+
+        const appendRow = (h, isSys) => {
+          const key = (h.scope || '').toLowerCase();
+          const sysMeta = SYSTEM_SCOPES[key];
+          const row = el('div', `seal-row${isSys ? ' is-sys' : ''}`);
+          row.dataset.scope = h.scope;
+
+          const scCell = el('span', 'seal-scope-cell');
+          if (isSys) {
+            scCell.appendChild(makeAgentAvatar(h.scope, { size: 18 }));
+            const nameEl = el('span', 'seal-scope-name', sysMeta.label);
+            nameEl.style.color = 'var(--text)';
+            nameEl.title = sysMeta.desc;
+            scCell.appendChild(nameEl);
+          } else {
+            scCell.appendChild(makeAgentAvatar(h.scope, { size: 18 }));
+            const nameEl = el('span', 'seal-scope-name', h.scope.toUpperCase());
+            nameEl.style.color = colorFor(h.scope);
+            scCell.appendChild(nameEl);
+          }
+
+          const seqEl = el('span', 'seal-seq col-r', `#${h.head_seq}`);
+
+          const hashCell = el('span', 'seal-hash-cell');
+          const dot = el('span', 'seal-state-dot');
+          const hashBtn = el('button', 'seal-hash-btn', shortHash(h.head_hash));
+          hashBtn.type = 'button';
+          hashBtn.dataset.fullHash = h.head_hash;
+          hashBtn.addEventListener('click', () => {
+            const full = hashBtn.dataset.fullHash || h.head_hash;
+            copyText(full, `${h.scope.toUpperCase()} SEAL HASH`);
+            hashBtn.textContent = 'COPIED ✓';
+            hashBtn.classList.add('copied');
+            clearTimeout(hashBtn._copyTimer);
+            hashBtn._copyTimer = setTimeout(() => {
+              hashBtn.textContent = shortHash(hashBtn.dataset.fullHash || full);
+              hashBtn.classList.remove('copied');
+            }, 1100);
+          });
+          hashCell.append(dot, hashBtn);
+          if (algos.length > 1) {
+            hashCell.appendChild(el('span', 'seal-algo-div', formatAlgoName(h.algo)));
+          }
+
+          const queueCell = el('span', 'seal-queue-cell');
+          const timeEl = stampEl(h.updated_at, 'short', 'seal-time col-r');
+          row.append(scCell, seqEl, hashCell, queueCell, timeEl);
+          updateSealRowInPlace(row, h, isSys, algos, faultedScopes);
+          tbl.appendChild(row);
+        };
+
+        if (agentHeads.length) {
+          const hdr = el('div', 'ledger-cols sticky-top');
+          hdr.dataset.sec = 'agents';
+          hdr.append(
+            el('span', 'ledger-sec-lbl', `AGENT LINEAGES · ${agentHeads.length}`),
+            el('span', 'col-r', 'SEQ'),
+            el('span', null, 'HEAD HASH'),
+            el('span', null, 'PENDING QUEUE'),
+            el('span', 'col-r', 'LAST SEALED')
+          );
+          tbl.appendChild(hdr);
+          agentHeads.forEach((h) => appendRow(h, false));
         }
-
-        const queueCell = el('span', 'seal-queue-cell');
-        if (!isSys) {
-          const ps = Number(h.pending_sessions || 0);
-          const ue = Number(h.unconsolidated_episodes || 0);
-          if (ps > 0) {
-            const chip = el('span', 'seal-q-chip');
-            chip.title = `${ps} settled session${ps === 1 ? '' : 's'} awaiting review`;
-            chip.append(document.createTextNode(`${ps} `), el('span', 'q-u', 'SESS'));
-            queueCell.appendChild(chip);
-          }
-          if (ue > 0) {
-            const chip = el('span', 'seal-q-chip ep');
-            chip.title = `${ue} unconsolidated episode${ue === 1 ? '' : 's'}`;
-            chip.append(document.createTextNode(`${ue} `), el('span', 'q-u', 'EP'));
-            queueCell.appendChild(chip);
-          }
-          if (ps === 0 && ue === 0) {
-            const idle = el('span', 'seal-q-idle', '—');
-            idle.title = 'No pending reflection or consolidation backlog';
-            queueCell.appendChild(idle);
-          }
+        if (sysHeads.length) {
+          const hdr = el('div', `ledger-cols${agentHeads.length ? '' : ' sticky-top'}`);
+          hdr.dataset.sec = 'sys';
+          hdr.append(
+            el('span', 'ledger-sec-lbl', 'SYSTEM STORES'),
+            el('span', 'col-r', 'SEQ'),
+            el('span', null, 'HEAD HASH'),
+            el('span', null, ''),
+            el('span', 'col-r', 'LAST SEALED')
+          );
+          tbl.appendChild(hdr);
+          sysHeads.forEach((h) => appendRow(h, true));
         }
-
-        const timeEl = stampEl(h.updated_at, 'short', 'seal-time col-r');
-        row.append(scCell, seqEl, hashCell, queueCell, timeEl);
-        tbl.appendChild(row);
-      };
-
-      if (agentHeads.length) {
-        const hdr = el('div', 'ledger-cols sticky-top');
-        hdr.append(
-          el('span', 'ledger-sec-lbl', `AGENT LINEAGES · ${agentHeads.length}`),
-          el('span', 'col-r', 'SEQ'),
-          el('span', null, 'HEAD HASH'),
-          el('span', null, 'PENDING QUEUE'),
-          el('span', 'col-r', 'LAST SEALED')
-        );
-        tbl.appendChild(hdr);
-        agentHeads.forEach((h) => appendRow(h, false));
-      }
-      if (sysHeads.length) {
-        const hdr = el('div', `ledger-cols${agentHeads.length ? '' : ' sticky-top'}`);
-        hdr.append(
-          el('span', 'ledger-sec-lbl', 'SYSTEM STORES'),
-          el('span', 'col-r', 'SEQ'),
-          el('span', null, 'HEAD HASH'),
-          el('span', null, ''),
-          el('span', 'col-r', 'LAST SEALED')
-        );
-        tbl.appendChild(hdr);
-        sysHeads.forEach((h) => appendRow(h, true));
+        tbl.scrollTop = keepScroll;
       }
     }
 
@@ -3696,24 +4477,29 @@
       const ps = Number(ops.pending_sessions_hint || 0);
       const ue = Number(ops.unconsolidated_episodes_hint || 0);
       backlogEl.classList.toggle('has-pending', ps > 0 || ue > 0);
-      backlogEl.textContent = (ps > 0 || ue > 0)
+      const nextBacklog = (ps > 0 || ue > 0)
         ? `${fmtNum(ps)} settled · ${fmtNum(ue)} unconsolidated`
         : 'All queues clear';
+      if (backlogEl.textContent !== nextBacklog) backlogEl.textContent = nextBacklog;
     }
 
     const rawDb = state.overview ? state.overview.db_path : '';
     const dbDisp = formatConfigPathDisplay(rawDb, ops.db_path_display || '');
     const dbK = $('ops-db-k');
-    if (dbK) dbK.textContent = state.overview ? `DATABASE PATH · ${state.overview.db_size_mb} MB` : 'DATABASE PATH';
+    const nextDbK = state.overview ? `DATABASE PATH · ${state.overview.db_size_mb} MB` : 'DATABASE PATH';
+    if (dbK && dbK.textContent !== nextDbK) dbK.textContent = nextDbK;
     const dbLbl = $('ops-db-label');
-    if (dbLbl) renderBreakablePath(dbLbl, dbDisp);
+    if (dbLbl && (dbDisp !== lastOpsDbDisp || force)) {
+      lastOpsDbDisp = dbDisp;
+      renderBreakablePath(dbLbl, dbDisp);
+    }
     const dbBtn = $('btn-ops-db-path');
     if (dbBtn) {
       dbBtn.disabled = !rawDb;
       dbBtn.title = rawDb ? `${rawDb}\nClick to copy full database path` : '';
     }
 
-    renderHarnessWizard();
+    renderHarnessWizard({ force });
   }
 
   // ---- PRETTY STRUCTURED DIAGNOSTIC REPORT MODAL (DOCTOR / SLEEP / FORENSIC DIFF) ----
@@ -3916,18 +4702,22 @@
   }
 
   async function runChainVerify({ skipRaw = true, silent = false } = {}) {
-    if (state.verifyingChain) return;
-    state.verifyingChain = true;
+    if (state.verifyingChain || silentVerifyInFlight) return;
+    // On silent background re-verifies when we already have a verified state, keep badge/bar/dots completely steady
+    // (no 100% -> 0% -> 100% bar bounce or VERIFYING… flash on every sealed write!).
+    const quietReverify = Boolean(silent && state.verifyResult);
     const btn = $('btn-verify-chain');
-    if (btn) { btn.disabled = true; btn.textContent = 'VERIFYING…'; }
-    syncHeroChainBadge();
-    if (state.view === 'ops') renderOps();
+    if (quietReverify) {
+      silentVerifyInFlight = true;
+    } else {
+      state.verifyingChain = true;
+      if (btn) { btn.disabled = true; btn.textContent = 'VERIFYING…'; }
+      syncHeroChainBadge();
+      if (state.view === 'ops') renderOps({ live: true });
+    }
     try {
       const res = await invoke('run_chain_verify', { skipRaw });
       state.verifyResult = res;
-      syncHeroChainBadge();
-      syncSystemBadge();
-      if (state.view === 'ops') renderOps();
       if (!res.ok) {
         if (!silent) openTamperDiffModal(res);
         showToast(`INTEGRITY ANOMALY: ${res.anomaly_count} issue(s) detected!`, true);
@@ -3937,10 +4727,12 @@
     } catch (err) {
       if (!silent) reportFault('CHAIN VERIFY FAILED')(err);
     } finally {
+      silentVerifyInFlight = false;
       state.verifyingChain = false;
-      if (btn) { btn.disabled = false; btn.textContent = 'RE-VERIFY'; }
+      if (!quietReverify && btn) { btn.disabled = false; btn.textContent = 'RE-VERIFY'; }
       syncHeroChainBadge();
-      if (state.view === 'ops') renderOps();
+      syncSystemBadge();
+      if (state.view === 'ops') renderOps({ live: true });
     }
   }
 
@@ -5670,11 +6462,21 @@
     setTimeout(() => node.classList.remove('flash'), 1800);
   }
 
+  function computeDreamRigorSig() {
+    return JSON.stringify({
+      r: state.rigorSnap || null,
+      sha: state.configOriginal && state.configOriginal.config_sha256,
+      ps: state.ops && state.ops.pending_sessions_hint,
+      ue: state.ops && state.ops.unconsolidated_episodes_hint,
+    });
+  }
+
   function renderDreaming() {
     closeActiveDropdown();
     const d = state.configDraft;
     if (!d) return;
     const rig = state.rigorSnap;
+    state._lastDreamRigorSig = computeDreamRigorSig();
 
     syncDreamHeader();
     syncSettingsNavBadges();
@@ -5987,15 +6789,28 @@
     renderSettingsDiff();
   }
 
-  function renderHarnessWizard() {
+  let lastHarnessWizardSig = '';
+  let lastHarnessPreviewSig = '';
+  function renderHarnessWizard({ force = false } = {}) {
     if (!state.ops) return;
     const hgrid = $('harness-grid');
-    const hadFocus = hgrid.contains(document.activeElement);
-    clear(hgrid);
     if (!state.selectedHarnessSlug) {
       const firstDet = state.ops.harnesses.find((h) => h.detected) || state.ops.harnesses[0];
       if (firstDet) state.selectedHarnessSlug = firstDet.slug;
     }
+    const gridSig = `${state.selectedHarnessSlug || ''}|${state.theme}|${state.ops.harnesses.map((h) => `${h.slug}:${h.name}:${h.detected ? 1 : 0}:${h.mcp_wired ? 1 : 0}:${h.config_path}:${h.kind || ''}`).join('|')}`;
+    const previewSig = `${gridSig}|${state.wizardAgent || ''}|${state.wizardBudget || 0}|${state.overview ? state.overview.db_path : ''}|${state.configOriginal ? state.configOriginal.config_sha256 : ''}`;
+    if (!force && gridSig === lastHarnessWizardSig && hgrid.childElementCount > 0) {
+      if (previewSig !== lastHarnessPreviewSig) {
+        lastHarnessPreviewSig = previewSig;
+        updateWizardPreview();
+      }
+      return;
+    }
+    lastHarnessWizardSig = gridSig;
+    lastHarnessPreviewSig = previewSig;
+    const hadFocus = hgrid.contains(document.activeElement);
+    clear(hgrid);
     state.ops.harnesses.forEach((h) => {
       const card = el('div', 'harness-card' + (h.detected ? ' detected' : '') + (state.selectedHarnessSlug === h.slug ? ' active' : ''));
       const top = el('div', 'hero-card-row');
@@ -6014,7 +6829,7 @@
       actionable(card, () => {
         state.selectedHarnessSlug = h.slug;
         syncWizardBudgetFromContext();
-        renderHarnessWizard();
+        renderHarnessWizard({ force: true });
       }, `Generate config for ${h.name}`);
       hgrid.appendChild(card);
       if (hadFocus && state.selectedHarnessSlug === h.slug) card.focus();
@@ -7103,6 +7918,8 @@
             ? ''
             : [speedTxt, etaTxt].filter(Boolean).join(' · ') || 'CONNECTING…';
           const box = el('div', 'embed-dl-progress');
+          box.dataset.dlPreset = m.preset;
+          box.dataset.dlDiskMb = String(m.approx_disk_mb || 0);
           const top = el('div', 'embed-dl-top');
           top.append(el('span', 'embed-dl-pct', leftTxt), el('span', 'embed-dl-meta', rightTxt));
           const track = el('div', 'embed-dl-track');
@@ -8470,6 +9287,43 @@
     });
   }
 
+  function patchEmbedDownloadProgress(payload) {
+    const host = $('settings-main');
+    if (!host || !payload || !payload.preset) return false;
+    const boxes = host.querySelectorAll('.embed-dl-progress');
+    let box = null;
+    for (let i = 0; i < boxes.length; i += 1) {
+      if (boxes[i].dataset.dlPreset === payload.preset) { box = boxes[i]; break; }
+    }
+    if (!box) return false;
+    const pct = Math.max(0, Math.min(100, Number(payload.percent || 0)));
+    const dlMb = Number(payload.downloaded_bytes || 0) / (1024 * 1024);
+    const totMb = payload.total_bytes ? (Number(payload.total_bytes) / (1024 * 1024)) : Number(box.dataset.dlDiskMb || 0);
+    const bps = Number(payload.speed_bps || 0);
+    const speedTxt = bps >= 1024 * 1024
+      ? `${(bps / (1024 * 1024)).toFixed(1)} MB/s`
+      : bps >= 1024
+        ? `${Math.round(bps / 1024)} KB/s`
+        : '';
+    const etaTxt = payload.eta_secs !== null && payload.eta_secs !== undefined
+      ? `ETA ${fmtDurShort(payload.eta_secs)}`
+      : '';
+    const leftTxt = payload.phase === 'verifying'
+      ? 'VERIFYING SHA-256…'
+      : `${pct.toFixed(0)}% · ${Math.round(dlMb)} / ${Math.round(totMb)} MB`;
+    const rightTxt = payload.phase === 'verifying'
+      ? ''
+      : [speedTxt, etaTxt].filter(Boolean).join(' · ') || 'CONNECTING…';
+    const pctEl = box.querySelector('.embed-dl-pct');
+    const metaEl = box.querySelector('.embed-dl-meta');
+    const fillEl = box.querySelector('.embed-dl-fill');
+    if (pctEl && pctEl.textContent !== leftTxt) pctEl.textContent = leftTxt;
+    if (metaEl && metaEl.textContent !== rightTxt) metaEl.textContent = rightTxt;
+    if (fillEl) fillEl.style.width = `${Math.max(4, pct).toFixed(1)}%`;
+    return true;
+  }
+
+  let lastTrayGridSig = '';
   function renderTrayPopover() {
     if (!state.ops) return;
     const cfg = state.configOriginal;
@@ -8480,7 +9334,6 @@
     if ($('tray-act-restart')) $('tray-act-restart').disabled = state.daemonBusy || !online;
     if ($('tray-act-stop')) $('tray-act-stop').disabled = state.daemonBusy || !online;
     const grid = $('tray-grid');
-    clear(grid);
     const watcherText = cfg ? (cfg.watcher_enabled ? `every ${cfg.watcher_interval_secs}s` : 'OFF') : '—';
     const sleepText = cfg
       ? (cfg.sleep_enabled ? `${cfg.sleep_interval_hours}h · ${cfg.sleep_agents.length} agents` : 'OFF')
@@ -8494,12 +9347,17 @@
     if (state.rigorSnap && state.rigorSnap.open_cues_count > 0) {
       pendingParts.push(`${state.rigorSnap.open_cues_count} cues`);
     }
-    [
+    const rows = [
       ['WATCHER', watcherText],
       ['SLEEP', sleepText],
       ['BACKUPS', backupText],
       ['PENDING', pendingParts.join(' · ')],
-    ].forEach(([k, v]) => {
+    ];
+    const sig = rows.map((r) => r.join(':')).join('|');
+    if (sig === lastTrayGridSig && grid.childElementCount === rows.length) return;
+    lastTrayGridSig = sig;
+    clear(grid);
+    rows.forEach(([k, v]) => {
       const box = el('div', 'tray-stat'); box.append(el('span', 'meta-k', k), el('span', 'mono-strong', v)); grid.appendChild(box);
     });
   }
@@ -10091,6 +10949,7 @@
       error: null,
     };
     $('reembed-backdrop').classList.remove('hidden');
+    if ($('reembed-modal-body')) delete $('reembed-modal-body').dataset.rmPhase;
     renderReembedModal();
   }
 
@@ -10104,6 +10963,50 @@
     const footActs = $('reembed-foot-actions');
     const title = $('reembed-modal-title');
     if (!rm || !body || !footActs) return;
+
+    // Fast in-place patch while running so 1.5s index ticks never reset .reembed-fill shimmer or drop button focus!
+    if (rm.phase === 'running' && body.dataset.rmPhase === 'running') {
+      const p = state.indexProgress;
+      const total = p ? Number(p.total_items || 0) : 0;
+      const embedded = p ? Number(p.embedded_items || 0) : 0;
+      const missing = p ? Number(p.missing_items || 0) : 0;
+      const pct = total > 0 ? Math.max(0, Math.min(100, Number(p.percent || 0))) : 0;
+      if (rm.baselineEmbedded === null && total > 0) {
+        rm.baselineEmbedded = rm.rechunk ? 0 : embedded;
+      }
+      const elapsedSec = Math.max(0.1, (Date.now() - (rm.startedAt || Date.now())) / 1000);
+      const doneDelta = rm.baselineEmbedded !== null ? Math.max(0, embedded - rm.baselineEmbedded) : 0;
+      const rate = doneDelta >= 5 && elapsedSec >= 0.5 ? doneDelta / elapsedSec : 0;
+      const etaSec = rate > 0 && missing > 0 ? missing / rate : null;
+      const statsBits = [fmtDurShort(elapsedSec)];
+      if (rate > 0) statsBits.push(`${rate >= 10 ? Math.round(rate) : rate.toFixed(1)}/s`);
+      if (etaSec !== null) statsBits.push(`ETA ${fmtDurShort(etaSec)}`);
+
+      const lblEl = body.querySelector('.reembed-meter-top .mono-bright');
+      const statEl = body.querySelector('.reembed-meter-top .mono-dim');
+      const fillEl = body.querySelector('.reembed-fill');
+      const nextLbl = total > 0 ? `${fmtNum(embedded)} / ${fmtNum(total)} · ${fmtIndexPercent(pct, missing)}` : 'INITIALIZING EMBEDDER…';
+      const nextStat = statsBits.join(' · ');
+      if (lblEl && lblEl.textContent !== nextLbl) lblEl.textContent = nextLbl;
+      if (statEl && statEl.textContent !== nextStat) statEl.textContent = nextStat;
+      if (fillEl) fillEl.style.width = total > 0 ? `${Math.max(2, pct).toFixed(2)}%` : '18%';
+
+      const scopesEl = body.querySelector('.reembed-scopes');
+      if (p && Array.isArray(p.scopes) && p.scopes.length) {
+        const sSig = p.scopes.map((sc) => `${sc.label}:${sc.embedded}/${sc.total}`).join('|');
+        if (scopesEl && scopesEl.dataset.sig !== sSig) {
+          scopesEl.dataset.sig = sSig;
+          clear(scopesEl);
+          p.scopes.forEach((sc) => {
+            const rem = Math.max(0, Number(sc.total || 0) - Number(sc.embedded || 0));
+            scopesEl.appendChild(el('span', `diag-pill ${rem === 0 ? 'ok' : ''}`, `${sc.label}: ${fmtNum(sc.embedded)} / ${fmtNum(sc.total)}`));
+          });
+        }
+      }
+      return;
+    }
+
+    body.dataset.rmPhase = rm.phase;
     clear(body);
     clear(footActs);
 
@@ -10647,28 +11550,42 @@
   }
 
   function redrawThemedSurfaces() {
+    if (typeof drawHero3DTerrain === 'function') {
+      try { drawHero3DTerrain(performance.now()); } catch (_) { /* canvas hidden */ }
+    }
+    if (setupOpen()) renderSetupWizard();
+    if (avatarCropOpen()) renderAvatarCropEditor();
     if (!state.overview) return;
     mountWizardControls();
     mountStatusFilterSelect();
-    renderLineageBars(state.overview.lineages);
+    renderLineageBars(state.overview.lineages, { forceAvatar: true });
     renderHatchBar(state.overview.lineages);
-    renderSparkline((state.ops && state.ops.activity_30d) || []);
-    renderHeroSealMatrix();
+    renderSparkline((state.ops && state.ops.activity_30d) || [], { forceColor: true });
+    lastHeroChainSig = '';
+    lastHeroBadgeSig = '';
+    syncHeroChainBadge();
     renderFeed();
     if (state.coreSections.length) {
-      renderCoreTabs();
-      renderCoreSections();
+      renderCoreTabs({ force: true });
+      renderCoreSections({ force: true });
     }
-    if (state.facts.length) renderFacts();
-    if (state.hubs.length) renderHubList();
+    if (state.facts.length) renderFacts({ force: true });
+    if (state.hubs.length) renderHubList({ force: true });
     if (state.graph) {
       syncEvidenceUi();
       if (state.graphDetailNode) showGraphNodeDetail(state.graphDetailNode);
-      if (!state.graph3dMode && !state.graphAllMode) renderCausalGraph2D();
+      if (state.graph3dMode || state.graphAllMode) {
+        if (typeof draw3DConstellation === 'function') {
+          try { draw3DConstellation(0); } catch (_) { /* ignore */ }
+        }
+      } else {
+        renderCausalGraph2D();
+      }
     }
-    renderOps();
+    renderOps({ force: true });
     if (state.view === 'dreaming') renderDreaming();
     if (state.view === 'settings') renderSettingsPanel();
+    if (spotOpen()) renderSpotHits();
   }
 
   function applyTheme(theme) {
@@ -10914,7 +11831,10 @@
   $('btn-tray').addEventListener('click', (e) => {
     e.stopPropagation();
     closeActiveDropdown();
-    $('tray-popover').classList.toggle('hidden');
+    const pop = $('tray-popover');
+    const opening = pop.classList.contains('hidden');
+    if (opening) renderTrayPopover();
+    pop.classList.toggle('hidden');
   });
   document.addEventListener('click', (e) => {
     if (!(e.target instanceof Element && e.target.closest('.cselect-menu, .tag-combo'))) closeActiveDropdown();
@@ -11516,10 +12436,17 @@
         avatar_source: 'config',
       };
       avatarCrop.saving = false;
+      avatarRev += 1;
       closeAvatarCropper();
       renderSettingsPanel();
       renderSettingsDiff();
-      if (state.overview) renderLineageBars(state.overview.lineages);
+      mountWizardControls();
+      if (state.overview) renderLineageBars(state.overview.lineages, { forceAvatar: true });
+      renderFeed();
+      if (state.coreSections.length) renderCoreTabs({ force: true });
+      if (state.hubs.length) renderHubList({ force: true });
+      if (state.graphDetailNode) showGraphNodeDetail(state.graphDetailNode);
+      renderOps({ force: true });
       showToast(`Saved ${aid.toUpperCase()} avatar (click SAVE & RELOAD to pin in config.toml)`);
     } catch (err) {
       avatarCrop.saving = false;
@@ -11538,9 +12465,16 @@
       const ids = await invoke('get_agent_identities');
       state.agentIdentities = {};
       ids.forEach((it) => { state.agentIdentities[(it.agent_id || '').toLowerCase()] = it; });
+      avatarRev += 1;
       renderSettingsPanel();
       renderSettingsDiff();
-      if (state.overview) renderLineageBars(state.overview.lineages);
+      mountWizardControls();
+      if (state.overview) renderLineageBars(state.overview.lineages, { forceAvatar: true });
+      renderFeed();
+      if (state.coreSections.length) renderCoreTabs({ force: true });
+      if (state.hubs.length) renderHubList({ force: true });
+      if (state.graphDetailNode) showGraphNodeDetail(state.graphDetailNode);
+      renderOps({ force: true });
       showToast(`Reset ${agentId.toUpperCase()} avatar to auto-detected default`);
     } catch (err) {
       reportFault('AVATAR RESET FAILED')(err);
@@ -11839,17 +12773,20 @@
       }
       syncFooterDaemon(Boolean(payload.daemon_online), payload.daemon_pid || null);
       syncSystemBadge();
-      renderTrayPopover();
+      const trayPop = $('tray-popover');
+      if (trayPop && !trayPop.classList.contains('hidden')) renderTrayPopover();
       if (payload.kind === 'chronicle_changed') {
         clearTimeout(liveRefreshTimer);
         liveRefreshTimer = setTimeout(() => {
-          if (!bootSplash.active) {
-            refreshAll();
-            refreshIndexProgress();
+          if (bootSplash.active) {
+            state._pendingSplashRefresh = true;
+          } else {
+            // refreshAll() already fetches get_index_progress inside loadOverview() — no duplicate index poll!
+            refreshAll({ background: true });
           }
         }, 420);
       } else if (payload.kind === 'daemon_status' && state.view === 'ops') {
-        renderOps();
+        renderOps({ live: true });
       }
     }).catch(() => {});
 
@@ -11862,7 +12799,9 @@
     tauriEv.listen('kiroku-model-download-progress', ({ payload }) => {
       if (!payload || !payload.preset) return;
       state.embedderDownloadProgress = payload;
-      if (state.view === 'settings' && state.settingsSection === 'watcher') renderSettingsPanel();
+      if (state.view === 'settings' && state.settingsSection === 'watcher') {
+        if (!patchEmbedDownloadProgress(payload)) renderSettingsPanel();
+      }
     }).catch(() => {});
 
     tauriEv.listen('kiroku-window-focus', ({ payload }) => {
@@ -11966,7 +12905,11 @@
         }
         if (core && !state.coreSections.length) {
           state.coreSections = core;
-          if (!state.selectedScope && core.length) state.selectedScope = core[0].scope;
+          const scopes = coreScopes();
+          if (!scopes.includes(state.selectedScope)) {
+            const preferred = state.configOriginal && state.configOriginal.default_agent_id;
+            state.selectedScope = scopes.includes(preferred) ? preferred : scopes[0] || null;
+          }
           if (state.view === 'memory') { renderCoreTabs(); renderCoreSections(); }
         }
         if (facts && !state.facts.length) {
