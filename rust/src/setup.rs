@@ -2211,6 +2211,20 @@ pub const UPGRADE_MILESTONES: &[UpgradeMilestone] = &[
         one_way_boundary: None,
         do_not_stop: false,
     },
+    UpgradeMilestone {
+        version: "1.5.0",
+        schema_version: 5,
+        highlights: "Kiroku Chronicle desktop companion (daemon-owned RPC, zero-SQLite UI, #45), Schema v5 opt-in Research Rigor (#12), Daemon RAM Diet (-86.7% idle RAM, #47), per-lineage/shared sleep sandboxes, and soft dream deadlines.",
+        required_actions: &[],
+        optional_actions: &[
+            "Optional: enable opt-in Research Rigor via `[rigor] mode = \"advisory\"` (or `\"strict\"`) in `config.toml` or Kiroku Chronicle (`04 DREAMING`).",
+            "Optional: tune `[embedder] idle_unload_secs` (default `300`s) and `[sleep]` soft/hard pass deadlines or per-lineage/shared sandboxes.",
+        ],
+        one_way_boundary: Some(
+            "Schema v4 -> v5 (v1.4.12 and older refuse v5 DBs; downgrade requires restoring the verified v4-to-v5 pre-migration snapshot).",
+        ),
+        do_not_stop: false,
+    },
 ];
 
 /// Concise capability rundown for the current binary release (surfaced in `kiroku doctor`

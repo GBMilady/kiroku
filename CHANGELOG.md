@@ -5,9 +5,16 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ---
 
-## [Unreleased] — v1.5.0 (Issue #12 Research Rigor & Chronicle Desktop UI)
+## [1.5.0] — Pre-Release (Issue #12 Research Rigor, Chronicle Desktop Companion & Daemon RAM Diet)
 
 ### Added
+- **Kiroku Chronicle Desktop Companion & Daemon-Owned Chronicle RPC ([#45](https://github.com/GBMilady/kiroku/issues/45), `chronicle_rpc.rs`, `daemon.rs`, `http_mcp.rs`, `desktop/`):**
+  - Native Tauri v2 companion app (`Kiroku Chronicle`) with **zero direct SQLite access** — every read and live event flows strictly over the shared daemon's authenticated Unix socket (peer-credential verified) or loopback Streamable HTTP RPC (`protocol_version = 3`, 18 `chronicle/*` methods, FTS5-prefiltered bounded raw search, and SSE live push).
+  - Full 6-view workbench: `01 CHRONICLE` (timeline & reader), `02 GRAPH` (2D organic force-relaxed & 3D constellation explorer with `1H`–`4H` configurable focus hops & persisted view preferences), `03 MEMORY & FACTS` (grouped bi-temporal fact ledger with revision scrubber & core memory revision history), `04 DREAMING` (live dream runtime/status telemetry, permission lock cascades, per-pass & per-agent soft/hard deadlines, per-lineage & shared dream sandboxes, and Research Rigor controls), `05 OPS & MCP` (per-harness lineage-clamped MCP wiring, cryptographic chain verification, fail-closed updater), and `06 SETTINGS` (hot-reloaded `config.toml` editor with comment-preserving `toml_edit`, CAS SHA-256 concurrency, and guided HMAC key provisioning).
+  - Hardened Splash Startup Sequence & In-Splash First-Time Onboarding (`AGENT HANDOFF` with live 3-beacon watcher + 4-step `GUIDED SETUP` with harness-grouped model discovery and one-click MCP apply across Claude Code, Antigravity, Codex CLI, Cursor IDE, OpenCode, Grok CLI, Hermes, and Pi/OMP).
+- **Sleep Sandbox Isolation, Shared Workspace Coordination & Soft Dream Deadlines (`setup.rs`, `config.rs`, `mcp.rs`):**
+  - Added configurable `[sleep] sandbox_dir` (default `<data_dir>/.sleep_sandbox`) with isolated `0700` per-lineage subdirectories `<sandbox_dir>/<agent_id>/` and opt-in `[sleep] shared_workspace = true` backed by advisory `flock` exclusivity + explicit shared-workspace coordination instructions.
+  - Added per-pass (`pass1_timeout_mode`, `pass2_timeout_mode`, default `"soft"`) and per-agent soft/hard deadline controls with live MCP wrap-up clock cues (`KIROKU_SLEEP_*`), configurable `soft_grace_secs` / `stall_timeout_secs`, and unconditional process-group reaping (`killpg(SIGKILL)`) so autonomous dreams wrap up cleanly instead of mid-thought kills.
 - **Opt-In Research Rigor Layer & Taste-Driven Sleep Discovery (Schema v5, `rigor.rs`, `storage.rs`, `integrity.rs`, `config.rs`, `mcp.rs`, `brief.rs`, `setup.rs`):**
   - Default `mode = "off"` keeps everyday autobiographical memory 100% zero-friction and preserves existing `kiroku-chain-v2` digests byte-for-byte via conditional `episode:v2+rigor1` / `fact:v2+rigor1` sealing (zero mandatory reseals on Schema v4 → v5 migration, including full compatibility with `v1.4.3`/`v1.4.4` `discreet`, `discreet_reason`, `challenge_discreet`, and `promoted_from_private_amend_id` privacy seals).
   - Orthogonal `epistemic_status` (`confirmed` | `inferred` | `speculation` | `refuted`), `investigation_status` (`active` | `parked` | `closed` | `reopened`), `evidence_basis`, `evidence_ref`, `rival_refutation`, and prospective `reconsider_if` columns on `episodes` and `facts`, strictly scoped to configured empirical `categories` / `projects` / `fact_scope` while exempting `relational`, `creative`, `self_model`, `group_event`, `[user]`, and private lineage memories.
@@ -21,6 +28,9 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 ### Fixed
 - **Reflection overflow watermark guard (`storage.rs`, `setup.rs`, `reflection_overflow_tests.rs`):**
   - Bounded `settled_before` in `pending_consolidation` to the last listed session so busy lineages with more settled sessions than `limit_sessions` never silently skip unshown sessions; added bounded hermetic overflow drain passes (`SLEEP_MAX_PASSES_PER_AGENT = 3`) in `run_sleep_consolidation`.
+
+### Upgrade Notes (`v1.4.12` → `v1.5.0`)
+- **Schema v4 → v5 (one-way for `<= v1.4.12`):** `kiroku verify` automatically writes a SHA-256-verified `v4-to-v5` pre-migration rollback snapshot before applying the idempotent Schema v5 migration. Existing `kiroku-chain-v2` digests are preserved byte-for-byte with zero reseals required. Downgrading to `v1.4.12` or older requires restoring the `v4-to-v5` snapshot.
 
 ---
 
