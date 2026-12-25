@@ -1169,13 +1169,24 @@
 
     const projMap = new Map();
     const projectedList = [];
+    let minZ = Infinity;
+    let maxZ = -Infinity;
     gData.nodes.forEach((n, idx) => {
       const c = coords.get(n.id) || { x: 0, y: 0, z: 0 };
       const p = projectGraphPoint(c, w, h);
-      const item = { node: n, idx, ...p };
+      if (p.z < minZ) minZ = p.z;
+      if (p.z > maxZ) maxZ = p.z;
+      const item = { node: n, idx, ...p, depthT: 1 };
       projMap.set(n.id, item);
       projectedList.push(item);
     });
+    const zSpan = Math.max(140, maxZ - minZ);
+    if (state.graph3dMode) {
+      projectedList.forEach((it) => {
+        // 0 = farthest rear of orbit, 1 = closest forefront to camera
+        it.depthT = Math.max(0, Math.min(1, (maxZ - it.z) / zSpan));
+      });
+    }
 
     const focusId = state.orbit.hoverId;
     const neighbors = new Set();
@@ -1282,14 +1293,15 @@
     beamLabels.forEach(([text, color, x, y]) => { ctx.fillStyle = color; ctx.fillText(text, x, y); });
     ctx.restore();
 
-    // 3. Depth-sort ALL nodes back-to-front (fast 60fps concentric faux-bloom for 600+ stars!)
-    projectedList.sort((a, b) => b.z - a.z);
+    // 3. Depth-sort ALL nodes back-to-front (bringing hovered / selected nodes cleanly to the forefront!)
+    const nodeRank = (it) => (state.orbit.hoverId === it.node.id ? 2 : state.orbit.selectedId === it.node.id ? 1 : 0);
+    projectedList.sort((a, b) => (nodeRank(a) - nodeRank(b)) || (b.z - a.z));
     state.projected3d = projectedList;
 
     const labelQueue = [];
 
     projectedList.forEach((item) => {
-      const { node: n, sx, sy, scale, idx } = item;
+      const { node: n, sx, sy, scale, depthT } = item;
       const accent = colorFor(n.author_agent);
       const isCenter = n.id === gData.center_id;
       const isHub = n.hop === 0;
@@ -1300,15 +1312,21 @@
       const vis = anim.vis;
       const emph = anim.emph;
       const selT = anim.sel;
-      const depthAlpha = Math.max(0.28, Math.min(1, scale * 1.15));
-      const nodeAlpha = depthAlpha * (0.24 + 0.76 * vis);
+
+      // Real 3D orbital depth: nodes shrink & subtly fade in the rear, grow in the forefront,
+      // and smoothly pop to full forefront scale + opacity on hover/click!
+      const rawDepthAlpha = state.graph3dMode ? (0.34 + 0.66 * Math.pow(depthT, 0.85)) : 1;
+      const effDepthAlpha = rawDepthAlpha + (1 - rawDepthAlpha) * emph;
+      const nodeAlpha = effDepthAlpha * (0.24 + 0.76 * vis);
 
       const restR = isFull
         ? (isCenter ? 10.5 : isChapter ? 6.2 : isHub ? 5.8 : n.hop === 1 ? 4.2 : 3.0)
         : (isCenter ? 14.5 : n.hop === 1 ? 10 : 7.5);
-      const boostR = isFull ? 2.4 : 3.4;
-      const baseR = restR + emph * boostR;
-      const r = baseR * Math.max(0.55, Math.min(1.5, scale));
+      const orbitNodeScale = state.graph3dMode ? (0.62 + 0.66 * depthT) : 1;
+      const maxNodeScale = state.graph3dMode ? 1.36 : 1.18;
+      const effNodeScale = orbitNodeScale + (maxNodeScale - orbitNodeScale) * emph;
+      const zoomFactor = Math.max(0.65, Math.min(1.45, state.orbit.zoom));
+      const r = restR * effNodeScale * (state.graph3dMode ? zoomFactor : Math.max(0.55, Math.min(1.5, scale)));
 
       ctx.save();
       ctx.globalAlpha = nodeAlpha;
@@ -1416,13 +1434,13 @@
       degMap.set(e.target_id, (degMap.get(e.target_id) || 0) + 1);
     });
 
-    // Draw queued HUD callout tags (stable base geometry + silky 100ms scale/contrast/fade interpolation!)
+    // Draw queued HUD callout tags in true back-to-front 3D painter's order (hover/selected pop to forefront!)
     const maxLabels = isFull ? 10 : 60;
-    const rank = (l) => (l.isHover ? 4 : l.isSel ? 3 : l.isCenter ? 2 : 0);
-    labelQueue.sort((a, b) => rank(a) - rank(b));
+    const rank = (l) => (l.isHover ? 2 : l.isSel ? 1 : 0);
+    labelQueue.sort((a, b) => (rank(a) - rank(b)) || (b.item.z - a.item.z));
     const chosen = labelQueue.slice(-maxLabels).map((entry) => {
       const { item, r, isCenter, isSel, emph } = entry;
-      const { node: n, sx, sy } = item;
+      const { node: n, sx, sy, depthT } = item;
       const rLabel = state.evidenceOverlay ? nodeRigorLabel(n) : '';
       const deg = degMap.get(n.id) || 0;
       const degTxt = deg > 0 ? `${deg} ${deg === 1 ? 'LINK' : 'LINKS'}` : '';
@@ -1433,7 +1451,7 @@
         : `${n.author_agent.toUpperCase()} · ${hopTxt}`;
       const tagRight = [degTxt, dateTxt].filter(Boolean).join(' · ');
 
-      // Keep typography & layout stable so hovering smoothly scales the card instead of re-wrapping lines!
+      // Keep typography & layout stable so orbiting & hovering smoothly scale the card instead of re-wrapping lines!
       const titleFont = '700 11.5px "Kiroku Sans", -apple-system, "Segoe UI", system-ui, sans-serif';
       const metaFont = '800 9.5px "Kiroku Mono", "SF Mono", "Cascadia Mono", Consolas, monospace';
 
@@ -1450,8 +1468,13 @@
       const placeLeft = sx < w * 0.47 && !isCenter && !isSel;
       const bx = Math.max(10, Math.min(w - bw - 10, placeLeft ? (sx - r - 14 - bw) : (sx + r + 14)));
       const by = Math.max(10, Math.min(h - bh - 10, sy - bh * 0.5));
-      const cardScale = 1 + emph * 0.085;
-      return { ...entry, titleLines, titleFont, metaFont, lineH, tagLeft, tagRight, bw, bh, placeLeft, bx, by, cardScale };
+      // True 3D perspective card scaling: 0.74x in rear -> 1.08x in front; hover/click pops to max 1.10x forefront!
+      const orbitCardScale = state.graph3dMode ? (0.74 + 0.34 * depthT) : 1;
+      const maxCardScale = state.graph3dMode ? 1.10 : 1.085;
+      const cardScale = orbitCardScale + (maxCardScale - orbitCardScale) * emph;
+      const rawCardDepthAlpha = state.graph3dMode ? (0.40 + 0.60 * Math.pow(depthT, 0.85)) : 1;
+      const depthAlpha = rawCardDepthAlpha + (1 - rawCardDepthAlpha) * emph;
+      return { ...entry, titleLines, titleFont, metaFont, lineH, tagLeft, tagRight, bw, bh, placeLeft, bx, by, cardScale, depthAlpha };
     });
 
     if (!isFull) {
@@ -1502,10 +1525,10 @@
     }
 
     // Pass 1: Draw ALL leader lines BEHIND every card so no tether line ever cuts across card text!
-    chosen.forEach(({ item, r, accent, vis, emph, bw, bh, placeLeft, bx, by, alpha = 1 }) => {
+    chosen.forEach(({ item, r, accent, vis, emph, bw, bh, placeLeft, bx, by, depthAlpha = 1, alpha = 1 }) => {
       if (alpha < 0.03) return;
       const { sx, sy } = item;
-      const cardAlpha = alpha * (0.20 + 0.80 * vis);
+      const cardAlpha = alpha * depthAlpha * (0.20 + 0.80 * vis);
       const anchorX = placeLeft ? (bx + bw) : bx;
       const anchorY = by + bh * 0.5;
       ctx.save();
@@ -1519,12 +1542,12 @@
       ctx.restore();
     });
 
-    // Pass 2: Draw ALL floating cards cleanly ON TOP of all leader lines (in ascending rank order)
+    // Pass 2: Draw ALL floating cards cleanly ON TOP of all leader lines (back-to-front, with hover/selected at forefront)
     const hitLabels = [];
-    chosen.forEach(({ item, accent, isCenter, vis, emph, titleLines, titleFont, metaFont, lineH, tagLeft, tagRight, bw, bh, placeLeft, bx, by, cardScale, alpha = 1 }) => {
+    chosen.forEach(({ item, accent, isCenter, vis, emph, titleLines, titleFont, metaFont, lineH, tagLeft, tagRight, bw, bh, placeLeft, bx, by, cardScale, depthAlpha = 1, alpha = 1 }) => {
       if (alpha < 0.03) return;
       const { node: n } = item;
-      const cardAlpha = alpha * (0.20 + 0.80 * vis);
+      const cardAlpha = alpha * depthAlpha * (0.20 + 0.80 * vis);
       // Anchor scale smoothly on the tether edge so the card breathes outward without detaching from its leader line
       const anchorX = placeLeft ? (bx + bw) : bx;
       const anchorY = by + bh * 0.5;
