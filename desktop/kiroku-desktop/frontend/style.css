@@ -1573,17 +1573,33 @@ button:disabled { cursor: not-allowed; }
 }
 
 .inv-btn {
-  display: inline-flex; align-items: center; justify-content: center;
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px;
   height: 32px; padding: 0 14px; line-height: 1;
-  background: var(--inv-bg); color: var(--inv-fg); border: 1px solid var(--inv-bg);
-  font-family: var(--mono); font-size: 11px; font-weight: 900;
-  letter-spacing: 0.08em; cursor: pointer; transition: all 120ms ease; white-space: nowrap;
+  background: linear-gradient(180deg, rgb(var(--cyan-rgb) / 0.22), rgb(var(--cyan-rgb) / 0.11));
+  color: var(--white);
+  border: 1px solid var(--cyan);
+  box-shadow: inset 0 1px 0 rgb(var(--cyan-rgb) / 0.32);
+  font-family: var(--mono); font-size: 11px; font-weight: 800;
+  letter-spacing: 0.09em; cursor: pointer; transition: all 120ms ease; white-space: nowrap;
 }
 .inv-btn:not(:disabled):hover {
   background: var(--cyan); border-color: var(--cyan); color: var(--on-accent);
-  box-shadow: 0 0 20px var(--cyan-glow);
+  box-shadow: 0 0 18px rgb(var(--cyan-rgb) / 0.34);
 }
-.inv-btn:disabled { background: transparent; border: 1px dashed var(--border-bright); color: var(--text-muted); }
+.inv-btn:not(:disabled):active { transform: translateY(0.5px); }
+.inv-btn:disabled {
+  background: var(--bg); border: 1px solid var(--border); color: var(--text-muted);
+  box-shadow: none; cursor: not-allowed; opacity: 0.72;
+}
+[data-theme="light"] .inv-btn {
+  background: var(--cyan); border-color: var(--cyan); color: #ffffff; box-shadow: none;
+}
+[data-theme="light"] .inv-btn:not(:disabled):hover {
+  background: #115e59; border-color: #115e59; color: #ffffff; box-shadow: none;
+}
+[data-theme="light"] .inv-btn:disabled {
+  background: var(--bg); border-color: var(--border); color: var(--text-muted); box-shadow: none;
+}
 .full-w { width: 100%; }
 
 /* Uniform action-bar button heights across all modal footers & fault panels */
@@ -3714,7 +3730,8 @@ button:disabled { cursor: not-allowed; }
 .diff-del { color: var(--orange); }
 .diff-ctx { color: var(--text-muted); }
 .diff-sec { color: var(--cyan); font-weight: 700; margin-top: 10px; }
-.diff-foot { padding: 11px 15px; border-top: 1px solid var(--border); background: var(--surface); }
+.diff-foot { padding: 10px 14px; border-top: 1px solid var(--border); background: var(--surface); }
+.diff-foot .inv-btn { height: 34px; }
 
 /* BOTTOM BAR: TRUE 3-COLUMN GRID SO CENTER TABS NEVER SHIFT OR WRAP */
 .bottombar {

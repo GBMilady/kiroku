@@ -1219,32 +1219,79 @@ pub fn resolve_db_path() -> PathBuf {
     default_target
 }
 
-pub fn current_rss_mb() -> f64 {
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(out) = std::process::Command::new("ps")
-            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
-            .output()
-            && let Ok(s) = String::from_utf8(out.stdout)
-            && let Ok(kb) = s.trim().parse::<f64>()
-        {
-            return (kb / 1024.0 * 10.0).round() / 10.0;
+#[cfg(target_os = "macos")]
+fn process_footprint_mb(pid: u32) -> Option<f64> {
+    let mut info = std::mem::MaybeUninit::<libc::rusage_info_v2>::zeroed();
+    // SAFETY: `proc_pid_rusage` writes `rusage_info_v2` into `info` when `RUSAGE_INFO_V2` is passed.
+    let rc = unsafe {
+        libc::proc_pid_rusage(
+            pid as libc::c_int,
+            libc::RUSAGE_INFO_V2,
+            info.as_mut_ptr() as *mut libc::rusage_info_t,
+        )
+    };
+    if rc == 0 {
+        // SAFETY: `rc == 0` guarantees `info` was initialized by the kernel.
+        let bytes = unsafe { info.assume_init().ri_phys_footprint };
+        if bytes > 0 {
+            let mb = bytes as f64 / (1024.0 * 1024.0);
+            return Some((mb * 10.0).round() / 10.0);
         }
     }
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-            for line in status.lines() {
-                if let Some(rest) = line.strip_prefix("VmRSS:")
-                    && let Some(kb_str) = rest.split_whitespace().next()
-                    && let Ok(kb) = kb_str.parse::<f64>()
-                {
-                    return (kb / 1024.0 * 10.0).round() / 10.0;
-                }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn process_footprint_mb(pid: u32) -> Option<f64> {
+    if let Ok(rollup) = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) {
+        for line in rollup.lines() {
+            if let Some(rest) = line.strip_prefix("Pss:")
+                && let Some(kb_str) = rest.split_whitespace().next()
+                && let Ok(kb) = kb_str.parse::<f64>()
+                && kb > 0.0
+            {
+                return Some((kb / 1024.0 * 10.0).round() / 10.0);
             }
         }
     }
-    0.0
+    if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:")
+                && let Some(kb_str) = rest.split_whitespace().next()
+                && let Ok(kb) = kb_str.parse::<f64>()
+                && kb > 0.0
+            {
+                return Some((kb / 1024.0 * 10.0).round() / 10.0);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn process_footprint_mb(_pid: u32) -> Option<f64> {
+    None
+}
+
+pub fn current_rss_mb() -> f64 {
+    process_footprint_mb(std::process::id()).unwrap_or(0.0)
+}
+
+fn daemon_footprint_mb(data_dir: &Path, daemon_pid: Option<&str>) -> f64 {
+    if let Some(pid) = daemon_pid.and_then(|s| s.trim().parse::<u32>().ok())
+        && let Some(mb) = process_footprint_mb(pid)
+    {
+        return mb;
+    }
+    for name in ["chronicle.pid", "kiroku.pid"] {
+        if let Ok(raw) = std::fs::read_to_string(data_dir.join(name))
+            && let Ok(pid) = raw.trim().parse::<u32>()
+            && let Some(mb) = process_footprint_mb(pid)
+        {
+            return mb;
+        }
+    }
+    current_rss_mb()
 }
 
 pub struct DesktopStore {
@@ -1681,7 +1728,7 @@ impl DesktopStore {
     pub fn overview(&self) -> Result<OverviewStats> {
         let mut stats: OverviewStats =
             self.daemon_rpc_typed("chronicle/overview", serde_json::json!({}))?;
-        stats.rss_mb = current_rss_mb();
+        stats.rss_mb = daemon_footprint_mb(self.data_dir(), None);
         Ok(stats)
     }
 
@@ -2308,6 +2355,7 @@ impl DesktopStore {
         let data_dir = self.path.parent().unwrap_or_else(|| Path::new("."));
         let (daemon_socket_present, daemon_pid) = probe_daemon_live(data_dir);
 
+        let rss_mb = daemon_footprint_mb(self.data_dir(), daemon_pid.as_deref());
         Ok(OpsSnapshot {
             integrity_heads: db_snap.integrity_heads,
             schema_version: db_snap.schema_version,
@@ -2317,7 +2365,7 @@ impl DesktopStore {
             pending_sessions_hint: db_snap.pending_sessions_hint,
             unconsolidated_episodes_hint: db_snap.unconsolidated_episodes_hint,
             db_path_display: format_config_path_display(&self.path),
-            rss_mb: current_rss_mb(),
+            rss_mb,
             activity_30d: db_snap.activity_30d,
         })
     }

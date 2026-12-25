@@ -2484,7 +2484,8 @@
 
     // Reflect real verification status & O(1) integrity health bar in the twin hero HUD card.
     syncHeroChainBadge();
-    $('footer-rss').textContent = `RAM ${ov.rss_mb} MB`;
+    const ramMb = (state.ops && state.ops.rss_mb > 0) ? state.ops.rss_mb : ov.rss_mb;
+    $('footer-rss').textContent = `RAM ${Number(ramMb || 0).toFixed(1)} MB`;
 
     const online = !!(state.ops && state.ops.daemon_socket_present);
     $('footer-daemon').textContent = online ? 'DAEMON ONLINE' : 'DAEMON OFFLINE';
@@ -11832,7 +11833,10 @@
     const saveBtn = $('btn-save-cfg');
     const dreamSave = $('btn-dream-save');
     saveBtn.disabled = !canSave;
-    saveBtn.textContent = state.configSaving ? 'SAVING & RELOADING…' : 'SAVE & RELOAD';
+    const saveLbl = saveBtn.querySelector('.btn-lbl') || saveBtn;
+    saveLbl.textContent = state.configSaving
+      ? 'SAVING & RELOADING…'
+      : (diffs.length ? `SAVE & RELOAD (${diffs.length})` : 'SAVE & RELOAD');
     dreamSave.disabled = !canSave;
     dreamSave.textContent = state.configSaving ? 'SAVING…' : 'SAVE & RELOAD';
 
