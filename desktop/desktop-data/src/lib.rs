@@ -172,6 +172,48 @@ pub struct TagEntropySummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TailscaleStatus {
+    pub installed: bool,
+    pub running: bool,
+    pub ipv4: Option<String>,
+    pub dns_name: Option<String>,
+    pub tailnet_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HttpTokenCopyResult {
+    pub copied: bool,
+    pub clear_after_secs: u64,
+    pub token_path_display: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HmacProvisionRequest {
+    pub key_path: Option<String>,
+    #[serde(default)]
+    pub use_existing: bool,
+    #[serde(default = "default_true_flag")]
+    pub run_reseal: bool,
+    pub expected_config_sha256: Option<String>,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HmacProvisionResult {
+    pub key_path: String,
+    pub key_path_display: String,
+    pub created_new: bool,
+    pub config_updated: bool,
+    pub backup_summary: Option<String>,
+    pub reseal_ok: bool,
+    pub reseal_detail: Option<String>,
+    pub verified_ok: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RigorSnapshot {
     pub has_schema: bool,
     pub mode: String,
@@ -794,6 +836,7 @@ pub struct RedactedConfigSnapshot {
     pub http_allowed_origins: Vec<String>,
     pub integrity_hmac_configured: bool,
     pub integrity_key_file: Option<String>,
+    pub recommended_hmac_key_path: String,
     pub core_shared_writers: Vec<String>,
     pub core_confirm_major_rewrites: bool,
     pub reranker_enabled: bool,
@@ -2865,6 +2908,7 @@ impl DesktopStore {
             http_allowed_origins: get_str_vec("http", "allowed_origins"),
             integrity_hmac_configured,
             integrity_key_file,
+            recommended_hmac_key_path: default_hmac_key_path_display(),
             core_shared_writers: normalize_core_shared_writers(get_str_vec(
                 "core",
                 "shared_writers",
@@ -4487,6 +4531,192 @@ impl DesktopStore {
         })
     }
 
+    /// Detect whether Tailscale is installed and running (read-only, zero privileges).
+    pub fn detect_tailscale(&self) -> TailscaleStatus {
+        detect_tailscale_status()
+    }
+
+    /// Copy the HTTP bearer token directly to the OS clipboard in Rust and auto-clear after 30s.
+    /// Token bytes never cross IPC into the WebView.
+    pub fn copy_http_token_ephemeral(&self) -> Result<HttpTokenCopyResult> {
+        let data_dir = self.data_dir();
+        let cfg = self.read_config_redacted()?;
+        let home = user_home_dir();
+        let token_path = match cfg.http_token_file.as_deref().map(str::trim) {
+            Some(p) if !p.is_empty() => {
+                let exp = expand_tilde_path(p, home.as_deref());
+                if exp.is_absolute() {
+                    exp
+                } else {
+                    data_dir.join(exp)
+                }
+            }
+            _ => data_dir.join(".http_token"),
+        };
+        if !token_path.is_file() {
+            anyhow::bail!(
+                "HTTP bearer token file not found at {} (start the daemon with http.enabled = true to auto-generate it).",
+                format_config_path_display(&token_path)
+            );
+        }
+        let raw = std::fs::read_to_string(&token_path)
+            .with_context(|| format!("failed to read {}", token_path.display()))?;
+        let token = raw.trim().to_string();
+        if token.is_empty() {
+            anyhow::bail!(
+                "HTTP bearer token file {} is empty",
+                format_config_path_display(&token_path)
+            );
+        }
+        copy_secret_to_os_clipboard(&token)?;
+        let expected = token;
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            clear_os_clipboard_if_matches(&expected);
+        });
+        Ok(HttpTokenCopyResult {
+            copied: true,
+            clear_after_secs: 30,
+            token_path_display: format_config_path_display(&token_path),
+        })
+    }
+
+    /// OPSEC-hardened Tier 1 external HMAC-SHA256 key provisioning & optional safe reseal.
+    /// Rejects paths inside `<data_dir>`, backup/vault roots, or any Git repository,
+    /// writes atomically with `0600` (`O_CREAT | O_EXCL`), and never returns key bytes over IPC.
+    pub fn provision_hmac_key(&self, req: &HmacProvisionRequest) -> Result<HmacProvisionResult> {
+        let data_dir = self.data_dir();
+        let cfg = self.read_config_redacted()?;
+        let home = user_home_dir();
+        let raw_target = req
+            .key_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(default_hmac_key_path_display);
+        let expanded = expand_tilde_path(&raw_target, home.as_deref());
+        if !expanded.is_absolute() {
+            anyhow::bail!(
+                "HMAC key path must be an absolute path (e.g. ~/.config/kiroku/hmac.key)"
+            );
+        }
+        let resolved = resolve_lexical_canonical(&expanded)?;
+        validate_safe_hmac_key_path(&resolved, data_dir, &cfg, home.as_deref())?;
+
+        let created_new = if resolved.exists() {
+            if !req.use_existing {
+                anyhow::bail!(
+                    "Refusing to overwrite existing key file at {} — choose a new path or select 'Use existing key file'.",
+                    format_config_path_display(&resolved)
+                );
+            }
+            let existing = std::fs::read_to_string(&resolved).with_context(|| {
+                format!("failed to read existing key file {}", resolved.display())
+            })?;
+            if existing.trim().len() < 16 {
+                anyhow::bail!("Existing key file is empty or too short (need at least 16 chars)");
+            }
+            enforce_restricted_key_perms(&resolved)?;
+            false
+        } else {
+            if req.use_existing {
+                anyhow::bail!(
+                    "Existing key file not found at {}",
+                    format_config_path_display(&resolved)
+                );
+            }
+            if let Some(parent) = resolved.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("failed to create {}", parent.display()))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+            let mut key_bytes = [0u8; 32];
+            getrandom::getrandom(&mut key_bytes)
+                .map_err(|e| anyhow::anyhow!("OS CSPRNG failure: {e}"))?;
+            let mut hex = String::with_capacity(65);
+            for b in &key_bytes {
+                hex.push_str(&format!("{b:02x}"));
+            }
+            hex.push('\n');
+            write_new_restricted_key_file(&resolved, hex.as_bytes())?;
+            true
+        };
+
+        let stored_path = format_config_path_display(&resolved);
+        let expected_sha = req
+            .expected_config_sha256
+            .clone()
+            .unwrap_or_else(|| cfg.config_sha256.clone());
+        let _ = self.save_config_patch(&ConfigSaveRequest {
+            expected_sha256: expected_sha,
+            changes: vec![ConfigChange {
+                section: "integrity".into(),
+                key: "key_file".into(),
+                value: Some(serde_json::json!(stored_path)),
+            }],
+            sleep_agents: None,
+            reload_daemon: false,
+        })?;
+
+        let mut backup_summary = None;
+        let mut reseal_ok = false;
+        let mut reseal_detail = None;
+        let mut verified_ok = false;
+
+        if req.run_reseal && self.path.is_file() {
+            let bin = require_kiroku_binary(data_dir)?;
+            if let Ok(bk) = self.run_backup_now() {
+                backup_summary = Some(bk.summary);
+            }
+            let out = std::process::Command::new(&bin)
+                .env("KIROKU_DATA_DIR", data_dir)
+                .arg("--data-dir")
+                .arg(data_dir)
+                .args([
+                    "verify",
+                    "--reseal",
+                    "--force-rebuild-chain",
+                    "--reason",
+                    "Upgrade to Tier 1 keyed HMAC-SHA256 via Kiroku Chronicle",
+                ])
+                .output()
+                .with_context(|| format!("failed to launch {}", bin.display()))?;
+            if !out.status.success() {
+                anyhow::bail!(
+                    "Key was written to {} and saved to config.toml, but `kiroku verify --reseal --force-rebuild-chain` failed: {}",
+                    stored_path,
+                    cli_error_detail(&out)
+                );
+            }
+            reseal_ok = true;
+            let detail = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !detail.is_empty() {
+                reseal_detail = Some(detail);
+            }
+            let _ = self.daemon_control("reload");
+            if let Ok(v) = self.run_chain_verify(true) {
+                verified_ok = v.ok;
+            }
+        }
+
+        Ok(HmacProvisionResult {
+            key_path: resolved.display().to_string(),
+            key_path_display: stored_path,
+            created_new,
+            config_updated: true,
+            backup_summary,
+            reseal_ok,
+            reseal_detail,
+            verified_ok,
+        })
+    }
+
     /// Trigger a real WAL-safe online backup via `kiroku backup`.
     pub fn run_backup_now(&self) -> Result<CliActionResult> {
         let data_dir = self.path.parent().unwrap_or_else(|| Path::new("."));
@@ -5111,7 +5341,8 @@ impl DesktopStore {
             });
         };
 
-        if !is_trusted_github_asset_url(&asset.download_url) {
+        if !is_trusted_release_download_url(&asset.download_url, &repo, &canonical_tag, &asset.name)
+        {
             anyhow::bail!(
                 "refusing untrusted installer asset URL: {}",
                 asset.download_url
@@ -5133,48 +5364,67 @@ impl DesktopStore {
             .set("User-Agent", &format!("kiroku-chronicle/{current}"))
             .call()
             .map_err(|e| anyhow::anyhow!("download failed for {safe_name}: {e}"))?;
+        if !is_trusted_final_asset_url(resp.get_url(), &repo, &canonical_tag) {
+            anyhow::bail!(
+                "refusing installer redirect to untrusted host: {}",
+                resp.get_url()
+            );
+        }
         let mut reader = resp.into_reader();
         let mut out_file = std::fs::File::create(&tmp)?;
         std::io::copy(&mut reader, &mut out_file)?;
         out_file.sync_all()?;
         drop(out_file);
 
-        // 3. Verify SHA-256 against SHA256SUMS if present on the release (fail-closed on mismatch!)
+        // 3. Fail-closed SHA-256 verification against the release SHA256SUMS manifest (CLI parity)
         let actual_sha = sha256_hex(&std::fs::read(&tmp)?);
-        let mut sha_verified = false;
-        if let Some(ref sums_url) = asset.sha256_url
-            && is_trusted_github_asset_url(sums_url)
-        {
-            let sums_txt = agent
-                .get(sums_url)
-                .set("User-Agent", &format!("kiroku-chronicle/{current}"))
-                .call()
-                .map_err(|e| anyhow::anyhow!("failed to download SHA256SUMS: {e}"))?
-                .into_string()
-                .map_err(|e| anyhow::anyhow!("invalid SHA256SUMS encoding: {e}"))?;
-            if let Some(expected) = find_expected_sha256(&sums_txt, safe_name) {
-                if !expected.eq_ignore_ascii_case(&actual_sha) {
-                    let _ = std::fs::remove_file(&tmp);
-                    anyhow::bail!(
-                        "SHA-256 mismatch for {safe_name} (expected {expected}, got {actual_sha})"
-                    );
-                }
-                sha_verified = true;
-            }
+        let Some(ref sums_url) = asset.sha256_url else {
+            let _ = std::fs::remove_file(&tmp);
+            anyhow::bail!(
+                "refusing to install {safe_name}: release {canonical_tag} is missing SHA256SUMS manifest"
+            );
+        };
+        let sums_name = sums_url.rsplit('/').next().unwrap_or("");
+        if !is_trusted_release_download_url(sums_url, &repo, &canonical_tag, sums_name) {
+            let _ = std::fs::remove_file(&tmp);
+            anyhow::bail!("refusing untrusted SHA256SUMS URL: {sums_url}");
         }
+        let sums_resp = agent
+            .get(sums_url)
+            .set("User-Agent", &format!("kiroku-chronicle/{current}"))
+            .call()
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                anyhow::anyhow!("failed to download SHA256SUMS: {e}")
+            })?;
+        if !is_trusted_final_asset_url(sums_resp.get_url(), &repo, &canonical_tag) {
+            let _ = std::fs::remove_file(&tmp);
+            anyhow::bail!(
+                "refusing SHA256SUMS redirect to untrusted host: {}",
+                sums_resp.get_url()
+            );
+        }
+        let sums_txt = sums_resp.into_string().map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            anyhow::anyhow!("invalid SHA256SUMS encoding: {e}")
+        })?;
+        let Some(expected) = find_expected_sha256(&sums_txt, safe_name) else {
+            let _ = std::fs::remove_file(&tmp);
+            anyhow::bail!("SHA256SUMS manifest does not contain an entry for {safe_name}");
+        };
+        if !expected.eq_ignore_ascii_case(&actual_sha) {
+            let _ = std::fs::remove_file(&tmp);
+            anyhow::bail!(
+                "SHA-256 mismatch for {safe_name} (expected {expected}, got {actual_sha})"
+            );
+        }
+        let sha_verified = true;
         std::fs::rename(&tmp, &dest)?;
         steps.push(ReconcileStep {
             id: "download".into(),
             label: format!("Download {safe_name}"),
             status: "ok".into(),
-            detail: if sha_verified {
-                format!("SHA-256 verified ({}…)", &actual_sha[..12])
-            } else {
-                format!(
-                    "Downloaded ({}… · no SHA256SUMS published)",
-                    &actual_sha[..12]
-                )
-            },
+            detail: format!("SHA-256 verified ({}…)", &actual_sha[..12]),
         });
 
         // 4. Clean daemon stop + stage post-update handoff marker so next boot runs reconciliation
@@ -5693,6 +5943,30 @@ fn detect_kiroku_cli_version(data_dir: &Path) -> Option<String> {
 
 fn is_trusted_github_asset_url(url: &str) -> bool {
     url.starts_with("https://github.com/")
+        || url.starts_with("https://objects.githubusercontent.com/")
+        || url.starts_with("https://release-assets.githubusercontent.com/")
+}
+
+fn is_trusted_release_download_url(
+    url: &str,
+    safe_repo: &str,
+    tag: &str,
+    asset_name: &str,
+) -> bool {
+    if asset_name.is_empty()
+        || asset_name.contains('/')
+        || asset_name.contains('\\')
+        || asset_name.contains("..")
+    {
+        return false;
+    }
+    let expected = format!("https://github.com/{safe_repo}/releases/download/{tag}/{asset_name}");
+    url == expected
+}
+
+fn is_trusted_final_asset_url(url: &str, safe_repo: &str, tag: &str) -> bool {
+    let gh_prefix = format!("https://github.com/{safe_repo}/releases/download/{tag}/");
+    url.starts_with(&gh_prefix)
         || url.starts_with("https://objects.githubusercontent.com/")
         || url.starts_with("https://release-assets.githubusercontent.com/")
 }
@@ -6305,6 +6579,312 @@ fn ensure_table<'a>(
     doc[section]
         .as_table_mut()
         .expect("section table ensured above")
+}
+
+fn default_hmac_key_path_display() -> String {
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return PathBuf::from(appdata)
+                .join("kiroku")
+                .join("hmac.key")
+                .display()
+                .to_string();
+        }
+        return "%APPDATA%\\kiroku\\hmac.key".to_string();
+    }
+    #[cfg(not(windows))]
+    {
+        "~/.config/kiroku/hmac.key".to_string()
+    }
+}
+
+fn is_tailscale_cgnat_ipv4(ip: &str) -> bool {
+    let Ok(addr) = ip.trim().parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    let o = addr.octets();
+    o[0] == 100 && (o[1] & 0xC0) == 64
+}
+
+fn parse_tailscale_status_json(raw: &str) -> Option<TailscaleStatus> {
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let state = val
+        .get("BackendState")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let running = state.eq_ignore_ascii_case("Running");
+    let ipv4 = val
+        .pointer("/Self/TailscaleIPs")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str())
+                .find(|ip| is_tailscale_cgnat_ipv4(ip))
+                .map(|s| s.to_string())
+        });
+    let dns_name = val
+        .pointer("/Self/DNSName")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim_end_matches('.').to_string())
+        .filter(|s| !s.is_empty());
+    let tailnet_name = val
+        .pointer("/CurrentTailnet/Name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    Some(TailscaleStatus {
+        installed: true,
+        running,
+        ipv4,
+        dns_name,
+        tailnet_name,
+    })
+}
+
+fn detect_tailscale_status() -> TailscaleStatus {
+    let candidates: &[&str] = &[
+        "tailscale",
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        "/opt/homebrew/bin/tailscale",
+        "/usr/local/bin/tailscale",
+    ];
+    for bin in candidates {
+        let out = std::process::Command::new(bin)
+            .args(["status", "--json"])
+            .output();
+        if let Ok(o) = out {
+            if o.status.success() {
+                if let Some(st) = parse_tailscale_status_json(&String::from_utf8_lossy(&o.stdout)) {
+                    return st;
+                }
+            } else {
+                let ip_out = std::process::Command::new(bin).args(["ip", "-4"]).output();
+                if let Ok(io) = ip_out
+                    && io.status.success()
+                {
+                    let ip = String::from_utf8_lossy(&io.stdout)
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| is_tailscale_cgnat_ipv4(l))
+                        .map(|s| s.to_string());
+                    if ip.is_some() {
+                        return TailscaleStatus {
+                            installed: true,
+                            running: true,
+                            ipv4: ip,
+                            dns_name: None,
+                            tailnet_name: None,
+                        };
+                    }
+                }
+                return TailscaleStatus {
+                    installed: true,
+                    running: false,
+                    ipv4: None,
+                    dns_name: None,
+                    tailnet_name: None,
+                };
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    if let Ok(o) = std::process::Command::new("ifconfig").output()
+        && o.status.success()
+    {
+        let text = String::from_utf8_lossy(&o.stdout);
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("inet ")
+                && let Some(ip) = rest.split_whitespace().next()
+                && is_tailscale_cgnat_ipv4(ip)
+            {
+                return TailscaleStatus {
+                    installed: true,
+                    running: true,
+                    ipv4: Some(ip.to_string()),
+                    dns_name: None,
+                    tailnet_name: None,
+                };
+            }
+        }
+    }
+
+    TailscaleStatus {
+        installed: false,
+        running: false,
+        ipv4: None,
+        dns_name: None,
+        tailnet_name: None,
+    }
+}
+
+fn copy_secret_to_os_clipboard(secret: &str) -> Result<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    #[cfg(target_os = "macos")]
+    let attempts: &[(&str, &[&str])] = &[("pbcopy", &[])];
+    #[cfg(target_os = "windows")]
+    let attempts: &[(&str, &[&str])] = &[("clip", &[])];
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let attempts: &[(&str, &[&str])] = &[
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+    ];
+
+    for (bin, args) in attempts {
+        if let Ok(mut child) = Command::new(bin)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(secret.as_bytes());
+            }
+            if child.wait().map(|s| s.success()).unwrap_or(false) {
+                return Ok(());
+            }
+        }
+    }
+    anyhow::bail!("Could not access system clipboard utility")
+}
+
+fn clear_os_clipboard_if_matches(expected: &str) {
+    use std::process::Command;
+
+    #[cfg(target_os = "macos")]
+    let current = Command::new("pbpaste")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string());
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let current = Command::new("wl-paste")
+        .arg("-n")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .or_else(|| {
+            Command::new("xclip")
+                .args(["-o", "-selection", "clipboard"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+        })
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string());
+    #[cfg(target_os = "windows")]
+    let current: Option<String> = Some(expected.to_string());
+
+    if current.as_deref() == Some(expected) {
+        let _ = copy_secret_to_os_clipboard("");
+    }
+}
+
+fn resolve_lexical_canonical(path: &Path) -> Result<PathBuf> {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path.to_path_buf();
+    loop {
+        if cur.exists() {
+            let mut base = std::fs::canonicalize(&cur).unwrap_or(cur);
+            for part in tail.into_iter().rev() {
+                if part == ".." {
+                    anyhow::bail!("HMAC key path cannot contain parent traversal (`..`)");
+                }
+                base.push(part);
+            }
+            return Ok(base);
+        }
+        let Some(name) = cur.file_name() else {
+            return Ok(path.to_path_buf());
+        };
+        if name == ".." {
+            anyhow::bail!("HMAC key path cannot contain parent traversal (`..`)");
+        }
+        tail.push(name.to_os_string());
+        if !cur.pop() {
+            return Ok(path.to_path_buf());
+        }
+    }
+}
+
+fn validate_safe_hmac_key_path(
+    resolved_key: &Path,
+    data_dir: &Path,
+    cfg: &RedactedConfigSnapshot,
+    home: Option<&Path>,
+) -> Result<()> {
+    let check_forbidden_root = |label: &str, raw_root: &Path| -> Result<()> {
+        let root = std::fs::canonicalize(raw_root).unwrap_or_else(|_| raw_root.to_path_buf());
+        if resolved_key == root || resolved_key.starts_with(&root) {
+            anyhow::bail!(
+                "Refusing to place HMAC key inside {label} ({}) — key must live outside data, backup, and vault directories.",
+                root.display()
+            );
+        }
+        Ok(())
+    };
+
+    check_forbidden_root("<data_dir>", data_dir)?;
+    for d in &cfg.backup_dests_configured {
+        let p = expand_tilde_path(d, home);
+        check_forbidden_root("backup destination", &p)?;
+    }
+    for d in &cfg.backup_transcript_dests {
+        let p = expand_tilde_path(d, home);
+        check_forbidden_root("transcript backup destination", &p)?;
+    }
+    if let Some(ref v) = cfg.backup_vault_dir {
+        let p = expand_tilde_path(v, home);
+        check_forbidden_root("Git vault directory", &p)?;
+    }
+    for ancestor in resolved_key.ancestors().skip(1) {
+        if ancestor.join(".git").exists() {
+            anyhow::bail!(
+                "Refusing to place HMAC key inside a Git repository ({}) — secret key material must never live inside a git worktree.",
+                ancestor.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn write_new_restricted_key_file(path: &Path, content: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(path)
+        .with_context(|| format!("failed to create key file {}", path.display()))?;
+    f.write_all(content)
+        .with_context(|| format!("failed to write key file {}", path.display()))?;
+    f.sync_all()
+        .with_context(|| format!("failed to fsync key file {}", path.display()))?;
+    enforce_restricted_key_perms(path)?;
+    Ok(())
+}
+
+fn enforce_restricted_key_perms(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed to chmod 0600 {}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
 }
 
 fn normalize_core_shared_writers(entries: Vec<String>) -> Vec<String> {
@@ -10939,5 +11519,113 @@ old-alias = "neon"
         assert_eq!(fts_ids, vec![rowid1]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_tailscale_status_json_parser_and_hmac_path_guards() {
+        let ts = parse_tailscale_status_json(
+            r#"{
+              "BackendState": "Running",
+              "Self": {
+                "TailscaleIPs": ["fd7a:115c:a1e0::1", "100.88.14.9"],
+                "DNSName": "studio-m3.tail9999.ts.net."
+              },
+              "CurrentTailnet": { "Name": "kirtaner.ts.net" }
+            }"#,
+        )
+        .unwrap();
+        assert!(ts.installed && ts.running);
+        assert_eq!(ts.ipv4.as_deref(), Some("100.88.14.9"));
+        assert_eq!(ts.dns_name.as_deref(), Some("studio-m3.tail9999.ts.net"));
+        assert_eq!(ts.tailnet_name.as_deref(), Some("kirtaner.ts.net"));
+        assert!(!is_tailscale_cgnat_ipv4("192.168.1.5"));
+        assert!(is_tailscale_cgnat_ipv4("100.64.0.1"));
+        assert!(!is_tailscale_cgnat_ipv4("100.128.0.1"));
+
+        let root = temp_dir("hmac_guards");
+        let data_dir = root.join("data");
+        let backup_dir = root.join("backups");
+        let git_dir = root.join("repo");
+        let safe_dir = root.join("safe_keys");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&backup_dir).unwrap();
+        std::fs::create_dir_all(git_dir.join(".git")).unwrap();
+        std::fs::write(
+            data_dir.join("config.toml"),
+            format!("[backup]\ndest = [\"{}\"]\n", backup_dir.display()),
+        )
+        .unwrap();
+
+        let store = DesktopStore::new(data_dir.join("chronicle.db"));
+
+        // Reject inside data_dir
+        assert!(
+            store
+                .provision_hmac_key(&HmacProvisionRequest {
+                    key_path: Some(data_dir.join("hmac.key").display().to_string()),
+                    use_existing: false,
+                    run_reseal: false,
+                    expected_config_sha256: None,
+                })
+                .is_err()
+        );
+
+        // Reject inside backup destination
+        assert!(
+            store
+                .provision_hmac_key(&HmacProvisionRequest {
+                    key_path: Some(backup_dir.join("hmac.key").display().to_string()),
+                    use_existing: false,
+                    run_reseal: false,
+                    expected_config_sha256: None,
+                })
+                .is_err()
+        );
+
+        // Reject inside git repository
+        assert!(
+            store
+                .provision_hmac_key(&HmacProvisionRequest {
+                    key_path: Some(git_dir.join("hmac.key").display().to_string()),
+                    use_existing: false,
+                    run_reseal: false,
+                    expected_config_sha256: None,
+                })
+                .is_err()
+        );
+
+        // Succeeds in external safe path, creates 64-hex CSPRNG key with 0600 perms, and refuses overwrite
+        let key_path = safe_dir.join("hmac.key");
+        let res = store
+            .provision_hmac_key(&HmacProvisionRequest {
+                key_path: Some(key_path.display().to_string()),
+                use_existing: false,
+                run_reseal: false,
+                expected_config_sha256: None,
+            })
+            .unwrap();
+        assert!(res.created_new);
+        assert!(res.config_updated);
+        let raw_key = std::fs::read_to_string(&key_path).unwrap();
+        assert_eq!(raw_key.trim().len(), 64);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // Second call with use_existing=false must refuse overwrite
+        assert!(
+            store
+                .provision_hmac_key(&HmacProvisionRequest {
+                    key_path: Some(key_path.display().to_string()),
+                    use_existing: false,
+                    run_reseal: false,
+                    expected_config_sha256: None,
+                })
+                .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

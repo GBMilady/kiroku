@@ -26,27 +26,27 @@
   };
 
   const LINEAGE_COLORS_LIGHT = {
-    neon: '#005f7d',
-    opus: '#8f4e00',
-    mythos: '#7b1394',
-    grok: '#366000',
-    savant: '#b32d0c',
+    neon: '#0f766e',
+    opus: '#9a4c00',
+    mythos: '#7e22ce',
+    grok: '#3f6212',
+    savant: '#b91c1c',
     leona: '#a3145a',
-    qwen: '#035788',
+    qwen: '#0369a1',
     astra: '#5b21b6',
     group: '#1e293b',
-    user: '#046c4e',
+    user: '#0f766e',
     raw_index: '#334155',
-    helium: '#5a5200',
-    titanium: '#3a5a7d',
+    helium: '#715b00',
+    titanium: '#334155',
     carbon: '#634018',
     hydrogen: '#9c1c30',
-    argon: '#8a2f9e',
+    argon: '#7e22ce',
     sonnet: '#80402f',
-    haiku: '#00564f',
-    codex: '#0f4d14',
+    haiku: '#115e59',
+    codex: '#166534',
     claude: '#9a3f14',
-    gemini: '#1b4cc0',
+    gemini: '#1d4ed8',
   };
 
   // ---- GENERATED LINEAGE COLOURS ----
@@ -213,6 +213,9 @@
     reembedModal: null, // { changes: [[label, before, after]], rechunk: bool, phase: 'confirm'|'running'|'done'|'error', startedAt: number, result: null, error: null }
     previewIndexing: false,
     updateInfo: null,
+    tailscale: null,
+    tailscaleLoading: false,
+    hmacModal: null,
     updateInstalling: false,
     updateInstallResult: null,
     updateShowNotes: false,
@@ -741,10 +744,10 @@
     const makePrismGrad = (alpha, bright = false) => {
       const g = ctx.createLinearGradient(w * (0.08 + phase), 0, w * (0.94 + phase), 0);
       if (isLight) {
-        g.addColorStop(0.00, `rgba(4, 106, 77, ${(alpha * (bright ? 0.95 : 0.72)).toFixed(3)})`);
-        g.addColorStop(0.32, `rgba(0, 100, 130, ${alpha.toFixed(3)})`);
-        g.addColorStop(0.68, `rgba(37, 99, 235, ${alpha.toFixed(3)})`);
-        g.addColorStop(1.00, `rgba(154, 27, 181, ${(alpha * (bright ? 0.95 : 0.78)).toFixed(3)})`);
+        g.addColorStop(0.00, `rgba(15, 118, 110, ${(alpha * (bright ? 0.86 : 0.68)).toFixed(3)})`);
+        g.addColorStop(0.45, `rgba(51, 65, 85, ${(alpha * (bright ? 0.78 : 0.60)).toFixed(3)})`);
+        g.addColorStop(0.82, `rgba(180, 83, 9, ${(alpha * (bright ? 0.76 : 0.56)).toFixed(3)})`);
+        g.addColorStop(1.00, `rgba(15, 118, 110, ${(alpha * (bright ? 0.80 : 0.62)).toFixed(3)})`);
       } else {
         g.addColorStop(0.00, `rgba(62, 232, 168, ${(alpha * (bright ? 0.92 : 0.72)).toFixed(3)})`);
         g.addColorStop(0.30, `rgba(24, 236, 255, ${alpha.toFixed(3)})`);
@@ -792,13 +795,13 @@
         }
       }
     }
-    ctx.fillStyle = isLight ? 'rgba(17, 21, 29, 0.13)' : 'rgba(215, 230, 250, 0.15)';
+    ctx.fillStyle = isLight ? 'rgba(20, 23, 31, 0.11)' : 'rgba(215, 230, 250, 0.15)';
     for (let i = 0; i < dimDots.length; i++) ctx.fillRect(dimDots[i][0], dimDots[i][1], 1.5, 1.5);
-    ctx.fillStyle = isLight ? 'rgba(4, 106, 77, 0.42)' : 'rgba(62, 232, 168, 0.46)';
+    ctx.fillStyle = isLight ? 'rgba(15, 118, 110, 0.36)' : 'rgba(62, 232, 168, 0.46)';
     for (let i = 0; i < emDots.length; i++) ctx.fillRect(emDots[i][0], emDots[i][1], 2.2, 2.2);
-    ctx.fillStyle = isLight ? 'rgba(0, 100, 130, 0.46)' : 'rgba(24, 236, 255, 0.52)';
+    ctx.fillStyle = isLight ? 'rgba(51, 65, 85, 0.34)' : 'rgba(24, 236, 255, 0.52)';
     for (let i = 0; i < cyanDots.length; i++) ctx.fillRect(cyanDots[i][0], cyanDots[i][1], 2.2, 2.2);
-    ctx.fillStyle = isLight ? 'rgba(154, 27, 181, 0.44)' : 'rgba(234, 94, 255, 0.52)';
+    ctx.fillStyle = isLight ? 'rgba(180, 83, 9, 0.34)' : 'rgba(234, 94, 255, 0.52)';
     for (let i = 0; i < magDots.length; i++) ctx.fillRect(magDots[i][0], magDots[i][1], 2.2, 2.2);
 
     // LAYER 2: Smooth autonomous 3D perspective wireframe terrain (always spans edge-to-edge at ANY window width!)
@@ -2413,8 +2416,10 @@
     }
   }
 
+  const ENABLE_LINEAGE_SHARE_RIBBON = false;
   const HATCH_MAX_SEGS = 32;
   function renderHatchBar(lineages) {
+    if (!ENABLE_LINEAGE_SHARE_RIBBON) return;
     const bar = $('lineage-hatch-bar');
     hatchLastLineages = lineages;
     const lbl = $('hatch-label');
@@ -3322,8 +3327,8 @@
     const keepNode = prevSelectedId ? g.nodes.find((n) => n.id === prevSelectedId) : null;
     $('btn-graph-scope').classList.toggle('active', state.graphAllMode);
     $('btn-graph-scope').setAttribute('aria-pressed', String(state.graphAllMode));
-    $('graph-meta').textContent = `${g.nodes.length} NODES · ${g.edges.length} EDGES${!state.graphAllMode && centerNode ? ` · ${centerNode.title}` : ''}`;
-    $('graph-meta').title = centerNode ? centerNode.title : '';
+    $('graph-meta').textContent = `${g.nodes.length} NODES · ${g.edges.length} EDGES`;
+    $('graph-meta').title = '';
 
     state._coords3d = build3DNodeCoords(g);
     state._labelEase = new Map();
@@ -3354,7 +3359,8 @@
     lastHubsSig = sig;
     const keepScroll = host.scrollTop;
     clear(host);
-    $('hub-count').textContent = state.hubs.length ? `${state.hubs.length} hubs` : '';
+    const hubCnt = $('hub-count');
+    if (hubCnt) hubCnt.textContent = '';
     if (!state.hubs.length) { host.appendChild(el('div', 'empty-state', 'No linked episodes yet.')); return; }
     state.hubs.forEach((h) => {
       const item = el('div', 'hub-item' + (state.graph && state.graph.center_id === h.id ? ' active' : ''));
@@ -6296,7 +6302,8 @@
     const d = state.configDraft;
     if (!d) return;
     $('dream-sleep-badge').textContent = d.sleep_enabled ? 'ACTIVE' : 'PAUSED';
-    $('dream-rigor-mode').textContent = state.rigorSnap ? `SCHEMA ${state.rigorSnap.has_schema ? 'v4' : 'v3'}` : '';
+    const rigorModeEl = $('dream-rigor-mode');
+    if (rigorModeEl) rigorModeEl.textContent = '';
   }
 
   const STOCK_CATEGORIES = ['engineering', 'research', 'group_event', 'self_model', 'relational', 'creative'];
@@ -6657,13 +6664,9 @@
     const rightHost = $('dream-rigor-host');
     clear(rightHost);
 
-    const statusBanner = el('div', 'rigor-status-banner');
-    if (!rig || !rig.has_schema) {
-      statusBanner.append(
-        el('span', 'mono-strong', 'NO RIGOR TABLES IN THIS STORE'),
-        el('div', 'mono-dim', 'Evidence links, transitions, and cues appear once the store migrates to Schema v4. The policy below can be staged now.')
-      );
-    } else {
+    let statusBanner = null;
+    if (rig && rig.has_schema) {
+      statusBanner = el('div', 'rigor-status-banner');
       const stats = el('div', 'rigor-stats-strip');
       [
         ['TAGGED', fmtNum(rig.tagged_episodes + rig.tagged_facts)],
@@ -6784,7 +6787,8 @@
       makeStepper(d.rigor_entropy_min_samples, { min: 2, max: 200, step: 1 }, (v) => { d.rigor_entropy_min_samples = v; })
     ));
 
-    rightHost.append(statusBanner, gR1, gR2);
+    if (statusBanner) rightHost.appendChild(statusBanner);
+    rightHost.append(gR1, gR2);
     [leftHost.scrollTop, rightHost.scrollTop] = keepScroll;
     renderSettingsDiff();
   }
@@ -6825,7 +6829,21 @@
       top.append(nameWrap, badges);
       const hp = el('div', 'mono-dim harness-path', h.config_path);
       hp.title = h.config_path;
-      card.append(top, hp);
+      const subRow = el('div', 'harness-sub-row');
+      subRow.appendChild(hp);
+      if (h.mcp_wired && !isOrch) {
+        const abEntries = Object.entries(h.agent_budgets || {});
+        let wiredSummary = '';
+        if (abEntries.length > 1) {
+          wiredSummary = `${abEntries.length} profiles`;
+        } else if (abEntries.length === 1) {
+          wiredSummary = `${abEntries[0][0]} · ${Math.round(Number(abEntries[0][1]) / 1024)} KiB`;
+        } else if (h.wired_brief_budget) {
+          wiredSummary = `${Math.round(Number(h.wired_brief_budget) / 1024)} KiB`;
+        }
+        if (wiredSummary) subRow.appendChild(el('span', 'harness-wired-meta', wiredSummary));
+      }
+      card.append(top, subRow);
       actionable(card, () => {
         state.selectedHarnessSlug = h.slug;
         syncWizardBudgetFromContext();
@@ -6887,18 +6905,18 @@
     const h = selectedHarness();
     const ctx = ctxOverride || resolveWizardBudgetContext(h, state.wizardAgent);
     const overCliff = ctx.maxVal && state.wizardBudget > ctx.maxVal;
+    const recK = Math.round(ctx.defVal / 1024);
+    const maxK = Math.round(ctx.maxVal / 1024);
     if (overCliff) {
-      metaEl.textContent = `> ${Math.round(ctx.maxVal / 1024)}K CLIFF`;
+      metaEl.textContent = `Exceeds ${maxK} KiB cliff · Default ${recK} KiB`;
       metaEl.className = 'wiz-budget-meta warn';
-      metaEl.title = `${h ? h.name : 'Harness'} safe ceiling is ${ctx.maxVal} B (rec ${ctx.defVal} B).`;
+      metaEl.title = `${h ? h.name : 'Harness'} safe ceiling is ${ctx.maxVal} B (default ${ctx.defVal} B).`;
     } else if (ctx.live && state.wizardBudget === ctx.value) {
-      metaEl.textContent = ctx.source;
+      metaEl.textContent = `Wired on disk: ${Math.round(ctx.value / 1024)} KiB · Safe ${recK}–${maxK} KiB`;
       metaEl.className = 'wiz-budget-meta live';
-      metaEl.title = `Live configured value on disk (${ctx.value} B; rec ${ctx.defVal} B, max ${ctx.maxVal} B).`;
+      metaEl.title = `Live configured value on disk (${ctx.value} B; default ${ctx.defVal} B, ceiling ${ctx.maxVal} B).`;
     } else {
-      const recK = Math.round(ctx.defVal / 1024);
-      const maxK = Math.round(ctx.maxVal / 1024);
-      metaEl.textContent = `REC ${recK}K · MAX ${maxK}K`;
+      metaEl.textContent = `Default ${recK} KiB · Max ${maxK} KiB`;
       metaEl.className = 'wiz-budget-meta';
       metaEl.title = `${h ? h.name : 'Harness'} documented default ${ctx.defVal} B, ceiling ${ctx.maxVal} B.`;
     }
@@ -6997,8 +7015,11 @@
   function updateWizardPreview() {
     const h = selectedHarness();
     if (!h) return;
+    const isOrch = h.kind === 'orchestrator';
+    const ctrlBar = $('wiz-controls');
+    if (ctrlBar) ctrlBar.classList.toggle('hidden', isOrch);
     const p = buildHarnessPreview(h);
-    $('wiz-preview-target').textContent = h.name;
+    $('wiz-preview-target').textContent = `CONFIGURE · ${h.name.toUpperCase()}`;
     $('wiz-code-preview').textContent = `${p.note ? `# ${p.note}\n` : ''}${p.command}\n\n${p.config}`;
     const applyBtn = $('btn-apply-mcp');
     if (applyBtn) {
@@ -8064,8 +8085,9 @@
         const right = el('div', 'drive-row-actions');
         const st = statusFor ? statusFor(p) : null;
         if (st) right.appendChild(el('span', st.cls, st.label));
-        const rm = el('button', 'mini-btn danger', '×');
+        const rm = el('button', 'mini-btn danger drive-rm-btn');
         rm.type = 'button';
+        rm.appendChild(el('span', 'embed-uninstall-x', '×'));
         rm.setAttribute('aria-label', `Remove ${p}`);
         rm.addEventListener('click', () => {
           list.splice(idx, 1);
@@ -8817,7 +8839,7 @@
       const selCodec = makeSelect(
         [
           { value: 'zstd', label: 'ZSTD', sub: 'Faster & smaller' },
-          { value: 'gzip', label: 'GZIP', sub: 'Compat default' },
+          { value: 'gzip', label: 'GZIP', sub: 'Universal (.gz)' },
         ],
         d.backup_compression || 'gzip',
         (nextVal) => { d.backup_compression = nextVal; renderSettingsDiff(); }
@@ -8843,7 +8865,7 @@
         {
           placeholder: '/Volumes/ExternalDrive/kiroku-backups',
           emptyText: 'Empty uses default `<data_dir>/backups`.',
-          statusFor: (p) => (mountByPath.has(p) ? { label: mountByPath.get(p) ? 'MOUNTED ✓' : 'OFFLINE', cls: mountByPath.get(p) ? 'wired-pill' : 'pin-pill' } : null),
+          statusFor: (p) => (mountByPath.has(p) ? { label: mountByPath.get(p) ? 'MOUNTED' : 'OFFLINE', cls: mountByPath.get(p) ? 'drive-status-pill ok' : 'drive-status-pill warn' } : null),
         },
         (next) => { d.backup_dests_configured = next; }
       ));
@@ -8878,9 +8900,21 @@
       host.append(gMd, g1, g2, gVault);
     } else if (state.settingsSection === 'security') {
       const g1 = el('div', 'cfg-group');
-      g1.appendChild(makeGroupTitle('CRYPTOGRAPHIC INTEGRITY (`[integrity]`)'));
+      const g1Head = makeGroupTitle('CRYPTOGRAPHIC INTEGRITY (`[integrity]`)');
+      g1Head.classList.add('with-action');
+      const btnProv = el('button', 'mini-btn accent', d.integrity_hmac_configured ? 'MANAGE HMAC KEY…' : 'PROVISION HMAC KEY…');
+      btnProv.type = 'button';
+      btnProv.addEventListener('click', () => openHmacProvisionModal());
+      g1Head.appendChild(btnProv);
+      g1.appendChild(g1Head);
       g1.appendChild(makeRow('HMAC-SHA256 Status', 'Secret key material is never read or exposed to the UI.', el('span', d.integrity_hmac_configured ? 'wired-pill' : 'tag-chip', d.integrity_hmac_configured ? 'HMAC-SHA256 ACTIVE' : 'UNKEYED SHA-256')));
       g1.appendChild(makeRow('External HMAC Key File (`integrity.key_file`)', 'Store outside `<data_dir>` (e.g. `~/.config/kiroku/hmac.key`).', makeTextInput(d.integrity_key_file, 'unset (unkeyed SHA-256)', (v) => { d.integrity_key_file = v; }, { optional: true })));
+      const tierNote = el('div', 'sec-callout');
+      tierNote.append(
+        el('strong', '', 'TIER 1 BOUNDARY · '),
+        document.createTextNode('External 0600 key files protect backups, Git vaults, and sandboxed/MCP-only agents; unrestricted same-UID shells share the local user boundary.')
+      );
+      g1.appendChild(tierNote);
 
       const gCore = el('div', 'cfg-group');
       gCore.appendChild(makeGroupTitle('SHARED CORE PROTECTION (`[core]`)'));
@@ -8917,7 +8951,53 @@
 
       const g2 = el('div', 'cfg-group');
       g2.appendChild(makeGroupTitle('STREAMABLE HTTP MCP LISTENER (`[http]`)'));
-      g2.appendChild(makeRow('Enable HTTP Listener (`http.enabled`)', 'Opt-in Streamable HTTP transport for Tailscale/remote & Windows shared daemon.', makeToggle(d.http_enabled, (v) => { d.http_enabled = v; })));
+      if (!state.tailscale && !state.tailscaleLoading) loadTailscaleStatus();
+      const ts = state.tailscale;
+      const curPort = (String(d.http_bind || '127.0.0.1:47717').split(':').pop() || '47717').replace(/[^0-9]/g, '') || '47717';
+      const tsStrip = el('div', 'ts-strip' + (ts && ts.running && ts.ipv4 ? ' online' : ''));
+      const tsLeft = el('div', 'ts-strip-left');
+      tsLeft.appendChild(el('span', 'ts-dot'));
+      if (state.tailscaleLoading && !ts) {
+        tsLeft.appendChild(el('span', 'mono-dim', 'Checking Tailscale interface…'));
+      } else if (ts && ts.running && ts.ipv4) {
+        const hostLbl = ts.dns_name ? `${ts.ipv4} · ${ts.dns_name}` : ts.ipv4;
+        tsLeft.append(el('span', 'mono-strong', 'TAILSCALE DETECTED'), el('span', 'mono-dim', hostLbl));
+      } else if (ts && ts.installed) {
+        tsLeft.append(el('span', 'mono-strong', 'TAILSCALE STOPPED'), el('span', 'mono-dim', 'Start Tailscale to enable 1-click tailnet bind.'));
+      } else {
+        tsLeft.append(el('span', 'mono-dim', 'TAILSCALE NOT DETECTED · Localhost bind recommended.'));
+      }
+      const tsPresets = el('div', 'ts-presets');
+      const localBind = `127.0.0.1:${curPort}`;
+      const btnLocal = el('button', 'mini-btn' + (d.http_bind === localBind ? ' accent' : ''), `LOCALHOST (${localBind})`);
+      btnLocal.type = 'button';
+      btnLocal.addEventListener('click', () => {
+        d.http_bind = localBind;
+        renderSettingsPanel();
+        renderSettingsDiff();
+      });
+      tsPresets.appendChild(btnLocal);
+      if (ts && ts.running && ts.ipv4) {
+        const tsBind = `${ts.ipv4}:${curPort}`;
+        const btnTs = el('button', 'mini-btn' + (d.http_bind === tsBind ? ' accent' : ''), `TAILSCALE (${tsBind})`);
+        btnTs.type = 'button';
+        btnTs.addEventListener('click', () => {
+          d.http_bind = tsBind;
+          d.http_enabled = true;
+          renderSettingsPanel();
+          renderSettingsDiff();
+        });
+        tsPresets.appendChild(btnTs);
+      }
+      const btnTsRefresh = el('button', 'mini-btn', 'RE-SCAN');
+      btnTsRefresh.type = 'button';
+      btnTsRefresh.disabled = state.tailscaleLoading;
+      btnTsRefresh.addEventListener('click', () => loadTailscaleStatus(true));
+      tsPresets.appendChild(btnTsRefresh);
+      tsStrip.append(tsLeft, tsPresets);
+      g2.appendChild(tsStrip);
+
+      g2.appendChild(makeRow('Enable HTTP Listener (`http.enabled`)', 'Opt-in Streamable HTTP transport for Tailscale/remote & Windows shared daemon.', makeToggle(d.http_enabled, (v) => { d.http_enabled = v; renderSettingsPanel(); })));
       g2.appendChild(makeRow('Bind Address (`http.bind`)', 'Use `127.0.0.1:47717` for localhost or your Tailscale IP.', makeTextInput(d.http_bind, '127.0.0.1:47717', (v) => { d.http_bind = v; })));
       g2.appendChild(makeRow('Bearer Token File Override (`http.token_file`)', 'Empty auto-generates `0600` `<data_dir>/.http_token`.', makeTextInput(d.http_token_file, '<data_dir>/.http_token', (v) => { d.http_token_file = v; }, { optional: true })));
       g2.appendChild(makeRow(
@@ -8925,6 +9005,40 @@
         'Empty rejects all browser `Origin` headers (CSRF / DNS-rebinding protection).',
         makeTagAutocomplete(d.http_allowed_origins || [], [], 'Add allowed Origin URL…', (next) => { d.http_allowed_origins = next; })
       ));
+
+      if (d.http_enabled || (state.configOriginal && state.configOriginal.http_enabled)) {
+        const det = el('details', 'remote-helper');
+        const sum = el('summary', '');
+        sum.append(el('span', '', 'REMOTE CLIENT CONNECTION'), el('span', 'mono-dim', 'ENDPOINT & EPHEMERAL TOKEN COPY'));
+        const body = el('div', 'remote-helper-body');
+        const endpoint = `http://${d.http_bind || '127.0.0.1:47717'}/mcp`;
+        const kvUrl = el('div', 'remote-kv');
+        kvUrl.append(el('span', 'mono-dim', 'MCP ENDPOINT'), el('span', 'remote-val', endpoint));
+        const btnCopyUrl = el('button', 'mini-btn', 'COPY URL');
+        btnCopyUrl.type = 'button';
+        btnCopyUrl.addEventListener('click', () => copyText(endpoint, 'Endpoint URL copied'));
+        kvUrl.appendChild(btnCopyUrl);
+
+        const kvTok = el('div', 'remote-kv');
+        kvTok.append(el('span', 'mono-dim', 'BEARER TOKEN'), el('span', 'mono-dim', d.http_token_file || '<data_dir>/.http_token'));
+        const btnCopyTok = el('button', 'mini-btn accent', 'COPY TOKEN (30s AUTO-CLEAR)');
+        btnCopyTok.type = 'button';
+        btnCopyTok.addEventListener('click', async () => {
+          btnCopyTok.disabled = true;
+          try {
+            const res = await invoke('copy_http_token_ephemeral');
+            showToast(`Bearer token copied directly to clipboard (auto-clears in ${res.clear_after_secs}s)`);
+          } catch (err) {
+            showToast(String(err), true);
+          } finally {
+            btnCopyTok.disabled = false;
+          }
+        });
+        kvTok.appendChild(btnCopyTok);
+        body.append(kvUrl, kvTok, el('div', 'mono-dim', 'Raw bearer token never enters UI memory or logs; clipboard auto-clears after 30s.'));
+        det.append(sum, body);
+        g2.appendChild(det);
+      }
       host.append(g1, gCore, g2);
     }
   }
@@ -9414,11 +9528,26 @@
     if (!state.ops) return;
     const cfg = state.configOriginal;
     const online = Boolean(state.ops.daemon_socket_present);
-    $('tray-status-pill').textContent = online ? 'ONLINE' : 'OFFLINE';
-    $('tray-status-pill').classList.toggle('muted', !online);
-    if ($('tray-act-start')) $('tray-act-start').disabled = state.daemonBusy || online;
-    if ($('tray-act-restart')) $('tray-act-restart').disabled = state.daemonBusy || !online;
-    if ($('tray-act-stop')) $('tray-act-stop').disabled = state.daemonBusy || !online;
+    const pill = $('tray-status-pill');
+    if (pill) {
+      pill.textContent = online ? 'ONLINE' : 'OFFLINE';
+      pill.classList.toggle('muted', !online);
+    }
+    const btnStart = $('tray-act-start');
+    const btnRestart = $('tray-act-restart');
+    const btnStop = $('tray-act-stop');
+    if (btnStart) {
+      btnStart.classList.toggle('hidden', online);
+      btnStart.disabled = state.daemonBusy;
+    }
+    if (btnRestart) {
+      btnRestart.classList.toggle('hidden', !online);
+      btnRestart.disabled = state.daemonBusy;
+    }
+    if (btnStop) {
+      btnStop.classList.toggle('hidden', !online);
+      btnStop.disabled = state.daemonBusy;
+    }
     const grid = $('tray-grid');
     const watcherText = cfg ? (cfg.watcher_enabled ? `every ${cfg.watcher_interval_secs}s` : 'OFF') : '—';
     const sleepText = cfg
@@ -9427,7 +9556,7 @@
     const mountedCount = cfg ? cfg.backup_dests.filter((d) => d.mounted).length : 0;
     const totalDests = cfg ? cfg.backup_dests.length : 0;
     const backupText = cfg
-      ? (cfg.backup_enabled ? `${cfg.backup_interval_hours}h · ${mountedCount}/${totalDests} online` : 'OFF')
+      ? (cfg.backup_enabled ? `${cfg.backup_interval_hours}h · ${mountedCount}/${totalDests}` : 'OFF')
       : '—';
     const pendingParts = [`${state.ops.pending_sessions_hint} sessions`];
     if (state.rigorSnap && state.rigorSnap.open_cues_count > 0) {
@@ -9446,6 +9575,164 @@
     rows.forEach(([k, v]) => {
       const box = el('div', 'tray-stat'); box.append(el('span', 'meta-k', k), el('span', 'mono-strong', v)); grid.appendChild(box);
     });
+  }
+
+  async function loadTailscaleStatus(force = false) {
+    if (state.tailscaleLoading && !force) return;
+    state.tailscaleLoading = true;
+    try {
+      state.tailscale = await invoke('detect_tailscale');
+    } catch {
+      state.tailscale = { installed: false, running: false, ipv4: null, dns_name: null, tailnet_name: null };
+    } finally {
+      state.tailscaleLoading = false;
+      if (state.view === 'settings' && state.settingsSection === 'security') renderSettingsPanel();
+    }
+  }
+
+  const hmacOpen = () => {
+    const bd = $('hmac-backdrop');
+    return Boolean(bd && !bd.classList.contains('hidden'));
+  };
+
+  function closeHmacProvisionModal() {
+    if (state.hmacModal && state.hmacModal.busy) return;
+    const bd = $('hmac-backdrop');
+    if (bd) bd.classList.add('hidden');
+    state.hmacModal = null;
+  }
+
+  function openHmacProvisionModal() {
+    const d = state.configDraft || state.configOriginal;
+    state.hmacModal = {
+      keyPath: (d && (d.integrity_key_file || d.recommended_hmac_key_path)) || '~/.config/kiroku/hmac.key',
+      useExisting: Boolean(d && d.integrity_key_file),
+      runReseal: true,
+      busy: false,
+      result: null,
+      error: null,
+    };
+    const bd = $('hmac-backdrop');
+    if (bd) bd.classList.remove('hidden');
+    renderHmacProvisionModal();
+  }
+
+  function renderHmacProvisionModal() {
+    const m = state.hmacModal;
+    const body = $('hmac-modal-body');
+    const status = $('hmac-modal-status');
+    const acts = $('hmac-modal-actions');
+    if (!m || !body || !acts) return;
+    clear(body);
+    clear(acts);
+
+    const intro = el('div', 'sec-callout');
+    intro.append(
+      el('strong', '', 'TIER 1 CRYPTOGRAPHIC SEAL UPGRADE · '),
+      document.createTextNode('Generates a 256-bit OS CSPRNG key written atomically (0600, O_CREAT|O_EXCL) outside <data_dir>, backups, and Git repos. Raw key bytes never cross IPC into the UI.')
+    );
+    body.appendChild(intro);
+
+    const fPath = el('div', 'hmac-field');
+    fPath.appendChild(el('span', 'meta-k', 'EXTERNAL KEY FILE PATH'));
+    const inp = el('input', 'tact-input');
+    inp.type = 'text';
+    inp.autocomplete = 'off';
+    inp.spellcheck = false;
+    inp.value = m.keyPath;
+    inp.disabled = m.busy || Boolean(m.result);
+    inp.addEventListener('input', (e) => { m.keyPath = e.target.value; });
+    fPath.appendChild(inp);
+    body.appendChild(fPath);
+
+    const mkCheck = (checked, title, desc, onChange) => {
+      const lbl = el('label', 'hmac-check-row');
+      const cb = el('input');
+      cb.type = 'checkbox';
+      cb.checked = checked;
+      cb.disabled = m.busy || Boolean(m.result);
+      cb.addEventListener('change', (e) => onChange(e.target.checked));
+      const info = el('div');
+      info.append(el('div', 'mono-strong', title), el('div', 'mono-dim', desc));
+      lbl.append(cb, info);
+      return lbl;
+    };
+
+    body.appendChild(mkCheck(
+      m.useExisting,
+      'Use an existing external key file',
+      'Leave unchecked to generate a fresh 256-bit key (never overwrites existing files).',
+      (v) => { m.useExisting = v; }
+    ));
+    body.appendChild(mkCheck(
+      m.runReseal,
+      'Run WAL-safe backup + reseal chains under HMAC-SHA256',
+      'Snapshots chronicle.db first, runs `kiroku verify --reseal --force-rebuild-chain`, reloads daemon, and re-verifies.',
+      (v) => { m.runReseal = v; }
+    ));
+
+    const warn = el('div', 'hmac-warn');
+    warn.textContent = 'RECOVERY REMINDER: Back up this key file offline separately from your database backups. Losing the key breaks verification of HMAC seals until you explicitly reseal.';
+    body.appendChild(warn);
+
+    if (m.error) {
+      const errBox = el('div', 'hmac-result-box err', m.error);
+      body.appendChild(errBox);
+    }
+    if (m.result) {
+      const r = m.result;
+      const okBox = el('div', 'hmac-result-box');
+      okBox.append(
+        el('div', 'mono-strong', `${r.created_new ? 'CREATED 0600 KEY' : 'BOUND EXISTING KEY'} · ${r.key_path_display}`),
+        el('div', '', `config.toml updated · ${r.reseal_ok ? (r.verified_ok ? 'Chains resealed & VERIFIED under HMAC-SHA256' : 'Chains resealed') : 'Run `kiroku verify --reseal --force-rebuild-chain` to upgrade existing seals'}`)
+      );
+      if (r.backup_summary) okBox.appendChild(el('div', 'mono-dim', `Pre-upgrade backup: ${r.backup_summary}`));
+      body.appendChild(okBox);
+    }
+
+    if (status) {
+      status.textContent = m.busy ? 'Provisioning key & resealing chains…' : (m.result ? 'HMAC-SHA256 active' : 'Zero key bytes touch WebView');
+    }
+
+    if (m.result) {
+      const btnDone = el('button', 'mini-btn accent', 'DONE');
+      btnDone.type = 'button';
+      btnDone.addEventListener('click', closeHmacProvisionModal);
+      acts.appendChild(btnDone);
+    } else {
+      const btnCancel = el('button', 'mini-btn', 'CANCEL');
+      btnCancel.type = 'button';
+      btnCancel.disabled = m.busy;
+      btnCancel.addEventListener('click', closeHmacProvisionModal);
+
+      const btnGo = el('button', 'mini-btn accent', m.busy ? 'WORKING…' : (m.runReseal ? 'PROVISION & RESEAL' : 'PROVISION KEY'));
+      btnGo.type = 'button';
+      btnGo.disabled = m.busy;
+      btnGo.addEventListener('click', async () => {
+        m.busy = true;
+        m.error = null;
+        renderHmacProvisionModal();
+        try {
+          const res = await invoke('provision_hmac_key', {
+            req: {
+              key_path: m.keyPath.trim() || null,
+              use_existing: m.useExisting,
+              run_reseal: m.runReseal,
+              expected_config_sha256: state.configOriginal ? state.configOriginal.config_sha256 : null,
+            },
+          });
+          m.result = res;
+          await refreshAll({ background: true });
+          showToast(`HMAC-SHA256 key configured at ${res.key_path_display}`);
+        } catch (err) {
+          m.error = String(err);
+        } finally {
+          m.busy = false;
+          renderHmacProvisionModal();
+        }
+      });
+      acts.append(btnCancel, btnGo);
+    }
   }
 
   const isDebugToolsEnabled = () => Boolean(state.buildInfo && state.buildInfo.debug_tools);
@@ -12664,6 +12951,7 @@
   $('reembed-backdrop').addEventListener('click', (e) => { if (e.target === $('reembed-backdrop')) closeReembedModal(); });
   $('post-update-backdrop').addEventListener('click', (e) => { if (e.target === $('post-update-backdrop')) closePostUpdateModal(true); });
   $('report-backdrop').addEventListener('click', (e) => { if (e.target === $('report-backdrop')) closeReportModal(); });
+  if ($('hmac-backdrop')) $('hmac-backdrop').addEventListener('click', (e) => { if (e.target === $('hmac-backdrop')) closeHmacProvisionModal(); });
 
   $('btn-verify-chain').addEventListener('click', () => runChainVerify({ skipRaw: true }));
   $('btn-chain-inspect').addEventListener('click', () => openTamperDiffModal(state.verifyResult));
@@ -12773,7 +13061,7 @@
       }
     }
     const inInput = document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'TEXTAREA');
-    const anyModal = cmdkOpen() || spotOpen() || setupOpen() || updateOpen() || reembedOpen() || postUpdateOpen() || reportOpen() || avatarCropOpen();
+    const anyModal = cmdkOpen() || spotOpen() || setupOpen() || updateOpen() || reembedOpen() || postUpdateOpen() || reportOpen() || avatarCropOpen() || hmacOpen();
     const hasMod = e.metaKey || e.ctrlKey || e.altKey;
 
     if (matchesKeybind(e, 'cmdk') && (hasMod || (!inInput && !anyModal))) {
@@ -12799,6 +13087,7 @@
     if (e.key === 'Escape') { // peel one layer at a time
       const tray = $('tray-popover');
       if (activeDropdownCloser) closeActiveDropdown();
+      else if (hmacOpen()) closeHmacProvisionModal();
       else if (avatarCropOpen()) closeAvatarCropper();
       else if (reportOpen()) closeReportModal();
       else if (updateOpen()) closeUpdateModal();

@@ -167,8 +167,8 @@
       </button>
     </section>
 
-    <!-- Diagonal Hatch Lineage Proportion Bar -->
-    <div class="hatch-bar-wrap">
+    <!-- Diagonal Hatch Lineage Proportion Bar (disabled for now; retained for future repurposing) -->
+    <div class="hatch-bar-wrap hidden">
       <span class="hatch-k" id="hatch-label">LINEAGE SHARE</span>
       <div class="hatch-bar" id="lineage-hatch-bar" role="group" aria-label="Episode share by lineage"></div>
       <div class="hatch-readout" id="hatch-readout"></div>
@@ -240,17 +240,8 @@
           <aside class="graph-sidebar">
             <div class="pane-head">
               <span class="pane-title">TOP CAUSAL HUBS</span>
-              <span class="mono-dim" id="hub-count"></span>
             </div>
             <div class="hub-list" id="hub-list"></div>
-
-            <div class="pane-head">
-              <span class="pane-title">SELECTED NODE</span>
-              <span class="mono-bright" id="graph-hop-badge"></span>
-            </div>
-            <div class="node-detail" id="graph-node-detail">
-              <div class="empty-state">Click a node to inspect it.</div>
-            </div>
           </aside>
 
           <div class="graph-stage">
@@ -276,6 +267,16 @@
             <div class="graph-empty hidden" id="graph-empty"></div>
             <div class="graph-3d-hint" id="graph-3d-hint"></div>
           </div>
+
+          <aside class="graph-inspector">
+            <div class="pane-head">
+              <span class="pane-title">SELECTED NODE</span>
+              <span class="mono-bright" id="graph-hop-badge"></span>
+            </div>
+            <div class="node-detail" id="graph-node-detail">
+              <div class="empty-state">Click a node to inspect it.</div>
+            </div>
+          </aside>
         </div>
       </section>
 
@@ -415,30 +416,29 @@
                 <button class="mini-btn accent" id="btn-open-setup" type="button">SETUP &amp; BACKFILL</button>
               </div>
             </div>
-            <div class="wizard-bar">
-              <div class="wizard-ctrl">
-                <span class="meta-k">KIROKU_AGENT_ID</span>
-                <div id="wiz-agent" class="cselect-mount"></div>
-              </div>
-              <div class="wizard-ctrl wizard-ctrl-fit">
-                <div class="wiz-budget-head">
-                  <span class="meta-k">KIROKU_BRIEF_BUDGET</span>
-                  <span class="wiz-budget-meta" id="wiz-budget-meta"></span>
-                </div>
-                <div id="wiz-budget"></div>
-              </div>
-            </div>
             <div class="harness-grid" id="harness-grid"></div>
-            <div class="pane-head">
-              <span class="pane-title">GENERATED CONFIG</span>
-              <span class="mono-bright" id="wiz-preview-target"></span>
-              <div class="reader-actions">
-                <button class="mini-btn accent" id="btn-apply-mcp" type="button">APPLY MCP</button>
-                <button class="mini-btn" id="btn-copy-cmd" type="button">COPY CMD</button>
-                <button class="mini-btn" id="btn-copy-cfg" type="button">COPY CFG</button>
+            <div class="wiz-inspector" id="wiz-inspector">
+              <div class="pane-head wiz-inspector-head">
+                <span class="pane-title" id="wiz-preview-target">CONFIGURE</span>
+                <div class="reader-actions">
+                  <button class="mini-btn accent" id="btn-apply-mcp" type="button">APPLY MCP</button>
+                  <button class="mini-btn" id="btn-copy-cmd" type="button">COPY CMD</button>
+                  <button class="mini-btn" id="btn-copy-cfg" type="button">COPY CFG</button>
+                </div>
               </div>
+              <div class="wizard-bar" id="wiz-controls">
+                <div class="wizard-ctrl">
+                  <span class="meta-k">DEFAULT LINEAGE <span class="wiz-env-key">KIROKU_AGENT_ID</span></span>
+                  <div id="wiz-agent" class="cselect-mount"></div>
+                </div>
+                <div class="wizard-ctrl wizard-ctrl-fit">
+                  <span class="meta-k">BRIEF BUDGET <span class="wiz-env-key">KIROKU_BRIEF_BUDGET</span></span>
+                  <div id="wiz-budget"></div>
+                  <div class="wiz-budget-meta" id="wiz-budget-meta"></div>
+                </div>
+              </div>
+              <pre class="code-preview" id="wiz-code-preview"></pre>
             </div>
-            <pre class="code-preview" id="wiz-code-preview"></pre>
           </div>
         </div>
       </section>
@@ -622,20 +622,47 @@
   <div class="tray-popover hud-frame hidden" id="tray-popover">
     <div class="hud-corner tl"></div><div class="hud-corner tr"></div>
     <div class="hud-corner bl"></div><div class="hud-corner br"></div>
-    <div class="tray-head">
-      <span class="mono-strong">KIROKU DAEMON</span>
-      <span class="inv-pill-sm" id="tray-status-pill">--</span>
-    </div>
     <div class="tray-grid" id="tray-grid"></div>
     <div class="tray-actions">
       <div class="tray-daemon-row">
-        <button class="mini-btn" id="tray-act-start" type="button">▶ START</button>
-        <button class="mini-btn" id="tray-act-restart" type="button">↻ RESTART</button>
-        <button class="mini-btn" id="tray-act-stop" type="button">■ STOP</button>
+        <button class="mini-btn ops-act-btn accent" id="tray-act-start" type="button">
+          <svg class="ops-act-ico" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><polygon points="3,2 10,6 3,10"/></svg>
+          <span>START DAEMON</span>
+        </button>
+        <button class="mini-btn ops-act-btn" id="tray-act-restart" type="button">
+          <svg class="ops-act-ico" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" aria-hidden="true"><path d="M10.2 5.5A4.2 4.2 0 1 1 8.8 2.6"/><path d="M10.2 1.8v2.7H7.5"/></svg>
+          <span>RESTART</span>
+        </button>
+        <button class="mini-btn ops-act-btn danger" id="tray-act-stop" type="button">
+          <svg class="ops-act-ico" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><rect x="2.5" y="2.5" width="7" height="7"/></svg>
+          <span>STOP</span>
+        </button>
       </div>
-      <button class="mini-btn full-w" id="tray-act-verify" type="button">◈ VERIFY INTEGRITY CHAIN</button>
-      <button class="mini-btn full-w" id="tray-act-backup" type="button">↻ RUN BACKUP NOW</button>
-      <button class="mini-btn full-w" id="tray-act-setup" type="button">✦ SETUP &amp; BACKFILL WIZARD</button>
+      <div class="tray-quick-row">
+        <button class="mini-btn" id="tray-act-verify" type="button">VERIFY CHAIN</button>
+        <button class="mini-btn" id="tray-act-backup" type="button">BACKUP NOW</button>
+      </div>
+      <button class="tray-wizard-link" id="tray-act-setup" type="button">
+        <span>Setup &amp; Backfill Wizard</span>
+        <span aria-hidden="true">→</span>
+      </button>
+    </div>
+  </div>
+
+  <!-- TIER 1 HMAC-SHA256 PROVISIONING MODAL -->
+  <div class="modal-backdrop hidden" id="hmac-backdrop">
+    <div class="hmac-modal hud-frame" role="dialog" aria-modal="true" aria-label="Provision HMAC-SHA256 integrity key">
+      <div class="hud-corner tl"></div><div class="hud-corner tr"></div>
+      <div class="hud-corner bl"></div><div class="hud-corner br"></div>
+      <div class="setup-head">
+        <span class="pane-title">PROVISION TIER 1 HMAC-SHA256 KEY</span>
+        <span class="mono-dim">0600 EXTERNAL FILE</span>
+      </div>
+      <div class="hmac-modal-body" id="hmac-modal-body"></div>
+      <div class="setup-foot">
+        <span class="mono-dim" id="hmac-modal-status"></span>
+        <div class="reader-actions" id="hmac-modal-actions"></div>
+      </div>
     </div>
   </div>
 

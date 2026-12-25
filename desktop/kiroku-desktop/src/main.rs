@@ -5,11 +5,12 @@ use kiroku_desktop_data::{
     BackfillDiscoverSnapshot, BackfillRunRequest, BackfillRunResult, CausalGraph,
     ChainVerifyResult, ChapterDetail, CliActionResult, ConfigSaveRequest, ConfigSaveResult,
     CoreSectionRow, CustomMcpApplyRequest, DaemonControlResult, DesktopStore,
-    EmbedderCatalogSnapshot, EmbedderDownloadResult, EpisodeRow, FactRow, HubNode,
-    IndexProgressSnapshot, InitRequest, InitResult, ItemEvidenceDetails, OpsSnapshot,
-    OverviewStats, PickedAvatarImage, PostUpdateReconcileResult, PostUpdateState, RawTurnRow,
-    RedactedConfigSnapshot, RigorSnapshot, SetupStatusSnapshot, SpotlightResponse,
-    open_verified_github_url, read_avatar_source_image, run_live_event_loop,
+    EmbedderCatalogSnapshot, EmbedderDownloadResult, EpisodeRow, FactRow, HmacProvisionRequest,
+    HmacProvisionResult, HttpTokenCopyResult, HubNode, IndexProgressSnapshot, InitRequest,
+    InitResult, ItemEvidenceDetails, OpsSnapshot, OverviewStats, PickedAvatarImage,
+    PostUpdateReconcileResult, PostUpdateState, RawTurnRow, RedactedConfigSnapshot, RigorSnapshot,
+    SetupStatusSnapshot, SpotlightResponse, TailscaleStatus, open_verified_github_url,
+    read_avatar_source_image, run_live_event_loop,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1267,6 +1268,30 @@ fn run_backup_now(state: State<'_, AppState>) -> Result<CliActionResult, String>
 }
 
 #[tauri::command(async)]
+fn detect_tailscale(state: State<'_, AppState>) -> TailscaleStatus {
+    state.store.detect_tailscale()
+}
+
+#[tauri::command(async)]
+fn copy_http_token_ephemeral(state: State<'_, AppState>) -> Result<HttpTokenCopyResult, String> {
+    state
+        .store
+        .copy_http_token_ephemeral()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn provision_hmac_key(
+    state: State<'_, AppState>,
+    req: HmacProvisionRequest,
+) -> Result<HmacProvisionResult, String> {
+    state
+        .store
+        .provision_hmac_key(&req)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
 fn run_sync_markdown(state: State<'_, AppState>) -> Result<CliActionResult, String> {
     state.store.run_sync_markdown().map_err(|e| e.to_string())
 }
@@ -1704,6 +1729,9 @@ fn main() {
             run_backfill_prepare,
             run_chain_verify,
             run_backup_now,
+            detect_tailscale,
+            copy_http_token_ephemeral,
+            provision_hmac_key,
             run_sync_markdown,
             run_embed_missing,
             daemon_control,

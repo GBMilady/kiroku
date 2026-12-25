@@ -1894,6 +1894,7 @@ name = "kiroku-desktop-data"
 version = "1.5.0"
 dependencies = [
  "anyhow",
+ "getrandom 0.2.17",
  "libc",
  "rusqlite",
  "serde",
