@@ -27,13 +27,20 @@ pub use platform::*;
 
 static CHRONICLE_REV: AtomicU64 = AtomicU64::new(1);
 
-fn bump_chronicle_rev() -> u64 {
+pub(crate) fn bump_chronicle_rev() -> u64 {
     CHRONICLE_REV.fetch_add(1, Ordering::SeqCst) + 1
 }
 
-#[cfg(unix)]
-fn current_chronicle_rev() -> u64 {
+pub(crate) fn current_chronicle_rev() -> u64 {
     CHRONICLE_REV.load(Ordering::SeqCst)
+}
+
+/// Unified live chronicle revision combining direct `ChronicleStore` mutations (Unix + HTTP)
+/// with daemon-level background ticks (`watcher`, `sleep`, explicit bumps).
+pub(crate) fn effective_chronicle_rev(store: &ChronicleStore) -> u64 {
+    store
+        .mutation_generation()
+        .saturating_add(current_chronicle_rev())
 }
 
 /// Sleep for `total_secs` in short 250ms ticks so background maintenance threads exit promptly on shutdown.
@@ -374,10 +381,14 @@ mod platform {
     use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
 
-    use super::{bump_chronicle_rev, current_chronicle_rev};
+    use super::{bump_chronicle_rev, effective_chronicle_rev};
     use crate::config::ChronicleConfig;
     use crate::mcp::{CallContext, handle_jsonrpc_message};
     use crate::storage::ChronicleStore;
+
+    const MAX_UNIX_CLIENTS: usize = 64;
+    const MAX_SOCKET_FRAME_BYTES: usize = 4 * 1024 * 1024;
+    const DAEMON_PROTOCOL_VERSION: u32 = 3;
 
     static DAEMON_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
@@ -686,6 +697,12 @@ mod platform {
             }
             match listener.accept() {
                 Ok((stream, _)) => {
+                    let prev = active_clients.fetch_add(1, Ordering::SeqCst);
+                    if prev >= MAX_UNIX_CLIENTS {
+                        active_clients.fetch_sub(1, Ordering::SeqCst);
+                        drop(stream);
+                        continue;
+                    }
                     let _ = stream.set_nonblocking(false);
                     // 200ms read timeout lets idle client threads wake and exit cleanly in <250ms on shutdown!
                     let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
@@ -694,10 +711,18 @@ mod platform {
                     let sig = Arc::clone(&my_sig);
                     let active = Arc::clone(&active_clients);
                     let dbp = Arc::clone(&db_path_arc);
-                    active.fetch_add(1, Ordering::SeqCst);
+                    struct UnixClientSlotGuard(Arc<AtomicUsize>);
+                    impl Drop for UnixClientSlotGuard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                    let slot_guard = UnixClientSlotGuard(active);
                     thread::spawn(move || {
-                        let _ = handle_daemon_client(st, stream, &sig, &dbp, initial_inode);
-                        active.fetch_sub(1, Ordering::SeqCst);
+                        let _slot = slot_guard;
+                        let _ = catch_unwind(AssertUnwindSafe(|| {
+                            let _ = handle_daemon_client(st, stream, &sig, &dbp, initial_inode);
+                        }));
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -747,6 +772,47 @@ mod platform {
         Ok(())
     }
 
+    enum BoundedLineStatus {
+        Complete,
+        Eof,
+        TooLarge,
+    }
+
+    /// Incrementally read bytes up to `\n` into `out`, strictly enforcing `max_bytes`
+    /// without buffering unbounded frames in memory.
+    fn read_bounded_ndjson_once(
+        reader: &mut BufReader<UnixStream>,
+        out: &mut Vec<u8>,
+        max_bytes: usize,
+    ) -> std::io::Result<BoundedLineStatus> {
+        loop {
+            let buf = reader.fill_buf()?;
+            if buf.is_empty() {
+                return Ok(BoundedLineStatus::Eof);
+            }
+            if let Some(nl_pos) = buf.iter().position(|&b| b == b'\n') {
+                let take = nl_pos + 1;
+                if out.len().saturating_add(take) > max_bytes {
+                    reader.consume(take);
+                    return Ok(BoundedLineStatus::TooLarge);
+                }
+                out.extend_from_slice(&buf[..take]);
+                reader.consume(take);
+                return Ok(BoundedLineStatus::Complete);
+            }
+            let avail = buf.len();
+            if out.len().saturating_add(avail) > max_bytes {
+                reader.consume(avail);
+                return Ok(BoundedLineStatus::TooLarge);
+            }
+            out.extend_from_slice(buf);
+            reader.consume(avail);
+            if out.len() >= max_bytes {
+                return Ok(BoundedLineStatus::TooLarge);
+            }
+        }
+    }
+
     fn handle_daemon_client(
         store: Arc<ChronicleStore>,
         stream: UnixStream,
@@ -756,34 +822,52 @@ mod platform {
     ) -> Result<()> {
         let mut writer = stream.try_clone()?;
         let mut reader = BufReader::new(stream);
-        let mut line = String::new();
+        let mut raw_line: Vec<u8> = Vec::new();
         loop {
             if DAEMON_SHUTDOWN.load(Ordering::SeqCst) {
                 break;
             }
-            match reader.read_line(&mut line) {
-                Ok(0) => {
-                    if line.trim().is_empty() {
+            match read_bounded_ndjson_once(&mut reader, &mut raw_line, MAX_SOCKET_FRAME_BYTES) {
+                Ok(BoundedLineStatus::Eof) => {
+                    if raw_line.iter().all(|b| b.is_ascii_whitespace()) {
                         break; // Clean EOF
                     }
                 }
-                Ok(_) => {
-                    if !line.ends_with('\n') {
-                        // Partial line before EOF — continue until newline or real EOF
-                        continue;
+                Ok(BoundedLineStatus::Complete) => {}
+                Ok(BoundedLineStatus::TooLarge) => {
+                    let reply = DaemonReply {
+                        response: Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": Value::Null,
+                            "error": {
+                                "code": -32600,
+                                "message": "Request frame exceeds 4 MiB limit"
+                            }
+                        })),
+                        daemon_sig: Some(daemon_sig.to_string()),
+                    };
+                    if let Ok(mut out) = serde_json::to_string(&reply) {
+                        out.push('\n');
+                        let _ = writer.write_all(out.as_bytes());
+                        let _ = writer.flush();
                     }
+                    break;
                 }
                 Err(e)
                     if e.kind() == std::io::ErrorKind::WouldBlock
                         || e.kind() == std::io::ErrorKind::TimedOut =>
                 {
                     // Periodic 200ms wakeup so idle client handlers exit immediately on shutdown/inode-swap
-                    // without discarding any partially buffered JSON bytes in `line`!
+                    // without discarding any partially buffered JSON bytes in `raw_line`!
                     continue;
                 }
                 Err(_) => break,
             }
-            let payload = std::mem::take(&mut line);
+            let payload_bytes = std::mem::take(&mut raw_line);
+            let payload = match String::from_utf8(payload_bytes) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
             if payload.trim().is_empty() {
                 continue;
             }
@@ -818,8 +902,8 @@ mod platform {
                             "daemon_sig": daemon_sig,
                             "pid": std::process::id(),
                             "healthy": store.is_healthy(),
-                            "rev": current_chronicle_rev(),
-                            "protocol_version": 2,
+                            "rev": effective_chronicle_rev(&store),
+                            "protocol_version": DAEMON_PROTOCOL_VERSION,
                         }
                     })),
                     daemon_sig: Some(daemon_sig.to_string()),
@@ -839,9 +923,9 @@ mod platform {
                             "daemon_sig": daemon_sig,
                             "pid": std::process::id(),
                             "healthy": store.is_healthy(),
-                            "rev": current_chronicle_rev(),
-                            "protocol_version": 2,
-                            "capabilities": ["version", "status", "subscribe", "shutdown"],
+                            "rev": effective_chronicle_rev(&store),
+                            "protocol_version": DAEMON_PROTOCOL_VERSION,
+                            "capabilities": ["version", "status", "subscribe", "shutdown", "chronicle"],
                         }
                     })),
                     daemon_sig: Some(daemon_sig.to_string()),
@@ -853,12 +937,12 @@ mod platform {
                 continue;
             }
             if method == "daemon/subscribe" {
-                let mut last_rev = current_chronicle_rev();
+                let mut last_rev = effective_chronicle_rev(&store);
                 let hello = json!({
                     "event": "subscribed",
                     "pid": std::process::id(),
                     "rev": last_rev,
-                    "protocol_version": 2,
+                    "protocol_version": DAEMON_PROTOCOL_VERSION,
                 });
                 let mut out = serde_json::to_string(&hello)?;
                 out.push('\n');
@@ -874,7 +958,7 @@ mod platform {
                         DAEMON_SHUTDOWN.store(true, Ordering::SeqCst);
                         break;
                     }
-                    let rev = current_chronicle_rev();
+                    let rev = effective_chronicle_rev(&store);
                     ticks_since_hb += 1;
                     if rev != last_rev {
                         last_rev = rev;
@@ -924,6 +1008,40 @@ mod platform {
                 let _ = writer.write_all(out.as_bytes());
                 let _ = writer.flush();
                 break;
+            }
+            if method.starts_with("chronicle/") {
+                let resp = match catch_unwind(AssertUnwindSafe(|| {
+                    crate::chronicle_rpc::handle_jsonrpc_chronicle(
+                        &store,
+                        &env_msg.request,
+                        Some(json!(0)),
+                    )
+                })) {
+                    Ok(r) => r,
+                    Err(_) => {
+                        if !store.is_healthy() {
+                            DAEMON_SHUTDOWN.store(true, Ordering::SeqCst);
+                        }
+                        Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id.unwrap_or(json!(0)),
+                            "error": {
+                                "code": -32603,
+                                "message": "Internal daemon panic caught safely"
+                            }
+                        }))
+                    }
+                };
+                let reply = DaemonReply {
+                    response: resp,
+                    daemon_sig: Some(daemon_sig.to_string()),
+                };
+                let mut out = serde_json::to_string(&reply)?;
+                out.push('\n');
+                if writer.write_all(out.as_bytes()).is_err() || writer.flush().is_err() {
+                    break;
+                }
+                continue;
             }
 
             let mutates_chronicle = method == "tools/call"
@@ -1407,6 +1525,9 @@ mod platform {
     /// Only read-only / idempotent JSON-RPC calls may safely retry if the daemon drops mid-flight.
     fn is_idempotent_mcp_request(req: &Value) -> bool {
         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+        if method.starts_with("chronicle/") {
+            return true;
+        }
         match method {
             "initialize" | "ping" | "tools/list" => true,
             "tools/call" => {
@@ -1854,25 +1975,26 @@ mod platform {
         // Background maintenance loops ([watcher], [updates], [sleep]) shared identically with Unix
         super::spawn_background_workers(Arc::clone(&store), cfg_for_bg.clone(), &DAEMON_SHUTDOWN);
 
-        // Optional MCP Streamable HTTP (`2025-03-26`) listener — gives Windows a true shared daemon
-        // (1 SQLite WAL connection + 1 ONNX Runtime session + 1 SIMD vector cache across all tabs!)
+        // On Windows (where Unix sockets are unavailable), ALWAYS expose an authenticated local
+        // HTTP IPC listener so Kiroku Chronicle Desktop & MCP clients have zero-SQLite daemon IPC:
+        // uses `cfg.http.bind` when `[http] enabled = true`, or loopback `127.0.0.1:0` otherwise.
         let http_shutdown = Arc::new(AtomicBool::new(false));
         let http_addr_path = cfg_for_bg.data_dir.join(".http_addr");
-        let http_handle = if cfg_for_bg.http.enabled {
-            let tok = crate::http_mcp::load_or_create_http_token(&cfg_for_bg)?;
-            let (bound, h) = crate::http_mcp::start_http_mcp_server(
-                Arc::clone(&store),
-                &cfg_for_bg.http.bind,
-                tok,
-                cfg_for_bg.http.allowed_origins.clone(),
-                Arc::clone(&http_shutdown),
-            )?;
-            let _ = fs::write(&http_addr_path, bound.to_string());
-            Some(h)
+        let bind_addr = if cfg_for_bg.http.enabled {
+            cfg_for_bg.http.bind.as_str()
         } else {
-            let _ = fs::remove_file(&http_addr_path);
-            None
+            "127.0.0.1:0"
         };
+        let tok = crate::http_mcp::load_or_create_http_token(&cfg_for_bg)?;
+        let (bound, h) = crate::http_mcp::start_http_mcp_server(
+            Arc::clone(&store),
+            bind_addr,
+            tok,
+            cfg_for_bg.http.allowed_origins.clone(),
+            Arc::clone(&http_shutdown),
+        )?;
+        let _ = fs::write(&http_addr_path, bound.to_string());
+        let http_handle = Some(h);
 
         let mut last_hb = Instant::now();
         while !DAEMON_SHUTDOWN.load(Ordering::SeqCst) {

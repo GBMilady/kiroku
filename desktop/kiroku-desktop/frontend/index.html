@@ -28,6 +28,14 @@
       <div class="boot-track" aria-hidden="true">
         <div class="boot-bar" id="boot-bar"></div>
       </div>
+      <div class="boot-seq hidden" id="boot-seq">
+        <div class="boot-seq-hd">
+          <span id="boot-seq-hd-left">DAEMON PREFLIGHT</span>
+          <span class="boot-seq-badge" id="boot-seq-badge">CHECKING</span>
+        </div>
+        <div class="boot-seq-steps" id="boot-seq-steps"></div>
+        <div class="boot-seq-foot hidden" id="boot-seq-foot"></div>
+      </div>
     </div>
     <div class="boot-shutter" aria-hidden="true"></div>
   </div>
@@ -59,7 +67,7 @@
       <div class="top-actions">
         <button id="btn-update-avail" class="update-pill-btn hidden" type="button" title="Update Available — View Changelog &amp; Install">
           <span class="upd-arrow">↑</span>
-          <span id="update-pill-text">v1.5.0 → v1.5.1</span>
+          <span id="update-pill-text">UPDATE AVAILABLE</span>
         </button>
         <button id="btn-cmdk" class="cmdk-trigger-btn" title="Command Palette (⌘K)" aria-label="Command Palette (⌘K)">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square">
@@ -178,16 +186,17 @@
     <main class="workspace" id="workspace">
       <div class="scan-wipe" id="scan-wipe"></div>
 
-      <!-- Shown when the chronicle cannot be opened at all -->
+      <!-- Shown when the daemon or chronicle store cannot be reached -->
       <div class="fault-panel hidden" id="fault-panel" role="alert">
         <div class="fault-card hud-frame">
           <div class="hud-corner tl"></div><div class="hud-corner tr"></div>
           <div class="hud-corner bl"></div><div class="hud-corner br"></div>
-          <span class="pane-title">CHRONICLE UNAVAILABLE</span>
+          <span class="pane-title" id="fault-title">DAEMON / CHRONICLE UNAVAILABLE</span>
           <div class="fault-msg" id="fault-msg"></div>
-          <div class="mono-dim">Initialize a new store with Setup, or set KIROKU_DESKTOP_DB to point at an existing chronicle.db.</div>
+          <div class="mono-dim">Kiroku Chronicle communicates exclusively through the shared Kiroku daemon. Start the daemon or initialize a new store with First-Time Setup.</div>
           <div class="reader-actions">
-            <button class="inv-btn" id="btn-fault-setup" type="button">FIRST-TIME SETUP →</button>
+            <button class="inv-btn" id="btn-fault-start-daemon" type="button">▶ START DAEMON</button>
+            <button class="mini-btn" id="btn-fault-setup" type="button">FIRST-TIME SETUP →</button>
             <button class="mini-btn" id="btn-fault-retry" type="button">RETRY</button>
           </div>
         </div>

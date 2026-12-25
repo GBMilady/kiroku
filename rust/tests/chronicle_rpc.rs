@@ -1,0 +1,877 @@
+//! Integration tests for all 18 read-only `chronicle/*` JSON-RPC methods,
+//! read-only WAL pool concurrency, Unix socket daemon v3 roundtrip + frame cap,
+//! and authenticated Streamable HTTP `chronicle/*` + live SSE push (Issue #45).
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+use kiroku::chronicle_rpc::{dispatch, handle_jsonrpc_chronicle};
+use kiroku::config::ChronicleConfig;
+use kiroku::http_mcp::{
+    build_hmac_auth_header, forward_jsonrpc_over_http, normalize_mcp_url, start_http_mcp_server,
+};
+use kiroku::mcp::CallContext;
+use kiroku::models::{EvidenceLink, RawTurn};
+use kiroku::storage::{AmendOpts, ChronicleStore, FactRigorOpts, RecordEpisodeOpts};
+
+fn test_cfg(dir: &TempDir) -> ChronicleConfig {
+    let mut cfg = ChronicleConfig::for_test(dir.path().to_path_buf());
+    cfg.default_agent_id = "neon".to_string();
+    cfg.user_aliases = vec!["user".to_string(), "kirtaner".to_string()];
+    cfg.rigor.mode = "advisory".to_string();
+    cfg.watcher.enabled = false;
+    cfg.sleep.enabled = false;
+    cfg.updates.check_enabled = false;
+    cfg.updates.auto_sync_harnesses = false;
+    cfg.backup.enabled = false;
+    cfg.http.enabled = false;
+    cfg
+}
+
+struct SeedIds {
+    ep1_id: String,
+    ep2_id: String,
+    ch_id: String,
+    fact_active_id: String,
+    fact_retired_id: String,
+    zstd_raw_id: String,
+    zstd_raw_text: String,
+}
+
+fn seed_rich_store(store: &ChronicleStore) -> SeedIds {
+    // 1. Core memory sections
+    store
+        .core_update(
+            "identity",
+            "Shared group chronicle identity with phoenix beacon.",
+            "seed group core",
+            Some("group"),
+        )
+        .unwrap();
+    store
+        .core_update(
+            "profile",
+            "User prefers fast local-first Rust tools with phoenix beacon.",
+            "seed user core",
+            Some("user"),
+        )
+        .unwrap();
+    store
+        .core_update(
+            "voice",
+            "Neon-chan bubbly voice anchor.",
+            "seed neon core",
+            Some("neon"),
+        )
+        .unwrap();
+
+    // 2. Episodes with rigor metadata + causal links
+    let ep1 = store
+        .record_episode(
+            "Phoenix Beacon Initial Observation",
+            "Observed the phoenix beacon signal in the local telemetry harness.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                visibility: "group",
+                category: "engineering",
+                significance: "high",
+                mood: Some("excited"),
+                tags: vec!["phoenix".to_string(), "telemetry".to_string()],
+                people: vec!["kirtaner".to_string()],
+                projects: vec!["kiroku".to_string()],
+                pinned: true,
+                epistemic_status: Some("inferred"),
+                evidence_basis: Some("observed_directly"),
+                evidence_ref: Some("bench/telemetry.log"),
+                embed: false,
+                ..RecordEpisodeOpts::default()
+            },
+        )
+        .unwrap();
+
+    // Transition ep1 from inferred -> confirmed so epistemic_transitions is populated
+    store
+        .amend_item(
+            "episode",
+            &ep1.id,
+            AmendOpts {
+                epistemic_status: Some("confirmed"),
+                evidence_ref: Some("bench/telemetry-verified.log"),
+                reason: "reproduced across two independent runs",
+                caller_agent: Some("neon"),
+                ..AmendOpts::default()
+            },
+        )
+        .unwrap();
+
+    let ep2 = store
+        .record_episode(
+            "Opus Independent Audit",
+            "Opus independently verified the phoenix beacon protocol and daemon framing.",
+            RecordEpisodeOpts {
+                author_agent: Some("opus"),
+                visibility: "group",
+                category: "research",
+                significance: "high",
+                tags: vec!["audit".to_string()],
+                projects: vec!["kiroku".to_string()],
+                caused_by: vec![ep1.id.clone()],
+                evidence_links: vec![EvidenceLink {
+                    rel: "independently_reproduced".to_string(),
+                    target_id: ep1.id.clone(),
+                }],
+                epistemic_status: Some("confirmed"),
+                evidence_ref: Some("audit/report.md"),
+                embed: false,
+                ..RecordEpisodeOpts::default()
+            },
+        )
+        .unwrap();
+
+    // 3. Chapter consolidating ep1 & ep2
+    let ch = store
+        .consolidate_chapter(
+            "era",
+            "2026-12-01",
+            "2026-12-25",
+            "The Phoenix Beacon Era",
+            "Consolidated summary of phoenix beacon architecture and daemon cutover.",
+            &[ep1.id.clone(), ep2.id.clone()],
+            Some("neon"),
+            Some("neon"),
+            &["phoenix".to_string(), "daemon".to_string()],
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+
+    // 4. Facts: one superseded/retired + one active with rigor metadata
+    let old_fact = store
+        .fact_set_with_rigor(
+            "kiroku",
+            "desktop_db_access",
+            "direct rusqlite phoenix beacon legacy",
+            "group",
+            Some("neon"),
+            None,
+            None,
+            Some(&ep1.id),
+            Some(0.9),
+            "legacy v1.4.12 behavior",
+            true,
+            false,
+            FactRigorOpts {
+                epistemic_status: Some("confirmed"),
+                evidence_ref: Some("desktop/desktop-data/src/lib.rs"),
+                ..FactRigorOpts::default()
+            },
+        )
+        .unwrap();
+    let fact_retired_id = old_fact["fact"]["id"].as_str().unwrap().to_string();
+
+    let new_fact = store
+        .fact_set_with_rigor(
+            "kiroku",
+            "desktop_db_access",
+            "daemon chronicle/* JSON-RPC with phoenix beacon",
+            "group",
+            Some("opus"),
+            None,
+            None,
+            Some(&ep2.id),
+            Some(1.0),
+            "Issue #45 zero-rusqlite cutover",
+            true,
+            false,
+            FactRigorOpts {
+                epistemic_status: Some("confirmed"),
+                evidence_ref: Some("rust/src/chronicle_rpc.rs"),
+                ..FactRigorOpts::default()
+            },
+        )
+        .unwrap();
+    let fact_active_id = new_fact["fact"]["id"].as_str().unwrap().to_string();
+
+    // 5. Raw turns: long Zstd-compressed turn (>250 bytes), duplicate re-ingested turn,
+    //    Hermes profile turn, and Claude Code turn for roster/harness inference.
+    let zstd_raw_text = format!(
+        "[T3 Code: thread bootstrap.] Phoenix beacon long Zstd-compressed payload: {}",
+        "deterministic compressible telemetry segment ".repeat(12)
+    );
+    let turns = vec![
+        RawTurn {
+            id: "raw-zstd-1".to_string(),
+            conversation_id: "cc:session-alpha".to_string(),
+            step_index: 1,
+            role: "assistant".to_string(),
+            occurred_at: "2026-12-25T01:00:00Z".to_string(),
+            local_date: "2026-12-25".to_string(),
+            thread_title: "Daemon RPC Refactor".to_string(),
+            workspace: "Kiroku".to_string(),
+            content: zstd_raw_text.clone(),
+            author_agent: "opus".to_string(),
+            model_name: "claude-opus-4-6".to_string(),
+            thread_kind: "coding".to_string(),
+            char_count: zstd_raw_text.chars().count(),
+            is_subagent: false,
+        },
+        // Exact duplicate content/conversation/occurred_at/role with different id & step_index (should deduplicate!)
+        RawTurn {
+            id: "raw-zstd-1-dup".to_string(),
+            conversation_id: "cc:session-alpha".to_string(),
+            step_index: 2,
+            role: "assistant".to_string(),
+            occurred_at: "2026-12-25T01:00:00Z".to_string(),
+            local_date: "2026-12-25".to_string(),
+            thread_title: "Daemon RPC Refactor".to_string(),
+            workspace: "Kiroku".to_string(),
+            content: zstd_raw_text.clone(),
+            author_agent: "opus".to_string(),
+            model_name: "claude-opus-4-6".to_string(),
+            thread_kind: "coding".to_string(),
+            char_count: zstd_raw_text.chars().count(),
+            is_subagent: false,
+        },
+        RawTurn {
+            id: "raw-hermes-1".to_string(),
+            conversation_id: "hermes:leona:sess-42".to_string(),
+            step_index: 0,
+            role: "user".to_string(),
+            occurred_at: "2026-12-25T02:00:00Z".to_string(),
+            local_date: "2026-12-25".to_string(),
+            thread_title: "Leona Morning Check".to_string(),
+            workspace: "unknown".to_string(),
+            content: "Short plaintext turn from Leona profile.".to_string(),
+            author_agent: "leona".to_string(),
+            model_name: "hermes-4".to_string(),
+            thread_kind: "chat".to_string(),
+            char_count: 40,
+            is_subagent: false,
+        },
+    ];
+    store.index_raw_turns(&turns, false).unwrap();
+
+    SeedIds {
+        ep1_id: ep1.id,
+        ep2_id: ep2.id,
+        ch_id: ch.id,
+        fact_active_id,
+        fact_retired_id,
+        zstd_raw_id: "raw-zstd-1".to_string(),
+        zstd_raw_text,
+    }
+}
+
+#[test]
+fn test_all_18_chronicle_rpc_methods_and_bounds() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_cfg(&tmp);
+    let store = ChronicleStore::open(cfg).unwrap();
+    let ids = seed_rich_store(&store);
+
+    // 1. chronicle/overview
+    let ov = dispatch(&store, "chronicle/overview", &json!({})).unwrap();
+    assert_eq!(ov["episodes"], 2);
+    assert_eq!(ov["chapters"], 1);
+    assert_eq!(ov["facts_active"], 1);
+    assert_eq!(ov["facts_total"], 2);
+    assert_eq!(ov["raw_turns"], 3);
+    assert!(ov["causal_links"].as_i64().unwrap() >= 2);
+    assert!(ov["core_sections"].as_i64().unwrap() >= 3);
+    assert!(ov["db_size_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(ov["has_rigor_schema"], true);
+    assert!(ov["rigor_tagged_count"].as_i64().unwrap() >= 3);
+    assert!(
+        ov["known_projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "kiroku")
+    );
+    assert!(
+        ov["known_categories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "engineering")
+    );
+    assert!(!ov["earliest_date"].as_str().unwrap().is_empty());
+    assert!(!ov["latest_date"].as_str().unwrap().is_empty());
+    assert!(!ov["daily_activity"].as_array().unwrap().is_empty());
+    assert_eq!(ov["lineages"].as_array().unwrap().len(), 2);
+
+    // 2. chronicle/index_progress
+    let ip = dispatch(&store, "chronicle/index_progress", &json!({})).unwrap();
+    assert_eq!(ip["scopes"].as_array().unwrap().len(), 4);
+    assert_eq!(ip["total_items"], 2 + 1 + 2 + 3);
+    assert_eq!(ip["embed_lock_active"], false);
+
+    // 3. chronicle/list_episodes (filters + search + pagination bounds)
+    let eps = dispatch(
+        &store,
+        "chronicle/list_episodes",
+        &json!({ "author": "opus", "category": "research", "epistemic_status": "confirmed", "query": "phoenix", "limit": 99999, "offset": -5 }),
+    )
+    .unwrap();
+    let eps_arr = eps.as_array().unwrap();
+    assert_eq!(eps_arr.len(), 1);
+    assert_eq!(eps_arr[0]["id"], ids.ep2_id);
+    assert!(eps_arr[0]["link_count"].as_i64().unwrap() >= 1);
+    assert_eq!(eps_arr[0]["epistemic_status"], "confirmed");
+
+    // 4. chronicle/list_chapters
+    let chs = dispatch(
+        &store,
+        "chronicle/list_chapters",
+        &json!({ "author": "neon", "query": "phoenix", "limit": 10, "offset": 0 }),
+    )
+    .unwrap();
+    let chs_arr = chs.as_array().unwrap();
+    assert_eq!(chs_arr.len(), 1);
+    assert_eq!(chs_arr[0]["id"], ids.ch_id);
+    assert_eq!(chs_arr[0]["title"], "The Phoenix Beacon Era");
+
+    // 5. chronicle/chapter_detail
+    let ch_det = dispatch(
+        &store,
+        "chronicle/chapter_detail",
+        &json!({ "id": ids.ch_id }),
+    )
+    .unwrap();
+    assert_eq!(ch_det["id"], ids.ch_id);
+    assert_eq!(ch_det["level"], "era");
+    assert_eq!(ch_det["tags"], json!(["phoenix", "daemon"]));
+
+    // 6. chronicle/search (all 5 kinds, Zstd raw_index decoded & deduplicated!)
+    let sr = dispatch(
+        &store,
+        "chronicle/search",
+        &json!({ "query": "phoenix beacon", "limit": 50 }),
+    )
+    .unwrap();
+    assert_eq!(sr["counts"]["episode"], 2);
+    assert_eq!(sr["counts"]["chapter"], 1);
+    assert_eq!(sr["counts"]["fact"], 2);
+    assert_eq!(sr["counts"]["core"], 2);
+    // Two identical raw rows collapse to 1 deduplicated raw match!
+    assert_eq!(sr["counts"]["raw"], 1);
+    assert_eq!(sr["total"], 8);
+    assert_eq!(sr["hits"].as_array().unwrap().len(), 8);
+
+    // Kind filter returns only requested kind while preserving full counts
+    let sr_raw = dispatch(
+        &store,
+        "chronicle/search",
+        &json!({ "query": "phoenix beacon", "kind": "raw", "limit": 10 }),
+    )
+    .unwrap();
+    assert_eq!(sr_raw["counts"]["episode"], 2);
+    assert_eq!(sr_raw["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(sr_raw["hits"][0]["kind"], "raw");
+
+    // 7. chronicle/top_hubs
+    let hubs = dispatch(&store, "chronicle/top_hubs", &json!({ "limit": 5 })).unwrap();
+    let hubs_arr = hubs.as_array().unwrap();
+    assert!(!hubs_arr.is_empty());
+    assert!(hubs_arr.iter().any(|h| h["id"] == ids.ep1_id));
+
+    // 8. chronicle/causal_graph (explicit center_id & default hub)
+    let cg = dispatch(
+        &store,
+        "chronicle/causal_graph",
+        &json!({ "center_id": ids.ep1_id }),
+    )
+    .unwrap();
+    assert_eq!(cg["center_id"], ids.ep1_id);
+    assert_eq!(cg["has_rigor_data"], true);
+    assert!(cg["nodes"].as_array().unwrap().len() >= 2);
+    assert!(!cg["edges"].as_array().unwrap().is_empty());
+
+    let cg_default = dispatch(&store, "chronicle/causal_graph", &json!({})).unwrap();
+    assert!(!cg_default["center_id"].as_str().unwrap().is_empty());
+
+    // 9. chronicle/full_constellation
+    let fc = dispatch(&store, "chronicle/full_constellation", &json!({})).unwrap();
+    assert_eq!(fc["nodes"].as_array().unwrap().len(), 3); // 1 chapter + 2 episodes
+    assert!(!fc["edges"].as_array().unwrap().is_empty());
+    assert_eq!(fc["has_rigor_data"], true);
+
+    // 10. chronicle/list_core_sections
+    let cs = dispatch(&store, "chronicle/list_core_sections", &json!({})).unwrap();
+    let cs_arr = cs.as_array().unwrap();
+    assert!(cs_arr.len() >= 3);
+    assert_eq!(cs_arr[0]["scope"], "group");
+    assert_eq!(cs_arr[1]["scope"], "user");
+
+    // 11. chronicle/list_facts (active only vs include_retired + query)
+    let facts_active = dispatch(
+        &store,
+        "chronicle/list_facts",
+        &json!({ "include_retired": false }),
+    )
+    .unwrap();
+    assert_eq!(facts_active.as_array().unwrap().len(), 1);
+    assert_eq!(facts_active[0]["id"], ids.fact_active_id);
+    assert_eq!(facts_active[0]["is_active"], true);
+
+    let facts_all = dispatch(
+        &store,
+        "chronicle/list_facts",
+        &json!({ "include_retired": true, "query": "phoenix" }),
+    )
+    .unwrap();
+    assert_eq!(facts_all.as_array().unwrap().len(), 2);
+    assert_eq!(facts_all[0]["id"], ids.fact_active_id);
+    assert_eq!(facts_all[1]["id"], ids.fact_retired_id);
+    assert_eq!(facts_all[1]["is_active"], false);
+
+    // 12. chronicle/item_evidence
+    let ev = dispatch(
+        &store,
+        "chronicle/item_evidence",
+        &json!({ "item_type": "episode", "item_id": ids.ep1_id }),
+    )
+    .unwrap();
+    assert!(!ev["edges"].as_array().unwrap().is_empty());
+    assert!(!ev["transitions"].as_array().unwrap().is_empty());
+    assert_eq!(ev["transitions"][0]["from_epistemic_status"], "inferred");
+    assert_eq!(ev["transitions"][0]["to_epistemic_status"], "confirmed");
+
+    // 13. chronicle/rigor_snapshot
+    let rs = dispatch(&store, "chronicle/rigor_snapshot", &json!({})).unwrap();
+    assert_eq!(rs["has_schema"], true);
+    assert_eq!(rs["mode"], "advisory");
+    assert_eq!(rs["tagged_episodes"], 2);
+    assert_eq!(rs["tagged_facts"], 1);
+    assert!(rs["evidence_links"].as_i64().unwrap() >= 1);
+    assert!(rs["transitions_count"].as_i64().unwrap() >= 1);
+    assert_eq!(rs["entropy"]["confirmed"], 3);
+
+    // 14. chronicle/ops_db_snapshot
+    let ops = dispatch(&store, "chronicle/ops_db_snapshot", &json!({})).unwrap();
+    assert!(ops["schema_version"].as_i64().unwrap() >= 4);
+    assert!(ops["db_size_bytes"].as_u64().unwrap() > 0);
+    assert!(!ops["integrity_heads"].as_array().unwrap().is_empty());
+    assert!(!ops["backlog"].as_array().unwrap().is_empty());
+    assert!(ops["pending_sessions_hint"].as_i64().unwrap() >= 2);
+    assert!(!ops["activity_30d"].as_array().unwrap().is_empty());
+
+    // 15. chronicle/list_raw_turns (Zstd decoded + deduplicated + boilerplate stripped + unknown workspace normalized)
+    let raw_all = dispatch(&store, "chronicle/list_raw_turns", &json!({ "limit": 50 })).unwrap();
+    let raw_arr = raw_all.as_array().unwrap();
+    assert_eq!(raw_arr.len(), 2); // 3 rows with 1 exact duplicate -> 2 unique rows
+    assert_eq!(raw_arr[0]["id"], "raw-hermes-1");
+    assert_eq!(raw_arr[0]["workspace"], ""); // "unknown" normalized to ""
+    assert!(
+        raw_arr[1]["snippet"]
+            .as_str()
+            .unwrap()
+            .starts_with("Phoenix beacon long Zstd-compressed payload:")
+    );
+
+    let raw_q = dispatch(
+        &store,
+        "chronicle/list_raw_turns",
+        &json!({ "query": "deterministic compressible" }),
+    )
+    .unwrap();
+    assert_eq!(raw_q.as_array().unwrap().len(), 1);
+
+    // 16. chronicle/raw_turn_content (Zstd transparent decompression)
+    let raw_body = dispatch(
+        &store,
+        "chronicle/raw_turn_content",
+        &json!({ "id": ids.zstd_raw_id }),
+    )
+    .unwrap();
+    assert_eq!(raw_body["content"], ids.zstd_raw_text);
+
+    // 17. chronicle/agent_roster_db
+    let roster = dispatch(&store, "chronicle/agent_roster_db", &json!({})).unwrap();
+    let aids: Vec<String> = roster["agent_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert!(aids.contains(&"neon".to_string()));
+    assert!(aids.contains(&"opus".to_string()));
+    assert!(aids.contains(&"leona".to_string()));
+    assert_eq!(roster["inferred_harnesses"]["opus"], "claude");
+    assert_eq!(roster["inferred_harnesses"]["leona"], "hermes");
+    assert_eq!(roster["inferred_profiles"]["leona"], "leona");
+
+    // 18. chronicle/setup_db_probe
+    let probe = dispatch(&store, "chronicle/setup_db_probe", &json!({})).unwrap();
+    assert_eq!(probe["db_exists"], true);
+    assert_eq!(probe["episodes"], 2);
+    assert_eq!(probe["raw_turns"], 3);
+
+    // Error handling: unknown method -> -32601, missing required param -> -32602
+    let unknown_resp = handle_jsonrpc_chronicle(
+        &store,
+        &json!({"jsonrpc": "2.0", "id": 7, "method": "chronicle/nope", "params": {}}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(unknown_resp["error"]["code"], -32601);
+
+    let bad_param_resp = handle_jsonrpc_chronicle(
+        &store,
+        &json!({"jsonrpc": "2.0", "id": 8, "method": "chronicle/chapter_detail", "params": {}}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(bad_param_resp["error"]["code"], -32602);
+}
+
+#[test]
+fn test_read_only_wal_pool_concurrent_reads() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_cfg(&tmp);
+    let store = Arc::new(ChronicleStore::open(cfg).unwrap());
+    let _ids = seed_rich_store(&store);
+
+    let mut handles = Vec::new();
+    for t in 0..8 {
+        let st = Arc::clone(&store);
+        handles.push(thread::spawn(move || {
+            for i in 0..10 {
+                let ov = dispatch(&st, "chronicle/overview", &json!({})).unwrap();
+                assert_eq!(ov["episodes"], 2);
+                if (t + i) % 2 == 0 {
+                    let sr = dispatch(
+                        &st,
+                        "chronicle/search",
+                        &json!({ "query": "phoenix beacon" }),
+                    )
+                    .unwrap();
+                    assert_eq!(sr["total"], 8);
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert!(store.is_healthy());
+}
+
+#[test]
+fn test_http_mcp_chronicle_rpc_and_sse_live_push() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_cfg(&tmp);
+    let store = Arc::new(ChronicleStore::open(cfg.clone()).unwrap());
+    let ids = seed_rich_store(&store);
+
+    let token = "test_chronicle_rpc_token_0123456789abcdef0123456789abcdef".to_string();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let (addr, handle) = start_http_mcp_server(
+        Arc::clone(&store),
+        "127.0.0.1:0",
+        token.clone(),
+        vec![],
+        Arc::clone(&shutdown),
+    )
+    .unwrap();
+
+    let mcp_url = normalize_mcp_url(&addr.to_string());
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(Duration::from_secs(3))
+        .timeout_read(Duration::from_secs(5))
+        .build();
+    let ctx = CallContext {
+        default_agent_id: "neon".to_string(),
+        thread_id: None,
+        brief_budget: Some(8192),
+    };
+    let mut sid: Option<String> = None;
+
+    // 1. Authenticated chronicle/overview over POST /mcp
+    let ov_resp = forward_jsonrpc_over_http(
+        &agent,
+        &mcp_url,
+        &token,
+        &ctx,
+        &mut sid,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "chronicle/overview",
+            "params": {}
+        }),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(ov_resp["result"]["episodes"], 2);
+    assert_eq!(ov_resp["result"]["raw_turns"], 3);
+
+    // 2. Authenticated chronicle/raw_turn_content (Zstd) over POST /mcp
+    let raw_resp = forward_jsonrpc_over_http(
+        &agent,
+        &mcp_url,
+        &token,
+        &ctx,
+        &mut sid,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "chronicle/raw_turn_content",
+            "params": { "id": ids.zstd_raw_id }
+        }),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(raw_resp["result"]["content"], ids.zstd_raw_text);
+
+    // 3. Authenticated daemon/status over POST /mcp reports protocol_version=3 + chronicle
+    let status_resp = forward_jsonrpc_over_http(
+        &agent,
+        &mcp_url,
+        &token,
+        &ctx,
+        &mut sid,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "daemon/status",
+            "params": {}
+        }),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(status_resp["result"]["protocol_version"], 3);
+    assert!(
+        status_resp["result"]["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "chronicle")
+    );
+
+    // 4. Open SSE stream on GET /mcp, perform a mutating kiroku_record via POST /mcp,
+    //    and verify `event: chronicle_changed` arrives over SSE!
+    let mut sse_stream = TcpStream::connect(addr).unwrap();
+    sse_stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let (auth_hdr, _nonce) = build_hmac_auth_header(&token, "GET", "/mcp", "", b"");
+    let sse_req = format!(
+        "GET /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {auth_hdr}\r\nAccept: text/event-stream\r\n\r\n"
+    );
+    sse_stream.write_all(sse_req.as_bytes()).unwrap();
+    sse_stream.flush().unwrap();
+
+    let mut sse_reader = BufReader::new(sse_stream);
+    let mut line = String::new();
+    let mut saw_ready = false;
+    while sse_reader.read_line(&mut line).unwrap() > 0 {
+        if line.contains("kiroku-mcp-ready") {
+            saw_ready = true;
+            break;
+        }
+        line.clear();
+    }
+    assert!(saw_ready, "SSE stream did not emit ready marker");
+
+    // Mutate chronicle via HTTP MCP `kiroku_record`
+    let rec_resp = forward_jsonrpc_over_http(
+        &agent,
+        &mcp_url,
+        &token,
+        &ctx,
+        &mut sid,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "kiroku_record",
+                "arguments": {
+                    "author_agent": "neon",
+                    "title": "SSE Trigger Episode",
+                    "narrative": "Testing live SSE push on HTTP MCP mutation.",
+                    "category": "engineering"
+                }
+            }
+        }),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(rec_resp.get("result").is_some());
+
+    let mut saw_event = false;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        line.clear();
+        match sse_reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                if line.contains("event: chronicle_changed") {
+                    saw_event = true;
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    assert!(saw_event, "expected event: chronicle_changed over HTTP SSE");
+
+    shutdown.store(true, Ordering::SeqCst);
+    drop(sse_reader);
+    let _ = handle.join();
+}
+
+#[cfg(unix)]
+#[test]
+fn test_unix_daemon_chronicle_rpc_roundtrip_and_frame_cap() {
+    use std::os::unix::net::UnixStream;
+
+    let tmp = TempDir::new().unwrap();
+    // Ensure tight private permissions on temp dir for daemon security check
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let mut cfg = test_cfg(&tmp);
+    cfg.socket_path = tmp.path().join("kiroku.sock");
+    let sock_path = cfg.socket_path.clone();
+
+    let ids = {
+        let store = ChronicleStore::open(cfg.clone()).unwrap();
+        seed_rich_store(&store)
+    };
+
+    let cfg_daemon = cfg.clone();
+    let daemon_thread = thread::spawn(move || kiroku::daemon::run_daemon(cfg_daemon));
+
+    // Wait up to 5s for daemon socket to come online
+    let mut connected = None;
+    for _ in 0..200 {
+        if let Ok(s) = UnixStream::connect(&sock_path) {
+            connected = Some(s);
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let mut stream = connected.expect("daemon Unix socket failed to bind");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+    let mut send_rpc = |req: Value| -> Value {
+        let env = json!({
+            "default_agent_id": "neon",
+            "thread_id": null,
+            "request": req,
+        });
+        let mut wire = serde_json::to_string(&env).unwrap();
+        wire.push('\n');
+        stream.write_all(wire.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut resp_line = String::new();
+        reader.read_line(&mut resp_line).unwrap();
+        let reply: Value = serde_json::from_str(&resp_line).unwrap();
+        reply["response"].clone()
+    };
+
+    // 1. daemon/status reports protocol_version 3 and "chronicle" capability
+    let st = send_rpc(json!({"jsonrpc": "2.0", "id": 1, "method": "daemon/status"}));
+    assert_eq!(st["result"]["protocol_version"], 3);
+    let caps: Vec<String> = st["result"]["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        caps,
+        vec!["version", "status", "subscribe", "shutdown", "chronicle"]
+    );
+
+    // 2. chronicle/overview over Unix socket
+    let ov = send_rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "chronicle/overview",
+        "params": {}
+    }));
+    assert_eq!(ov["result"]["episodes"], 2);
+    assert_eq!(ov["result"]["chapters"], 1);
+    assert_eq!(ov["result"]["raw_turns"], 3);
+
+    // 3. chronicle/raw_turn_content (Zstd) over Unix socket
+    let rc = send_rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "chronicle/raw_turn_content",
+        "params": { "id": ids.zstd_raw_id }
+    }));
+    assert_eq!(rc["result"]["content"], ids.zstd_raw_text);
+
+    // 4. chronicle/search over Unix socket
+    let sr = send_rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "chronicle/search",
+        "params": { "query": "phoenix beacon", "limit": 20 }
+    }));
+    assert_eq!(sr["result"]["total"], 8);
+    let counts: HashMap<String, usize> =
+        serde_json::from_value(sr["result"]["counts"].clone()).unwrap();
+    assert_eq!(counts.get("raw"), Some(&1));
+
+    // 5. Unknown chronicle/* method returns JSON-RPC -32601
+    let err = send_rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "chronicle/does_not_exist",
+        "params": {}
+    }));
+    assert_eq!(err["error"]["code"], -32601);
+
+    // 6. Oversized >4 MiB frame on a separate client connection is rejected cleanly without crashing daemon
+    {
+        let mut big = UnixStream::connect(&sock_path).unwrap();
+        big.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        big.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        let chunk = vec![b'a'; 64 * 1024];
+        for _ in 0..70 {
+            if big.write_all(&chunk).is_err() {
+                break;
+            }
+        }
+        let _ = big.write_all(b"\n");
+        let _ = big.flush();
+        let mut buf = String::new();
+        let _ = big.read_to_string(&mut buf);
+        if !buf.is_empty() {
+            let reply: Value = serde_json::from_str(buf.lines().next().unwrap()).unwrap();
+            assert_eq!(reply["response"]["error"]["code"], -32600);
+        }
+    }
+
+    // 7. Daemon is still alive and healthy after oversized frame! Shut it down cleanly.
+    let sd = send_rpc(json!({"jsonrpc": "2.0", "id": 6, "method": "daemon/shutdown"}));
+    assert_eq!(sd["result"]["shutting_down"], true);
+    drop(reader);
+    drop(stream);
+
+    daemon_thread.join().unwrap().unwrap();
+}

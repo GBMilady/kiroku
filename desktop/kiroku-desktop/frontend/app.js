@@ -163,7 +163,10 @@
     selectedRaw: null,
     selectedAuthor: null,
     rawViewMode: 'formatted',
-    rawContentCache: {},
+    rawContentCache: new Map(),
+    autoStartDaemonTried: false,
+    userStoppedDaemon: false,
+    lastDaemonOnline: null,
     selectedEpistemicStatus: 'all',
     pinnedItem: null,
     lineagesExpanded: false,
@@ -2243,7 +2246,33 @@
       if (state.overview) {
         if (!background) reportFault('REFRESH FAILED')(err);
       } else {
-        $('fault-msg').textContent = errText(err);
+        const msg = errText(err);
+        const daemonOutdated = /does not support `chronicle\/|upgrade\/restart daemon/i.test(msg);
+        const daemonDown = daemonOutdated || /daemon|socket|connect|offline|rpc|chronicle\//i.test(msg);
+        if (daemonDown && !state.autoStartDaemonTried && !state.userStoppedDaemon) {
+          state.autoStartDaemonTried = true;
+          try {
+            const st = await invoke('get_setup_status').catch(() => null);
+            if (st) state.setup.status = st;
+            if (st && st.db_exists && st.kiroku_bin) {
+              await invoke('daemon_control', { action: daemonOutdated ? 'restart' : 'start' });
+              refreshInFlight = false;
+              if (!background) {
+                btn.disabled = false;
+                btn.classList.remove('busy');
+              }
+              return refreshAll({ background });
+            }
+          } catch (_) { /* fall through to recovery panel */ }
+        }
+        const fTitle = $('fault-title');
+        if (fTitle) fTitle.textContent = daemonOutdated ? 'DAEMON RESTART / UPGRADE REQUIRED' : (daemonDown ? 'KIROKU DAEMON OFFLINE' : 'CHRONICLE UNAVAILABLE');
+        const fBtn = $('btn-fault-start-daemon');
+        if (fBtn) {
+          fBtn.dataset.action = daemonOutdated ? 'restart' : 'start';
+          fBtn.textContent = daemonOutdated ? '↻ RESTART DAEMON' : '▶ START DAEMON';
+        }
+        $('fault-msg').textContent = msg;
         $('fault-panel').classList.remove('hidden');
         invoke('get_setup_status').then((st) => {
           state.setup.status = st;
@@ -3094,7 +3123,23 @@
     toolbar.append(charMeta, controls);
 
     const contentHost = el('div');
-    let resolvedText = state.rawContentCache[rt.id] || null;
+    const RAW_CACHE_MAX = 50;
+    const getCachedRaw = (id) => {
+      if (!state.rawContentCache.has(id)) return null;
+      const val = state.rawContentCache.get(id);
+      state.rawContentCache.delete(id);
+      state.rawContentCache.set(id, val);
+      return val;
+    };
+    const setCachedRaw = (id, val) => {
+      state.rawContentCache.delete(id);
+      state.rawContentCache.set(id, val);
+      while (state.rawContentCache.size > RAW_CACHE_MAX) {
+        const oldest = state.rawContentCache.keys().next().value;
+        state.rawContentCache.delete(oldest);
+      }
+    };
+    let resolvedText = getCachedRaw(rt.id);
     const setMode = (mode) => {
       state.rawViewMode = mode;
       btnFmt.classList.toggle('active', mode === 'formatted');
@@ -3118,7 +3163,7 @@
 
     const targetId = rt.id;
     invoke('get_raw_turn_content', { id: targetId }).then((full) => {
-      state.rawContentCache[targetId] = full;
+      setCachedRaw(targetId, full);
       if (state.feedMode !== 'raw' || !state.selectedRaw || state.selectedRaw.id !== targetId) return;
       resolvedText = full;
       charMeta.textContent = `${fmtNum([...full].length)} chars`;
@@ -4744,6 +4789,8 @@
 
   async function runDaemonControl(action) {
     if (state.daemonBusy) return;
+    if (action === 'stop') state.userStoppedDaemon = true;
+    else if (action === 'start' || action === 'restart') state.userStoppedDaemon = false;
     state.daemonBusy = true;
     renderTrayPopover();
     if (state.view === 'ops') renderOps();
@@ -4755,7 +4802,7 @@
       }
       syncFooterDaemon(res.running, res.pid);
       showToast(res.detail || `Daemon ${action} complete`, !res.ok);
-      await loadOverview();
+      if (res.running) await refreshAll({ background: Boolean(state.overview) });
       if (state.view === 'ops') renderOps();
     } catch (err) {
       reportFault(`DAEMON ${action.toUpperCase()} FAILED`)(err);
@@ -5345,7 +5392,7 @@
           ? [...cfg.user_aliases]
           : uniqueValues(['user', st.os_username].filter(Boolean));
         state.setup.initDraft = {
-          agent_id: (cfg && cfg.default_agent_id && cfg.default_agent_id !== 'default') ? cfg.default_agent_id : 'neon',
+          agent_id: (cfg && cfg.default_agent_id) ? cfg.default_agent_id : 'default',
           embed_model: (cat && cat.recommended_en) || 'balanced',
           user_aliases: defaultAliases,
           timezone: (cfg && cfg.timezone) || sysTz,
@@ -5560,10 +5607,7 @@
       const btnCopyMd = el('button', 'mini-btn', 'COPY FULL BOOTSTRAP.MD');
       btnCopyMd.type = 'button';
       btnCopyMd.addEventListener('click', () => copyText(st.bootstrap_md || '', 'BOOTSTRAP.MD'));
-      const btnCopyPrompt = el('button', 'mini-btn accent', 'COPY AGENT PROMPT');
-      btnCopyPrompt.type = 'button';
-      btnCopyPrompt.addEventListener('click', () => copyText(promptText, 'AUTONOMOUS SETUP PROMPT'));
-      acts.append(btnCopyMd, btnCopyPrompt);
+      acts.append(btnCopyMd);
       head.appendChild(acts);
       g.appendChild(head);
       g.appendChild(el('div', 'cfg-desc', 'Paste this brief into your primary coding agent. It confirms your preferences first, probes hardware, wires MCP/Hermes, and prepares historical backfill.'));
@@ -5585,7 +5629,7 @@
 
     if (s.step === 'init') {
       const d = s.initDraft || {
-        agent_id: 'neon', embed_model: 'balanced', user_aliases: ['user'], timezone: 'UTC',
+        agent_id: 'default', embed_model: 'balanced', user_aliases: ['user'], timezone: 'UTC',
         watcher_enabled: true, watcher_interval_secs: 60, force_config: false,
       };
       s.initDraft = d;
@@ -5644,7 +5688,7 @@
       btnCustom.addEventListener('click', () => {
         s.customHarnessOpen = !s.customHarnessOpen;
         if (s.customHarnessOpen && !s.customHarness.agentId) {
-          s.customHarness.agentId = (cfgOrig && cfgOrig.default_agent_id) || 'neon';
+          s.customHarness.agentId = (cfgOrig && cfgOrig.default_agent_id) || 'default';
         }
         renderSetupWizard();
       });
@@ -5713,8 +5757,8 @@
         const agField = el('div', 'custom-harness-field');
         agField.appendChild(el('span', 'meta-k', 'KIROKU_AGENT_ID'));
         agField.appendChild(makeSelect(
-          defaultLineageOptions(ch.agentId || (cfgOrig && cfgOrig.default_agent_id) || 'neon'),
-          ch.agentId || (cfgOrig && cfgOrig.default_agent_id) || 'neon',
+          defaultLineageOptions(ch.agentId || (cfgOrig && cfgOrig.default_agent_id) || 'default'),
+          ch.agentId || (cfgOrig && cfgOrig.default_agent_id) || 'default',
           (v) => { ch.agentId = v; renderSetupWizard(); },
           { searchable: true }
         ));
@@ -5732,7 +5776,7 @@
 
         const binPath = st.kiroku_bin || 'kiroku';
         const dataDir = st.data_dir || '~/.local/share/kiroku';
-        const agVal = ch.agentId || (cfgOrig && cfgOrig.default_agent_id) || 'neon';
+        const agVal = ch.agentId || (cfgOrig && cfgOrig.default_agent_id) || 'default';
         const budVal = String(ch.budget || 16384);
         const snippetObj = ch.containerKey === 'context_servers'
           ? { context_servers: { kiroku: { command: { path: binPath, args: ['--data-dir', dataDir, 'mcp'], env: { KIROKU_AGENT_ID: agVal, KIROKU_BRIEF_BUDGET: budVal } } } } }
@@ -6066,7 +6110,7 @@
             if (isEditing && m.model_name) {
               const editor = el('div', 'model-remap-bar');
               const existingOpts = defaultLineageOptions(m.resolved_lineage);
-              let picked = m.resolved_lineage || 'neon';
+              let picked = m.resolved_lineage || (state.configOriginal && state.configOriginal.default_agent_id) || 'default';
               const sel = makeSelect(existingOpts, picked, (v) => { picked = v; customInp.value = ''; }, { searchable: true });
               const customInp = el('input', 'tact-input map-mini-inp');
               customInp.placeholder = 'or new lineage…';
@@ -7454,7 +7498,7 @@
       state.overview.lineages.forEach((l) => pushAgent(l.agent_id));
     }
     Object.keys(state.agentIdentities).forEach(pushAgent);
-    ['neon', 'opus', 'mythos', 'grok', 'savant', 'astra', 'default'].forEach(pushAgent);
+    pushAgent('default');
     mount.appendChild(makeSelect(opts, state.wizardAgent, (nextVal) => {
       state.wizardAgent = nextVal;
       const ident = agentIdentityFor(nextVal);
@@ -8355,7 +8399,7 @@
     keyInp.placeholder = 'workspace or workspace:lineage (e.g. Kiroku:opus)';
     keyInp.autocomplete = 'off';
     const tgtOpts = defaultLineageOptions(d.default_agent_id);
-    let tgtVal = (tgtOpts[0] && tgtOpts[0].value) || d.default_agent_id || 'neon';
+    let tgtVal = (tgtOpts[0] && tgtOpts[0].value) || d.default_agent_id || 'default';
     const tgtSel = makeSelect(tgtOpts, tgtVal, (v) => { tgtVal = v; }, { searchable: true });
     const btnAdd = el('button', 'mini-btn', '+ ROUTE');
     btnAdd.type = 'button';
@@ -13024,9 +13068,25 @@
   $('btn-open-graph').addEventListener('click', openSelectedInGraph);
   $('btn-copy-id').addEventListener('click', () => { const item = readerItem(); if (item) copyText(item.id, item.id); });
   $('refresh-btn').addEventListener('click', refreshAll);
-  $('btn-fault-retry').addEventListener('click', refreshAll);
+  $('btn-fault-retry').addEventListener('click', () => refreshAll());
+  if ($('btn-fault-start-daemon')) {
+    $('btn-fault-start-daemon').addEventListener('click', async () => {
+      state.userStoppedDaemon = false;
+      const b = $('btn-fault-start-daemon');
+      const action = b.dataset.action === 'restart' ? 'restart' : 'start';
+      b.disabled = true;
+      b.textContent = action === 'restart' ? 'RESTARTING DAEMON…' : 'STARTING DAEMON…';
+      try {
+        await runDaemonControl(action);
+      } finally {
+        b.disabled = false;
+        b.textContent = b.dataset.action === 'restart' ? '↻ RESTART DAEMON' : '▶ START DAEMON';
+      }
+    });
+  }
 
   $('boot-splash').addEventListener('click', () => {
+    if (bootSplash.holdInteractive) return;
     if (performance.now() - bootSplash.startedAt > 220) dismissBootSplash(true);
   });
 
@@ -13053,7 +13113,7 @@
       }
       return;
     }
-    if (bootSplash.active && !bootSplash.exiting && (e.key === 'Escape' || e.key === 'Enter' || e.key === ' ')) {
+    if (bootSplash.active && !bootSplash.exiting && !bootSplash.holdInteractive && (e.key === 'Escape' || e.key === 'Enter' || e.key === ' ')) {
       if (performance.now() - bootSplash.startedAt > 220) {
         e.preventDefault();
         dismissBootSplash(true);
@@ -13152,11 +13212,14 @@
     if (!tauriEv || typeof tauriEv.listen !== 'function') return;
     tauriEv.listen('kiroku-live-event', ({ payload }) => {
       if (!payload) return;
+      const nowOnline = Boolean(payload.daemon_online);
+      const wasOnline = state.lastDaemonOnline;
+      state.lastDaemonOnline = nowOnline;
       if (state.ops) {
-        state.ops.daemon_socket_present = Boolean(payload.daemon_online);
+        state.ops.daemon_socket_present = nowOnline;
         state.ops.daemon_pid = payload.daemon_pid || null;
       }
-      syncFooterDaemon(Boolean(payload.daemon_online), payload.daemon_pid || null);
+      syncFooterDaemon(nowOnline, payload.daemon_pid || null);
       syncSystemBadge();
       const trayPop = $('tray-popover');
       if (trayPop && !trayPop.classList.contains('hidden')) renderTrayPopover();
@@ -13170,8 +13233,12 @@
             refreshAll({ background: true });
           }
         }, 420);
-      } else if (payload.kind === 'daemon_status' && state.view === 'ops') {
-        renderOps({ live: true });
+      } else if (payload.kind === 'daemon_status') {
+        if (nowOnline && (wasOnline === false || !state.overview)) {
+          refreshAll({ background: Boolean(state.overview) });
+        } else if (state.view === 'ops') {
+          renderOps({ live: true });
+        }
       }
     }).catch(() => {});
 
@@ -13251,8 +13318,279 @@
     renderSpotKinds();
     wireTauriEvents();
 
-    // Start data hydration off the main thread immediately while preparing Frame 1 of the 3D splash.
-    const hydrate = refreshAll();
+    const setBootSeq = ({ title, badge, badgeCls = 'cyan', pct = null, steps = [], actions = [], hold = false }) => {
+      bootSplash.holdInteractive = hold;
+      const splashEl = $('boot-splash');
+      const centerEl = splashEl && splashEl.querySelector('.boot-center');
+      const seqEl = $('boot-seq');
+      if (splashEl) splashEl.classList.toggle('holding', hold);
+      if (centerEl) centerEl.classList.toggle('interactive', hold);
+      if (seqEl) seqEl.classList.remove('hidden');
+      if (pct !== null && $('boot-bar')) $('boot-bar').style.width = `${Math.max(4, Math.min(100, pct))}%`;
+      if ($('boot-seq-hd-left')) $('boot-seq-hd-left').textContent = title;
+      const bEl = $('boot-seq-badge');
+      if (bEl) {
+        bEl.textContent = badge;
+        bEl.className = `boot-seq-badge ${badgeCls}`;
+      }
+      const host = $('boot-seq-steps');
+      if (host) {
+        clear(host);
+        steps.forEach(([num, lbl, val, cls]) => {
+          const row = el('div', 'boot-step');
+          row.append(
+            el('span', 'boot-step-num', num),
+            el('span', 'boot-step-lbl' + (cls === 'dim' ? ' dim' : ''), lbl),
+            el('span', `boot-step-val ${cls}`, val)
+          );
+          host.appendChild(row);
+        });
+      }
+      const foot = $('boot-seq-foot');
+      if (foot) {
+        clear(foot);
+        if (actions.length) {
+          actions.forEach(({ label, cls, onClick }) => {
+            const btn = el('button', cls || 'mini-btn', label);
+            btn.type = 'button';
+            btn.addEventListener('click', (ev) => { ev.stopPropagation(); onClick(); });
+            foot.appendChild(btn);
+          });
+          foot.classList.remove('hidden');
+        } else {
+          foot.classList.add('hidden');
+        }
+      }
+    };
+
+    const runNetworkBootSequence = async () => {
+      const pf = await invoke('boot_preflight').catch(() => null);
+      if (!pf) {
+        await refreshAll();
+        return 'hydrated';
+      }
+
+      // 1. First-start fresh install flow (no store or config yet)
+      if (pf.needs_onboarding) {
+        setBootSeq({
+          title: 'FIRST-TIME ENVIRONMENT CHECK',
+          badge: 'NEW STORE',
+          badgeCls: 'cyan',
+          pct: 36,
+          hold: true,
+          steps: [
+            ['01', 'Local chronicle store', pf.store_exists ? 'FOUND' : 'NOT INITIALIZED', pf.store_exists ? 'ok' : 'warn'],
+            ['02', 'Kiroku server binary', pf.binary_version ? `v${pf.binary_version} · READY` : (pf.binary_path ? 'READY' : 'NOT FOUND'), pf.binary_path ? 'ok' : 'warn'],
+            ['03', 'Detected AI harnesses on host', `${pf.detected_harnesses_count} FOUND`, pf.detected_harnesses_count ? 'ok' : 'dim'],
+          ],
+          actions: [
+            {
+              label: 'AGENT HANDOFF',
+              cls: 'mini-btn accent',
+              onClick: () => {
+                bootSplash.holdInteractive = false;
+                dismissBootSplash(true);
+                openSetupWizard('autonomous');
+              },
+            },
+            {
+              label: 'GUIDED SETUP →',
+              cls: 'mini-btn',
+              onClick: () => {
+                bootSplash.holdInteractive = false;
+                dismissBootSplash(true);
+                openSetupWizard('init');
+              },
+            },
+          ],
+        });
+        return 'held';
+      }
+
+      // 2. Legacy daemon running (protocol < 3) — handle upgrade cleanly on splash
+      if (pf.daemon_online && pf.daemon_protocol < 3) {
+        const legacyPid = pf.daemon_pid ? `PID ${pf.daemon_pid}` : 'LEGACY';
+        setBootSeq({
+          title: 'DAEMON HANDOFF',
+          badge: 'UPGRADING DAEMON',
+          badgeCls: 'cyan',
+          pct: 48,
+          hold: true,
+          steps: [
+            ['01', 'Detected legacy daemon', `${legacyPid} · PROTO v${pf.daemon_protocol}`, 'warn'],
+            ['02', 'Restarting onto current server', 'RESTARTING…', 'run'],
+            ['03', 'Verify Chronicle RPC (v3)', 'PENDING', 'dim'],
+          ],
+        });
+        await invoke('daemon_control', { action: 'restart' }).catch(() => null);
+        const after = await invoke('boot_preflight').catch(() => pf);
+        if (!after.daemon_online || after.daemon_protocol < 3) {
+          setBootSeq({
+            title: 'SERVER BINARY MISMATCH',
+            badge: 'ACTION REQUIRED',
+            badgeCls: 'warn',
+            pct: 55,
+            hold: true,
+            steps: [
+              ['01', 'Active daemon socket', after.daemon_online ? `PROTO v${after.daemon_protocol}` : 'OFFLINE', 'warn'],
+              ['02', 'Server binary on disk', after.binary_version ? `v${after.binary_version} (NEED PROTO v3)` : 'NOT FOUND', 'err'],
+              ['03', 'Chronicle RPC handshake', 'BLOCKED', 'dim'],
+            ],
+            actions: [
+              {
+                label: 'VIEW RELEASES',
+                cls: 'mini-btn accent',
+                onClick: () => invoke('open_github_release_url', { url: 'https://github.com/GBMilady/kiroku/releases' }).catch(() => {}),
+              },
+              {
+                label: 'RETRY',
+                cls: 'mini-btn',
+                onClick: async () => {
+                  const res = await runNetworkBootSequence();
+                  if (res === 'hydrated') finishSplashToApp();
+                },
+              },
+            ],
+          });
+          return 'held';
+        }
+        setBootSeq({
+          title: 'DAEMON HANDOFF',
+          badge: 'PROTO v3 · READY',
+          badgeCls: 'ok',
+          pct: 84,
+          hold: false,
+          steps: [
+            ['01', 'Drained legacy daemon', 'OK', 'ok'],
+            ['02', 'Kiroku server online', after.daemon_pid ? `PID ${after.daemon_pid}` : 'ONLINE', 'ok'],
+            ['03', 'Chronicle RPC handshake', `PROTO v${after.daemon_protocol}`, 'ok'],
+            ['04', 'Hydrating chronicle archive', 'LOADING…', 'run'],
+          ],
+        });
+        await refreshAll();
+        return 'hydrated';
+      }
+
+      // 3. Cold boot (daemon offline, store exists) — auto-start cleanly on splash
+      if (!pf.daemon_online) {
+        setBootSeq({
+          title: 'DAEMON STARTUP',
+          badge: 'STARTING',
+          badgeCls: 'cyan',
+          pct: 40,
+          hold: true,
+          steps: [
+            ['01', 'Daemon socket', 'OFFLINE', 'warn'],
+            ['02', 'Launching shared daemon', 'STARTING…', 'run'],
+            ['03', 'Hydrating chronicle archive', 'PENDING', 'dim'],
+          ],
+        });
+        await invoke('daemon_control', { action: 'start' }).catch(() => null);
+        const after = await invoke('boot_preflight').catch(() => pf);
+        if (!after.daemon_online || after.daemon_protocol < 3) {
+          setBootSeq({
+            title: 'DAEMON UNREACHABLE',
+            badge: 'OFFLINE',
+            badgeCls: 'err',
+            pct: 42,
+            hold: true,
+            steps: [
+              ['01', 'Daemon socket', 'UNREACHABLE', 'err'],
+              ['02', 'Server binary', after.binary_path ? (after.binary_version ? `v${after.binary_version}` : 'FOUND') : 'NOT FOUND', after.binary_path ? 'ok' : 'err'],
+            ],
+            actions: [
+              {
+                label: 'RETRY',
+                cls: 'mini-btn accent',
+                onClick: async () => {
+                  const res = await runNetworkBootSequence();
+                  if (res === 'hydrated') finishSplashToApp();
+                },
+              },
+              {
+                label: 'FIRST-TIME SETUP →',
+                cls: 'mini-btn',
+                onClick: () => {
+                  bootSplash.holdInteractive = false;
+                  dismissBootSplash(true);
+                  openSetupWizard('choose');
+                },
+              },
+            ],
+          });
+          return 'held';
+        }
+        setBootSeq({
+          title: 'DAEMON PREFLIGHT',
+          badge: `PROTO v${after.daemon_protocol} · READY`,
+          badgeCls: 'ok',
+          pct: 84,
+          hold: false,
+          steps: [
+            ['01', 'Daemon socket (peer UID)', after.daemon_pid ? `ONLINE · PID ${after.daemon_pid}` : 'ONLINE', 'ok'],
+            ['02', 'Chronicle RPC capability', `PROTO v${after.daemon_protocol}`, 'ok'],
+            ['03', 'Hydrating chronicle archive', 'LOADING…', 'run'],
+          ],
+        });
+        await refreshAll();
+        return 'hydrated';
+      }
+
+      // 4. Fast boot (daemon already online & proto >= 3)
+      setBootSeq({
+        title: 'DAEMON PREFLIGHT',
+        badge: `PROTO v${pf.daemon_protocol} · READY`,
+        badgeCls: 'ok',
+        pct: 76,
+        hold: false,
+        steps: [
+          ['01', 'Daemon socket (peer UID)', pf.daemon_pid ? `ONLINE · PID ${pf.daemon_pid}` : 'ONLINE', 'ok'],
+          ['02', 'Chronicle RPC capability', `PROTO v${pf.daemon_protocol}`, 'ok'],
+          ['03', 'Hydrating chronicle archive', 'LOADING…', 'run'],
+        ],
+      });
+      await refreshAll();
+      if (state.overview) {
+        setBootSeq({
+          title: 'DAEMON PREFLIGHT',
+          badge: `PROTO v${pf.daemon_protocol} · READY`,
+          badgeCls: 'ok',
+          pct: 100,
+          hold: false,
+          steps: [
+            ['01', 'Daemon socket (peer UID)', pf.daemon_pid ? `ONLINE · PID ${pf.daemon_pid}` : 'ONLINE', 'ok'],
+            ['02', 'Chronicle RPC capability', `PROTO v${pf.daemon_protocol}`, 'ok'],
+            ['03', 'Hydrating chronicle archive', `${fmtNum(state.overview.episodes)} EPISODES · LIVE`, 'ok'],
+          ],
+        });
+      }
+      return 'hydrated';
+    };
+
+    const finishSplashToApp = () => {
+      state.bootElapsedMs = Math.round(performance.now() - state.t0);
+      bootSplash.dataReady = true;
+      bootSplash.holdInteractive = false;
+      dismissBootSplash(false);
+      preloadBackgroundPanels();
+      setTimeout(() => maybeAutoVerifyChain(), 350);
+      setTimeout(async () => {
+        try {
+          const post = await invoke('check_post_update_state');
+          state.postUpdateState = post;
+          syncSystemBadge();
+          if (post && post.needs_reconcile && !setupOpen()) {
+            $('post-update-backdrop').classList.remove('hidden');
+            renderPostUpdateModal();
+            runPostUpdateReconcile();
+          }
+        } catch (_) { /* ignore */ }
+        checkAppUpdateBackground();
+      }, 1500);
+    };
+
+    // Start preflight + hydration off the main thread immediately while preparing Frame 1 of the 3D splash.
+    const bootOutcome = runNetworkBootSequence();
 
     // Ensure embedded WOFF2 fonts + initial 3D frame are painted before revealing the window
     // (capped tightly so hidden-window rAF throttling on macOS/Windows/Wayland can never stall launch).
@@ -13307,7 +13645,7 @@
           if (state.view === 'graph') renderHubList();
         }
 
-        // Stage 2: hardware embedder catalog + setup status + historical transcript discovery
+        // Stage 2: hardware embedder catalog + setup status (backfill discovery runs lazily on Setup Step 3!)
         const [cat, st] = await Promise.all([
           !state.embedderCatalog && !state.embedderLoading ? quiet(invoke('get_embedder_catalog')) : null,
           !state.setup.status ? quiet(invoke('get_setup_status')) : null,
@@ -13319,41 +13657,14 @@
         if (st && !state.setup.status) {
           state.setup.status = st;
         }
-        const setupSt = state.setup.status;
-        if (setupSt && setupSt.kiroku_bin && !state.setup.discover && !state.setup.discovering) {
-          state.setup.discovering = true;
-          const disc = await quiet(invoke('discover_backfill'));
-          state.setup.discovering = false;
-          if (disc && !state.setup.discover) {
-            state.setup.discover = disc;
-            if (setupOpen() && state.setup.step === 'backfill') renderSetupWizard();
-          }
-        }
       }, 450);
     }
 
     try {
-      await hydrate;
-    } finally {
-      state.bootElapsedMs = Math.round(performance.now() - state.t0);
-      bootSplash.dataReady = true;
-      dismissBootSplash(false);
-      preloadBackgroundPanels();
-      setTimeout(() => maybeAutoVerifyChain(), 350);
-      // Background non-blocking post-update reconciliation & GitHub release check
-      setTimeout(async () => {
-        try {
-          const post = await invoke('check_post_update_state');
-          state.postUpdateState = post;
-          syncSystemBadge();
-          if (post && post.needs_reconcile && !setupOpen()) {
-            $('post-update-backdrop').classList.remove('hidden');
-            renderPostUpdateModal();
-            runPostUpdateReconcile();
-          }
-        } catch (_) { /* ignore */ }
-        checkAppUpdateBackground();
-      }, 1500);
+      const outcome = await bootOutcome;
+      if (outcome === 'hydrated') finishSplashToApp();
+    } catch (_) {
+      finishSplashToApp();
     }
   })();
 })();

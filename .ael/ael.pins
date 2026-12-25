@@ -200,9 +200,26 @@
     },
     "operation.desktop_prototype::open_readonly": {
       "signatures": {
-        "desktop::desktop-data::src::lib::DesktopStore::conn": {
+        "desktop::desktop-data::src::lib::DesktopStore::daemon_rpc": {
           "file": "desktop/desktop-data/src/lib.rs",
-          "signature_hash": "bfde48cef1f2e3dda1f237ded6e37aa9e212282614c619470443ea7f014c6f56"
+          "signature_hash": "d28ac3d8953900c57cceedca7bab7d756a22e79943c7d9409d9638d092df3fbb"
+        }
+      },
+      "verifier_symbols": {
+        "desktop::desktop-data::src::lib::tests::test_daemon_rpc_unix_socket_end_to_end_and_error_handling": {
+          "file": "desktop/desktop-data/src/lib.rs",
+          "signature_hash": "a4871efd5dde11e40d1ca98abddf3a83857fce1916f72fdd7a9306aff31e0a03",
+          "body_hash": "470de666abc25ad6b7b83e36d758272e8e0b448e112b8d2b112d28949cdf32ce"
+        },
+        "rust::tests::chronicle_rpc::test_all_18_chronicle_rpc_methods_and_bounds": {
+          "file": "rust/tests/chronicle_rpc.rs",
+          "signature_hash": "63fd1f32b9805bc8a737dc798c9bb92ca27d19d432f2b258ed810f0f279c842c",
+          "body_hash": "85df822b03383315c8b8d8b702d35c3c5c14f809f4392091879f4c3e69533ce5"
+        },
+        "rust::tests::chronicle_rpc::test_unix_daemon_chronicle_rpc_roundtrip_and_frame_cap": {
+          "file": "rust/tests/chronicle_rpc.rs",
+          "signature_hash": "c0502e2448d39ea97259fc233a13ccb61cd0769e1f580392f0990e3b7b31100b",
+          "body_hash": "45aadc2d71f6433e52137929d39db0dfcf2a6780282a86c3f8932b6f3490a15b"
         }
       }
     },
@@ -330,7 +347,7 @@
       "signatures": {
         "rust::src::http_mcp::handle_http_connection": {
           "file": "rust/src/http_mcp.rs",
-          "signature_hash": "518edb1f36481ece19e01f96a7bfb2741f313db7fa049226d3a1ce4926608beb"
+          "signature_hash": "49a3769d9334b11281c25d727524c92f930e7377b4af85beae2aedf3bec3bb40"
         }
       },
       "verifier_symbols": {

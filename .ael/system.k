@@ -450,10 +450,10 @@ ael.Component("release_gate") {
 }
 
 ael.Component("desktop_prototype") {
-    title = "Kiroku Desktop Prototype (Tauri v2)"
-    statement = "Read-only Tauri v2 desktop prototype (RFC #18) inspecting chronicle.db via SQLITE_OPEN_READ_ONLY and redacted config.toml snapshots with zero localhost HTTP listener and zero GUI coupling into the headless kiroku binary."
+    title = "Kiroku Chronicle Desktop (Tauri v2)"
+    statement = "Zero-SQLite Tauri v2 desktop companion communicating exclusively through the daemon's read-only chronicle/* JSON-RPC interface (peer-UID verified Unix socket or authenticated loopback HTTP) and redacted config.toml snapshots."
     uses = [
-        ael.Use(ref.component("storage")) {purpose = "Reads chronicle.db in SQLITE_OPEN_READ_ONLY mode without opening a write handle", via = [ref.interface("sqlite_schema")]}
+        ael.Use(ref.component("daemon")) {purpose = "Queries chronicle state exclusively over read-only daemon RPC without opening chronicle.db directly", via = [ref.interface("daemon_ipc")]}
     ]
 }
 
@@ -727,9 +727,9 @@ ael.Operation(ref.component("release_gate"), "run_blackbox_e2e") {
 }
 
 ael.Operation(ref.component("desktop_prototype"), "open_readonly") {
-    title = "Open chronicle database in read-only mode"
-    statement = "Opens chronicle.db with SQLITE_OPEN_READ_ONLY via the versioned SQLite WAL format so the desktop prototype cannot mutate memory rows, ledger seals, or schema state."
-    interface = ref.interface("sqlite_schema")
+    title = "Query chronicle via daemon read-only RPC"
+    statement = "Routes all Kiroku Chronicle desktop reads exclusively through the daemon's read-only chronicle/* JSON-RPC interface over peer-UID verified Unix sockets or authenticated loopback HTTP, with rusqlite compiled out of desktop-data so the daemon owns chronicle.db exclusively."
+    interface = ref.interface("daemon_ipc")
     effects = ael.EffectSpec {has = ["io"]}
 }
 
@@ -828,7 +828,10 @@ impl.Bind(ref.component("mcp_server")) {
 }
 
 impl.Bind(ref.component("daemon")) {
-    owns = [impl.glob("rust/src/daemon.rs", "Shared local daemon, Unix IPC, watcher tick, and worker pool")]
+    owns = [
+        impl.glob("rust/src/daemon.rs", "Shared local daemon, Unix IPC, watcher tick, and worker pool")
+        impl.glob("rust/src/chronicle_rpc.rs", "Daemon-owned read-only chronicle/* JSON-RPC query engine over pooled read-only WAL connections")
+    ]
 }
 
 impl.Bind(ref.component("cli_setup")) {
@@ -853,8 +856,8 @@ impl.Bind(ref.component("release_gate")) {
 
 impl.Bind(ref.component("desktop_prototype")) {
     owns = [
-        impl.glob("desktop/desktop-data/src/lib.rs", "Read-only SQLite WAL reader, causal graph queries, and redacted config.toml loader")
-        impl.glob("desktop/kiroku-desktop/src/main.rs", "Tauri v2 IPC command surface exposing read-only chronicle queries")
+        impl.glob("desktop/desktop-data/src/lib.rs", "Zero-SQLite daemon RPC client, redacted config.toml loader, Tailscale & HMAC helpers")
+        impl.glob("desktop/kiroku-desktop/src/main.rs", "Tauri v2 IPC command surface forwarding read-only chronicle queries to the daemon")
         impl.glob("desktop/kiroku-desktop/build.rs", "Compile-time version and dev git metadata generator")
     ]
 }
@@ -1055,6 +1058,10 @@ impl.Bind(ref.component("release_gate").operation("run_blackbox_e2e")) {
 }
 
 impl.Bind(ref.component("desktop_prototype").operation("open_readonly")) {
-    code = [impl.symbol("DesktopStore::conn", file="desktop/desktop-data/src/lib.rs")]
-    unverified = [impl.Gap {reason = "Read-only Tauri v2 prototype from RFC #18; automated unit tests will land when the prototype is promoted to full desktop v1."}]
+    code = [impl.symbol("DesktopStore::daemon_rpc", file="desktop/desktop-data/src/lib.rs")]
+    verified_by = [
+        impl.symbol("test_daemon_rpc_unix_socket_end_to_end_and_error_handling")
+        impl.symbol("test_all_18_chronicle_rpc_methods_and_bounds")
+        impl.symbol("test_unix_daemon_chronicle_rpc_roundtrip_and_frame_cap")
+    ]
 }

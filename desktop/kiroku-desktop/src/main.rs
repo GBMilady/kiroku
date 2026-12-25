@@ -2,9 +2,9 @@
 
 use kiroku_desktop_data::{
     AgentIdentity, AppUpdateInfo, AppUpdateInstallResult, AvatarSaveResult,
-    BackfillDiscoverSnapshot, BackfillRunRequest, BackfillRunResult, CausalGraph,
-    ChainVerifyResult, ChapterDetail, CliActionResult, ConfigSaveRequest, ConfigSaveResult,
-    CoreSectionRow, CustomMcpApplyRequest, DaemonControlResult, DesktopStore,
+    BackfillDiscoverSnapshot, BackfillRunRequest, BackfillRunResult, BootPreflightStatus,
+    CausalGraph, ChainVerifyResult, ChapterDetail, CliActionResult, ConfigSaveRequest,
+    ConfigSaveResult, CoreSectionRow, CustomMcpApplyRequest, DaemonControlResult, DesktopStore,
     EmbedderCatalogSnapshot, EmbedderDownloadResult, EpisodeRow, FactRow, HmacProvisionRequest,
     HmacProvisionResult, HttpTokenCopyResult, HubNode, IndexProgressSnapshot, InitRequest,
     InitResult, ItemEvidenceDetails, OpsSnapshot, OverviewStats, PickedAvatarImage,
@@ -119,18 +119,35 @@ fn load_desktop_prefs(data_dir: &std::path::Path) -> DesktopPrefs {
 }
 
 fn save_desktop_prefs(data_dir: &std::path::Path, prefs: &DesktopPrefs) {
+    use std::io::Write;
     let _ = std::fs::create_dir_all(data_dir);
     let p = prefs_path(data_dir);
-    let tmp = data_dir.join(".desktop_prefs.json.tmp");
-    if let Ok(json) = serde_json::to_string_pretty(prefs)
-        && std::fs::write(&tmp, json).is_ok()
-    {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = data_dir.join(format!(
+        ".desktop_prefs.{}.{}.tmp",
+        std::process::id(),
+        nonce
+    ));
+    if let Ok(json) = serde_json::to_string_pretty(prefs) {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
-        let _ = std::fs::rename(&tmp, &p);
+        if let Ok(mut f) = opts.open(&tmp)
+            && f.write_all(json.as_bytes()).is_ok()
+            && f.sync_all().is_ok()
+        {
+            drop(f);
+            let _ = std::fs::rename(&tmp, &p);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 }
 
@@ -822,15 +839,35 @@ fn apply_autostart_toggle(
                     );
                     std::fs::write(&plist, body)
                         .map_err(|e| format!("failed to write {}: {e}", plist.display()))?;
+                    let uid = unsafe { libc::geteuid() };
+                    let domain = format!("gui/{uid}");
                     let _ = std::process::Command::new("launchctl")
-                        .args(["load", "-w"])
+                        .args(["bootout", &domain])
                         .arg(&plist)
                         .output();
+                    let bs = std::process::Command::new("launchctl")
+                        .args(["bootstrap", &domain])
+                        .arg(&plist)
+                        .output();
+                    if !bs.as_ref().is_ok_and(|o| o.status.success()) {
+                        let _ = std::process::Command::new("launchctl")
+                            .args(["load", "-w"])
+                            .arg(&plist)
+                            .output();
+                    }
                 } else {
-                    let _ = std::process::Command::new("launchctl")
-                        .args(["unload", "-w"])
+                    let uid = unsafe { libc::geteuid() };
+                    let domain = format!("gui/{uid}");
+                    let bo = std::process::Command::new("launchctl")
+                        .args(["bootout", &domain])
                         .arg(&plist)
                         .output();
+                    if !bo.as_ref().is_ok_and(|o| o.status.success()) {
+                        let _ = std::process::Command::new("launchctl")
+                            .args(["unload", "-w"])
+                            .arg(&plist)
+                            .output();
+                    }
                     if plist.exists() {
                         std::fs::remove_file(&plist)
                             .map_err(|e| format!("failed to remove {}: {e}", plist.display()))?;
@@ -988,12 +1025,18 @@ fn list_episodes(
 fn list_chapters(
     state: State<'_, AppState>,
     author: Option<String>,
+    query: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
 ) -> Result<Vec<ChapterDetail>, String> {
     state
         .store
-        .list_chapters(author.as_deref(), limit.unwrap_or(100), offset.unwrap_or(0))
+        .list_chapters(
+            author.as_deref(),
+            query.as_deref(),
+            limit.unwrap_or(100),
+            offset.unwrap_or(0),
+        )
         .map_err(|e| e.to_string())
 }
 
@@ -1027,12 +1070,20 @@ fn list_core_sections(state: State<'_, AppState>) -> Result<Vec<CoreSectionRow>,
 fn list_facts(
     state: State<'_, AppState>,
     include_retired: bool,
+    epistemic_status: Option<String>,
+    query: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
 ) -> Result<Vec<FactRow>, String> {
     state
         .store
-        .list_facts(include_retired, limit.unwrap_or(200), offset.unwrap_or(0))
+        .list_facts(
+            include_retired,
+            epistemic_status.as_deref(),
+            query.as_deref(),
+            limit.unwrap_or(200),
+            offset.unwrap_or(0),
+        )
         .map_err(|e| e.to_string())
 }
 
@@ -1193,6 +1244,11 @@ fn save_config_patch(
 #[tauri::command(async)]
 fn get_setup_status(state: State<'_, AppState>) -> Result<SetupStatusSnapshot, String> {
     state.store.setup_status().map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn boot_preflight(state: State<'_, AppState>) -> BootPreflightStatus {
+    state.store.boot_preflight()
 }
 
 #[tauri::command(async)]
@@ -1720,6 +1776,7 @@ fn main() {
             download_embedder_model,
             uninstall_embedder_model,
             save_config_patch,
+            boot_preflight,
             get_setup_status,
             run_kiroku_init,
             apply_harness_mcp,

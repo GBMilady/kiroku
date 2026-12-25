@@ -497,7 +497,9 @@ impl SessionTable {
     }
 
     fn remove(&mut self, id: &str) {
-        self.map.remove(id);
+        if self.map.remove(id).is_some() {
+            self.order.retain(|existing| existing != id);
+        }
     }
 }
 
@@ -545,7 +547,7 @@ pub fn start_http_mcp_server(
     let handle = thread::spawn(move || {
         while !shutdown.load(Ordering::SeqCst) {
             match listener.accept() {
-                Ok((stream, _peer)) => {
+                Ok((stream, peer_addr)) => {
                     let prev = state.active_clients.fetch_add(1, Ordering::SeqCst);
                     if prev >= MAX_HTTP_CLIENTS {
                         state.active_clients.fetch_sub(1, Ordering::SeqCst);
@@ -576,7 +578,7 @@ pub fn start_http_mcp_server(
                     thread::spawn(move || {
                         let _guard = guard;
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            let _ = handle_http_connection(stream, &_guard.0, &sd);
+                            let _ = handle_http_connection(stream, peer_addr, &_guard.0, &sd);
                         }));
                     });
                 }
@@ -594,7 +596,12 @@ pub fn start_http_mcp_server(
 }
 
 fn is_loopback_ip(ip: IpAddr) -> bool {
-    ip.is_loopback()
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
 }
 
 fn is_allowed_loopback_host(host: &str) -> bool {
@@ -1107,9 +1114,11 @@ fn percent_decode(s: &str) -> String {
 
 fn handle_http_connection(
     stream: TcpStream,
+    peer_addr: SocketAddr,
     state: &HttpServerState,
     shutdown: &AtomicBool,
 ) -> Result<()> {
+    let peer_is_loopback = is_loopback_ip(peer_addr.ip());
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
 
@@ -1377,6 +1386,8 @@ fn handle_http_connection(
                     )?;
                 } else {
                     // Long-lived SSE stream for Streamable HTTP clients listening for server notifications
+                    // and live chronicle revision changes (Windows & remote Desktop clients).
+                    let mut last_rev = crate::daemon::effective_chronicle_rev(&state.store);
                     let mut head = String::from(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n",
                     );
@@ -1389,6 +1400,23 @@ fn handle_http_connection(
                     let mut ticks = 0u32;
                     while !shutdown.load(Ordering::SeqCst) {
                         thread::sleep(Duration::from_millis(250));
+                        let rev = crate::daemon::effective_chronicle_rev(&state.store);
+                        if rev != last_rev {
+                            last_rev = rev;
+                            ticks = 0;
+                            let ev = json!({
+                                "event": "chronicle_changed",
+                                "pid": std::process::id(),
+                                "rev": rev,
+                            });
+                            let frame = format!("event: chronicle_changed\ndata: {ev}\n\n");
+                            if writer.write_all(frame.as_bytes()).is_err()
+                                || writer.flush().is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
                         ticks += 1;
                         if ticks >= 100 {
                             ticks = 0;
@@ -1525,7 +1553,12 @@ fn handle_http_connection(
                         } else {
                             let mut replies = Vec::new();
                             for item in &items {
-                                if let Some(r) = handle_jsonrpc_message(&state.store, item, &ctx) {
+                                if let Some(r) = dispatch_http_jsonrpc(
+                                    &state.store,
+                                    item,
+                                    &ctx,
+                                    peer_is_loopback,
+                                ) {
                                     replies.push(r);
                                 }
                             }
@@ -1556,7 +1589,9 @@ fn handle_http_connection(
                         }
                     }
                     single => {
-                        if let Some(resp) = handle_jsonrpc_message(&state.store, &single, &ctx) {
+                        if let Some(resp) =
+                            dispatch_http_jsonrpc(&state.store, &single, &ctx, peer_is_loopback)
+                        {
                             let body = serde_json::to_vec(&resp)?;
                             let h = with_resp_mac(&resp_headers, 200, &body);
                             write_simple_response(
@@ -1605,6 +1640,65 @@ fn handle_http_connection(
         }
     }
     Ok(())
+}
+
+/// Dispatch one authenticated HTTP JSON-RPC 2.0 request across `chronicle/*`, `daemon/status`,
+/// and standard MCP tool calls, bumping the unified live chronicle revision on mutations.
+/// Operator-level `chronicle/*` and `daemon/status` RPCs are strictly restricted to loopback peers
+/// so remote/Tailscale MCP clients holding the shared HTTP token can never bypass lineage isolation.
+fn dispatch_http_jsonrpc(
+    store: &ChronicleStore,
+    req: &Value,
+    ctx: &CallContext,
+    peer_is_loopback: bool,
+) -> Option<Value> {
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    if method.starts_with("chronicle/") || method == "daemon/status" {
+        if !peer_is_loopback {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": req.get("id").cloned().unwrap_or(Value::Null),
+                "error": {
+                    "code": -32600,
+                    "message": "chronicle/* and daemon/status RPCs are restricted to local Unix socket or loopback HTTP transport"
+                }
+            }));
+        }
+        if method.starts_with("chronicle/") {
+            return crate::chronicle_rpc::handle_jsonrpc_chronicle(store, req, None);
+        }
+        return req.get("id").map(|id| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "pid": std::process::id(),
+                    "healthy": store.is_healthy(),
+                    "rev": crate::daemon::effective_chronicle_rev(store),
+                    "protocol_version": 3,
+                    "capabilities": ["status", "chronicle"],
+                }
+            })
+        });
+    }
+    let mutates_chronicle = method == "tools/call"
+        && matches!(
+            req.pointer("/params/name").and_then(Value::as_str),
+            Some(
+                "kiroku_record"
+                    | "kiroku_amend"
+                    | "kiroku_fact_set"
+                    | "kiroku_consolidate"
+                    | "kiroku_core_update"
+                    | "kiroku_pending"
+                    | "kiroku_agents"
+            )
+        );
+    let resp = handle_jsonrpc_message(store, req, ctx);
+    if mutates_chronicle {
+        crate::daemon::bump_chronicle_rev();
+    }
+    resp
 }
 
 /// Forward one JSON-RPC message over MCP Streamable HTTP (`POST /mcp`), preserving `Mcp-Session-Id`.

@@ -1118,6 +1118,7 @@ struct AsyncEmbedJob {
 pub struct ChronicleStore {
     pub config: ChronicleConfig,
     conn: Mutex<Connection>,
+    read_pool: Mutex<Vec<Connection>>,
     embedder: Option<Box<dyn Embedder>>,
     vec_cache: Mutex<HashMap<String, CachedScopeSlab>>,
     stage2_cache: Mutex<HashMap<(String, usize), CachedBootStage2>>,
@@ -1127,13 +1128,95 @@ pub struct ChronicleStore {
     pending_async_embeds: std::sync::atomic::AtomicUsize,
 }
 
+const MAX_READ_POOL_CONNS: usize = 4;
+
 impl ChronicleStore {
     /// Returns true when neither the SQLite connection mutex nor internal caches have been poisoned.
     pub fn is_healthy(&self) -> bool {
         !self.conn.is_poisoned()
+            && !self.read_pool.is_poisoned()
             && !self.vec_cache.is_poisoned()
             && !self.stage2_cache.is_poisoned()
             && !self.integrity_boot_cache.is_poisoned()
+    }
+
+    /// Current monotonic mutation generation counter (incremented on chronicle writes).
+    pub fn mutation_generation(&self) -> u64 {
+        self.mutation_gen.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Execute a closure while holding the primary SQLite connection lock.
+    pub(crate) fn with_conn<T, F: FnOnce(&Connection) -> Result<T>>(&self, f: F) -> Result<T> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+        f(&conn)
+    }
+
+    /// Execute a read-only query using a pooled `SQLITE_OPEN_READ_ONLY` WAL connection so concurrent
+    /// `chronicle/*` RPCs never stall behind long-running write locks on `self.conn`.
+    /// Falls back cleanly to `with_conn` when `db_path` is not a backing file (e.g. `:memory:` tests).
+    pub(crate) fn with_read_conn<T, F: FnOnce(&Connection) -> Result<T>>(&self, f: F) -> Result<T> {
+        let db_path = self.config.db_path();
+        if !db_path.is_file() {
+            return self.with_conn(f);
+        }
+
+        let pooled = {
+            let mut pool = self
+                .read_pool
+                .lock()
+                .map_err(|_| anyhow!("read_pool lock poisoned"))?;
+            pool.pop()
+        };
+
+        let conn = match pooled {
+            Some(c) => c,
+            None => {
+                let c = Connection::open_with_flags(
+                    &db_path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )
+                .with_context(|| {
+                    format!(
+                        "failed to open read-only WAL connection to {}",
+                        db_path.display()
+                    )
+                })?;
+                let _ = c.busy_timeout(Duration::from_millis(2000));
+                c.execute_batch("PRAGMA query_only = ON;")?;
+                c
+            }
+        };
+
+        struct ReadPoolGuard<'a> {
+            pool: &'a Mutex<Vec<Connection>>,
+            conn: Option<Connection>,
+        }
+        impl Drop for ReadPoolGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(c) = self.conn.take()
+                    && !std::thread::panicking()
+                    && c.is_autocommit()
+                    && let Ok(mut pool) = self.pool.lock()
+                    && pool.len() < MAX_READ_POOL_CONNS
+                {
+                    pool.push(c);
+                }
+            }
+        }
+
+        let guard = ReadPoolGuard {
+            pool: &self.read_pool,
+            conn: Some(conn),
+        };
+        f(guard.conn.as_ref().expect("read pool connection present"))
+    }
+
+    /// Canonical decoder for `raw_index.content` cells (plaintext `TEXT` or Zstd-compressed `BLOB`).
+    pub(crate) fn decode_raw_content(
+        val: rusqlite::types::ValueRef<'_>,
+    ) -> rusqlite::Result<String> {
+        crate::integrity::decode_raw_content_ref(val)
     }
 
     fn load_live_embed_payload(
@@ -1683,6 +1766,7 @@ impl ChronicleStore {
         Ok(Self {
             config,
             conn: Mutex::new(conn),
+            read_pool: Mutex::new(Vec::new()),
             embedder,
             vec_cache: Mutex::new(HashMap::new()),
             stage2_cache: Mutex::new(HashMap::new()),
@@ -2785,6 +2869,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             Self::row_to_agent,
         )?;
         tx.commit()?;
+        self.bump_boot_cache_gen();
         let _ = crate::integrity::sync_anchor_file(
             &conn,
             &self.config.data_dir,

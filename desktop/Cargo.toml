@@ -7,11 +7,9 @@ members = [
 
 [workspace.dependencies]
 anyhow = "1"
-rusqlite = { version = "0.44", features = ["bundled", "functions"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 toml = "0.8"
 toml_edit = "0.22"
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
-zstd = { version = "0.13", default-features = false }

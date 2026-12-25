@@ -18,3 +18,6 @@ rfd = "0.15"
 serde = { workspace = true }
 serde_json = { workspace = true }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

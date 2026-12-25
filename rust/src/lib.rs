@@ -3,6 +3,7 @@
 
 pub mod backup;
 pub mod brief;
+pub mod chronicle_rpc;
 pub mod config;
 pub mod daemon;
 pub mod embedder;

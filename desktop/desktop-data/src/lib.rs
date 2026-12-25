@@ -1,17 +1,14 @@
-//! Read-only SQLite & redacted config data provider for Kiroku Desktop.
+//! Daemon-RPC & redacted config data provider for Kiroku Desktop.
 //!
-//! Strictly opens `chronicle.db` with `SQLITE_OPEN_READ_ONLY` so the live chronicle
-//! is never mutated or write-locked.
+//! Zero direct SQLite access: every chronicle read is served over verified IPC
+//! by the sole database owner (`kiroku` daemon) via `chronicle/*` JSON-RPC 2.0.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
-use rusqlite::functions::FunctionFlags;
-use rusqlite::types::{Value, ValueRef};
-use rusqlite::{Connection, OpenFlags, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -169,6 +166,19 @@ pub struct TagEntropySummary {
     pub dominant_tag: Option<String>,
     pub dominant_share: f64,
     pub collapsed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BootPreflightStatus {
+    pub store_exists: bool,
+    pub config_exists: bool,
+    pub needs_onboarding: bool,
+    pub binary_path: Option<String>,
+    pub binary_version: Option<String>,
+    pub daemon_online: bool,
+    pub daemon_pid: Option<String>,
+    pub daemon_protocol: u64,
+    pub detected_harnesses_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -877,6 +887,43 @@ pub struct OpsSnapshot {
     pub activity_30d: Vec<ActivityDay>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct OpsDbSnapshot {
+    #[serde(default)]
+    integrity_heads: Vec<IntegrityHeadRow>,
+    #[serde(default = "default_schema_version")]
+    schema_version: i64,
+    #[serde(default)]
+    pending_sessions_hint: i64,
+    #[serde(default)]
+    unconsolidated_episodes_hint: i64,
+    #[serde(default)]
+    activity_30d: Vec<ActivityDay>,
+}
+
+fn default_schema_version() -> i64 {
+    1
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct AgentRosterDb {
+    #[serde(default)]
+    agent_ids: Vec<String>,
+    #[serde(default)]
+    inferred_harnesses: HashMap<String, String>,
+    #[serde(default)]
+    inferred_profiles: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SetupDbProbe {
+    db_exists: bool,
+    #[serde(default)]
+    episodes: i64,
+    #[serde(default)]
+    raw_turns: i64,
+}
+
 pub fn user_home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .filter(|s| !s.is_empty())
@@ -893,63 +940,120 @@ fn expand_tilde_path(raw: &str, home: Option<&Path>) -> PathBuf {
     PathBuf::from(raw)
 }
 
+fn select_existing_db_candidate(candidates: &[PathBuf]) -> Option<PathBuf> {
+    let existing: Vec<PathBuf> = candidates
+        .iter()
+        .filter(|p| p.is_file())
+        .cloned()
+        .collect();
+    if existing.is_empty() {
+        return None;
+    }
+    // 1. Live running daemon always wins (never attach to a stale/test DB over an active daemon).
+    if let Some(live) = existing.iter().find(|p| {
+        p.parent()
+            .is_some_and(|dir| probe_daemon_live(dir).0)
+    }) {
+        return Some(live.clone());
+    }
+    // 2. Configured chronicle (`config.toml` present), preferring canonical `chronicle.db`.
+    if let Some(cfg_chronicle) = existing.iter().find(|p| {
+        p.file_name().and_then(|n| n.to_str()) == Some("chronicle.db")
+            && p.parent()
+                .is_some_and(|dir| dir.join("config.toml").is_file())
+    }) {
+        return Some(cfg_chronicle.clone());
+    }
+    if let Some(cfg_any) = existing.iter().find(|p| {
+        p.parent()
+            .is_some_and(|dir| dir.join("config.toml").is_file())
+    }) {
+        return Some(cfg_any.clone());
+    }
+    // 3. Any canonical `chronicle.db` before legacy `kiroku.db`.
+    if let Some(chronicle) = existing
+        .iter()
+        .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("chronicle.db"))
+    {
+        return Some(chronicle.clone());
+    }
+    // 4. First remaining existing legacy DB.
+    existing.into_iter().next()
+}
+
 pub fn resolve_db_path() -> PathBuf {
     if let Ok(p) = std::env::var("KIROKU_DESKTOP_DB") {
         let pb = PathBuf::from(p.trim());
-        if pb.exists() {
+        if !pb.as_os_str().is_empty() && pb.exists() {
             return pb;
         }
     }
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(dd) = std::env::var("KIROKU_DATA_DIR") {
-        let d = PathBuf::from(dd.trim());
-        if !d.as_os_str().is_empty() {
-            candidates.push(d.join("chronicle.db"));
-            candidates.push(d.join("kiroku.db"));
+    for env_key in ["KIROKU_DATA_DIR", "NEON_CHRONICLE_DATA_DIR"] {
+        if let Ok(dd) = std::env::var(env_key) {
+            let d = PathBuf::from(dd.trim());
+            if !d.as_os_str().is_empty() {
+                let primary = d.join("chronicle.db");
+                if primary.exists() {
+                    return primary;
+                }
+                let legacy = d.join("kiroku.db");
+                if legacy.exists() {
+                    return legacy;
+                }
+                return primary;
+            }
         }
     }
+
+    // Standard creation default matching rust/src/config.rs::default_data_dir()
+    let default_target = if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+        && !xdg.trim().is_empty()
+    {
+        PathBuf::from(xdg.trim())
+            .join("kiroku")
+            .join("chronicle.db")
+    } else if cfg!(windows)
+        && let Ok(local_app) = std::env::var("LOCALAPPDATA")
+        && !local_app.trim().is_empty()
+    {
+        PathBuf::from(local_app.trim())
+            .join("kiroku")
+            .join("chronicle.db")
+    } else if let Some(home) = user_home_dir() {
+        home.join(".local")
+            .join("share")
+            .join("kiroku")
+            .join("chronicle.db")
+    } else {
+        PathBuf::from("chronicle.db")
+    };
+
+    // Check existing stores (canonical XDG/LocalAppData, portable ~/Kiroku/data, and legacy kiroku.db)
+    let mut existing_candidates: Vec<PathBuf> = vec![default_target.clone()];
+    let mut push_unique = |p: PathBuf| {
+        if !existing_candidates.contains(&p) {
+            existing_candidates.push(p);
+        }
+    };
     if let Some(home) = user_home_dir() {
-        candidates.push(home.join("Kiroku").join("data").join("chronicle.db"));
-        if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
-            && !xdg.trim().is_empty()
-        {
-            candidates.push(
-                PathBuf::from(xdg.trim())
-                    .join("kiroku")
-                    .join("chronicle.db"),
-            );
-        }
-        if let Ok(local_app) = std::env::var("LOCALAPPDATA")
-            && !local_app.trim().is_empty()
-        {
-            candidates.push(
-                PathBuf::from(local_app.trim())
-                    .join("kiroku")
-                    .join("chronicle.db"),
-            );
-        }
-        candidates.push(
-            home.join(".local")
-                .join("share")
-                .join("kiroku")
-                .join("chronicle.db"),
-        );
-        candidates.push(
+        push_unique(home.join("Kiroku").join("data").join("chronicle.db"));
+    }
+    if let Some(parent) = default_target.parent() {
+        push_unique(parent.join("kiroku.db"));
+    }
+    if let Some(home) = user_home_dir() {
+        push_unique(home.join("Kiroku").join("data").join("kiroku.db"));
+        push_unique(
             home.join(".local")
                 .join("share")
                 .join("kiroku")
                 .join("kiroku.db"),
         );
     }
-    for c in &candidates {
-        if c.exists() {
-            return c.clone();
-        }
+    if let Some(selected) = select_existing_db_candidate(&existing_candidates) {
+        return selected;
     }
-    candidates
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| PathBuf::from("chronicle.db"))
+    default_target
 }
 
 pub fn current_rss_mb() -> f64 {
@@ -1001,6 +1105,32 @@ impl DesktopStore {
         probe_daemon_live(self.data_dir())
     }
 
+    /// Fast (<5ms) network-driven startup preflight for the Chronicle splash sequence:
+    /// inspects store/config presence, server binary version, live daemon protocol version,
+    /// and detected local AI harnesses without touching SQLite directly.
+    pub fn boot_preflight(&self) -> BootPreflightStatus {
+        let data_dir = self.data_dir();
+        let store_exists = self.path.is_file();
+        let config_exists = data_dir.join("config.toml").is_file();
+        let bin_path = locate_kiroku_binary(data_dir);
+        let binary_version = bin_path
+            .as_ref()
+            .and_then(|_| detect_kiroku_cli_version(data_dir));
+        let (daemon_online, daemon_pid, daemon_protocol) = probe_daemon_live_detail(data_dir);
+        let detected_harnesses_count = count_detected_harnesses_fast();
+        BootPreflightStatus {
+            store_exists,
+            config_exists,
+            needs_onboarding: !store_exists && !daemon_online,
+            binary_path: bin_path.map(|p| p.display().to_string()),
+            binary_version,
+            daemon_online,
+            daemon_pid,
+            daemon_protocol,
+            detected_harnesses_count,
+        }
+    }
+
     pub fn resolve_kiroku_binary(&self) -> Option<PathBuf> {
         locate_kiroku_binary(self.data_dir())
     }
@@ -1009,289 +1139,15 @@ impl DesktopStore {
         Self::new(resolve_db_path())
     }
 
-    fn conn(&self) -> Result<Connection> {
-        let conn = Connection::open_with_flags(
-            &self.path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .with_context(|| {
-            format!(
-                "failed to open read-only SQLite DB at {}",
-                self.path.display()
-            )
-        })?;
-        let _ = conn.busy_timeout(std::time::Duration::from_millis(1500));
-        register_raw_content_scalar(&conn)?;
-        Ok(conn)
-    }
-
     pub fn overview(&self) -> Result<OverviewStats> {
-        let conn = self.conn()?;
-        let episodes: i64 =
-            conn.query_row("SELECT count(*) FROM episodes WHERE archived=0", [], |r| {
-                r.get(0)
-            })?;
-        let chapters: i64 =
-            conn.query_row("SELECT count(*) FROM chapters WHERE archived=0", [], |r| {
-                r.get(0)
-            })?;
-        let facts_total: i64 = conn.query_row("SELECT count(*) FROM facts", [], |r| r.get(0))?;
-        let facts_active: i64 = conn.query_row(
-            "SELECT count(*) FROM facts WHERE valid_to IS NULL AND superseded_by IS NULL",
-            [],
-            |r| r.get(0),
-        )?;
-        let raw_turns: i64 = conn.query_row("SELECT count(*) FROM raw_index", [], |r| r.get(0))?;
-        let causal_links: i64 =
-            conn.query_row("SELECT count(*) FROM causal_links", [], |r| r.get(0))?;
-        let core_sections: i64 =
-            conn.query_row("SELECT count(*) FROM core_memory", [], |r| r.get(0))?;
-        let chain_scopes: i64 =
-            conn.query_row("SELECT count(*) FROM integrity_heads", [], |r| r.get(0))?;
-
-        let (latest_chain_head, latest_chain_algo): (String, String) = conn
-            .query_row(
-                "SELECT substr(head_hash, 1, 10), algo FROM integrity_heads ORDER BY updated_at DESC, head_seq DESC LIMIT 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap_or_else(|_| ("unsealed".into(), "sha256".into()));
-
-        let latest_occurred_at: String = conn
-            .query_row(
-                "SELECT occurred_at FROM episodes WHERE archived=0 ORDER BY occurred_at DESC LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or_default();
-
-        let mut agent_names: HashMap<String, String> = HashMap::new();
-        if let Ok(mut stmt) = conn.prepare("SELECT agent_id, display_name FROM agents") {
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)));
-            if let Ok(iter) = rows {
-                for (id, name) in iter.flatten() {
-                    agent_names.insert(id, name);
-                }
-            }
-        }
-
-        let mut ch_counts: HashMap<String, i64> = HashMap::new();
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT author_agent, count(*) FROM chapters WHERE archived=0 GROUP BY author_agent",
-        ) {
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)));
-            if let Ok(iter) = rows {
-                for (a, c) in iter.flatten() {
-                    ch_counts.insert(a, c);
-                }
-            }
-        }
-
-        let mut stmt = conn.prepare(
-            "SELECT author_agent, count(*) FROM episodes WHERE archived=0 GROUP BY author_agent ORDER BY count(*) DESC",
-        )?;
-        let ep_total_f = (episodes.max(1)) as f64;
-        let lineages: Vec<LineageCount> = stmt
-            .query_map([], |r| {
-                let agent_id: String = r.get(0)?;
-                let count: i64 = r.get(1)?;
-                let display_name = agent_names
-                    .get(&agent_id)
-                    .cloned()
-                    .unwrap_or_else(|| agent_id.clone());
-                let ch = *ch_counts.get(&agent_id).unwrap_or(&0);
-                Ok(LineageCount {
-                    agent_id,
-                    display_name,
-                    episodes: count,
-                    chapters: ch,
-                    pct: ((count as f64 / ep_total_f) * 1000.0).round() / 10.0,
-                })
-            })?
-            .flatten()
-            .collect();
-
-        let db_size_mb = std::fs::metadata(&self.path)
-            .map(|m| ((m.len() as f64) / (1024.0 * 1024.0) * 10.0).round() / 10.0)
-            .unwrap_or(0.0);
-
-        let has_rigor_schema = has_column(&conn, "episodes", "epistemic_status");
-        let rigor_tagged_count: i64 = if has_rigor_schema {
-            let ep_t: i64 = conn
-                .query_row(
-                    "SELECT count(*) FROM episodes WHERE archived=0 AND (epistemic_status IS NOT NULL OR investigation_status IS NOT NULL)",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            let f_t: i64 = if has_column(&conn, "facts", "epistemic_status") {
-                conn.query_row(
-                    "SELECT count(*) FROM facts WHERE valid_to IS NULL AND superseded_by IS NULL AND (epistemic_status IS NOT NULL OR investigation_status IS NOT NULL)",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0)
-            } else {
-                0
-            };
-            ep_t + f_t
-        } else {
-            0
-        };
-        let rigor_open_cues: i64 = if has_table(&conn, "rigor_cues") {
-            conn.query_row(
-                "SELECT count(*) FROM rigor_cues WHERE status = 'open'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0)
-        } else {
-            0
-        };
-
-        let mut categories: BTreeSet<String> =
-            STOCK_CATEGORIES.iter().map(|c| c.to_string()).collect();
-        let mut stmt =
-            conn.prepare("SELECT DISTINCT trim(category) FROM episodes WHERE archived = 0")?;
-        for c in stmt.query_map([], |r| r.get::<_, String>(0))?.flatten() {
-            if !c.is_empty() {
-                categories.insert(c);
-            }
-        }
-        let mut projects: BTreeSet<String> = BTreeSet::new();
-        let mut stmt =
-            conn.prepare("SELECT DISTINCT projects_json FROM episodes WHERE archived = 0")?;
-        for raw in stmt.query_map([], |r| r.get::<_, String>(0))?.flatten() {
-            for p in serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default() {
-                let p = p.trim();
-                if !p.is_empty() {
-                    projects.insert(p.to_string());
-                }
-            }
-        }
-
-        Ok(OverviewStats {
-            db_path: self.path.display().to_string(),
-            db_size_mb,
-            episodes,
-            chapters,
-            facts_active,
-            facts_total,
-            raw_turns,
-            causal_links,
-            core_sections,
-            chain_scopes,
-            latest_chain_head,
-            latest_chain_algo,
-            latest_occurred_at,
-            lineages,
-            rss_mb: current_rss_mb(),
-            has_rigor_schema,
-            rigor_tagged_count,
-            rigor_open_cues,
-            known_categories: categories.into_iter().collect(),
-            known_projects: projects.into_iter().collect(),
-        })
+        let mut stats: OverviewStats =
+            self.daemon_rpc_typed("chronicle/overview", serde_json::json!({}))?;
+        stats.rss_mb = current_rss_mb();
+        Ok(stats)
     }
 
     pub fn get_index_progress(&self) -> Result<IndexProgressSnapshot> {
-        let data_dir = self.data_dir();
-        let embed_lock_active = is_embed_lock_active(data_dir);
-        let (backend, raw_model, expected_dims) = read_embedder_progress_config(data_dir);
-        let embeddings_enabled = !matches!(
-            backend.trim().to_ascii_lowercase().as_str(),
-            "none" | "disabled" | "off" | "fts"
-        );
-        let model = resolve_canonical_embedder_model(&raw_model);
-
-        let conn = self.conn()?;
-        let has_embeddings = has_table(&conn, "embeddings");
-        let has_chunk_ix = has_embeddings && has_column(&conn, "embeddings", "chunk_ix");
-
-        let scope_defs = [
-            ("episodes", "EPISODES", "episodes"),
-            ("chapters", "CHAPTERS", "chapters"),
-            ("facts", "FACTS", "facts"),
-            ("raw_index", "RAW", "raw_index"),
-        ];
-
-        let mut scopes = Vec::with_capacity(scope_defs.len());
-        let mut total_items: i64 = 0;
-        let mut embedded_items: i64 = 0;
-
-        for (scope, label, tbl) in scope_defs {
-            if !has_table(&conn, tbl) {
-                scopes.push(IndexScopeProgress {
-                    scope: scope.into(),
-                    label: label.into(),
-                    embedded: 0,
-                    total: 0,
-                });
-                continue;
-            }
-            let total: i64 = conn
-                .query_row(&format!("SELECT COUNT(*) FROM {tbl}"), [], |r| r.get(0))
-                .unwrap_or(0)
-                .max(0);
-
-            let embedded: i64 = if !embeddings_enabled || !has_embeddings || total == 0 {
-                0
-            } else if has_chunk_ix {
-                let sql = format!(
-                    "SELECT COUNT(*) FROM {tbl} t \
-                     INNER JOIN embeddings e \
-                       ON e.item_type = ?1 AND e.item_id = t.id AND e.chunk_ix = 0 \
-                     WHERE e.model = ?2 AND (?3 = 0 OR e.dims = ?3)"
-                );
-                conn.query_row(&sql, params![scope, model, expected_dims], |r| r.get(0))
-                    .unwrap_or(0)
-                    .clamp(0, total)
-            } else {
-                let sql = format!(
-                    "SELECT COUNT(DISTINCT e.item_id) FROM {tbl} t \
-                     INNER JOIN embeddings e \
-                       ON e.item_type = ?1 AND e.item_id = t.id \
-                     WHERE e.model = ?2 AND (?3 = 0 OR e.dims = ?3)"
-                );
-                conn.query_row(&sql, params![scope, model, expected_dims], |r| r.get(0))
-                    .unwrap_or(0)
-                    .clamp(0, total)
-            };
-
-            total_items += total;
-            embedded_items += embedded;
-            scopes.push(IndexScopeProgress {
-                scope: scope.into(),
-                label: label.into(),
-                embedded,
-                total,
-            });
-        }
-
-        let missing_items = if embeddings_enabled {
-            (total_items - embedded_items).max(0)
-        } else {
-            0
-        };
-        let percent = if !embeddings_enabled || total_items == 0 {
-            100.0
-        } else {
-            ((embedded_items as f64) * 100.0 / (total_items as f64)).clamp(0.0, 100.0)
-        };
-        let active = embed_lock_active || (embeddings_enabled && missing_items > 0);
-
-        Ok(IndexProgressSnapshot {
-            embeddings_enabled,
-            backend,
-            model,
-            embed_lock_active,
-            total_items,
-            embedded_items,
-            missing_items,
-            percent,
-            active,
-            scopes,
-        })
+        self.daemon_rpc_typed("chronicle/index_progress", serde_json::json!({}))
     }
 
     pub fn list_episodes(
@@ -1303,530 +1159,96 @@ impl DesktopStore {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<EpisodeRow>> {
-        let conn = self.conn()?;
-        let q = query.map(str::trim).filter(|s| !s.is_empty());
-        let author = author
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "all");
-        let category = category
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "all");
-        let ep_status = epistemic_status
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "all");
-        let lim = limit.clamp(1, 250) as i64;
-        let off = offset as i64;
-
-        let link_counts = self.load_link_counts(&conn);
-        let has_rigor = has_column(&conn, "episodes", "epistemic_status");
-        if ep_status.is_some() && !has_rigor {
-            return Ok(Vec::new());
-        }
-        let rigor_cols = if has_rigor {
-            "epistemic_status, investigation_status, evidence_basis, evidence_ref, rival_refutation, reconsider_if"
-        } else {
-            "NULL, NULL, NULL, NULL, NULL, NULL"
-        };
-        let status_clause = if has_rigor {
-            "AND (?3 IS NULL OR epistemic_status = ?3 OR investigation_status = ?3)"
-        } else {
-            ""
-        };
-
-        let mut args = SqlArgs::default();
-        args.bind(author.map(str::to_string));
-        args.bind(category.map(str::to_string));
-        args.bind(ep_status.map(str::to_string));
-        args.bind(lim);
-        args.bind(off);
-        // Same predicate as `spotlight_search`, so the feed and Spotlight never disagree.
-        let (match_clause, rank) = match q.and_then(SearchQuery::parse) {
-            Some(sq) => (
-                format!("AND {}", EPISODE_SOURCE.match_sql(&sq, &mut args)),
-                format!("{} DESC,", EPISODE_SOURCE.rank_sql(&sq, &mut args)),
-            ),
-            None => (String::new(), String::new()),
-        };
-        let sql = format!(
-            "SELECT id, occurred_at, local_date, title, narrative,
-                    author_agent, category, significance, mood, pinned,
-                    tags_json, people_json, projects_json,
-                    {rigor_cols}
-             FROM episodes
-             WHERE archived = 0
-               AND (?1 IS NULL OR author_agent = ?1)
-               AND (?2 IS NULL OR category = ?2)
-               {status_clause}
-               {match_clause}
-             ORDER BY {rank} occurred_at DESC, id
-             LIMIT ?4 OFFSET ?5"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(params_from_iter(args.0), |r| {
-                parse_episode_row(r, &link_counts)
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        self.daemon_rpc_typed(
+            "chronicle/list_episodes",
+            serde_json::json!({
+                "author": author,
+                "category": category,
+                "epistemic_status": epistemic_status,
+                "query": query,
+                "limit": limit,
+                "offset": offset,
+            }),
+        )
     }
 
     pub fn list_chapters(
         &self,
         author: Option<&str>,
+        query: Option<&str>,
         limit: usize,
         offset: usize,
     ) -> Result<Vec<ChapterDetail>> {
-        let conn = self.conn()?;
-        if !has_table(&conn, "chapters") {
-            return Ok(Vec::new());
-        }
-        let author = author
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "all");
-        let lim = limit.clamp(1, 250) as i64;
-        let off = offset as i64;
-        let mut stmt = conn.prepare(
-            "SELECT id, title, summary, author_agent, level, start_date, end_date,
-                    tags_json, created_at
-             FROM chapters
-             WHERE (?1 IS NULL OR author_agent = ?1)
-             ORDER BY end_date DESC, start_date DESC, created_at DESC, id
-             LIMIT ?2 OFFSET ?3",
-        )?;
-        let rows = stmt
-            .query_map(params![author, lim, off], |r| {
-                let tags_json: String = r.get(7)?;
-                Ok(ChapterDetail {
-                    id: r.get(0)?,
-                    title: r.get(1)?,
-                    summary: r.get(2)?,
-                    author_agent: r.get(3)?,
-                    level: r.get(4)?,
-                    start_date: r.get(5)?,
-                    end_date: r.get(6)?,
-                    tags: serde_json::from_str(&tags_json).unwrap_or_default(),
-                    created_at: r.get(8)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        self.daemon_rpc_typed(
+            "chronicle/list_chapters",
+            serde_json::json!({
+                "author": author,
+                "query": query,
+                "limit": limit,
+                "offset": offset,
+            }),
+        )
     }
 
-    /// Search episodes, chapters, facts, core memory, and raw turns with one literal,
-    /// case-insensitive predicate: every whitespace token must occur somewhere in the row.
+    /// Search episodes, chapters, facts, core memory, and raw turns via the daemon RPC.
     pub fn spotlight_search(
         &self,
         query: &str,
         kind: Option<&str>,
         limit: usize,
     ) -> Result<SpotlightResponse> {
-        let kind = kind
-            .map(str::trim)
-            .filter(|k| SEARCH_SOURCES.iter().any(|s| s.kind == *k));
-        let mut counts: HashMap<String, usize> = SEARCH_SOURCES
-            .iter()
-            .map(|s| (s.kind.to_string(), 0))
-            .collect();
-        let Some(sq) = SearchQuery::parse(query) else {
-            return Ok(SpotlightResponse {
-                query: query.trim().to_string(),
-                total: 0,
-                counts,
-                hits: Vec::new(),
-            });
-        };
-
-        let conn = self.conn()?;
-        // One read snapshot, so counts and hits agree while the daemon is writing.
-        let tx = conn.unchecked_transaction()?;
-        let mut found: Vec<SearchCandidate> = Vec::new();
-        for src in SEARCH_SOURCES {
-            let wanted = kind.is_none_or(|k| k == src.kind);
-            let ids = src.matching_rowids(&tx, &sq)?;
-            counts.insert(src.kind.to_string(), ids.len());
-            if wanted {
-                src.load_candidates(&tx, &sq, &ids, &mut found)?;
-            }
-        }
-
-        found.sort_by(|a, b| {
-            b.hit
-                .score
-                .cmp(&a.hit.score)
-                .then_with(|| b.hit.occurred_at.cmp(&a.hit.occurred_at))
-                .then_with(|| a.hit.kind.cmp(&b.hit.kind))
-                .then_with(|| a.hit.id.cmp(&b.hit.id))
-        });
-        found.truncate(limit.clamp(1, 150));
-
-        Ok(SpotlightResponse {
-            query: query.trim().to_string(),
-            total: counts.values().sum(),
-            counts,
-            hits: found.into_iter().map(|c| c.into_hit(&sq)).collect(),
-        })
+        self.daemon_rpc_typed(
+            "chronicle/search",
+            serde_json::json!({
+                "query": query,
+                "kind": kind,
+                "limit": limit,
+            }),
+        )
     }
 
     pub fn chapter_detail(&self, id: &str) -> Result<ChapterDetail> {
-        let conn = self.conn()?;
-        conn.query_row(
-            "SELECT id, title, summary, author_agent, level, start_date, end_date,
-                    tags_json, created_at
-             FROM chapters WHERE id = ?1",
-            params![id],
-            |r| {
-                let tags_json: String = r.get(7)?;
-                Ok(ChapterDetail {
-                    id: r.get(0)?,
-                    title: r.get(1)?,
-                    summary: r.get(2)?,
-                    author_agent: r.get(3)?,
-                    level: r.get(4)?,
-                    start_date: r.get(5)?,
-                    end_date: r.get(6)?,
-                    tags: serde_json::from_str(&tags_json).unwrap_or_default(),
-                    created_at: r.get(8)?,
-                })
-            },
-        )
-        .with_context(|| format!("chapter not found: {id}"))
+        self.daemon_rpc_typed("chronicle/chapter_detail", serde_json::json!({ "id": id }))
     }
 
     pub fn top_hubs(&self, limit: usize) -> Result<Vec<HubNode>> {
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare(
-            "WITH deg AS (
-                SELECT src_id AS nid FROM causal_links
-                UNION ALL
-                SELECT target_id AS nid FROM causal_links
-             ),
-             counts AS (
-                SELECT nid, count(*) AS c FROM deg GROUP BY nid
-             )
-             SELECT c.nid,
-                    COALESCE(e.title, ch.title, c.nid) AS title,
-                    COALESCE(e.author_agent, ch.author_agent, 'group') AS author,
-                    COALESCE(e.local_date, ch.end_date, '') AS dt,
-                    c.c
-             FROM counts c
-             LEFT JOIN episodes e ON e.id = c.nid
-             LEFT JOIN chapters ch ON ch.id = c.nid
-             ORDER BY c.c DESC
-             LIMIT ?1",
-        )?;
-        let rows = stmt
-            .query_map(params![limit as i64], |r| {
-                Ok(HubNode {
-                    id: r.get(0)?,
-                    title: r.get(1)?,
-                    author_agent: r.get(2)?,
-                    date: r.get(3)?,
-                    degree: r.get(4)?,
-                })
-            })?
-            .flatten()
-            .collect();
-        Ok(rows)
+        self.daemon_rpc_typed("chronicle/top_hubs", serde_json::json!({ "limit": limit }))
     }
 
     pub fn causal_graph(&self, center_id: Option<&str>) -> Result<CausalGraph> {
-        let conn = self.conn()?;
-        let start_id = match center_id.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(id) => id.to_string(),
-            None => self
-                .top_hubs(1)?
-                .into_iter()
-                .next()
-                .map(|h| h.id)
-                .unwrap_or_default(),
-        };
-
-        if start_id.is_empty() {
-            return Ok(CausalGraph {
-                center_id: String::new(),
-                nodes: Vec::new(),
-                edges: Vec::new(),
-                has_rigor_data: false,
-            });
-        }
-
-        // Load all causal edges (only ~302 rows, instant in RAM)
-        let mut stmt = conn.prepare("SELECT src_id, target_id, rel_type FROM causal_links")?;
-        let all_edges: Vec<CausalEdge> = stmt
-            .query_map([], |r| {
-                Ok(CausalEdge {
-                    src_id: r.get(0)?,
-                    target_id: r.get(1)?,
-                    rel_type: r.get(2)?,
-                })
-            })?
-            .flatten()
-            .collect();
-
-        // 2-hop BFS
-        let mut hops: HashMap<String, u8> = HashMap::new();
-        let mut q: VecDeque<(String, u8)> = VecDeque::new();
-        hops.insert(start_id.clone(), 0);
-        q.push_back((start_id.clone(), 0));
-
-        let mut kept_edges: Vec<CausalEdge> = Vec::new();
-        let mut seen_edges: HashSet<(String, String, String)> = HashSet::new();
-
-        while let Some((curr, dist)) = q.pop_front() {
-            if dist >= 2 {
-                continue;
-            }
-            for e in &all_edges {
-                let neighbor = if e.src_id == curr {
-                    Some(e.target_id.clone())
-                } else if e.target_id == curr {
-                    Some(e.src_id.clone())
-                } else {
-                    None
-                };
-                if let Some(nb) = neighbor {
-                    let key = (e.src_id.clone(), e.target_id.clone(), e.rel_type.clone());
-                    if seen_edges.insert(key) {
-                        kept_edges.push(e.clone());
-                    }
-                    if !hops.contains_key(&nb) && hops.len() < 26 {
-                        hops.insert(nb.clone(), dist + 1);
-                        q.push_back((nb, dist + 1));
-                    }
-                }
-            }
-        }
-
-        // Filter edges to kept nodes
-        kept_edges.retain(|e| hops.contains_key(&e.src_id) && hops.contains_key(&e.target_id));
-
-        let has_rigor = has_column(&conn, "episodes", "epistemic_status");
-        let mut nodes: Vec<GraphNode> = Vec::with_capacity(hops.len());
-        for (nid, hop) in hops {
-            nodes.push(self.lookup_node(&conn, &nid, hop, has_rigor));
-        }
-        nodes.sort_by(|a, b| a.hop.cmp(&b.hop).then_with(|| a.id.cmp(&b.id)));
-        let has_rigor_data = graph_has_rigor_data(&nodes, &kept_edges);
-
-        Ok(CausalGraph {
-            center_id: start_id,
-            nodes,
-            edges: kept_edges,
-            has_rigor_data,
-        })
+        self.daemon_rpc_typed(
+            "chronicle/causal_graph",
+            serde_json::json!({ "center_id": center_id }),
+        )
     }
 
-    /// Return EVERY active episode and chapter plus ALL causal_links for the full 3D constellation view!
+    /// Return EVERY active episode and chapter plus ALL causal_links for the full 3D constellation view.
     pub fn full_constellation(&self) -> Result<CausalGraph> {
-        let conn = self.conn()?;
-        let has_rigor = has_column(&conn, "episodes", "epistemic_status");
-        let mut stmt = conn.prepare("SELECT src_id, target_id, rel_type FROM causal_links")?;
-        let all_edges: Vec<CausalEdge> = stmt
-            .query_map([], |r| {
-                Ok(CausalEdge {
-                    src_id: r.get(0)?,
-                    target_id: r.get(1)?,
-                    rel_type: r.get(2)?,
-                })
-            })?
-            .flatten()
-            .collect();
-
-        let mut degree: HashMap<String, u32> = HashMap::new();
-        for e in &all_edges {
-            *degree.entry(e.src_id.clone()).or_insert(0) += 1;
-            *degree.entry(e.target_id.clone()).or_insert(0) += 1;
-        }
-
-        let mut nodes: Vec<GraphNode> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-
-        // Load all active chapters (hop = 0 if hub else 1)
-        let mut ch_stmt = conn.prepare(
-            "SELECT id, title, author_agent, end_date, level, summary
-             FROM chapters WHERE archived = 0 ORDER BY end_date ASC",
-        )?;
-        let ch_rows = ch_stmt.query_map([], |r| {
-            let id: String = r.get(0)?;
-            let summary: String = r.get(5)?;
-            let deg = *degree.get(&id).unwrap_or(&0);
-            Ok(GraphNode {
-                id,
-                kind: "chapter".to_string(),
-                title: r.get(1)?,
-                author_agent: r.get(2)?,
-                date: r.get(3)?,
-                category: r.get(4)?,
-                hop: if deg >= 4 { 0 } else { 1 },
-                snippet: truncate_chars(&summary, 180),
-                epistemic_status: None,
-                investigation_status: None,
-                evidence_basis: None,
-                evidence_ref: None,
-                rival_refutation: None,
-                reconsider_if: None,
-            })
-        })?;
-        for n in ch_rows.flatten() {
-            seen.insert(n.id.clone());
-            nodes.push(n);
-        }
-
-        // Load all active episodes (hop encodes tier: 0 = hub >=4 links, 1 = linked >=1, 2 = standalone)
-        let ep_rigor_cols = if has_rigor {
-            "epistemic_status, investigation_status, evidence_basis, evidence_ref, rival_refutation, reconsider_if"
-        } else {
-            "NULL, NULL, NULL, NULL, NULL, NULL"
-        };
-        let ep_sql = format!(
-            "SELECT id, title, author_agent, local_date, category, narrative, pinned,
-                    {ep_rigor_cols}
-             FROM episodes WHERE archived = 0 ORDER BY occurred_at ASC"
-        );
-        let mut ep_stmt = conn.prepare(&ep_sql)?;
-        let ep_rows = ep_stmt.query_map([], |r| {
-            let id: String = r.get(0)?;
-            let nar: String = r.get(5)?;
-            let pinned: i64 = r.get(6)?;
-            let deg = *degree.get(&id).unwrap_or(&0);
-            let tier = if deg >= 4 || pinned != 0 {
-                0
-            } else if deg >= 1 {
-                1
-            } else {
-                2
-            };
-            Ok(GraphNode {
-                id,
-                kind: "episode".to_string(),
-                title: r.get(1)?,
-                author_agent: r.get(2)?,
-                date: r.get(3)?,
-                category: r.get(4)?,
-                hop: tier,
-                snippet: truncate_chars(&nar, 180),
-                epistemic_status: r.get(7)?,
-                investigation_status: r.get(8)?,
-                evidence_basis: r.get(9)?,
-                evidence_ref: r.get(10)?,
-                rival_refutation: r.get(11)?,
-                reconsider_if: r.get(12)?,
-            })
-        })?;
-        for n in ep_rows.flatten() {
-            seen.insert(n.id.clone());
-            nodes.push(n);
-        }
-
-        let kept_edges: Vec<CausalEdge> = all_edges
-            .into_iter()
-            .filter(|e| seen.contains(&e.src_id) && seen.contains(&e.target_id))
-            .collect();
-
-        let center_id = degree
-            .into_iter()
-            .filter(|(id, _)| seen.contains(id))
-            .max_by_key(|(_, d)| *d)
-            .map(|(id, _)| id)
-            .unwrap_or_default();
-        let has_rigor_data = graph_has_rigor_data(&nodes, &kept_edges);
-
-        Ok(CausalGraph {
-            center_id,
-            nodes,
-            edges: kept_edges,
-            has_rigor_data,
-        })
+        self.daemon_rpc_typed("chronicle/full_constellation", serde_json::json!({}))
     }
 
     pub fn list_core_sections(&self) -> Result<Vec<CoreSectionRow>> {
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT scope, section, content, version, updated_at
-             FROM core_memory
-             ORDER BY CASE scope WHEN 'group' THEN 0 WHEN 'user' THEN 1 ELSE 2 END, scope, section",
-        )?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok(CoreSectionRow {
-                    scope: r.get(0)?,
-                    section: r.get(1)?,
-                    content: r.get(2)?,
-                    version: r.get(3)?,
-                    updated_at: r.get(4)?,
-                })
-            })?
-            .flatten()
-            .collect();
-        Ok(rows)
+        self.daemon_rpc_typed("chronicle/list_core_sections", serde_json::json!({}))
     }
 
     pub fn list_facts(
         &self,
         include_retired: bool,
+        epistemic_status: Option<&str>,
+        query: Option<&str>,
         limit: usize,
         offset: usize,
     ) -> Result<Vec<FactRow>> {
-        let conn = self.conn()?;
-        let lim = limit.clamp(1, 500) as i64;
-        let off = offset as i64;
-        let has_rigor = has_column(&conn, "facts", "epistemic_status");
-        let rigor_cols = if has_rigor {
-            "epistemic_status, investigation_status, evidence_basis, evidence_ref, rival_refutation, reconsider_if"
-        } else {
-            "NULL, NULL, NULL, NULL, NULL, NULL"
-        };
-        let sql = if include_retired {
-            format!(
-                "SELECT id, subject, predicate, object, scope, author_agent, confidence,
-                        valid_from, valid_to, superseded_by, source_episode_id, notes,
-                        {rigor_cols}
-                 FROM facts
-                 ORDER BY (valid_to IS NOT NULL OR superseded_by IS NOT NULL) ASC, recorded_at DESC, id
-                 LIMIT ?1 OFFSET ?2"
-            )
-        } else {
-            format!(
-                "SELECT id, subject, predicate, object, scope, author_agent, confidence,
-                        valid_from, valid_to, superseded_by, source_episode_id, notes,
-                        {rigor_cols}
-                 FROM facts
-                 WHERE valid_to IS NULL AND superseded_by IS NULL
-                 ORDER BY recorded_at DESC, id
-                 LIMIT ?1 OFFSET ?2"
-            )
-        };
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(params![lim, off], |r| {
-                let valid_to: Option<String> = r.get(8)?;
-                let superseded_by: Option<String> = r.get(9)?;
-                let is_active = valid_to.is_none() && superseded_by.is_none();
-                Ok(FactRow {
-                    id: r.get(0)?,
-                    subject: r.get(1)?,
-                    predicate: r.get(2)?,
-                    object: r.get(3)?,
-                    scope: r.get(4)?,
-                    author_agent: r.get(5)?,
-                    confidence: r.get(6)?,
-                    valid_from: r.get(7)?,
-                    valid_to,
-                    superseded_by,
-                    source_episode_id: r.get(10)?,
-                    notes: r.get(11)?,
-                    is_active,
-                    epistemic_status: r.get(12)?,
-                    investigation_status: r.get(13)?,
-                    evidence_basis: r.get(14)?,
-                    evidence_ref: r.get(15)?,
-                    rival_refutation: r.get(16)?,
-                    reconsider_if: r.get(17)?,
-                })
-            })?
-            .flatten()
-            .collect();
-        Ok(rows)
+        self.daemon_rpc_typed(
+            "chronicle/list_facts",
+            serde_json::json!({
+                "include_retired": include_retired,
+                "epistemic_status": epistemic_status,
+                "query": query,
+                "limit": limit,
+                "offset": offset,
+            }),
+        )
     }
 
     pub fn item_evidence_details(
@@ -1834,461 +1256,22 @@ impl DesktopStore {
         item_type: &str,
         item_id: &str,
     ) -> Result<ItemEvidenceDetails> {
-        let conn = self.conn()?;
-        let mut edges: Vec<EvidenceEdgeRow> = Vec::new();
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT rel_type, target_id FROM causal_links
-             WHERE src_id = ?1
-             ORDER BY created_at DESC",
-        ) && let Ok(rows) = stmt.query_map(params![item_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        }) {
-            for (rel_type, target_id) in rows.flatten() {
-                let (peer_kind, peer_title) = lookup_item_label(&conn, &target_id);
-                edges.push(EvidenceEdgeRow {
-                    rel_type,
-                    peer_id: target_id,
-                    peer_title,
-                    peer_kind,
-                    direction: "outgoing".to_string(),
-                });
-            }
-        }
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT rel_type, src_id FROM causal_links
-             WHERE target_id = ?1
-             ORDER BY created_at DESC",
-        ) && let Ok(rows) = stmt.query_map(params![item_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        }) {
-            for (rel_type, src_id) in rows.flatten() {
-                let (peer_kind, peer_title) = lookup_item_label(&conn, &src_id);
-                edges.push(EvidenceEdgeRow {
-                    rel_type,
-                    peer_id: src_id,
-                    peer_title,
-                    peer_kind,
-                    direction: "incoming".to_string(),
-                });
-            }
-        }
-
-        let mut transitions: Vec<EpistemicTransitionRow> = Vec::new();
-        if has_table(&conn, "epistemic_transitions")
-            && let Ok(mut stmt) = conn.prepare(
-                "SELECT id, scope, item_type, item_id, actor_agent,
-                        from_epistemic_status, to_epistemic_status,
-                        from_investigation_status, to_investigation_status,
-                        evidence_ref, rival_refutation, reconsider_if,
-                        reason, transitioned_at
-                 FROM epistemic_transitions
-                 WHERE item_type = ?1 AND item_id = ?2
-                 ORDER BY id ASC",
-            )
-            && let Ok(rows) = stmt.query_map(params![item_type, item_id], |r| {
-                Ok(EpistemicTransitionRow {
-                    id: r.get(0)?,
-                    scope: r.get(1)?,
-                    item_type: r.get(2)?,
-                    item_id: r.get(3)?,
-                    actor_agent: r.get(4)?,
-                    from_epistemic_status: r.get(5)?,
-                    to_epistemic_status: r.get(6)?,
-                    from_investigation_status: r.get(7)?,
-                    to_investigation_status: r.get(8)?,
-                    evidence_ref: r.get(9)?,
-                    rival_refutation: r.get(10)?,
-                    reconsider_if: r.get(11)?,
-                    reason: r.get(12)?,
-                    transitioned_at: r.get(13)?,
-                })
-            })
-        {
-            transitions.extend(rows.flatten());
-        }
-
-        Ok(ItemEvidenceDetails { edges, transitions })
+        self.daemon_rpc_typed(
+            "chronicle/item_evidence",
+            serde_json::json!({
+                "item_type": item_type,
+                "item_id": item_id,
+            }),
+        )
     }
 
     pub fn rigor_snapshot(&self) -> Result<RigorSnapshot> {
-        let conn = self.conn()?;
-        let cfg = self.read_config_redacted()?;
-        let has_schema = has_column(&conn, "episodes", "epistemic_status");
-        if !has_schema {
-            return Ok(RigorSnapshot {
-                has_schema: false,
-                mode: cfg.rigor_mode,
-                tagged_episodes: 0,
-                tagged_facts: 0,
-                evidence_links: 0,
-                transitions_count: 0,
-                open_cues_count: 0,
-                eureka_open: 0,
-                drift_open: 0,
-                cues: Vec::new(),
-                entropy: TagEntropySummary {
-                    total_tagged: 0,
-                    confirmed: 0,
-                    inferred: 0,
-                    speculation: 0,
-                    refuted: 0,
-                    parked: 0,
-                    reopened: 0,
-                    closed: 0,
-                    normalized_entropy: 0.0,
-                    dominant_tag: None,
-                    dominant_share: 0.0,
-                    collapsed: false,
-                },
-            });
-        }
-
-        let tagged_episodes: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM episodes WHERE archived=0 AND (epistemic_status IS NOT NULL OR investigation_status IS NOT NULL)",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        let tagged_facts: i64 = if has_column(&conn, "facts", "epistemic_status") {
-            conn.query_row(
-                "SELECT count(*) FROM facts WHERE valid_to IS NULL AND superseded_by IS NULL AND (epistemic_status IS NOT NULL OR investigation_status IS NOT NULL)",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0)
-        } else {
-            0
-        };
-        let evidence_links: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM causal_links WHERE rel_type IN ('derived_from','independently_reproduced','contradicts','supersedes')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        let transitions_count: i64 = if has_table(&conn, "epistemic_transitions") {
-            conn.query_row("SELECT count(*) FROM epistemic_transitions", [], |r| {
-                r.get(0)
-            })
-            .unwrap_or(0)
-        } else {
-            0
-        };
-
-        let mut confirmed = 0i64;
-        let mut inferred = 0i64;
-        let mut speculation = 0i64;
-        let mut refuted = 0i64;
-        let mut parked = 0i64;
-        let mut reopened = 0i64;
-        let mut closed = 0i64;
-        let mut confirmed_with_evidence = 0i64;
-
-        let rigor_ep_in_scope = |category: &str, projects_json: &str| -> bool {
-            let cat = category.trim().to_ascii_lowercase();
-            if !cfg
-                .rigor_categories
-                .iter()
-                .any(|c| c.eq_ignore_ascii_case(&cat))
-            {
-                return false;
-            }
-            if cfg.rigor_projects.is_empty() {
-                return true;
-            }
-            let projs: Vec<String> = serde_json::from_str(projects_json).unwrap_or_default();
-            projs.iter().any(|p| {
-                let pt = p.trim();
-                !pt.is_empty()
-                    && cfg
-                        .rigor_projects
-                        .iter()
-                        .any(|rp| rp.eq_ignore_ascii_case(pt))
-            })
-        };
-        let rigor_fact_in_scope = |scope: &str, subject: &str, predicate: &str| -> bool {
-            if cfg.rigor_fact_scope.eq_ignore_ascii_case("off") {
-                return false;
-            }
-            if !scope.trim().eq_ignore_ascii_case("group") {
-                return false;
-            }
-            let subj = subject.trim();
-            if subj.is_empty() || predicate.trim().eq_ignore_ascii_case("preference") {
-                return false;
-            }
-            if cfg.rigor_fact_scope.eq_ignore_ascii_case("projects_only")
-                || !cfg.rigor_projects.is_empty()
-            {
-                return cfg
-                    .rigor_projects
-                    .iter()
-                    .any(|rp| rp.eq_ignore_ascii_case(subj));
-            }
-            true
-        };
-
-        const ENTROPY_WINDOW_PER_KIND: usize = 100;
-
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT category, projects_json, epistemic_status, investigation_status, evidence_ref
-             FROM episodes
-             WHERE archived=0 AND (epistemic_status IS NOT NULL OR investigation_status IS NOT NULL)
-             ORDER BY occurred_at DESC, id DESC",
-        ) && let Ok(rows) = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, Option<String>>(4)?,
-            ))
-        }) {
-            let mut ep_entropy_seen = 0usize;
-            for (cat, projs_json, es, is, ev_ref) in rows.flatten() {
-                match is.as_deref() {
-                    Some("parked") => parked += 1,
-                    Some("reopened") => reopened += 1,
-                    Some("closed") => closed += 1,
-                    _ => {}
-                }
-                if ep_entropy_seen < ENTROPY_WINDOW_PER_KIND
-                    && rigor_ep_in_scope(&cat, &projs_json)
-                    && let Some(st) = es.as_deref()
-                {
-                    match st {
-                        "confirmed" => {
-                            confirmed += 1;
-                            if ev_ref.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-                                confirmed_with_evidence += 1;
-                            }
-                            ep_entropy_seen += 1;
-                        }
-                        "inferred" => {
-                            inferred += 1;
-                            ep_entropy_seen += 1;
-                        }
-                        "speculation" => {
-                            speculation += 1;
-                            ep_entropy_seen += 1;
-                        }
-                        "refuted" => {
-                            refuted += 1;
-                            ep_entropy_seen += 1;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        if has_column(&conn, "facts", "epistemic_status")
-            && let Ok(mut stmt) = conn.prepare(
-                "SELECT scope, subject, predicate, epistemic_status, investigation_status, evidence_ref
-                 FROM facts
-                 WHERE valid_to IS NULL AND superseded_by IS NULL
-                   AND (epistemic_status IS NOT NULL OR investigation_status IS NOT NULL)
-                 ORDER BY recorded_at DESC, id DESC",
-            )
-            && let Ok(rows) = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                ))
-            })
-        {
-            let mut fact_entropy_seen = 0usize;
-            for (scope, subj, pred, es, is, ev_ref) in rows.flatten() {
-                match is.as_deref() {
-                    Some("parked") => parked += 1,
-                    Some("reopened") => reopened += 1,
-                    Some("closed") => closed += 1,
-                    _ => {}
-                }
-                if fact_entropy_seen < ENTROPY_WINDOW_PER_KIND
-                    && rigor_fact_in_scope(&scope, &subj, &pred)
-                    && let Some(st) = es.as_deref()
-                {
-                    match st {
-                        "confirmed" => {
-                            confirmed += 1;
-                            if ev_ref.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-                                confirmed_with_evidence += 1;
-                            }
-                            fact_entropy_seen += 1;
-                        }
-                        "inferred" => {
-                            inferred += 1;
-                            fact_entropy_seen += 1;
-                        }
-                        "speculation" => {
-                            speculation += 1;
-                            fact_entropy_seen += 1;
-                        }
-                        "refuted" => {
-                            refuted += 1;
-                            fact_entropy_seen += 1;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-
-        let counts = [
-            ("confirmed", confirmed),
-            ("inferred", inferred),
-            ("speculation", speculation),
-            ("refuted", refuted),
-        ];
-        let total_tagged = confirmed + inferred + speculation + refuted;
-        let (normalized_entropy, dominant_tag, dominant_share, dominant_count) = if total_tagged > 0
-        {
-            let tf = total_tagged as f64;
-            let mut h = 0.0f64;
-            let mut dom_tag: Option<String> = None;
-            let mut dom_cnt = 0i64;
-            for (name, c) in counts {
-                if c > 0 {
-                    let p = c as f64 / tf;
-                    h -= p * p.ln();
-                    if c > dom_cnt {
-                        dom_cnt = c;
-                        dom_tag = Some(name.to_string());
-                    }
-                }
-            }
-            let norm = ((h / (4.0f64).ln()) * 10_000.0).round() / 10_000.0;
-            let share = ((dom_cnt as f64 / tf) * 10_000.0).round() / 10_000.0;
-            (norm, dom_tag, share, dom_cnt)
-        } else {
-            (0.0, None, 0.0, 0)
-        };
-        let evidenced_confirmed_ratio =
-            if dominant_tag.as_deref() == Some("confirmed") && dominant_count > 0 {
-                (confirmed_with_evidence as f64) / (dominant_count as f64)
-            } else {
-                0.0
-            };
-        let well_evidenced_confirmed =
-            dominant_tag.as_deref() == Some("confirmed") && evidenced_confirmed_ratio >= 0.80;
-        let collapsed = total_tagged >= cfg.rigor_entropy_min_samples
-            && !well_evidenced_confirmed
-            && (dominant_share >= cfg.rigor_entropy_max_dominant_share
-                || normalized_entropy < cfg.rigor_entropy_min_normalized);
-
-        let mut cues: Vec<RigorCueRow> = Vec::new();
-        let mut open_cues_count = 0i64;
-        let mut eureka_open = 0i64;
-        let mut drift_open = 0i64;
-        if has_table(&conn, "rigor_cues")
-            && let Ok(mut stmt) = conn.prepare(
-                "SELECT id, agent_id, cue_kind, item_type, item_id, trigger_item_id,
-                        summary, status, created_at, resolved_at, resolved_by, resolution_note
-                 FROM rigor_cues
-                 ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, created_at DESC
-                 LIMIT 40",
-            )
-            && let Ok(rows) = stmt.query_map([], |r| {
-                Ok(RigorCueRow {
-                    id: r.get(0)?,
-                    agent_id: r.get(1)?,
-                    cue_kind: r.get(2)?,
-                    item_type: r.get(3)?,
-                    item_id: r.get(4)?,
-                    trigger_item_id: r.get(5)?,
-                    summary: r.get(6)?,
-                    status: r.get(7)?,
-                    created_at: r.get(8)?,
-                    resolved_at: r.get(9)?,
-                    resolved_by: r.get(10)?,
-                    resolution_note: r.get(11)?,
-                })
-            })
-        {
-            for c in rows.flatten() {
-                if c.status == "open" {
-                    open_cues_count += 1;
-                    if c.cue_kind == "morning_eureka" {
-                        eureka_open += 1;
-                    } else if c.cue_kind == "drift_review" {
-                        drift_open += 1;
-                    }
-                }
-                cues.push(c);
-            }
-        }
-
-        Ok(RigorSnapshot {
-            has_schema: true,
-            mode: cfg.rigor_mode,
-            tagged_episodes,
-            tagged_facts,
-            evidence_links,
-            transitions_count,
-            open_cues_count,
-            eureka_open,
-            drift_open,
-            cues,
-            entropy: TagEntropySummary {
-                total_tagged,
-                confirmed,
-                inferred,
-                speculation,
-                refuted,
-                parked,
-                reopened,
-                closed,
-                normalized_entropy,
-                dominant_tag,
-                dominant_share,
-                collapsed,
-            },
-        })
+        self.daemon_rpc_typed("chronicle/rigor_snapshot", serde_json::json!({}))
     }
 
     pub fn ops_snapshot(&self) -> Result<OpsSnapshot> {
-        let conn = self.conn()?;
-        let pending_by_agent = compute_pending_by_agent(&conn);
-        let mut stmt = conn.prepare(
-            "SELECT scope, head_seq, head_hash, algo, updated_at
-             FROM integrity_heads
-             ORDER BY head_seq DESC",
-        )?;
-        let integrity_heads: Vec<IntegrityHeadRow> = stmt
-            .query_map([], |r| {
-                let scope: String = r.get(0)?;
-                let key = scope.trim().to_ascii_lowercase();
-                let is_sys = matches!(key.as_str(), "raw_index" | "group" | "user");
-                let (pending_sessions, unconsolidated_episodes) = if is_sys {
-                    (0, 0)
-                } else {
-                    pending_by_agent.get(&key).copied().unwrap_or((0, 0))
-                };
-                Ok(IntegrityHeadRow {
-                    scope,
-                    head_seq: r.get(1)?,
-                    head_hash: r.get(2)?,
-                    algo: r.get(3)?,
-                    updated_at: r.get(4)?,
-                    pending_sessions,
-                    unconsolidated_episodes,
-                })
-            })?
-            .flatten()
-            .collect();
-
-        let schema_version: i64 = conn
-            .query_row(
-                "SELECT COALESCE(MAX(version), 1) FROM schema_migrations",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(1);
+        let db_snap: OpsDbSnapshot =
+            self.daemon_rpc_typed("chronicle/ops_db_snapshot", serde_json::json!({}))?;
 
         let home = user_home_dir().unwrap_or_default();
         let agy_cfg = {
@@ -2335,14 +1318,14 @@ impl DesktopStore {
                 !home.as_os_str().is_empty()
                     && (home.join(".claude").exists() || home.join(".claude.json").exists()),
                 home.join(".claude.json"),
-                "kiroku install-mcp --harness claude --agent-id opus --apply",
+                "kiroku install-mcp --harness claude --agent-id claude --apply",
             ),
             (
                 "Antigravity",
                 "antigravity",
                 agy_detected,
                 agy_cfg,
-                "kiroku install-mcp --harness antigravity --agent-id neon --apply",
+                "kiroku install-mcp --harness antigravity --agent-id gemini --apply",
             ),
             (
                 "Codex CLI",
@@ -2351,7 +1334,7 @@ impl DesktopStore {
                     && (home.join(".codex").exists()
                         || home.join(".codex").join("config.toml").exists()),
                 home.join(".codex").join("config.toml"),
-                "kiroku install-mcp --harness codex --agent-id astra",
+                "kiroku install-mcp --harness codex --agent-id codex",
             ),
             (
                 "Cursor IDE",
@@ -2465,7 +1448,7 @@ impl DesktopStore {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| herdr_dir.display().to_string()),
-            sample_snippet: "KIROKU_AGENT_ID=opus hc".to_string(),
+            sample_snippet: "KIROKU_AGENT_ID=default hc".to_string(),
             default_brief_budget: 16384,
             max_brief_budget: 49152,
             wired_brief_budget: None,
@@ -2475,21 +1458,18 @@ impl DesktopStore {
 
         let data_dir = self.path.parent().unwrap_or_else(|| Path::new("."));
         let (daemon_socket_present, daemon_pid) = probe_daemon_live(data_dir);
-        let (pending_sessions_hint, unconsolidated_episodes_hint) = compute_pending_counts(&conn);
-
-        let activity_30d = self.load_activity_days(&conn, 30);
 
         Ok(OpsSnapshot {
-            integrity_heads,
-            schema_version,
+            integrity_heads: db_snap.integrity_heads,
+            schema_version: db_snap.schema_version,
             harnesses,
             daemon_socket_present,
             daemon_pid,
-            pending_sessions_hint,
-            unconsolidated_episodes_hint,
+            pending_sessions_hint: db_snap.pending_sessions_hint,
+            unconsolidated_episodes_hint: db_snap.unconsolidated_episodes_hint,
             db_path_display: format_config_path_display(&self.path),
             rss_mb: current_rss_mb(),
-            activity_30d,
+            activity_30d: db_snap.activity_30d,
         })
     }
 
@@ -2499,80 +1479,29 @@ impl DesktopStore {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<RawTurnRow>> {
-        let conn = self.conn()?;
-        let lim = limit.clamp(1, 200);
-        let q = query.map(str::trim).filter(|s| !s.is_empty());
-        let mut args = SqlArgs::default();
-        let match_clause = match q.and_then(SearchQuery::parse) {
-            Some(sq) => format!("WHERE {}", RAW_SOURCE.match_sql(&sq, &mut args)),
-            None => String::new(),
-        };
-        let sql = format!(
-            "SELECT id, conversation_id, step_index, role, local_date, occurred_at,
-                    thread_title, workspace, author_agent, model_name, thread_kind,
-                    kiroku_raw_text(content), char_count
-             FROM raw_index
-             {match_clause}
-             ORDER BY occurred_at DESC, rowid DESC"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let mut raw_rows = stmt.query(params_from_iter(args.0))?;
-        let mut seen: HashSet<(String, String, String, String)> = HashSet::new();
-        let mut skipped: usize = 0;
-        let mut out: Vec<RawTurnRow> = Vec::with_capacity(lim);
-        while let Some(r) = raw_rows.next()? {
-            let conversation_id: String = r.get(1)?;
-            let role: String = r.get(3)?;
-            let occurred_at: String = r.get(5)?;
-            let content: String = r.get(11)?;
-            if !seen.insert((
-                conversation_id.clone(),
-                occurred_at.clone(),
-                role.clone(),
-                content.clone(),
-            )) {
-                continue;
-            }
-            if skipped < offset {
-                skipped += 1;
-                continue;
-            }
-            let workspace_raw: String = r.get(7)?;
-            let workspace = if workspace_raw.trim().eq_ignore_ascii_case("unknown") {
-                String::new()
-            } else {
-                workspace_raw
-            };
-            out.push(RawTurnRow {
-                id: r.get(0)?,
-                conversation_id,
-                step_index: r.get(2)?,
-                role,
-                local_date: r.get(4)?,
-                occurred_at,
-                thread_title: r.get(6)?,
-                workspace,
-                author_agent: r.get(8)?,
-                model_name: r.get(9)?,
-                thread_kind: r.get(10)?,
-                snippet: truncate_chars(strip_raw_boilerplate(&content), 260),
-                char_count: r.get(12)?,
-            });
-            if out.len() >= lim {
-                break;
-            }
-        }
-        Ok(out)
+        self.daemon_rpc_typed(
+            "chronicle/list_raw_turns",
+            serde_json::json!({
+                "query": query,
+                "limit": limit,
+                "offset": offset,
+            }),
+        )
     }
 
     pub fn raw_turn_content(&self, id: &str) -> Result<String> {
-        let conn = self.conn()?;
-        let content: String = conn.query_row(
-            "SELECT kiroku_raw_text(content) FROM raw_index WHERE id = ?1",
-            params![id],
-            |r| r.get(0),
+        let val = self.daemon_rpc(
+            "chronicle/raw_turn_content",
+            serde_json::json!({ "id": id }),
         )?;
-        Ok(content)
+        val.get("content")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "daemon RPC `chronicle/raw_turn_content` response missing string `content` field"
+                )
+            })
     }
 
     pub fn read_config_redacted(&self) -> Result<RedactedConfigSnapshot> {
@@ -2938,63 +1867,7 @@ impl DesktopStore {
         })
     }
 
-    fn load_activity_days(&self, conn: &Connection, limit_days: usize) -> Vec<ActivityDay> {
-        let mut by_date: HashMap<String, HashMap<String, i64>> = HashMap::new();
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT local_date, author_agent, count(*)
-             FROM episodes
-             WHERE archived = 0 AND local_date != ''
-             GROUP BY local_date, author_agent
-             ORDER BY local_date DESC",
-        ) && let Ok(rows) = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-            ))
-        }) {
-            for (dt, ag, cnt) in rows.flatten() {
-                *by_date.entry(dt).or_default().entry(ag).or_insert(0) += cnt;
-            }
-        }
-        let mut days: Vec<ActivityDay> = by_date
-            .into_iter()
-            .map(|(date, by_lineage)| {
-                let total = by_lineage.values().sum();
-                ActivityDay {
-                    date,
-                    total,
-                    by_lineage,
-                }
-            })
-            .collect();
-        days.sort_by(|a, b| a.date.cmp(&b.date));
-        if days.len() > limit_days {
-            days = days.split_off(days.len() - limit_days);
-        }
-        days
-    }
-
-    fn load_link_counts(&self, conn: &Connection) -> HashMap<String, i64> {
-        let mut map = HashMap::new();
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT nid, count(*) FROM (
-                SELECT src_id AS nid FROM causal_links
-                UNION ALL
-                SELECT target_id AS nid FROM causal_links
-             ) GROUP BY nid",
-        ) && let Ok(rows) =
-            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
-        {
-            for (id, c) in rows.flatten() {
-                map.insert(id, c);
-            }
-        }
-        map
-    }
-
     pub fn agent_identities(&self) -> Result<Vec<AgentIdentity>> {
-        let conn = self.conn()?;
         let data_dir = self.path.parent().unwrap_or_else(|| Path::new("."));
         let cfg_path = data_dir.join("config.toml");
         let cfg_val: toml::Value = if cfg_path.exists() {
@@ -3007,23 +1880,17 @@ impl DesktopStore {
         let home = user_home_dir().unwrap_or_default();
         let expand_path = |p: &str| -> PathBuf { expand_tilde_path(p, Some(&home)) };
 
-        // 1. Collect all known lineages from DB + config
-        let mut agent_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        for sql in [
-            "SELECT DISTINCT author_agent FROM episodes WHERE author_agent != ''",
-            "SELECT DISTINCT scope FROM core_memory WHERE scope != ''",
-            "SELECT DISTINCT scope FROM integrity_heads WHERE scope != ''",
-            "SELECT DISTINCT author_agent FROM raw_index WHERE author_agent != ''",
-        ] {
-            if let Ok(mut stmt) = conn.prepare(sql)
-                && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
-            {
-                for id in rows.flatten() {
-                    let norm = id.trim().to_ascii_lowercase();
-                    if !norm.is_empty() {
-                        agent_ids.insert(norm);
-                    }
-                }
+        // 1. Collect all known lineages & inferred harness/profile hints from the live daemon
+        // (graceful empty fallback if daemon is offline during first-time setup).
+        let db_roster: AgentRosterDb = self
+            .daemon_rpc_typed("chronicle/agent_roster_db", serde_json::json!({}))
+            .unwrap_or_default();
+
+        let mut agent_ids: BTreeSet<String> = BTreeSet::new();
+        for id in db_roster.agent_ids {
+            let norm = id.trim().to_ascii_lowercase();
+            if !norm.is_empty() {
+                agent_ids.insert(norm);
             }
         }
 
@@ -3074,57 +1941,21 @@ impl DesktopStore {
             }
         }
 
-        // 3. Infer dominant harness & Hermes profile from raw_index for lineages without explicit config
-        let mut raw_harness_counts: HashMap<String, HashMap<String, i64>> = HashMap::new();
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT author_agent, conversation_id, model_name
-             FROM raw_index
-             WHERE author_agent != ''
-             ORDER BY occurred_at DESC
-             LIMIT 2500",
-        ) && let Ok(rows) = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        }) {
-            for (ag, cid, model) in rows.flatten() {
-                let norm = ag.trim().to_ascii_lowercase();
-                if norm.is_empty() {
-                    continue;
-                }
-                if let Some(rest) = cid.strip_prefix("hermes:") {
-                    if let Some(prof) = rest.split(':').next()
-                        && !prof.is_empty()
-                        && prof != "default"
-                    {
-                        profile_map
-                            .entry(norm.clone())
-                            .or_insert_with(|| prof.to_string());
-                    }
-                    *raw_harness_counts
-                        .entry(norm)
-                        .or_default()
-                        .entry("hermes".to_string())
-                        .or_insert(0) += 1;
-                    continue;
-                }
-                if let Some(h) = infer_harness_from_raw(&cid, &model) {
-                    *raw_harness_counts
-                        .entry(norm)
-                        .or_default()
-                        .entry(h.to_string())
-                        .or_insert(0) += 1;
-                }
+        // 3. Merge daemon-inferred harness & Hermes profile hints for lineages without explicit config
+        for (ag, h) in db_roster.inferred_harnesses {
+            let norm = ag.trim().to_ascii_lowercase();
+            let hn = normalize_harness(&h);
+            if !norm.is_empty() && !hn.is_empty() {
+                agent_ids.insert(norm.clone());
+                harness_map.entry(norm).or_insert(hn);
             }
         }
-
-        for (ag, counts) in raw_harness_counts {
-            if !harness_map.contains_key(&ag)
-                && let Some((best_h, _)) = counts.into_iter().max_by_key(|(_, c)| *c)
-            {
-                harness_map.insert(ag, best_h);
+        for (ag, p) in db_roster.inferred_profiles {
+            let norm = ag.trim().to_ascii_lowercase();
+            let pn = p.trim();
+            if !norm.is_empty() && !pn.is_empty() {
+                agent_ids.insert(norm.clone());
+                profile_map.entry(norm).or_insert_with(|| pn.to_string());
             }
         }
 
@@ -3260,115 +2091,6 @@ impl DesktopStore {
             }
         }
         Ok(removed)
-    }
-
-    fn lookup_node(&self, conn: &Connection, id: &str, hop: u8, has_rigor: bool) -> GraphNode {
-        let ep_sql = if has_rigor {
-            "SELECT title, author_agent, local_date, category, narrative,
-                    epistemic_status, investigation_status, evidence_basis,
-                    evidence_ref, rival_refutation, reconsider_if
-             FROM episodes WHERE id = ?1"
-        } else {
-            "SELECT title, author_agent, local_date, category, narrative,
-                    NULL, NULL, NULL, NULL, NULL, NULL
-             FROM episodes WHERE id = ?1"
-        };
-        if let Ok(node) = conn.query_row(ep_sql, params![id], |r| {
-            let nar: String = r.get(4)?;
-            Ok(GraphNode {
-                id: id.to_string(),
-                kind: "episode".to_string(),
-                title: r.get(0)?,
-                author_agent: r.get(1)?,
-                date: r.get(2)?,
-                category: r.get(3)?,
-                hop,
-                snippet: truncate_chars(&nar, 180),
-                epistemic_status: r.get(5)?,
-                investigation_status: r.get(6)?,
-                evidence_basis: r.get(7)?,
-                evidence_ref: r.get(8)?,
-                rival_refutation: r.get(9)?,
-                reconsider_if: r.get(10)?,
-            })
-        }) {
-            return node;
-        }
-        if let Ok(node) = conn.query_row(
-            "SELECT title, author_agent, end_date, level, summary FROM chapters WHERE id = ?1",
-            params![id],
-            |r| {
-                let sum: String = r.get(4)?;
-                Ok(GraphNode {
-                    id: id.to_string(),
-                    kind: "chapter".to_string(),
-                    title: r.get(0)?,
-                    author_agent: r.get(1)?,
-                    date: r.get(2)?,
-                    category: r.get(3)?,
-                    hop,
-                    snippet: truncate_chars(&sum, 180),
-                    epistemic_status: None,
-                    investigation_status: None,
-                    evidence_basis: None,
-                    evidence_ref: None,
-                    rival_refutation: None,
-                    reconsider_if: None,
-                })
-            },
-        ) {
-            return node;
-        }
-        let fact_sql = if has_column(conn, "facts", "epistemic_status") {
-            "SELECT subject, predicate, object, author_agent, valid_from, scope,
-                    epistemic_status, investigation_status, evidence_basis,
-                    evidence_ref, rival_refutation, reconsider_if
-             FROM facts WHERE id = ?1"
-        } else {
-            "SELECT subject, predicate, object, author_agent, valid_from, scope,
-                    NULL, NULL, NULL, NULL, NULL, NULL
-             FROM facts WHERE id = ?1"
-        };
-        if let Ok(node) = conn.query_row(fact_sql, params![id], |r| {
-            let subj: String = r.get(0)?;
-            let pred: String = r.get(1)?;
-            let obj: String = r.get(2)?;
-            let vf: String = r.get(4)?;
-            Ok(GraphNode {
-                id: id.to_string(),
-                kind: "fact".to_string(),
-                title: format!("{subj}.{pred}"),
-                author_agent: r.get(3)?,
-                date: vf.chars().take(10).collect(),
-                category: r.get(5)?,
-                hop,
-                snippet: truncate_chars(&obj, 180),
-                epistemic_status: r.get(6)?,
-                investigation_status: r.get(7)?,
-                evidence_basis: r.get(8)?,
-                evidence_ref: r.get(9)?,
-                rival_refutation: r.get(10)?,
-                reconsider_if: r.get(11)?,
-            })
-        }) {
-            return node;
-        }
-        GraphNode {
-            id: id.to_string(),
-            kind: "ref".to_string(),
-            title: id.to_string(),
-            author_agent: "group".to_string(),
-            date: String::new(),
-            category: "ref".to_string(),
-            hop,
-            snippet: String::new(),
-            epistemic_status: None,
-            investigation_status: None,
-            evidence_basis: None,
-            evidence_ref: None,
-            rival_refutation: None,
-            reconsider_if: None,
-        }
     }
 
     /// Return the curated ONNX embedding model catalog enriched with live hardware-probe
@@ -3939,7 +2661,6 @@ impl DesktopStore {
     /// Read-only onboarding & backfill readiness snapshot (works even before `chronicle.db` exists).
     pub fn setup_status(&self) -> Result<SetupStatusSnapshot> {
         let data_dir = self.path.parent().unwrap_or_else(|| Path::new("."));
-        let db_exists = self.path.is_file();
         let config_exists = data_dir.join("config.toml").is_file();
         let kiroku_bin = locate_kiroku_binary(data_dir).map(|p| p.to_string_lossy().into_owned());
         let os_username = std::env::var("USER")
@@ -3948,23 +2669,11 @@ impl DesktopStore {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        let (episodes, raw_turns) = if db_exists {
-            match self.conn() {
-                Ok(conn) => {
-                    let ep: i64 = conn
-                        .query_row("SELECT count(*) FROM episodes WHERE archived=0", [], |r| {
-                            r.get(0)
-                        })
-                        .unwrap_or(0);
-                    let raw: i64 = conn
-                        .query_row("SELECT count(*) FROM raw_index", [], |r| r.get(0))
-                        .unwrap_or(0);
-                    (ep, raw)
-                }
-                Err(_) => (0, 0),
-            }
-        } else {
-            (0, 0)
+        let (db_exists, episodes, raw_turns) = match self
+            .daemon_rpc_typed::<SetupDbProbe>("chronicle/setup_db_probe", serde_json::json!({}))
+        {
+            Ok(probe) => (probe.db_exists, probe.episodes, probe.raw_turns),
+            Err(_) => (self.path.is_file(), 0, 0),
         };
 
         let existing_prompts = load_existing_backfill_prompts(data_dir);
@@ -4497,13 +3206,13 @@ impl DesktopStore {
             .unwrap_or_default();
         let ok = out.status.success() && anomaly_count == 0;
         // When tampering or seal anomalies are detected, fetch a read-only forensic diff
-        // (`kiroku verify --diff`, never resealing!).
+        // (`kiroku verify --forensic`, never resealing!).
         let forensic_diff = if !ok {
             let mut dcmd = std::process::Command::new(&bin);
             dcmd.arg("--data-dir")
                 .arg(data_dir)
                 .arg("verify")
-                .arg("--diff");
+                .arg("--forensic");
             if skip_raw {
                 dcmd.arg("--skip-raw");
             }
@@ -4699,9 +3408,24 @@ impl DesktopStore {
             if !detail.is_empty() {
                 reseal_detail = Some(detail);
             }
-            let _ = self.daemon_control("reload");
+            let restart_res = self.daemon_control("restart")?;
+            if !restart_res.ok {
+                anyhow::bail!(
+                    "HMAC key provisioned & chains resealed, but daemon restart failed: {}",
+                    restart_res.detail
+                );
+            }
             if let Ok(v) = self.run_chain_verify(true) {
                 verified_ok = v.ok;
+            }
+        } else if probe_daemon_live(data_dir).0 {
+            let restart_res = self.daemon_control("restart")?;
+            if !restart_res.ok {
+                anyhow::bail!(
+                    "HMAC key configured at {}, but daemon restart failed: {}",
+                    stored_path,
+                    restart_res.detail
+                );
             }
         }
 
@@ -4839,8 +3563,8 @@ impl DesktopStore {
                 })
             }
             "start" => {
-                let (was_live, pid) = probe_daemon_live(data_dir);
-                if was_live {
+                let (was_live, pid, proto) = probe_daemon_live_detail(data_dir);
+                if was_live && proto >= 3 {
                     return Ok(DaemonControlResult {
                         ok: true,
                         action: act,
@@ -4854,6 +3578,9 @@ impl DesktopStore {
                         ),
                     });
                 }
+                if was_live && proto < 3 {
+                    let _ = stop_running_daemon(data_dir);
+                }
                 let (started, new_pid, warn) = spawn_detached_daemon(data_dir);
                 Ok(DaemonControlResult {
                     ok: started,
@@ -4862,7 +3589,12 @@ impl DesktopStore {
                     pid: new_pid.clone(),
                     detail: warn.unwrap_or_else(|| {
                         format!(
-                            "Daemon online{}.",
+                            "{}{}.",
+                            if was_live && proto < 3 {
+                                "Upgraded & restarted daemon"
+                            } else {
+                                "Daemon online"
+                            },
                             new_pid
                                 .as_deref()
                                 .map(|p| format!(" (PID {p})"))
@@ -5370,14 +4102,39 @@ impl DesktopStore {
                 resp.get_url()
             );
         }
+        // Stream installer to disk with a hard 512 MiB cap while computing SHA-256 incrementally
+        const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
         let mut reader = resp.into_reader();
         let mut out_file = std::fs::File::create(&tmp)?;
-        std::io::copy(&mut reader, &mut out_file)?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut written: u64 = 0;
+        loop {
+            let n = std::io::Read::read(&mut reader, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            written = written.saturating_add(n as u64);
+            if written > MAX_INSTALLER_BYTES {
+                drop(out_file);
+                let _ = std::fs::remove_file(&tmp);
+                anyhow::bail!("refusing installer exceeding 512 MiB limit");
+            }
+            std::io::Write::write_all(&mut out_file, &buf[..n])?;
+            hasher.update(&buf[..n]);
+        }
         out_file.sync_all()?;
         drop(out_file);
 
         // 3. Fail-closed SHA-256 verification against the release SHA256SUMS manifest (CLI parity)
-        let actual_sha = sha256_hex(&std::fs::read(&tmp)?);
+        let actual_sha = {
+            let mut out = String::with_capacity(64);
+            for b in hasher.finalize() {
+                use std::fmt::Write as _;
+                let _ = write!(&mut out, "{b:02x}");
+            }
+            out
+        };
         let Some(ref sums_url) = asset.sha256_url else {
             let _ = std::fs::remove_file(&tmp);
             anyhow::bail!(
@@ -6131,8 +4888,15 @@ fn parse_github_release_json(
 }
 
 pub fn open_verified_github_url(url: &str) -> Result<()> {
-    if !url.starts_with("https://github.com/") {
-        anyhow::bail!("refusing to open non-GitHub URL");
+    if !url.starts_with("https://github.com/")
+        || url.len() > 2048
+        || url.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '"' | '\'' | '<' | '>' | '|' | '&' | '^' | '`' | '$')
+        })
+    {
+        anyhow::bail!("refusing to open non-GitHub or malformed URL");
     }
     #[cfg(target_os = "macos")]
     {
@@ -6140,8 +4904,11 @@ pub fn open_verified_github_url(url: &str) -> Result<()> {
     }
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()?;
     }
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -6158,9 +4925,11 @@ fn launch_os_installer(path: &Path) -> Result<()> {
     }
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", ""])
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("explorer.exe")
             .arg(path)
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()?;
     }
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -6216,15 +4985,14 @@ pub fn run_live_event_loop<F>(
     while !stop.load(Ordering::SeqCst) {
         #[cfg(unix)]
         {
-            use std::io::{BufRead, BufReader, Write};
-            use std::os::unix::net::UnixStream;
+            use std::io::{BufReader, Write};
 
             let mut connected = false;
             for sock in daemon_socket_candidates(&data_dir) {
                 if !sock.exists() {
                     continue;
                 }
-                if let Ok(mut stream) = UnixStream::connect(&sock) {
+                if let Ok(mut stream) = connect_verified_unix_socket(&sock) {
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
                     let req = r#"{"default_agent_id":"default","thread_id":null,"request":{"jsonrpc":"2.0","id":0,"method":"daemon/subscribe"}}"#;
@@ -6233,8 +5001,7 @@ pub fn run_live_event_loop<F>(
                         && stream.flush().is_ok()
                     {
                         let mut reader = BufReader::new(stream);
-                        let mut line = String::new();
-                        if reader.read_line(&mut line).map(|n| n > 0).unwrap_or(false)
+                        if let Ok(Some(line)) = read_bounded_line(&mut reader, 64 * 1024)
                             && let Ok(val) = serde_json::from_str::<serde_json::Value>(&line)
                             && val.get("event").and_then(|v| v.as_str()) == Some("subscribed")
                         {
@@ -6255,10 +5022,9 @@ pub fn run_live_event_loop<F>(
                                 });
                             }
                             while !stop.load(Ordering::SeqCst) {
-                                line.clear();
-                                match reader.read_line(&mut line) {
-                                    Ok(0) => break,
-                                    Ok(_) => {
+                                match read_bounded_line(&mut reader, 64 * 1024) {
+                                    Ok(None) => break,
+                                    Ok(Some(line)) => {
                                         if let Ok(ev) =
                                             serde_json::from_str::<serde_json::Value>(&line)
                                             && ev.get("event").and_then(|v| v.as_str())
@@ -6498,9 +5264,7 @@ fn format_config_path_with_home(path: &Path, home: Option<&Path>, is_unix: bool)
 }
 
 fn format_config_path_display(path: &Path) -> String {
-    let home = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from);
+    let home = user_home_dir();
     format_config_path_with_home(path, home.as_deref(), cfg!(unix))
 }
 
@@ -6779,7 +5543,21 @@ fn clear_os_clipboard_if_matches(expected: &str) {
         })
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string());
     #[cfg(target_os = "windows")]
-    let current: Option<String> = Some(expected.to_string());
+    let current: Option<String> = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("powershell")
+            .args(["-NoProfile", "-Command", "Get-Clipboard -Raw"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim_end_matches(['\r', '\n'])
+                    .to_string()
+            })
+    };
 
     if current.as_deref() == Some(expected) {
         let _ = copy_secret_to_os_clipboard("");
@@ -7418,19 +6196,61 @@ fn apply_sleep_agents_patch(
     Ok(())
 }
 
+fn daemon_lock_is_held(data_dir: &Path) -> bool {
+    let lock_path = data_dir.join(".daemon.lock");
+    if !lock_path.exists() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+        else {
+            return false;
+        };
+        // SAFETY: Valid file descriptor owned by `file`. Non-blocking probe only.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+            return false;
+        }
+        let err = std::io::Error::last_os_error().raw_os_error();
+        err == Some(libc::EWOULDBLOCK) || err == Some(libc::EAGAIN)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&lock_path)
+        {
+            Ok(_) => false,
+            Err(e) => e.raw_os_error() == Some(32) || e.kind() == std::io::ErrorKind::PermissionDenied,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
 fn stop_running_daemon(data_dir: &Path) -> bool {
     use std::time::Duration;
 
     #[cfg(unix)]
     {
         use std::io::Write as _;
-        use std::os::unix::net::UnixStream;
         let req = r#"{"default_agent_id":"default","thread_id":null,"request":{"jsonrpc":"2.0","id":0,"method":"daemon/shutdown"}}"#;
         for sock in daemon_socket_candidates(data_dir) {
             if !sock.exists() {
                 continue;
             }
-            if let Ok(mut stream) = UnixStream::connect(&sock) {
+            if let Ok(mut stream) = connect_verified_unix_socket(&sock) {
                 let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
                 let _ = stream.write_all(req.as_bytes());
                 let _ = stream.write_all(b"\n");
@@ -7443,9 +6263,11 @@ fn stop_running_daemon(data_dir: &Path) -> bool {
     {
         let _ = std::fs::write(data_dir.join(".daemon.stop"), b"stop\n");
     }
+    // Wait until BOTH the socket stops answering AND `.daemon.lock` is fully released
+    // (the daemon closes its listener before draining active handlers, embeds, and WAL checkpoint).
     let mut stopped = false;
-    for _ in 0..60 {
-        if !probe_daemon_live(data_dir).0 {
+    for _ in 0..160 {
+        if !probe_daemon_live(data_dir).0 && !daemon_lock_is_held(data_dir) {
             stopped = true;
             break;
         }
@@ -7458,6 +6280,14 @@ fn stop_running_daemon(data_dir: &Path) -> bool {
 
 fn spawn_detached_daemon(data_dir: &Path) -> (bool, Option<String>, Option<String>) {
     use std::time::Duration;
+
+    // Guard against a just-exiting daemon still releasing `.daemon.lock` after closing its socket.
+    for _ in 0..60 {
+        if !daemon_lock_is_held(data_dir) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 
     let Some(bin) = locate_kiroku_binary(data_dir) else {
         return (
@@ -7474,10 +6304,29 @@ fn spawn_detached_daemon(data_dir: &Path) -> (bool, Option<String>, Option<Strin
         // Clear inherited env overrides so the daemon reads the latest config.toml.
         .env_remove("KIROKU_EMBEDDER")
         .env_remove("KIROKU_EMBED_MODEL")
+        .env_remove("KIROKU_EMBED_DIMS")
+        .env_remove("KIROKU_EMBED_EP")
+        .env_remove("KIROKU_EMBED_EXECUTION_PROVIDER")
+        .env_remove("KIROKU_EMBED_DEVICE_ID")
+        .env_remove("KIROKU_EMBED_HTTP_URL")
+        .env_remove("KIROKU_EMBED_HTTP_KEY")
+        .env_remove("KIROKU_EMBED_MIN_SIMILARITY")
+        .env_remove("KIROKU_EMBED_CHUNK_CHARS")
+        .env_remove("KIROKU_EMBED_CHUNK_OVERLAP")
+        .env_remove("KIROKU_EMBED_QUERY_PREFIX")
+        .env_remove("KIROKU_EMBED_DOC_PREFIX")
+        .env_remove("KIROKU_EMBED_MODEL_SHA256")
+        .env_remove("KIROKU_EMBED_ORT_SHA256")
+        .env_remove("KIROKU_EMBED_STORAGE_QUANT")
         .env_remove("KIROKU_TZ")
         .env_remove("KIROKU_VECTOR_CACHE_QUANT")
         .env_remove("NEON_CHRONICLE_EMBEDDER")
         .env_remove("NEON_CHRONICLE_EMBED_MODEL")
+        .env_remove("NEON_CHRONICLE_EMBED_DIMS")
+        .env_remove("NEON_CHRONICLE_EMBED_HTTP_URL")
+        .env_remove("NEON_CHRONICLE_EMBED_HTTP_KEY")
+        .env_remove("NEON_CHRONICLE_EMBED_MODEL_SHA256")
+        .env_remove("NEON_CHRONICLE_EMBED_ORT_SHA256")
         .env_remove("NEON_CHRONICLE_TZ")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -7649,552 +6498,23 @@ fn dir_size_bytes(dir: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
-    entries
-        .flatten()
-        .filter_map(|e| e.metadata().ok())
-        .filter(|m| m.is_file())
-        .map(|m| m.len())
-        .sum()
-}
-
-const STOCK_CATEGORIES: [&str; 10] = [
-    "engineering",
-    "research",
-    "debugging",
-    "architecture",
-    "security",
-    "milestone",
-    "reflection",
-    "decision",
-    "ops",
-    "personal",
-];
-
-/// Rows whose full text is loaded and scored per source. Matches are ranked in SQL first,
-/// so this only drops the lowest-ranked tail; `counts` always covers every match.
-const CANDIDATE_CAP: usize = 150;
-
-/// Distinct tokens bound per query; keeps pasted walls of text under SQLite's
-/// expression-depth limit.
-const MAX_QUERY_TOKENS: usize = 48;
-
-/// Case-fold one char to exactly one char, so folded text keeps the original's indices.
-fn fold_char(c: char) -> char {
-    let mut lower = c.to_lowercase();
-    match (lower.next(), lower.next()) {
-        (Some(l), None) => l,
-        _ => c,
-    }
-}
-
-fn fold_text(s: &str) -> String {
-    s.chars().map(fold_char).collect()
-}
-
-fn collapse_ws(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for word in s.split_whitespace() {
-        if !out.is_empty() {
-            out.push(' ');
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
         }
-        out.push_str(word);
-    }
-    out
-}
-
-struct SearchQuery {
-    /// Distinct folded tokens, all of which must match.
-    tokens: Vec<String>,
-    /// Folded, whitespace-collapsed query: as typed, plus without wrapping double quotes.
-    phrases: Vec<String>,
-}
-
-impl SearchQuery {
-    fn parse(raw: &str) -> Option<Self> {
-        let typed = collapse_ws(&fold_text(raw));
-        let words: Vec<&str> = typed
-            .split(' ')
-            .map(|t| {
-                // `"exact phrase"` is search-box syntax, not literal quotes to look for.
-                let bare = t.trim_matches(['"', '“', '”']);
-                if bare.is_empty() { t } else { bare }
-            })
-            .filter(|t| !t.is_empty())
-            .collect();
-        if words.is_empty() {
-            return None;
-        }
-        let unquoted = words.join(" ");
-        let mut tokens: Vec<String> = Vec::new();
-        for w in words {
-            if tokens.len() < MAX_QUERY_TOKENS && !tokens.iter().any(|t| t == w) {
-                tokens.push(w.to_string());
+        if ft.is_file() {
+            if let Ok(m) = entry.metadata() {
+                total = total.saturating_add(m.len());
             }
+        } else if ft.is_dir() {
+            total = total.saturating_add(dir_size_bytes(&entry.path()));
         }
-        let mut phrases = vec![typed];
-        if phrases[0] != unquoted {
-            phrases.push(unquoted);
-        }
-        Some(Self { tokens, phrases })
     }
-
-    fn phrase_in(&self, folded: &str) -> bool {
-        self.phrases.iter().any(|p| folded.contains(p.as_str()))
-    }
-
-    fn all_tokens_in(&self, folded: &str) -> bool {
-        self.tokens.iter().all(|t| folded.contains(t.as_str()))
-    }
-
-    fn any_token_in(&self, folded: &str) -> bool {
-        self.tokens.iter().any(|t| folded.contains(t.as_str()))
-    }
-
-    fn score(&self, title: &str, body: &str, active_fact: bool) -> i64 {
-        let title = fold_text(&collapse_ws(title));
-        let body = fold_text(&collapse_ws(body));
-        let mut score = 0;
-        if self.phrase_in(&title) {
-            score += 120;
-        }
-        if self.phrase_in(&body) {
-            score += 70;
-        }
-        if self.all_tokens_in(&title) {
-            score += 45;
-        }
-        if active_fact {
-            score += 10;
-        }
-        score
-    }
-}
-
-/// Positional SQL parameters (`?1`, `?2`, …) collected while a statement is assembled.
-#[derive(Default)]
-struct SqlArgs(Vec<Value>);
-
-impl SqlArgs {
-    fn bind(&mut self, v: impl Into<Value>) -> String {
-        self.0.push(v.into());
-        format!("?{}", self.0.len())
-    }
-
-    /// Literal case-insensitive containment, free of LIKE wildcards and FTS5 syntax.
-    /// SQLite's `lower()` folds ASCII only, so other cased letters in the needle are
-    /// folded explicitly.
-    fn contains(&mut self, expr: &str, needle: &str) -> String {
-        let mut hay = format!("lower({expr})");
-        let cased: BTreeSet<char> = needle.chars().filter(|c| !c.is_ascii()).collect();
-        for lower in cased {
-            let mut upper = lower.to_uppercase();
-            if let (Some(u), None) = (upper.next(), upper.next())
-                && u != lower
-                && fold_char(u) == lower
-            {
-                let (from, to) = (self.bind(u.to_string()), self.bind(lower.to_string()));
-                hay = format!("replace({hay}, {from}, {to})");
-            }
-        }
-        format!("instr({hay}, {}) > 0", self.bind(needle.to_string()))
-    }
-}
-
-/// SQL expressions describing one searchable table. `title`, `body`, and `extra`
-/// together form the haystack; `extra` is matched but only shown when nothing else hit.
-struct SearchSource {
-    kind: &'static str,
-    tier_boost: i64,
-    dedup_group: Option<&'static str>,
-    table: &'static str,
-    filter: &'static str,
-    fts: Option<&'static str>,
-    id: &'static str,
-    title: &'static str,
-    body: &'static str,
-    extra: &'static str,
-    author: &'static str,
-    date: &'static str,
-    occurred_at: &'static str,
-    meta: &'static str,
-    active_fact: &'static str,
-}
-
-const EPISODE_SOURCE: SearchSource = SearchSource {
-    kind: "episode",
-    tier_boost: 40,
-    dedup_group: None,
-    table: "episodes",
-    filter: "archived = 0",
-    fts: None,
-    id: "id",
-    title: "title",
-    body: "narrative",
-    extra: "tags_json || ' ' || people_json || ' ' || projects_json || ' ' || category
-            || ' ' || ifnull(mood, '') || ' ' || author_agent || ' ' || local_date || ' ' || id",
-    author: "author_agent",
-    date: "local_date",
-    occurred_at: "occurred_at",
-    meta: "category",
-    active_fact: "0",
-};
-
-const CHAPTER_SOURCE: SearchSource = SearchSource {
-    kind: "chapter",
-    tier_boost: 35,
-    dedup_group: None,
-    table: "chapters",
-    filter: "archived = 0",
-    fts: None,
-    id: "id",
-    title: "title",
-    body: "summary",
-    extra: "tags_json || ' ' || level || ' ' || author_agent || ' ' || start_date
-            || ' ' || end_date || ' ' || id",
-    author: "author_agent",
-    date: "end_date",
-    occurred_at: "end_date",
-    meta: "level",
-    active_fact: "0",
-};
-
-const FACT_SOURCE: SearchSource = SearchSource {
-    kind: "fact",
-    tier_boost: 30,
-    dedup_group: None,
-    table: "facts",
-    filter: "1",
-    fts: None,
-    id: "id",
-    title: "subject || '.' || predicate",
-    body: "object || CASE WHEN ifnull(notes, '') = '' THEN '' ELSE ' — ' || notes END",
-    extra: "scope || ' ' || author_agent || ' ' || substr(valid_from, 1, 10) || ' ' || id",
-    author: "author_agent",
-    date: "substr(valid_from, 1, 10)",
-    occurred_at: "valid_from",
-    meta: "scope || CASE WHEN valid_to IS NULL AND superseded_by IS NULL
-                         THEN '' ELSE ' · retired' END",
-    active_fact: "valid_to IS NULL AND superseded_by IS NULL",
-};
-
-const CORE_SOURCE: SearchSource = SearchSource {
-    kind: "core",
-    tier_boost: 45,
-    dedup_group: None,
-    table: "core_memory",
-    filter: "1",
-    fts: None,
-    id: "scope || ':' || section",
-    title: "section",
-    body: "content",
-    extra: "scope || ':' || section",
-    author: "scope",
-    date: "substr(updated_at, 1, 10)",
-    occurred_at: "updated_at",
-    meta: "scope",
-    active_fact: "0",
-};
-
-const RAW_SOURCE: SearchSource = SearchSource {
-    kind: "raw",
-    tier_boost: 0,
-    dedup_group: Some("conversation_id, occurred_at, role, kiroku_raw_text(content)"),
-    table: "raw_index",
-    filter: "1",
-    fts: Some("raw_index_fts"),
-    id: "id",
-    title: "thread_title",
-    body: "kiroku_raw_text(content)",
-    extra: "workspace || ' ' || author_agent || ' ' || model_name",
-    author: "author_agent",
-    date: "local_date",
-    occurred_at: "occurred_at",
-    meta: "CASE WHEN lower(trim(ifnull(workspace, ''))) IN ('', 'unknown') THEN '' ELSE workspace END",
-    active_fact: "0",
-};
-
-const SEARCH_SOURCES: [&SearchSource; 5] = [
-    &EPISODE_SOURCE,
-    &CHAPTER_SOURCE,
-    &FACT_SOURCE,
-    &CORE_SOURCE,
-    &RAW_SOURCE,
-];
-
-struct SearchCandidate {
-    hit: SpotlightHit,
-    body: String,
-    extra: String,
-}
-
-impl SearchSource {
-    fn match_sql(&self, q: &SearchQuery, args: &mut SqlArgs) -> String {
-        let hay = format!(
-            "ifnull({}, '') || ' ' || ifnull({}, '') || ' ' || ifnull({}, '')",
-            self.title, self.body, self.extra
-        );
-        let all: Vec<String> = q.tokens.iter().map(|t| args.contains(&hay, t)).collect();
-        format!("({})", all.join(" AND "))
-    }
-
-    /// SQL twin of [`SearchQuery::score`], used to pick which matches to load. It sees raw
-    /// line breaks, so a phrase wrapped across lines only gets its bonus in Rust.
-    fn rank_sql(&self, q: &SearchQuery, args: &mut SqlArgs) -> String {
-        let mut any_phrase = |expr: &str| {
-            let any: Vec<String> = q.phrases.iter().map(|p| args.contains(expr, p)).collect();
-            format!("({})", any.join(" OR "))
-        };
-        let in_title = any_phrase(self.title);
-        let in_body = any_phrase(self.body);
-        let tokens: Vec<String> = q
-            .tokens
-            .iter()
-            .map(|t| args.contains(self.title, t))
-            .collect();
-        format!(
-            "(120 * {in_title} + 70 * {in_body} + 45 * ({}) + 10 * ({}))",
-            tokens.join(" AND "),
-            self.active_fact
-        )
-    }
-
-    /// Rowids of every match, best first. When `dedup_group` is set, identical re-ingested
-    /// raw turns collapse to the newest rowid so counts and hits stay duplicate-free.
-    fn matching_rowids(&self, conn: &Connection, q: &SearchQuery) -> Result<Vec<i64>> {
-        let mut args = SqlArgs::default();
-        let matches = self.match_sql(q, &mut args);
-        let rank = self.rank_sql(q, &mut args);
-        let sql = match self.dedup_group {
-            Some(group) => format!(
-                "SELECT max(rowid) FROM {} WHERE {} AND {matches}
-                 GROUP BY {group}
-                 ORDER BY max({rank}) DESC, {} DESC, max({})",
-                self.table, self.filter, self.occurred_at, self.id
-            ),
-            None => format!(
-                "SELECT rowid FROM {} WHERE {} AND {matches} ORDER BY {rank} DESC, {} DESC, {}",
-                self.table, self.filter, self.occurred_at, self.id
-            ),
-        };
-        let mut stmt = conn.prepare(&sql)?;
-        let ids = stmt
-            .query_map(params_from_iter(args.0), |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<i64>>>()?;
-        Ok(ids)
-    }
-
-    /// Extra candidates when matches overflow [`CANDIDATE_CAP`]: FTS5 phrase-prefix hits,
-    /// which also find phrases wrapped across lines. Optional, so any FTS5 error is ignored.
-    fn fts_rowids(&self, conn: &Connection, q: &SearchQuery) -> Vec<i64> {
-        let Some(fts) = self.fts else {
-            return Vec::new();
-        };
-        let phrase = q.phrases.last().map(String::as_str).unwrap_or_default();
-        if !phrase.chars().all(|c| c.is_alphanumeric() || c == ' ') || !has_table(conn, fts) {
-            return Vec::new();
-        }
-        let join_clause = if is_contentless_fts(conn, fts) {
-            "t.rowid = f.rowid"
-        } else {
-            "t.id = f.id"
-        };
-        let sql = format!(
-            "SELECT t.rowid FROM {fts} f JOIN {} t ON {join_clause}
-             WHERE {fts} MATCH ?1 ORDER BY f.rank LIMIT ?2",
-            self.table
-        );
-        let Ok(mut stmt) = conn.prepare(&sql) else {
-            return Vec::new();
-        };
-        stmt.query_map(
-            params![format!("\"{phrase}\"*"), CANDIDATE_CAP as i64],
-            |r| r.get(0),
-        )
-        .map(|rows| rows.flatten().collect())
-        .unwrap_or_default()
-    }
-
-    fn load_candidates(
-        &self,
-        conn: &Connection,
-        q: &SearchQuery,
-        ids: &[i64],
-        out: &mut Vec<SearchCandidate>,
-    ) -> Result<()> {
-        let mut picked: Vec<i64> = ids.iter().take(CANDIDATE_CAP).copied().collect();
-        if ids.len() > CANDIDATE_CAP {
-            // Stemming can return rows without the literal text; keep verified matches only.
-            let mut verified: HashSet<i64> = ids[CANDIDATE_CAP..].iter().copied().collect();
-            let extra = self.fts_rowids(conn, q);
-            picked.extend(extra.into_iter().filter(|id| verified.remove(id)));
-        }
-        let sql = format!(
-            "SELECT {}, {}, {}, {}, {}, {}, {}, {}, {} FROM {} WHERE rowid = ?1",
-            self.id,
-            self.title,
-            self.body,
-            self.extra,
-            self.author,
-            self.date,
-            self.occurred_at,
-            self.meta,
-            self.active_fact,
-            self.table
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        for rowid in picked {
-            out.push(stmt.query_row(params![rowid], |r| {
-                let title: String = r.get(1)?;
-                let body: String = r.get(2)?;
-                let score = q.score(&title, &body, r.get(8)?) + self.tier_boost;
-                Ok(SearchCandidate {
-                    hit: SpotlightHit {
-                        kind: self.kind.to_string(),
-                        id: r.get(0)?,
-                        title,
-                        excerpt: String::new(),
-                        author_agent: r.get(4)?,
-                        date: r.get(5)?,
-                        occurred_at: r.get(6)?,
-                        meta: r.get(7)?,
-                        score,
-                    },
-                    body,
-                    extra: r.get(3)?,
-                })
-            })?);
-        }
-        Ok(())
-    }
-}
-
-impl SearchCandidate {
-    fn into_hit(mut self, q: &SearchQuery) -> SpotlightHit {
-        let hit_in = |text: &str| q.any_token_in(&fold_text(text));
-        // The title is already on screen, so a title-only match shows how the body opens.
-        let text = if hit_in(&self.body) {
-            self.body.as_str()
-        } else if hit_in(&self.hit.title) || !hit_in(&self.extra) {
-            strip_raw_boilerplate(&self.body)
-        } else {
-            self.extra.as_str()
-        };
-        self.hit.excerpt = extract_match_excerpt(text, &q.phrases[0], &q.tokens, EXCERPT_CHARS);
-        self.hit
-    }
-}
-
-const EXCERPT_CHARS: usize = 180;
-
-/// Up to `max_chars` of `text` centered on the phrase `ql`, else on the longest token found,
-/// else the opening. `ql` and `tokens` must already be case-folded.
-fn extract_match_excerpt(text: &str, ql: &str, tokens: &[String], max_chars: usize) -> String {
-    let flat = collapse_ws(text);
-    let folded = fold_text(&flat);
-    let joined = tokens.join(" ");
-    let mut by_length: Vec<&str> = tokens.iter().map(String::as_str).collect();
-    by_length.sort_by_key(|t| std::cmp::Reverse(t.chars().count()));
-
-    let found = [ql, joined.as_str()]
-        .into_iter()
-        .chain(by_length)
-        .filter(|needle| !needle.is_empty())
-        .find_map(|needle| folded.find(needle).map(|at| (at, needle)));
-    // `fold_text` maps char to char, so char indices (unlike byte offsets) carry over.
-    let (match_start, match_len) = found.map_or((0, 0), |(at, needle)| {
-        (folded[..at].chars().count(), needle.chars().count())
-    });
-
-    let total = flat.chars().count();
-    let lead = max_chars.saturating_sub(match_len) / 2;
-    let start = match_start
-        .saturating_sub(lead)
-        .min(total.saturating_sub(max_chars));
-    let window: String = flat.chars().skip(start).take(max_chars).collect();
-    let prefix = if start > 0 { "…" } else { "" };
-    let suffix = if start + max_chars < total { "…" } else { "" };
-    format!("{prefix}{}{suffix}", window.trim())
-}
-
-/// Skip the harness boilerplate that opens many raw turns (delegation headers, sender
-/// notes, instruction blocks) so previews start at the first line that is unique to the turn.
-/// Returns the whole text when nothing else is left.
-fn strip_raw_boilerplate(content: &str) -> &str {
-    let mut rest = content.trim();
-    while let Some(next) = strip_boilerplate_prefix(rest) {
-        rest = next.trim();
-    }
-    if rest.is_empty() {
-        content.trim()
-    } else {
-        rest
-    }
-}
-
-/// Remove one leading boilerplate element; the result is always shorter than `s`.
-fn strip_boilerplate_prefix(s: &str) -> Option<&str> {
-    let first_line = s.lines().next().unwrap_or_default();
-    if s.starts_with("[T3 Code: ") {
-        return first_line.find(".]").map(|i| &s[i + 2..]);
-    }
-    if s.starts_with("Delegated task node:") {
-        return ["completed", "failed", "cancelled", "interrupted"]
-            .iter()
-            .filter_map(|status| {
-                let marker = format!("[{status}]:");
-                first_line.find(&marker).map(|i| i + marker.len())
-            })
-            .min()
-            .map(|end| &s[end..]);
-    }
-    if s.starts_with("Act as ") {
-        const TAIL: &str = "sub-agent for this task";
-        return first_line
-            .find(TAIL)
-            .map(|i| s[i + TAIL.len()..].trim_start_matches('.'));
-    }
-
-    // Leading XML-style wrapper.
-    let inner = s.strip_prefix('<')?;
-    let name_len = inner
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
-        .filter(|n| *n > 0)?;
-    let name = inner[..name_len].to_ascii_lowercase();
-    let body = &inner[inner.find('>')? + 1..];
-    let close = format!("</{name}>");
-    let close_at = || body.to_ascii_lowercase().find(&close);
-    match name.as_str() {
-        "user_request" | "user_query" => Some(match close_at() {
-            Some(i) if !body[..i].trim().is_empty() => &body[..i],
-            Some(i) => &body[i + close.len()..],
-            None => body,
-        }),
-        "task-notification" => {
-            let start = body.find("<summary>")? + "<summary>".len();
-            let len = body[start..].find("</summary>")?;
-            Some(&body[start..start + len])
-        }
-        n if n.ends_with("instructions")
-            || matches!(n, "system-reminder" | "environment_context") =>
-        {
-            Some(match close_at() {
-                Some(i) => &body[i + close.len()..],
-                None => body,
-            })
-        }
-        _ => None,
-    }
-}
-
-fn has_column(conn: &Connection, table: &str, col: &str) -> bool {
-    let sql = format!("PRAGMA table_info({table})");
-    let Ok(mut stmt) = conn.prepare(&sql) else {
-        return false;
-    };
-    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) else {
-        return false;
-    };
-    rows.flatten().any(|name| name == col)
+    total
 }
 
 fn sanitize_url_credentials(raw: &str) -> String {
@@ -8574,7 +6894,369 @@ fn daemon_socket_candidates(data_dir: &Path) -> Vec<PathBuf> {
     candidates
 }
 
+#[cfg(unix)]
+fn connect_verified_unix_socket(sock: &Path) -> Result<std::os::unix::net::UnixStream> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let meta = std::fs::symlink_metadata(sock)
+        .with_context(|| format!("socket metadata failed for {}", sock.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+        anyhow::bail!("refusing non-socket or symlink path {}", sock.display());
+    }
+    // SAFETY: geteuid() is an infallible POSIX syscall.
+    let my_uid = unsafe { libc::geteuid() };
+    if meta.uid() != my_uid {
+        anyhow::bail!(
+            "refusing socket owned by uid {} (expected {my_uid})",
+            meta.uid()
+        );
+    }
+    let stream = std::os::unix::net::UnixStream::connect(sock)
+        .with_context(|| format!("failed to connect to {}", sock.display()))?;
+    verify_unix_peer_uid(&stream, my_uid)?;
+    Ok(stream)
+}
+
+#[cfg(unix)]
+fn verify_unix_peer_uid(stream: &std::os::unix::net::UnixStream, expected_uid: u32) -> Result<()> {
+    use std::os::unix::io::AsRawFd;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        let mut uid: libc::uid_t = u32::MAX;
+        let mut gid: libc::gid_t = u32::MAX;
+        // SAFETY: valid fd and writable stack out-pointers.
+        let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
+        if rc != 0 {
+            anyhow::bail!("getpeereid failed on daemon socket");
+        }
+        if uid != expected_uid {
+            anyhow::bail!("daemon socket peer uid {uid} does not match current uid {expected_uid}");
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut cred = libc::ucred {
+            pid: 0,
+            uid: u32::MAX,
+            gid: u32::MAX,
+        };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: valid fd and properly sized ucred buffer.
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred).cast(),
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            anyhow::bail!("SO_PEERCRED failed on daemon socket");
+        }
+        if cred.uid != expected_uid {
+            anyhow::bail!(
+                "daemon socket peer uid {} does not match current uid {expected_uid}",
+                cred.uid
+            );
+        }
+    }
+    Ok(())
+}
+
+fn read_bounded_line<R: std::io::BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    use std::io::{BufRead, Read};
+    let mut buf = Vec::new();
+    let n = reader
+        .by_ref()
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "daemon RPC frame exceeded maximum allowed size",
+        ));
+    }
+    let s = String::from_utf8(buf)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok(Some(s))
+}
+
+const MAX_DAEMON_RPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+impl DesktopStore {
+    /// Issue a read-only JSON-RPC call to the sole database owner (`kiroku` daemon).
+    /// - On Unix: verified peer-UID Unix domain socket (`daemon.sock` / `.daemon_socket`).
+    /// - On Windows (or when Unix socket is absent and local HTTP listener is active):
+    ///   authenticated loopback Streamable HTTP (`POST /mcp` with Bearer token from `.http_token`).
+    pub fn daemon_rpc(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+        let data_dir = self.data_dir();
+        let req_obj = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        });
+
+        #[cfg(unix)]
+        {
+            use std::io::{BufReader, Write as _};
+            use std::time::Duration;
+
+            let envelope = serde_json::json!({
+                "default_agent_id": "default",
+                "thread_id": null,
+                "request": req_obj,
+            });
+            let mut payload = serde_json::to_string(&envelope)?;
+            payload.push('\n');
+
+            let mut last_err: Option<anyhow::Error> = None;
+            for sock in daemon_socket_candidates(data_dir) {
+                if !sock.exists() {
+                    continue;
+                }
+                match connect_verified_unix_socket(&sock) {
+                    Ok(mut stream) => {
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+                        if let Err(e) = stream
+                            .write_all(payload.as_bytes())
+                            .and_then(|_| stream.flush())
+                        {
+                            last_err = Some(anyhow::anyhow!(
+                                "failed writing `{method}` to {}: {e}",
+                                sock.display()
+                            ));
+                            continue;
+                        }
+                        let mut reader = BufReader::new(stream);
+                        match read_bounded_line(&mut reader, MAX_DAEMON_RPC_RESPONSE_BYTES) {
+                            Ok(Some(line)) => {
+                                let reply: serde_json::Value = serde_json::from_str(&line)
+                                    .with_context(|| {
+                                        format!("invalid JSON-RPC reply from daemon for `{method}`")
+                                    })?;
+                                let rpc = reply.get("response").unwrap_or(&reply);
+                                return extract_jsonrpc_result(method, rpc);
+                            }
+                            Ok(None) => {
+                                last_err = Some(anyhow::anyhow!(
+                                    "daemon closed socket before replying to `{method}`"
+                                ));
+                            }
+                            Err(e) => {
+                                last_err = Some(anyhow::anyhow!(
+                                    "failed reading `{method}` reply from daemon: {e}"
+                                ));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                    }
+                }
+            }
+            // Fallback to authenticated local HTTP listener if active
+            if let Some(res) = try_http_daemon_rpc(data_dir, method, &req_obj) {
+                return res;
+            }
+            if let Some(err) = last_err {
+                anyhow::bail!(
+                    "Kiroku daemon socket RPC failed for `{method}` ({err}). Ensure the Kiroku daemon is running and up to date."
+                );
+            }
+            anyhow::bail!(
+                "Kiroku daemon is offline (no active socket in {}). Start the daemon to inspect this chronicle.",
+                format_config_path_display(data_dir)
+            );
+        }
+
+        #[cfg(not(unix))]
+        {
+            if let Some(res) = try_http_daemon_rpc(data_dir, method, &req_obj) {
+                return res;
+            }
+            anyhow::bail!(
+                "Kiroku daemon is offline or HTTP IPC listener is disabled in {}. Start the daemon to inspect this chronicle.",
+                format_config_path_display(data_dir)
+            );
+        }
+    }
+
+    fn daemon_rpc_typed<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<T> {
+        let val = self.daemon_rpc(method, params)?;
+        serde_json::from_value(val)
+            .with_context(|| format!("failed to deserialize daemon RPC `{method}` response"))
+    }
+}
+
+fn extract_jsonrpc_result(method: &str, rpc: &serde_json::Value) -> Result<serde_json::Value> {
+    if let Some(err) = rpc.get("error").filter(|v| !v.is_null()) {
+        let code = err.get("code").and_then(|v| v.as_i64()).unwrap_or(-32000);
+        let msg = err
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("daemon RPC error");
+        if code == -32601 {
+            anyhow::bail!(
+                "Running Kiroku daemon does not support `{method}` yet (upgrade/restart daemon to v1.5+): {msg}"
+            );
+        }
+        anyhow::bail!("daemon RPC `{method}` error ({code}): {msg}");
+    }
+    Ok(rpc
+        .get("result")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null))
+}
+
+fn shared_local_http_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout_connect(std::time::Duration::from_secs(2))
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+    })
+}
+
+fn parse_loopback_http_addr(raw: &str) -> Option<std::net::SocketAddr> {
+    let mut addr: std::net::SocketAddr = raw.trim().parse().ok()?;
+    match addr.ip() {
+        std::net::IpAddr::V4(v4) if v4.is_unspecified() => {
+            addr.set_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        }
+        std::net::IpAddr::V6(v6) if v6.is_unspecified() => {
+            addr.set_ip(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
+        }
+        _ => {}
+    }
+    let is_loopback = match addr.ip() {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    };
+    is_loopback.then_some(addr)
+}
+
+fn try_http_daemon_rpc(
+    data_dir: &Path,
+    method: &str,
+    req_obj: &serde_json::Value,
+) -> Option<Result<serde_json::Value>> {
+    let addr_path = data_dir.join(".http_addr");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(&addr_path).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return None;
+        }
+        // SAFETY: geteuid() is an infallible POSIX syscall.
+        let my_uid = unsafe { libc::geteuid() };
+        if meta.uid() != my_uid {
+            return None;
+        }
+    }
+    let raw_addr = std::fs::read_to_string(&addr_path).ok()?;
+    let sock_addr = parse_loopback_http_addr(&raw_addr)?;
+    let token_path = {
+        let cfg_path = data_dir.join("config.toml");
+        let custom = std::fs::read_to_string(&cfg_path)
+            .ok()
+            .and_then(|raw| toml::from_str::<toml::Value>(&raw).ok())
+            .and_then(|v| {
+                v.get("http")
+                    .and_then(|t| t.get("token_file"))
+                    .and_then(|s| s.as_str())
+                    .map(|s| s.trim().to_string())
+            })
+            .filter(|s| !s.is_empty());
+        match custom {
+            Some(p) => {
+                let exp = expand_tilde_path(&p, user_home_dir().as_deref());
+                if exp.is_absolute() {
+                    exp
+                } else {
+                    data_dir.join(exp)
+                }
+            }
+            None => data_dir.join(".http_token"),
+        }
+    };
+    let token = std::fs::read_to_string(&token_path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    let url = format!("http://{sock_addr}/mcp");
+    let resp = match shared_local_http_agent()
+        .post(&url)
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("Content-Type", "application/json")
+        .set("Accept", "application/json")
+        .send_json(req_obj.clone())
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return Some(Err(anyhow::anyhow!(
+                "HTTP daemon RPC `{method}` to {url} failed: {e}"
+            )));
+        }
+    };
+    let rpc: serde_json::Value = match resp.into_json() {
+        Ok(v) => v,
+        Err(e) => {
+            return Some(Err(anyhow::anyhow!(
+                "invalid JSON from HTTP daemon RPC `{method}`: {e}"
+            )));
+        }
+    };
+    Some(extract_jsonrpc_result(method, &rpc))
+}
+
+fn count_detected_harnesses_fast() -> usize {
+    let Some(home) = user_home_dir() else {
+        return 0;
+    };
+    let checks = [
+        home.join(".claude.json").exists() || home.join(".claude").is_dir(),
+        home.join(".gemini").join("config").is_dir()
+            || home.join(".gemini").join("antigravity").is_dir(),
+        home.join(".codex").is_dir(),
+        home.join(".cursor").is_dir(),
+        home.join(".config").join("opencode").is_dir()
+            || home.join(".local").join("share").join("opencode").is_dir(),
+        home.join(".hermes").is_dir(),
+        home.join(".grok").is_dir(),
+        home.join(".omp").is_dir() || home.join(".pi").is_dir(),
+        home.join(".t3").is_dir(),
+    ];
+    checks.into_iter().filter(|b| *b).count()
+}
+
 fn probe_daemon_live(data_dir: &Path) -> (bool, Option<String>) {
+    let (live, pid, _) = probe_daemon_live_detail(data_dir);
+    (live, pid)
+}
+
+fn probe_daemon_live_detail(data_dir: &Path) -> (bool, Option<String>, u64) {
     let pid_from_file = std::fs::read_to_string(data_dir.join("chronicle.pid"))
         .or_else(|_| std::fs::read_to_string(data_dir.join("kiroku.pid")))
         .ok()
@@ -8583,15 +7265,14 @@ fn probe_daemon_live(data_dir: &Path) -> (bool, Option<String>) {
 
     #[cfg(unix)]
     {
-        use std::io::{BufRead, BufReader, Write};
-        use std::os::unix::net::UnixStream;
+        use std::io::{BufReader, Write};
         use std::time::Duration;
 
         for sock in daemon_socket_candidates(data_dir) {
             if !sock.exists() {
                 continue;
             }
-            if let Ok(mut stream) = UnixStream::connect(&sock) {
+            if let Ok(mut stream) = connect_verified_unix_socket(&sock) {
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
                 let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
                 let req = r#"{"default_agent_id":"default","thread_id":null,"request":{"jsonrpc":"2.0","id":0,"method":"daemon/version"}}"#;
@@ -8600,91 +7281,61 @@ fn probe_daemon_live(data_dir: &Path) -> (bool, Option<String>) {
                     && stream.flush().is_ok()
                 {
                     let mut reader = BufReader::new(stream);
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).map(|n| n > 0).unwrap_or(false)
+                    if let Ok(Some(line)) = read_bounded_line(&mut reader, 64 * 1024)
                         && let Ok(val) = serde_json::from_str::<serde_json::Value>(&line)
                     {
+                        let fallback_pid = std::fs::read_to_string(sock.with_extension("pid"))
+                            .ok()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .or(pid_from_file);
                         let pid = val["response"]["result"]["pid"]
                             .as_u64()
                             .map(|p| p.to_string())
-                            .or(pid_from_file);
-                        return (true, pid);
+                            .or(fallback_pid);
+                        let proto = val["response"]["result"]["protocol_version"]
+                            .as_u64()
+                            .unwrap_or(2);
+                        return (true, pid, proto);
                     }
                 }
             }
         }
-        (false, None)
+        (false, None, 0)
     }
     #[cfg(not(unix))]
     {
-        let alive = pid_from_file.is_some() && data_dir.join(".daemon.lock").exists();
-        (alive, if alive { pid_from_file } else { None })
-    }
-}
-
-fn compute_pending_by_agent(conn: &Connection) -> HashMap<String, (i64, i64)> {
-    let mut map: HashMap<String, (i64, i64)> = HashMap::new();
-    if has_table(conn, "consolidation_state")
-        && let Ok(mut stmt) = conn.prepare(
-            "SELECT lower(r.author_agent), count(DISTINCT r.conversation_id)
-             FROM raw_index r
-             LEFT JOIN consolidation_state c ON lower(c.agent_id) = lower(r.author_agent)
-             WHERE r.author_agent != ''
-               AND r.occurred_at > COALESCE(c.last_reviewed_at, '')
-             GROUP BY lower(r.author_agent)",
-        )
-        && let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
-    {
-        for (agent, cnt) in rows.flatten() {
-            map.entry(agent).or_insert((0, 0)).0 = cnt;
+        // Match rust/src/daemon.rs: require fresh heartbeat (<12s) AND active loopback .http_addr
+        let hb_fresh = [
+            data_dir.join("chronicle.heartbeat"),
+            data_dir.join("kiroku.heartbeat"),
+        ]
+        .iter()
+        .any(|p| {
+            std::fs::metadata(p)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age < std::time::Duration::from_secs(12))
+        });
+        if !hb_fresh {
+            return (false, None, 0);
         }
-    }
-    if has_table(conn, "chapter_episodes")
-        && let Ok(mut stmt) = conn.prepare(
-            "SELECT lower(e.author_agent), count(*)
-             FROM episodes e
-             WHERE e.archived = 0
-               AND e.author_agent != ''
-               AND NOT EXISTS (SELECT 1 FROM chapter_episodes ce WHERE ce.episode_id = e.id)
-             GROUP BY lower(e.author_agent)",
-        )
-        && let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
-    {
-        for (agent, cnt) in rows.flatten() {
-            map.entry(agent).or_insert((0, 0)).1 = cnt;
+        let status_req = serde_json::json!({"jsonrpc":"2.0","id":0,"method":"daemon/status"});
+        if let Some(Ok(res)) = try_http_daemon_rpc(data_dir, "daemon/status", &status_req) {
+            let pid = res
+                .get("pid")
+                .and_then(|v| v.as_u64())
+                .map(|p| p.to_string())
+                .or(pid_from_file);
+            let proto = res
+                .get("protocol_version")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(2);
+            return (true, pid, proto);
         }
+        (false, None, 0)
     }
-    map
-}
-
-fn compute_pending_counts(conn: &Connection) -> (i64, i64) {
-    let pending_sessions = if has_table(conn, "consolidation_state") {
-        conn.query_row(
-            "SELECT count(DISTINCT r.conversation_id)
-             FROM raw_index r
-             LEFT JOIN consolidation_state c ON c.agent_id = r.author_agent
-             WHERE r.occurred_at > COALESCE(c.last_reviewed_at, '')",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap_or(0)
-    } else {
-        0
-    };
-    let unconsolidated_episodes = if has_table(conn, "chapter_episodes") {
-        conn.query_row(
-            "SELECT count(*)
-             FROM episodes e
-             WHERE e.archived = 0
-               AND NOT EXISTS (SELECT 1 FROM chapter_episodes ce WHERE ce.episode_id = e.id)",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap_or(0)
-    } else {
-        0
-    };
-    (pending_sessions, unconsolidated_episodes)
 }
 
 fn normalize_harness(raw: &str) -> String {
@@ -8699,57 +7350,6 @@ fn normalize_harness(raw: &str) -> String {
         "omp" | "pi" => "omp".to_string(),
         other => other.to_string(),
     }
-}
-
-fn infer_harness_from_raw(cid: &str, model: &str) -> Option<&'static str> {
-    if cid.starts_with("cc:") {
-        return Some("claude");
-    }
-    if cid.starts_with("cx:") {
-        return Some("codex");
-    }
-    if cid.starts_with("gk:") {
-        return Some("grok");
-    }
-    if cid.starts_with("oc:") || cid.starts_with("opencode:") {
-        return Some("opencode");
-    }
-    if cid.starts_with("ag:") || cid.starts_with("agy:") {
-        return Some("agy");
-    }
-    if cid.starts_with("cu:") || cid.starts_with("cursor:") {
-        return Some("cursor");
-    }
-    if cid.starts_with("omp:") || cid.starts_with("pi:") {
-        return Some("omp");
-    }
-    let ml = model.to_ascii_lowercase();
-    if ml.contains("gemini")
-        || ml.contains("neon")
-        || ml
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|t| matches!(t, "helium" | "titanium" | "carbon" | "argon" | "hydrogen"))
-    {
-        return Some("agy");
-    }
-    if ml.contains("claude")
-        || ml.contains("opus")
-        || ml.contains("sonnet")
-        || ml.contains("haiku")
-        || ml.contains("fable")
-    {
-        return Some("claude");
-    }
-    if ml.contains("gpt-") || ml.contains("codex") || ml.contains("o3") || ml.contains("o4") {
-        return Some("codex");
-    }
-    if ml.contains("grok") {
-        return Some("grok");
-    }
-    if ml.contains("qwen") || ml.contains("savant") {
-        return Some("opencode");
-    }
-    None
 }
 
 fn default_harness_for_agent(agent_id: &str) -> Option<&'static str> {
@@ -8943,111 +7543,6 @@ fn encode_base64(input: &[u8]) -> String {
         });
     }
     out
-}
-
-fn has_table(conn: &Connection, table: &str) -> bool {
-    conn.query_row(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?1 LIMIT 1",
-        params![table],
-        |_| Ok(true),
-    )
-    .unwrap_or(false)
-}
-
-fn is_contentless_fts(conn: &Connection, table: &str) -> bool {
-    let sql: Option<String> = conn
-        .query_row(
-            "SELECT sql FROM sqlite_master WHERE type='table' AND name = ?1 LIMIT 1",
-            params![table],
-            |r| r.get(0),
-        )
-        .ok();
-    let Some(ddl) = sql else {
-        return false;
-    };
-    let lower = ddl.to_ascii_lowercase();
-    lower.contains("content=''") || lower.contains("content=\"\"") || lower.contains("content = ''")
-}
-
-const RAW_CONTENT_ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
-const MAX_RAW_CONTENT_DECODED_BYTES: usize = 32 * 1024 * 1024;
-
-fn decode_raw_content_ref(val: ValueRef<'_>) -> rusqlite::Result<String> {
-    match val {
-        ValueRef::Null => Ok(String::new()),
-        ValueRef::Text(bytes) => Ok(String::from_utf8_lossy(bytes).into_owned()),
-        ValueRef::Blob(bytes) => {
-            if bytes.len() >= 4 && bytes[0..4] == RAW_CONTENT_ZSTD_MAGIC {
-                use std::io::Read;
-                let decoder = zstd::stream::Decoder::new(bytes).map_err(|e| {
-                    rusqlite::Error::UserFunctionError(Box::new(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("zstd decoder init failed: {e}"),
-                    )))
-                })?;
-                let mut decoded = Vec::new();
-                decoder
-                    .take((MAX_RAW_CONTENT_DECODED_BYTES + 1) as u64)
-                    .read_to_end(&mut decoded)
-                    .map_err(|e| {
-                        rusqlite::Error::UserFunctionError(Box::new(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!("zstd decode failed: {e}"),
-                        )))
-                    })?;
-                if decoded.len() > MAX_RAW_CONTENT_DECODED_BYTES {
-                    return Err(rusqlite::Error::UserFunctionError(Box::new(
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!(
-                                "raw_index.content zstd frame exceeded {MAX_RAW_CONTENT_DECODED_BYTES} byte safety cap"
-                            ),
-                        ),
-                    )));
-                }
-                String::from_utf8(decoded)
-                    .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))
-            } else {
-                Ok(String::from_utf8_lossy(bytes).into_owned())
-            }
-        }
-        ValueRef::Integer(i) => Ok(i.to_string()),
-        ValueRef::Real(f) => Ok(f.to_string()),
-    }
-}
-
-fn register_raw_content_scalar(conn: &Connection) -> Result<()> {
-    conn.create_scalar_function(
-        "kiroku_raw_text",
-        1,
-        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        |ctx| decode_raw_content_ref(ctx.get_raw(0)),
-    )
-    .context("failed to register kiroku_raw_text scalar function")?;
-    Ok(())
-}
-
-fn read_embedder_progress_config(data_dir: &Path) -> (String, String, i64) {
-    let cfg_path = data_dir.join("config.toml");
-    let raw = std::fs::read_to_string(&cfg_path).unwrap_or_default();
-    let parsed = toml::from_str::<toml::Value>(&raw).ok();
-    let emb = parsed.as_ref().and_then(|v| v.get("embedder"));
-    let backend = emb
-        .and_then(|t| t.get("backend"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("onnx")
-        .to_string();
-    let model = emb
-        .and_then(|t| t.get("model"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("BAAI/bge-base-en-v1.5")
-        .to_string();
-    let dims = emb
-        .and_then(|t| t.get("dims"))
-        .and_then(|v| v.as_integer())
-        .unwrap_or(0)
-        .max(0);
-    (backend, model, dims)
 }
 
 fn find_existing_ort_dylib(data_dir: &Path) -> Option<PathBuf> {
@@ -9285,140 +7780,6 @@ fn parse_execution_provider_catalog(
     }
 }
 
-fn resolve_canonical_embedder_model(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return "BAAI/bge-base-en-v1.5".into();
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    for m in BUILTIN_ONNX_MODELS {
-        if m.preset.eq_ignore_ascii_case(&lower) || m.model_id.eq_ignore_ascii_case(trimmed) {
-            return m.model_id.to_string();
-        }
-    }
-    trimmed.to_string()
-}
-
-fn is_embed_lock_active(data_dir: &Path) -> bool {
-    let lock_path = data_dir.join(".embed_missing.lock");
-    if !lock_path.exists() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        let Ok(file) = std::fs::OpenOptions::new().read(true).open(&lock_path) else {
-            return false;
-        };
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc == 0 {
-            unsafe {
-                let _ = libc::flock(file.as_raw_fd(), libc::LOCK_UN);
-            }
-            return false;
-        }
-        let err = std::io::Error::last_os_error();
-        err.raw_os_error() == Some(libc::EWOULDBLOCK)
-            || err.kind() == std::io::ErrorKind::WouldBlock
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .share_mode(0)
-            .open(&lock_path)
-        {
-            Ok(_) => false,
-            Err(e) => matches!(e.raw_os_error(), Some(32) | Some(33)),
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        false
-    }
-}
-
-fn is_evidence_rel(rel: &str) -> bool {
-    matches!(
-        rel,
-        "observed_directly"
-            | "derived_from"
-            | "independently_reproduced"
-            | "contradicts"
-            | "supersedes"
-    )
-}
-
-fn graph_has_rigor_data(nodes: &[GraphNode], edges: &[CausalEdge]) -> bool {
-    nodes
-        .iter()
-        .any(|n| n.epistemic_status.is_some() || n.investigation_status.is_some())
-        || edges.iter().any(|e| is_evidence_rel(&e.rel_type))
-}
-
-fn lookup_item_label(conn: &Connection, id: &str) -> (String, String) {
-    if let Ok(title) = conn.query_row(
-        "SELECT title FROM episodes WHERE id = ?1",
-        params![id],
-        |r| r.get::<_, String>(0),
-    ) {
-        return ("episode".to_string(), title);
-    }
-    if let Ok(title) = conn.query_row(
-        "SELECT title FROM chapters WHERE id = ?1",
-        params![id],
-        |r| r.get::<_, String>(0),
-    ) {
-        return ("chapter".to_string(), title);
-    }
-    if let Ok((s, p)) = conn.query_row(
-        "SELECT subject, predicate FROM facts WHERE id = ?1",
-        params![id],
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-    ) {
-        return ("fact".to_string(), format!("{s}.{p}"));
-    }
-    ("ref".to_string(), id.to_string())
-}
-
-fn parse_episode_row(
-    r: &rusqlite::Row<'_>,
-    link_counts: &HashMap<String, i64>,
-) -> rusqlite::Result<EpisodeRow> {
-    let id: String = r.get(0)?;
-    let narrative: String = r.get(4)?;
-    let tags_json: String = r.get(10)?;
-    let people_json: String = r.get(11)?;
-    let projects_json: String = r.get(12)?;
-    let pinned_i: i64 = r.get(9)?;
-    let link_count = *link_counts.get(&id).unwrap_or(&0);
-    Ok(EpisodeRow {
-        id,
-        occurred_at: r.get(1)?,
-        local_date: r.get(2)?,
-        title: r.get(3)?,
-        snippet: truncate_chars(&narrative, 180),
-        narrative,
-        author_agent: r.get(5)?,
-        category: r.get(6)?,
-        significance: r.get(7)?,
-        mood: r.get(8)?,
-        pinned: pinned_i != 0,
-        tags: serde_json::from_str(&tags_json).unwrap_or_default(),
-        people: serde_json::from_str(&people_json).unwrap_or_default(),
-        projects: serde_json::from_str(&projects_json).unwrap_or_default(),
-        link_count,
-        epistemic_status: r.get(13)?,
-        investigation_status: r.get(14)?,
-        evidence_basis: r.get(15)?,
-        evidence_ref: r.get(16)?,
-        rival_refutation: r.get(17)?,
-        reconsider_if: r.get(18)?,
-    })
-}
-
 pub fn truncate_chars(s: &str, max_chars: usize) -> String {
     let single_line = s.replace('\n', " ");
     let mut out = String::new();
@@ -9449,313 +7810,6 @@ mod tests {
         dir
     }
 
-    fn init_base_v3(db_path: &Path) {
-        let conn = Connection::open(db_path).unwrap();
-        conn.execute_batch(
-            r#"
-            CREATE TABLE episodes (
-                id TEXT PRIMARY KEY,
-                occurred_at TEXT NOT NULL,
-                local_date TEXT NOT NULL,
-                title TEXT NOT NULL,
-                narrative TEXT NOT NULL,
-                author_agent TEXT NOT NULL,
-                category TEXT NOT NULL,
-                significance TEXT NOT NULL,
-                mood TEXT,
-                pinned INTEGER NOT NULL DEFAULT 0,
-                archived INTEGER NOT NULL DEFAULT 0,
-                tags_json TEXT NOT NULL DEFAULT '[]',
-                people_json TEXT NOT NULL DEFAULT '[]',
-                projects_json TEXT NOT NULL DEFAULT '[]'
-            );
-            CREATE VIRTUAL TABLE episodes_fts USING fts5(id UNINDEXED, title, narrative);
-            CREATE TABLE chapters (
-                id TEXT PRIMARY KEY,
-                title TEXT NOT NULL,
-                author_agent TEXT NOT NULL,
-                end_date TEXT NOT NULL,
-                level TEXT NOT NULL,
-                summary TEXT NOT NULL,
-                archived INTEGER NOT NULL DEFAULT 0,
-                start_date TEXT NOT NULL,
-                tags_json TEXT NOT NULL DEFAULT '[]',
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE facts (
-                id TEXT PRIMARY KEY,
-                subject TEXT NOT NULL,
-                predicate TEXT NOT NULL,
-                object TEXT NOT NULL,
-                scope TEXT NOT NULL,
-                author_agent TEXT NOT NULL,
-                confidence REAL NOT NULL DEFAULT 1.0,
-                valid_from TEXT NOT NULL,
-                valid_to TEXT,
-                superseded_by TEXT,
-                source_episode_id TEXT,
-                notes TEXT NOT NULL DEFAULT '',
-                recorded_at TEXT NOT NULL
-            );
-            CREATE TABLE raw_index (
-                id TEXT PRIMARY KEY,
-                conversation_id TEXT NOT NULL,
-                step_index INTEGER NOT NULL,
-                role TEXT NOT NULL,
-                local_date TEXT NOT NULL,
-                occurred_at TEXT NOT NULL,
-                thread_title TEXT NOT NULL,
-                workspace TEXT NOT NULL,
-                author_agent TEXT NOT NULL,
-                model_name TEXT NOT NULL,
-                thread_kind TEXT NOT NULL,
-                content TEXT NOT NULL,
-                char_count INTEGER NOT NULL
-            );
-            CREATE TABLE causal_links (
-                src_type TEXT NOT NULL,
-                src_id TEXT NOT NULL,
-                rel_type TEXT NOT NULL,
-                target_id TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE core_memory (
-                scope TEXT NOT NULL,
-                section TEXT NOT NULL,
-                content TEXT NOT NULL,
-                version INTEGER NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-            CREATE TABLE integrity_heads (
-                scope TEXT PRIMARY KEY,
-                head_seq INTEGER NOT NULL,
-                head_hash TEXT NOT NULL,
-                algo TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-            CREATE TABLE agents (
-                agent_id TEXT PRIMARY KEY,
-                display_name TEXT NOT NULL
-            );
-            CREATE TABLE schema_migrations (
-                version INTEGER PRIMARY KEY,
-                name TEXT NOT NULL
-            );
-            INSERT INTO schema_migrations VALUES (3, 'v3_chunked_embeddings');
-            INSERT INTO episodes VALUES (
-                'ep-v3-1', '2026-12-20T10:00:00Z', '2026-12-20', 'Legacy Episode',
-                'A pre-v4 episode.', 'neon', 'engineering', 'high', NULL, 0, 0,
-                '["kiroku"]', '[]', '["kiroku"]'
-            );
-            INSERT INTO facts VALUES (
-                'fact-v3-1', 'Kiroku', 'latest_release', 'v1.4.2', 'group', 'neon',
-                1.0, '2026-12-20T10:00:00Z', NULL, NULL, 'ep-v3-1', '', '2026-12-20T10:00:00Z'
-            );
-            "#,
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn test_schema_v3_read_only_graceful_fallback() {
-        let dir = temp_dir("v3");
-        let db = dir.join("chronicle.db");
-        init_base_v3(&db);
-
-        let store = DesktopStore::new(db);
-        let ov = store.overview().unwrap();
-        assert!(!ov.has_rigor_schema);
-        assert_eq!(ov.rigor_tagged_count, 0);
-        assert_eq!(ov.rigor_open_cues, 0);
-
-        let eps = store.list_episodes(None, None, None, None, 50, 0).unwrap();
-        assert_eq!(eps.len(), 1);
-        assert!(eps[0].epistemic_status.is_none());
-
-        let filtered = store
-            .list_episodes(None, None, None, Some("confirmed"), 50, 0)
-            .unwrap();
-        assert!(filtered.is_empty());
-
-        let facts = store.list_facts(true, 200, 0).unwrap();
-        assert_eq!(facts.len(), 1);
-        assert!(facts[0].epistemic_status.is_none());
-
-        let g = store.full_constellation().unwrap();
-        assert!(!g.has_rigor_data);
-
-        let details = store.item_evidence_details("episode", "ep-v3-1").unwrap();
-        assert!(details.edges.is_empty());
-        assert!(details.transitions.is_empty());
-
-        let rig = store.rigor_snapshot().unwrap();
-        assert!(!rig.has_schema);
-        assert_eq!(rig.mode, "off");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_schema_v4_rigor_wiring_and_config_parsing() {
-        let dir = temp_dir("v4");
-        let db = dir.join("chronicle.db");
-        init_base_v3(&db);
-        std::fs::write(
-            dir.join("config.toml"),
-            r#"
-[rigor]
-mode = "advisory"
-categories = ["engineering", "research"]
-projects = ["kiroku"]
-fact_scope = "projects_only"
-prior_art_on_write = true
-prior_art_top_k = 5
-eureka_wake_sleep = true
-"#,
-        )
-        .unwrap();
-
-        let conn = Connection::open(&db).unwrap();
-        conn.execute_batch(
-            r#"
-            ALTER TABLE episodes ADD COLUMN epistemic_status TEXT;
-            ALTER TABLE episodes ADD COLUMN investigation_status TEXT;
-            ALTER TABLE episodes ADD COLUMN evidence_basis TEXT;
-            ALTER TABLE episodes ADD COLUMN evidence_ref TEXT;
-            ALTER TABLE episodes ADD COLUMN rival_refutation TEXT;
-            ALTER TABLE episodes ADD COLUMN reconsider_if TEXT;
-            ALTER TABLE facts ADD COLUMN epistemic_status TEXT;
-            ALTER TABLE facts ADD COLUMN investigation_status TEXT;
-            ALTER TABLE facts ADD COLUMN evidence_basis TEXT;
-            ALTER TABLE facts ADD COLUMN evidence_ref TEXT;
-            ALTER TABLE facts ADD COLUMN rival_refutation TEXT;
-            ALTER TABLE facts ADD COLUMN reconsider_if TEXT;
-            CREATE TABLE epistemic_transitions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                scope TEXT NOT NULL DEFAULT 'group',
-                item_type TEXT NOT NULL,
-                item_id TEXT NOT NULL,
-                actor_agent TEXT NOT NULL,
-                from_epistemic_status TEXT,
-                to_epistemic_status TEXT,
-                from_investigation_status TEXT,
-                to_investigation_status TEXT,
-                evidence_ref TEXT,
-                rival_refutation TEXT,
-                reconsider_if TEXT,
-                reason TEXT NOT NULL DEFAULT '',
-                transitioned_at TEXT NOT NULL
-            );
-            CREATE TABLE rigor_cues (
-                id TEXT PRIMARY KEY,
-                agent_id TEXT NOT NULL,
-                cue_kind TEXT NOT NULL,
-                item_type TEXT,
-                item_id TEXT,
-                trigger_item_id TEXT,
-                summary TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'open',
-                created_at TEXT NOT NULL,
-                resolved_at TEXT,
-                resolved_by TEXT,
-                resolution_note TEXT NOT NULL DEFAULT ''
-            );
-            INSERT INTO schema_migrations VALUES (4, 'v4_research_rigor_and_genealogy');
-            INSERT INTO episodes VALUES (
-                'ep-v4-1', '2026-12-21T10:00:00Z', '2026-12-21', 'Confirmed Benchmark',
-                'Measured 1.6x speedup.', 'neon', 'engineering', 'high', NULL, 1, 0,
-                '["bench"]', '[]', '["kiroku"]',
-                'confirmed', 'active', 'observed_directly', 'commit:abc1234', 'Ruled out cache warmup artifact', NULL
-            );
-            INSERT INTO episodes VALUES (
-                'ep-v4-2', '2026-12-21T11:00:00Z', '2026-12-21', 'Parked Int4 Quant Idea',
-                'Deferred pending M3 Metal kernel.', 'opus', 'research', 'medium', NULL, 0, 0,
-                '["quant"]', '[]', '["kiroku"]',
-                'speculation', 'parked', 'derived', NULL, NULL, 'Revisit if Metal int4 kernel lands'
-            );
-            INSERT INTO causal_links VALUES (
-                'episode', 'ep-v4-2', 'derived_from', 'ep-v4-1', '2026-12-21T11:00:00Z'
-            );
-            INSERT INTO epistemic_transitions (
-                scope, item_type, item_id, actor_agent,
-                from_epistemic_status, to_epistemic_status,
-                from_investigation_status, to_investigation_status,
-                evidence_ref, reason, transitioned_at
-            ) VALUES (
-                'group', 'episode', 'ep-v4-1', 'neon',
-                'inferred', 'confirmed', 'active', 'active',
-                'commit:abc1234', 'Verified benchmark across 5 runs', '2026-12-21T10:05:00Z'
-            );
-            INSERT INTO rigor_cues VALUES (
-                'cue-1', 'neon', 'morning_eureka', 'episode', 'ep-v4-2', 'ep-v4-1',
-                'Fresh confirmed benchmark may unlock parked int4 idea', 'open',
-                '2026-12-21T11:30:00Z', NULL, NULL, ''
-            );
-            UPDATE facts SET epistemic_status='confirmed', evidence_ref='tag:v1.4.2' WHERE id='fact-v3-1';
-            "#,
-        )
-        .unwrap();
-        drop(conn);
-
-        let store = DesktopStore::new(db);
-        let ov = store.overview().unwrap();
-        assert!(ov.has_rigor_schema);
-        assert_eq!(ov.rigor_tagged_count, 3);
-        assert_eq!(ov.rigor_open_cues, 1);
-
-        let conf = store
-            .list_episodes(None, None, None, Some("confirmed"), 50, 0)
-            .unwrap();
-        assert_eq!(conf.len(), 1);
-        assert_eq!(conf[0].id, "ep-v4-1");
-        assert_eq!(conf[0].evidence_ref.as_deref(), Some("commit:abc1234"));
-
-        let parked = store
-            .list_episodes(None, None, None, Some("parked"), 50, 0)
-            .unwrap();
-        assert_eq!(parked.len(), 1);
-        assert_eq!(parked[0].id, "ep-v4-2");
-        assert_eq!(
-            parked[0].reconsider_if.as_deref(),
-            Some("Revisit if Metal int4 kernel lands")
-        );
-
-        let g = store.causal_graph(Some("ep-v4-1")).unwrap();
-        assert!(g.has_rigor_data);
-        assert_eq!(g.edges.len(), 1);
-        assert_eq!(g.edges[0].rel_type, "derived_from");
-
-        let details = store.item_evidence_details("episode", "ep-v4-1").unwrap();
-        assert_eq!(details.edges.len(), 1);
-        assert_eq!(details.edges[0].direction, "incoming");
-        assert_eq!(details.transitions.len(), 1);
-        assert_eq!(
-            details.transitions[0].to_epistemic_status.as_deref(),
-            Some("confirmed")
-        );
-
-        let rig = store.rigor_snapshot().unwrap();
-        assert!(rig.has_schema);
-        assert_eq!(rig.mode, "advisory");
-        assert_eq!(rig.tagged_episodes, 2);
-        assert_eq!(rig.tagged_facts, 1);
-        assert_eq!(rig.evidence_links, 1);
-        assert_eq!(rig.transitions_count, 1);
-        assert_eq!(rig.open_cues_count, 1);
-        assert_eq!(rig.eureka_open, 1);
-        assert_eq!(rig.entropy.confirmed, 2);
-        assert_eq!(rig.entropy.speculation, 1);
-        assert!(rig.entropy.normalized_entropy > 0.0);
-
-        let cfg = store.read_config_redacted().unwrap();
-        assert_eq!(cfg.rigor_mode, "advisory");
-        assert_eq!(cfg.rigor_fact_scope, "projects_only");
-        assert_eq!(cfg.rigor_prior_art_top_k, 5);
-        assert!(cfg.rigor_eureka_wake_sleep);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     #[test]
     fn test_agent_identities_avatar_and_harness_resolution() {
         assert_eq!(encode_base64(b"hi!"), "aGkh");
@@ -9769,18 +7823,13 @@ eureka_wake_sleep = true
         );
         assert_eq!(detect_image_mime(b"not an image"), None);
         assert_eq!(normalize_harness("antigravity"), "agy");
-        assert_eq!(infer_harness_from_raw("cx:abc", ""), Some("codex"));
-        assert_eq!(
-            infer_harness_from_raw("t3:thread:1", "claude-opus-4-6"),
-            Some("claude")
-        );
+        for rig in ["helium", "titanium", "carbon", "argon", "hydrogen"] {
+            assert_eq!(default_harness_for_agent(rig), Some("agy"));
+        }
 
-        let dir =
-            std::env::temp_dir().join(format!("kiroku_desktop_avatars_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = temp_dir("avatars");
         std::fs::create_dir_all(dir.join("avatars")).unwrap();
         let db = dir.join("chronicle.db");
-        init_base_v3(&db);
 
         std::fs::write(
             dir.join("config.toml"),
@@ -9797,6 +7846,7 @@ harness = "agy"
         )
         .unwrap();
 
+        // Works cleanly even when the daemon is offline (graceful fallback to config + local avatars).
         let store = DesktopStore::new(db);
         let ids = store.agent_identities().unwrap();
         let neon = ids
@@ -9835,7 +7885,6 @@ harness = "agy"
         // Malformed config.toml surfaces config_error instead of silently hiding it
         let dir = temp_dir("malformed_cfg");
         let db = dir.join("chronicle.db");
-        init_base_v3(&db);
         std::fs::write(dir.join("config.toml"), "[defaults\nbroken = [1, 2").unwrap();
         let store = DesktopStore::new(db);
         let cfg = store.read_config_redacted().unwrap();
@@ -9877,580 +7926,10 @@ harness = "agy"
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `(kind, id, haystack)` for every seeded row: the soak test's independent oracle.
-    type Seeded = Vec<(&'static str, String, String)>;
-
-    const DEEP_PHRASE: &str = "the Obsidian Lantern protocol";
-
-    fn seed_search_store(db: &Path, rows_per_kind: usize) -> Seeded {
-        init_base_v3(db);
-        let mut conn = Connection::open(db).unwrap();
-        conn.execute_batch(
-            "DELETE FROM episodes; DELETE FROM facts;
-             CREATE VIRTUAL TABLE raw_index_fts USING fts5(
-                 id UNINDEXED, thread_title, content, local_date, role,
-                 tokenize='porter unicode61');",
-        )
-        .unwrap();
-        let tx = conn.transaction().unwrap();
-        let mut seeded: Seeded = Vec::new();
-
-        const WORDS: [&str; 16] = [
-            "Kiroku",
-            "sub-agent",
-            "chain-v2",
-            "v1.4.4",
-            "running",
-            "100%",
-            "foo_bar",
-            "fooXbar",
-            "/Users/test/config.toml",
-            "記録エンジン",
-            "École",
-            "AND",
-            "NOT",
-            "render()",
-            "\"quoted\"",
-            "it's",
-        ];
-        let filler = "Lorem ipsum dolor sit amet. ".repeat(80); // > 2,000 chars
-        for i in 0..rows_per_kind {
-            let w = |k: usize| WORDS[(i * (2 * k + 1) + i / 16 + k) % WORDS.len()];
-            let title = format!("Item {i} {} {}", w(0), w(1));
-            let mut body = format!("{} then {}\nand {} plus {}", w(2), w(3), w(4), w(5));
-            if i % 50 == 7 {
-                body = format!("{filler}{DEEP_PHRASE} {} {filler}", w(2));
-            }
-            let day = format!("2026-12-{:02}", i % 28 + 1);
-            let at = format!("{day}T{:02}:00:00Z", i % 24);
-            let agent = ["neon", "opus", "helium"][i % 3];
-
-            let id = format!("ep-{i}");
-            let archived = i64::from(i % 40 == 39);
-            tx.execute(
-                "INSERT INTO episodes VALUES (?1,?2,?3,?4,?5,?6,'engineering','high',NULL,0,?7,'[\"tagged\"]','[]','[\"Proj\"]')",
-                params![id, at, day, title, body, agent, archived],
-            )
-            .unwrap();
-            if archived == 0 {
-                let hay = format!(
-                    "{title} {body} [\"tagged\"] [] [\"Proj\"] engineering  {agent} {day} {id}"
-                );
-                seeded.push(("episode", id, hay));
-            }
-
-            let id = format!("ch-{i}");
-            tx.execute(
-                "INSERT INTO chapters VALUES (?1,?2,?3,?4,'week',?5,0,?4,'[\"arc\"]',?6)",
-                params![id, title, agent, day, body, at],
-            )
-            .unwrap();
-            let hay = format!("{title} {body} [\"arc\"] week {agent} {day} {day} {id}");
-            seeded.push(("chapter", id, hay));
-
-            let id = format!("fact-{i}");
-            let retired = (i % 5 == 0).then_some(at.as_str());
-            tx.execute(
-                "INSERT INTO facts VALUES (?1,?2,?3,?4,'group',?5,1.0,?6,?7,NULL,NULL,'noted',?6)",
-                params![id, w(0), "status", body, agent, at, retired],
-            )
-            .unwrap();
-            let hay = format!("{}.status {body} — noted group {agent} {day} {id}", w(0));
-            seeded.push(("fact", id, hay));
-
-            let section = format!("section_{i}");
-            tx.execute(
-                "INSERT INTO core_memory VALUES (?1,?2,?3,1,?4)",
-                params![agent, section, body, at],
-            )
-            .unwrap();
-            let id = format!("{agent}:{section}");
-            seeded.push(("core", id.clone(), format!("{section} {body} {id}")));
-
-            let id = format!("raw-{i}");
-            tx.execute(
-                "INSERT INTO raw_index VALUES (?1,'conv',?2,'user',?3,?4,?5,'ws/Repo',?6,'gemini-4-helium','direct',?7,?8)",
-                params![id, i as i64, day, at, title, agent, body, body.len() as i64],
-            )
-            .unwrap();
-            tx.execute(
-                "INSERT INTO raw_index_fts VALUES (?1,?2,?3,?4,'user')",
-                params![id, title, body, day],
-            )
-            .unwrap();
-            let hay = format!("{title} {body} ws/Repo {agent} gemini-4-helium");
-            seeded.push(("raw", id, hay));
-        }
-        tx.commit().unwrap();
-        seeded
-    }
-
-    fn expected_ids(seeded: &Seeded, kind: &str, needles: &[&str]) -> BTreeSet<String> {
-        seeded
-            .iter()
-            .filter(|(k, _, hay)| {
-                let hay = hay.to_lowercase();
-                *k == kind && needles.iter().all(|n| hay.contains(&n.to_lowercase()))
-            })
-            .map(|(_, id, _)| id.clone())
-            .collect()
-    }
-
-    const KINDS: [&str; 5] = ["episode", "chapter", "fact", "core", "raw"];
-
-    #[test]
-    fn test_spotlight_search_soak_phrases_partials_and_all_sources() {
-        let dir = temp_dir("soak");
-        let db = dir.join("chronicle.db");
-        // 140 rows per kind stays under the candidate cap, so hits must equal the oracle exactly.
-        let seeded = seed_search_store(&db, 140);
-        let store = DesktopStore::new(db.clone());
-
-        // (query as typed, substrings the oracle requires)
-        let queries: Vec<(&str, Vec<&str>)> = vec![
-            ("kiroku", vec!["kiroku"]),
-            ("KIROKU", vec!["kiroku"]),
-            ("kiro", vec!["kiro"]),
-            ("iroku", vec!["iroku"]),
-            ("sub-ag", vec!["sub-ag"]),
-            ("sub-agent", vec!["sub-agent"]),
-            ("SUB-AGENT", vec!["sub-agent"]),
-            ("-agent", vec!["-agent"]),
-            ("v1.4.4", vec!["v1.4.4"]),
-            ("v1.4", vec!["v1.4"]),
-            ("1.4.", vec!["1.4."]),
-            ("chain-v2", vec!["chain-v2"]),
-            ("chain-v", vec!["chain-v"]),
-            ("ain-v2", vec!["ain-v2"]),
-            ("running", vec!["running"]),
-            ("runn", vec!["runn"]),
-            ("runs", vec!["runs"]),
-            ("100%", vec!["100%"]),
-            ("%", vec!["%"]),
-            ("_", vec!["_"]),
-            ("foo_bar", vec!["foo_bar"]),
-            ("foo%bar", vec!["foo%bar"]),
-            ("fooxbar", vec!["fooxbar"]),
-            ("foo", vec!["foo"]),
-            ("AND", vec!["and"]),
-            ("OR", vec!["or"]),
-            ("NOT", vec!["not"]),
-            ("NOT kiroku", vec!["not", "kiroku"]),
-            ("kiroku AND", vec!["kiroku", "and"]),
-            ("NEAR(kiroku running)", vec!["near(kiroku", "running)"]),
-            ("()", vec!["()"]),
-            ("(", vec!["("]),
-            ("*", vec!["*"]),
-            ("kiro*", vec!["kiro*"]),
-            ("title:kiroku", vec!["title:kiroku"]),
-            ("^kiroku", vec!["^kiroku"]),
-            ("render()", vec!["render()"]),
-            ("\"", vec!["\""]),
-            ("\"foo\"", vec!["foo"]),
-            ("\"quoted\"", vec!["quoted"]),
-            ("\"kiroku", vec!["kiroku"]),
-            ("“sub-agent”", vec!["sub-agent"]),
-            ("it's", vec!["it's"]),
-            ("'; DROP TABLE episodes; --", vec!["';", "drop", "table"]),
-            ("/Users/test/config.toml", vec!["/users/test/config.toml"]),
-            ("test/config", vec!["test/config"]),
-            ("\\", vec!["\\"]),
-            ("記録", vec!["記録"]),
-            ("録エンジ", vec!["録エンジ"]),
-            ("école", vec!["école"]),
-            ("ÉCOLE", vec!["école"]),
-            ("éCoLe kiroku", vec!["école", "kiroku"]),
-            ("running kiroku", vec!["running", "kiroku"]),
-            ("  kiroku \n\t running  ", vec!["running", "kiroku"]),
-            ("plus kiroku item", vec!["plus", "kiroku", "item"]),
-            ("lantern obsidian", vec!["lantern", "obsidian"]),
-            ("obsidian lantern", vec!["obsidian", "lantern"]),
-            ("lantern proto", vec!["lantern", "proto"]),
-            ("helium", vec!["helium"]),
-            ("tagged proj", vec!["tagged", "proj"]),
-            ("retired", vec!["retired"]),
-            ("ws/repo", vec!["ws/repo"]),
-            ("zzz-no-such-thing", vec!["zzz-no-such-thing"]),
-            ("🦀", vec!["🦀"]),
-            ("İ", vec!["İ"]),
-            ("nul\0byte", vec!["nul\0byte"]),
-        ];
-        assert!(queries.len() >= 50);
-
-        let mut productive = 0;
-        let mut baseline: Vec<String> = Vec::new();
-        for (query, needles) in &queries {
-            let all = store.spotlight_search(query, None, 150).unwrap();
-            baseline.push(serde_json::to_string(&all.hits).unwrap());
-            assert_eq!(all.counts.len(), 5);
-            let mut total = 0;
-            for kind in KINDS {
-                let want = expected_ids(&seeded, kind, needles);
-                let got = store.spotlight_search(query, Some(kind), 150).unwrap();
-                assert_eq!(got.counts, all.counts, "counts ignore the kind filter");
-                assert_eq!(got.counts[kind], want.len(), "{query:?} {kind} count");
-                assert!(got.hits.iter().all(|h| h.kind == kind));
-                let ids: BTreeSet<String> = got.hits.iter().map(|h| h.id.clone()).collect();
-                assert_eq!(ids.len(), got.hits.len(), "{query:?} {kind} duplicates");
-                assert_eq!(ids, want, "{query:?} {kind} ids");
-                total += want.len();
-            }
-            assert_eq!(all.total, total);
-            assert_eq!(all.hits.len(), total.min(150));
-            assert!(
-                all.hits.windows(2).all(|w| {
-                    (w[0].score, &w[0].occurred_at) >= (w[1].score, &w[1].occurred_at)
-                })
-            );
-            productive += usize::from(total > 0);
-
-            // The feed uses the same predicate.
-            let feed: BTreeSet<String> = store
-                .list_episodes(Some(query), None, None, None, 250, 0)
-                .unwrap()
-                .into_iter()
-                .map(|e| e.id)
-                .collect();
-            assert_eq!(feed, expected_ids(&seeded, "episode", needles), "{query:?}");
-        }
-        assert!(productive >= 40, "only {productive} queries matched rows");
-
-        // Repeats are byte-identical, with or without the optional FTS table.
-        for round in 0..3 {
-            if round == 2 {
-                let conn = Connection::open(&db).unwrap();
-                conn.execute_batch("DROP TABLE raw_index_fts").unwrap();
-            }
-            for ((query, _), want) in queries.iter().zip(&baseline) {
-                let again = store.spotlight_search(query, None, 150).unwrap();
-                assert_eq!(&serde_json::to_string(&again.hits).unwrap(), want);
-            }
-        }
-
-        // Blank queries are empty, not "everything"; unknown kinds mean no filter.
-        for blank in ["", "   ", "\n\t"] {
-            let r = store.spotlight_search(blank, None, 60).unwrap();
-            assert_eq!((r.total, r.hits.len(), r.counts.len()), (0, 0, 5));
-        }
-        let any = store.spotlight_search("kiroku", Some("all"), 60).unwrap();
-        assert_eq!(any.hits.len(), 60);
-        assert_eq!(
-            store
-                .spotlight_search("kiroku", None, 0)
-                .unwrap()
-                .hits
-                .len(),
-            1
-        );
-
-        // A pasted wall of text neither panics nor trips SQLite's expression limits.
-        let wall: String = (0..5000).map(|i| format!("wörd{i} ")).collect();
-        assert_eq!(store.spotlight_search(&wall, None, 60).unwrap().total, 0);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_spotlight_ranking_and_deep_excerpts() {
-        let dir = temp_dir("rank");
-        let db = dir.join("chronicle.db");
-        seed_search_store(&db, 200);
-        let conn = Connection::open(&db).unwrap();
-        // Older than every other match, and its only full phrase is wrapped across lines.
-        conn.execute_batch(
-            "INSERT INTO raw_index VALUES ('raw-wrapped','c',0,'user','2026-01-01',
-                 '2026-01-01T00:00:00Z','Old','ws','neon','m','direct',
-                 'before plus' || char(10) || 'item zebra',1);
-             INSERT INTO raw_index_fts VALUES ('raw-wrapped','Old',
-                 'before plus' || char(10) || 'item zebra','2026-01-01','user');
-             INSERT INTO raw_index VALUES ('raw-title','c',1,'user','2026-01-01',
-                 '2026-01-01T00:00:00Z','Plus Item heading','ws','neon','m','direct','x',1);
-             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 160)
-             INSERT INTO raw_index SELECT 'pony-' || i,'p',i,'user','2026-01-02',
-                 '2026-01-02T00:00:00Z','P','ws','neon','m','direct','ponies ' || i,1 FROM n;
-             INSERT INTO raw_index VALUES ('raw-stem','p',0,'user','2026-01-02',
-                 '2026-01-02T00:00:00Z','P','ws','neon','m','direct','pony',1);
-             INSERT INTO raw_index_fts SELECT id,thread_title,content,local_date,role
-                 FROM raw_index WHERE conversation_id = 'p';",
-        )
-        .unwrap();
-        drop(conn);
-        let store = DesktopStore::new(db);
-
-        // More raw matches than the candidate cap: counts stay exact and the best old rows
-        // still surface instead of being cut off by recency.
-        let r = store
-            .spotlight_search("plus item", Some("raw"), 150)
-            .unwrap();
-        assert!(r.counts["raw"] > CANDIDATE_CAP);
-        assert_eq!(r.hits.len(), 150);
-        assert_eq!((r.hits[0].id.as_str(), r.hits[0].score), ("raw-title", 165));
-        assert_eq!(
-            (r.hits[1].id.as_str(), r.hits[1].score),
-            ("raw-wrapped", 70)
-        );
-
-        // Porter stems `pony` and `ponies` alike; only rows with the literal text count, once each.
-        let r = store.spotlight_search("ponies", Some("raw"), 150).unwrap();
-        assert_eq!((r.counts["raw"], r.hits.len()), (160, 150));
-        let ids: BTreeSet<&str> = r.hits.iter().map(|h| h.id.as_str()).collect();
-        assert_eq!(ids.len(), 150);
-        assert!(!ids.contains("raw-stem"));
-
-        // Active facts outrank otherwise equal retired ones and are labelled apart.
-        let r = store.spotlight_search("status", Some("fact"), 150).unwrap();
-        for h in &r.hits {
-            let retired = h.meta == "group · retired";
-            assert_eq!(h.score, if retired { 195 } else { 205 }, "{}", h.meta);
-        }
-
-        // A match 2,000+ chars deep is inside the excerpt, away from its edges.
-        for kind in KINDS {
-            let r = store
-                .spotlight_search("OBSIDIAN lantern", Some(kind), 150)
-                .unwrap();
-            assert!(!r.hits.is_empty(), "{kind}");
-            for h in &r.hits {
-                let at = h.excerpt.find("Obsidian Lantern").expect(kind);
-                assert!(
-                    (40..140).contains(&at),
-                    "{kind} not centered: {}",
-                    h.excerpt
-                );
-                assert!(h.excerpt.starts_with('…') && h.excerpt.ends_with('…'));
-                assert!(h.excerpt.chars().count() <= EXCERPT_CHARS + 2);
-            }
-        }
-
-        // Lowercasing `İ` or `ẞ` can change byte lengths; excerpts must stay aligned.
-        let text = format!("{}needle 記録 {}", "İẞ 🦀 ".repeat(300), "尾 ".repeat(300));
-        for q in ["needle", "記録", "needle 記録", "録 needle"] {
-            let sq = SearchQuery::parse(q).unwrap();
-            let ex = extract_match_excerpt(&text, &sq.phrases[0], &sq.tokens, 40);
-            assert!(ex.contains("needle 記録"), "{q}: {ex}");
-        }
-        let one = |t: &str, q: &str| {
-            let sq = SearchQuery::parse(q).unwrap();
-            extract_match_excerpt(t, &sq.phrases[0], &sq.tokens, 20)
-        };
-        assert_eq!(one("short\n\n  text", "text"), "short text");
-        assert_eq!(one("", "text"), "");
-        assert_eq!(
-            one(&"ab".repeat(50), &"ab".repeat(30)),
-            format!("{}…", "ab".repeat(10))
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_overview_vocab_chapter_detail_and_gemini_rigs() {
-        let dir = temp_dir("vocab");
-        let db = dir.join("chronicle.db");
-        init_base_v3(&db);
-        let conn = Connection::open(&db).unwrap();
-        conn.execute_batch(
-            r#"
-            INSERT INTO episodes VALUES ('e2','2026-12-20T10:00:00Z','2026-12-20','T','N','neon',
-                'creative','low',NULL,0,0,'[]','[]','["LaiN64", "kiroku", " "]');
-            INSERT INTO episodes VALUES ('e3','2026-12-20T10:00:00Z','2026-12-20','T','N','neon',
-                '','low',NULL,0,0,'[]','[]','not json');
-            INSERT INTO episodes VALUES ('e4','2026-12-20T10:00:00Z','2026-12-20','T','N','neon',
-                'hidden','low',NULL,0,1,'[]','[]','["Hidden"]');
-            INSERT INTO chapters VALUES ('ch-1','Era I','opus','2026-12-20','era','Full summary',
-                0,'2026-12-01','["arc","era"]','2026-12-21T00:00:00Z');
-            "#,
-        )
-        .unwrap();
-        drop(conn);
-        let store = DesktopStore::new(db);
-
-        let ov = store.overview().unwrap();
-        assert_eq!(ov.known_projects, ["LaiN64", "kiroku"]);
-        assert_eq!(ov.known_categories.len(), STOCK_CATEGORIES.len() + 1);
-        assert!(ov.known_categories.contains(&"creative".to_string()));
-        assert!(ov.known_categories.is_sorted());
-
-        let ch = store.chapter_detail("ch-1").unwrap();
-        assert_eq!((ch.title.as_str(), ch.level.as_str()), ("Era I", "era"));
-        assert_eq!(
-            (ch.start_date.as_str(), ch.end_date.as_str()),
-            ("2026-12-01", "2026-12-20")
-        );
-        assert_eq!(ch.summary, "Full summary");
-        assert_eq!(ch.tags, ["arc", "era"]);
-        assert!(store.chapter_detail("nope").is_err());
-
-        for rig in ["helium", "titanium", "carbon", "argon", "hydrogen"] {
-            assert_eq!(default_harness_for_agent(rig), Some("agy"));
-            assert_eq!(
-                infer_harness_from_raw("t3:x", &format!("G4-{rig}")),
-                Some("agy")
-            );
-        }
-        assert_eq!(infer_harness_from_raw("t3:x", "jargon-model"), None);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_raw_snippets_skip_boilerplate() {
-        let cases = [
-            (
-                "[T3 Code: the agent in T3 thread \"mcp:launch:ab\" sent this message, not the user.]\n\nAct as the implementation sub-agent for this task.\n\nYou are implementing X.",
-                "You are implementing X.",
-            ),
-            (
-                "Delegated task node:delegated-task:command%3Amcp (Audit (2dd44ac) [v2]) in child thread thread:x [completed]:\n## Verdict: GO",
-                "## Verdict: GO",
-            ),
-            (
-                "Delegated task node:n (T) in child thread thread:x [failed]:\nTimed out",
-                "Timed out",
-            ),
-            (
-                "<t3_code_instructions>\nlots <b>of</b> rules\n</t3_code_instructions>\n<USER_REQUEST>\nFix the bug\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>",
-                "Fix the bug",
-            ),
-            ("<user_request>truncated inp", "truncated inp"),
-            (
-                "<task-notification>\n<task-id>b0</task-id>\n<summary>Build done</summary>\n</task-notification>",
-                "Build done",
-            ),
-            // Nothing meaningful left: keep the original rather than an empty preview.
-            (
-                "Act as the research sub-agent for this task.",
-                "Act as the research sub-agent for this task.",
-            ),
-            // Ordinary text is untouched.
-            (
-                "Act as design gremlin? Say less~",
-                "Act as design gremlin? Say less~",
-            ),
-            ("<div>記録</div>", "<div>記録</div>"),
-            ("a < b", "a < b"),
-            ("<", "<"),
-            ("", ""),
-        ];
-        for (raw, want) in cases {
-            assert_eq!(strip_raw_boilerplate(raw), want);
-        }
-
-        let dir = temp_dir("snippets");
-        let db = dir.join("chronicle.db");
-        init_base_v3(&db);
-        let conn = Connection::open(&db).unwrap();
-        conn.execute(
-            "INSERT INTO raw_index VALUES ('r','c',0,'user','2026-12-22','2026-12-22T00:00:00Z',
-                'Act as…','ws','opus','m','direct',?1,1)",
-            params![cases[0].0],
-        )
-        .unwrap();
-        drop(conn);
-        let store = DesktopStore::new(db);
-        for q in [None, Some("implementing act"), Some("sub-ag")] {
-            let rows = store.list_raw_turns(q, 10, 0).unwrap();
-            assert_eq!(rows.len(), 1, "{q:?}");
-            assert_eq!(rows[0].snippet, "You are implementing X.");
-        }
-        assert!(
-            store
-                .list_raw_turns(Some("sub%ag"), 10, 0)
-                .unwrap()
-                .is_empty()
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_spotlight_dedup_tier_boost_and_unknown_workspace() {
-        let dir = temp_dir("dedup_tier");
-        let db = dir.join("chronicle.db");
-        init_base_v3(&db);
-        let conn = Connection::open(&db).unwrap();
-        conn.execute_batch(
-            r#"
-            DELETE FROM episodes;
-            DELETE FROM facts;
-            INSERT INTO episodes VALUES (
-                'ep-signal', '2026-12-20T10:00:00Z', '2026-12-20', 'Signal Architecture',
-                'Contains uniquemarker inside curated narrative.', 'neon', 'engineering',
-                'high', NULL, 0, 0, '[]', '[]', '[]'
-            );
-            INSERT INTO chapters VALUES (
-                'ch-signal', 'Signal Era', 'neon', '2026-12-20', 'week',
-                'Contains uniquemarker inside chapter summary.', 0, '2026-12-15',
-                '[]', '2026-12-20T12:00:00Z'
-            );
-            -- Two Hermes compaction twins with identical (conversation_id, occurred_at, role, content)
-            INSERT INTO raw_index VALUES (
-                'hermes:leona:conv1:12937', 'hermes:leona:conv1', 12937, 'assistant',
-                '2026-12-22', '2026-12-22T05:10:16Z', 'Warm casual greeting', 'unknown',
-                'leona', 'hermes', 'direct', 'Contains uniquemarker in raw chat turn.', 40
-            );
-            INSERT INTO raw_index VALUES (
-                'hermes:leona:conv1:13086', 'hermes:leona:conv1', 13086, 'assistant',
-                '2026-12-22', '2026-12-22T05:10:16Z', 'Warm casual greeting', 'UNKNOWN',
-                'leona', 'hermes', 'direct', 'Contains uniquemarker in raw chat turn.', 40
-            );
-            INSERT INTO raw_index VALUES (
-                'raw-real-ws', 'conv2', 1, 'user',
-                '2026-12-22', '2026-12-22T05:11:00Z', 'Real Thread', 'LainProject',
-                'neon', 'gemini-4-neon', 'direct', 'Contains uniquemarker in real workspace.', 42
-            );
-            "#,
-        )
-        .unwrap();
-        drop(conn);
-
-        let store = DesktopStore::new(db);
-
-        // Spotlight deduplicates the twin raw rows in both counts and hits, suppresses "unknown"
-        // workspace, and ranks curated episode + chapter ahead of newer body-matching raw turns.
-        let r = store.spotlight_search("uniquemarker", None, 60).unwrap();
-        assert_eq!(r.counts["episode"], 1);
-        assert_eq!(r.counts["chapter"], 1);
-        assert_eq!(r.counts["raw"], 2);
-        assert_eq!(r.total, 4);
-        assert_eq!(r.hits.len(), 4);
-        assert_eq!(r.hits[0].kind, "episode");
-        assert_eq!(r.hits[1].kind, "chapter");
-        assert_eq!(r.hits[2].kind, "raw");
-        assert_eq!(r.hits[3].kind, "raw");
-
-        let leona_hit = r
-            .hits
-            .iter()
-            .find(|h| h.author_agent == "leona")
-            .expect("deduped leona raw hit");
-        assert_eq!(leona_hit.id, "hermes:leona:conv1:13086");
-        assert_eq!(leona_hit.meta, "");
-
-        let real_hit = r
-            .hits
-            .iter()
-            .find(|h| h.id == "raw-real-ws")
-            .expect("real workspace hit");
-        assert_eq!(real_hit.meta, "LainProject");
-
-        // Raw transcript feed also deduplicates twins and strips "unknown" workspace.
-        let raw_rows = store.list_raw_turns(None, 20, 0).unwrap();
-        assert_eq!(raw_rows.len(), 2);
-        let leona_row = raw_rows
-            .iter()
-            .find(|rt| rt.author_agent == "leona")
-            .expect("leona raw row");
-        assert_eq!(leona_row.id, "hermes:leona:conv1:13086");
-        assert_eq!(leona_row.workspace, "");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     #[test]
     fn test_embedder_catalog_disk_detection_and_allowlist() {
         let dir = temp_dir("embedder_cat");
         let db = dir.join("chronicle.db");
-        init_base_v3(&db);
         let mdir = dir.join("models").join("bge-base-en-v1.5-onnx-int8");
         std::fs::create_dir_all(&mdir).unwrap();
         std::fs::write(mdir.join("model_int8.onnx"), vec![0u8; 4096]).unwrap();
@@ -10487,7 +7966,6 @@ harness = "agy"
     fn test_config_redacted_reads_full_file_config_and_redacts_secrets() {
         let dir = temp_dir("full_cfg");
         let db = dir.join("chronicle.db");
-        init_base_v3(&db);
         std::fs::write(
             dir.join("config.toml"),
             r#"
@@ -10644,7 +8122,6 @@ allowed_origins = ["http://localhost:3000"]
     fn test_save_config_patch_preserves_comments_enforces_concurrency_and_allowlist() {
         let dir = temp_dir("save_cfg");
         let db = dir.join("chronicle.db");
-        init_base_v3(&db);
         let cfg_path = dir.join("config.toml");
         std::fs::write(
             &cfg_path,
@@ -10872,7 +8349,7 @@ old-alias = "neon"
         let pdir = dir.join("extracted").join("backfill_prompts");
         std::fs::create_dir_all(&pdir).unwrap();
         std::fs::write(pdir.join("neon_backfill.md"), "# Backfill brief for neon").unwrap();
-        init_base_v3(&db);
+        std::fs::write(&db, b"placeholder").unwrap();
         std::fs::write(dir.join("config.toml"), "[defaults]\nagent_id = \"neon\"\n").unwrap();
 
         let st2 = store.setup_status().unwrap();
@@ -10914,108 +8391,6 @@ old-alias = "neon"
                 })
                 .is_err()
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Read-only probe of a real chronicle:
-    /// `KIROKU_SOAK_DB=…/chronicle.db cargo test -- --ignored --nocapture live_store`
-    #[test]
-    #[ignore = "needs KIROKU_SOAK_DB"]
-    fn test_spotlight_live_store_smoke() {
-        let db = PathBuf::from(std::env::var("KIROKU_SOAK_DB").expect("KIROKU_SOAK_DB"));
-        let store = DesktopStore::new(db);
-        for q in [
-            "kiroku",
-            "kiro",
-            "sub-ag",
-            "v1.4.4",
-            "chain-v2",
-            "\"sub-agent\"",
-            "100%",
-            "foo_bar",
-            "AND",
-            "()",
-            "/Users/",
-            "記録",
-            "opus audit",
-            "running",
-            "a",
-            "conditional go",
-            "é",
-        ] {
-            let started = std::time::Instant::now();
-            let r = store.spotlight_search(q, None, 60).unwrap();
-            let ms = started.elapsed().as_millis();
-            println!("{q:>14} {ms:>5} ms total={:<6} {:?}", r.total, r.counts);
-            assert_eq!(r.hits.len(), r.total.min(60));
-            for kind in KINDS {
-                let k = store.spotlight_search(q, Some(kind), 150).unwrap();
-                assert!(k.hits.len() >= k.counts[kind].min(150));
-                let sq = SearchQuery::parse(q).unwrap();
-                for h in &k.hits {
-                    let shown = fold_text(&format!("{} {}", h.title, h.excerpt));
-                    assert!(sq.any_token_in(&shown), "{q} {kind} {}", h.id);
-                }
-            }
-        }
-        println!(
-            "projects={:?}",
-            store.overview().unwrap().known_projects.len()
-        );
-        for t in store
-            .list_raw_turns(
-                Some("sent this message, not the user Act as sub-agent"),
-                12,
-                0,
-            )
-            .unwrap()
-        {
-            println!("- {}", truncate_chars(&t.snippet, 110));
-        }
-    }
-
-    #[test]
-    fn test_chapters_pagination_and_daemon_action_guards() {
-        let dir = std::env::temp_dir().join(format!("kiroku-v15-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = dir.join("chronicle.db");
-        let conn = Connection::open(&db).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE chapters (
-                id TEXT PRIMARY KEY,
-                title TEXT NOT NULL,
-                summary TEXT NOT NULL,
-                author_agent TEXT NOT NULL,
-                level TEXT NOT NULL,
-                start_date TEXT NOT NULL,
-                end_date TEXT NOT NULL,
-                tags_json TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            );
-            INSERT INTO chapters VALUES
-                ('ch-1', 'Era I', 'First arc', 'neon', 'era', '2026-11-27', '2026-12-03', '[\"silicon\"]', '2026-12-03T12:00:00Z'),
-                ('ch-2', 'Daily Ops', 'Second arc', 'opus', 'daily', '2026-12-20', '2026-12-20', '[\"audit\"]', '2026-12-20T12:00:00Z'),
-                ('ch-3', 'Latest Era', 'Third arc', 'neon', 'era', '2026-12-21', '2026-12-22', '[\"desktop\"]', '2026-12-22T12:00:00Z');",
-        )
-        .unwrap();
-        drop(conn);
-
-        let store = DesktopStore::new(db);
-        let page1 = store.list_chapters(None, 2, 0).unwrap();
-        assert_eq!(page1.len(), 2);
-        assert_eq!(page1[0].id, "ch-3");
-        assert_eq!(page1[1].id, "ch-2");
-
-        let page2 = store.list_chapters(None, 2, 2).unwrap();
-        assert_eq!(page2.len(), 1);
-        assert_eq!(page2[0].id, "ch-1");
-
-        let neon_only = store.list_chapters(Some("neon"), 10, 0).unwrap();
-        assert_eq!(neon_only.len(), 2);
-        assert!(neon_only.iter().all(|c| c.author_agent == "neon"));
-
         assert!(store.daemon_control("rm -rf").is_err());
         assert!(store.run_sleep_now(Some("../bad"), true).is_err());
 
@@ -11119,88 +8494,6 @@ old-alias = "neon"
                 .and_then(|v| v.as_str()),
             Some("neon")
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_index_progress_counts_exact_and_ignores_orphans() {
-        let dir = std::env::temp_dir().join(format!("kiroku-idx-prog-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = dir.join("chronicle.db");
-        init_base_v3(&db);
-
-        let conn = rusqlite::Connection::open(&db).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS embeddings (
-                item_type TEXT NOT NULL,
-                item_id TEXT NOT NULL,
-                chunk_ix INTEGER NOT NULL DEFAULT 0,
-                model TEXT NOT NULL,
-                dims INTEGER NOT NULL,
-                vector BLOB NOT NULL,
-                updated_at TEXT NOT NULL,
-                PRIMARY KEY (item_type, item_id, chunk_ix)
-            );
-             INSERT INTO episodes(id, occurred_at, local_date, title, narrative, author_agent, category, significance) VALUES
-               ('ep-2', '2026-12-22T02:00:00Z', '2026-12-22', 'B', 'body b', 'neon', 'engineering', 'normal');
-             INSERT INTO raw_index(id, conversation_id, step_index, role, local_date, occurred_at, thread_title, workspace, author_agent, model_name, thread_kind, content, char_count) VALUES
-               ('r-1', 'c1', 0, 'user', '2026-12-22', '2026-12-22T01:00:00Z', 'T', 'Kiroku', 'neon', 'gemini-4-neon', 'agy', 'hello', 5),
-               ('r-2', 'c1', 1, 'assistant', '2026-12-22', '2026-12-22T02:00:00Z', 'T', 'Kiroku', 'neon', 'gemini-4-neon', 'agy', 'world', 5);
-             INSERT INTO embeddings(item_type, item_id, chunk_ix, model, dims, vector, updated_at) VALUES
-               ('episodes', 'ep-v3-1', 0, 'BAAI/bge-base-en-v1.5', 768, X'00', '2026-12-22T01:00:00Z'),
-               ('episodes', 'ep-v3-1', 1, 'BAAI/bge-base-en-v1.5', 768, X'00', '2026-12-22T01:00:00Z'),
-               ('raw_index', 'r-1', 0, 'BAAI/bge-base-en-v1.5', 768, X'00', '2026-12-22T01:00:00Z'),
-               ('raw_index', 'r-orphan', 0, 'BAAI/bge-base-en-v1.5', 768, X'00', '2026-12-22T01:00:00Z'),
-               ('episodes', 'ep-2', 0, 'BAAI/bge-small-en-v1.5', 384, X'00', '2026-12-22T01:00:00Z');",
-        )
-        .unwrap();
-        drop(conn);
-
-        // Total live rows: 2 episodes (ep-v3-1, ep-2) + 1 fact (fact-v3-1) + 2 raw_index (r-1, r-2) = 5.
-        // Embedded under BAAI/bge-base-en-v1.5 (chunk_ix = 0, ignoring r-orphan & chunk_ix=1 & bge-small): 2.
-        let store = DesktopStore::new(db);
-        let prog = store.get_index_progress().unwrap();
-        assert!(prog.embeddings_enabled);
-        assert!(prog.active);
-        assert!(!prog.embed_lock_active);
-        assert_eq!(prog.total_items, 5);
-        assert_eq!(prog.embedded_items, 2);
-        assert_eq!(prog.missing_items, 3);
-        assert!((prog.percent - 40.0).abs() < 0.01);
-
-        // Disabled backend hides backlog meter when no lock is held
-        std::fs::write(dir.join("config.toml"), "[embedder]\nbackend = \"none\"\n").unwrap();
-        let disabled = store.get_index_progress().unwrap();
-        assert!(!disabled.embeddings_enabled);
-        assert!(!disabled.active);
-        assert_eq!(disabled.missing_items, 0);
-
-        // Non-blocking lock probe detects an actively held `.embed_missing.lock` on Unix
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            let lp = dir.join(".embed_missing.lock");
-            let f = std::fs::OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .truncate(false)
-                .open(&lp)
-                .unwrap();
-            let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            assert_eq!(rc, 0);
-            let locked = store.get_index_progress().unwrap();
-            assert!(locked.embed_lock_active);
-            assert!(locked.active);
-            unsafe {
-                let _ = libc::flock(f.as_raw_fd(), libc::LOCK_UN);
-            }
-            drop(f);
-            let unlocked = store.get_index_progress().unwrap();
-            assert!(!unlocked.embed_lock_active);
-        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -11444,81 +8737,354 @@ old-alias = "neon"
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn raw_index_zstd_and_contentless_fts_roundtrip() {
-        let dir = temp_dir("zstd-raw");
+    fn test_daemon_rpc_unix_socket_end_to_end_and_error_handling() {
+        use std::io::{BufRead, BufReader, Write as _};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        // Keep path short so Unix sun_path fits well inside macOS's 104-byte limit.
+        let dir = std::env::temp_dir().join(format!(
+            "krpc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("avatars")).unwrap();
         let db_path = dir.join("chronicle.db");
-        init_base_v3(&db_path);
-        let conn = Connection::open(&db_path).unwrap();
-        conn.execute_batch(
-            "DROP TABLE IF EXISTS raw_index_fts;
-            CREATE VIRTUAL TABLE raw_index_fts USING fts5(
-                thread_title, content, local_date, role,
-                content='', contentless_delete=1, tokenize='porter unicode61'
-            );",
-        )
-        .unwrap();
+        let sock_path = dir.join("kiroku.sock");
 
-        let long_text = format!(
-            "zstd raw storage needle alpha {} tail",
-            "compressed payload segment ".repeat(24)
+        // 1. Offline daemon returns a clear error for RPC reads while setup/identities degrade gracefully.
+        let store = DesktopStore::new(db_path.clone());
+        let offline_err = store.overview().unwrap_err().to_string();
+        assert!(
+            offline_err.contains("offline"),
+            "unexpected offline error: {offline_err}"
         );
-        let zstd_blob = zstd::stream::encode_all(long_text.as_bytes(), 3).unwrap();
-        assert_eq!(&zstd_blob[0..4], &RAW_CONTENT_ZSTD_MAGIC);
+        let offline_setup = store.setup_status().unwrap();
+        assert!(!offline_setup.db_exists);
+        assert_eq!(offline_setup.episodes, 0);
+        assert_eq!(offline_setup.raw_turns, 0);
+        assert!(store.agent_identities().unwrap().is_empty());
 
-        // Insert a Zstd-compressed raw_index row + its contentless FTS5 shadow entry
-        conn.execute(
-            "INSERT INTO raw_index VALUES (?1,'conv-z',0,'assistant','2026-12-24','2026-12-24T12:00:00Z',
-             'Zstd Storage Thread','Kiroku','neon','gemini-4-neon','direct',?2,?3)",
-            params!["raw-zstd-1", zstd_blob, long_text.chars().count() as i64],
+        // Seed config override + local avatar PNG to test merge precedence with daemon roster.
+        std::fs::write(
+            dir.join("config.toml"),
+            r#"
+[[sleep.agents]]
+agent_id = "alpha"
+harness = "claude"
+"#,
         )
         .unwrap();
-        let rowid1: i64 = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO raw_index_fts(rowid, thread_title, content, local_date, role)
-             VALUES (?1, 'Zstd Storage Thread', ?2, '2026-12-24', 'assistant')",
-            params![rowid1, long_text],
-        )
-        .unwrap();
-
-        // Insert a duplicate plaintext row with same (conv, occurred_at, role, decoded content)
-        // to prove dedup collapses mixed Zstd + TEXT twins cleanly.
-        conn.execute(
-            "INSERT INTO raw_index VALUES (?1,'conv-z',0,'assistant','2026-12-24','2026-12-24T12:00:00Z',
-             'Zstd Storage Thread','Kiroku','neon','gemini-4-neon','direct',?2,?3)",
-            params!["raw-plain-dup", long_text, long_text.chars().count() as i64],
+        std::fs::write(
+            dir.join("avatars/alpha.png"),
+            [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02],
         )
         .unwrap();
 
-        // Also insert a plain short row
-        conn.execute(
-            "INSERT INTO raw_index VALUES ('raw-short','conv-s',0,'user','2026-12-24','2026-12-24T11:00:00Z',
-             'Plain Thread','Kiroku','neon','gemini-4-neon','direct','short plain text',16)",
-            [],
-        )
-        .unwrap();
-        drop(conn);
+        // 2. Spin up a real Unix-domain mock daemon verified via getpeereid / SO_PEERCRED.
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let db_display = db_path.display().to_string();
 
-        let store = DesktopStore::new(db_path);
-        assert_eq!(store.raw_turn_content("raw-zstd-1").unwrap(), long_text);
-        let listed = store.list_raw_turns(Some("needle alpha"), 10, 0).unwrap();
-        assert_eq!(listed.len(), 1);
-        assert!(listed[0].snippet.contains("zstd raw storage needle alpha"));
+        let server = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        let mut writer = stream.try_clone().unwrap();
+                        let mut reader = BufReader::new(stream);
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        let env: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let req = env.get("request").unwrap();
+                        let id = req.get("id").cloned().unwrap_or(serde_json::json!(1));
+                        let method = req["method"].as_str().unwrap_or("");
+                        let params = req.get("params").cloned().unwrap_or(serde_json::json!({}));
 
-        let hits = store
-            .spotlight_search("needle alpha", Some("raw"), 10)
+                        let rpc_resp = match method {
+                            "daemon/version" => serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "version": "1.5.0", "pid": 42424 }
+                            }),
+                            "chronicle/overview" => serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "db_path": db_display,
+                                    "db_size_bytes": 1048576,
+                                    "db_size_mb": 1.0,
+                                    "episodes": 12,
+                                    "chapters": 3,
+                                    "facts_active": 7,
+                                    "facts_total": 9,
+                                    "raw_turns": 150,
+                                    "causal_links": 18,
+                                    "core_sections": 4,
+                                    "chain_scopes": 2,
+                                    "latest_chain_head": "abcdef0123",
+                                    "latest_chain_algo": "hmac-sha256",
+                                    "latest_occurred_at": "2026-12-25T01:00:00Z",
+                                    "earliest_date": "2026-12-01",
+                                    "latest_date": "2026-12-25",
+                                    "lineages": [{
+                                        "agent_id": "alpha",
+                                        "display_name": "Alpha",
+                                        "episodes": 12,
+                                        "chapters": 3,
+                                        "pct": 100.0
+                                    }],
+                                    "daily_activity": [],
+                                    "rss_mb": 0.0,
+                                    "has_rigor_schema": true,
+                                    "rigor_tagged_count": 5,
+                                    "rigor_open_cues": 1,
+                                    "known_categories": ["engineering"],
+                                    "known_projects": ["kiroku"]
+                                }
+                            }),
+                            "chronicle/list_episodes" => {
+                                assert_eq!(params["author"], "alpha");
+                                assert_eq!(params["category"], "engineering");
+                                assert_eq!(params["epistemic_status"], "confirmed");
+                                assert_eq!(params["query"], "rpc");
+                                assert_eq!(params["limit"], 25);
+                                assert_eq!(params["offset"], 5);
+                                serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": [{
+                                        "id": "ep-1",
+                                        "occurred_at": "2026-12-25T01:00:00Z",
+                                        "local_date": "2026-12-25",
+                                        "title": "Zero-SQLite RPC",
+                                        "narrative": "Routed every read over daemon IPC.",
+                                        "snippet": "Routed every read over daemon IPC.",
+                                        "author_agent": "alpha",
+                                        "category": "engineering",
+                                        "significance": "high",
+                                        "mood": null,
+                                        "pinned": true,
+                                        "tags": ["ipc"],
+                                        "people": [],
+                                        "projects": ["kiroku"],
+                                        "link_count": 2,
+                                        "epistemic_status": "confirmed",
+                                        "investigation_status": "active",
+                                        "evidence_basis": "observed_directly",
+                                        "evidence_ref": "test:rpc",
+                                        "rival_refutation": null,
+                                        "reconsider_if": null
+                                    }]
+                                })
+                            }
+                            "chronicle/search" => {
+                                assert_eq!(params["query"], "ipc");
+                                assert_eq!(params["kind"], "episode");
+                                assert_eq!(params["limit"], 10);
+                                serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "query": "ipc",
+                                        "total": 1,
+                                        "counts": { "episode": 1, "chapter": 0, "fact": 0, "core": 0, "raw": 0 },
+                                        "hits": [{
+                                            "kind": "episode",
+                                            "id": "ep-1",
+                                            "title": "Zero-SQLite RPC",
+                                            "excerpt": "Routed every read over daemon IPC.",
+                                            "author_agent": "alpha",
+                                            "date": "2026-12-25",
+                                            "occurred_at": "2026-12-25T01:00:00Z",
+                                            "meta": "engineering",
+                                            "score": 160
+                                        }]
+                                    }
+                                })
+                            }
+                            "chronicle/raw_turn_content" => {
+                                assert_eq!(params["id"], "raw-99");
+                                serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "content": "full decompressed transcript turn" }
+                                })
+                            }
+                            "chronicle/ops_db_snapshot" => serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "integrity_heads": [{
+                                        "scope": "alpha",
+                                        "head_seq": 42,
+                                        "head_hash": "deadbeef01",
+                                        "algo": "hmac-sha256",
+                                        "updated_at": "2026-12-25T01:00:00Z",
+                                        "pending_sessions": 3,
+                                        "unconsolidated_episodes": 2
+                                    }],
+                                    "backlog": [{
+                                        "agent_id": "alpha",
+                                        "pending_sessions": 3,
+                                        "unconsolidated_episodes": 2
+                                    }],
+                                    "schema_version": 5,
+                                    "db_size_bytes": 1048576,
+                                    "pending_sessions_hint": 3,
+                                    "unconsolidated_episodes_hint": 2,
+                                    "activity_30d": [{
+                                        "date": "2026-12-25",
+                                        "total": 4,
+                                        "by_lineage": { "alpha": 4 }
+                                    }]
+                                }
+                            }),
+                            "chronicle/agent_roster_db" => serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "agent_ids": ["alpha", "beta"],
+                                    "inferred_harnesses": {
+                                        "alpha": "codex",
+                                        "beta": "hermes"
+                                    },
+                                    "inferred_profiles": {
+                                        "beta": "scout"
+                                    }
+                                }
+                            }),
+                            "chronicle/setup_db_probe" => serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "db_exists": true,
+                                    "episodes": 12,
+                                    "raw_turns": 150
+                                }
+                            }),
+                            "chronicle/unimplemented_method" => serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32601, "message": "unknown method" }
+                            }),
+                            "chronicle/boom" => serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32000, "message": "simulated backend failure" }
+                            }),
+                            other => serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32601, "message": format!("unexpected method: {other}") }
+                            }),
+                        };
+                        let wrapped = serde_json::json!({ "response": rpc_resp });
+                        let _ = writeln!(writer, "{wrapped}");
+                        let _ = writer.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Exercise DesktopStore methods over the verified Unix socket!
+        let ov = store.overview().unwrap();
+        assert_eq!(ov.episodes, 12);
+        assert_eq!(ov.latest_chain_head, "abcdef0123");
+        assert!(ov.has_rigor_schema);
+        assert_eq!(ov.known_projects, vec!["kiroku"]);
+
+        let eps = store
+            .list_episodes(
+                Some("rpc"),
+                Some("alpha"),
+                Some("engineering"),
+                Some("confirmed"),
+                25,
+                5,
+            )
             .unwrap();
-        assert_eq!(hits.total, 1);
-        assert_eq!(hits.hits[0].kind, "raw");
-        assert!(hits.hits[0].excerpt.contains("needle alpha"));
+        assert_eq!(eps.len(), 1);
+        assert_eq!(eps[0].id, "ep-1");
+        assert!(eps[0].pinned);
 
-        // Exercise contentless FTS5 rowid join directly
-        let ro = store.conn().unwrap();
-        assert!(is_contentless_fts(&ro, "raw_index_fts"));
-        let sq = SearchQuery::parse("needle alpha").unwrap();
-        let fts_ids = RAW_SOURCE.fts_rowids(&ro, &sq);
-        assert_eq!(fts_ids, vec![rowid1]);
+        let search = store.spotlight_search("ipc", Some("episode"), 10).unwrap();
+        assert_eq!(search.total, 1);
+        assert_eq!(search.hits[0].id, "ep-1");
 
+        assert_eq!(
+            store.raw_turn_content("raw-99").unwrap(),
+            "full decompressed transcript turn"
+        );
+
+        let ops = store.ops_snapshot().unwrap();
+        assert_eq!(ops.schema_version, 5);
+        assert!(ops.daemon_socket_present);
+        assert_eq!(ops.daemon_pid.as_deref(), Some("42424"));
+        assert_eq!(ops.pending_sessions_hint, 3);
+        assert_eq!(ops.unconsolidated_episodes_hint, 2);
+        assert_eq!(ops.integrity_heads.len(), 1);
+        assert_eq!(ops.integrity_heads[0].pending_sessions, 3);
+        assert_eq!(ops.activity_30d.len(), 1);
+        for h in &ops.harnesses {
+            assert!(
+                !h.sample_snippet.contains("--agent-id neon")
+                    && !h.sample_snippet.contains("--agent-id astra"),
+                "personal crew name leaked in harness snippet: {}",
+                h.sample_snippet
+            );
+        }
+
+        let ids = store.agent_identities().unwrap();
+        let alpha = ids.iter().find(|a| a.agent_id == "alpha").unwrap();
+        // Explicit config.toml harness ("claude") wins over daemon-inferred ("codex").
+        assert_eq!(alpha.harness.as_deref(), Some("claude"));
+        assert_eq!(alpha.avatar_source.as_deref(), Some("kiroku_avatars"));
+        let beta = ids.iter().find(|a| a.agent_id == "beta").unwrap();
+        assert_eq!(beta.harness.as_deref(), Some("hermes"));
+        assert_eq!(beta.profile.as_deref(), Some("scout"));
+
+        let st = store.setup_status().unwrap();
+        assert!(st.db_exists);
+        assert_eq!(st.episodes, 12);
+        assert_eq!(st.raw_turns, 150);
+
+        // Error propagation: -32601 old-daemon hint + -32000 server error.
+        let err_old = store
+            .daemon_rpc("chronicle/unimplemented_method", serde_json::json!({}))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_old.contains("upgrade/restart daemon to v1.5+"),
+            "missing v1.5+ hint: {err_old}"
+        );
+        let err_srv = store
+            .daemon_rpc("chronicle/boom", serde_json::json!({}))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_srv.contains("-32000") && err_srv.contains("simulated backend failure"),
+            "unexpected server error: {err_srv}"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = server.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -11629,6 +9195,58 @@ old-alias = "neon"
                 })
                 .is_err()
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_select_existing_db_candidate_precedence() {
+        let root = temp_dir("db_precedence");
+        let stale_xdg = root.join("xdg");
+        let real_portable = root.join("portable");
+        std::fs::create_dir_all(&stale_xdg).unwrap();
+        std::fs::create_dir_all(&real_portable).unwrap();
+
+        let stale_legacy = stale_xdg.join("kiroku.db");
+        let real_chronicle = real_portable.join("chronicle.db");
+        std::fs::write(&stale_legacy, b"stale").unwrap();
+        std::fs::write(&real_chronicle, b"real").unwrap();
+
+        // Canonical `chronicle.db` beats unconfigured legacy `kiroku.db` even when listed later
+        let picked = select_existing_db_candidate(&[stale_legacy.clone(), real_chronicle.clone()])
+            .expect("should select candidate");
+        assert_eq!(picked, real_chronicle);
+
+        // Configured directory (`config.toml`) beats unconfigured canonical DB
+        std::fs::write(stale_xdg.join("config.toml"), b"[defaults]\n").unwrap();
+        let stale_chronicle = stale_xdg.join("chronicle.db");
+        std::fs::write(&stale_chronicle, b"configured").unwrap();
+        let picked2 =
+            select_existing_db_candidate(&[real_chronicle.clone(), stale_chronicle.clone()])
+                .expect("should prefer configured dir");
+        assert_eq!(picked2, stale_chronicle);
+
+        // Empty list returns None (falls back to canonical default_target for fresh install)
+        assert!(select_existing_db_candidate(&[root.join("missing.db")]).is_none());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let lock_file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(real_portable.join(".daemon.lock"))
+                .unwrap();
+            assert!(!daemon_lock_is_held(&real_portable));
+            let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            assert_eq!(rc, 0);
+            assert!(daemon_lock_is_held(&real_portable));
+            unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN) };
+            drop(lock_file);
+            assert!(!daemon_lock_is_held(&real_portable));
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }
