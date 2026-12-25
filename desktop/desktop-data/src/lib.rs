@@ -7212,11 +7212,16 @@ fn find_out_of_sync_standalone_cli(sidecar: &Path, sidecar_ver: Option<&str>) ->
 }
 
 fn sync_standalone_cli_with_sidecar(sidecar: &Path) -> (Vec<String>, bool) {
-    let mut notes = Vec::new();
-    let mut had_warn = false;
+    #[cfg(not(unix))]
+    {
+        let _ = sidecar;
+        (Vec::new(), false)
+    }
 
     #[cfg(unix)]
     {
+        let mut notes = Vec::new();
+        let mut had_warn = false;
         use std::os::unix::fs::PermissionsExt;
         let is_exec = std::fs::metadata(sidecar)
             .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
@@ -7272,14 +7277,9 @@ fn sync_standalone_cli_with_sidecar(sidecar: &Path) -> (Vec<String>, bool) {
                 }
             }
         }
-    }
 
-    #[cfg(not(unix))]
-    {
-        let _ = sidecar;
+        (notes, had_warn)
     }
-
-    (notes, had_warn)
 }
 
 fn locate_kiroku_binary(data_dir: &Path) -> Option<PathBuf> {
