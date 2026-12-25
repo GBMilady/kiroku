@@ -316,10 +316,26 @@
 
           <div class="pane pane-right">
             <div class="pane-head">
-              <span class="pane-title">BI-TEMPORAL FACT LEDGER</span>
-              <div class="toggle-inline">
-                <span>SHOW RETIRED</span>
-                <span id="toggle-retired-facts" class="toggle-mount"></span>
+              <div class="fact-head-left">
+                <span class="pane-title">BI-TEMPORAL FACT LEDGER</span>
+                <span class="mono-dim fact-ledger-meta" id="fact-ledger-meta"></span>
+              </div>
+              <div class="reader-actions">
+                <button class="mini-btn" id="btn-fact-expand-all" type="button" title="Toggle expand all / top 5 entities">EXPAND ALL</button>
+                <button class="mini-btn" id="btn-fact-retired" type="button" title="Include retired facts with no active replacement">+ RETIRED</button>
+              </div>
+            </div>
+            <div class="fact-toolbar">
+              <div class="fact-search-wrap">
+                <span class="search-icon">⌕</span>
+                <input id="fact-filter-input" type="text" placeholder="Filter subject, predicate, value…" aria-label="Filter facts" autocomplete="off" spellcheck="false" />
+                <button class="fact-search-clear hidden" id="btn-fact-filter-clear" type="button" aria-label="Clear fact filter">×</button>
+              </div>
+              <div class="fact-scope-seg" id="fact-scope-seg" role="group" aria-label="Filter facts by scope">
+                <button class="fact-seg-btn active" data-scope="all" type="button">ALL</button>
+                <button class="fact-seg-btn" data-scope="group" type="button">GROUP</button>
+                <button class="fact-seg-btn" data-scope="user" type="button">USER</button>
+                <button class="fact-seg-btn" data-scope="private" type="button">PRIV</button>
               </div>
             </div>
             <div class="fact-list" id="fact-list"></div>

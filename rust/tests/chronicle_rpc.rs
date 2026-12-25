@@ -1287,3 +1287,202 @@ fn test_chronicle_list_episodes_dream_only_filter() {
     assert!(opus_ids.contains(&ep_tag_dream.id.as_str()));
     assert!(opus_ids.contains(&ep_title_morning.id.as_str()));
 }
+
+#[test]
+fn test_chronicle_fact_history_and_latest_only_ledger() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_cfg(&tmp);
+    let store = ChronicleStore::open(cfg).unwrap();
+
+    // 1. Supersede an active fact across 3 versions: v1 -> v2 -> v3
+    let v1 = store
+        .fact_set_with_rigor(
+            "kiroku",
+            "latest_release",
+            "v1.4.0",
+            "group",
+            Some("neon"),
+            None,
+            None,
+            None,
+            Some(0.9),
+            "initial release",
+            true,
+            false,
+            FactRigorOpts::default(),
+        )
+        .unwrap();
+    let v1_id = v1["fact"]["id"].as_str().unwrap().to_string();
+
+    let v2 = store
+        .fact_set_with_rigor(
+            "kiroku",
+            "latest_release",
+            "v1.4.12",
+            "group",
+            Some("opus"),
+            None,
+            None,
+            None,
+            Some(0.95),
+            "second release",
+            true,
+            false,
+            FactRigorOpts::default(),
+        )
+        .unwrap();
+    let v2_id = v2["fact"]["id"].as_str().unwrap().to_string();
+
+    let v3 = store
+        .fact_set_with_rigor(
+            "kiroku",
+            "latest_release",
+            "v1.5.0",
+            "group",
+            Some("neon"),
+            None,
+            None,
+            None,
+            Some(1.0),
+            "latest active release",
+            true,
+            false,
+            FactRigorOpts::default(),
+        )
+        .unwrap();
+    let v3_id = v3["fact"]["id"].as_str().unwrap().to_string();
+
+    // 2. Supersede then retire a separate fact with NO active replacement: r1 -> r2 [retired]
+    let r1 = store
+        .fact_set_with_rigor(
+            "legacy_service",
+            "endpoint",
+            "http://127.0.0.1:4001",
+            "group",
+            Some("neon"),
+            None,
+            None,
+            None,
+            Some(0.8),
+            "initial legacy endpoint",
+            true,
+            false,
+            FactRigorOpts::default(),
+        )
+        .unwrap();
+    let r1_id = r1["fact"]["id"].as_str().unwrap().to_string();
+
+    let r2 = store
+        .fact_set_with_rigor(
+            "legacy_service",
+            "endpoint",
+            "http://127.0.0.1:4002",
+            "group",
+            Some("opus"),
+            None,
+            None,
+            None,
+            Some(0.9),
+            "migrated legacy endpoint",
+            true,
+            false,
+            FactRigorOpts::default(),
+        )
+        .unwrap();
+    let r2_id = r2["fact"]["id"].as_str().unwrap().to_string();
+
+    store
+        .fact_retire(
+            "legacy_service",
+            "endpoint",
+            "group",
+            Some("opus"),
+            None,
+            "decommissioned",
+        )
+        .unwrap();
+
+    // 3. latest_only: true, include_retired: false -> only active v3 with history_count == 3
+    let active_latest = dispatch(
+        &store,
+        "chronicle/list_facts",
+        &json!({ "latest_only": true, "include_retired": false }),
+    )
+    .unwrap();
+    let active_arr = active_latest.as_array().unwrap();
+    assert_eq!(active_arr.len(), 1);
+    assert_eq!(active_arr[0]["id"], v3_id);
+    assert_eq!(active_arr[0]["object"], "v1.5.0");
+    assert_eq!(active_arr[0]["is_active"], true);
+    assert_eq!(active_arr[0]["history_count"], 3);
+
+    // 4. latest_only: true, include_retired: true -> ONLY v3 AND r2 (2 rows total; no v1, v2, r1)
+    let all_latest = dispatch(
+        &store,
+        "chronicle/list_facts",
+        &json!({ "latest_only": true, "include_retired": true }),
+    )
+    .unwrap();
+    let latest_arr = all_latest.as_array().unwrap();
+    assert_eq!(latest_arr.len(), 2, "got latest_arr={latest_arr:?}");
+    assert_eq!(latest_arr[0]["id"], v3_id);
+    assert_eq!(latest_arr[0]["is_active"], true);
+    assert_eq!(latest_arr[0]["history_count"], 3);
+    assert_eq!(latest_arr[1]["id"], r2_id);
+    assert_eq!(latest_arr[1]["object"], "http://127.0.0.1:4002");
+    assert_eq!(latest_arr[1]["is_active"], false);
+    assert_eq!(latest_arr[1]["history_count"], 2);
+
+    // 5. Backward compatibility: latest_only omitted/false + include_retired: true -> all 5 rows
+    let all_raw = dispatch(
+        &store,
+        "chronicle/list_facts",
+        &json!({ "include_retired": true }),
+    )
+    .unwrap();
+    assert_eq!(all_raw.as_array().unwrap().len(), 5);
+
+    // 6. chronicle/fact_history returns [v3, v2, v1] newest-first with history_count == 3
+    let hist = dispatch(
+        &store,
+        "chronicle/fact_history",
+        &json!({ "subject": "kiroku", "predicate": "latest_release", "scope": "group" }),
+    )
+    .unwrap();
+    let hist_arr = hist.as_array().unwrap();
+    assert_eq!(hist_arr.len(), 3);
+    let hist_ids: Vec<&str> = hist_arr
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        hist_ids,
+        vec![v3_id.as_str(), v2_id.as_str(), v1_id.as_str()]
+    );
+    assert_eq!(hist_arr[0]["is_active"], true);
+    assert_eq!(hist_arr[1]["is_active"], false);
+    assert_eq!(hist_arr[2]["is_active"], false);
+    assert!(hist_arr.iter().all(|row| row["history_count"] == 3));
+
+    // 7. chronicle/fact_history with omitted scope returns [r2, r1] newest-first with history_count == 2
+    let retired_hist = dispatch(
+        &store,
+        "chronicle/fact_history",
+        &json!({ "subject": "legacy_service", "predicate": "endpoint" }),
+    )
+    .unwrap();
+    let retired_arr = retired_hist.as_array().unwrap();
+    assert_eq!(retired_arr.len(), 2);
+    assert_eq!(retired_arr[0]["id"], r2_id);
+    assert_eq!(retired_arr[1]["id"], r1_id);
+    assert!(retired_arr.iter().all(|row| row["history_count"] == 2));
+
+    // 8. Missing required params return JSON-RPC -32602
+    let bad = handle_jsonrpc_chronicle(
+        &store,
+        &json!({ "jsonrpc": "2.0", "id": 99, "method": "chronicle/fact_history", "params": { "subject": "kiroku" } }),
+        None,
+    )
+    .unwrap();
+    assert_eq!(bad["error"]["code"], -32602);
+}

@@ -334,6 +334,8 @@ pub struct FactRow {
     pub source_episode_id: Option<String>,
     pub notes: String,
     pub is_active: bool,
+    #[serde(default)]
+    pub history_count: usize,
     pub epistemic_status: Option<String>,
     pub investigation_status: Option<String>,
     pub evidence_basis: Option<String>,
@@ -1979,14 +1981,51 @@ impl DesktopStore {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<FactRow>> {
+        self.list_facts_ledger(
+            include_retired,
+            epistemic_status,
+            query,
+            false,
+            limit,
+            offset,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_facts_ledger(
+        &self,
+        include_retired: bool,
+        epistemic_status: Option<&str>,
+        query: Option<&str>,
+        latest_only: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<FactRow>> {
         self.daemon_rpc_typed(
             "chronicle/list_facts",
             serde_json::json!({
                 "include_retired": include_retired,
                 "epistemic_status": epistemic_status,
                 "query": query,
+                "latest_only": latest_only,
                 "limit": limit,
                 "offset": offset,
+            }),
+        )
+    }
+
+    pub fn fact_history(
+        &self,
+        subject: &str,
+        predicate: &str,
+        scope: Option<&str>,
+    ) -> Result<Vec<FactRow>> {
+        self.daemon_rpc_typed(
+            "chronicle/fact_history",
+            serde_json::json!({
+                "subject": subject,
+                "predicate": predicate,
+                "scope": scope,
             }),
         )
     }

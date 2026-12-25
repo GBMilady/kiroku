@@ -205,7 +205,14 @@
     selectedHarnessSlug: null,
     wizardAgent: null,
     wizardBudget: 8192,
-    includeRetiredFacts: true,
+    includeRetiredFacts: false,
+    factScopeFilter: 'all',
+    factFilterQuery: '',
+    factDiffMode: false,
+    factExpandAll: false,
+    factCollapsedOverrides: new Map(),
+    factExpandedId: null,
+    factHistoryCache: new Map(),
     configOriginal: null,
     configDraft: null,
     embedderCatalog: null,
@@ -4424,7 +4431,8 @@
     host.scrollTop = keepScroll;
   }
 
-  const FACT_LIMIT = 200;
+  const FACT_LIMIT = 500;
+  const FACT_DEFAULT_OPEN_SUBJECTS = 5;
   let factSeq = 0;
   async function loadFacts({ append = false, live = false, animate = live } = {}) {
     const includeRetired = state.includeRetiredFacts;
@@ -4433,13 +4441,19 @@
     const reqLimit = append
       ? FACT_LIMIT
       : (live && state.facts.length > FACT_LIMIT ? Math.min(LIVE_MAX_KEEP, state.facts.length) : FACT_LIMIT);
+    if (live && !append) state.factHistoryCache.clear();
     if (append) {
       if (state.factsLoadingMore) return;
       state.factsLoadingMore = true;
       renderFacts();
     }
     try {
-      const rows = await invoke('list_facts', { includeRetired, limit: reqLimit, offset });
+      const rows = await invoke('list_facts', {
+        includeRetired,
+        latestOnly: true,
+        limit: reqLimit,
+        offset,
+      });
       if (includeRetired !== state.includeRetiredFacts || seq !== factSeq) {
         if (append) state.factsLoadingMore = false;
         return;
@@ -4447,25 +4461,200 @@
       state.factsHasMore = rows.length >= reqLimit;
       state.facts = append ? [...state.facts, ...rows] : rows;
       state.factsLoadingMore = false;
-      renderFacts({ animateNew: Boolean(animate) && !append });
+      renderFacts({ animateNew: Boolean(animate) && !append, force: true });
     } catch (err) {
       state.factsLoadingMore = false;
       if (seq === factSeq) {
-        if (append) renderFacts();
+        if (append) renderFacts({ force: true });
         if (!live) throw err;
       }
     }
   }
 
+  function syncFactLedgerToolbar() {
+    const retBtn = $('btn-fact-retired');
+    if (retBtn) {
+      retBtn.classList.toggle('active', Boolean(state.includeRetiredFacts));
+      retBtn.setAttribute('aria-pressed', String(Boolean(state.includeRetiredFacts)));
+    }
+    const expBtn = $('btn-fact-expand-all');
+    if (expBtn) {
+      expBtn.classList.toggle('active', Boolean(state.factExpandAll));
+      expBtn.textContent = state.factExpandAll ? 'TOP 5 ONLY' : 'EXPAND ALL';
+    }
+    const seg = $('fact-scope-seg');
+    if (seg) {
+      seg.querySelectorAll('.fact-seg-btn').forEach((b) => {
+        const active = b.dataset.scope === state.factScopeFilter;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-pressed', String(active));
+      });
+    }
+    const inp = $('fact-filter-input');
+    if (inp && inp.value !== state.factFilterQuery) inp.value = state.factFilterQuery;
+    const clr = $('btn-fact-filter-clear');
+    if (clr) clr.classList.toggle('hidden', !state.factFilterQuery);
+  }
+
+  let factToolbarWired = false;
   function mountRetiredToggle() {
-    clear($('toggle-retired-facts'));
-    const t = makeToggle(state.includeRetiredFacts, (v) => {
-      state.includeRetiredFacts = v;
-      state.pinnedFact = null;
-      loadFacts().catch(reportFault('FACT LOAD FAILED'));
-    });
-    t.setAttribute('aria-label', 'Show retired facts');
-    $('toggle-retired-facts').appendChild(t);
+    syncFactLedgerToolbar();
+    if (factToolbarWired) return;
+    factToolbarWired = true;
+    const retBtn = $('btn-fact-retired');
+    if (retBtn) {
+      retBtn.addEventListener('click', () => {
+        state.includeRetiredFacts = !state.includeRetiredFacts;
+        state.pinnedFact = null;
+        syncFactLedgerToolbar();
+        loadFacts().catch(reportFault('FACT LOAD FAILED'));
+      });
+    }
+    const expBtn = $('btn-fact-expand-all');
+    if (expBtn) {
+      expBtn.addEventListener('click', () => {
+        state.factExpandAll = !state.factExpandAll;
+        state.factCollapsedOverrides.clear();
+        syncFactLedgerToolbar();
+        renderFacts({ force: true });
+      });
+    }
+    const seg = $('fact-scope-seg');
+    if (seg) {
+      seg.querySelectorAll('.fact-seg-btn').forEach((b) => {
+        b.addEventListener('click', () => {
+          state.factScopeFilter = b.dataset.scope || 'all';
+          syncFactLedgerToolbar();
+          renderFacts({ force: true });
+        });
+      });
+    }
+    const inp = $('fact-filter-input');
+    const clr = $('btn-fact-filter-clear');
+    if (inp) {
+      inp.addEventListener('input', () => {
+        state.factFilterQuery = inp.value;
+        syncFactLedgerToolbar();
+        renderFacts({ force: true });
+      });
+    }
+    if (clr) {
+      clr.addEventListener('click', () => {
+        state.factFilterQuery = '';
+        syncFactLedgerToolbar();
+        renderFacts({ force: true });
+        if (inp) inp.focus({ preventScroll: true });
+      });
+    }
+  }
+
+  function factHistoryKey(f) {
+    return `${f.subject}\0${f.predicate}\0${f.scope || 'group'}`;
+  }
+
+  async function ensureFactHistory(f) {
+    const key = factHistoryKey(f);
+    const cur = state.factHistoryCache.get(key);
+    if (cur && (cur.loading || cur.rows)) return;
+    state.factHistoryCache.set(key, { loading: true, rows: null, error: null });
+    renderFacts({ force: true });
+    try {
+      const rows = await invoke('get_fact_history', {
+        subject: f.subject,
+        predicate: f.predicate,
+        scope: f.scope || null,
+      });
+      state.factHistoryCache.set(key, { loading: false, rows: rows || [], error: null });
+    } catch (err) {
+      state.factHistoryCache.set(key, { loading: false, rows: null, error: errText(err) });
+    }
+    renderFacts({ force: true });
+  }
+
+  function fmtFactShortDate(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso).slice(0, 10);
+    return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+  }
+
+  function renderFactValueRich(text) {
+    const frag = document.createDocumentFragment();
+    const s = String(text || '');
+    // Safe DOM-only inline highlight for backticks, semver tags, and 7+ hex commit hashes
+    const re = /`([^`\n]+)`|(\bv\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\b)|(\b[0-9a-f]{7,12}\b)/g;
+    let last = 0;
+    let m;
+    while ((m = re.exec(s)) !== null) {
+      if (m.index > last) frag.appendChild(document.createTextNode(s.slice(last, m.index)));
+      const codeText = m[1] || m[2] || m[3];
+      frag.appendChild(el('code', '', codeText));
+      last = m.index + m[0].length;
+    }
+    if (last < s.length) frag.appendChild(document.createTextNode(s.slice(last)));
+    return frag;
+  }
+
+  // Word-level LCS diff between an older revision and a newer revision (pure safe DOM nodes)
+  function renderWordDiffFragment(prevText, nextText) {
+    const frag = document.createDocumentFragment();
+    const a = String(prevText || '').split(/(\s+)/).filter((t) => t.length > 0);
+    const b = String(nextText || '').split(/(\s+)/).filter((t) => t.length > 0);
+    // Guard against huge O(n*m) tables on massive blobs
+    if (a.length * b.length > 65000) {
+      frag.appendChild(document.createTextNode(String(nextText || '')));
+      return frag;
+    }
+    const n = a.length;
+    const m = b.length;
+    const dp = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+    for (let i = n - 1; i >= 0; i -= 1) {
+      for (let j = m - 1; j >= 0; j -= 1) {
+        dp[i][j] = a[i] === b[j]
+          ? dp[i + 1][j + 1] + 1
+          : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    const ops = [];
+    let i = 0;
+    let j = 0;
+    while (i < n && j < m) {
+      if (a[i] === b[j]) { ops.push(['eq', a[i]]); i += 1; j += 1; }
+      else if (dp[i + 1][j] >= dp[i][j + 1]) { ops.push(['del', a[i]]); i += 1; }
+      else { ops.push(['add', b[j]]); j += 1; }
+    }
+    while (i < n) { ops.push(['del', a[i]]); i += 1; }
+    while (j < m) { ops.push(['add', b[j]]); j += 1; }
+
+    // Coalesce adjacent runs of the same op for crisp pills
+    let idx = 0;
+    while (idx < ops.length) {
+      const kind = ops[idx][0];
+      let chunk = ops[idx][1];
+      idx += 1;
+      while (idx < ops.length && ops[idx][0] === kind) {
+        chunk += ops[idx][1];
+        idx += 1;
+      }
+      if (kind === 'eq' || /^\s+$/.test(chunk)) {
+        frag.appendChild(document.createTextNode(chunk));
+      } else {
+        frag.appendChild(el('span', kind === 'add' ? 'fact-diff-add' : 'fact-diff-del', chunk));
+      }
+    }
+    return frag;
+  }
+
+  async function openFactSourceEpisode(epId, btn) {
+    if (!epId) return;
+    if (btn) btn.disabled = true;
+    try {
+      await openReaderHit({ kind: 'episode', id: epId, title: epId, author_agent: null }, () => true);
+    } catch (err) {
+      reportFault('OPEN SOURCE EPISODE FAILED')(err);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   }
 
   function makeFactScopePill(scope) {
@@ -4491,7 +4680,6 @@
     return pill;
   }
 
-  // list_facts returns one page, so a search hit past it is shown from the hit itself.
   function makeFactHitCard(hit) {
     const card = el('div', 'fact-card' + (/ retired$/.test(hit.meta || '') ? ' retired' : ''));
     card.dataset.id = hit.id;
@@ -4508,164 +4696,299 @@
     return card;
   }
 
-  function makeFactCard(f) {
-    const card = el('div', 'fact-card' + (f.is_active ? '' : ' retired'));
-    card.dataset.id = f.id;
-    card.style.borderLeft = `4px solid ${f.is_active ? colorFor(f.author_agent) : 'var(--border-bright)'}`;
-    const spo = el('div', 'fact-spo');
-    spo.append(el('span', 'fact-subj', f.subject), el('span', 'fact-pred', f.predicate), el('span', 'fact-obj', `= ${f.object}`));
-    const meta = el('div', 'fact-meta-row');
-    const ml = el('div', 'fact-meta-l');
-    if (!f.is_active) ml.appendChild(el('span', 'epi-pill', f.superseded_by ? 'SUPERSEDED' : 'EXPIRED'));
-    ml.append(makeFactScopePill(f.scope), makeFactAuthorPill(f.author_agent));
-    if (f.confidence < 1) ml.appendChild(el('span', 'fact-conf-pill', `${Math.round(f.confidence * 100)}%`));
-    const mr = el('div', 'fact-meta-r');
-    mr.appendChild(stampEl(f.valid_from, 'date', ''));
-    if (f.valid_to) mr.append(el('span', '', '→'), stampEl(f.valid_to, 'date', ''));
-    meta.append(ml, mr);
-    card.append(spo, meta);
+  function factMatchesScope(f, scopeFilter) {
+    if (!scopeFilter || scopeFilter === 'all') return true;
+    const sc = String(f.scope || 'group').toLowerCase();
+    if (scopeFilter === 'group') return sc === 'group';
+    if (scopeFilter === 'user') return sc === 'user';
+    if (scopeFilter === 'private') return sc !== 'group' && sc !== 'user';
+    return true;
+  }
+
+  function makeFactDrawer(f) {
+    const dr = el('div', 'fact-drawer');
+    dr.dataset.drawerFor = f.id;
+
+    const valEl = el('div', 'fact-drawer-val');
+    valEl.appendChild(renderFactValueRich(f.object));
+    dr.appendChild(valEl);
+
+    if (f.notes) {
+      dr.appendChild(el('div', 'fact-drawer-notes', f.notes));
+    }
+
     if (rigorBadges(f).length || f.evidence_basis) {
       const rrow = el('div', 'fact-rigor-row');
       rrow.append(...rigorBadges(f));
       if (f.evidence_basis) rrow.appendChild(el('span', 'tag-chip', `basis:${f.evidence_basis}`));
-      card.appendChild(rrow);
+      dr.appendChild(rrow);
     }
     if (f.evidence_ref || f.rival_refutation || f.reconsider_if) {
       const rdet = el('div', 'fact-rigor-detail');
       if (f.evidence_ref) rdet.appendChild(el('div', '', `REF: ${f.evidence_ref}`));
       if (f.rival_refutation) rdet.appendChild(el('div', '', `RIVAL: ${f.rival_refutation}`));
       if (f.reconsider_if) rdet.appendChild(el('div', '', `RECONSIDER IF: ${f.reconsider_if}`));
-      card.appendChild(rdet);
+      dr.appendChild(rdet);
     }
-    if (f.notes) { const n = el('div', 'mono-dim', f.notes); n.style.marginTop = '6px'; card.appendChild(n); }
-    return card;
+
+    const bar = el('div', 'fact-drawer-bar');
+    const meta = el('div', 'fact-drawer-meta');
+    meta.append(makeFactScopePill(f.scope), makeFactAuthorPill(f.author_agent));
+    if (f.confidence < 1) meta.appendChild(el('span', 'fact-conf-pill', `${Math.round(f.confidence * 100)}%`));
+    const dateSpan = el('span', '');
+    dateSpan.append(document.createTextNode('valid '), stampEl(f.valid_from, 'date', ''));
+    if (f.valid_to) dateSpan.append(document.createTextNode(' → '), stampEl(f.valid_to, 'date', ''));
+    meta.appendChild(dateSpan);
+
+    const acts = el('div', 'fact-drawer-acts');
+    const copyBtn = el('button', 'fact-act-btn', 'COPY');
+    copyBtn.type = 'button';
+    copyBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      copyText(`${f.subject}.${f.predicate} = ${f.object}`, 'Fact copied');
+    });
+    acts.appendChild(copyBtn);
+    if (f.source_episode_id) {
+      const srcBtn = el('button', 'fact-act-btn', 'SOURCE EPISODE →');
+      srcBtn.type = 'button';
+      srcBtn.title = `Open grounding episode ${f.source_episode_id}`;
+      srcBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openFactSourceEpisode(f.source_episode_id, srcBtn);
+      });
+      acts.appendChild(srcBtn);
+    }
+    bar.append(meta, acts);
+    dr.appendChild(bar);
+
+    const histCount = Number(f.history_count || 1);
+    if (histCount > 1) {
+      const hBox = el('div', 'fact-hist-box');
+      const hHd = el('div', 'fact-hist-hd');
+      hHd.appendChild(el('span', '', `BI-TEMPORAL HISTORY (${histCount} REVISIONS)`));
+      const hSeg = el('div', 'fact-hist-seg');
+      [
+        [false, 'PLAIN'],
+        [true, 'DIFF'],
+      ].forEach(([isDiff, lbl]) => {
+        const b = el('button', state.factDiffMode === isDiff ? 'active' : '', lbl);
+        b.type = 'button';
+        b.setAttribute('aria-pressed', String(state.factDiffMode === isDiff));
+        b.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (state.factDiffMode === isDiff) return;
+          state.factDiffMode = isDiff;
+          renderFacts({ force: true });
+        });
+        hSeg.appendChild(b);
+      });
+      hHd.appendChild(hSeg);
+      hBox.appendChild(hHd);
+
+      const cache = state.factHistoryCache.get(factHistoryKey(f));
+      if (!cache || cache.loading) {
+        hBox.appendChild(el('div', 'mono-dim', 'Loading revision history…'));
+      } else if (cache.error) {
+        hBox.appendChild(el('div', 'mono-dim', `History unavailable: ${cache.error}`));
+      } else if (cache.rows && cache.rows.length) {
+        const tl = el('div', 'fact-tl');
+        const total = cache.rows.length;
+        cache.rows.forEach((rev, i) => {
+          const verNum = total - i;
+          const isCur = rev.is_active && i === 0;
+          const item = el('div', 'fact-tl-item' + (isCur ? ' cur' : ''));
+          item.appendChild(el('span', 'fact-tl-dot'));
+          const tMeta = el('div', 'fact-tl-meta');
+          tMeta.appendChild(el('span', 'fact-tl-ver', `v${verNum}`));
+          const spanLabel = isCur
+            ? `${fmtFactShortDate(rev.valid_from)} · CURRENT`
+            : `${fmtFactShortDate(rev.valid_from)}${rev.valid_to ? ` → ${fmtFactShortDate(rev.valid_to)}` : ''}${rev.superseded_by ? ' · SUPERSEDED' : ' · RETIRED'}`;
+          tMeta.appendChild(el('span', '', spanLabel));
+          tMeta.appendChild(makeAgentAvatar(rev.author_agent, { size: 14, cornerBadge: false }));
+          tMeta.appendChild(el('span', '', rev.author_agent));
+          const body = el('div', 'fact-tl-body');
+          const prior = cache.rows[i + 1];
+          if (state.factDiffMode && prior) {
+            body.appendChild(renderWordDiffFragment(prior.object, rev.object));
+          } else {
+            body.appendChild(document.createTextNode(rev.object));
+          }
+          item.append(tMeta, body);
+          tl.appendChild(item);
+        });
+        hBox.appendChild(tl);
+      }
+      dr.appendChild(hBox);
+    }
+
+    return dr;
   }
 
-  let factsCtxKey = '';
-  function factItemSig(f) {
-    return `${f.id}:${f.is_active ? 1 : 0}:${f.superseded_by || ''}:${f.scope || ''}:${f.author_agent || ''}:${f.valid_from || ''}:${f.valid_to || ''}:${f.confidence}:${fnv1a(f.subject)}:${fnv1a(f.predicate)}:${fnv1a(f.object)}:${fnv1a(f.notes)}:${f.epistemic_status || ''}:${f.investigation_status || ''}:${f.evidence_basis || ''}:${fnv1a(f.evidence_ref)}:${fnv1a(f.rival_refutation)}:${fnv1a(f.reconsider_if)}:${state.theme}`;
-  }
-
-  function renderFacts({ animateNew = false, force = false } = {}) {
+  function renderFacts() {
     const host = $('fact-list');
+    const keepScroll = host.scrollTop;
+    syncFactLedgerToolbar();
+
     const pin = state.pinnedFact;
     const showPin = Boolean(pin && !state.facts.some((f) => f.id === pin.id));
-    const ctxKey = `${state.includeRetiredFacts ? '1' : '0'}|${showPin ? pin.id : ''}`;
-    const sameContext = !force && ctxKey === factsCtxKey;
-    factsCtxKey = ctxKey;
+    const q = state.factFilterQuery.trim();
 
-    if (!showPin && !state.facts.length) {
-      clear(host);
-      host.appendChild(el('div', 'empty-state', 'No facts recorded yet.'));
+    const filtered = state.facts.filter((f) => {
+      if (!factMatchesScope(f, state.factScopeFilter)) return false;
+      if (q && !matchesWords(searchable(`${f.subject} ${f.predicate} ${f.object} ${f.notes || ''} ${f.author_agent || ''}`), q)) {
+        return false;
+      }
+      return true;
+    });
+
+    // Group by subject (case-insensitive), sorted by most recently updated subject first
+    const groupsMap = new Map();
+    filtered.forEach((f) => {
+      const key = String(f.subject || 'other').trim().toLowerCase() || 'other';
+      let g = groupsMap.get(key);
+      if (!g) {
+        g = { key, label: f.subject || 'other', latest: f.valid_from || '', facts: [] };
+        groupsMap.set(key, g);
+      }
+      if ((f.valid_from || '') > g.latest) g.latest = f.valid_from || '';
+      g.facts.push(f);
+    });
+
+    const groups = [...groupsMap.values()].sort((a, b) => {
+      if (b.latest !== a.latest) return b.latest.localeCompare(a.latest);
+      if (b.facts.length !== a.facts.length) return b.facts.length - a.facts.length;
+      return a.label.localeCompare(b.label);
+    });
+    groups.forEach((g) => {
+      g.facts.sort((a, b) => {
+        if (a.is_active !== b.is_active) return a.is_active ? -1 : 1;
+        if ((b.valid_from || '') !== (a.valid_from || '')) return (b.valid_from || '').localeCompare(a.valid_from || '');
+        return (a.predicate || '').localeCompare(b.predicate || '');
+      });
+    });
+
+    const metaEl = $('fact-ledger-meta');
+    if (metaEl) {
+      metaEl.textContent = filtered.length
+        ? `${fmtNum(filtered.length)} fact${filtered.length === 1 ? '' : 's'} · ${fmtNum(groups.length)} ${groups.length === 1 ? 'entity' : 'entities'}`
+        : (state.facts.length ? '0 matching' : '');
+    }
+
+    clear(host);
+
+    if (showPin) {
+      const pinCard = makeFactHitCard(pin);
+      host.appendChild(pinCard);
+    }
+
+    if (!showPin && !groups.length) {
+      const msg = state.facts.length
+        ? 'No facts match the current scope or filter.'
+        : 'No facts recorded yet.';
+      host.appendChild(el('div', 'empty-state', msg));
       return;
     }
 
-    const existing = new Map();
-    let existingLoadMore = null;
-    let prevTopId = null;
-    if (sameContext) {
-      [...host.children].forEach((n) => {
-        if (n.classList.contains('fact-card') && n.dataset.id) {
-          if (!prevTopId) prevTopId = n.dataset.id;
-          existing.set(n.dataset.id, n);
-        } else if (n.classList.contains('load-more-wrap')) {
-          existingLoadMore = n;
-        } else {
-          n.remove();
+    groups.forEach((grp, idx) => {
+      const isOpen = q
+        ? true
+        : state.factCollapsedOverrides.has(grp.key)
+          ? state.factCollapsedOverrides.get(grp.key)
+          : (state.factExpandAll || idx < FACT_DEFAULT_OPEN_SUBJECTS);
+
+      const hd = el('button', 'fact-subj-hd');
+      hd.type = 'button';
+      hd.setAttribute('aria-expanded', String(isOpen));
+      const left = el('span', 'fact-subj-l');
+      left.append(
+        el('span', 'fact-subj-chev', isOpen ? '▾' : '▸'),
+        el('span', 'fact-subj-name', grp.label.toUpperCase())
+      );
+      const rightMeta = el(
+        'span',
+        'fact-subj-meta',
+        `${grp.facts.length} fact${grp.facts.length === 1 ? '' : 's'}${grp.latest ? ` · ${fmtFactShortDate(grp.latest)}` : ''}`
+      );
+      hd.append(left, rightMeta);
+      hd.addEventListener('click', () => {
+        state.factCollapsedOverrides.set(grp.key, !isOpen);
+        renderFacts();
+      });
+      host.appendChild(hd);
+      if (!isOpen) return;
+
+      grp.facts.forEach((f) => {
+        const expanded = state.factExpandedId === f.id;
+        const row = el('div', 'fact-row' + (expanded ? ' open' : '') + (f.is_active ? '' : ' retired'));
+        row.dataset.id = f.id;
+        row.tabIndex = 0;
+        row.setAttribute('role', 'button');
+        row.setAttribute('aria-expanded', String(expanded));
+
+        const predEl = el('span', 'fact-row-pred', f.predicate);
+        predEl.title = `${f.subject}.${f.predicate}`;
+        const valEl = el('span', 'fact-row-val', f.object);
+
+        const right = el('span', 'fact-row-right');
+        const hCount = Number(f.history_count || 1);
+        if (hCount > 1) {
+          const vp = el('span', 'fact-ver-pill', `v${hCount}`);
+          vp.title = `${hCount} bi-temporal revisions — click row to inspect history`;
+          right.appendChild(vp);
+        }
+        const sc = String(f.scope || 'group').toLowerCase();
+        if (!f.is_active) {
+          right.appendChild(el('span', 'fact-scope-mini ret', 'RETIRED'));
+        } else if (sc === 'user') {
+          right.appendChild(el('span', 'fact-scope-mini user', 'USER'));
+        } else if (sc !== 'group') {
+          const st = el('span', 'fact-scope-mini', 'PRIV');
+          st.style.borderColor = colorFor(sc);
+          st.style.color = colorFor(sc);
+          st.title = `Private scope: ${sc}`;
+          right.appendChild(st);
+        }
+        right.appendChild(makeAgentAvatar(f.author_agent, { size: 16, cornerBadge: false }));
+        const dt = el('span', 'fact-row-date', fmtFactShortDate(f.valid_from));
+        dt.title = f.valid_from || '';
+        right.appendChild(dt);
+
+        row.append(predEl, valEl, right);
+        const toggleRow = () => {
+          state.factExpandedId = expanded ? null : f.id;
+          if (!expanded && Number(f.history_count || 1) > 1) {
+            ensureFactHistory(f);
+          } else {
+            renderFacts();
+          }
+        };
+        row.addEventListener('click', toggleRow);
+        row.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleRow(); }
+        });
+        host.appendChild(row);
+
+        if (expanded) {
+          host.appendChild(makeFactDrawer(f));
         }
       });
-    } else {
-      clear(host);
-    }
-
-    // Viewport anchor for scrolled-down fact list (matches renderFeed's WKWebView-safe scroll anchoring)
-    const wasScrolledDown = sameContext && host.scrollTop > 4;
-    let anchorNode = null;
-    let anchorRectTopBefore = 0;
-    if (wasScrolledDown) {
-      const hostTop = host.getBoundingClientRect().top;
-      for (const node of existing.values()) {
-        const rTop = node.getBoundingClientRect().top;
-        if (rTop >= hostTop - 4) { anchorNode = node; anchorRectTopBefore = rTop; break; }
-      }
-      if (!anchorNode && existing.size) {
-        anchorNode = existing.values().next().value;
-        anchorRectTopBefore = anchorNode.getBoundingClientRect().top;
-      }
-    }
-
-    const desiredIds = new Set(state.facts.map((f) => f.id));
-    if (showPin) desiredIds.add(pin.id);
-    existing.forEach((n, id) => { if (!desiredIds.has(id)) n.remove(); });
-    if (anchorNode && !desiredIds.has(anchorNode.dataset.id)) anchorNode = null;
-
-    const prevTopNewIdx = prevTopId ? state.facts.findIndex((f) => f.id === prevTopId) : -1;
-    const newInserted = [];
-    let cursorIdx = 0;
-    if (showPin) {
-      let pinEl = existing.get(pin.id);
-      const pinSig = `pin:${pin.id}:${fnv1a(pin.title)}:${state.theme}`;
-      if (!pinEl || pinEl.dataset.sig !== pinSig) {
-        const fresh = makeFactHitCard(pin);
-        fresh.dataset.sig = pinSig;
-        if (pinEl && pinEl.parentNode === host) host.replaceChild(fresh, pinEl);
-        pinEl = fresh;
-      }
-      if (host.children[cursorIdx] !== pinEl) host.insertBefore(pinEl, host.children[cursorIdx] || null);
-      cursorIdx += 1;
-    }
-
-    state.facts.forEach((f, idx) => {
-      const sig = factItemSig(f);
-      let card = existing.get(f.id);
-      const isHeadArrival = sameContext && animateNew && existing.size > 0 && !card
-        && (prevTopNewIdx === -1 || idx < prevTopNewIdx);
-      if (!card || card.dataset.sig !== sig) {
-        const fresh = makeFactCard(f);
-        fresh.dataset.sig = sig;
-        if (card && card.parentNode === host) host.replaceChild(fresh, card);
-        card = fresh;
-        if (isHeadArrival && !reduceMotion.matches) {
-          card.classList.add('fact-card-enter');
-          newInserted.push(card);
-        }
-      }
-      if (host.children[cursorIdx] !== card) host.insertBefore(card, host.children[cursorIdx] || null);
-      cursorIdx += 1;
     });
 
     if (state.factsHasMore) {
-      const lblText = state.factsLoadingMore ? 'LOADING MORE…' : `LOAD MORE FACTS · ${fmtNum(state.facts.length)} LOADED`;
-      if (existingLoadMore) {
-        const btn = existingLoadMore.querySelector('.load-more-btn');
-        if (btn) {
-          if (btn.textContent !== lblText) btn.textContent = lblText;
-          btn.disabled = state.factsLoadingMore;
-        }
-        if (host.lastElementChild !== existingLoadMore) host.appendChild(existingLoadMore);
-      } else {
-        const wrap = el('div', 'load-more-wrap');
-        const btn = el('button', 'load-more-btn', lblText);
-        btn.type = 'button';
-        btn.disabled = state.factsLoadingMore;
-        btn.addEventListener('click', () => loadFacts({ append: true }).catch(reportFault('FACT LOAD FAILED')));
-        wrap.appendChild(btn);
-        host.appendChild(wrap);
-      }
-    } else if (existingLoadMore) {
-      existingLoadMore.remove();
+      const wrap = el('div', 'load-more-wrap');
+      const btn = el(
+        'button',
+        'load-more-btn',
+        state.factsLoadingMore ? 'LOADING MORE…' : `LOAD MORE FACTS · ${fmtNum(state.facts.length)} LOADED`
+      );
+      btn.type = 'button';
+      btn.disabled = state.factsLoadingMore;
+      btn.addEventListener('click', () => loadFacts({ append: true }).catch(reportFault('FACT LOAD FAILED')));
+      wrap.appendChild(btn);
+      host.appendChild(wrap);
     }
 
-    if (anchorNode && wasScrolledDown && anchorNode.parentNode === host) {
-      const delta = anchorNode.getBoundingClientRect().top - anchorRectTopBefore;
-      if (Math.abs(delta) > 0.5) host.scrollTop += delta;
-    } else if (!sameContext) {
-      host.scrollTop = 0;
-    }
-
-    if (newInserted.length) {
-      setTimeout(() => newInserted.forEach((n) => n.classList.remove('fact-card-enter')), 360);
-    }
+    host.scrollTop = keepScroll;
   }
 
   function renderOpsConsoleHost(host, entry, onClose) {
@@ -7708,7 +8031,7 @@
           btn.classList.toggle('on', Boolean(spec.on));
           btn.classList.toggle('locked', Boolean(spec.locked));
           btn.classList.toggle('needs-waiver', Boolean(spec.needsWaiver));
-          btn.disabled = Boolean(spec.locked);
+          if (spec.locked) btn.setAttribute('aria-disabled', 'true');
           btn.title = spec.title || '';
           btn.setAttribute('aria-pressed', String(Boolean(spec.on)));
           flag.textContent = spec.on ? 'ON' : 'OFF';
@@ -7739,7 +8062,7 @@
         wdInp.value = sa.workdir || '';
         wdInp.placeholder = resolveDreamWorkdirPlaceholder(d, sa.agent_id);
         wdInp.disabled = eff.pass2Locked;
-        if (eff.pass2Locked) wdInp.title = 'Pass 2 workdir is only used in READ_ONLY or AUTONOMOUS mode';
+        if (eff.pass2Locked) wdWrap.title = 'Pass 2 workdir is only used in SCOPED / CUSTOM or FULLY AUTONOMOUS mode';
         wdInp.addEventListener('input', (e) => {
           sa.workdir = e.target.value.trim() || null;
           sharedTag.classList.toggle('hidden', !(d.sleep_shared_workspace && !sa.workdir));
@@ -7754,7 +8077,7 @@
         agInp.value = sa.agenda || '';
         agInp.placeholder = 'Optional Pass 2 focus / curiosity prompt';
         agInp.disabled = eff.pass2Locked;
-        if (eff.pass2Locked) agInp.title = 'Dream agenda is only used in READ_ONLY or AUTONOMOUS mode';
+        if (eff.pass2Locked) agWrap.title = 'Dream agenda is only used in SCOPED / CUSTOM or FULLY AUTONOMOUS mode';
         agInp.addEventListener('input', (e) => { sa.agenda = e.target.value.trim() || null; renderSettingsDiff(); });
         agWrap.appendChild(agInp);
 
@@ -13147,6 +13470,9 @@
   async function openFactHit(hit, live) {
     switchView('memory', { load: false });
     state.pinnedFact = null;
+    state.factScopeFilter = 'all';
+    state.factFilterQuery = '';
+    syncFactLedgerToolbar();
     await loadMemoryAndFacts();
     if (!live()) return;
     if (!state.includeRetiredFacts && !state.facts.some((f) => f.id === hit.id)) {
@@ -13155,9 +13481,19 @@
       await loadFacts();
       if (!live()) return;
     }
-    if (!state.facts.some((f) => f.id === hit.id)) { state.pinnedFact = hit; renderFacts(); }
-    const card = [...$('fact-list').children].find((n) => n.dataset.id === hit.id);
-    if (card) flashNode(card);
+    const found = state.facts.find((f) => f.id === hit.id);
+    if (found) {
+      const key = String(found.subject || 'other').trim().toLowerCase() || 'other';
+      state.factCollapsedOverrides.set(key, true);
+      state.factExpandedId = found.id;
+      if (Number(found.history_count || 1) > 1) ensureFactHistory(found);
+      renderFacts();
+    } else {
+      state.pinnedFact = hit;
+      renderFacts();
+    }
+    const row = [...$('fact-list').children].find((n) => n.dataset.id === hit.id);
+    if (row) flashNode(row);
   }
 
   async function openCoreHit(hit, live) {
@@ -13387,6 +13723,130 @@
       loadFeed();
     });
   }
+
+  // ---- GLOBAL FAST HUD TOOLTIPS (replaces slow native OS title boxes) ----
+  (() => {
+    const tipEl = el('div', 'kc-tooltip');
+    tipEl.setAttribute('role', 'tooltip');
+    document.body.appendChild(tipEl);
+
+    let activeTarget = null;
+    let showTimer = null;
+    let lastHideAt = 0;
+
+    function resolveTipTarget(node) {
+      let cur = node;
+      while (cur && cur !== document.body && cur !== document.documentElement) {
+        if (cur.nodeType === 1) {
+          const nativeTitle = cur.getAttribute('title');
+          if (nativeTitle && nativeTitle.trim()) {
+            cur.setAttribute('data-tip', nativeTitle.trim());
+            cur.removeAttribute('title');
+            return cur;
+          }
+          if (cur.getAttribute('data-tip')) return cur;
+        }
+        cur = cur.parentNode;
+      }
+      return null;
+    }
+
+    function positionTip(target) {
+      if (!target || !target.isConnected) { hideTip(); return; }
+      const rect = target.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) { hideTip(); return; }
+      const margin = 10;
+      const gap = 7;
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const tw = tipEl.offsetWidth;
+      const th = tipEl.offsetHeight;
+
+      // Prefer centered above control; flip below if near top edge
+      let top = rect.top - th - gap;
+      if (top < margin) {
+        const below = rect.bottom + gap;
+        top = below + th <= vh - margin ? below : Math.max(margin, vh - th - margin);
+      }
+      let left = rect.left + (rect.width - tw) / 2;
+      if (left < margin) left = margin;
+      if (left + tw > vw - margin) left = Math.max(margin, vw - tw - margin);
+
+      tipEl.style.left = `${Math.round(left)}px`;
+      tipEl.style.top = `${Math.round(top)}px`;
+    }
+
+    function showTip(target) {
+      if (!target || !target.isConnected) return;
+      const nativeTitle = target.getAttribute('title');
+      if (nativeTitle && nativeTitle.trim()) {
+        target.setAttribute('data-tip', nativeTitle.trim());
+        target.removeAttribute('title');
+      }
+      const text = (target.getAttribute('data-tip') || '').trim();
+      if (!text) return;
+      tipEl.textContent = text;
+      const isWarn = target.classList.contains('warn')
+        || target.classList.contains('needs-waiver')
+        || target.classList.contains('dream-waiver-pill');
+      const isLocked = target.classList.contains('locked')
+        || target.classList.contains('is-locked')
+        || Boolean(target.disabled);
+      tipEl.classList.toggle('warn', isWarn);
+      tipEl.classList.toggle('locked', !isWarn && isLocked);
+      tipEl.classList.add('show');
+      positionTip(target);
+    }
+
+    function hideTip() {
+      if (showTimer) { clearTimeout(showTimer); showTimer = null; }
+      if (tipEl.classList.contains('show')) {
+        tipEl.classList.remove('show');
+        lastHideAt = Date.now();
+      }
+      activeTarget = null;
+    }
+
+    function scheduleTip(target) {
+      if (activeTarget === target && tipEl.classList.contains('show')) return;
+      if (showTimer) { clearTimeout(showTimer); showTimer = null; }
+      activeTarget = target;
+      // Snappy 170ms cold hover; near-instant 45ms warm handoff between sibling controls
+      const delay = (tipEl.classList.contains('show') || (Date.now() - lastHideAt) < 320) ? 45 : 170;
+      showTimer = setTimeout(() => {
+        showTimer = null;
+        if (activeTarget === target) showTip(target);
+      }, delay);
+    }
+
+    document.addEventListener('pointerover', (e) => {
+      const target = resolveTipTarget(e.target);
+      if (!target) {
+        if (activeTarget) hideTip();
+        return;
+      }
+      if (target !== activeTarget) scheduleTip(target);
+    }, true);
+
+    document.addEventListener('pointerout', (e) => {
+      if (!activeTarget) return;
+      const rel = e.relatedTarget;
+      if (rel && activeTarget.contains(rel)) return;
+      const next = rel ? resolveTipTarget(rel) : null;
+      if (next && next !== activeTarget) scheduleTip(next);
+      else hideTip();
+    }, true);
+
+    document.addEventListener('focusin', (e) => {
+      const target = resolveTipTarget(e.target);
+      if (target && target.matches(':focus-visible')) scheduleTip(target);
+    }, true);
+    document.addEventListener('focusout', hideTip, true);
+    document.addEventListener('pointerdown', hideTip, true);
+    document.addEventListener('scroll', hideTip, true);
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') hideTip(); }, true);
+    window.addEventListener('blur', hideTip);
+  })();
 
   // ---- WIRE EVENTS ----
   // The top bar field is a doorway: typing or clicking continues in Spotlight with the same text.
@@ -14964,7 +15424,7 @@
         const [chs, core, facts, hubs] = await Promise.all([
           !state.chapters.length ? quiet(invoke('list_chapters', { author: state.selectedAuthor, limit: CHAPTER_LIMIT, offset: 0 })) : null,
           !state.coreSections.length ? quiet(invoke('list_core_sections')) : null,
-          !state.facts.length ? quiet(invoke('list_facts', { includeRetired: state.includeRetiredFacts, limit: FACT_LIMIT, offset: 0 })) : null,
+          !state.facts.length ? quiet(invoke('list_facts', { includeRetired: state.includeRetiredFacts, latestOnly: true, limit: FACT_LIMIT, offset: 0 })) : null,
           !state.hubs.length ? quiet(invoke('get_top_hubs')) : null,
         ]);
         if (chs && !state.chapters.length) {

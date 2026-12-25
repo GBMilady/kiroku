@@ -258,6 +258,8 @@ pub struct FactRow {
     pub source_episode_id: Option<String>,
     pub notes: String,
     pub is_active: bool,
+    #[serde(default)]
+    pub history_count: usize,
     pub epistemic_status: Option<String>,
     pub investigation_status: Option<String>,
     pub evidence_basis: Option<String>,
@@ -438,7 +440,7 @@ impl From<anyhow::Error> for RpcErr {
     }
 }
 
-/// Dispatch one of the 20 read-only `chronicle/*` RPC methods against `store`.
+/// Dispatch one of the 21 read-only `chronicle/*` RPC methods against `store`.
 pub fn dispatch(store: &ChronicleStore, method: &str, params: &Value) -> Result<Value> {
     dispatch_typed(store, method, params).map_err(|e| anyhow!("{}", e.message()))
 }
@@ -571,6 +573,10 @@ fn dispatch_typed(
                 .get("include_retired")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let latest_only = params
+                .get("latest_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let epistemic_status = opt_str(params, "epistemic_status");
             let query = opt_str(params, "query");
             let limit = parse_limit(params, 200, MAX_RPC_LIMIT);
@@ -578,12 +584,25 @@ fn dispatch_typed(
             serde_json::to_value(rpc_list_facts(
                 store,
                 include_retired,
+                latest_only,
                 epistemic_status.as_deref(),
                 query.as_deref(),
                 limit,
                 offset,
             )?)
             .context("serialize chronicle/list_facts")?
+        }
+        "chronicle/fact_history" => {
+            let subject = req_str(params, "subject")?;
+            let predicate = req_str(params, "predicate")?;
+            let scope = opt_str(params, "scope");
+            serde_json::to_value(rpc_fact_history(
+                store,
+                &subject,
+                &predicate,
+                scope.as_deref(),
+            )?)
+            .context("serialize chronicle/fact_history")?
         }
         "chronicle/item_evidence" => {
             let item_type = req_str(params, "item_type")?;
@@ -1949,12 +1968,71 @@ fn load_item_edges(conn: &Connection, item_id: &str) -> Vec<EvidenceEdgeRow> {
 }
 
 // ============================================================================
-// 11. chronicle/list_facts
+// 11. chronicle/list_facts & chronicle/fact_history
 // ============================================================================
+
+fn load_fact_history_counts(conn: &Connection) -> Result<HashMap<(String, String, String), usize>> {
+    let mut counts: HashMap<(String, String, String), usize> = HashMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT subject, predicate, scope, COUNT(*) FROM facts GROUP BY subject, predicate, scope",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)?.max(1) as usize,
+        ))
+    })?;
+    for (subject, predicate, scope, count) in rows.flatten() {
+        counts.insert((subject, predicate, scope), count);
+    }
+    Ok(counts)
+}
+
+fn map_fact_row(
+    r: &rusqlite::Row<'_>,
+    history_counts: &HashMap<(String, String, String), usize>,
+) -> rusqlite::Result<FactRow> {
+    let subject: String = r.get(1)?;
+    let predicate: String = r.get(2)?;
+    let scope: String = r.get(4)?;
+    let valid_to: Option<String> = r.get(8)?;
+    let superseded_by: Option<String> = r.get(9)?;
+    let is_active = valid_to.is_none() && superseded_by.is_none();
+    let history_count = history_counts
+        .get(&(subject.clone(), predicate.clone(), scope.clone()))
+        .copied()
+        .unwrap_or(1)
+        .max(1);
+    Ok(FactRow {
+        id: r.get(0)?,
+        subject,
+        predicate,
+        object: r.get(3)?,
+        scope,
+        author_agent: r.get(5)?,
+        confidence: r.get(6)?,
+        valid_from: r.get(7)?,
+        valid_to,
+        superseded_by,
+        source_episode_id: r.get(10)?,
+        notes: r.get(11)?,
+        is_active,
+        history_count,
+        epistemic_status: r.get(12)?,
+        investigation_status: r.get(13)?,
+        evidence_basis: r.get(14)?,
+        evidence_ref: r.get(15)?,
+        rival_refutation: r.get(16)?,
+        reconsider_if: r.get(17)?,
+    })
+}
 
 fn rpc_list_facts(
     store: &ChronicleStore,
     include_retired: bool,
+    latest_only: bool,
     epistemic_status: Option<&str>,
     query: Option<&str>,
     limit: usize,
@@ -1972,18 +2050,37 @@ fn rpc_list_facts(
         if ep_status.is_some() && !has_rigor {
             return Ok(Vec::new());
         }
+        let history_counts = load_fact_history_counts(conn)?;
         let rigor_cols = if has_rigor {
-            "epistemic_status, investigation_status, evidence_basis, evidence_ref, rival_refutation, reconsider_if"
+            "f.epistemic_status, f.investigation_status, f.evidence_basis, f.evidence_ref, f.rival_refutation, f.reconsider_if"
         } else {
             "NULL, NULL, NULL, NULL, NULL, NULL"
         };
-        let active_clause = if include_retired {
-            "1"
+        let active_clause = if !include_retired {
+            "f.valid_to IS NULL AND f.superseded_by IS NULL"
+        } else if latest_only {
+            "((f.valid_to IS NULL AND f.superseded_by IS NULL)
+              OR (NOT EXISTS (
+                    SELECT 1 FROM facts a
+                    WHERE a.subject = f.subject
+                      AND a.predicate = f.predicate
+                      AND a.scope = f.scope
+                      AND a.valid_to IS NULL
+                      AND a.superseded_by IS NULL
+                  )
+                  AND f.rowid = (
+                    SELECT r.rowid FROM facts r
+                    WHERE r.subject = f.subject
+                      AND r.predicate = f.predicate
+                      AND r.scope = f.scope
+                    ORDER BY r.recorded_at DESC, r.rowid DESC
+                    LIMIT 1
+                  )))"
         } else {
-            "valid_to IS NULL AND superseded_by IS NULL"
+            "1"
         };
         let status_clause = if has_rigor {
-            "AND (?1 IS NULL OR epistemic_status = ?1 OR investigation_status = ?1)"
+            "AND (?1 IS NULL OR f.epistemic_status = ?1 OR f.investigation_status = ?1)"
         } else {
             ""
         };
@@ -2002,16 +2099,16 @@ fn rpc_list_facts(
         };
 
         let order_tail = if include_retired {
-            "(valid_to IS NOT NULL OR superseded_by IS NOT NULL) ASC, recorded_at DESC, id"
+            "(f.valid_to IS NOT NULL OR f.superseded_by IS NOT NULL) ASC, f.recorded_at DESC, f.id"
         } else {
-            "recorded_at DESC, id"
+            "f.recorded_at DESC, f.id"
         };
 
         let sql = format!(
-            "SELECT id, subject, predicate, object, scope, author_agent, confidence,
-                    valid_from, valid_to, superseded_by, source_episode_id, notes,
+            "SELECT f.id, f.subject, f.predicate, f.object, f.scope, f.author_agent, f.confidence,
+                    f.valid_from, f.valid_to, f.superseded_by, f.source_episode_id, f.notes,
                     {rigor_cols}
-             FROM facts
+             FROM facts f
              WHERE {active_clause}
                {status_clause}
                {match_clause}
@@ -2021,30 +2118,66 @@ fn rpc_list_facts(
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
             .query_map(params_from_iter(args.0), |r| {
-                let valid_to: Option<String> = r.get(8)?;
-                let superseded_by: Option<String> = r.get(9)?;
-                let is_active = valid_to.is_none() && superseded_by.is_none();
-                Ok(FactRow {
-                    id: r.get(0)?,
-                    subject: r.get(1)?,
-                    predicate: r.get(2)?,
-                    object: r.get(3)?,
-                    scope: r.get(4)?,
-                    author_agent: r.get(5)?,
-                    confidence: r.get(6)?,
-                    valid_from: r.get(7)?,
-                    valid_to,
-                    superseded_by,
-                    source_episode_id: r.get(10)?,
-                    notes: r.get(11)?,
-                    is_active,
-                    epistemic_status: r.get(12)?,
-                    investigation_status: r.get(13)?,
-                    evidence_basis: r.get(14)?,
-                    evidence_ref: r.get(15)?,
-                    rival_refutation: r.get(16)?,
-                    reconsider_if: r.get(17)?,
-                })
+                map_fact_row(r, &history_counts)
+            })?
+            .flatten()
+            .collect();
+        Ok(rows)
+    })
+}
+
+fn rpc_fact_history(
+    store: &ChronicleStore,
+    subject: &str,
+    predicate: &str,
+    scope: Option<&str>,
+) -> Result<Vec<FactRow>> {
+    let subj = subject.trim();
+    let pred = predicate.trim();
+    let scope_opt = scope.map(str::trim).filter(|s| !s.is_empty());
+
+    store.with_read_conn(|conn| {
+        let has_rigor = has_column(conn, "facts", "epistemic_status");
+        let rigor_cols = if has_rigor {
+            "epistemic_status, investigation_status, evidence_basis, evidence_ref, rival_refutation, reconsider_if"
+        } else {
+            "NULL, NULL, NULL, NULL, NULL, NULL"
+        };
+
+        let mut history_counts: HashMap<(String, String, String), usize> = HashMap::new();
+        {
+            let mut count_stmt = conn.prepare(
+                "SELECT subject, predicate, scope, COUNT(*)
+                 FROM facts
+                 WHERE subject = ?1 AND predicate = ?2 AND (?3 IS NULL OR scope = ?3)
+                 GROUP BY subject, predicate, scope",
+            )?;
+            let count_rows = count_stmt.query_map(params![subj, pred, scope_opt], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?.max(1) as usize,
+                ))
+            })?;
+            for (s, p, sc, cnt) in count_rows.flatten() {
+                history_counts.insert((s, p, sc), cnt);
+            }
+        }
+
+        let sql = format!(
+            "SELECT id, subject, predicate, object, scope, author_agent, confidence,
+                    valid_from, valid_to, superseded_by, source_episode_id, notes,
+                    {rigor_cols}
+             FROM facts
+             WHERE subject = ?1 AND predicate = ?2 AND (?3 IS NULL OR scope = ?3)
+             ORDER BY (valid_to IS NOT NULL OR superseded_by IS NOT NULL) ASC, recorded_at DESC, rowid DESC
+             LIMIT 200"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params![subj, pred, scope_opt], |r| {
+                map_fact_row(r, &history_counts)
             })?
             .flatten()
             .collect();

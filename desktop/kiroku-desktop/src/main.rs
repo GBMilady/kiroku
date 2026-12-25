@@ -1102,24 +1102,40 @@ fn get_core_history(
         .map_err(|e| e.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command(async)]
 fn list_facts(
     state: State<'_, AppState>,
     include_retired: bool,
     epistemic_status: Option<String>,
     query: Option<String>,
+    latest_only: Option<bool>,
     limit: Option<usize>,
     offset: Option<usize>,
 ) -> Result<Vec<FactRow>, String> {
     state
         .store
-        .list_facts(
+        .list_facts_ledger(
             include_retired,
             epistemic_status.as_deref(),
             query.as_deref(),
+            latest_only.unwrap_or(false),
             limit.unwrap_or(200),
             offset.unwrap_or(0),
         )
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn get_fact_history(
+    state: State<'_, AppState>,
+    subject: String,
+    predicate: String,
+    scope: Option<String>,
+) -> Result<Vec<FactRow>, String> {
+    state
+        .store
+        .fact_history(&subject, &predicate, scope.as_deref())
         .map_err(|e| e.to_string())
 }
 
@@ -1842,6 +1858,7 @@ fn main() {
             list_core_sections,
             get_core_history,
             list_facts,
+            get_fact_history,
             get_ops_snapshot,
             list_raw_turns,
             get_raw_turn_content,
