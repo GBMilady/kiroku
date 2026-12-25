@@ -652,17 +652,47 @@
     const isLight = state.theme === 'light';
     const t = state.time;
 
-    // Sweeping radar scan x-coordinate (glides smoothly left->right across hero)
-    const scanX = ((t * 0.14) % 1.35) - 0.15; // normalized -0.15 .. 1.20
+    // Sweeping primary radar scan x-coordinate + subtle phase-drifting prismatic shimmer
+    const scanX = ((t * 0.14) % 1.38) - 0.16; // normalized -0.16 .. 1.22
+    const phase = Math.sin(t * 0.28) * 0.08;
 
-    // LAYER 1: Crisp RESEED halftone dot-matrix wave ribbon (batched by style — zero per-dot state thrash!)
+    // Shared prismatic gradients (exact Kiroku Chronicle progress-bar colorways, zero per-segment alloc!)
+    const makePrismGrad = (alpha, bright = false) => {
+      const g = ctx.createLinearGradient(w * (0.08 + phase), 0, w * (0.94 + phase), 0);
+      if (isLight) {
+        g.addColorStop(0.00, `rgba(4, 106, 77, ${(alpha * (bright ? 0.95 : 0.72)).toFixed(3)})`);
+        g.addColorStop(0.32, `rgba(0, 100, 130, ${alpha.toFixed(3)})`);
+        g.addColorStop(0.68, `rgba(37, 99, 235, ${alpha.toFixed(3)})`);
+        g.addColorStop(1.00, `rgba(154, 27, 181, ${(alpha * (bright ? 0.95 : 0.78)).toFixed(3)})`);
+      } else {
+        g.addColorStop(0.00, `rgba(62, 232, 168, ${(alpha * (bright ? 0.92 : 0.72)).toFixed(3)})`);
+        g.addColorStop(0.30, `rgba(24, 236, 255, ${alpha.toFixed(3)})`);
+        g.addColorStop(0.64, `rgba(96, 165, 250, ${alpha.toFixed(3)})`);
+        g.addColorStop(1.00, `rgba(234, 94, 255, ${(alpha * (bright ? 0.98 : 0.84)).toFixed(3)})`);
+      }
+      return g;
+    };
+
+    const pulseBloomGrad = makePrismGrad(isLight ? 0.24 : 0.34, true);
+    const pulseCoreGrad = makePrismGrad(isLight ? 0.88 : 0.96, true);
+    // White-hot traveling specular shimmer centered on scanX (matching prismLaserSweep!)
+    const specX = scanX * w;
+    const specSpan = Math.max(46, w * 0.042);
+    const specGrad = ctx.createLinearGradient(specX - specSpan, 0, specX + specSpan, 0);
+    specGrad.addColorStop(0.0, 'rgba(255, 255, 255, 0)');
+    specGrad.addColorStop(0.5, isLight ? 'rgba(255, 255, 255, 0.78)' : 'rgba(255, 255, 255, 0.94)');
+    specGrad.addColorStop(1.0, 'rgba(255, 255, 255, 0)');
+
+    // LAYER 1: Crisp RESEED halftone dot-matrix wave ribbon (batched by prismatic band!)
     const dotCols = Math.floor(w / 12);
     const dotRows = Math.floor(h / 9);
     const dimDots = [];
-    const hiDots = [];
+    const cyanDots = [];
+    const magDots = [];
+    const emDots = [];
     for (let x = 0; x < dotCols; x++) {
       const nx = x / Math.max(1, dotCols);
-      const scanBoost = Math.exp(-Math.pow((nx - scanX) / 0.08, 2));
+      const scanBoost = Math.exp(-Math.pow((nx - scanX) / 0.085, 2));
       for (let y = 0; y < dotRows; y++) {
         const ny = y / Math.max(1, dotRows);
         const wave = Math.sin(nx * 6.8 + ny * 2.0 + t * 0.65) * 0.52
@@ -671,14 +701,24 @@
         if (band < 0.20) continue;
         const px = x * 12 + 4;
         const py = y * 9 + 4;
-        if ((nx > 0.30 && band > 0.72) || scanBoost > 0.35) hiDots.push([px, py]);
-        else dimDots.push([px, py]);
+        if ((nx > 0.24 && band > 0.70) || scanBoost > 0.34) {
+          const u = nx + phase;
+          if (u > 0.66) magDots.push([px, py]);
+          else if (u < 0.34) emDots.push([px, py]);
+          else cyanDots.push([px, py]);
+        } else {
+          dimDots.push([px, py]);
+        }
       }
     }
-    ctx.fillStyle = isLight ? 'rgba(17, 21, 29, 0.14)' : 'rgba(215, 230, 250, 0.16)';
+    ctx.fillStyle = isLight ? 'rgba(17, 21, 29, 0.13)' : 'rgba(215, 230, 250, 0.15)';
     for (let i = 0; i < dimDots.length; i++) ctx.fillRect(dimDots[i][0], dimDots[i][1], 1.5, 1.5);
-    ctx.fillStyle = isLight ? 'rgba(0, 109, 143, 0.44)' : 'rgba(24, 236, 255, 0.46)';
-    for (let i = 0; i < hiDots.length; i++) ctx.fillRect(hiDots[i][0], hiDots[i][1], 2.2, 2.2);
+    ctx.fillStyle = isLight ? 'rgba(4, 106, 77, 0.42)' : 'rgba(62, 232, 168, 0.46)';
+    for (let i = 0; i < emDots.length; i++) ctx.fillRect(emDots[i][0], emDots[i][1], 2.2, 2.2);
+    ctx.fillStyle = isLight ? 'rgba(0, 100, 130, 0.46)' : 'rgba(24, 236, 255, 0.52)';
+    for (let i = 0; i < cyanDots.length; i++) ctx.fillRect(cyanDots[i][0], cyanDots[i][1], 2.2, 2.2);
+    ctx.fillStyle = isLight ? 'rgba(154, 27, 181, 0.44)' : 'rgba(234, 94, 255, 0.52)';
+    for (let i = 0; i < magDots.length; i++) ctx.fillRect(magDots[i][0], magDots[i][1], 2.2, 2.2);
 
     // LAYER 2: Smooth autonomous 3D perspective wireframe terrain (always spans edge-to-edge at ANY window width!)
     const cols = Math.max(38, Math.ceil(w / 26));
@@ -714,77 +754,93 @@
         const sy = h * 0.46 + ry * scale;
         const elev = Math.max(0, Math.min(1, (50 - vy) / 72));
         const nx = sx / w;
-        const scan = Math.exp(-Math.pow((nx - scanX) / 0.075, 2));
-        rowPts.push({ sx, sy, rz, elev, scan });
+        const scan = Math.exp(-Math.pow((nx - scanX) / 0.085, 2));
+        rowPts.push({ sx, sy, rz, elev, scan, nx });
       }
       pts.push(rowPts);
     }
 
-    // Horizontal wireframe contours with radar-pulse highlight
+    // Horizontal wireframe contours with prismatic colorway + white-hot shimmering laser sweep!
     for (let r = 0; r < rows; r++) {
-      const depthAlpha = 0.10 + (r / rows) * 0.32;
+      const depthAlpha = 0.11 + (r / rows) * 0.34;
       ctx.lineWidth = r % 3 === 0 ? 1.25 : 0.85;
       ctx.beginPath();
       for (let c = 0; c < cols; c++) {
         const p = pts[r][c];
         if (c === 0) ctx.moveTo(p.sx, p.sy); else ctx.lineTo(p.sx, p.sy);
       }
-      ctx.strokeStyle = isLight
-        ? `rgba(0, 109, 143, ${(depthAlpha * 0.72).toFixed(3)})`
-        : `rgba(24, 236, 255, ${(depthAlpha * 0.78).toFixed(3)})`;
+      ctx.strokeStyle = makePrismGrad(depthAlpha * (isLight ? 0.76 : 0.84));
       ctx.stroke();
 
-      // Fast zero-shadowBlur radar-pulse bloom (2-pass wide translucent + sharp core -> 20x faster!)
+      // Fast zero-shadowBlur prismatic radar-pulse bloom + traveling white-hot laser specular core!
       ctx.beginPath();
       let hasPulse = false;
       for (let c = 0; c < cols - 1; c++) {
         const p1 = pts[r][c], p2 = pts[r][c + 1];
-        if (Math.max(p1.scan, p2.scan) < 0.32) continue;
+        if (Math.max(p1.scan, p2.scan) < 0.26) continue;
         hasPulse = true;
         ctx.moveTo(p1.sx, p1.sy);
         ctx.lineTo(p2.sx, p2.sy);
       }
       if (hasPulse) {
         if (!isLight) {
-          ctx.lineWidth = 4.2;
-          ctx.strokeStyle = 'rgba(24, 236, 255, 0.20)';
+          ctx.lineWidth = 5.2;
+          ctx.strokeStyle = pulseBloomGrad;
           ctx.stroke();
         }
-        ctx.lineWidth = 1.6;
-        ctx.strokeStyle = isLight ? 'rgba(0, 109, 143, 0.72)' : 'rgba(130, 248, 255, 0.88)';
+        ctx.lineWidth = 1.85;
+        ctx.strokeStyle = pulseCoreGrad;
+        ctx.stroke();
+        // Shimmering white-hot specular beam riding the crest of the radar sweep
+        ctx.lineWidth = 1.35;
+        ctx.strokeStyle = specGrad;
         ctx.stroke();
       }
     }
 
-    // Cross-grid depth struts
+    // Cross-grid depth struts (subtle cool tint, brightening slightly under the radar sweep)
     ctx.lineWidth = 0.8;
     for (let c = 0; c < cols; c += 2) {
+      let colScan = 0;
       ctx.beginPath();
       for (let r = 0; r < rows; r++) {
         const p = pts[r][c];
+        if (p.scan > colScan) colScan = p.scan;
         if (r === 0) ctx.moveTo(p.sx, p.sy); else ctx.lineTo(p.sx, p.sy);
       }
-      ctx.strokeStyle = isLight ? 'rgba(17, 21, 29, 0.08)' : 'rgba(180, 210, 255, 0.11)';
+      const sa = (isLight ? 0.08 : 0.11) + colScan * (isLight ? 0.14 : 0.22);
+      ctx.strokeStyle = isLight ? `rgba(17, 21, 29, ${sa.toFixed(3)})` : `rgba(195, 222, 255, ${sa.toFixed(3)})`;
       ctx.stroke();
     }
 
-    // Blooming elevation crest diamonds + crosshair glints when radar sweep hits peaks!
+    // Prismatic elevation crest diamonds + white-hot specular crosshair glints when laser hits peaks!
     for (let r = 0; r < rows; r++) {
       for (let c = 0; c < cols; c++) {
         const p = pts[r][c];
-        const intensity = Math.max(p.elev - 0.56, 0) * 1.4 + p.scan * 0.75;
+        const intensity = Math.max(p.elev - 0.54, 0) * 1.45 + p.scan * 0.82;
         if (intensity < 0.22) continue;
-        const a = Math.min(0.95, intensity);
-        const isMagentaPeak = p.elev > 0.82 && c % 3 === 0;
-        const col = isLight
-          ? (isMagentaPeak ? `rgba(123, 19, 148, ${a.toFixed(3)})` : `rgba(0, 109, 143, ${a.toFixed(3)})`)
-          : (isMagentaPeak ? `rgba(234, 94, 255, ${a.toFixed(3)})` : `rgba(24, 236, 255, ${a.toFixed(3)})`);
+        const a = Math.min(0.98, intensity);
+        const u = p.nx + phase;
+        let col;
+        if (p.elev > 0.86 && c % 4 === 0) {
+          col = isLight ? `rgba(143, 78, 0, ${a.toFixed(3)})` : `rgba(255, 190, 59, ${a.toFixed(3)})`;
+        } else if (u > 0.65) {
+          col = isLight ? `rgba(154, 27, 181, ${a.toFixed(3)})` : `rgba(234, 94, 255, ${a.toFixed(3)})`;
+        } else if (u < 0.30) {
+          col = isLight ? `rgba(4, 106, 77, ${a.toFixed(3)})` : `rgba(62, 232, 168, ${a.toFixed(3)})`;
+        } else {
+          col = isLight ? `rgba(0, 100, 130, ${a.toFixed(3)})` : `rgba(24, 236, 255, ${a.toFixed(3)})`;
+        }
         ctx.fillStyle = col;
-        const sz = p.scan > 0.45 ? 3.2 : 2.2;
+        const sz = p.scan > 0.45 ? 3.4 : 2.3;
         ctx.fillRect(p.sx - sz * 0.5, p.sy - sz * 0.5, sz, sz);
-        if (p.scan > 0.55 && p.elev > 0.55) {
-          ctx.fillRect(p.sx - 5, p.sy - 0.5, 10, 1);
-          ctx.fillRect(p.sx - 0.5, p.sy - 5, 1, 10);
+        if (p.scan > 0.52 && p.elev > 0.52) {
+          ctx.fillRect(p.sx - 6, p.sy - 0.5, 12, 1);
+          ctx.fillRect(p.sx - 0.5, p.sy - 6, 1, 12);
+          if (!isLight && p.scan > 0.72) {
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+            ctx.fillRect(p.sx - 1.2, p.sy - 1.2, 2.4, 2.4);
+          }
         }
       }
     }
@@ -1939,15 +1995,9 @@
     const kCo = $('kpi-btn-core');
     if (kCo) kCo.title = `${fmtNum(ov.core_sections)} core sections across ${ov.lineages.length} lineages · Click to view Memory Core`;
 
-    // Reflect real verification status when auto-verify has completed; otherwise show stored seal state.
-    const sealed = ov.chain_scopes > 0;
+    // Reflect real verification status & live seal matrix in the twin hero HUD card.
     syncHeroChainBadge();
-    $('db-meta').textContent = `${ov.db_size_mb} MB`;
-    $('chain-head').textContent = sealed ? ov.latest_chain_head : '—';
-    $('scopes-meta').textContent = String(ov.chain_scopes);
-    const latestFull = ov.latest_occurred_at ? fmtStamp(ov.latest_occurred_at, 'date') : '';
-    $('latest-date').textContent = latestFull ? latestFull.slice(5) : '—';
-    $('latest-date').title = ov.latest_occurred_at ? `${latestFull} (${ov.latest_occurred_at})` : 'No episodes';
+    renderHeroSealMatrix();
     $('footer-rss').textContent = `RAM ${ov.rss_mb} MB`;
 
     const online = !!(state.ops && state.ops.daemon_socket_present);
@@ -2025,7 +2075,7 @@
     const days = calendarWindow(activity, 30);
     const maxDay = Math.max(1, ...days.map((d) => d.total));
     const trackH = Math.round(host.clientHeight) || 42;
-    const summary = `${fmtNum(days.reduce((n, d) => n + d.total, 0))} EP`;
+    const summary = `${fmtNum(days.reduce((n, d) => n + d.total, 0))} EPISODES`;
     days.forEach((d) => {
       const col = el('div', 'spark-col');
       const stack = el('div', 'spark-stack' + (d.total ? '' : ' idle'));
@@ -2037,7 +2087,7 @@
         stack.appendChild(piece);
       });
       col.appendChild(stack);
-      col.addEventListener('mouseenter', () => { $('spark-hover').textContent = `${d.date.slice(5)} · ${d.total} EP`; });
+      col.addEventListener('mouseenter', () => { $('spark-hover').textContent = `${d.date.slice(5)} · ${d.total} EPISODES`; });
       col.addEventListener('mouseleave', () => { $('spark-hover').textContent = summary; });
       host.appendChild(col);
     });
@@ -3307,37 +3357,118 @@
     user:      { label: 'USER PROFILE', desc: 'Tamper-evident chain over user profile & user facts (scope: user)' },
   };
 
+  function renderHeroSealFoot(hovered) {
+    const lEl = $('hero-seal-foot-l');
+    const rEl = $('db-meta');
+    const ov = state.overview;
+    if (!lEl || !rEl || !ov) return;
+    clear(lEl);
+    clear(rEl);
+    if (hovered) {
+      const key = (hovered.scope || '').toLowerCase();
+      const sysMeta = SYSTEM_SCOPES[key];
+      const sw = el('span', 'sf-sw');
+      sw.style.background = sysMeta ? 'var(--text-muted)' : colorFor(hovered.scope);
+      const label = sysMeta ? sysMeta.label : hovered.scope.toUpperCase();
+      lEl.append(
+        sw,
+        document.createTextNode(`${label} · #${hovered.head_seq} · `),
+        el('span', 'sf-hi', shortHash(hovered.head_hash))
+      );
+      if (state.verifyingChain) {
+        rEl.appendChild(el('span', 'sf-hi', 'CHECKING'));
+      } else if (state.verifyResult) {
+        const anomalyText = !state.verifyResult.ok ? (state.verifyResult.anomalies || []).join('\n').toLowerCase() : '';
+        const fault = Boolean(!state.verifyResult.ok && (!anomalyText || anomalyText.includes(key)));
+        rEl.appendChild(el('span', fault ? 'sf-fault' : 'sf-ok', fault ? 'ANOMALY' : 'INTACT'));
+      } else {
+        rEl.textContent = 'SEALED';
+      }
+      return;
+    }
+    const sealed = ov.chain_scopes > 0;
+    lEl.append(
+      document.createTextNode(`${ov.chain_scopes} ${ov.chain_scopes === 1 ? 'SCOPE' : 'SCOPES'} · `),
+      el('span', 'sf-hi', sealed ? ov.latest_chain_head : '—')
+    );
+    rEl.textContent = `${ov.db_size_mb} MB`;
+  }
+
+  function renderHeroSealMatrix() {
+    const host = $('hero-seal-matrix');
+    if (!host) return;
+    clear(host);
+    const heads = (state.ops && state.ops.integrity_heads) || [];
+    if (!heads.length) {
+      host.appendChild(el('div', 'seal-matrix-empty'));
+      renderHeroSealFoot(null);
+      return;
+    }
+    // Order: agent lineages first (descending seq), then system stores on the right
+    const agents = [];
+    const sys = [];
+    heads.forEach((h) => {
+      if (SYSTEM_SCOPES[(h.scope || '').toLowerCase()]) sys.push(h);
+      else agents.push(h);
+    });
+    const ordered = [...agents, ...sys];
+    host.classList.toggle('dense', ordered.length > 32);
+
+    const maxLog = Math.max(1, ...ordered.map((h) => Math.log10(Math.max(10, Number(h.head_seq || 1)))));
+    const anomalyText = (state.verifyResult && !state.verifyResult.ok)
+      ? (state.verifyResult.anomalies || []).join('\n').toLowerCase()
+      : '';
+
+    ordered.forEach((h) => {
+      const key = (h.scope || '').toLowerCase();
+      const isSys = Boolean(SYSTEM_SCOPES[key]);
+      const cell = el('div', 'seal-cell');
+      const ratio = Math.log10(Math.max(10, Number(h.head_seq || 1))) / maxLog;
+      const pct = Math.round(38 + ratio * 62);
+      cell.style.height = `${pct}%`;
+      cell.style.setProperty('--cell-bg', isSys ? (state.theme === 'light' ? '#7a869a' : '#526580') : colorFor(h.scope));
+      if (state.verifyingChain) {
+        cell.classList.add('busy');
+      } else if (state.verifyResult) {
+        const fault = Boolean(!state.verifyResult.ok && (!anomalyText || anomalyText.includes(key)));
+        cell.classList.add(fault ? 'fault' : 'ok');
+      }
+      cell.addEventListener('mouseenter', () => renderHeroSealFoot(h));
+      cell.addEventListener('mouseleave', () => renderHeroSealFoot(null));
+      host.appendChild(cell);
+    });
+    renderHeroSealFoot(null);
+  }
+
   function syncHeroChainBadge() {
     const ov = state.overview;
     const badge = $('chain-badge');
     const txt = $('chain-badge-text');
     const card = $('btn-hero-chain');
-    const rule = $('hero-card-rule');
     if (!ov || !badge || !txt) return;
     const sealed = ov.chain_scopes > 0;
     const algo = formatAlgoName(ov.latest_chain_algo || 'sha256');
     badge.classList.remove('ok', 'busy', 'fault', 'muted');
     if (card) card.classList.remove('fault');
-    if (rule) rule.classList.remove('ok', 'busy', 'fault');
 
     if (!sealed) {
       txt.textContent = 'UNSEALED';
       badge.classList.add('muted');
       if (card) card.title = 'No cryptographic seal heads recorded yet · Click to open 05 OPS & MCP';
+      renderHeroSealMatrix();
       return;
     }
     if (state.verifyingChain) {
       txt.textContent = 'VERIFYING…';
       badge.classList.add('busy');
-      if (rule) rule.classList.add('busy');
       if (card) card.title = 'Verifying cryptographic seal chain…';
+      renderHeroSealMatrix();
       return;
     }
     if (state.verifyResult) {
       if (state.verifyResult.ok) {
         txt.textContent = `VERIFIED · ${algo}`;
         badge.classList.add('ok');
-        if (rule) rule.classList.add('ok');
         if (card) card.title = `Verified intact across ${state.verifyResult.scopes_verified} scopes (${fmtStamp(state.verifyResult.checked_at, 'full')}) · Click to open 05 OPS & MCP`;
       } else {
         txt.textContent = `TAMPER ALERT · ${state.verifyResult.anomaly_count}`;
@@ -3346,13 +3477,14 @@
           card.classList.add('fault');
           card.title = 'Cryptographic integrity anomaly detected! Click to inspect in 05 OPS & MCP.';
         }
-        if (rule) rule.classList.add('fault');
       }
+      renderHeroSealMatrix();
       return;
     }
     txt.textContent = `SEALED · ${algo}`;
     badge.classList.add('muted');
     if (card) card.title = 'Stored seal head — automatic integrity check queued · Click to open 05 OPS & MCP';
+    renderHeroSealMatrix();
   }
 
   let lastAutoVerifyKey = '';
@@ -10521,6 +10653,7 @@
     renderLineageBars(state.overview.lineages);
     renderHatchBar(state.overview.lineages);
     renderSparkline((state.ops && state.ops.activity_30d) || []);
+    renderHeroSealMatrix();
     renderFeed();
     if (state.coreSections.length) {
       renderCoreTabs();
@@ -10768,6 +10901,9 @@
   $('kpi-btn-links').addEventListener('click', () => switchView('graph'));
   $('kpi-btn-core').addEventListener('click', () => switchView('memory'));
   $('btn-hero-chain').addEventListener('click', () => switchView('ops'));
+  $('btn-hero-chain').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); switchView('ops'); }
+  });
   $('btn-theme').addEventListener('click', toggleTheme);
   $('search-idx-pill').addEventListener('click', (e) => {
     e.stopPropagation();

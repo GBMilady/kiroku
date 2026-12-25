@@ -768,30 +768,28 @@ button:disabled { cursor: not-allowed; }
 .spark-stack.idle { background: var(--border-bright); }
 .spark-piece { width: 100%; flex: 0 1 0px; min-height: 1px; }
 
-/* HERO TELEMETRY CARD (TWIN 82PX HUD INSTRUMENT TO 30D PULSE) */
+/* HERO TELEMETRY CARD (VISUAL TWIN LIVE SEAL MATRIX TO 30D PULSE) */
 .hero-card {
-  width: 376px; height: 82px; padding: 8px 13px; border: 1px solid var(--border-bright);
+  width: 364px; height: 82px; padding: 8px 12px 7px; border: 1px solid var(--border-bright);
   background: rgba(18, 24, 35, 0.86); -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);
-  display: flex; flex-direction: column; justify-content: space-between; flex-shrink: 0;
-  text-align: left; cursor: pointer; font-family: var(--mono);
+  display: flex; flex-direction: column; justify-content: space-between; gap: 5px; flex-shrink: 0;
+  cursor: pointer; font-family: var(--mono);
   transition: border-color 120ms ease, background 120ms ease;
 }
 .hero-card:hover { border-color: var(--cyan); background: rgba(20, 29, 43, 0.94); }
 [data-theme="light"] .hero-card:hover { border-color: var(--cyan); background: rgba(242, 239, 232, 0.98); }
 .hero-card.fault { border-color: rgba(239, 68, 68, 0.65); }
 .hero-card.fault .hud-corner { border-color: #ef4444; }
-.hero-card.fault .hc-v.hash { color: #fca5a5; text-shadow: none; }
-[data-theme="light"] .hero-card.fault .hc-v.hash { color: #b91c1c; }
-.hero-card-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; height: 18px; white-space: nowrap; }
+.hero-card-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; height: 18px; white-space: nowrap; flex-shrink: 0; }
 .hero-card-row > * { min-width: 0; }
 
 .chain-pill {
-  display: inline-flex; align-items: center; gap: 6px;
-  height: 19px; padding: 0 7px;
-  font-family: var(--mono); font-size: 9.5px; font-weight: 800; letter-spacing: 0.09em; white-space: nowrap;
+  display: inline-flex; align-items: center; gap: 5px;
+  height: 18px; padding: 0 7px;
+  font-family: var(--mono); font-size: 9px; font-weight: 800; letter-spacing: 0.09em; white-space: nowrap;
   border: 1px solid var(--border-bright); background: var(--surface-2); color: var(--text-dim);
 }
-.chain-pill .cp-dot { width: 6px; height: 6px; flex-shrink: 0; background: var(--text-muted); }
+.chain-pill .cp-dot { width: 5px; height: 5px; flex-shrink: 0; background: var(--text-muted); }
 .chain-pill.ok {
   border-color: rgb(var(--emerald-rgb) / 0.45); background: rgb(var(--emerald-rgb) / 0.1); color: var(--emerald);
 }
@@ -806,28 +804,36 @@ button:disabled { cursor: not-allowed; }
 [data-theme="light"] .chain-pill.fault { color: #b91c1c; background: rgba(220, 38, 38, 0.1); }
 .chain-pill.fault .cp-dot { background: #ef4444; box-shadow: 0 0 6px rgba(239, 68, 68, 0.75); }
 
-.hero-card-rule { height: 1px; background: var(--border); position: relative; overflow: hidden; flex-shrink: 0; }
-.hero-card-rule.ok { background: linear-gradient(90deg, rgb(var(--emerald-rgb) / 0.55) 0%, var(--border) 62%); }
-.hero-card-rule.fault { background: linear-gradient(90deg, rgba(239, 68, 68, 0.85) 0%, var(--border) 72%); }
-.hero-card-rule.busy::after {
-  content: ''; position: absolute; inset: 0; width: 44%;
-  background: var(--prism-verify);
-  animation: heroVerifySweep 1.2s linear infinite;
+.seal-matrix {
+  flex: 1; min-height: 22px; display: flex; align-items: flex-end; gap: 3px;
 }
-@keyframes heroVerifySweep { 0% { transform: translateX(-110%); } 100% { transform: translateX(360%); } }
+.seal-matrix.dense { gap: 1px; }
+.seal-cell {
+  flex: 1; min-width: 2px; position: relative; cursor: pointer;
+  background: var(--cell-bg, var(--border-bright)); opacity: 0.88;
+  border-top: 2px solid var(--border-bright);
+  transition: opacity 100ms ease, filter 100ms ease;
+}
+.seal-cell.ok { border-top-color: var(--emerald); }
+.seal-cell.busy { border-top-color: var(--cyan); animation: pulse 1.2s ease-in-out infinite; }
+.seal-cell.fault { background: #ef4444; border-top-color: #ffffff; opacity: 1; }
+.seal-matrix:hover .seal-cell:not(:hover) { opacity: 0.36; }
+.seal-cell:hover { opacity: 1 !important; filter: brightness(1.28); }
+.seal-matrix-empty {
+  width: 100%; height: 2px; background: var(--border-bright); align-self: flex-end;
+}
 
-.hero-card-grid {
-  display: grid; grid-template-columns: 1.25fr 0.65fr 0.95fr 0.85fr;
-  gap: 10px; align-items: end;
+.seal-foot {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  height: 14px; font-size: 9.5px; font-weight: 700; font-variant-numeric: tabular-nums;
+  color: var(--text-dim); white-space: nowrap; overflow: hidden; flex-shrink: 0;
 }
-.hc-col { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.hc-col.r { text-align: right; }
-.hc-k { font-size: 8.5px; font-weight: 800; letter-spacing: 0.11em; color: var(--text-muted); }
-.hc-v {
-  font-size: 11.5px; font-weight: 800; color: var(--white); font-variant-numeric: tabular-nums;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
-.hc-v.hash { color: var(--cyan); }
+.seal-foot-l { display: inline-flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.seal-foot-r { color: var(--text-muted); flex-shrink: 0; }
+.sf-hi { color: var(--cyan); font-weight: 800; }
+.sf-ok { color: var(--emerald); font-weight: 800; }
+.sf-fault { color: #ef4444; font-weight: 800; }
+.sf-sw { width: 6px; height: 6px; display: inline-block; flex-shrink: 0; }
 
 .inv-pill {
   background: var(--inv-bg); color: var(--inv-fg);
@@ -3514,11 +3520,11 @@ mark.hl { background: rgb(var(--cyan-rgb) / 0.2); color: var(--white); font-weig
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
-  .hero-card-rule.busy::after { display: none; }
 }
 
 /* Pause ambient GPU keyframe layers when window is unfocused/hidden so idle GPU burn stays zero */
-body.window-inactive .hero-card-rule.busy::after,
+body.window-inactive .seal-cell.busy,
+body.window-inactive .chain-pill.busy .cp-dot,
 body.window-inactive .pulse-dot,
 body.window-inactive .idx-dot,
 body.window-inactive .search-idx-fill::after,
