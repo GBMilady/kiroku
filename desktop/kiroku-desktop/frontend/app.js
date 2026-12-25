@@ -1922,6 +1922,7 @@
     animateCounter($('kpi-core'), ov.core_sections);
 
     // Reflect real verification status when auto-verify has completed; otherwise show stored seal state.
+    const sealed = ov.chain_scopes > 0;
     syncHeroChainBadge();
     $('db-meta').textContent = `SQLITE · ${ov.db_size_mb} MB`;
     $('chain-head').textContent = sealed ? `#${ov.latest_chain_head}` : '—';
