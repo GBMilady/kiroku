@@ -5,6 +5,30 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ---
 
+## [1.4.11] — 2026-12-24
+
+### Added
+- **SQLite Schema v4 (`v4_compact_storage_and_contentless_raw_fts`) — Major Storage & Scaling Pass ([#34](https://github.com/GBMilady/kiroku/issues/34)–[#39](https://github.com/GBMilady/kiroku/issues/39)):**
+  - **On-disk compact vector storage & incremental `vec_cache` slab append ([#35](https://github.com/GBMilady/kiroku/issues/35), `config.rs`, `embedder.rs`, `storage.rs`, `main.rs`):**
+    - Added `[embedder] storage_quant` (`"auto"` default: symmetric `i8` [`"K8"`] for `raw_index` [3.97× smaller] and IEEE-754 `f16` [`"KH"`] for `episodes`/`chapters`/`facts` [2× smaller, lossless top-10 recall]; also `"i8"`, `"f16"`, `"f32"`), transparently readable alongside legacy `f32` blobs with zero-math `i8` slab memcpy loading.
+    - Added `kiroku embed-missing --repack [--vacuum]` for CAS-guarded, 1,000-row streaming in-place vector repacking without re-running ONNX inference.
+    - Added `idx_embeddings_type_model_updated` and monotonic `embeddings.rowid`-keyed `try_fetch_scope_slab_delta` for O(delta) incremental `vec_cache` appends immune to 1-second UTC clock collisions, plus release-mode non-finite `K8`/`f16` hardening and exact `f16` subnormal rounding (`unb < -25`).
+  - **Contentless-delete `raw_index_fts`, transparent Zstd `raw_index.content` & `kiroku compact` ([#36](https://github.com/GBMilady/kiroku/issues/36), `integrity.rs`, `storage.rs`, `backup.rs`, `main.rs`):**
+    - Upgraded `raw_index_fts` to `content='', contentless_delete=1` under Schema v4's `.restore.lock` + daemon-stop + verified `v3-to-v4` pre-migration backup safety gates, eliminating the redundant `raw_index_fts_content` shadow table.
+    - Added transparent Zstd level-3 compression for `raw_index.content` (`>= 128 B` and `<= 32 MiB`) with a 32 MiB decompression safety cap, preserving exact plaintext UTF-8 HMAC/SHA-256 chain parity and mapping corrupted Zstd blobs to scoped `raw_index_tampered` anomalies without aborting cross-lineage verifies.
+    - Added `kiroku compact [--no-vacuum]` (repacks vectors, Zstd-compresses legacy raw turns with `content_sha256` CAS guards, runs FTS5 `optimize` + `VACUUM`, and immediately resynchronizes contentless `raw_index_fts` after `VACUUM` so implicit `rowid` renumbering across `DELETE` gaps can never desync FTS5 joins). Reduces a live ~320 MiB store to ~125 MiB (`2.56×` smaller) with zero integrity anomalies.
+  - **Embedder config-drift detection, daemon rotation & CLI model parity ([#34](https://github.com/GBMilady/kiroku/issues/34), `config.rs`, `embedder.rs`, `daemon.rs`, `storage.rs`, `setup.rs`, `main.rs`):**
+    - Added `kv_meta` storing the 8-field `embedder_vector_fingerprint` (auto-stamped on fresh writes when consistent; compares live `embeddings.(model, dims)` on unseeded legacy DBs so real drift is never laundered).
+    - Added `.daemon_embedder_sig` + `[embedder]` hash in `binary_build_signature_for_config`, live on-disk `config.toml` comparison in `kiroku_boot` / `kiroku doctor` (`EMBEDDER DRIFT` nudges), full 16-var `KIROKU_EMBED*` env scrubbing on daemon spawn when `config.toml` exists, custom `<data_dir>/models/<slug>/` BYO ONNX discovery & fingerprinting, `kiroku init --download-only`, and `kiroku models list | uninstall`.
+  - **Configurable tiered full-vs-slim backups & Zstd archives ([#37](https://github.com/GBMilady/kiroku/issues/37), `config.rs`, `backup.rs`):**
+    - Added `[backup] keep_full_snapshots` (default `2`, `0` = slim-only, `-1` = keep full everywhere) and `compression = "gzip" | "zstd"`. Older retained snapshots lazily convert full → SHA-256-verified slim on the fly with atomic `manifest.json` updates, and `kiroku restore` transparently verifies & restores `.zst`/`.gz` snapshots across regular dirs, vault roots, `snapshots/`, and direct file paths (including 0-episode multi-scope slim DBs).
+  - **3-gate delayed post-migration cleanup & `kiroku gc` ([#38](https://github.com/GBMilady/kiroku/issues/38), `config.rs`, `backup.rs`, `setup.rs`, `main.rs`):**
+    - Added `[backup] pre_migration_retention_days` (default `3`, `0` = never auto-prune), `storage_hygiene` in `kiroku doctor` (lazy verification keeping `doctor` fast and read-only), and `kiroku gc [--apply] [--include-extracted]`. Enforces 3 safety gates (grace age, lazy live `verify_integrity` clean, and newest-first SHA-256-verified newer regular backup) plus symlink, live-lock, and live-PID guards.
+  - **Bounded offsite Git vault history ([#39](https://github.com/GBMilady/kiroku/issues/39), `config.rs`, `backup.rs`, `main.rs`):**
+    - Added `[backup] vault_keep_commits` (default `3`, `0` = unlimited append-only history), fixed `snapshots/` staging in `sync_offsite_vault`, honored `[backup] compression` for vault slim DBs & replays, serialized vault syncs via `.kiroku-vault.lock` + atomic archive writes, and added conflict-free `git commit-tree` + CAS `update-ref` + `--force-with-lease` push + post-push `git gc --prune=now` so `.git/objects/pack` stays bounded without downgrading binary DB snapshots.
+
+---
+
 ## [1.4.10] — 2026-12-24
 
 ### Added

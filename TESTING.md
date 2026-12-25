@@ -23,6 +23,7 @@ cargo build --release --locked
 ```
 
 - All tests use temp directories, and nothing reads the real `~/.claude`, `~/.codex`, `~/.hermes` or `<data_dir>`.
+- When `<data_dir>/config.toml` exists on disk, the shared local daemon treats `[embedder]` in `config.toml` as authoritative and scrubs inherited client `KIROKU_EMBED*` env vars on spawn (preventing multi-harness ping-pong). In isolated daemon tests, either omit `config.toml` (`ChronicleConfig::for_test`) or write `[embedder]` directly into `<tmp>/data/config.toml`.
 - HTTP embedders and rerankers are tested against small `std::net::TcpListener` mock servers bound to `127.0.0.1:0`. These reproduce real server behaviour, including responses in shuffled `index` order, wrong vector counts and dimensions, `5xx` retries, and llama.cpp's `input (N tokens) is too large to process` errors.
 - Harness extractors are tested against fixture files and fixture SQLite databases built in the test, matching each harness's real schema.
 
