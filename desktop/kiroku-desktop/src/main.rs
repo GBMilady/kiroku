@@ -1061,10 +1061,11 @@ fn get_top_hubs(state: State<'_, AppState>, limit: Option<usize>) -> Result<Vec<
 fn get_causal_graph(
     state: State<'_, AppState>,
     center_id: Option<String>,
+    max_hops: Option<u8>,
 ) -> Result<CausalGraph, String> {
     state
         .store
-        .causal_graph(center_id.as_deref())
+        .causal_graph_with_hops(center_id.as_deref(), max_hops.unwrap_or(2).clamp(1, 4))
         .map_err(|e| e.to_string())
 }
 

@@ -1938,9 +1938,20 @@ impl DesktopStore {
     }
 
     pub fn causal_graph(&self, center_id: Option<&str>) -> Result<CausalGraph> {
+        self.causal_graph_with_hops(center_id, 2)
+    }
+
+    pub fn causal_graph_with_hops(
+        &self,
+        center_id: Option<&str>,
+        max_hops: u8,
+    ) -> Result<CausalGraph> {
         self.daemon_rpc_typed(
             "chronicle/causal_graph",
-            serde_json::json!({ "center_id": center_id }),
+            serde_json::json!({
+                "center_id": center_id,
+                "max_hops": max_hops.clamp(1, 4),
+            }),
         )
     }
 

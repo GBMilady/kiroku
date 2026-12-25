@@ -1486,3 +1486,74 @@ fn test_chronicle_fact_history_and_latest_only_ledger() {
     .unwrap();
     assert_eq!(bad["error"]["code"], -32602);
 }
+
+#[test]
+fn test_causal_graph_configurable_max_hops_cross_lineage_and_evidence() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_cfg(&tmp);
+    let store = ChronicleStore::open(cfg).unwrap();
+
+    let mk = |title: &str, agent: &str, caused_by: Option<&str>| {
+        store
+            .record_episode(
+                title,
+                &format!("Cross-lineage hop test node {title}."),
+                RecordEpisodeOpts {
+                    author_agent: Some(agent),
+                    visibility: "group",
+                    category: "engineering",
+                    caused_by: caused_by.map(|id| vec![id.to_string()]).unwrap_or_default(),
+                    embed: false,
+                    ..RecordEpisodeOpts::default()
+                },
+            )
+            .unwrap()
+    };
+
+    // Build a 4-hop cross-lineage chain: n0(neon) -> n1(opus) -> n2(savant) -> n3(qwen) -> n4(grok)
+    let n0 = mk("Hop 0 Root", "neon", None);
+    let n1 = mk("Hop 1 Opus", "opus", Some(&n0.id));
+    let n2 = mk("Hop 2 Savant", "savant", Some(&n1.id));
+    let n3 = mk("Hop 3 Qwen", "qwen", Some(&n2.id));
+    let n4 = mk("Hop 4 Grok", "grok", Some(&n3.id));
+
+    // Default (omitted max_hops) == 2 hops (n0, n1, n2)
+    let g_def = dispatch(
+        &store,
+        "chronicle/causal_graph",
+        &json!({ "center_id": n0.id }),
+    )
+    .unwrap();
+    assert_eq!(g_def["nodes"].as_array().unwrap().len(), 3);
+
+    // 1-hop == n0, n1
+    let g1 = dispatch(
+        &store,
+        "chronicle/causal_graph",
+        &json!({ "center_id": n0.id, "max_hops": 1 }),
+    )
+    .unwrap();
+    assert_eq!(g1["nodes"].as_array().unwrap().len(), 2);
+
+    // 3-hop == n0, n1, n2, n3
+    let g3 = dispatch(
+        &store,
+        "chronicle/causal_graph",
+        &json!({ "center_id": n0.id, "max_hops": 3 }),
+    )
+    .unwrap();
+    let g3_nodes = g3["nodes"].as_array().unwrap();
+    assert_eq!(g3_nodes.len(), 4);
+    assert!(g3_nodes.iter().any(|n| n["id"] == n3.id && n["hop"] == 3));
+
+    // 4-hop (and out-of-range clamp 99 -> 4) == all 5 cross-lineage nodes
+    let g4 = dispatch(
+        &store,
+        "chronicle/causal_graph",
+        &json!({ "center_id": n0.id, "max_hops": 99 }),
+    )
+    .unwrap();
+    let g4_nodes = g4["nodes"].as_array().unwrap();
+    assert_eq!(g4_nodes.len(), 5);
+    assert!(g4_nodes.iter().any(|n| n["id"] == n4.id && n["hop"] == 4));
+}

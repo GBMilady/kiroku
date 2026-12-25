@@ -270,8 +270,14 @@
                   <button class="seg-btn" id="btn-dim-2d">2D</button>
                   <button class="seg-btn active" id="btn-dim-3d">3D</button>
                 </div>
-                <button class="mini-btn" id="btn-graph-scope" title="Global constellation / 2-hop focus">◉ GLOBAL</button>
-                <button class="mini-btn" id="btn-evidence-mode" title="Epistemic &amp; evidence badges">▪ EVIDENCE: OFF</button>
+                <button class="mini-btn" id="btn-graph-scope" data-tip="Toggle global galaxy vs focused causal hops">◉ GLOBAL</button>
+                <div class="seg-toggle graph-hop-seg hidden" id="graph-hop-seg" role="group" aria-label="Focus hop depth" data-tip="Focus traversal depth (1–4 hops)">
+                  <button class="seg-btn" type="button" data-hops="1">1H</button>
+                  <button class="seg-btn active" type="button" data-hops="2">2H</button>
+                  <button class="seg-btn" type="button" data-hops="3">3H</button>
+                  <button class="seg-btn" type="button" data-hops="4">4H</button>
+                </div>
+                <button class="mini-btn" id="btn-evidence-mode" data-tip="Epistemic &amp; evidence overlay">▪ EVIDENCE: OFF</button>
                 <span class="leg-item"><i class="leg-line leg-caused"></i>caused_by</span>
                 <span class="leg-item"><i class="leg-line leg-linked"></i>linked_to</span>
                 <button class="mini-btn" id="btn-zoom-in" aria-label="Zoom in">+</button>

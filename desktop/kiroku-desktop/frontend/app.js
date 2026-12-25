@@ -184,6 +184,7 @@
     graph: null,
     graphAllMode: true,
     graph3dMode: true,
+    graphMaxHops: 2,
     graphTransform: { x: 0, y: 0, scale: 1 },
     _labelEase: new Map(),
     _nodeAnim: new Map(),
@@ -1101,25 +1102,33 @@
       return coords;
     }
 
-    // 2-HOP FOCUSED ORBITAL MODE
-    const hop0 = gData.nodes.filter((n) => n.hop === 0);
-    const hop1 = gData.nodes.filter((n) => n.hop === 1);
-    const hop2 = gData.nodes.filter((n) => n.hop >= 2);
-    hop0.forEach((n) => coords.set(n.id, { x: 0, y: 0, z: 0 }));
-    hop1.forEach((n, i) => {
-      const y = hop1.length === 1 ? 0 : 1 - (i / Math.max(1, hop1.length - 1)) * 2;
-      const radiusAtY = Math.sqrt(Math.max(0, 1 - y * y));
-      const theta = golden * i;
-      const R = 180;
-      coords.set(n.id, { x: Math.cos(theta) * radiusAtY * R, y: y * R * 0.74, z: Math.sin(theta) * radiusAtY * R });
+    // MULTI-HOP FOCUSED ORBITAL MODE (1..4 concentric shells)
+    const hopRadii = [0, 175, 295, 410, 520];
+    const hopTiltY = [0, 0.74, 0.78, 0.72, 0.66];
+    const byHop = new Map();
+    gData.nodes.forEach((n) => {
+      const h = Math.max(0, Math.min(4, Number(n.hop) || 0));
+      if (!byHop.has(h)) byHop.set(h, []);
+      byHop.get(h).push(n);
     });
-    hop2.forEach((n, i) => {
-      const y = hop2.length === 1 ? 0 : 1 - (i / Math.max(1, hop2.length - 1)) * 2;
-      const radiusAtY = Math.sqrt(Math.max(0, 1 - y * y));
-      const theta = golden * (i + 7);
-      const R = 325;
-      coords.set(n.id, { x: Math.cos(theta) * radiusAtY * R, y: y * R * 0.78, z: Math.sin(theta) * radiusAtY * R });
-    });
+    (byHop.get(0) || []).forEach((n) => coords.set(n.id, { x: 0, y: 0, z: 0 }));
+    for (let h = 1; h <= 4; h++) {
+      const list = byHop.get(h) || [];
+      if (!list.length) continue;
+      const R = hopRadii[h];
+      const yScale = hopTiltY[h];
+      const phase = h * 7;
+      list.forEach((n, i) => {
+        const y = list.length === 1 ? 0 : 1 - (i / Math.max(1, list.length - 1)) * 2;
+        const radiusAtY = Math.sqrt(Math.max(0, 1 - y * y));
+        const theta = golden * (i + phase);
+        coords.set(n.id, {
+          x: Math.cos(theta) * radiusAtY * R,
+          y: y * R * yScale,
+          z: Math.sin(theta) * radiusAtY * R,
+        });
+      });
+    }
     return coords;
   }
 
@@ -1144,7 +1153,7 @@
     const z2 = pt.y * sp + z1 * cp;
 
     const fov = 720 * zoom;
-    const camDist = state.graphAllMode ? 880 : 640;
+    const camDist = state.graphAllMode ? 880 : (640 + Math.max(0, state.graphMaxHops - 2) * 115);
     const denom = Math.max(110, camDist + z2);
     const scale = fov / denom;
     return {
@@ -1237,8 +1246,10 @@
       drawOrbitalRing(415, 0, 0, pal.ring2, true);
     } else {
       drawOrbitalRing(175, 0, 0, pal.ring1, false);
-      drawOrbitalRing(315, 0.28, -0.18, pal.ring2, true);
-      if (state.graph3dMode) drawOrbitalRing(245, Math.PI * 0.42, 0.35, pal.ring3, true);
+      if (state.graphMaxHops >= 2) drawOrbitalRing(295, 0.24, -0.16, pal.ring2, true);
+      if (state.graphMaxHops >= 3) drawOrbitalRing(410, -0.18, 0.22, pal.ring3, true);
+      if (state.graphMaxHops >= 4) drawOrbitalRing(520, 0.14, -0.24, pal.ring3, true);
+      if (state.graph3dMode && state.graphMaxHops <= 2) drawOrbitalRing(245, Math.PI * 0.42, 0.35, pal.ring3, true);
     }
 
     const projMap = new Map();
@@ -1419,7 +1430,7 @@
 
       const restR = isFull
         ? (isCenter ? 10.5 : isChapter ? 6.2 : isHub ? 5.8 : n.hop === 1 ? 4.2 : 3.0)
-        : (isCenter ? 14.5 : n.hop === 1 ? 10 : 7.5);
+        : (isCenter ? 14.5 : n.hop === 1 ? 10 : n.hop === 2 ? 7.5 : n.hop === 3 ? 6.0 : 5.0);
       const orbitNodeScale = state.graph3dMode ? (0.62 + 0.66 * depthT) : 1;
       const maxNodeScale = state.graph3dMode ? 1.36 : 1.18;
       const effNodeScale = orbitNodeScale + (maxNodeScale - orbitNodeScale) * emph;
@@ -1536,23 +1547,28 @@
     };
 
     // Draw queued HUD callout tags in true back-to-front 3D painter's order (hover/selected pop to forefront!)
+    const focusCardBudget = gData.nodes.length <= 28
+      ? 60
+      : Math.min(28, 16 + Math.max(0, Math.round((state.orbit.zoom - 1.0) * 6)));
     const globalCardBudget = isFull
       ? (focusId
         ? Math.min(10, 6 + Math.max(0, Math.floor((state.orbit.zoom - 1.2) * 2.5)))
         : (state.orbit.zoom >= 1.22
           ? Math.min(12, Math.round(3 + (state.orbit.zoom - 1.15) * 4.2))
           : (state.orbit.pointerInside ? 3 : (state.orbit.selectedId ? 1 : 0))))
-      : 60;
+      : focusCardBudget;
     const maxLabels = globalCardBudget;
     const refX = state.orbit.pointerInside ? state.orbit.pointerX : w * 0.5;
     const refY = state.orbit.pointerInside ? state.orbit.pointerY : h * 0.5;
     const priorityScore = (l) => {
       if (l.isHover) return 10000;
       if (l.isSel) return 9000;
+      if (l.isCenter) return 8500;
       if (focusId && neighbors.has(l.item.node.id)) return 7500 + (degMap.get(l.item.node.id) || 0) * 15;
       const dist = Math.hypot(l.item.sx - refX, l.item.sy - refY);
       const deg = degMap.get(l.item.node.id) || 0;
-      return l.item.depthT * 320 + deg * 28 - dist * 0.55;
+      const hopBonus = isFull ? 0 : Math.max(0, 3 - (l.item.node.hop || 0)) * 180;
+      return hopBonus + l.item.depthT * 320 + deg * 28 - dist * 0.55;
     };
     const rank = (l) => (l.isHover ? 2 : l.isSel ? 1 : 0);
     // Select top candidates first, then paint back-to-front by Z depth (with hover/selected at forefront)
@@ -3726,7 +3742,9 @@
       const fetchHubs = reloadHubs || !state.hubs.length || live;
       [hubs, graph] = await Promise.all([
         fetchHubs ? invoke('get_top_hubs', { limit: state.hubsLimit }) : state.hubs,
-        state.graphAllMode ? invoke('get_full_graph') : invoke('get_causal_graph', { centerId: centerId || null }),
+        state.graphAllMode
+          ? invoke('get_full_graph')
+          : invoke('get_causal_graph', { centerId: centerId || null, maxHops: state.graphMaxHops }),
       ]);
       if (seq !== graphSeq) return;
       state.hubs = hubs;
@@ -3737,7 +3755,7 @@
       return;
     }
 
-    const nextSig = `${state.graphAllMode ? 'all' : '2h'}|${graph.center_id || ''}|${graph.nodes.map((n) => `${n.id}:${n.hop}:${n.kind || ''}:${n.author_agent || ''}:${avatarSigFor(n.author_agent)}:${n.epistemic_status || ''}:${n.investigation_status || ''}:${fnv1a(n.title)}`).join(',')}|${graph.edges.map((e) => `${e.src_id}>${e.target_id}:${e.rel_type}`).join(',')}`;
+    const nextSig = `${state.graphAllMode ? 'all' : `${state.graphMaxHops}h`}|${graph.center_id || ''}|${graph.nodes.map((n) => `${n.id}:${n.hop}:${n.kind || ''}:${n.author_agent || ''}:${avatarSigFor(n.author_agent)}:${n.epistemic_status || ''}:${n.investigation_status || ''}:${fnv1a(n.title)}`).join(',')}|${graph.edges.map((e) => `${e.src_id}>${e.target_id}:${e.rel_type}`).join(',')}`;
     if (live && state.graph && nextSig === lastGraphSig) {
       renderHubList();
       return;
@@ -3751,6 +3769,7 @@
     const keepNode = prevSelectedId ? g.nodes.find((n) => n.id === prevSelectedId) : null;
     $('btn-graph-scope').classList.toggle('active', state.graphAllMode);
     $('btn-graph-scope').setAttribute('aria-pressed', String(state.graphAllMode));
+    if (typeof state._syncGraphHopUi === 'function') state._syncGraphHopUi();
     $('graph-meta').textContent = `${g.nodes.length} NODES · ${g.edges.length} EDGES`;
     $('graph-meta').title = '';
 
@@ -4295,10 +4314,38 @@
       applyGraphTransform();
     }, { passive: false });
 
+    const GRAPH_PREFS_KEY = 'kiroku.graph.prefs';
+    const saveGraphPrefs = () => {
+      try {
+        localStorage.setItem(GRAPH_PREFS_KEY, JSON.stringify({
+          dim3d: Boolean(state.graph3dMode),
+          allMode: Boolean(state.graphAllMode),
+          maxHops: Math.max(1, Math.min(4, Number(state.graphMaxHops) || 2)),
+          evidence: state.evidenceOverlayTouched ? Boolean(state.evidenceOverlay) : null,
+        }));
+      } catch (_) { /* storage disabled */ }
+    };
+    const syncGraphHopUi = () => {
+      const seg = $('graph-hop-seg');
+      if (!seg) return;
+      seg.classList.toggle('hidden', state.graphAllMode);
+      seg.querySelectorAll('.seg-btn[data-hops]').forEach((btn) => {
+        const h = Number(btn.dataset.hops);
+        const active = h === state.graphMaxHops;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-pressed', String(active));
+      });
+    };
+    state._saveGraphPrefs = saveGraphPrefs;
+    state._syncGraphHopUi = syncGraphHopUi;
+
     const syncGraphSurface = () => {
       const useCanvas = state.graph3dMode || state.graphAllMode;
       $('btn-dim-3d').classList.toggle('active', state.graph3dMode);
       $('btn-dim-2d').classList.toggle('active', !state.graph3dMode);
+      $('btn-graph-scope').classList.toggle('active', state.graphAllMode);
+      $('btn-graph-scope').setAttribute('aria-pressed', String(state.graphAllMode));
+      syncGraphHopUi();
       $('causal-3d').classList.toggle('hidden', !useCanvas);
       $('graph-3d-hint').classList.toggle('hidden', !useCanvas || !(state.graph && state.graph.nodes.length));
       $('graph-ev-legend').classList.toggle('centered', !useCanvas); // the 2D columns leave the middle free
@@ -4310,14 +4357,32 @@
     };
     const setGraphDim = (is3d) => {
       state.graph3dMode = is3d;
+      saveGraphPrefs();
       syncGraphSurface();
     };
     state._syncGraphSurface = syncGraphSurface;
     state._setGraphDim = setGraphDim;
 
     $('btn-graph-scope').addEventListener('click', () => {
-      loadGraph(state.orbit.selectedId || null, state.graphAllMode);
+      const nextFocus = state.graphAllMode;
+      state.graphAllMode = !nextFocus;
+      saveGraphPrefs();
+      loadGraph(state.orbit.selectedId || null, nextFocus);
     });
+    const hopSeg = $('graph-hop-seg');
+    if (hopSeg) {
+      hopSeg.querySelectorAll('.seg-btn[data-hops]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const nextHops = Math.max(1, Math.min(4, Number(btn.dataset.hops) || 2));
+          if (nextHops === state.graphMaxHops && !state.graphAllMode) return;
+          state.graphMaxHops = nextHops;
+          saveGraphPrefs();
+          syncGraphHopUi();
+          const centerId = (state.graph && state.graph.center_id) || state.orbit.selectedId || null;
+          loadGraph(centerId, true);
+        });
+      });
+    }
     $('btn-dim-2d').addEventListener('click', () => setGraphDim(false));
     $('btn-dim-3d').addEventListener('click', () => setGraphDim(true));
     $('btn-zoom-in').addEventListener('click', () => {
@@ -4336,9 +4401,11 @@
     $('btn-evidence-mode').addEventListener('click', () => {
       state.evidenceOverlayTouched = true;
       state.evidenceOverlay = !state.evidenceOverlay;
+      saveGraphPrefs();
       syncEvidenceUi();
       if (!state.graph3dMode && !state.graphAllMode) renderCausalGraph2D();
     });
+    syncGraphHopUi();
 
     // Graph traversal Back button & searchable left rail
     const backBtn = $('btn-graph-back');
@@ -15465,6 +15532,19 @@
     } catch (_) {
       state.themePref = 'system';
     }
+    try {
+      const rawGp = localStorage.getItem('kiroku.graph.prefs');
+      if (rawGp) {
+        const gp = JSON.parse(rawGp);
+        if (typeof gp.dim3d === 'boolean') state.graph3dMode = gp.dim3d;
+        if (typeof gp.allMode === 'boolean') state.graphAllMode = gp.allMode;
+        if (Number.isInteger(gp.maxHops) && gp.maxHops >= 1 && gp.maxHops <= 4) state.graphMaxHops = gp.maxHops;
+        if (typeof gp.evidence === 'boolean') {
+          state.evidenceOverlay = gp.evidence;
+          state.evidenceOverlayTouched = true;
+        }
+      }
+    } catch (_) { /* ignore malformed graph prefs */ }
     if (window.matchMedia) {
       const mq = window.matchMedia('(prefers-color-scheme: dark)');
       state.osAppTheme = mq.matches ? 'dark' : 'light';

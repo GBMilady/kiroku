@@ -549,7 +549,12 @@ fn dispatch_typed(
         }
         "chronicle/causal_graph" => {
             let center_id = opt_str(params, "center_id");
-            serde_json::to_value(rpc_causal_graph(store, center_id.as_deref())?)
+            let max_hops = params
+                .get("max_hops")
+                .and_then(Value::as_u64)
+                .map(|v| v.clamp(1, 4) as u8)
+                .unwrap_or(2);
+            serde_json::to_value(rpc_causal_graph(store, center_id.as_deref(), max_hops)?)
                 .context("serialize chronicle/causal_graph")?
         }
         "chronicle/full_constellation" => serde_json::to_value(rpc_full_constellation(store)?)
@@ -1378,7 +1383,18 @@ fn query_top_hubs(conn: &Connection, limit: usize) -> Result<Vec<HubNode>> {
 // 8. chronicle/causal_graph
 // ============================================================================
 
-fn rpc_causal_graph(store: &ChronicleStore, center_id: Option<&str>) -> Result<CausalGraph> {
+fn rpc_causal_graph(
+    store: &ChronicleStore,
+    center_id: Option<&str>,
+    max_hops: u8,
+) -> Result<CausalGraph> {
+    let max_hops = max_hops.clamp(1, 4);
+    let max_nodes: usize = match max_hops {
+        1 => 20,
+        2 => 26,
+        3 => 52,
+        _ => 84,
+    };
     store.with_read_conn(|conn| {
         let start_id = match center_id.map(str::trim).filter(|s| !s.is_empty()) {
             Some(id) => id.to_string(),
@@ -1410,7 +1426,7 @@ fn rpc_causal_graph(store: &ChronicleStore, center_id: Option<&str>) -> Result<C
             .flatten()
             .collect();
 
-        // 2-hop BFS capped at 26 nodes (matching desktop-data 1:1)
+        // Configurable 1..=4 hop BFS with depth-scaled node budget (2-hop default stays 26 nodes)
         let mut hops: HashMap<String, u8> = HashMap::new();
         let mut q: VecDeque<(String, u8)> = VecDeque::new();
         hops.insert(start_id.clone(), 0);
@@ -1420,7 +1436,7 @@ fn rpc_causal_graph(store: &ChronicleStore, center_id: Option<&str>) -> Result<C
         let mut seen_edges: HashSet<(String, String, String)> = HashSet::new();
 
         while let Some((curr, dist)) = q.pop_front() {
-            if dist >= 2 {
+            if dist >= max_hops {
                 continue;
             }
             for e in &all_edges {
@@ -1436,7 +1452,7 @@ fn rpc_causal_graph(store: &ChronicleStore, center_id: Option<&str>) -> Result<C
                     if seen_edges.insert(key) {
                         kept_edges.push(e.clone());
                     }
-                    if !hops.contains_key(&nb) && hops.len() < 26 {
+                    if !hops.contains_key(&nb) && hops.len() < max_nodes {
                         hops.insert(nb.clone(), dist + 1);
                         q.push_back((nb, dist + 1));
                     }

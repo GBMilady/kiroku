@@ -2086,6 +2086,7 @@ button:disabled { cursor: not-allowed; }
   background: var(--cyan); color: var(--on-accent);
   box-shadow: 0 0 12px var(--cyan-glow);
 }
+.graph-hop-seg .seg-btn { padding: 3px 7px; }
 .leg-item { display: inline-flex; align-items: center; gap: 5px; }
 .leg-line { width: 16px; height: 2.5px; display: inline-block; }
 .leg-caused { background: var(--cyan); box-shadow: 0 0 8px var(--cyan); }
