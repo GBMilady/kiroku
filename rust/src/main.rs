@@ -1318,16 +1318,31 @@ fn run_cli() -> Result<()> {
         } => {
             let mut bulk_cfg = cfg;
             apply_bulk_embed_tuning(&mut bulk_cfg);
-            let store = ChronicleStore::open(bulk_cfg)?;
             let sc_refs: Vec<&str> = match &scopes {
                 Some(v) => v.iter().map(String::as_str).collect(),
                 None => VALID_SCOPES.to_vec(),
             };
             if repack {
-                let repack_res = store.repack_embeddings(&sc_refs, vacuum)?;
-                println!("{}", serde_json::to_string_pretty(&repack_res)?);
+                if vacuum {
+                    std::fs::create_dir_all(&bulk_cfg.data_dir)?;
+                    let _restore_lock = kiroku::daemon::FileLock::acquire_exclusive(
+                        &kiroku::daemon::restore_lock_path(&bulk_cfg.data_dir),
+                    )?;
+                    let _daemon_stopped = kiroku::daemon::stop_daemon_if_running(
+                        &bulk_cfg.socket_path,
+                        &bulk_cfg.data_dir,
+                    )?;
+                    let store = ChronicleStore::open_for_daemon(bulk_cfg)?;
+                    let repack_res = store.repack_embeddings(&sc_refs, true)?;
+                    println!("{}", serde_json::to_string_pretty(&repack_res)?);
+                } else {
+                    let store = ChronicleStore::open(bulk_cfg)?;
+                    let repack_res = store.repack_embeddings(&sc_refs, false)?;
+                    println!("{}", serde_json::to_string_pretty(&repack_res)?);
+                }
                 return Ok(());
             }
+            let store = ChronicleStore::open(bulk_cfg)?;
             let report = store.embed_missing_report_with_options(&sc_refs, batch_size, rechunk)?;
             if report.skipped_locked {
                 eprintln!(

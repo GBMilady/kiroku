@@ -1,7 +1,8 @@
 use std::fs;
 use std::process::Command;
+use std::sync::Mutex;
 
-use kiroku::backup::{backup_chronicle, sync_offsite_vault};
+use kiroku::backup::{backup_chronicle, create_pre_migration_backup, sync_offsite_vault};
 use kiroku::config::ChronicleConfig;
 use kiroku::embedder::verify_onnx_checksums;
 use kiroku::extractor::{
@@ -9,10 +10,42 @@ use kiroku::extractor::{
 };
 use kiroku::integrity::{decode_raw_content_ref, encode_raw_content};
 use kiroku::models::{EvidenceLink, RawTurn};
-use kiroku::storage::{AmendOpts, ChronicleStore, FactRigorOpts, RecordEpisodeOpts, SearchOpts};
+use kiroku::storage::{
+    AmendOpts, ChronicleStore, FactRigorOpts, RecordEpisodeOpts, SearchOpts, VALID_SCOPES,
+};
 use rusqlite::{Connection, params};
 use serde_json::json;
 use tempfile::TempDir;
+
+static ORT_DYLIB_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct EnvVarGuard {
+    key: &'static str,
+    prev: Option<std::ffi::OsString>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, val: &std::ffi::OsStr) -> Self {
+        let prev = std::env::var_os(key);
+        // SAFETY: callers hold `ORT_DYLIB_ENV_LOCK` for the entire lifetime of this guard.
+        unsafe {
+            std::env::set_var(key, val);
+        }
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        // SAFETY: callers hold `ORT_DYLIB_ENV_LOCK` for the entire lifetime of this guard.
+        unsafe {
+            match self.prev.take() {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
 
 fn test_cfg(td: &TempDir) -> ChronicleConfig {
     ChronicleConfig::for_test(td.path().join("data"))
@@ -98,10 +131,64 @@ fn test_v4_to_v5_hmac_missing_key_refusal_and_additive_v5_columns() {
             .unwrap();
     }
 
-    // Simulate a genuine v4 HMAC DB upgrading to v5 by lowering user_version to 4.
+    // Convert the DB into a genuine v4 HMAC fixture: drop v5 tables, v5 rigor indexes, and all 6
+    // v5 rigor columns from `episodes` and `facts`, remove the v5 schema_migrations row, and lower
+    // `PRAGMA user_version` to 4.
     {
         let conn = Connection::open(cfg.db_path()).unwrap();
-        conn.execute_batch("PRAGMA user_version = 4;").unwrap();
+        conn.execute_batch(
+            r#"
+            DROP INDEX IF EXISTS idx_episodes_rigor;
+            DROP INDEX IF EXISTS idx_facts_rigor;
+            DROP TABLE IF EXISTS epistemic_transitions;
+            DROP TABLE IF EXISTS rigor_cues;
+            ALTER TABLE episodes DROP COLUMN epistemic_status;
+            ALTER TABLE episodes DROP COLUMN investigation_status;
+            ALTER TABLE episodes DROP COLUMN evidence_basis;
+            ALTER TABLE episodes DROP COLUMN evidence_ref;
+            ALTER TABLE episodes DROP COLUMN rival_refutation;
+            ALTER TABLE episodes DROP COLUMN reconsider_if;
+            ALTER TABLE facts DROP COLUMN epistemic_status;
+            ALTER TABLE facts DROP COLUMN investigation_status;
+            ALTER TABLE facts DROP COLUMN evidence_basis;
+            ALTER TABLE facts DROP COLUMN evidence_ref;
+            ALTER TABLE facts DROP COLUMN rival_refutation;
+            ALTER TABLE facts DROP COLUMN reconsider_if;
+            DELETE FROM schema_migrations WHERE version >= 5;
+            PRAGMA user_version = 4;
+            "#,
+        )
+        .unwrap();
+
+        let hmac_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM integrity_ledger WHERE algo = 'hmac-sha256'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            hmac_rows > 0,
+            "genuine v4 fixture must contain HMAC ledger rows"
+        );
+
+        let mut ep_cols = Vec::new();
+        let mut s = conn.prepare("PRAGMA table_info(episodes)").unwrap();
+        for r in s.query_map([], |r| r.get::<_, String>(1)).unwrap() {
+            ep_cols.push(r.unwrap());
+        }
+        assert!(
+            !ep_cols.iter().any(|c| c == "epistemic_status"),
+            "genuine v4 fixture must lack v5 rigor columns on episodes"
+        );
+        let v5_tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('epistemic_transitions', 'rigor_cues')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(v5_tables, 0, "genuine v4 fixture must lack v5 rigor tables");
     }
 
     // 1. Opening WITHOUT the HMAC key MUST fail closed BEFORE committing the v5 migration.
@@ -124,14 +211,59 @@ fn test_v4_to_v5_hmac_missing_key_refusal_and_additive_v5_columns() {
             ver, 4,
             "user_version must remain 4 after failed unkeyed pre-migration check"
         );
+        let v5_tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('epistemic_transitions', 'rigor_cues')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            v5_tables, 0,
+            "failed unkeyed pre-migration check must not create v5 tables"
+        );
     }
 
-    // 2. Opening WITH the matching HMAC key migrates cleanly to v5 and preserves integrity.
+    // 2. Opening WITH the matching HMAC key migrates cleanly from genuine v4 to v5, adds all
+    //    v5 rigor columns & tables, and preserves HMAC integrity!
     {
         let store = ChronicleStore::open(cfg.clone()).unwrap();
         assert_eq!(store.schema_status().unwrap()["schema_version"], json!(5));
         let verify = store.verify_integrity(Some("neon"), false).unwrap();
         assert_eq!(verify["ok"].as_bool(), Some(true));
+
+        let conn = Connection::open(cfg.db_path()).unwrap();
+        for tbl in ["episodes", "facts"] {
+            let mut cols = Vec::new();
+            let mut s = conn.prepare(&format!("PRAGMA table_info({tbl})")).unwrap();
+            for r in s.query_map([], |r| r.get::<_, String>(1)).unwrap() {
+                cols.push(r.unwrap());
+            }
+            for expected_col in [
+                "epistemic_status",
+                "investigation_status",
+                "evidence_basis",
+                "evidence_ref",
+                "rival_refutation",
+                "reconsider_if",
+            ] {
+                assert!(
+                    cols.iter().any(|c| c == expected_col),
+                    "{tbl}.{expected_col} must be added by genuine v4 -> v5 migration"
+                );
+            }
+        }
+        let v5_tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('epistemic_transitions', 'rigor_cues')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            v5_tables, 2,
+            "v4 -> v5 migration must create both v5 tables"
+        );
     }
 
     // 3. `ensure_episode_privacy_columns` must still add `rigor_cues.created_by` and
@@ -701,11 +833,11 @@ fn test_backup_chronicle_restricts_permissions_and_offsite_vault_prunes_replays(
     let dest = td.path().join("manual-backup-dest");
     fs::create_dir_all(&dest).unwrap();
     let res = backup_chronicle(&cfg, std::slice::from_ref(&dest), 7, 4, true).unwrap();
-    let stamp = res["stamp"].as_str().unwrap();
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let stamp = res["stamp"].as_str().unwrap();
         let chron_dir = dest.join("chronicle");
         let snap_dir = chron_dir.join(stamp);
         let latest = chron_dir.join("latest.json");
@@ -727,6 +859,8 @@ fn test_backup_chronicle_restricts_permissions_and_offsite_vault_prunes_replays(
             0o600
         );
     }
+    #[cfg(not(unix))]
+    let _ = &res;
 
     // Offsite git vault sync: verify stale transcript-replays/ files are pruned cleanly.
     let vault = td.path().join("vault");
@@ -934,31 +1068,537 @@ fn test_hw_ep_ort_dylib_honors_user_ort_sha256_pin() {
     let dylib_sha = format!("{:x}", Sha256::digest(dylib_bytes));
     cfg.embedding_model_sha256 = Some(model_sha);
 
-    // SAFETY: single-test env check; restore immediately after.
-    let prev_ort = std::env::var_os("ORT_DYLIB_PATH");
-    unsafe {
-        std::env::set_var("ORT_DYLIB_PATH", &custom_dylib);
-    }
+    let _env_lock = ORT_DYLIB_ENV_LOCK.lock().unwrap();
+    let _env_guard = EnvVarGuard::set("ORT_DYLIB_PATH", custom_dylib.as_os_str());
 
     // Without explicit ort_sha256, custom hardware EP dylib fails closed with actionable pin hint.
-    let unpinned_err = verify_onnx_checksums(&cfg).unwrap_err();
-    let err_s = format!("{unpinned_err:#}");
-    assert!(
-        err_s.contains("directml") && err_s.contains(&dylib_sha),
-        "expected actionable hardware EP pin error with actual sha256, got: {err_s}"
-    );
+    for ep_name in ["directml", "directml-npu", "coreml-ane", "auto"] {
+        cfg.embedding_execution_provider = ep_name.to_string();
+        cfg.ort_sha256 = None;
+        let unpinned_err = verify_onnx_checksums(&cfg).unwrap_err();
+        let err_s = format!("{unpinned_err:#}");
+        assert!(
+            err_s.contains(ep_name) && err_s.contains(&dylib_sha),
+            "expected actionable hardware EP pin error for `{ep_name}` with actual sha256, got: {err_s}"
+        );
+    }
 
     // With explicit [embedder] ort_sha256 pin, custom hardware EP dylib passes verification!
+    cfg.embedding_execution_provider = "directml-npu".to_string();
     cfg.ort_sha256 = Some(dylib_sha);
     verify_onnx_checksums(&cfg)
         .expect("explicit ort_sha256 pin must be honored for hardware EP ORT_DYLIB_PATH");
+}
 
-    unsafe {
-        match prev_ort {
-            Some(v) => std::env::set_var("ORT_DYLIB_PATH", v),
-            None => std::env::remove_var("ORT_DYLIB_PATH"),
-        }
+#[test]
+fn test_strict_private_to_group_promotion_requires_epistemic_status() {
+    let td = TempDir::new().unwrap();
+    let mut cfg = test_cfg(&td);
+    cfg.rigor.mode = "strict".to_string();
+    let store = ChronicleStore::open(cfg).unwrap();
+
+    // Private in-scope episode without epistemic_status succeeds while private.
+    let ep = store
+        .record_episode(
+            "Private Research Draft",
+            "Draft claim awaiting classification.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                visibility: "private",
+                category: "research",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Promoting private -> group in strict mode WITHOUT epistemic_status MUST be rejected!
+    let reject = store.amend_item_with_privacy(
+        "episode",
+        &ep.id,
+        AmendOpts {
+            caller_agent: Some("neon"),
+            reason: "try promote without epistemic status",
+            ..Default::default()
+        },
+        Some("group"),
+        None,
+    );
+    let err_msg = format!(
+        "{:#}",
+        reject.expect_err("strict private->group promotion without epistemic_status must fail")
+    );
+    assert!(
+        err_msg.contains("[rigor.mode=\"strict\"]") && err_msg.contains("epistemic_status"),
+        "expected strict epistemic_status error, got: {err_msg}"
+    );
+
+    // Episode must still be private after failed promotion.
+    let still_priv = store
+        .read_item_with_depth("episode", &ep.id, 0, false, 1, Some("neon"))
+        .unwrap();
+    assert_eq!(still_priv["item"]["visibility"].as_str(), Some("private"));
+
+    // Promoting private -> group WITH epistemic_status="inferred" succeeds cleanly!
+    let promoted = store
+        .amend_item_with_privacy(
+            "episode",
+            &ep.id,
+            AmendOpts {
+                caller_agent: Some("neon"),
+                epistemic_status: Some("inferred"),
+                reason: "promote with inferred classification",
+                ..Default::default()
+            },
+            Some("group"),
+            None,
+        )
+        .expect("strict private->group promotion with epistemic_status=inferred must succeed");
+    assert_eq!(promoted["item"]["visibility"].as_str(), Some("group"));
+    assert_eq!(
+        promoted["item"]["epistemic_status"].as_str(),
+        Some("inferred")
+    );
+}
+
+#[test]
+fn test_live_episode_and_chapter_markdown_redacts_private_links_and_refreshes_facts() {
+    let td = TempDir::new().unwrap();
+    let mut cfg = test_cfg(&td);
+    cfg.markdown.enabled = true;
+    cfg.markdown.include_private_episodes = false;
+    cfg.markdown.include_private_facts = false;
+    cfg.rigor.mode = "advisory".to_string();
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+
+    let priv_ep = store
+        .record_episode(
+            "Private Anchor",
+            "Strictly private.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                visibility: "private",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let pub_ep = store
+        .record_episode(
+            "Public Anchor",
+            "Shared with crew.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                visibility: "group",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let priv_fact = store
+        .fact_set(
+            "PrivateTarget",
+            "secret",
+            "hidden_val",
+            "neon",
+            Some("neon"),
+            None,
+            None,
+            None,
+            1.0,
+            "private fact",
+            true,
+            false,
+        )
+        .unwrap();
+    let priv_fact_id = priv_fact["fact"]["id"].as_str().unwrap().to_string();
+    let pub_fact = store
+        .fact_set(
+            "PublicTarget",
+            "status",
+            "initial",
+            "group",
+            Some("neon"),
+            None,
+            None,
+            None,
+            1.0,
+            "public fact",
+            true,
+            false,
+        )
+        .unwrap();
+    let pub_fact_id = pub_fact["fact"]["id"].as_str().unwrap().to_string();
+
+    // Live record_episode writes markdown immediately — must redact private episode & fact IDs!
+    let group_ep = store
+        .record_episode(
+            "Live Group Episode",
+            "Links private and public targets.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                visibility: "group",
+                caused_by: vec![priv_ep.id.clone(), pub_ep.id.clone()],
+                linked_to: vec![priv_fact_id.clone(), pub_fact_id.clone()],
+                evidence_links: vec![
+                    EvidenceLink {
+                        rel: "derived_from".to_string(),
+                        target_id: priv_ep.id.clone(),
+                    },
+                    EvidenceLink {
+                        rel: "derived_from".to_string(),
+                        target_id: pub_ep.id.clone(),
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let ep_md_path = cfg
+        .markdown_dir()
+        .join("episodes")
+        .join(&group_ep.local_date)
+        .join("neon")
+        .join(format!("{}.md", group_ep.id));
+    let ep_md = fs::read_to_string(&ep_md_path).unwrap();
+    assert!(
+        ep_md.contains(&pub_ep.id) && ep_md.contains(&pub_fact_id),
+        "live episode markdown should retain public links: {ep_md}"
+    );
+    assert!(
+        !ep_md.contains(&priv_ep.id) && !ep_md.contains(&priv_fact_id),
+        "live episode markdown must redact private episode/fact IDs: {ep_md}"
+    );
+
+    // Live amend_item must also preserve private-link redaction in the rewritten .md file.
+    store
+        .amend_item(
+            "episode",
+            &group_ep.id,
+            AmendOpts {
+                caller_agent: Some("neon"),
+                title: Some("Live Group Episode (Amended)"),
+                reason: "title tweak",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let ep_md_after = fs::read_to_string(&ep_md_path).unwrap();
+    assert!(ep_md_after.contains("Live Group Episode (Amended)"));
+    assert!(
+        !ep_md_after.contains(&priv_ep.id) && !ep_md_after.contains(&priv_fact_id),
+        "amended episode markdown must still redact private IDs: {ep_md_after}"
+    );
+
+    // Live consolidate_chapter must redact private episode/fact IDs in chapter markdown!
+    let ch = store
+        .consolidate_chapter(
+            "day",
+            &pub_ep.local_date,
+            &pub_ep.local_date,
+            "Live Chapter Redaction Check",
+            "Chapter linking private and public targets.",
+            &[pub_ep.id.clone()],
+            Some("neon"),
+            Some("neon"),
+            &[],
+            &[priv_ep.id.clone(), pub_ep.id.clone()],
+            &[priv_fact_id.clone(), pub_fact_id.clone()],
+            false,
+        )
+        .unwrap();
+    let ch_md_path = cfg
+        .markdown_dir()
+        .join("chapters")
+        .join("day")
+        .join(format!("{}.md", ch.id));
+    let ch_md = fs::read_to_string(&ch_md_path).unwrap();
+    assert!(
+        ch_md.contains(&pub_ep.id) && ch_md.contains(&pub_fact_id),
+        "live chapter markdown should retain public links: {ch_md}"
+    );
+    assert!(
+        !ch_md.contains(&priv_ep.id) && !ch_md.contains(&priv_fact_id),
+        "live chapter markdown must redact private episode/fact IDs: {ch_md}"
+    );
+
+    // In-place fact rigor update (same value, updated epistemic_status/evidence_ref) must refresh FACTS.md!
+    store
+        .fact_set_with_rigor(
+            "PublicTarget",
+            "status",
+            "initial",
+            "group",
+            Some("neon"),
+            None,
+            None,
+            None,
+            Some(1.0),
+            "in-place confirmation",
+            true,
+            false,
+            FactRigorOpts {
+                epistemic_status: Some("confirmed"),
+                evidence_ref: Some("in_place_commit_abc123"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let facts_md = fs::read_to_string(cfg.markdown_dir().join("FACTS.md")).unwrap();
+    assert!(
+        facts_md.contains("epistemic=confirmed") && facts_md.contains("ref=in_place_commit_abc123"),
+        "in-place fact rigor update must refresh FACTS.md: {facts_md}"
+    );
+}
+
+#[test]
+fn test_repack_embeddings_vacuum_fts_sentinel_and_corrupt_row_resilience() {
+    let td = TempDir::new().unwrap();
+    let mut cfg = test_cfg(&td);
+    cfg.embedding_backend = "hash".to_string();
+    cfg.embedding_dims = Some(128);
+    cfg.embedding_storage_quant = "f32".to_string();
+
+    {
+        let store = ChronicleStore::open(cfg.clone()).unwrap();
+        let turns: Vec<RawTurn> = (0..6)
+            .map(|i| RawTurn {
+                id: format!("conv-repack:{i}"),
+                conversation_id: "conv-repack".to_string(),
+                step_index: i,
+                role: if i % 2 == 0 {
+                    "user".to_string()
+                } else {
+                    "assistant".to_string()
+                },
+                occurred_at: format!("2026-12-20T08:0{i}:00Z"),
+                local_date: "2026-12-20".to_string(),
+                thread_title: "Repack Vacuum Thread".to_string(),
+                workspace: "kiroku".to_string(),
+                content: format!(
+                    "Repack sentinel test turn token_{i} with ample text to compress cleanly."
+                ),
+                author_agent: "neon".to_string(),
+                model_name: "gemini-4-neon".to_string(),
+                thread_kind: "direct".to_string(),
+                is_subagent: false,
+                char_count: 80,
+            })
+            .collect();
+        store.index_raw_turns(&turns, true).unwrap();
+        let conn = Connection::open(cfg.db_path()).unwrap();
+        conn.execute(
+            "DELETE FROM raw_index WHERE id IN ('conv-repack:0', 'conv-repack:1', 'conv-repack:2')",
+            [],
+        )
+        .unwrap();
     }
+
+    // Reopen with int8 storage quant and run repack_embeddings(..., vacuum=true).
+    cfg.embedding_storage_quant = "int8".to_string();
+    {
+        let store = ChronicleStore::open(cfg.clone()).unwrap();
+        let rep = store.repack_embeddings(VALID_SCOPES, true).unwrap();
+        assert!(
+            rep["repacked"].as_u64().unwrap_or(0) > 0,
+            "expected at least one repacked embedding: {rep}"
+        );
+        assert_eq!(rep["vacuumed"].as_bool(), Some(true));
+
+        let conn = Connection::open(cfg.db_path()).unwrap();
+        assert_eq!(
+            ChronicleStore::kv_meta_get_conn(&conn, "raw_fts_rebuild_pending").unwrap(),
+            None,
+            "repack_embeddings(vacuum=true) must clear raw_fts_rebuild_pending after FTS resync"
+        );
+        assert_eq!(
+            ChronicleStore::kv_meta_get_conn(&conn, "raw_fts_skipped_rows").unwrap(),
+            Some("0".to_string())
+        );
+
+        let hits = store
+            .search(
+                "token_5",
+                SearchOpts {
+                    scopes: Some(vec!["raw_index".to_string()]),
+                    caller_agent: Some("neon"),
+                    mode: "fts",
+                    limit: 5,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].item_id, "conv-repack:5");
+    }
+
+    // Corrupt one raw_index row with invalid Zstd bytes: FTS rebuild must persist skipped=1 so
+    // subsequent opens do not loop, and pending_consolidation must skip the corrupt turn cleanly!
+    {
+        let conn = Connection::open(cfg.db_path()).unwrap();
+        conn.execute(
+            "UPDATE raw_index SET content = X'28B52FFD0000FFFF' WHERE id = 'conv-repack:3'",
+            [],
+        )
+        .unwrap();
+        ChronicleStore::kv_meta_set_conn(&conn, "raw_fts_rebuild_pending", "1").unwrap();
+    }
+    let store2 = ChronicleStore::open(cfg.clone()).unwrap();
+    {
+        let conn = Connection::open(cfg.db_path()).unwrap();
+        assert_eq!(
+            ChronicleStore::kv_meta_get_conn(&conn, "raw_fts_skipped_rows").unwrap(),
+            Some("1".to_string()),
+            "corrupt raw_index row count must be persisted in kv_meta['raw_fts_skipped_rows']"
+        );
+    }
+    let pending = store2
+        .pending_consolidation(Some("neon"), 0, 10, true)
+        .expect("pending_consolidation must tolerate an undecodable raw_index row");
+    assert_eq!(pending["agent_id"].as_str(), Some("neon"));
+    drop(store2);
+
+    // Reopening again with corrupt row present must take the healthy fast path (no crash/loop).
+    let store3 = ChronicleStore::open(cfg).unwrap();
+    let hits3 = store3
+        .search(
+            "token_4",
+            SearchOpts {
+                scopes: Some(vec!["raw_index".to_string()]),
+                caller_agent: Some("neon"),
+                mode: "fts",
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(hits3.len(), 1);
+    assert_eq!(hits3[0].item_id, "conv-repack:4");
+}
+
+#[test]
+fn test_backup_demoted_slim_and_pre_migration_permissions() {
+    let td = TempDir::new().unwrap();
+    let mut cfg = test_cfg(&td);
+    cfg.backup.restrict_permissions = true;
+    cfg.backup.keep_full_snapshots = 1;
+    cfg.markdown.enabled = true;
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+    store
+        .record_episode(
+            "Demotion Permission Episode",
+            "Verifying demoted slim archives and pre-migration backups enforce 0700/0600.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let dest = td.path().join("demote-dest");
+    fs::create_dir_all(&dest).unwrap();
+    let res1 = backup_chronicle(&cfg, std::slice::from_ref(&dest), 7, 4, true).unwrap();
+    let stamp1 = res1["stamp"].as_str().unwrap().to_string();
+
+    // Seed an older full-only snapshot (no slim archive) so the next backup_chronicle run
+    // lazily demotes it via `demote_older_full_snapshots`!
+    let chron_dir = dest.join("chronicle");
+    let old_stamp = "20260101T000000Z";
+    let old_snap = chron_dir.join(old_stamp);
+    let src_snap = chron_dir.join(&stamp1);
+    fs::create_dir_all(&old_snap).unwrap();
+    for entry in fs::read_dir(&src_snap).unwrap().flatten() {
+        let fname = entry.file_name().to_string_lossy().to_string();
+        if fname.contains("slim") {
+            continue;
+        }
+        fs::copy(entry.path(), old_snap.join(&fname)).unwrap();
+    }
+    // Strip any slim artifact metadata from the seeded older manifest so demotion generates a fresh slim file.
+    let old_manifest_path = old_snap.join("manifest.json");
+    let mut old_manifest: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&old_manifest_path).unwrap()).unwrap();
+    if let Some(arts) = old_manifest["artifacts"].as_object_mut() {
+        arts.retain(|k, _| !k.contains("slim"));
+    }
+    fs::write(
+        &old_manifest_path,
+        serde_json::to_string_pretty(&old_manifest).unwrap(),
+    )
+    .unwrap();
+
+    let res2 = backup_chronicle(&cfg, std::slice::from_ref(&dest), 7, 4, true).unwrap();
+    let demoted = res2["destinations"][0]["demoted_to_slim"]
+        .as_array()
+        .expect("demoted_to_slim array");
+    assert!(
+        demoted.iter().any(|v| v.as_str() == Some(old_stamp)),
+        "expected {old_stamp} to be demoted to slim: {res2}"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&old_snap).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let slim_file = if old_snap.join("chronicle-slim.db.zst").is_file() {
+            old_snap.join("chronicle-slim.db.zst")
+        } else {
+            old_snap.join("chronicle-slim.db.gz")
+        };
+        assert!(
+            slim_file.is_file(),
+            "lazily demoted slim archive must exist in {old_snap:?}"
+        );
+        assert_eq!(
+            fs::metadata(&slim_file).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "lazily demoted slim archive must have 0600 permissions"
+        );
+        assert_eq!(
+            fs::metadata(&old_manifest_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "rewritten demoted manifest.json must have 0600 permissions"
+        );
+    }
+
+    // Also verify create_pre_migration_backup enforces 0700/0600 permissions.
+    let pre_dir = create_pre_migration_backup(&cfg, 4, 5).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let pre_root = cfg.data_dir.join("backups").join("pre-migration");
+        assert_eq!(
+            fs::metadata(&pre_root).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&pre_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(pre_dir.join("chronicle.db.gz"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(pre_dir.join("manifest.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = &pre_dir;
 }
 
 #[test]

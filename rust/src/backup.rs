@@ -946,11 +946,11 @@ pub fn backup_chronicle(
             )?;
             let latest_path = chron_root.join("latest.json");
             fs::rename(&latest_tmp, &latest_path)?;
+            let pruned = prune_snapshots(&chron_root, keep_daily, keep_weekly);
+            let demoted = demote_older_full_snapshots(&chron_root, keep_full, use_zstd);
             if config.backup.restrict_permissions {
                 restrict_tree_permissions(&chron_root);
             }
-            let pruned = prune_snapshots(&chron_root, keep_daily, keep_weekly);
-            let demoted = demote_older_full_snapshots(&chron_root, keep_full, use_zstd);
             // Mirror ONNX model + ORT dylib incrementally onto external volumes for zero-Python DR
             if is_external_mount_path(dest_p) {
                 let _ = mirror_runtime_assets(config, dest_p);
@@ -1094,6 +1094,10 @@ pub fn create_pre_migration_backup(
             serde_json::to_string_pretty(&manifest)?,
         )?;
         fs::rename(&stage, &final_dir)?;
+        if config.backup.restrict_permissions {
+            restrict_tree_permissions(&final_dir);
+            restrict_tree_permissions(&pre_root);
+        }
         Ok(final_dir)
     })();
 

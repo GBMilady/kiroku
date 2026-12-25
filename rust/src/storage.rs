@@ -1770,6 +1770,7 @@ impl ChronicleStore {
         } else {
             None
         };
+        let db_path = config.db_path();
         let mut conn = Self::open_connection(&db_path)?;
 
         // Read current PRAGMA user_version & detect whether this is an existing populated DB
@@ -1805,9 +1806,10 @@ impl ChronicleStore {
                 _mig_lock = Some(crate::daemon::FileLock::acquire_exclusive(
                     &crate::daemon::restore_lock_path(&config.data_dir),
                 )?);
-                // Reopen the connection after acquiring `.restore.lock` (EX) in case a peer
-                // process or `kiroku restore` replaced the DB file inode while we waited.
+                // Recompute `db_path` and reopen the connection after acquiring `.restore.lock` (EX)
+                // in case a peer process or `kiroku restore` replaced the DB file or filename while we waited.
                 drop(conn);
+                let db_path = config.db_path();
                 conn = Self::open_connection(&db_path)?;
                 // Re-read version & table count after acquiring migration lock in case a peer just finished!
                 db_ver = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -2092,7 +2094,6 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 "CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_type, model, updated_at)",
                 [],
             )?;
-            Self::ensure_raw_index_fts_contentless_conn(conn)?;
             let now = now_utc_iso();
             let tx = conn.transaction()?;
             tx.execute(
@@ -2105,13 +2106,12 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
 
         if from_ver < 5 {
             // v5 (v1.5.0): Opt-in Research Rigor Layer, Evidence Genealogy & First-Class Status Transitions.
-            // Also idempotently ensures v4 compact-storage index & contentless FTS5 for any pre-v1.4.11
-            // `dev` DB that already had `user_version = 4` from earlier unreleased rigor testing!
+            // Also idempotently ensures v4 compact-storage index for any pre-v1.4.11 `dev` DB
+            // that already had `user_version = 4` from earlier unreleased rigor testing!
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_type, model, updated_at)",
                 [],
             )?;
-            Self::ensure_raw_index_fts_contentless_conn(conn)?;
             let now = now_utc_iso();
             let tx = conn.transaction()?;
             let ep_cols = Self::table_columns(&tx, "episodes")?;
@@ -2197,10 +2197,10 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             tx.commit()?;
         }
 
-        // Always verify contentless `raw_index_fts` health on open (fast read-only check when clean;
-        // automatically rebuilds if a prior `VACUUM` crashed before clearing `raw_fts_rebuild_pending`
-        // or if any `raw_index.rowid` is missing from `raw_index_fts`).
-        Self::ensure_raw_index_fts_contentless_conn(conn)?;
+        // Always verify contentless `raw_index_fts` health on open (fast O(1) check when clean;
+        // automatically rebuilds if a prior `VACUUM` crashed before clearing `raw_fts_rebuild_pending`,
+        // on migration from pre-v5, or if counts / rowid bounds mismatch).
+        Self::ensure_raw_index_fts_contentless_conn(conn, from_ver < 5)?;
 
         Ok(())
     }
@@ -2366,7 +2366,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         })
     }
 
-    fn ensure_raw_index_fts_contentless_conn(conn: &Connection) -> Result<()> {
+    fn ensure_raw_index_fts_contentless_conn(conn: &Connection, is_migration: bool) -> Result<()> {
         let rebuild_sentinel = Self::kv_meta_get_conn(conn, "raw_fts_rebuild_pending")
             .ok()
             .flatten()
@@ -2390,18 +2390,51 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     r.get(0)
                 })
                 .unwrap_or(-1);
-            let missing_rowids: i64 = if raw_cnt == 0 {
-                0
-            } else {
-                conn.query_row(
-                    "SELECT COUNT(*) FROM raw_index WHERE rowid NOT IN (SELECT rowid FROM raw_index_fts)",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(1)
-            };
-            if (raw_cnt == 0 && fts_cnt <= 0) || (fts_cnt == raw_cnt && missing_rowids == 0) {
+            let skipped_cnt: i64 = Self::kv_meta_get_conn(conn, "raw_fts_skipped_rows")
+                .ok()
+                .flatten()
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .unwrap_or(0)
+                .max(0);
+            if raw_cnt == 0 && fts_cnt <= 0 {
                 return Ok(());
+            }
+            let counts_match = fts_cnt >= 0 && fts_cnt.saturating_add(skipped_cnt) == raw_cnt;
+            // O(1) B-tree boundary check on primary-key rowids catches equal-count rowid shifts
+            // (e.g. post-VACUUM desync) without running an O(N) `NOT IN` scan on every open.
+            let bounds_match = if counts_match && skipped_cnt == 0 && raw_cnt > 0 {
+                let raw_bounds: Option<(Option<i64>, Option<i64>)> = conn
+                    .query_row("SELECT MIN(rowid), MAX(rowid) FROM raw_index", [], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })
+                    .ok();
+                let fts_bounds: Option<(Option<i64>, Option<i64>)> = conn
+                    .query_row(
+                        "SELECT MIN(id), MAX(id) FROM raw_index_fts_docsize",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .ok();
+                raw_bounds.is_some() && raw_bounds == fts_bounds
+            } else {
+                counts_match
+            };
+            if counts_match && bounds_match && !is_migration {
+                return Ok(());
+            }
+            // Only run the expensive O(N) `NOT IN` rowid check on migration (`from_ver < 5`)
+            // or when the O(1) count / rowid-boundary check detects a discrepancy.
+            if counts_match && (is_migration || !bounds_match) {
+                let missing_rowids: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM raw_index WHERE rowid NOT IN (SELECT rowid FROM raw_index_fts)",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(raw_cnt.max(1));
+                if missing_rowids == skipped_cnt {
+                    return Ok(());
+                }
             }
         }
         let tx = conn.unchecked_transaction()?;
@@ -2431,8 +2464,9 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
 
     /// Stream `raw_index` in bounded 1,000-row batches into the contentless `raw_index_fts` table
     /// (avoiding materializing the entire transcript table's plaintext in RAM at once).
-    /// Tolerates individual corrupted Zstd blobs by logging and skipping that row so one tampered
-    /// turn can never brick migration or post-VACUUM FTS resynchronization.
+    /// Tolerates individual corrupted Zstd blobs by logging and skipping that row and persisting
+    /// the skipped count in `kv_meta['raw_fts_skipped_rows']` so one tampered turn can never brick
+    /// migration, post-VACUUM FTS resynchronization, or trigger a per-open rebuild storm.
     fn repopulate_raw_index_fts_conn(conn: &Connection, wipe_first: bool) -> Result<usize> {
         if wipe_first {
             conn.execute(
@@ -2441,6 +2475,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             )?;
         }
         let mut count = 0usize;
+        let mut skipped = 0usize;
         let mut last_rowid = 0i64;
         let mut sel = conn.prepare(
             "SELECT rowid, id, thread_title, content, local_date, role FROM raw_index WHERE rowid > ?1 ORDER BY rowid ASC LIMIT 1000",
@@ -2478,9 +2513,12 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 if let Some(content) = content_opt {
                     ins.execute(params![rowid, id, title, content, date, role])?;
                     count += 1;
+                } else {
+                    skipped += 1;
                 }
             }
         }
+        Self::kv_meta_set_conn(conn, "raw_fts_skipped_rows", &skipped.to_string())?;
         if count > 0 {
             conn.execute(
                 "INSERT INTO raw_index_fts(raw_index_fts) VALUES('optimize')",
@@ -2488,6 +2526,54 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             )?;
         }
         Ok(count)
+    }
+
+    /// Run a reader-serialized, crash-safe `VACUUM;` followed by immediate contentless
+    /// `raw_index_fts` resynchronization and vector-cache invalidation.
+    ///
+    /// Lock order matches `with_read_conn`: acquires exclusive `compaction_lock` BEFORE
+    /// `self.conn` and clears `read_pool` so no pooled WAL reader can observe torn implicit
+    /// `raw_index` rowids between `VACUUM` and `repopulate_raw_index_fts_conn`. Persists
+    /// `raw_fts_rebuild_pending = '1'` BEFORE `VACUUM` so an abrupt kill between `VACUUM`
+    /// and FTS resync automatically triggers a full FTS rebuild on next DB open.
+    fn vacuum_and_resync_raw_fts(&self) -> Result<()> {
+        let _compact_write = self
+            .compaction_lock
+            .write()
+            .map_err(|_| anyhow!("compaction lock poisoned"))?;
+        if let Ok(mut pool) = self.read_pool.lock() {
+            pool.clear();
+        }
+        let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+        Self::kv_meta_set_conn(&conn, "raw_fts_rebuild_pending", "1")?;
+        conn.execute_batch("VACUUM;")?;
+        // CRITICAL: `raw_index` has `id TEXT PRIMARY KEY` (implicit SQLite rowid).
+        // Rebuild `raw_index_fts` immediately after `VACUUM` so any rowid renumbering
+        // across prior DELETE gaps can never desync `raw_index.rowid = raw_index_fts.rowid`!
+        let rebuild_res: Result<()> = (|| {
+            let tx = conn.transaction()?;
+            Self::repopulate_raw_index_fts_conn(&tx, true)?;
+            tx.execute(
+                "DELETE FROM kv_meta WHERE key = 'raw_fts_rebuild_pending'",
+                [],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })();
+        if let Err(e) = rebuild_res {
+            // Never leave stale pre-VACUUM rowid mappings behind on rebuild failure;
+            // `raw_fts_rebuild_pending = '1'` remains set so next open repairs cleanly.
+            let _ = conn.execute(
+                "INSERT INTO raw_index_fts(raw_index_fts) VALUES('delete-all')",
+                [],
+            );
+            return Err(e);
+        }
+        drop(conn);
+        for &sc in VALID_SCOPES {
+            self.invalidate_vec_cache(sc);
+        }
+        Ok(())
     }
 
     /// Compress legacy plaintext `raw_index.content` rows in place with Zstd (preserving exact
@@ -2582,49 +2668,9 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         let mut vacuumed = false;
         let mut fts_resynced = false;
         if vacuum {
-            // Acquire exclusive `compaction_lock` BEFORE `self.conn` (matching lock order with
-            // `with_read_conn`) so no pooled WAL reader can observe torn `raw_index` rowids
-            // between `VACUUM` and `repopulate_raw_index_fts_conn`.
-            let _compact_write = self
-                .compaction_lock
-                .write()
-                .map_err(|_| anyhow!("compaction lock poisoned"))?;
-            if let Ok(mut pool) = self.read_pool.lock() {
-                pool.clear();
-            }
-            let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
-            // Persist crash-recovery sentinel BEFORE `VACUUM` so an abrupt kill between `VACUUM`
-            // and FTS resync automatically triggers a full FTS rebuild on next DB open.
-            Self::kv_meta_set_conn(&conn, "raw_fts_rebuild_pending", "1")?;
-            conn.execute_batch("VACUUM;")?;
+            self.vacuum_and_resync_raw_fts()?;
             vacuumed = true;
-            // CRITICAL: `raw_index` has `id TEXT PRIMARY KEY` (implicit SQLite rowid).
-            // Rebuild `raw_index_fts` immediately after `VACUUM` so any rowid renumbering
-            // across prior DELETE gaps can never desync `raw_index.rowid = raw_index_fts.rowid`!
-            let rebuild_res: Result<()> = (|| {
-                let tx = conn.transaction()?;
-                Self::repopulate_raw_index_fts_conn(&tx, true)?;
-                tx.execute(
-                    "DELETE FROM kv_meta WHERE key = 'raw_fts_rebuild_pending'",
-                    [],
-                )?;
-                tx.commit()?;
-                Ok(())
-            })();
-            if let Err(e) = rebuild_res {
-                // Never leave stale pre-VACUUM rowid mappings behind on rebuild failure;
-                // `raw_fts_rebuild_pending = '1'` remains set so next open repairs cleanly.
-                let _ = conn.execute(
-                    "INSERT INTO raw_index_fts(raw_index_fts) VALUES('delete-all')",
-                    [],
-                );
-                return Err(e);
-            }
             fts_resynced = true;
-            drop(conn);
-            for &sc in VALID_SCOPES {
-                self.invalidate_vec_cache(sc);
-            }
         } else if optimize_fts {
             let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
             let _ = conn.execute(
@@ -4259,6 +4305,52 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         ensure_private_dir(&episodes_dir)?;
         ensure_private_dir(&date_dir)?;
         ensure_private_dir(&ep_dir)?;
+        let (caused_by, linked_to, evidence_links): (Vec<String>, Vec<String>, Vec<EvidenceLink>) =
+            if ep.visibility != "private"
+                && (!self.config.markdown.include_private_episodes
+                    || !self.config.markdown.include_private_facts)
+                && (!ep.caused_by.is_empty()
+                    || !ep.linked_to.is_empty()
+                    || !ep.evidence_links.is_empty())
+            {
+                let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+                let inc_ep = self.config.markdown.include_private_episodes;
+                let inc_fact = self.config.markdown.include_private_facts;
+                (
+                    ep.caused_by
+                        .iter()
+                        .filter(|id| {
+                            Self::is_link_target_allowed_in_markdown(&conn, id, inc_ep, inc_fact)
+                        })
+                        .cloned()
+                        .collect(),
+                    ep.linked_to
+                        .iter()
+                        .filter(|id| {
+                            Self::is_link_target_allowed_in_markdown(&conn, id, inc_ep, inc_fact)
+                        })
+                        .cloned()
+                        .collect(),
+                    ep.evidence_links
+                        .iter()
+                        .filter(|l| {
+                            Self::is_link_target_allowed_in_markdown(
+                                &conn,
+                                &l.target_id,
+                                inc_ep,
+                                inc_fact,
+                            )
+                        })
+                        .cloned()
+                        .collect(),
+                )
+            } else {
+                (
+                    ep.caused_by.clone(),
+                    ep.linked_to.clone(),
+                    ep.evidence_links.clone(),
+                )
+            };
         let mut lines = vec![
             "---".to_string(),
             format!("id: {}", ep.id),
@@ -4277,8 +4369,8 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             format!("tags: {}", serde_json::to_string(&ep.tags)?),
             format!("people: {}", serde_json::to_string(&ep.people)?),
             format!("projects: {}", serde_json::to_string(&ep.projects)?),
-            format!("caused_by: {}", serde_json::to_string(&ep.caused_by)?),
-            format!("linked_to: {}", serde_json::to_string(&ep.linked_to)?),
+            format!("caused_by: {}", serde_json::to_string(&caused_by)?),
+            format!("linked_to: {}", serde_json::to_string(&linked_to)?),
         ];
         if let Some(ref es) = ep.epistemic_status {
             lines.push(format!("epistemic_status: {es}"));
@@ -4298,10 +4390,10 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         if let Some(ref rc) = ep.reconsider_if {
             lines.push(format!("reconsider_if: {}", serde_json::to_string(rc)?));
         }
-        if !ep.evidence_links.is_empty() {
+        if !evidence_links.is_empty() {
             lines.push(format!(
                 "evidence_links: {}",
-                serde_json::to_string(&ep.evidence_links)?
+                serde_json::to_string(&evidence_links)?
             ));
         }
         lines.extend([
@@ -5068,6 +5160,46 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         ensure_private_dir(&chapters_dir)?;
         ensure_private_dir(&ch_dir)?;
         let out = ch_dir.join(format!("{}.md", ch.id));
+        let (episode_ids, caused_by, linked_to): (Vec<String>, Vec<String>, Vec<String>) = if (!self
+            .config
+            .markdown
+            .include_private_episodes
+            || !self.config.markdown.include_private_facts)
+            && (!ch.episode_ids.is_empty() || !ch.caused_by.is_empty() || !ch.linked_to.is_empty())
+        {
+            let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+            let inc_ep = self.config.markdown.include_private_episodes;
+            let inc_fact = self.config.markdown.include_private_facts;
+            (
+                ch.episode_ids
+                    .iter()
+                    .filter(|id| {
+                        Self::is_link_target_allowed_in_markdown(&conn, id, inc_ep, inc_fact)
+                    })
+                    .cloned()
+                    .collect(),
+                ch.caused_by
+                    .iter()
+                    .filter(|id| {
+                        Self::is_link_target_allowed_in_markdown(&conn, id, inc_ep, inc_fact)
+                    })
+                    .cloned()
+                    .collect(),
+                ch.linked_to
+                    .iter()
+                    .filter(|id| {
+                        Self::is_link_target_allowed_in_markdown(&conn, id, inc_ep, inc_fact)
+                    })
+                    .cloned()
+                    .collect(),
+            )
+        } else {
+            (
+                ch.episode_ids.clone(),
+                ch.caused_by.clone(),
+                ch.linked_to.clone(),
+            )
+        };
         let mut lines = vec![
             "---".to_string(),
             format!("id: {}", ch.id),
@@ -5078,9 +5210,9 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             format!("start_date: {}", ch.start_date),
             format!("end_date: {}", ch.end_date),
             format!("tags: {}", serde_json::to_string(&ch.tags)?),
-            format!("episode_ids: {}", serde_json::to_string(&ch.episode_ids)?),
-            format!("caused_by: {}", serde_json::to_string(&ch.caused_by)?),
-            format!("linked_to: {}", serde_json::to_string(&ch.linked_to)?),
+            format!("episode_ids: {}", serde_json::to_string(&episode_ids)?),
+            format!("caused_by: {}", serde_json::to_string(&caused_by)?),
+            format!("linked_to: {}", serde_json::to_string(&linked_to)?),
             "---".to_string(),
             String::new(),
             format!("# {}", ch.title),
@@ -5090,7 +5222,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             "## Source Episodes".to_string(),
             String::new(),
         ];
-        for eid in &ch.episode_ids {
+        for eid in &episode_ids {
             lines.push(format!("- `{eid}`"));
         }
         lines.push(String::new());
@@ -5827,6 +5959,14 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                             updated.rival_refutation = new_rr;
                             updated.reconsider_if = new_rc;
                             updated.evidence_links = updated_ev_links;
+                            let mut all_active_for_md =
+                                Self::list_facts_conn(&tx, None, None, None, None, false, 500)?;
+                            Self::hydrate_facts_for_markdown_conn(
+                                &tx,
+                                &mut all_active_for_md,
+                                self.config.markdown.include_private_episodes,
+                                self.config.markdown.include_private_facts,
+                            )?;
                             tx.commit()?;
                             Self::redact_private_fact_links_for_caller(
                                 &conn,
@@ -5841,6 +5981,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                             );
                             drop(conn);
                             self.invalidate_vec_cache("facts");
+                            self.write_facts_markdown(&all_active_for_md)?;
                             let mut out = json!({
                                 "fact": updated.to_value(Some(&author)),
                                 "superseded_ids": [],
@@ -7684,28 +7825,8 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
 
         let mut vacuumed = false;
         if vacuum && total_repacked > 0 {
-            let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
-            conn.execute_batch("VACUUM;")?;
+            self.vacuum_and_resync_raw_fts()?;
             vacuumed = true;
-            // Rebuild contentless `raw_index_fts` after VACUUM so implicit `raw_index.rowid`
-            // renumbering across deleted-row gaps can never desync FTS5 joins!
-            let rebuild_res: Result<()> = (|| {
-                let tx = conn.transaction()?;
-                Self::repopulate_raw_index_fts_conn(&tx, true)?;
-                tx.commit()?;
-                Ok(())
-            })();
-            if let Err(e) = rebuild_res {
-                let _ = conn.execute(
-                    "INSERT INTO raw_index_fts(raw_index_fts) VALUES('delete-all')",
-                    [],
-                );
-                return Err(e);
-            }
-            drop(conn);
-            for &sc in VALID_SCOPES {
-                self.invalidate_vec_cache(sc);
-            }
         }
 
         Ok(json!({
@@ -11558,10 +11679,28 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     None => ep.reconsider_if.clone(),
                 };
                 let effective_vis = normalized_vis.as_deref().unwrap_or(ep.visibility.as_str());
+                let promoting_to_group = ep.visibility == "private" && effective_vis == "group";
                 let rigor_in_scope = effective_vis != "private"
                     && self
                         .config
                         .rigor_applies_to_episode(&ep.category, &ep.projects);
+                if promoting_to_group
+                    && rigor_in_scope
+                    && self.config.rigor.is_strict()
+                    && post_ep_status.is_none()
+                {
+                    crate::rigor::validate_rigor_write(
+                        &self.config,
+                        rigor_in_scope,
+                        "episode",
+                        post_ep_status.as_deref(),
+                        post_inv_status.as_deref(),
+                        effective_ev_ref.as_deref(),
+                        effective_rival.as_deref(),
+                        effective_recon.as_deref(),
+                        None,
+                    )?;
+                }
                 let amend_rigor_hints = crate::rigor::validate_rigor_amend_transition(
                     &self.config,
                     rigor_in_scope,
@@ -12324,12 +12463,21 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             ))
         })? {
             let (cid, _started, ended) = row?;
-            let is_sleep = first_user_stmt
+            let is_sleep = match first_user_stmt
                 .query_row(params![&cid], |r| {
                     crate::integrity::get_raw_content_col(r, 0)
                 })
-                .optional()?
-                .is_some_and(|c| crate::extractor::is_sleep_consolidation_prompt(&c));
+                .optional()
+            {
+                Ok(Some(c)) => crate::extractor::is_sleep_consolidation_prompt(&c),
+                Ok(None) => false,
+                Err(e) => {
+                    eprintln!(
+                        "[kiroku] WARNING: skipping session `{cid}` in pending_reflection_cue due to undecodable raw turn ({e})"
+                    );
+                    continue;
+                }
+            };
             if is_sleep {
                 continue;
             }
@@ -12436,12 +12584,22 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let mut all_rows = Vec::with_capacity(raw_rows.len());
         for row in raw_rows {
-            let is_sleep = first_user_stmt
+            let is_sleep = match first_user_stmt
                 .query_row(params![&row.0], |r| {
                     crate::integrity::get_raw_content_col(r, 0)
                 })
-                .optional()?
-                .is_some_and(|c| crate::extractor::is_sleep_consolidation_prompt(&c));
+                .optional()
+            {
+                Ok(Some(c)) => crate::extractor::is_sleep_consolidation_prompt(&c),
+                Ok(None) => false,
+                Err(e) => {
+                    eprintln!(
+                        "[kiroku] WARNING: skipping session `{}` in pending_consolidation due to undecodable opening user turn ({e})",
+                        row.0
+                    );
+                    continue;
+                }
+            };
             if !is_sleep {
                 all_rows.push(row);
             }
@@ -12486,8 +12644,8 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         )?;
 
         for (cid, title, ws, started, ended, tcnt, ccnt) in all_rows.into_iter().take(shown_n) {
-            let first = turn_first_stmt
-                .query_row(params![cid, agent_id], |r| {
+            let first = match turn_first_stmt
+                .query_row(params![&cid, agent_id], |r| {
                     Ok(json!({
                         "id": r.get::<_, String>(0)?,
                         "role": r.get::<_, String>(1)?,
@@ -12495,9 +12653,18 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                         "snippet": Self::clip_snippet(&crate::integrity::get_raw_content_col(r, 3)?, 220),
                     }))
                 })
-                .optional()?;
-            let last = turn_last_stmt
-                .query_row(params![cid, agent_id], |r| {
+                .optional()
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!(
+                        "[kiroku] WARNING: skipping undecodable opening turn for session `{cid}` in pending_consolidation ({e})"
+                    );
+                    None
+                }
+            };
+            let last = match turn_last_stmt
+                .query_row(params![&cid, agent_id], |r| {
                     Ok(json!({
                         "id": r.get::<_, String>(0)?,
                         "role": r.get::<_, String>(1)?,
@@ -12505,7 +12672,19 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                         "snippet": Self::clip_snippet(&crate::integrity::get_raw_content_col(r, 3)?, 220),
                     }))
                 })
-                .optional()?;
+                .optional()
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!(
+                        "[kiroku] WARNING: skipping undecodable closing turn for session `{cid}` in pending_consolidation ({e})"
+                    );
+                    None
+                }
+            };
+            if first.is_none() && last.is_none() {
+                continue;
+            }
             sessions.push(json!({
                 "conversation_id": cid,
                 "thread_title": title,

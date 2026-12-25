@@ -1821,14 +1821,21 @@ pub fn verify_onnx_checksums(config: &ChronicleConfig) -> Result<()> {
     let is_hw_ep = matches!(
         norm_ep.as_str(),
         "directml"
+            | "directml-npu"
             | "cuda"
             | "openvino"
             | "coreml"
+            | "coreml-gpu"
+            | "coreml-ane"
             | "tensorrt"
             | "rocm"
             | "migraphx"
-            | "npu"
             | "qnn"
+            | "webgpu"
+            | "onednn"
+            | "acl"
+            | "xnnpack"
+            | "auto"
     );
 
     // When a user explicitly sets ORT_DYLIB_PATH for a hardware EP (`directml`, `cuda`, `openvino`,
@@ -2321,6 +2328,7 @@ impl HttpOpenAiEmbedder {
             agent: ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(5))
                 .timeout_read(Duration::from_secs(30))
+                .redirects(0)
                 .build(),
         }
     }
