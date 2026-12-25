@@ -941,19 +941,15 @@ fn expand_tilde_path(raw: &str, home: Option<&Path>) -> PathBuf {
 }
 
 fn select_existing_db_candidate(candidates: &[PathBuf]) -> Option<PathBuf> {
-    let existing: Vec<PathBuf> = candidates
-        .iter()
-        .filter(|p| p.is_file())
-        .cloned()
-        .collect();
+    let existing: Vec<PathBuf> = candidates.iter().filter(|p| p.is_file()).cloned().collect();
     if existing.is_empty() {
         return None;
     }
     // 1. Live running daemon always wins (never attach to a stale/test DB over an active daemon).
-    if let Some(live) = existing.iter().find(|p| {
-        p.parent()
-            .is_some_and(|dir| probe_daemon_live(dir).0)
-    }) {
+    if let Some(live) = existing
+        .iter()
+        .find(|p| p.parent().is_some_and(|dir| probe_daemon_live(dir).0))
+    {
         return Some(live.clone());
     }
     // 2. Configured chronicle (`config.toml` present), preferring canonical `chronicle.db`.
@@ -5519,7 +5515,6 @@ fn copy_secret_to_os_clipboard(secret: &str) -> Result<()> {
 }
 
 fn clear_os_clipboard_if_matches(expected: &str) {
-    #[cfg(unix)]
     use std::process::Command;
 
     #[cfg(target_os = "macos")]
@@ -6230,7 +6225,9 @@ fn daemon_lock_is_held(data_dir: &Path) -> bool {
             .open(&lock_path)
         {
             Ok(_) => false,
-            Err(e) => e.raw_os_error() == Some(32) || e.kind() == std::io::ErrorKind::PermissionDenied,
+            Err(e) => {
+                e.raw_os_error() == Some(32) || e.kind() == std::io::ErrorKind::PermissionDenied
+            }
         }
     }
     #[cfg(not(any(unix, windows)))]
