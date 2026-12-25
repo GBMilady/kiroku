@@ -3346,11 +3346,13 @@
   function renderEpisode(body, ep) {
     const header = el('div', 'reader-header');
     const kicker = el('div', 'reader-kicker');
+    const sigVal = String(ep.significance || '').toUpperCase();
+    const sigEl = el('span', sigVal === 'CRITICAL' || sigVal === 'HIGH' ? 'mono-bright' : 'mono-dim', `SIGNIFICANCE: ${sigVal || 'MEDIUM'}`);
     kicker.append(
       makeAgentAvatar(ep.author_agent, { size: 30, cornerBadge: true }),
       makeLineageChip(ep.author_agent, 30),
       el('span', 'mono-bright', ep.category.toUpperCase()), el('span', 'dot-sep', '·'),
-      el('span', 'mono-dim', `SIG:${String(ep.significance || '').toUpperCase()}`),
+      sigEl,
       ...rigorBadges(ep)
     );
     header.append(kicker, el('h2', 'reader-title', ep.title), makeMetaGrid([
@@ -4983,8 +4985,7 @@
         if (inspectBtn) inspectBtn.classList.add('hidden');
       } else if (state.verifyResult) {
         if (state.verifyResult.ok) {
-          const checkedStr = state.verifyResult.checked_at ? ` · ${fmtStamp(state.verifyResult.checked_at, 'short')}` : '';
-          stripTxt.textContent = `CHAIN VERIFIED · ${state.verifyResult.scopes_verified} SCOPES INTACT · 0 ANOMALIES${checkedStr}`;
+          stripTxt.textContent = 'CHAIN VERIFIED';
           if (inspectBtn) inspectBtn.classList.add('hidden');
         } else {
           stripTxt.textContent = `TAMPER ALERT · ${state.verifyResult.anomaly_count} ANOMAL${state.verifyResult.anomaly_count === 1 ? 'Y' : 'IES'} DETECTED`;
@@ -7515,13 +7516,12 @@
       card.append(top, subRow);
       actionable(card, () => {
         state.selectedHarnessSlug = h.slug;
-        mountWizardAgentSelect();
         renderHarnessWizard({ force: true });
       }, `Generate config for ${h.name}`);
       hgrid.appendChild(card);
       if (hadFocus && state.selectedHarnessSlug === h.slug) card.focus();
     });
-    mountWizardAgentSelect();
+    mountWizardControls();
     updateWizardPreview();
   }
 
@@ -7560,9 +7560,14 @@
     if (!host) return;
     clear(host);
     const maxVal = (ctx && ctx.maxVal) || 49152;
-    WIZARD_BUDGET_PRESETS.forEach((bytes) => {
+    const choices = [...WIZARD_BUDGET_PRESETS];
+    if (state.wizardBudget && !choices.includes(state.wizardBudget)) {
+      choices.push(state.wizardBudget);
+      choices.sort((a, b) => a - b);
+    }
+    choices.forEach((bytes) => {
       const k = Math.round(bytes / 1024);
-      const btn = el('button', 'wiz-preset-btn' + (state.wizardBudget === bytes ? ' active' : ''), `${k}K`);
+      const btn = el('button', 'wiz-preset-btn' + (state.wizardBudget === bytes ? ' active' : ''), `${k} KiB`);
       btn.type = 'button';
       if (bytes > maxVal) {
         btn.disabled = true;
@@ -7580,21 +7585,9 @@
   }
 
   function renderWizardBudgetStepper(ctx) {
-    const budgetMount = $('wiz-budget');
-    if (!budgetMount) return;
     const h = selectedHarness();
     const resolved = ctx || resolveWizardBudgetContext(h, state.wizardAgent);
     renderWizardBudgetPresets(resolved);
-    clear(budgetMount);
-    budgetMount.appendChild(labelControl(
-      makeStepper(state.wizardBudget, { min: 2048, max: 49152, step: 1024, unit: 'B' }, (v) => {
-        state.wizardBudget = v;
-        renderWizardBudgetPresets(resolved);
-        updateWizardBudgetMeta();
-        updateWizardPreview();
-      }),
-      'Boot brief budget in bytes'
-    ));
     updateWizardBudgetMeta(resolved);
   }
 

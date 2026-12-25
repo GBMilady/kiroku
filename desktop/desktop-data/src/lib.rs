@@ -1846,6 +1846,31 @@ impl DesktopStore {
                 "kiroku install-mcp --harness omp --agent-id default --apply",
             ),
         ];
+        let cfg_redacted = self.read_config_redacted().ok();
+        let cfg_aliases: HashMap<String, String> = cfg_redacted
+            .as_ref()
+            .map(|c| {
+                c.aliases
+                    .iter()
+                    .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let cfg_sleep_agents: Vec<(String, String)> = cfg_redacted
+            .as_ref()
+            .map(|c| {
+                c.sleep_agents
+                    .iter()
+                    .map(|sa| {
+                        (
+                            sa.agent_id.trim().to_ascii_lowercase(),
+                            sa.harness.trim().to_ascii_lowercase(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let mut harnesses: Vec<HarnessProbe> = harness_defs
             .into_iter()
             .map(|(name, slug, detected, cfg_p, cmd)| {
@@ -1863,6 +1888,8 @@ impl DesktopStore {
                     wired_agent_id.as_deref(),
                     &agent_budgets,
                     &db_roster,
+                    &cfg_aliases,
+                    &cfg_sleep_agents,
                 );
                 HarnessProbe {
                     name: name.to_string(),
@@ -1907,6 +1934,8 @@ impl DesktopStore {
                 None,
                 &HashMap::new(),
                 &db_roster,
+                &cfg_aliases,
+                &cfg_sleep_agents,
             ),
         });
 
@@ -1943,6 +1972,8 @@ impl DesktopStore {
                 None,
                 &HashMap::new(),
                 &db_roster,
+                &cfg_aliases,
+                &cfg_sleep_agents,
             ),
         });
 
@@ -8526,6 +8557,7 @@ fn harness_default_lineages(target_canon: &str) -> &'static [&'static str] {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn probe_available_lineages_for_harness(
     slug: &str,
     cfg_path: &Path,
@@ -8533,11 +8565,17 @@ fn probe_available_lineages_for_harness(
     wired_agent_id: Option<&str>,
     agent_budgets: &HashMap<String, i64>,
     roster: &AgentRosterDb,
+    aliases: &HashMap<String, String>,
+    sleep_agents: &[(String, String)],
 ) -> Vec<String> {
     let target_canon = canonical_harness_slug(slug);
+    let resolve_alias = |raw: &str| -> String {
+        let low = raw.trim().to_ascii_lowercase();
+        aliases.get(&low).cloned().unwrap_or(low)
+    };
     let mut out: Vec<String> = Vec::new();
     let mut push_if_valid = |cand: &str, explicit: bool| {
-        let norm = cand.trim().to_ascii_lowercase();
+        let norm = resolve_alias(cand);
         if is_lineage_compatible_with_harness(&target_canon, &norm, roster, explicit)
             && !out.iter().any(|existing| existing == &norm)
         {
@@ -8550,7 +8588,14 @@ fn probe_available_lineages_for_harness(
         push_if_valid(wired, true);
     }
 
-    // 2. Per-agent wired budgets on this harness (deterministic order; defer "default" to end).
+    // 2. Explicit [[sleep.agents]] mappings assigned to this harness in config.toml.
+    for (ag, h) in sleep_agents {
+        if canonical_harness_slug(h) == target_canon {
+            push_if_valid(ag, true);
+        }
+    }
+
+    // 3. Per-agent wired budgets on this harness (deterministic order; defer "default" to end).
     let mut budget_keys: Vec<&String> = agent_budgets.keys().collect();
     budget_keys.sort();
     for k in budget_keys {
@@ -8559,7 +8604,7 @@ fn probe_available_lineages_for_harness(
         }
     }
 
-    // 3. Disk-probed harness config (OpenCode providers/models, Hermes profiles).
+    // 4. Disk-probed harness config (OpenCode providers/models, Hermes profiles).
     if target_canon == "opencode" {
         for lin in probe_opencode_config_lineages(cfg_path) {
             push_if_valid(&lin, true);
@@ -8570,7 +8615,7 @@ fn probe_available_lineages_for_harness(
         }
     }
 
-    // 4. DB-observed lineages whose inferred_harnesses matches this harness.
+    // 5. DB-observed lineages whose inferred_harnesses matches this harness.
     let mut db_matched: Vec<String> = roster
         .inferred_harnesses
         .iter()
@@ -8587,13 +8632,12 @@ fn probe_available_lineages_for_harness(
         push_if_valid(&ag, false);
     }
 
-    // 5. DB-known lineages (e.g. from episodes/core_memory before raw_index exists)
-    //    whose family default explicitly belongs to this harness.
+    // 6. DB-known lineages (from episodes/core_memory) whose family default belongs to this harness.
     let mut db_family: Vec<String> = roster
         .agent_ids
         .iter()
         .filter_map(|ag| {
-            let norm = ag.trim().to_ascii_lowercase();
+            let norm = resolve_alias(ag);
             if lineage_default_owner(&norm).as_deref() == Some(target_canon.as_str()) {
                 Some(norm)
             } else {
@@ -8606,14 +8650,22 @@ fn probe_available_lineages_for_harness(
         push_if_valid(&ag, false);
     }
 
-    // 6. Harness-specific defaults.
-    for def in harness_default_lineages(&target_canon) {
-        push_if_valid(def, false);
-    }
-
     drop(push_if_valid);
 
-    // 7. Include "default" when empty, multi-provider, or orchestrator.
+    // 7. Fall back to stock harness defaults ONLY when no configured/observed lineages exist yet
+    //    (prevents phantom unmapped names like `haiku`/`claude`/`gemini` cluttering real rosters!).
+    if out.is_empty() {
+        for def in harness_default_lineages(&target_canon) {
+            let norm = resolve_alias(def);
+            if is_lineage_compatible_with_harness(&target_canon, &norm, roster, false)
+                && !out.iter().any(|existing| existing == &norm)
+            {
+                out.push(norm);
+            }
+        }
+    }
+
+    // 8. Include "default" when empty, multi-provider, or orchestrator.
     if (out.is_empty()
         || is_multi_provider_harness(&target_canon)
         || is_orchestrator_harness(&target_canon))
@@ -10619,6 +10671,17 @@ harness = "claude"
             inferred_profiles: HashMap::from([("leona".into(), "leona".into())]),
         };
 
+        let aliases = HashMap::from([
+            ("claude".to_string(), "mythos".to_string()),
+            ("gemini".to_string(), "neon".to_string()),
+            ("opencode".to_string(), "savant".to_string()),
+        ]);
+        let sleep_agents = vec![
+            ("neon".to_string(), "agy".to_string()),
+            ("opus".to_string(), "claude".to_string()),
+            ("mythos".to_string(), "claude".to_string()),
+        ];
+
         // 1. OpenCode resolves to savant + qwen + default and NEVER lists neon/helium/carbon/opus/astra/leona
         let oc = probe_available_lineages_for_harness(
             "opencode",
@@ -10627,6 +10690,8 @@ harness = "claude"
             Some("savant"),
             &HashMap::new(),
             &roster,
+            &aliases,
+            &sleep_agents,
         );
         assert_eq!(oc, vec!["savant", "qwen", "default"]);
         for forbidden in [
@@ -10660,6 +10725,8 @@ harness = "claude"
                 Some("neon"),
                 &HashMap::from([("neon".to_string(), 8192)]),
                 &roster,
+                &aliases,
+                &sleep_agents,
             );
             assert!(
                 !list
@@ -10669,7 +10736,7 @@ harness = "claude"
             );
         }
 
-        // 3. Antigravity (`antigravity` / `agy`) DOES include neon, helium, carbon, gemini and excludes opus/astra/savant
+        // 3. Antigravity (`antigravity` / `agy`) includes real mapped neon/helium/carbon and omits phantom stock `gemini`
         let agy = probe_available_lineages_for_harness(
             "antigravity",
             &root.join("missing.json"),
@@ -10677,15 +10744,17 @@ harness = "claude"
             Some("neon"),
             &HashMap::new(),
             &roster,
+            &aliases,
+            &sleep_agents,
         );
         assert_eq!(agy[0], "neon");
         assert!(agy.contains(&"helium".to_string()));
         assert!(agy.contains(&"carbon".to_string()));
-        assert!(agy.contains(&"gemini".to_string()));
+        assert!(!agy.contains(&"gemini".to_string()));
         assert!(!agy.contains(&"opus".to_string()));
         assert!(!agy.contains(&"savant".to_string()));
 
-        // 4. Claude Code puts wired `mythos` first, includes DB-observed `opus`, plus stock defaults
+        // 4. Claude Code puts wired `mythos` first, includes DB/sleep `opus`, and omits unmapped phantom `haiku`/`claude`
         let cc = probe_available_lineages_for_harness(
             "claude-code",
             &root.join("missing.json"),
@@ -10693,12 +10762,10 @@ harness = "claude"
             Some("mythos"),
             &HashMap::new(),
             &roster,
+            &aliases,
+            &sleep_agents,
         );
-        assert_eq!(cc[0], "mythos");
-        assert!(cc.contains(&"opus".to_string()));
-        assert!(cc.contains(&"sonnet".to_string()));
-        assert!(!cc.contains(&"neon".to_string()));
-        assert!(!cc.contains(&"astra".to_string()));
+        assert_eq!(cc, vec!["mythos", "opus"]);
 
         // 5. Multi-provider harness (Cursor) allows `opus` ONLY when explicitly wired or observed in DB for Cursor
         let cur_default = probe_available_lineages_for_harness(
@@ -10708,6 +10775,8 @@ harness = "claude"
             None,
             &HashMap::new(),
             &roster,
+            &aliases,
+            &sleep_agents,
         );
         assert_eq!(cur_default, vec!["default"]);
         let cur_wired = probe_available_lineages_for_harness(
@@ -10717,10 +10786,12 @@ harness = "claude"
             Some("opus"),
             &HashMap::new(),
             &roster,
+            &aliases,
+            &sleep_agents,
         );
         assert_eq!(cur_wired, vec!["opus", "default"]);
 
-        // 6. Codex strictly refuses `opus` even if mis-wired
+        // 6. Codex strictly refuses `opus` even if mis-wired and omits phantom `codex` when `astra` exists
         let cx = probe_available_lineages_for_harness(
             "codex",
             &root.join("missing.toml"),
@@ -10728,11 +10799,10 @@ harness = "claude"
             Some("opus"),
             &HashMap::new(),
             &roster,
+            &aliases,
+            &sleep_agents,
         );
-        assert!(cx.contains(&"astra".to_string()));
-        assert!(cx.contains(&"codex".to_string()));
-        assert!(!cx.contains(&"opus".to_string()));
-        assert!(!cx.contains(&"neon".to_string()));
+        assert_eq!(cx, vec!["astra"]);
 
         // 7. Hermes finds real profiles (`leona`, `nell`), skips `.deleted` & empty `hmsoak-empty-1`, excludes `neon`
         let hermes = probe_available_lineages_for_harness(
@@ -10742,16 +10812,30 @@ harness = "claude"
             None,
             &HashMap::new(),
             &roster,
+            &aliases,
+            &sleep_agents,
         );
         assert!(hermes.contains(&"leona".to_string()));
         assert!(hermes.contains(&"nell".to_string()));
-        assert!(hermes.contains(&"hermes".to_string()));
         assert!(hermes.contains(&"default".to_string()));
         assert!(!hermes.contains(&".deleted".to_string()));
         assert!(!hermes.contains(&"hmsoak-empty-1".to_string()));
         assert!(!hermes.contains(&"neon".to_string()));
 
-        // 8. If real local ~/.config/opencode/opencode.jsonc exists, verify live resolution never includes `neon`
+        // 8. Empty roster falls back cleanly to stock harness defaults
+        let empty_cc = probe_available_lineages_for_harness(
+            "claude",
+            &root.join("missing.json"),
+            &root,
+            None,
+            &HashMap::new(),
+            &AgentRosterDb::default(),
+            &HashMap::new(),
+            &[],
+        );
+        assert!(empty_cc.contains(&"opus".to_string()));
+
+        // 9. If real local ~/.config/opencode/opencode.jsonc exists, verify live resolution never includes `neon`
         if let Some(real_home) = user_home_dir() {
             let real_oc = real_home
                 .join(".config")
@@ -10767,6 +10851,8 @@ harness = "claude"
                     wired_ag.as_deref(),
                     &budgets,
                     &roster,
+                    &aliases,
+                    &sleep_agents,
                 );
                 eprintln!("real local opencode wired={wired_ag:?} available_lineages={live_oc:?}");
                 assert!(
