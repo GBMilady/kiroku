@@ -1046,8 +1046,10 @@ fn write_config_toml_full(
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&config.data_dir, fs::Permissions::from_mode(0o700));
     }
-    let default_ag = &config.default_agent_id;
-    let tz = detect_local_timezone();
+    let default_ag_toml = toml::Value::String(config.default_agent_id.clone()).to_string();
+    let tz_toml = toml::Value::String(detect_local_timezone()).to_string();
+    let embed_backend_toml = toml::Value::String(embed_backend.to_string()).to_string();
+    let embed_model_toml = toml::Value::String(embed_model.to_string()).to_string();
     let interval = watcher_interval_secs.max(10);
     let http_enabled = cfg!(windows);
     let effective_user_aliases = match user_aliases {
@@ -1062,7 +1064,9 @@ fn write_config_toml_full(
     )
     .to_string();
     let http_url_line = match embed_http_url {
-        Some(u) if !u.trim().is_empty() => format!("http_url = {:?}", u.trim()),
+        Some(u) if !u.trim().is_empty() => {
+            format!("http_url = {}", toml::Value::String(u.trim().to_string()))
+        }
         _ => "# http_url = \"http://127.0.0.1:11434/v1/embeddings\"".to_string(),
     };
     let dims_line = match embed_dims {
@@ -1072,8 +1076,8 @@ fn write_config_toml_full(
     };
     let ep_line = match embed_ep.map(str::trim).filter(|s| !s.is_empty()) {
         Some(ep) => format!(
-            "execution_provider = {:?}",
-            crate::config::normalize_execution_provider(ep)
+            "execution_provider = {}",
+            toml::Value::String(crate::config::normalize_execution_provider(ep))
         ),
         None => "# execution_provider = \"cpu\"  (\"cpu\" | \"auto\" | \"coreml\" | \"cuda\" | \"rocm\" | \"directml\" | \"openvino\" | \"qnn\" | \"xnnpack\" | \"webgpu\")".to_string(),
     };
@@ -1087,9 +1091,9 @@ fn write_config_toml_full(
 
 [defaults]
 # Default agent lineage when KIROKU_AGENT_ID is not set in a harness
-agent_id = "{default_ag}"
+agent_id = {default_ag_toml}
 # Auto-detected local IANA timezone
-timezone = "{tz}"
+timezone = {tz_toml}
 
 [user]
 # Case-insensitive subject aliases matched by `kiroku_read("user", "profile")` and `kiroku_boot`
@@ -1109,10 +1113,26 @@ aliases = {user_aliases_toml}
 # Example: "kernel:opus" = "kai"
 # Tip: manage via `kiroku alias set --workspace <workspace[:lineage]> <persona>`.
 
+# [core]
+# Optional Tier 1 Core Memory guardrails for shared `group`/`user` sections:
+# shared_writers = []             # empty = any lineage may edit shared cores; e.g. ["neon", "opus"] restricts writes
+# confirm_major_rewrites = true   # soft pause-and-confirm guard when a rewrite shrinks a >=160-char section sharply
+
+# [markdown]
+# Plaintext Markdown mirror under `<data_dir>/markdown` (defaults mirror shared group/user memory only):
+# enabled = true
+# include_private_episodes = false
+# include_self_core = false
+# include_private_facts = false
+
+# [integrity]
+# Optional external secret key file (stored outside `<data_dir>`) to upgrade hash chains from SHA-256 to HMAC-SHA256:
+# key_file = "~/.config/kiroku/integrity.key"
+
 [embedder]
 # "onnx" (built-in local ONNX catalog: balanced | fast | multilingual | heavy) | "http" (Ollama / llama-server) | "none" (FTS-only)
-backend = "{embed_backend}"
-model = "{embed_model}"
+backend = {embed_backend_toml}
+model = {embed_model_toml}
 # Optional OpenAI-compatible local endpoint when backend = "http":
 {http_url_line}
 {dims_line}
@@ -1127,8 +1147,10 @@ model = "{embed_model}"
 # Optional pinned SHA-256 of the ONNX model / runtime library (mismatch => FTS-only mode):
 # model_sha256 = "..."
 # ort_sha256 = "..."
-# Semantic-search cosine floor (model-specific; default 0.58 bge-base-en, 0.62 bge-small-en, 0.32 arctic-v2, 0.30 others):
+# Semantic-search cosine floor (model-specific; default 0.58 bge-base-en, 0.62 bge-small-en, 0.32 arctic-v2, 0.38 bge-m3, 0.30 others):
 # min_similarity = 0.32
+# On-disk SQLite vector format ("auto" | "i8" | "f16" | "f32"; "auto" stores i8 for raw_index and f16 for episodes/chapters/facts):
+# storage_quant = "auto"
 # Unload idle ONNX Runtime session in `kiroku daemon` after N seconds to reclaim ~300+ MB RAM (0 = keep resident):
 # idle_unload_secs = 300
 
@@ -1137,9 +1159,11 @@ model = "{embed_model}"
 # pinned and self_model episodes are always exempt from age decay).
 recency_weight = 0.0
 recency_half_life_days = 45.0
-# In-RAM vector cache precision ("auto" | "f32" | "int8"; SQLite always stores exact f32).
-# "auto" uses lossless f32 below 50,000 chunks/scope and switches automatically to 4x-compact
-# symmetric int8 at >= 50,000 chunks (override via KIROKU_VECTOR_CACHE_QUANT).
+# In-RAM vector cache precision ("auto" | "f32" | "int8").
+# On disk, `storage_quant = "auto"` stores i8 for raw_index and f16 for episodes/chapters/facts;
+# in RAM, "auto" uses f32 below 15,000 chunks/scope (except i8-stored scopes like raw_index, which
+# load zero-copy into int8) and switches to 4x-compact symmetric int8 at >= 15,000 chunks
+# (override via KIROKU_VECTOR_CACHE_QUANT).
 vector_cache_quant = "auto"
 
 # [reranker]
@@ -1169,6 +1193,9 @@ vector_cache_quant = "auto"
 # sleep_drift_audit = true
 # sleep_eureka_sweep = true
 # eureka_wake_sleep = false                # hitchhike on due sleep cycles only (0 idle LLM tokens)
+# entropy_min_samples = 10                 # minimum tagged in-scope items before entropy collapse check
+# entropy_min_normalized = 0.35            # normalized Shannon entropy floor (0..1)
+# entropy_max_dominant_share = 0.85        # single-tag share ceiling (0..1)
 
 [boot]
 # Soft byte budget for inline `kiroku_boot(format="brief")` output (2048..49152).
@@ -1224,12 +1251,18 @@ interval_hours = 6
 # dest = ["~/.local/share/kiroku/backups", "/Volumes/MyExternalDrive/kiroku-backups"]
 # keep_daily = 14
 # keep_weekly = 4
+# keep_full_snapshots = 2          # newest full DB snapshots (0 = slim-only, -1 = keep all full)
+# compression = "gzip"             # "gzip" | "zstd"
+# pre_migration_retention_days = 3 # days before verified pre-migration snapshots become GC-eligible (0 = keep forever)
 # include_slim = false
 # include_transcripts = false
 # transcript_dest = ["/Volumes/MyExternalDrive/kiroku-backups"]
 # vault_dir = "~/.local/share/kiroku/vault"
 # vault_push = true
 # vault_replays = true
+# vault_keep_commits = 3           # max commits in vault_dir before compacting binary history (0 = unlimited)
+# include_markdown = true          # include plaintext markdown/ mirror in vault syncs
+# restrict_permissions = true      # enforce 0700/0600 Unix permissions on snapshots & vault files
 
 [updates]
 # Passive cached release check against GitHub Releases (never blocks MCP boot; disable with check_enabled = false or KIROKU_NO_UPDATE_CHECK=1)
@@ -1248,6 +1281,7 @@ enabled = {http_enabled}
 bind = "127.0.0.1:47717"
 # token_file = ""          # defaults to <data_dir>/.http_token (0600)
 # allowed_origins = []     # browser Origin headers are rejected by default (anti-CSRF)
+# locked_agent_id = ""     # optional: pin non-loopback HTTP clients to a single lineage principal
 
 [paths]
 # Optional overrides or extra transcript roots when a harness stores data outside its default location
@@ -1302,9 +1336,138 @@ pub fn run_init_with_watcher(
     )
 }
 
+/// Apply a single comment-preserving key upsert/delete to an in-memory TOML line buffer.
+fn apply_toml_section_value_in_lines(
+    lines: &mut Vec<String>,
+    section: &str,
+    key: &str,
+    formatted_val: Option<String>,
+) -> Result<bool> {
+    let key_lc = key.trim().to_lowercase();
+    if key_lc.is_empty() {
+        return Err(anyhow!("key must be non-empty"));
+    }
+    let header = format!("[{section}]");
+    let formatted_key = format_toml_key(&key_lc)?;
+    let formatted_base = formatted_val.map(|v| format!("{formatted_key} = {v}"));
+
+    let mut sec_start: Option<usize> = None;
+    let mut sec_end: usize = lines.len();
+    for (idx, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if let Some(sec_name) = parse_toml_section_header(t) {
+            if sec_name == section {
+                sec_start = Some(idx);
+                sec_end = lines.len();
+                continue;
+            }
+            if sec_start.is_some() {
+                sec_end = idx;
+                break;
+            }
+        } else if sec_start.is_some() && t.starts_with("[[") {
+            sec_end = idx;
+            break;
+        }
+    }
+
+    let mut matched_range: Option<(usize, usize, String)> = None;
+    if let Some(start) = sec_start {
+        for (idx, line) in lines.iter().enumerate().take(sec_end).skip(start + 1) {
+            if let Some((lhs_clean, trailing_comment)) = parse_toml_line_key_and_comment(line)
+                && lhs_clean == key_lc
+            {
+                let mut end_idx = idx;
+                let mut end_comment = trailing_comment;
+                let mut depth: i32 = 0;
+                let mut in_dq = false;
+                let mut in_sq = false;
+                let mut esc = false;
+                let mut scan_rhs = |text: &str, depth: &mut i32| {
+                    for ch in text.chars() {
+                        if in_dq {
+                            if esc {
+                                esc = false;
+                            } else if ch == '\\' {
+                                esc = true;
+                            } else if ch == '"' {
+                                in_dq = false;
+                            }
+                        } else if in_sq {
+                            if ch == '\'' {
+                                in_sq = false;
+                            }
+                        } else if ch == '#' {
+                            break;
+                        } else if ch == '"' {
+                            in_dq = true;
+                        } else if ch == '\'' {
+                            in_sq = true;
+                        } else if ch == '[' {
+                            *depth += 1;
+                        } else if ch == ']' {
+                            *depth -= 1;
+                        }
+                    }
+                };
+                if let Some((_, rhs)) = line.split_once('=') {
+                    scan_rhs(rhs, &mut depth);
+                    while depth > 0 && end_idx + 1 < sec_end {
+                        end_idx += 1;
+                        scan_rhs(&lines[end_idx], &mut depth);
+                    }
+                    if end_idx > idx {
+                        end_comment = String::new();
+                        if let Some(pos) = lines[end_idx].rfind(']') {
+                            let tail = &lines[end_idx][pos + 1..];
+                            if tail.trim_start().starts_with('#') {
+                                end_comment = tail.to_string();
+                            }
+                        }
+                    }
+                }
+                matched_range = Some((idx, end_idx, end_comment));
+                break;
+            }
+        }
+    }
+
+    let changed = match (formatted_base, matched_range, sec_start) {
+        (Some(base), Some((idx, end_idx, trailing)), _) => {
+            let new_line = format!("{base}{trailing}");
+            let diff = end_idx != idx || lines[idx] != new_line;
+            lines.splice(idx..=end_idx, [new_line]);
+            diff
+        }
+        (Some(new_line), None, Some(start)) => {
+            let mut insert_at = sec_end;
+            while insert_at > start + 1 && lines[insert_at - 1].trim().is_empty() {
+                insert_at -= 1;
+            }
+            lines.insert(insert_at, new_line);
+            true
+        }
+        (Some(new_line), None, None) => {
+            if !lines.is_empty() && !lines.last().unwrap().trim().is_empty() {
+                lines.push(String::new());
+            }
+            lines.push(header);
+            lines.push(new_line);
+            true
+        }
+        (None, Some((idx, end_idx, _)), _) => {
+            lines.drain(idx..=end_idx);
+            true
+        }
+        (None, None, _) => false,
+    };
+    Ok(changed)
+}
+
 /// Update `[embedder]` keys in an existing `config.toml` atomically (`0600` tmp+rename)
-/// without wiping unrelated user settings. When switching to a different model or backend,
-/// clears stale model-specific pins/thresholds/prefixes so old settings never poison the new tier.
+/// while preserving all user comments, formatting, and unrelated sections. When switching to a
+/// different model or backend, clears stale model-specific pins/thresholds/prefixes so old
+/// settings never poison the new tier.
 #[allow(clippy::too_many_arguments)]
 fn update_existing_config_embedder(
     cfg_path: &Path,
@@ -1317,86 +1480,122 @@ fn update_existing_config_embedder(
     embed_new_turns: bool,
 ) -> Result<bool> {
     let raw = fs::read_to_string(cfg_path)?;
-    let mut table: toml::Table =
+    let parsed: toml::Table =
         toml::from_str(&raw).with_context(|| format!("parse existing {}", cfg_path.display()))?;
-    let emb = table
-        .entry("embedder")
-        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-    if let Some(t) = emb.as_table_mut() {
-        let prev_model = t
-            .get("model")
-            .and_then(toml::Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let prev_backend = t
-            .get("backend")
-            .and_then(toml::Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        fn norm_backend(b: &str) -> &str {
-            let trimmed = b.trim();
-            if trimmed.is_empty() {
-                "onnx"
-            } else if trimmed.eq_ignore_ascii_case("openai") {
-                "http"
-            } else {
-                trimmed
-            }
-        }
-        let prev_backend_norm = norm_backend(&prev_backend);
-        let new_backend_norm = norm_backend(backend);
-        fn canon<'a>(backend_norm: &str, m: &'a str) -> &'a str {
-            if backend_norm.eq_ignore_ascii_case("onnx") {
-                lookup_onnx_model(m).map(|s| s.model_id).unwrap_or(m)
-            } else {
-                m
-            }
-        }
-        let model_changed = !canon(prev_backend_norm, &prev_model)
-            .eq_ignore_ascii_case(canon(new_backend_norm, model));
-        let backend_changed = !prev_backend_norm.eq_ignore_ascii_case(new_backend_norm);
-
-        t.insert("backend".into(), toml::Value::String(backend.to_string()));
-        t.insert("model".into(), toml::Value::String(model.to_string()));
-        if let Some(d) = dims {
-            t.insert("dims".into(), toml::Value::Integer(d as i64));
+    let prev_emb = parsed.get("embedder").and_then(toml::Value::as_table);
+    let prev_model = prev_emb
+        .and_then(|t| t.get("model"))
+        .and_then(toml::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let prev_backend = prev_emb
+        .and_then(|t| t.get("backend"))
+        .and_then(toml::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    fn norm_backend(b: &str) -> &str {
+        let trimmed = b.trim();
+        if trimmed.is_empty() {
+            "onnx"
+        } else if trimmed.eq_ignore_ascii_case("openai") {
+            "http"
         } else {
-            t.remove("dims");
-        }
-        if backend.eq_ignore_ascii_case("http") || backend.eq_ignore_ascii_case("openai") {
-            if let Some(u) = http_url.filter(|s| !s.trim().is_empty()) {
-                t.insert("http_url".into(), toml::Value::String(u.trim().to_string()));
-            }
-        } else if backend_changed {
-            t.remove("http_url");
-        }
-        if let Some(ep) = embed_ep.map(str::trim).filter(|s| !s.is_empty()) {
-            t.insert(
-                "execution_provider".into(),
-                toml::Value::String(crate::config::normalize_execution_provider(ep)),
-            );
-        }
-        if let Some(dev_id) = embed_device_id {
-            t.insert(
-                "device_id".into(),
-                toml::Value::Integer(dev_id.max(0) as i64),
-            );
-        }
-        if model_changed || backend_changed {
-            // Clear stale model-specific pins, cosine thresholds, and prefixes from the prior backend/model.
-            t.remove("model_sha256");
-            t.remove("min_similarity");
-            t.remove("query_prefix");
-            t.remove("doc_prefix");
+            trimmed
         }
     }
-    if let Some(w) = table.get_mut("watcher").and_then(toml::Value::as_table_mut) {
-        w.insert(
-            "embed_new_turns".into(),
-            toml::Value::Boolean(embed_new_turns),
-        );
+    let prev_backend_norm = norm_backend(&prev_backend);
+    let new_backend_norm = norm_backend(backend);
+    fn canon<'a>(backend_norm: &str, m: &'a str) -> &'a str {
+        if backend_norm.eq_ignore_ascii_case("onnx") {
+            lookup_onnx_model(m).map(|s| s.model_id).unwrap_or(m)
+        } else {
+            m
+        }
     }
-    let rendered = toml::to_string_pretty(&table)?;
+    let model_changed =
+        !canon(prev_backend_norm, &prev_model).eq_ignore_ascii_case(canon(new_backend_norm, model));
+    let backend_changed = !prev_backend_norm.eq_ignore_ascii_case(new_backend_norm);
+
+    let mut lines: Vec<String> = raw.lines().map(str::to_string).collect();
+    apply_toml_section_value_in_lines(
+        &mut lines,
+        "embedder",
+        "backend",
+        Some(toml::Value::String(backend.to_string()).to_string()),
+    )?;
+    apply_toml_section_value_in_lines(
+        &mut lines,
+        "embedder",
+        "model",
+        Some(toml::Value::String(model.to_string()).to_string()),
+    )?;
+    if let Some(d) = dims {
+        apply_toml_section_value_in_lines(
+            &mut lines,
+            "embedder",
+            "dims",
+            Some(toml::Value::Integer(d as i64).to_string()),
+        )?;
+    } else {
+        apply_toml_section_value_in_lines(&mut lines, "embedder", "dims", None)?;
+    }
+    if backend.eq_ignore_ascii_case("http") || backend.eq_ignore_ascii_case("openai") {
+        if let Some(u) = http_url.filter(|s| !s.trim().is_empty()) {
+            apply_toml_section_value_in_lines(
+                &mut lines,
+                "embedder",
+                "http_url",
+                Some(toml::Value::String(u.trim().to_string()).to_string()),
+            )?;
+        }
+    } else if backend_changed {
+        apply_toml_section_value_in_lines(&mut lines, "embedder", "http_url", None)?;
+    }
+    if let Some(ep) = embed_ep.map(str::trim).filter(|s| !s.is_empty()) {
+        apply_toml_section_value_in_lines(
+            &mut lines,
+            "embedder",
+            "execution_provider",
+            Some(toml::Value::String(crate::config::normalize_execution_provider(ep)).to_string()),
+        )?;
+    }
+    if let Some(dev_id) = embed_device_id {
+        apply_toml_section_value_in_lines(
+            &mut lines,
+            "embedder",
+            "device_id",
+            Some(toml::Value::Integer(dev_id.max(0) as i64).to_string()),
+        )?;
+    }
+    if model_changed || backend_changed {
+        // Clear stale model-specific pins, cosine thresholds, and prefixes from the prior backend/model.
+        for stale_key in [
+            "model_sha256",
+            "min_similarity",
+            "query_prefix",
+            "doc_prefix",
+        ] {
+            apply_toml_section_value_in_lines(&mut lines, "embedder", stale_key, None)?;
+        }
+    }
+    if parsed
+        .get("watcher")
+        .and_then(toml::Value::as_table)
+        .is_some()
+    {
+        apply_toml_section_value_in_lines(
+            &mut lines,
+            "watcher",
+            "embed_new_turns",
+            Some(toml::Value::Boolean(embed_new_turns).to_string()),
+        )?;
+    }
+
+    let rendered = lines.join("\n") + "\n";
+    // Validate syntax strictly before touching disk.
+    toml::from_str::<crate::config::FileConfig>(&rendered)
+        .with_context(|| format!("refusing to write invalid {}", cfg_path.display()))?;
+
     let tmp = cfg_path.with_extension(format!("toml.tmp.{}", std::process::id()));
     #[cfg(unix)]
     {
@@ -1512,6 +1711,10 @@ pub fn run_init_full(config: &ChronicleConfig, opts: InitOptions<'_>) -> Result<
             spec: &'static OnnxModelSpec,
             dims: Option<usize>,
         },
+        CustomOnnx {
+            model: String,
+            dims: Option<usize>,
+        },
     }
 
     let selected = if opts.skip_model
@@ -1557,6 +1760,16 @@ pub fn run_init_full(config: &ChronicleConfig, opts: InitOptions<'_>) -> Result<
             dims: opts
                 .embed_dims
                 .or_else(|| if same_http_model { existing_dims } else { None }),
+        }
+    } else if raw_choice.is_none()
+        && existing_file_cfg.is_some()
+        && existing_backend.as_deref().is_none_or(|b| b == "onnx")
+        && let Some(custom_model) = existing_model.filter(|m| lookup_onnx_model(m).is_none())
+    {
+        // Preserve custom BYO ONNX models configured in config.toml rather than overwriting them with a stock preset.
+        SelectedBackend::CustomOnnx {
+            model: custom_model.to_string(),
+            dims: opts.embed_dims.or(existing_dims),
         }
     } else {
         let legacy_onnx_present = config
@@ -1637,6 +1850,89 @@ pub fn run_init_full(config: &ChronicleConfig, opts: InitOptions<'_>) -> Result<
     let mut selected_preset = "none".to_string();
     let mut effective_embed = false;
 
+    let exe_dir = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let cwd_dir = env::current_dir().ok();
+    let bundle_search_dirs: Vec<PathBuf> = [exe_dir, cwd_dir].into_iter().flatten().collect();
+
+    let mut ensure_ort_for_onnx = |eff_embed: &mut bool, eff_backend: &mut &str| -> Result<()> {
+        let lib_name = ort_library_filename();
+        let data_lib_dir = config.data_dir.join("lib");
+        let data_dylib = data_lib_dir.join(lib_name);
+        let expected_ort_sha = if config.allow_unverified_onnx {
+            None
+        } else {
+            config.ort_sha256.as_deref().or_else(|| {
+                crate::embedder::current_platform_ort_slug().and_then(default_ort_lib_sha256)
+            })
+        };
+        let bundled_lib_opt = bundle_search_dirs
+            .iter()
+            .map(|d| d.join("lib").join(lib_name))
+            .find(|p| p.is_file());
+        let mut ort_handled = false;
+        if let Some(ref bundled_lib) = bundled_lib_opt {
+            match install_bundled_ort_library(
+                bundled_lib,
+                &data_lib_dir,
+                lib_name,
+                expected_ort_sha,
+            ) {
+                Ok(Some(status)) => {
+                    ort_status = status;
+                    ort_handled = true;
+                }
+                Ok(None) => {}
+                Err(e) if platform_ort_release_url().is_some() => {
+                    eprintln!(
+                        "[kiroku] WARNING: {e}; falling back to verified ONNX Runtime download"
+                    );
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if !ort_handled {
+            let dylib = config.ort_dylib_path();
+            let data_dylib_corrupt = data_dylib.is_file()
+                && expected_ort_sha.is_some_and(|exp| {
+                    sha256_file(&data_dylib)
+                        .map(|actual| !actual.eq_ignore_ascii_case(exp))
+                        .unwrap_or(true)
+                });
+            if dylib.is_file() && !(dylib == data_dylib && data_dylib_corrupt) {
+                ort_status = format!("present ({})", dylib.display());
+            } else if platform_ort_release_url().is_none() {
+                ort_status = format!(
+                    "manual_or_fts_only (no prebuilt auto-download for {}/{}; set ORT_DYLIB_PATH or use [embedder] backend=\"http\" / \"none\")",
+                    env::consts::OS,
+                    env::consts::ARCH
+                );
+                ort_warning = Some(ort_status.clone());
+                *eff_embed = false;
+                *eff_backend = "none";
+            } else {
+                eprintln!(
+                    "Downloading ONNX Runtime v{ORT_VERSION} for {}/{}...",
+                    env::consts::OS,
+                    env::consts::ARCH
+                );
+                let replace_corrupt = config.ort_sha256.is_none();
+                let p = download_ort_library(
+                    &data_lib_dir,
+                    config.allow_unverified_onnx,
+                    replace_corrupt,
+                )?;
+                ort_status = if data_dylib_corrupt {
+                    format!("replaced_corrupt_downloaded ({})", p.display())
+                } else {
+                    format!("downloaded ({})", p.display())
+                };
+            }
+        }
+        Ok(())
+    };
+
     match selected {
         SelectedBackend::None => {}
         SelectedBackend::Http { model, url, dims } => {
@@ -1647,6 +1943,14 @@ pub fn run_init_full(config: &ChronicleConfig, opts: InitOptions<'_>) -> Result<
             selected_preset = "http".to_string();
             effective_embed = true;
         }
+        SelectedBackend::CustomOnnx { model, dims } => {
+            effective_backend = "onnx";
+            effective_model = model;
+            effective_dims = dims;
+            selected_preset = "custom".to_string();
+            effective_embed = true;
+            ensure_ort_for_onnx(&mut effective_embed, &mut effective_backend)?;
+        }
         SelectedBackend::Onnx { spec, dims } => {
             effective_backend = "onnx";
             effective_model = spec.model_id.to_string();
@@ -1654,12 +1958,6 @@ pub fn run_init_full(config: &ChronicleConfig, opts: InitOptions<'_>) -> Result<
             selected_preset = spec.preset.to_string();
             effective_embed = true;
 
-            let exe_dir = env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(Path::to_path_buf));
-            let bundled_mdir = exe_dir
-                .as_ref()
-                .map(|d| d.join("models").join(spec.dir_slug));
             let mdir = config.data_dir.join("models").join(spec.dir_slug);
             fs::create_dir_all(&mdir)?;
 
@@ -1680,10 +1978,10 @@ pub fn run_init_full(config: &ChronicleConfig, opts: InitOptions<'_>) -> Result<
                             ));
                         }
                     }
-                } else if let Some(src) = bundled_mdir
-                    .as_ref()
-                    .map(|d| d.join(fspec.local_name))
-                    .filter(|p| p.is_file())
+                } else if let Some(src) = bundle_search_dirs
+                    .iter()
+                    .map(|d| d.join("models").join(spec.dir_slug).join(fspec.local_name))
+                    .find(|p| p.is_file())
                 {
                     if let Some(exp) = expected_sha {
                         let actual = sha256_file(&src)?;
@@ -1708,79 +2006,7 @@ pub fn run_init_full(config: &ChronicleConfig, opts: InitOptions<'_>) -> Result<
                 }
             }
 
-            let lib_name = ort_library_filename();
-            let data_lib_dir = config.data_dir.join("lib");
-            let data_dylib = data_lib_dir.join(lib_name);
-            let expected_ort_sha = if config.allow_unverified_onnx {
-                None
-            } else {
-                config.ort_sha256.as_deref().or_else(|| {
-                    crate::embedder::current_platform_ort_slug().and_then(default_ort_lib_sha256)
-                })
-            };
-            let bundled_lib_opt = exe_dir
-                .as_ref()
-                .map(|d| d.join("lib").join(lib_name))
-                .filter(|p| p.is_file());
-            let mut ort_handled = false;
-            if let Some(ref bundled_lib) = bundled_lib_opt {
-                match install_bundled_ort_library(
-                    bundled_lib,
-                    &data_lib_dir,
-                    lib_name,
-                    expected_ort_sha,
-                ) {
-                    Ok(Some(status)) => {
-                        ort_status = status;
-                        ort_handled = true;
-                    }
-                    Ok(None) => {}
-                    Err(e) if platform_ort_release_url().is_some() => {
-                        eprintln!(
-                            "[kiroku] WARNING: {e}; falling back to verified ONNX Runtime download"
-                        );
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            if !ort_handled {
-                let dylib = config.ort_dylib_path();
-                let data_dylib_corrupt = data_dylib.is_file()
-                    && expected_ort_sha.is_some_and(|exp| {
-                        sha256_file(&data_dylib)
-                            .map(|actual| !actual.eq_ignore_ascii_case(exp))
-                            .unwrap_or(true)
-                    });
-                if dylib.is_file() && !(dylib == data_dylib && data_dylib_corrupt) {
-                    ort_status = format!("present ({})", dylib.display());
-                } else if platform_ort_release_url().is_none() {
-                    ort_status = format!(
-                        "manual_or_fts_only (no prebuilt auto-download for {}/{}; set ORT_DYLIB_PATH or use [embedder] backend=\"http\" / \"none\")",
-                        env::consts::OS,
-                        env::consts::ARCH
-                    );
-                    ort_warning = Some(ort_status.clone());
-                    effective_embed = false;
-                    effective_backend = "none";
-                } else {
-                    eprintln!(
-                        "Downloading ONNX Runtime v{ORT_VERSION} for {}/{}...",
-                        env::consts::OS,
-                        env::consts::ARCH
-                    );
-                    let replace_corrupt = config.ort_sha256.is_none();
-                    let p = download_ort_library(
-                        &data_lib_dir,
-                        config.allow_unverified_onnx,
-                        replace_corrupt,
-                    )?;
-                    ort_status = if data_dylib_corrupt {
-                        format!("replaced_corrupt_downloaded ({})", p.display())
-                    } else {
-                        format!("downloaded ({})", p.display())
-                    };
-                }
-            }
+            ensure_ort_for_onnx(&mut effective_embed, &mut effective_backend)?;
         }
     }
 
@@ -3492,8 +3718,10 @@ pub fn is_trusted_github_redirect_url(url: &str) -> bool {
             || url.starts_with("https://release-assets.githubusercontent.com/"))
 }
 
-/// Strictly parse `SHA256SUMS.txt` (`<64-hex>  <safe_filename>`) and return the lowercase 64-hex
-/// digest for `asset_name`. Rejects malformed lines, unsafe filenames, and conflicting duplicates.
+/// Strictly parse `SHA256SUMS.txt` (`<64-hex><whitespace>[*]<safe_filename>`) and return the
+/// lowercase 64-hex digest for `asset_name`. Supports both space-free and space-containing release
+/// filenames (e.g. `Kiroku Chronicle_1.5.0_aarch64.dmg`) while failing closed on malformed lines,
+/// invalid hex, path traversal/separators, control characters, and conflicting duplicate entries.
 pub fn parse_sha256sums_for_asset(sums_text: &str, asset_name: &str) -> Result<String> {
     let mut found: Option<String> = None;
     for (idx, raw_line) in sums_text.lines().enumerate() {
@@ -3501,19 +3729,17 @@ pub fn parse_sha256sums_for_asset(sums_text: &str, asset_name: &str) -> Result<S
         if line.is_empty() {
             continue;
         }
-        let mut parts = line.split_whitespace();
-        let Some(hash_raw) = parts.next() else {
-            continue;
-        };
-        let Some(name_raw) = parts.next() else {
+        let Some(ws_idx) = line.find(char::is_whitespace) else {
             return Err(anyhow!(
                 "malformed SHA256SUMS.txt line {}: missing filename",
                 idx + 1
             ));
         };
-        if parts.next().is_some() {
+        let hash_raw = &line[..ws_idx];
+        let name_raw = line[ws_idx..].trim_start();
+        if name_raw.is_empty() {
             return Err(anyhow!(
-                "malformed SHA256SUMS.txt line {}: unexpected extra columns",
+                "malformed SHA256SUMS.txt line {}: missing filename",
                 idx + 1
             ));
         }
@@ -3524,12 +3750,15 @@ pub fn parse_sha256sums_for_asset(sums_text: &str, asset_name: &str) -> Result<S
                 idx + 1
             ));
         }
-        let clean_name = name_raw.trim_start_matches('*');
+        let clean_name = name_raw.strip_prefix('*').unwrap_or(name_raw);
         if clean_name.is_empty()
             || clean_name.contains("..")
+            || clean_name.contains('/')
+            || clean_name.contains('\\')
+            || clean_name.chars().any(|c| c.is_control())
             || !clean_name
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b' '))
         {
             return Err(anyhow!(
                 "malformed SHA256SUMS.txt line {}: unsafe filename {:?}",
@@ -3778,6 +4007,272 @@ pub fn extract_kiroku_binary_from_archive(
     Err(anyhow!("release tarball did not contain {want_name}"))
 }
 
+fn extract_semver_from_version_output(raw: &str) -> Option<String> {
+    for tok in raw.split_whitespace() {
+        let cleaned = tok.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';' | ':'));
+        if let Some(tag) = sanitize_update_tag(cleaned) {
+            return Some(tag);
+        }
+    }
+    None
+}
+
+/// Extract & SHA-256-verify bundled `lib/` (ONNX Runtime) and `models/<slug>/*` (curated ONNX
+/// model files, e.g. `bge-base-en-v1.5-onnx-int8`) from a verified `-full` release archive into
+/// `<data_dir>/lib` and `<data_dir>/models`.
+fn extract_full_bundle_assets_from_archive(
+    archive_path: &Path,
+    is_zip: bool,
+    config: &ChronicleConfig,
+) -> Result<Value> {
+    const MAX_ENTRIES: usize = 256;
+    const MAX_ASSET_BYTES: u64 = 512 * 1024 * 1024;
+    let lib_name = ort_library_filename();
+    let expected_ort_sha = if config.allow_unverified_onnx {
+        None
+    } else {
+        config.ort_sha256.as_deref().or_else(|| {
+            crate::embedder::current_platform_ort_slug().and_then(default_ort_lib_sha256)
+        })
+    };
+
+    let stage_td = tempfile::Builder::new()
+        .prefix("kiroku-full-assets-")
+        .tempdir_in(&config.data_dir)?;
+    let mut staged_ort: Option<PathBuf> = None;
+    let mut staged_ort_providers: Option<PathBuf> = None;
+    let mut staged_models: Vec<(&'static OnnxModelSpec, &'static str, &'static str, PathBuf)> =
+        Vec::new();
+
+    // Helper: classify normalized archive member segments relative to archive root or single top-level dir.
+    enum BundleTarget {
+        OrtMain,
+        OrtProvidersShared,
+        ModelFile(&'static OnnxModelSpec, &'static str, &'static str),
+    }
+
+    let classify = |parts: &[String]| -> Option<BundleTarget> {
+        let rel: &[String] = match parts {
+            [a, b] if a == "lib" => std::slice::from_ref(b),
+            [_, a, b] if a == "lib" => std::slice::from_ref(b),
+            _ => &[],
+        };
+        if let [fname] = rel {
+            if fname.eq_ignore_ascii_case(lib_name) {
+                return Some(BundleTarget::OrtMain);
+            }
+            if fname.eq_ignore_ascii_case("onnxruntime_providers_shared.dll") {
+                return Some(BundleTarget::OrtProvidersShared);
+            }
+            return None;
+        }
+        let model_rel: Option<(&str, &str)> = match parts {
+            [m, slug, fname] if m == "models" => Some((slug.as_str(), fname.as_str())),
+            [_, m, slug, fname] if m == "models" => Some((slug.as_str(), fname.as_str())),
+            _ => None,
+        };
+        if let Some((slug, fname)) = model_rel {
+            for spec in ONNX_CATALOG {
+                if spec.dir_slug == slug {
+                    for fspec in spec.files {
+                        if fspec.local_name == fname {
+                            return Some(BundleTarget::ModelFile(
+                                spec,
+                                fspec.local_name,
+                                fspec.sha256,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    use std::io::{Read, Write};
+    let copy_bounded = |src: &mut dyn Read, dst: &Path| -> Result<u64> {
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut out = fs::File::create(dst)?;
+        let mut limited = src.take(MAX_ASSET_BYTES + 1);
+        let mut total: u64 = 0;
+        let mut buf = [0u8; 65_536];
+        loop {
+            let n = limited.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            total += n as u64;
+            if total > MAX_ASSET_BYTES {
+                return Err(anyhow!(
+                    "extracted full-bundle asset exceeded {MAX_ASSET_BYTES} byte safety cap"
+                ));
+            }
+            out.write_all(&buf[..n])?;
+        }
+        out.sync_all()?;
+        Ok(total)
+    };
+
+    if is_zip {
+        let f = fs::File::open(archive_path)?;
+        let mut zip = zip::ZipArchive::new(f)?;
+        if zip.len() > MAX_ENTRIES {
+            return Err(anyhow!(
+                "archive has too many entries ({} > {MAX_ENTRIES})",
+                zip.len()
+            ));
+        }
+        for i in 0..zip.len() {
+            let mut entry = zip.by_index(i)?;
+            let name = entry.name()?.to_string();
+            let parts = validate_archive_member_path(&name)?;
+            if entry.is_dir() || entry.is_symlink() {
+                continue;
+            }
+            if let Some(target) = classify(&parts) {
+                match target {
+                    BundleTarget::OrtMain => {
+                        let dst = stage_td.path().join("lib").join(lib_name);
+                        copy_bounded(&mut entry, &dst)?;
+                        staged_ort = Some(dst);
+                    }
+                    BundleTarget::OrtProvidersShared => {
+                        let dst = stage_td
+                            .path()
+                            .join("lib")
+                            .join("onnxruntime_providers_shared.dll");
+                        copy_bounded(&mut entry, &dst)?;
+                        staged_ort_providers = Some(dst);
+                    }
+                    BundleTarget::ModelFile(spec, local_name, sha) => {
+                        let dst = stage_td
+                            .path()
+                            .join("models")
+                            .join(spec.dir_slug)
+                            .join(local_name);
+                        copy_bounded(&mut entry, &dst)?;
+                        staged_models.push((spec, local_name, sha, dst));
+                    }
+                }
+            }
+        }
+    } else {
+        let f = fs::File::open(archive_path)?;
+        let gz = flate2::read::GzDecoder::new(f);
+        let mut tar = tar::Archive::new(gz);
+        let mut count = 0usize;
+        for entry_res in tar.entries()? {
+            count += 1;
+            if count > MAX_ENTRIES {
+                return Err(anyhow!("archive has too many entries (> {MAX_ENTRIES})"));
+            }
+            let mut entry = entry_res?;
+            let etype = entry.header().entry_type();
+            if etype.is_symlink()
+                || etype.is_hard_link()
+                || etype.is_block_special()
+                || etype.is_character_special()
+                || etype.is_fifo()
+            {
+                return Err(anyhow!(
+                    "refusing archive containing non-regular special entry"
+                ));
+            }
+            let path_str = entry.path()?.to_string_lossy().to_string();
+            let parts = validate_archive_member_path(&path_str)?;
+            if !etype.is_file() {
+                continue;
+            }
+            if let Some(target) = classify(&parts) {
+                match target {
+                    BundleTarget::OrtMain => {
+                        let dst = stage_td.path().join("lib").join(lib_name);
+                        copy_bounded(&mut entry, &dst)?;
+                        staged_ort = Some(dst);
+                    }
+                    BundleTarget::OrtProvidersShared => {
+                        let dst = stage_td
+                            .path()
+                            .join("lib")
+                            .join("onnxruntime_providers_shared.dll");
+                        copy_bounded(&mut entry, &dst)?;
+                        staged_ort_providers = Some(dst);
+                    }
+                    BundleTarget::ModelFile(spec, local_name, sha) => {
+                        let dst = stage_td
+                            .path()
+                            .join("models")
+                            .join(spec.dir_slug)
+                            .join(local_name);
+                        copy_bounded(&mut entry, &dst)?;
+                        staged_models.push((spec, local_name, sha, dst));
+                    }
+                }
+            }
+        }
+    }
+
+    // Verify all staged model files BEFORE installing any of them.
+    if !config.allow_unverified_onnx {
+        for (spec, local_name, exp_sha, path) in &staged_models {
+            let actual = sha256_file(path)?;
+            if !actual.eq_ignore_ascii_case(exp_sha) {
+                return Err(anyhow!(
+                    "Bundled full-archive model file {}/{} failed SHA-256 verification (expected {exp_sha}, got {actual})",
+                    spec.dir_slug,
+                    local_name
+                ));
+            }
+        }
+    }
+
+    let mut installed_ort: Option<String> = None;
+    let data_lib_dir = config.data_dir.join("lib");
+    if let Some(ref ort_src) = staged_ort {
+        if let Some(status) =
+            install_bundled_ort_library(ort_src, &data_lib_dir, lib_name, expected_ort_sha)?
+        {
+            installed_ort = Some(status);
+        } else {
+            installed_ort = Some(format!(
+                "already_verified ({})",
+                data_lib_dir.join(lib_name).display()
+            ));
+        }
+        if let Some(ref prov_src) = staged_ort_providers {
+            let _ = fs::create_dir_all(&data_lib_dir);
+            let _ = fs::copy(
+                prov_src,
+                data_lib_dir.join("onnxruntime_providers_shared.dll"),
+            );
+        }
+    }
+
+    let mut installed_models: Vec<String> = Vec::new();
+    for (spec, local_name, _exp_sha, src) in staged_models {
+        let mdir = config.data_dir.join("models").join(spec.dir_slug);
+        fs::create_dir_all(&mdir)?;
+        let dst = mdir.join(local_name);
+        let tmp = mdir.join(format!(".{local_name}.tmp.{}", std::process::id()));
+        if let Err(e) = fs::copy(&src, &tmp) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        if let Err(e) = fs::rename(&tmp, &dst) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        installed_models.push(format!("{}/{}", spec.dir_slug, local_name));
+    }
+
+    Ok(json!({
+        "ort_library": installed_ort,
+        "models_installed": installed_models,
+    }))
+}
+
 fn detect_managed_install_hint(target_exe: &Path) -> Option<String> {
     if Path::new("/.dockerenv").exists() {
         return Some(
@@ -3786,6 +4281,12 @@ fn detect_managed_install_hint(target_exe: &Path) -> Option<String> {
         );
     }
     let s = target_exe.to_string_lossy();
+    if s.contains(".app/Contents/MacOS/") {
+        return Some(
+            "Installed inside a macOS .app bundle — upgrade the app bundle directly so its code signature stays intact (or pass `--install-dir` to override)."
+                .to_string(),
+        );
+    }
     if s.contains("/Cellar/") || s.contains("/homebrew/Cellar/") {
         return Some(
             "Installed via Homebrew Cellar — upgrade via `brew upgrade kiroku` (or pass `--install-dir` to override)."
@@ -3801,13 +4302,30 @@ fn detect_managed_install_hint(target_exe: &Path) -> Option<String> {
     None
 }
 
+/// Canonical release repository used by `kiroku upgrade` unless an explicit `--repo` override
+/// is passed (never reads untrusted `[updates] repo` from `config.toml` for binary downloads).
+pub const CANONICAL_UPGRADE_REPO: &str = "GBMilady/kiroku";
+
 /// First-class verified CLI upgrade (`kiroku upgrade`): fetches GitHub Release metadata &
 /// `SHA256SUMS.txt` (or verifies `--from-file`), atomically swaps the binary, invokes the NEW
-/// binary for `verify --skip-raw`, `sync-harnesses --apply`, and `doctor`, and reports cumulative
-/// multi-hop advisories across `from_version..=to_version`.
+/// binary for `verify --skip-raw`, `sync-markdown`, `sync-harnesses --apply`, and `doctor`,
+/// and reports cumulative multi-hop advisories across `from_version..=to_version`.
 pub fn run_upgrade(config: &ChronicleConfig, opts: &UpgradeOptions) -> Result<Value> {
+    run_upgrade_with_repo(config, opts, None)
+}
+
+/// Like [`run_upgrade`], allowing an explicit CLI `--repo` override while otherwise pinning to
+/// [`CANONICAL_UPGRADE_REPO`] (`GBMilady/kiroku`).
+pub fn run_upgrade_with_repo(
+    config: &ChronicleConfig,
+    opts: &UpgradeOptions,
+    explicit_repo: Option<&str>,
+) -> Result<Value> {
     let current = env!("CARGO_PKG_VERSION");
-    let repo = sanitize_github_repo(&config.updates.repo);
+    let repo = match explicit_repo.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(r) => sanitize_github_repo(r),
+        None => CANONICAL_UPGRADE_REPO.to_string(),
+    };
     let current_exe = std::env::current_exe()
         .and_then(|p| fs::canonicalize(&p).or(Ok(p)))
         .context("failed to resolve current kiroku executable path")?;
@@ -3946,7 +4464,7 @@ pub fn run_upgrade(config: &ChronicleConfig, opts: &UpgradeOptions) -> Result<Va
         target_ver_opt = Some(sanitized);
     }
 
-    let target_ver = target_ver_opt
+    let mut target_ver = target_ver_opt
         .clone()
         .unwrap_or_else(|| current.to_string());
     let canonical_tag = format!("v{target_ver}");
@@ -3965,7 +4483,7 @@ pub fn run_upgrade(config: &ChronicleConfig, opts: &UpgradeOptions) -> Result<Va
         0
     };
     let target_schema_ver = expected_schema_for_version(&target_ver);
-    let advisories = compute_upgrade_advisories(current, &target_ver);
+    let mut advisories = compute_upgrade_advisories(current, &target_ver);
 
     if opts.check_only {
         return Ok(json!({
@@ -3995,27 +4513,31 @@ pub fn run_upgrade(config: &ChronicleConfig, opts: &UpgradeOptions) -> Result<Va
             "current_version": current,
             "target_version": target_ver,
             "message": if is_downgrade {
-                format!("Target v{target_ver} is older than running v{current} — pass --allow-downgrade to force (schema downgrades still require `kiroku restore <pre-migration-snapshot>`).")
+                format!("Target v{target_ver} is older than running v{current} — pass --allow-downgrade to force (schema downgrades still require swapping the older binary first, then running `kiroku restore <pre-migration-snapshot>`).")
             } else {
                 format!("Already running kiroku v{current}.")
             },
             "advisories": advisories,
         }));
     }
-    if is_downgrade {
-        if !opts.allow_downgrade {
-            return Err(anyhow!(
-                "refusing downgrade from v{current} to v{target_ver} without --allow-downgrade"
-            ));
+    let check_downgrade_guards = |ver: &str| -> Result<()> {
+        if is_newer_version(current, ver) {
+            if !opts.allow_downgrade {
+                return Err(anyhow!(
+                    "refusing downgrade from v{current} to v{ver} without --allow-downgrade"
+                ));
+            }
+            if let Some(t_schema) = expected_schema_for_version(ver)
+                && db_schema_ver > t_schema
+            {
+                return Err(anyhow!(
+                    "refusing unsafe schema downgrade: live DB is Schema v{db_schema_ver}, but kiroku v{ver} only supports up to Schema v{t_schema}. Swap/install the older kiroku v{ver} binary first (after stopping the daemon), then run `kiroku restore <data_dir>/backups/pre-migration/<snapshot>` with that older binary (see UPGRADING.md)."
+                ));
+            }
         }
-        if let Some(t_schema) = target_schema_ver
-            && db_schema_ver > t_schema
-        {
-            return Err(anyhow!(
-                "refusing unsafe schema downgrade: live DB is Schema v{db_schema_ver}, but kiroku v{target_ver} only supports up to Schema v{t_schema}. Restore a pre-migration snapshot via `kiroku restore <data_dir>/backups/pre-migration/<snapshot>` first (see UPGRADING.md)."
-            ));
-        }
-    }
+        Ok(())
+    };
+    check_downgrade_guards(&target_ver)?;
 
     let install_parent = target_exe.parent().ok_or_else(|| {
         anyhow!(
@@ -4146,15 +4668,44 @@ pub fn run_upgrade(config: &ChronicleConfig, opts: &UpgradeOptions) -> Result<Va
     }
     let staged_version_out = String::from_utf8_lossy(&smoke.stdout).trim().to_string();
 
+    // When upgrading via `--from-file` without `--version`, parse the staged binary's actual
+    // semver from `--version` output and re-run downgrade + schema guards BEFORE locking/swapping!
+    if opts.from_file.is_some()
+        && opts.target_version.is_none()
+        && let Some(staged_ver) = extract_semver_from_version_output(&staged_version_out)
+    {
+        if let Err(e) = check_downgrade_guards(&staged_ver) {
+            let _ = fs::remove_file(&staged_bin);
+            return Err(e);
+        }
+        target_ver = staged_ver;
+        advisories = compute_upgrade_advisories(current, &target_ver);
+    }
+
+    // When `--full` is requested, extract & SHA-256-verify bundled `lib/` and `models/*`
+    // from the verified Full archive into `<data_dir>/lib` and `<data_dir>/models`.
+    let full_bundle_assets = if opts.full_bundle {
+        match extract_full_bundle_assets_from_archive(&archive_local_path, is_zip, config) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                let _ = fs::remove_file(&staged_bin);
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
+
     // Acquire .restore.lock EX, stop any live daemon cleanly, perform atomic swap, then RELEASE lock
     // before invoking the new binary so child `verify` can acquire locks without deadlock.
     let was_daemon_alive = check_daemon_alive(&config.socket_path);
     {
         let _restore_guard =
             crate::daemon::FileLock::acquire_exclusive(&config.data_dir.join(".restore.lock"))?;
-        let _ = crate::daemon::stop_daemon_if_running(&config.data_dir, &config.socket_path)?;
+        let _ = crate::daemon::stop_daemon_if_running(&config.socket_path, &config.data_dir)?;
         #[cfg(windows)]
         {
+            let mut moved_old: Option<PathBuf> = None;
             if target_exe.exists() {
                 let old_bak =
                     target_exe.with_file_name(format!("kiroku.exe.old.{}", std::process::id()));
@@ -4166,8 +4717,24 @@ pub fn run_upgrade(config: &ChronicleConfig, opts: &UpgradeOptions) -> Result<Va
                         old_bak.display()
                     )
                 })?;
+                moved_old = Some(old_bak);
             }
-            fs::rename(&staged_bin, &target_exe)?;
+            if let Err(e) = fs::rename(&staged_bin, &target_exe) {
+                if let Some(ref old_bak) = moved_old {
+                    let _ = fs::rename(old_bak, &target_exe);
+                }
+                let _ = fs::remove_file(&staged_bin);
+                return Err(e).with_context(|| {
+                    format!(
+                        "failed atomic rename {} -> {}",
+                        staged_bin.display(),
+                        target_exe.display()
+                    )
+                });
+            }
+            if let Some(ref old_bak) = moved_old {
+                let _ = fs::remove_file(old_bak);
+            }
         }
         #[cfg(not(windows))]
         {
@@ -4208,6 +4775,17 @@ pub fn run_upgrade(config: &ChronicleConfig, opts: &UpgradeOptions) -> Result<Va
     };
 
     let verify_res = run_child(&["verify", "--skip-raw"]);
+    let verify_ok = verify_res["ok"].as_bool().unwrap_or(false)
+        && verify_res["json"]["ok"].as_bool().unwrap_or(true);
+    if !verify_ok {
+        return Err(anyhow!(
+            "Post-upgrade verification (`verify --skip-raw`) failed — daemon was NOT restarted. Details: {}",
+            verify_res
+        ));
+    }
+
+    // Best-effort prune of any pre-v1.5 private markdown mirrors after upgrade verification succeeds.
+    let sync_markdown_res = run_child(&["sync-markdown"]);
     let sync_res = if !opts.no_restart && config.updates.auto_sync_harnesses {
         Some(run_child(&["sync-harnesses", "--apply"]))
     } else {
@@ -4215,15 +4793,40 @@ pub fn run_upgrade(config: &ChronicleConfig, opts: &UpgradeOptions) -> Result<Va
     };
     let doctor_res = run_child(&["doctor"]);
 
-    // Respawn background daemon if it was alive before upgrade (unless --no-restart)
+    // Respawn detached background daemon if it was alive before upgrade (unless --no-restart)
     let daemon_restarted = if was_daemon_alive && !opts.no_restart {
-        std::process::Command::new(&target_exe)
-            .args(["--data-dir", &data_dir_str, "daemon"])
+        let mut cmd = std::process::Command::new(&target_exe);
+        cmd.args(["--data-dir", &data_dir_str, "daemon"])
+            .env("KIROKU_TZ", &config.timezone_name)
+            .env("KIROKU_SOCKET", &config.socket_path)
+            .env("NEON_CHRONICLE_TZ", &config.timezone_name)
+            .env("NEON_CHRONICLE_SOCKET", &config.socket_path)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .is_ok()
+            .stderr(std::process::Stdio::null());
+        crate::daemon::configure_spawned_daemon_embedder_env(&mut cmd, config);
+        sanitize_child_tmpdir(
+            &mut cmd,
+            Some(&config.sleep.resolve_sandbox_root(&config.data_dir)),
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::setsid();
+                    Ok(())
+                });
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+        }
+        cmd.spawn().is_ok()
     } else {
         false
     };
@@ -4237,10 +4840,12 @@ pub fn run_upgrade(config: &ChronicleConfig, opts: &UpgradeOptions) -> Result<Va
         "asset": asset_name,
         "sha256": actual_sha256,
         "sha256_verified": sha256_verified,
+        "full_bundle_assets": full_bundle_assets,
         "daemon_was_alive": was_daemon_alive,
         "daemon_restarted": daemon_restarted,
         "post_upgrade": {
             "verify": verify_res,
+            "sync_markdown": sync_markdown_res,
             "sync_harnesses": sync_res,
             "doctor_warnings": doctor_res["json"]["warnings"],
             "doctor_schema_version": doctor_res["json"]["database"]["schema_version"],
@@ -5401,9 +6006,15 @@ pub fn run_install_mcp_full(
                 let mut hook_applied = false;
                 let post_compact_cmd =
                     build_claude_post_compact_hook_command(&bin, &config.data_dir);
-                if apply && path.exists() {
-                    let raw = fs::read_to_string(&path)?;
-                    let mut doc: Value = serde_json::from_str(&raw)?;
+                if apply {
+                    if let Some(p) = path.parent() {
+                        fs::create_dir_all(p)?;
+                    }
+                    let mut doc: Value = if path.exists() {
+                        serde_json::from_str(&fs::read_to_string(&path)?)?
+                    } else {
+                        json!({"mcpServers": {}})
+                    };
                     if let Some(servers) = doc.as_object_mut().and_then(|o| {
                         o.entry("mcpServers")
                             .or_insert_with(|| json!({}))
@@ -5518,17 +6129,22 @@ pub fn run_install_mcp_full(
                 let mut applied = false;
                 let mut allow_applied = false;
                 if apply {
-                    if path.exists() {
-                        let mut doc: Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
-                        if let Some(servers) = doc.as_object_mut().and_then(|o| {
-                            o.entry("mcpServers")
-                                .or_insert_with(|| json!({}))
-                                .as_object_mut()
-                        }) {
-                            servers.insert("kiroku".into(), snippet.clone());
-                            fs::write(&path, serde_json::to_string_pretty(&doc)? + "\n")?;
-                            applied = true;
-                        }
+                    if let Some(p) = path.parent() {
+                        fs::create_dir_all(p)?;
+                    }
+                    let mut doc: Value = if path.exists() {
+                        serde_json::from_str(&fs::read_to_string(&path)?)?
+                    } else {
+                        json!({"mcpServers": {}})
+                    };
+                    if let Some(servers) = doc.as_object_mut().and_then(|o| {
+                        o.entry("mcpServers")
+                            .or_insert_with(|| json!({}))
+                            .as_object_mut()
+                    }) {
+                        servers.insert("kiroku".into(), snippet.clone());
+                        fs::write(&path, serde_json::to_string_pretty(&doc)? + "\n")?;
+                        applied = true;
                     }
                     if !no_auto_allow {
                         allow_applied =
@@ -5613,8 +6229,12 @@ pub fn run_install_mcp_full(
             "codex" => {
                 let path = home.join(".codex").join("config.toml");
                 let b = budget_str(8192);
+                let bin_q = toml::Value::String(bin.clone()).to_string();
+                let data_dir_q = toml::Value::String(data_dir.clone()).to_string();
+                let agent_q = toml::Value::String(agent_id.to_string()).to_string();
+                let b_q = toml::Value::String(b).to_string();
                 let toml_snippet = format!(
-                    "[mcp_servers.kiroku]\ncommand = \"{bin}\"\nargs = [\"mcp\"]\n\n[mcp_servers.kiroku.env]\nKIROKU_DATA_DIR = \"{data_dir}\"\nKIROKU_AGENT_ID = \"{agent_id}\"\nKIROKU_BRIEF_BUDGET = \"{b}\"\n"
+                    "[mcp_servers.kiroku]\ncommand = {bin_q}\nargs = [\"mcp\"]\n\n[mcp_servers.kiroku.env]\nKIROKU_DATA_DIR = {data_dir_q}\nKIROKU_AGENT_ID = {agent_q}\nKIROKU_BRIEF_BUDGET = {b_q}\n"
                 );
                 json!({
                     "config_path": path.to_string_lossy(),
@@ -5626,8 +6246,12 @@ pub fn run_install_mcp_full(
             "grok" => {
                 let path = home.join(".grok").join("config.toml");
                 let b = budget_str(16384);
+                let bin_q = toml::Value::String(bin.clone()).to_string();
+                let data_dir_q = toml::Value::String(data_dir.clone()).to_string();
+                let agent_q = toml::Value::String(agent_id.to_string()).to_string();
+                let b_q = toml::Value::String(b).to_string();
                 let toml_snippet = format!(
-                    "[mcp_servers.kiroku]\ncommand = \"{bin}\"\nargs = [\"mcp\"]\nenabled = true\n\n[mcp_servers.kiroku.env]\nKIROKU_DATA_DIR = \"{data_dir}\"\nKIROKU_AGENT_ID = \"{agent_id}\"\nKIROKU_BRIEF_BUDGET = \"{b}\"\n"
+                    "[mcp_servers.kiroku]\ncommand = {bin_q}\nargs = [\"mcp\"]\nenabled = true\n\n[mcp_servers.kiroku.env]\nKIROKU_DATA_DIR = {data_dir_q}\nKIROKU_AGENT_ID = {agent_q}\nKIROKU_BRIEF_BUDGET = {b_q}\n"
                 );
                 json!({
                     "config_path": path.to_string_lossy(),
@@ -5655,7 +6279,11 @@ pub fn run_install_mcp_full(
                     "hermes {prof_flag}mcp add kiroku --command \"{bin}\" --env KIROKU_DATA_DIR=\"{data_dir}\" KIROKU_AGENT_ID=\"{agent_id}\" KIROKU_BRIEF_BUDGET=\"{budget}\" --args mcp"
                 );
                 let yaml_snippet = format!(
-                    "mcp_servers:\n  kiroku:\n    command: \"{bin}\"\n    args:\n      - \"mcp\"\n    env:\n      KIROKU_DATA_DIR: \"{data_dir}\"\n      KIROKU_AGENT_ID: \"{agent_id}\"\n      KIROKU_BRIEF_BUDGET: \"{budget}\"\n"
+                    "mcp_servers:\n  kiroku:\n    command: {}\n    args:\n      - \"mcp\"\n    env:\n      KIROKU_DATA_DIR: {}\n      KIROKU_AGENT_ID: {}\n      KIROKU_BRIEF_BUDGET: \"{}\"\n",
+                    yaml_double_quote(&bin),
+                    yaml_double_quote(&data_dir),
+                    yaml_double_quote(agent_id),
+                    budget,
                 );
                 let mut applied = false;
                 let mut apply_error: Option<String> = None;
@@ -6027,6 +6655,7 @@ pub fn run_install_hermes_plugin(
 
         if apply {
             fs::create_dir_all(&plugin_dir)?;
+            let mut sync_state = read_harness_sync_state(&config.data_dir);
             for (fname, content) in [
                 ("plugin.yaml", HERMES_PLUGIN_YAML),
                 ("config_schema.py", HERMES_PLUGIN_CONFIG_SCHEMA_PY),
@@ -6034,7 +6663,15 @@ pub fn run_install_hermes_plugin(
                 ("__init__.py", HERMES_PLUGIN_INIT_PY),
                 ("README.md", HERMES_PLUGIN_README_MD),
             ] {
-                fs::write(plugin_dir.join(fname), content)?;
+                let fp = plugin_dir.join(fname);
+                fs::write(&fp, content)?;
+                sync_state.stock_plugin_hashes.insert(
+                    fp.to_string_lossy().to_string(),
+                    sha256_bytes_hex(content.as_bytes()),
+                );
+            }
+            if fs::create_dir_all(&config.data_dir).is_ok() {
+                let _ = write_harness_sync_state(&config.data_dir, &sync_state);
             }
 
             if let Some(parent) = cfg_path.parent() {
@@ -6116,6 +6753,7 @@ pub const PROTOCOL_MARKER_END: &str = "<!-- kiroku:protocol:end -->";
 /// can safely distinguish unmodified older Kiroku skills from customized/self-modified skills
 /// (such as Hermes Agent self-learning edits) and never clobber user customizations.
 const KNOWN_STOCK_SKILL_SHA256S: &[&str] = &[
+    "dec209f672600984132e7ef3c4e170c423d38cbf62d685b3bb51dad3ea05d0e1", // v1.4.12
     "60ebf22992f9f4c55ebe91bea53e8e5cda5ab745c214403083844c8862eddc71", // v1.4.11
     "1ba70d1385b040ef7b4ea1d6d0dd38292d4459a94f7ae93d22d6b52502206a80", // v1.4.9..v1.4.10
     "c9d799f47f4a65f5a40dfc52981584f92b78cd05e686c88dc58f7f0d68e9bdee", // v1.4.3..v1.4.8
@@ -6152,7 +6790,15 @@ const KNOWN_STOCK_PLUGIN_SHA256S: &[(&str, &str)] = &[
     ),
     (
         "client.py",
+        "6734d050fe44115f1538d7020cbf6eadcabc7f3d129f253cf19637d1ef0bda8d", // v1.4.4..v1.4.12
+    ),
+    (
+        "client.py",
         "91b10ee9964bec09836cb6e2dadaa56abe16706e20931bb0a863603bd3c824af",
+    ),
+    (
+        "__init__.py",
+        "f5730375df5038736aa7375f6b232da3cd7928999fcf44d3e00b2e5db730b7e9", // v1.4.4..v1.4.12
     ),
     (
         "__init__.py",
@@ -7827,15 +8473,15 @@ fn build_agy_sleep_agent_md_with_envs(
          \n\
          Invoke Kiroku tools via `call_mcp_tool(ServerName=\"kiroku\", ToolName=\"<tool>\", Arguments={{...}})`. Available tools:\n\
          - `kiroku_boot(agent_id, stage?)`\n\
-         - `kiroku_pending(agent_id, action?, idle_mins?, up_to?, up_to_seq?)`\n\
-         - `kiroku_read(item_type, id, agent_id?, depth?)`\n\
-         - `kiroku_search(query, agent_id?, limit?, mode?)`\n\
-         - `kiroku_timeline(agent_id?, limit?, category?, project?)`\n\
-         - `kiroku_record(title, narrative, author_agent?, occurred_at?, reconstructed?, category?, significance?, visibility?, projects?, tags?, pinned?, caused_by?, linked_to?)`\n\
+         - `kiroku_pending(agent_id, action?, idle_mins?, up_to?, up_to_seq?, cue_kind?, item_type?, item_id?, trigger_item_id?, summary?, cue_id?, cue_status?, notes?, limit?)`\n\
+         - `kiroku_read(item_type, item_id, agent_id?, depth?, context_window?, include_source_episodes?)`\n\
+         - `kiroku_search(query, agent_id?, limit?, mode?, scopes?, epistemic_status?, investigation_status?)`\n\
+         - `kiroku_timeline(agent_id?, limit?, category?, epistemic_status?, investigation_status?)`\n\
+         - `kiroku_record(title, narrative, author_agent?, occurred_at?, reconstructed?, category?, significance?, visibility?, projects?, tags?, pinned?, caused_by?, linked_to?, epistemic_status?, investigation_status?, evidence_basis?, evidence_ref?, rival_refutation?, reconsider_if?, evidence_links?)`\n\
          - `kiroku_consolidate(level, start_date, end_date, title, summary, episode_ids, author_agent?, written_by?, tags?, caused_by?, linked_to?)`\n\
-         - `kiroku_fact_set(subject, predicate, object?, scope?, author_agent?, valid_from?, valid_to?, confidence?, retire?)`\n\
+         - `kiroku_fact_set(subject, predicate, object?, scope?, author_agent?, valid_from?, valid_to?, confidence?, retire?, epistemic_status?, investigation_status?, evidence_basis?, evidence_ref?, rival_refutation?, reconsider_if?, evidence_links?)`\n\
          - `kiroku_core_update(section, content, scope?, agent_id?, reason?)`\n\
-         - `kiroku_amend(item_type, item_id, reason, agent_id?, title?, narrative?, archive?)`\n\
+         - `kiroku_amend(item_type, item_id, reason, agent_id?, title?, body?, pinned?, tags?, visibility?, discreet?, epistemic_status?, investigation_status?, evidence_basis?, evidence_ref?, rival_refutation?, reconsider_if?, evidence_links?, archive?)`\n\
          - `kiroku_agents(action?)`\n",
         cmd = q(command),
     )
@@ -8336,15 +8982,16 @@ fn write_sleep_state_atomic(data_dir: &Path, summary: &Value) {
 fn try_acquire_sleep_lock(data_dir: &Path) -> Result<Option<File>> {
     fs::create_dir_all(data_dir)?;
     let lock_path = data_dir.join(".sleep.lock");
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)?;
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc != 0 {
             let err = std::io::Error::last_os_error();
@@ -8356,8 +9003,34 @@ fn try_acquire_sleep_lock(data_dir: &Path) -> Result<Option<File>> {
             }
             return Err(anyhow!("Failed to flock {}: {err}", lock_path.display()));
         }
+        Ok(Some(file))
     }
-    Ok(Some(file))
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        match fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(&lock_path)
+        {
+            Ok(file) => Ok(Some(file)),
+            Err(err) if matches!(err.raw_os_error(), Some(32) | Some(33)) => Ok(None),
+            Err(err) => Err(anyhow!("Failed to lock {}: {err}", lock_path.display())),
+        }
+    }
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        Ok(Some(file))
+    }
 }
 
 fn is_sleep_error_line(line: &str) -> bool {
@@ -8734,7 +9407,14 @@ fn write_last_dreamer_atomic(
 }
 
 fn is_stale_ephemeral_sandbox_name(name: &str) -> bool {
-    name.starts_with("kiroku-") || name.starts_with("tmp")
+    let Some(rest) = name.strip_prefix("kiroku-") else {
+        return false;
+    };
+    if let Some((mid, tail)) = rest.split_once("-sleep-") {
+        !mid.is_empty() && !tail.is_empty()
+    } else {
+        false
+    }
 }
 
 fn sweep_ephemeral_entries_in_dir(dir: &Path, cutoff: std::time::SystemTime) {
@@ -9005,6 +9685,17 @@ fn spawn_with_limit(
     let mut child = cmd
         .spawn()
         .with_context(|| format!("Failed to spawn harness CLI `{program}`"))?;
+    #[cfg(unix)]
+    {
+        // Classic POSIX race-free double-setpgid: ensure child is in its own process group even
+        // if parent inspects/signals before the child's pre_exec runs (ignore EACCES after exec).
+        let pid = child.id() as libc::pid_t;
+        if pid > 0 {
+            unsafe {
+                let _ = libc::setpgid(pid, pid);
+            }
+        }
+    }
     let start = std::time::Instant::now();
     let soft_deadline = start + Duration::from_secs(limit_secs.max(1));
     let emergency_cap = start + Duration::from_secs(86_400);
@@ -11895,8 +12586,8 @@ mod release_hygiene_and_upgrade_tests {
                 "stale nested kiroku-* inside <root>/<agent_id>/ should be swept"
             );
             assert!(
-                !nested_tmp_stale.exists(),
-                "stale nested tmp* inside <root>/<agent_id>/ should be swept"
+                nested_tmp_stale.exists(),
+                "non-sleep tmp* directories inside <root>/<agent_id>/ must NOT be swept"
             );
             assert!(nested_fresh.exists(), "fresh nested kiroku-* must survive");
             assert!(

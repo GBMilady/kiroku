@@ -395,7 +395,103 @@ pub fn call_tool(
     args: &Value,
     ctx: &CallContext,
 ) -> (String, bool) {
-    let default_ag = ctx.default_agent_id.as_str();
+    call_tool_with_locked_agent(store, name, args, ctx, None)
+}
+
+/// Enforce optional single-lineage principal locking (used by remote HTTP MCP when
+/// `[http] locked_agent_id` is configured): rejects any client-supplied principal field
+/// that resolves to a different agent than `locked_agent_id`.
+fn enforce_locked_agent_args(
+    store: &ChronicleStore,
+    name: &str,
+    args: &Value,
+    locked: &str,
+) -> anyhow::Result<()> {
+    let check_field = |field: &str, allow_group: bool| -> anyhow::Result<()> {
+        if let Some(raw) = str_opt(args, field) {
+            if allow_group && raw.eq_ignore_ascii_case("group") {
+                return Ok(());
+            }
+            let resolved = store.resolve_agent(Some(raw));
+            if resolved != locked {
+                return Err(anyhow::anyhow!(
+                    "HTTP endpoint is locked to agent_id '{locked}'; refusing {field}='{raw}' (resolved '{resolved}')"
+                ));
+            }
+        }
+        Ok(())
+    };
+    let check_scope = || -> anyhow::Result<()> {
+        if let Some(raw) = str_opt(args, "scope") {
+            if raw.eq_ignore_ascii_case("group") || raw.eq_ignore_ascii_case("user") {
+                return Ok(());
+            }
+            let resolved = store.resolve_agent(Some(raw));
+            if resolved != locked {
+                return Err(anyhow::anyhow!(
+                    "HTTP endpoint is locked to agent_id '{locked}'; refusing scope='{raw}' (resolved '{resolved}')"
+                ));
+            }
+        }
+        Ok(())
+    };
+
+    // Always reject explicit caller_agent impersonation on every tool.
+    check_field("caller_agent", false)?;
+
+    match name {
+        "kiroku_search" | "chronicle_search" | "kiroku_timeline" | "chronicle_timeline" => {
+            // `author_agent` on search/timeline is a read filter over shared group records;
+            // caller privacy isolation is governed by `agent_id`.
+            check_field("agent_id", false)?;
+        }
+        "kiroku_consolidate" | "chronicle_consolidate" => {
+            check_field("agent_id", false)?;
+            check_field("written_by", false)?;
+            check_field("author_agent", true)?;
+        }
+        "kiroku_core_update" | "chronicle_core_update" => {
+            check_field("agent_id", false)?;
+            check_field("author_agent", false)?;
+            check_scope()?;
+        }
+        "kiroku_fact_set" | "chronicle_fact_set" => {
+            check_field("agent_id", false)?;
+            check_field("author_agent", false)?;
+            check_scope()?;
+        }
+        "kiroku_agents" | "chronicle_agents" => {
+            if str_opt(args, "action").unwrap_or("list") == "register" {
+                check_field("agent_id", false)?;
+            }
+        }
+        _ => {
+            check_field("agent_id", false)?;
+            check_field("author_agent", false)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn call_tool_with_locked_agent(
+    store: &ChronicleStore,
+    name: &str,
+    args: &Value,
+    ctx: &CallContext,
+    locked_agent_id: Option<&str>,
+) -> (String, bool) {
+    let resolved_locked = locked_agent_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| store.resolve_agent(Some(s)));
+    if let Some(ref locked) = resolved_locked
+        && let Err(e) = enforce_locked_agent_args(store, name, args, locked)
+    {
+        return (format!("Error: {e}"), true);
+    }
+    let default_ag = resolved_locked
+        .as_deref()
+        .unwrap_or(ctx.default_agent_id.as_str());
     let res: anyhow::Result<String> = match name {
         "kiroku_boot" | "chronicle_boot" => {
             let ag = str_opt(args, "agent_id").unwrap_or(default_ag);
@@ -1569,6 +1665,17 @@ pub fn handle_jsonrpc_message(
     req: &Value,
     ctx: &CallContext,
 ) -> Option<Value> {
+    handle_jsonrpc_message_with_locked_agent(store, req, ctx, None)
+}
+
+/// Like [`handle_jsonrpc_message`], optionally enforcing a single locked agent principal
+/// (used by remote HTTP MCP endpoints when `[http] locked_agent_id` is configured).
+pub fn handle_jsonrpc_message_with_locked_agent(
+    store: &ChronicleStore,
+    req: &Value,
+    ctx: &CallContext,
+    locked_agent_id: Option<&str>,
+) -> Option<Value> {
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let id = req.get("id").cloned();
 
@@ -1611,7 +1718,8 @@ pub fn handle_jsonrpc_message(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let (text, is_error) = call_tool(store, name, &args, ctx);
+            let (text, is_error) =
+                call_tool_with_locked_agent(store, name, &args, ctx, locked_agent_id);
             let mut content = vec![json!({ "type": "text", "text": text })];
             if let Some(notice) = current_sleep_clock_notice() {
                 content.push(json!({ "type": "text", "text": notice }));

@@ -154,7 +154,7 @@ fn remove_daemon_embedder_sig(data_dir: &std::path::Path) {
 /// When `<data_dir>/config.toml` exists on disk, scrubs ALL inherited `KIROKU_EMBED*` /
 /// `NEON_CHRONICLE_EMBED*` / `*_ORT_SHA256` overrides so the daemon follows `config.toml` cleanly
 /// without env shadowing or multi-harness ping-pong restarts (Issue #34).
-fn configure_spawned_daemon_embedder_env(
+pub(crate) fn configure_spawned_daemon_embedder_env(
     cmd: &mut std::process::Command,
     config: &ChronicleConfig,
 ) {
@@ -228,12 +228,13 @@ pub fn reload_daemon_config_or_keep(last_good: &ChronicleConfig) -> ChronicleCon
 }
 
 /// Spawn the platform-independent background maintenance loops (`[watcher]`, `[updates]`, `[sleep]`, `[backup]`).
-/// Shared identically by both Unix and native Windows daemons.
+/// Shared identically by both Unix and native Windows daemons. Returns handles for bounded shutdown join.
 fn spawn_background_workers(
     store: Arc<ChronicleStore>,
     config: ChronicleConfig,
     shutdown: &'static AtomicBool,
-) {
+) -> Vec<thread::JoinHandle<()>> {
+    let mut handles: Vec<thread::JoinHandle<()>> = Vec::new();
     // -1. Dedicated async embedding worker so live daemon MCP writes (`kiroku_record`,
     //     `kiroku_consolidate`, `kiroku_fact_set`, `kiroku_amend`) commit SQLite + FTS5
     //     immediately and compute vectors off the hot socket request path (Issue #24).
@@ -243,7 +244,7 @@ fn spawn_background_workers(
     {
         let st_warm = Arc::clone(&store);
         let cfg_warm = config.clone();
-        thread::spawn(move || {
+        handles.push(thread::spawn(move || {
             thread::sleep(Duration::from_millis(150));
             if shutdown.load(Ordering::SeqCst) {
                 return;
@@ -261,7 +262,7 @@ fn spawn_background_workers(
             {
                 let _ = crate::setup::run_sync_harnesses(&cfg_warm, true, false, false);
             }
-        });
+        }));
     }
 
     // 1. Optional incremental transcript watcher
@@ -269,7 +270,7 @@ fn spawn_background_workers(
         let st_watch = Arc::clone(&store);
         let cfg_watch = config.clone();
         let interval = cfg_watch.watcher.interval_secs.max(10);
-        thread::spawn(move || {
+        handles.push(thread::spawn(move || {
             while !shutdown.load(Ordering::SeqCst) {
                 sleep_interruptible(interval, shutdown);
                 if shutdown.load(Ordering::SeqCst) {
@@ -296,20 +297,20 @@ fn spawn_background_workers(
                     bump_chronicle_rev();
                 }
             }
-        });
+        }));
     }
 
     // 2. Passive cached GitHub release check (off hot path; runs once shortly after startup, then per TTL)
     if config.updates.check_enabled {
         let cfg_updates = config.clone();
         let interval_secs = cfg_updates.updates.check_interval_hours.max(1) * 3600;
-        thread::spawn(move || {
+        handles.push(thread::spawn(move || {
             sleep_interruptible(10, shutdown);
             while !shutdown.load(Ordering::SeqCst) {
                 let _ = crate::setup::check_for_updates(&cfg_updates, false);
                 sleep_interruptible(interval_secs, shutdown);
             }
-        });
+        }));
     }
 
     // 3. Native in-daemon autonomous first-person sleep consolidation (zero shell scripts / zero OS cron glue!)
@@ -318,7 +319,7 @@ fn spawn_background_workers(
     {
         let st_sleep = Arc::clone(&store);
         let mut cfg_sleep = config.clone();
-        thread::spawn(move || {
+        handles.push(thread::spawn(move || {
             // Short startup grace period so interactive boot/watcher settle first
             sleep_interruptible(30, shutdown);
             while !shutdown.load(Ordering::SeqCst) {
@@ -339,14 +340,14 @@ fn spawn_background_workers(
                 let check_step = interval_secs.min(300);
                 sleep_interruptible(check_step, shutdown);
             }
-        });
+        }));
     }
 
     // 4. Native in-daemon 3-2-1 backup scheduler (zero cron / zero launchd / zero Windows Task Scheduler!)
     //    Hot-reloads `<data_dir>/config.toml` on every check tick (Issue #25).
     {
         let mut cfg_backup = config.clone();
-        thread::spawn(move || {
+        handles.push(thread::spawn(move || {
             // Startup grace period so interactive boot, cache warmup, watcher, and sleep settle first
             sleep_interruptible(45, shutdown);
             while !shutdown.load(Ordering::SeqCst) {
@@ -358,15 +359,16 @@ fn spawn_background_workers(
                 let check_step = interval_secs.min(300);
                 sleep_interruptible(check_step, shutdown);
             }
-        });
+        }));
     }
 
     // 5. Idle memory diet reaper: unloads resident ONNX Runtime sessions after `[embedder] idle_unload_secs`
     //    (hot-reloaded from config.toml) and trims excess idle SQLite read-pool caches (Issue #47).
+    //    Skips trimming completely when `idle_unload_secs == 0`.
     {
         let st_mem = Arc::clone(&store);
         let mut cfg_mem = config;
-        thread::spawn(move || {
+        handles.push(thread::spawn(move || {
             let initial_step = if cfg_mem.embedding_idle_unload_secs > 0 {
                 cfg_mem.embedding_idle_unload_secs.clamp(1, 30)
             } else {
@@ -375,7 +377,9 @@ fn spawn_background_workers(
             sleep_interruptible(initial_step, shutdown);
             while !shutdown.load(Ordering::SeqCst) {
                 cfg_mem = reload_daemon_config_or_keep(&cfg_mem);
-                let _ = st_mem.trim_idle_resources(cfg_mem.embedding_idle_unload_secs);
+                if cfg_mem.embedding_idle_unload_secs > 0 {
+                    let _ = st_mem.trim_idle_resources(cfg_mem.embedding_idle_unload_secs);
+                }
                 let step = if cfg_mem.embedding_idle_unload_secs > 0 {
                     cfg_mem.embedding_idle_unload_secs.clamp(1, 30)
                 } else {
@@ -383,7 +387,37 @@ fn spawn_background_workers(
                 };
                 sleep_interruptible(step, shutdown);
             }
-        });
+        }));
+    }
+    handles
+}
+
+/// Join background worker threads and wait (up to `timeout`) for the async embed worker & any
+/// background clones of `Arc<ChronicleStore>` to finish cleanly before dropping `store` or
+/// touching SQLite WAL/SHM sidecars.
+fn drain_background_workers(
+    mut handles: Vec<thread::JoinHandle<()>>,
+    store: &Arc<ChronicleStore>,
+    timeout: Duration,
+) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let mut i = 0;
+        while i < handles.len() {
+            if handles[i].is_finished() {
+                let h = handles.swap_remove(i);
+                let _ = h.join();
+            } else {
+                i += 1;
+            }
+        }
+        if handles.is_empty() && Arc::strong_count(store) <= 1 {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Arc::strong_count(store) <= 1;
+        }
+        thread::sleep(Duration::from_millis(15));
     }
 }
 
@@ -687,7 +721,11 @@ mod platform {
         drop(restore_sh);
 
         // Background maintenance loops ([watcher], [updates], [sleep]) shared across Unix & Windows
-        super::spawn_background_workers(Arc::clone(&store), cfg_for_bg.clone(), &DAEMON_SHUTDOWN);
+        let bg_handles = super::spawn_background_workers(
+            Arc::clone(&store),
+            cfg_for_bg.clone(),
+            &DAEMON_SHUTDOWN,
+        );
 
         // Optional MCP Streamable HTTP (`2025-03-26`) listener sharing the exact same ChronicleStore + ONNX session
         let http_shutdown = Arc::new(AtomicBool::new(false));
@@ -776,6 +814,8 @@ mod platform {
             let _ = h.join();
         }
         let _ = store.wait_async_embeds_idle(Duration::from_secs(2));
+        let workers_drained =
+            super::drain_background_workers(bg_handles, &store, Duration::from_secs(2));
 
         let _ = fs::remove_file(&pid_path);
         super::remove_daemon_embedder_sig(&cfg_for_bg.data_dir);
@@ -786,9 +826,12 @@ mod platform {
 
         // If chronicle.db was manually swapped underneath us (inode changed), SQLite deliberately
         // skips checkpointing the unlinked inode and leaves the OLD DB's -wal/-shm next to the new file.
-        // While still holding _daemon_lock (and after closing our DB handle), remove those stale sidecars
-        // so the swapped-in DB opens cleanly without replaying mismatched WAL frames!
-        if initial_inode.is_some() && db_file_inode(&db_path_arc) != initial_inode {
+        // While still holding _daemon_lock (and after workers & our DB handle are fully closed),
+        // remove those stale sidecars so the swapped-in DB opens cleanly without replaying mismatched WAL frames!
+        if workers_drained
+            && initial_inode.is_some()
+            && db_file_inode(&db_path_arc) != initial_inode
+        {
             for suffix in ["-wal", "-shm"] {
                 let sidecar = PathBuf::from(format!("{}{suffix}", db_path_arc.to_string_lossy()));
                 let _ = fs::remove_file(sidecar);
@@ -1968,6 +2011,13 @@ mod platform {
         ver.to_string()
     }
 
+    pub fn binary_build_signature_for_config(config: &ChronicleConfig) -> String {
+        let kfp = crate::integrity::key_fingerprint(config.integrity_key.as_deref());
+        let effective = config.embedder_from_disk_file_or_self();
+        let emb_hash = crate::config::embedder_runtime_config_hash(&effective);
+        format!("{}:{kfp}:{emb_hash}", binary_build_signature())
+    }
+
     /// Run the native Windows background daemon service: single-instance `[watcher]`, `[sleep]`, and
     /// `[updates]` maintenance loops over SQLite WAL (`busy_timeout = 15s`), with graceful `.daemon.stop`
     /// shutdown for `kiroku restore` / `kiroku init`.
@@ -2005,28 +2055,43 @@ mod platform {
         drop(restore_sh);
 
         // Background maintenance loops ([watcher], [updates], [sleep]) shared identically with Unix
-        super::spawn_background_workers(Arc::clone(&store), cfg_for_bg.clone(), &DAEMON_SHUTDOWN);
-
-        // On Windows (where Unix sockets are unavailable), ALWAYS expose an authenticated local
-        // HTTP IPC listener so Kiroku Chronicle Desktop & MCP clients have zero-SQLite daemon IPC:
-        // uses `cfg.http.bind` when `[http] enabled = true`, or loopback `127.0.0.1:0` otherwise.
-        let http_shutdown = Arc::new(AtomicBool::new(false));
-        let http_addr_path = cfg_for_bg.data_dir.join(".http_addr");
-        let bind_addr = if cfg_for_bg.http.enabled {
-            cfg_for_bg.http.bind.as_str()
-        } else {
-            "127.0.0.1:0"
-        };
-        let tok = crate::http_mcp::load_or_create_http_token(&cfg_for_bg)?;
-        let (bound, h) = crate::http_mcp::start_http_mcp_server(
+        let bg_handles = super::spawn_background_workers(
             Arc::clone(&store),
-            bind_addr,
-            tok,
-            cfg_for_bg.http.allowed_origins.clone(),
+            cfg_for_bg.clone(),
+            &DAEMON_SHUTDOWN,
+        );
+
+        // On Windows (where Unix sockets are unavailable), ALWAYS bind a dedicated loopback-only
+        // local IPC HTTP listener (`127.0.0.1:0`, published in `<data_dir>/.ipc_addr`) independent
+        // of `[http]` so Kiroku Chronicle Desktop & `run_mcp_stdio` ALWAYS have a working loopback
+        // channel even when `[http]` is disabled or bound to a Tailscale interface!
+        let http_shutdown = Arc::new(AtomicBool::new(false));
+        let tok = crate::http_mcp::load_or_create_http_token(&cfg_for_bg)?;
+        let ipc_addr_path = cfg_for_bg.data_dir.join(".ipc_addr");
+        let (ipc_bound, ipc_handle) = crate::http_mcp::start_http_mcp_server(
+            Arc::clone(&store),
+            "127.0.0.1:0",
+            tok.clone(),
+            Vec::new(),
             Arc::clone(&http_shutdown),
         )?;
-        let _ = fs::write(&http_addr_path, bound.to_string());
-        let http_handle = Some(h);
+        let _ = fs::write(&ipc_addr_path, ipc_bound.to_string());
+
+        let http_addr_path = cfg_for_bg.data_dir.join(".http_addr");
+        let http_handle = if cfg_for_bg.http.enabled {
+            let (bound, h) = crate::http_mcp::start_http_mcp_server(
+                Arc::clone(&store),
+                &cfg_for_bg.http.bind,
+                tok,
+                cfg_for_bg.http.allowed_origins.clone(),
+                Arc::clone(&http_shutdown),
+            )?;
+            let _ = fs::write(&http_addr_path, bound.to_string());
+            Some(h)
+        } else {
+            let _ = fs::remove_file(&http_addr_path);
+            None
+        };
 
         let mut last_hb = Instant::now();
         while !DAEMON_SHUTDOWN.load(Ordering::SeqCst) {
@@ -2042,11 +2107,14 @@ mod platform {
         }
 
         http_shutdown.store(true, Ordering::SeqCst);
+        let _ = fs::remove_file(&ipc_addr_path);
         let _ = fs::remove_file(&http_addr_path);
+        let _ = ipc_handle.join();
         if let Some(h) = http_handle {
             let _ = h.join();
         }
         let _ = store.wait_async_embeds_idle(Duration::from_secs(2));
+        let _ = super::drain_background_workers(bg_handles, &store, Duration::from_secs(2));
         let _ = fs::remove_file(&pid_path);
         super::remove_daemon_embedder_sig(&cfg_for_bg.data_dir);
         let _ = fs::remove_file(&hb_path);
@@ -2158,31 +2226,51 @@ mod platform {
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
 
-        // Quietly auto-spawn the detached single-instance Windows daemon when watcher, sleep, or HTTP is enabled.
-        if !force_standalone
-            && (config.watcher.enabled || config.sleep.enabled || config.http.enabled)
-        {
+        // Quietly auto-spawn the detached single-instance Windows daemon so all open harness tabs
+        // share ONE ONNX session + ONE SQLite WAL connection over loopback `.ipc_addr`.
+        if !force_standalone {
             let _ = maybe_spawn_background_daemon(&config);
         }
 
-        // When `[http] enabled = true` on Windows with a loopback bind, proxy MCP calls over
-        // mutually HMAC-authenticated loopback Streamable HTTP so all open harness tabs share ONE
-        // ONNX session + ONE vector slab without ever transmitting the raw Bearer token on the wire.
-        if !force_standalone && config.http.enabled {
-            let local_url = crate::http_mcp::normalize_mcp_url(&config.http.bind);
-            if crate::http_mcp::is_loopback_http_url(&local_url)
-                && let Ok(tok) = crate::http_mcp::load_or_create_http_token(&config)
-            {
-                for _ in 0..80 {
-                    if crate::http_mcp::check_http_health_authenticated(&config.http.bind, &tok) {
-                        return crate::http_mcp::run_mcp_http_bridge(
-                            &config,
-                            &config.http.bind,
-                            &tok,
-                        );
+        // Proxy MCP calls over mutually HMAC-authenticated loopback Streamable HTTP (`.ipc_addr`,
+        // `.http_addr`, or loopback `[http].bind`) so all open harness tabs share ONE ONNX session
+        // + ONE vector slab even when `[http]` is disabled or bound to a Tailscale address.
+        if !force_standalone && let Ok(tok) = crate::http_mcp::load_or_create_http_token(&config) {
+            let ipc_addr_path = config.data_dir.join(".ipc_addr");
+            let http_addr_path = config.data_dir.join(".http_addr");
+            let resolve_loopback_candidates = || -> Vec<String> {
+                let mut out = Vec::new();
+                for marker in [&ipc_addr_path, &http_addr_path] {
+                    if let Ok(raw) = fs::read_to_string(marker) {
+                        let trimmed = raw.trim();
+                        if !trimmed.is_empty() {
+                            let url = crate::http_mcp::normalize_mcp_url(trimmed);
+                            if crate::http_mcp::is_loopback_http_url(&url)
+                                && !out.iter().any(|existing: &String| existing == trimmed)
+                            {
+                                out.push(trimmed.to_string());
+                            }
+                        }
                     }
-                    thread::sleep(Duration::from_millis(125));
                 }
+                if config.http.enabled {
+                    let b = config.http.bind.trim();
+                    let url = crate::http_mcp::normalize_mcp_url(b);
+                    if crate::http_mcp::is_loopback_http_url(&url)
+                        && !out.iter().any(|existing: &String| existing == b)
+                    {
+                        out.push(b.to_string());
+                    }
+                }
+                out
+            };
+            for _ in 0..80 {
+                for cand in resolve_loopback_candidates() {
+                    if crate::http_mcp::check_http_health_authenticated(&cand, &tok) {
+                        return crate::http_mcp::run_mcp_http_bridge(&config, &cand, &tok);
+                    }
+                }
+                thread::sleep(Duration::from_millis(125));
             }
         }
 

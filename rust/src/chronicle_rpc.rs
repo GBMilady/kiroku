@@ -17,7 +17,7 @@ use sha2::Digest as _;
 
 use crate::storage::ChronicleStore;
 
-const MAX_RPC_LIMIT: usize = 500;
+pub const MAX_RPC_LIMIT: usize = 1000;
 const MAX_RPC_OFFSET: usize = 1_000_000;
 const CANDIDATE_CAP: usize = 150;
 const RAW_FTS_PREFILTER_LIMIT: i64 = 600;
@@ -147,12 +147,18 @@ pub struct SpotlightHit {
     pub score: i64,
 }
 
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpotlightResponse {
     pub query: String,
     pub total: usize,
     pub counts: HashMap<String, usize>,
     pub hits: Vec<SpotlightHit>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub corrupt_raw_skipped: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -341,6 +347,8 @@ pub struct TagEntropySummary {
 pub struct RigorSnapshot {
     pub has_schema: bool,
     pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_error: Option<String>,
     pub tagged_episodes: i64,
     pub tagged_facts: i64,
     pub evidence_links: i64,
@@ -1178,6 +1186,141 @@ fn rpc_chapter_detail(store: &ChronicleStore, id: &str) -> Result<ChapterDetail>
 // 6. chronicle/search
 // ============================================================================
 
+enum OwnedRawContent {
+    Null,
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+struct CollectedRawRow {
+    id: String,
+    conversation_id: String,
+    occurred_at: String,
+    role: String,
+    local_date: String,
+    title: String,
+    workspace: String,
+    author_agent: String,
+    model_name: String,
+    content: OwnedRawContent,
+}
+
+fn collect_raw_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CollectedRawRow> {
+    let content = match r.get_ref(9)? {
+        rusqlite::types::ValueRef::Null => OwnedRawContent::Null,
+        rusqlite::types::ValueRef::Text(b) => {
+            OwnedRawContent::Text(String::from_utf8_lossy(b).into_owned())
+        }
+        rusqlite::types::ValueRef::Blob(b) => OwnedRawContent::Blob(b.to_vec()),
+        rusqlite::types::ValueRef::Integer(i) => OwnedRawContent::Text(i.to_string()),
+        rusqlite::types::ValueRef::Real(f) => OwnedRawContent::Text(f.to_string()),
+    };
+    Ok(CollectedRawRow {
+        id: r.get(0)?,
+        conversation_id: r.get(1)?,
+        occurred_at: r.get(2)?,
+        role: r.get(3)?,
+        local_date: r.get(4)?,
+        title: r.get(5)?,
+        workspace: r.get(6)?,
+        author_agent: r.get(7)?,
+        model_name: r.get(8)?,
+        content,
+    })
+}
+
+fn decode_owned_raw_content(content: &OwnedRawContent) -> Result<String> {
+    match content {
+        OwnedRawContent::Null => Ok(String::new()),
+        OwnedRawContent::Text(s) => Ok(s.clone()),
+        OwnedRawContent::Blob(b) => Ok(ChronicleStore::decode_raw_content(
+            rusqlite::types::ValueRef::Blob(b.as_slice()),
+        )?),
+    }
+}
+
+fn collect_raw_candidates_in_tx(
+    conn: &Connection,
+    sq: &SearchQuery,
+) -> Result<Vec<CollectedRawRow>> {
+    if !has_table(conn, "raw_index") {
+        return Ok(Vec::new());
+    }
+    let mut rows_out: Vec<CollectedRawRow> = Vec::new();
+    if let Some(rowids) = prefilter_raw_index_rowids(conn, sq) {
+        if !rowids.is_empty() {
+            let mut stmt = conn.prepare(
+                "SELECT id, ifnull(conversation_id, ''), ifnull(occurred_at, ''), ifnull(role, ''),
+                        ifnull(local_date, ''), ifnull(thread_title, ''), ifnull(workspace, ''),
+                        ifnull(author_agent, ''), ifnull(model_name, ''), content
+                 FROM raw_index
+                 WHERE rowid = ?1",
+            )?;
+            for rowid in rowids {
+                let mut rows = stmt.query(params![rowid])?;
+                if let Some(r) = rows.next()? {
+                    rows_out.push(collect_raw_row(r)?);
+                }
+            }
+            return Ok(rows_out);
+        }
+        // FTS5 only indexes `thread_title` and `content`, NOT `workspace` / `author_agent` / `model_name`.
+        // When FTS prefilter returns empty, run a bounded SQL metadata scan so queries targeting
+        // workspace, agent lineage, or model name still match `raw_index` cleanly.
+        if !sq.tokens.is_empty() {
+            let mut conds: Vec<String> = Vec::new();
+            let mut sql_params: Vec<SqlValue> = Vec::new();
+            for tok in &sq.tokens {
+                let escaped = tok
+                    .replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_");
+                let pat = format!("%{escaped}%");
+                let p_idx = sql_params.len() + 1;
+                conds.push(format!(
+                    "(lower(ifnull(workspace, '')) LIKE ?{p_idx} ESCAPE '\\' \
+                      OR lower(ifnull(author_agent, '')) LIKE ?{p_idx} ESCAPE '\\' \
+                      OR lower(ifnull(model_name, '')) LIKE ?{p_idx} ESCAPE '\\')"
+                ));
+                sql_params.push(SqlValue::Text(pat));
+            }
+            let lim_idx = sql_params.len() + 1;
+            sql_params.push(SqlValue::Integer(RAW_FTS_PREFILTER_LIMIT));
+            let sql = format!(
+                "SELECT id, ifnull(conversation_id, ''), ifnull(occurred_at, ''), ifnull(role, ''),
+                        ifnull(local_date, ''), ifnull(thread_title, ''), ifnull(workspace, ''),
+                        ifnull(author_agent, ''), ifnull(model_name, ''), content
+                 FROM raw_index
+                 WHERE {}
+                 ORDER BY rowid DESC
+                 LIMIT ?{lim_idx}",
+                conds.join(" OR ")
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(sql_params.iter()))?;
+            while let Some(r) = rows.next()? {
+                rows_out.push(collect_raw_row(r)?);
+            }
+        }
+        return Ok(rows_out);
+    }
+
+    // Fallback when raw_index_fts is absent/unpopulated or query yields no FTS5 tokens
+    // (e.g. pure punctuation): collect bounded newest rows under the read txn.
+    let mut stmt = conn.prepare(
+        "SELECT id, ifnull(conversation_id, ''), ifnull(occurred_at, ''), ifnull(role, ''),
+                ifnull(local_date, ''), ifnull(thread_title, ''), ifnull(workspace, ''),
+                ifnull(author_agent, ''), ifnull(model_name, ''), content
+         FROM raw_index
+         ORDER BY rowid DESC",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        rows_out.push(collect_raw_row(r)?);
+    }
+    Ok(rows_out)
+}
+
 fn rpc_search(
     store: &ChronicleStore,
     query: &str,
@@ -1194,11 +1337,13 @@ fn rpc_search(
             total: 0,
             counts,
             hits: Vec::new(),
+            corrupt_raw_skipped: 0,
         });
     };
 
-    store.with_read_conn(|conn| {
-        // Single read snapshot so counts and hits agree while the daemon is writing.
+    // Collect SQL hits + raw candidate blobs in a single read snapshot, then release the SQLite
+    // read transaction & pooled connection BEFORE running Zstd decompression in Rust.
+    let (mut found, collected_raw) = store.with_read_conn(|conn| {
         let tx = conn.unchecked_transaction()?;
         let mut found: Vec<SearchCandidate> = Vec::new();
 
@@ -1211,28 +1356,38 @@ fn rpc_search(
             }
         }
 
-        // Raw turns decoded canonically in Rust via ChronicleStore::decode_raw_content
-        // (supports both legacy plaintext TEXT and Zstd-compressed BLOBs with zero FFI overhead).
-        let raw_wanted = kind.is_none_or(|k| k == "raw");
-        let raw_count = search_raw_index_rust(&tx, &sq, raw_wanted, &mut found)?;
-        counts.insert("raw".to_string(), raw_count);
+        let collected_raw = collect_raw_candidates_in_tx(&tx, &sq)?;
+        drop(tx);
+        Ok((found, collected_raw))
+    })?;
 
-        found.sort_by(|a, b| {
-            b.hit
-                .score
-                .cmp(&a.hit.score)
-                .then_with(|| b.hit.occurred_at.cmp(&a.hit.occurred_at))
-                .then_with(|| a.hit.kind.cmp(&b.hit.kind))
-                .then_with(|| a.hit.id.cmp(&b.hit.id))
-        });
-        found.truncate(limit.clamp(1, MAX_RPC_LIMIT));
+    // Decode Zstd/TEXT raw turns outside SQLite transaction; skip+count individual corrupt rows.
+    let raw_wanted = kind.is_none_or(|k| k == "raw");
+    let (raw_count, corrupt_raw_skipped) =
+        decode_and_match_raw_rows(collected_raw, &sq, raw_wanted, &mut found);
+    if corrupt_raw_skipped > 0 {
+        eprintln!(
+            "[kiroku] warning: chronicle/search skipped {corrupt_raw_skipped} corrupt raw_index row(s) during Zstd decode"
+        );
+    }
+    counts.insert("raw".to_string(), raw_count);
 
-        Ok(SpotlightResponse {
-            query: query.trim().to_string(),
-            total: counts.values().sum(),
-            counts,
-            hits: found.into_iter().map(|c| c.into_hit(&sq)).collect(),
-        })
+    found.sort_by(|a, b| {
+        b.hit
+            .score
+            .cmp(&a.hit.score)
+            .then_with(|| b.hit.occurred_at.cmp(&a.hit.occurred_at))
+            .then_with(|| a.hit.kind.cmp(&b.hit.kind))
+            .then_with(|| a.hit.id.cmp(&b.hit.id))
+    });
+    found.truncate(limit.clamp(1, MAX_RPC_LIMIT));
+
+    Ok(SpotlightResponse {
+        query: query.trim().to_string(),
+        total: counts.values().sum(),
+        counts,
+        hits: found.into_iter().map(|c| c.into_hit(&sq)).collect(),
+        corrupt_raw_skipped,
     })
 }
 
@@ -1389,117 +1544,69 @@ fn prefilter_raw_index_rowids(conn: &Connection, sq: &SearchQuery) -> Option<Vec
     Some(rowids)
 }
 
-fn process_raw_index_row(
-    r: &rusqlite::Row<'_>,
-    sq: &SearchQuery,
-    wanted: bool,
-    seen: &mut HashSet<(String, String, String, [u8; 32])>,
-    total_matches: &mut usize,
-    top_k: &mut BinaryHeap<WorstFirstCandidate>,
-) -> Result<()> {
-    let id: String = r.get(0)?;
-    let conversation_id: String = r.get(1)?;
-    let occurred_at: String = r.get(2)?;
-    let role: String = r.get(3)?;
-    let local_date: String = r.get(4)?;
-    let title: String = r.get(5)?;
-    let workspace: String = r.get(6)?;
-    let author_agent: String = r.get(7)?;
-    let model_name: String = r.get(8)?;
-    let body = ChronicleStore::decode_raw_content(r.get_ref(9)?)?;
-
-    let extra = format!("{workspace} {author_agent} {model_name}");
-    if !raw_row_matches(sq, &title, &body, &extra) {
-        return Ok(());
-    }
-    let body_hash: [u8; 32] = sha2::Sha256::digest(body.as_bytes()).into();
-    if !seen.insert((conversation_id, occurred_at.clone(), role, body_hash)) {
-        return Ok(());
-    }
-    *total_matches += 1;
-
-    if wanted {
-        let meta =
-            if workspace.trim().is_empty() || workspace.trim().eq_ignore_ascii_case("unknown") {
-                String::new()
-            } else {
-                workspace
-            };
-        let score = sq.score(&title, &body, false);
-        push_bounded_candidate(
-            top_k,
-            SearchCandidate {
-                hit: SpotlightHit {
-                    kind: "raw".to_string(),
-                    id,
-                    title,
-                    excerpt: String::new(),
-                    author_agent,
-                    date: local_date,
-                    occurred_at,
-                    meta,
-                    score,
-                },
-                body,
-                extra,
-            },
-            CANDIDATE_CAP,
-        );
-    }
-    Ok(())
-}
-
-fn search_raw_index_rust(
-    conn: &Connection,
+fn decode_and_match_raw_rows(
+    rows: Vec<CollectedRawRow>,
     sq: &SearchQuery,
     wanted: bool,
     out: &mut Vec<SearchCandidate>,
-) -> Result<usize> {
-    if !has_table(conn, "raw_index") {
-        return Ok(0);
-    }
-
+) -> (usize, usize) {
     let mut seen: HashSet<(String, String, String, [u8; 32])> = HashSet::new();
     let mut total_matches: usize = 0;
+    let mut corrupt_skipped: usize = 0;
     let mut top_k: BinaryHeap<WorstFirstCandidate> =
         BinaryHeap::with_capacity(if wanted { CANDIDATE_CAP + 1 } else { 0 });
 
-    if let Some(rowids) = prefilter_raw_index_rowids(conn, sq) {
-        if !rowids.is_empty() {
-            let mut stmt = conn.prepare(
-                "SELECT id, ifnull(conversation_id, ''), ifnull(occurred_at, ''), ifnull(role, ''),
-                        ifnull(local_date, ''), ifnull(thread_title, ''), ifnull(workspace, ''),
-                        ifnull(author_agent, ''), ifnull(model_name, ''), content
-                 FROM raw_index
-                 WHERE rowid = ?1",
-            )?;
-            for rowid in rowids {
-                let mut rows = stmt.query(params![rowid])?;
-                if let Some(r) = rows.next()? {
-                    process_raw_index_row(
-                        r,
-                        sq,
-                        wanted,
-                        &mut seen,
-                        &mut total_matches,
-                        &mut top_k,
-                    )?;
-                }
+    for row in rows {
+        let body = match decode_owned_raw_content(&row.content) {
+            Ok(text) => text,
+            Err(_) => {
+                corrupt_skipped += 1;
+                continue;
             }
+        };
+        let extra = format!("{} {} {}", row.workspace, row.author_agent, row.model_name);
+        if !raw_row_matches(sq, &row.title, &body, &extra) {
+            continue;
         }
-    } else {
-        // Fallback when raw_index_fts is absent/unpopulated or query yields no FTS5 tokens
-        // (e.g. pure punctuation): stream newest rowid first with strictly bounded O(CANDIDATE_CAP) memory.
-        let mut stmt = conn.prepare(
-            "SELECT id, ifnull(conversation_id, ''), ifnull(occurred_at, ''), ifnull(role, ''),
-                    ifnull(local_date, ''), ifnull(thread_title, ''), ifnull(workspace, ''),
-                    ifnull(author_agent, ''), ifnull(model_name, ''), content
-             FROM raw_index
-             ORDER BY rowid DESC",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
-            process_raw_index_row(r, sq, wanted, &mut seen, &mut total_matches, &mut top_k)?;
+        let body_hash: [u8; 32] = sha2::Sha256::digest(body.as_bytes()).into();
+        if !seen.insert((
+            row.conversation_id,
+            row.occurred_at.clone(),
+            row.role,
+            body_hash,
+        )) {
+            continue;
+        }
+        total_matches += 1;
+
+        if wanted {
+            let meta = if row.workspace.trim().is_empty()
+                || row.workspace.trim().eq_ignore_ascii_case("unknown")
+            {
+                String::new()
+            } else {
+                row.workspace
+            };
+            let score = sq.score(&row.title, &body, false);
+            push_bounded_candidate(
+                &mut top_k,
+                SearchCandidate {
+                    hit: SpotlightHit {
+                        kind: "raw".to_string(),
+                        id: row.id,
+                        title: row.title,
+                        excerpt: String::new(),
+                        author_agent: row.author_agent,
+                        date: row.local_date,
+                        occurred_at: row.occurred_at,
+                        meta,
+                        score,
+                    },
+                    body,
+                    extra,
+                },
+                CANDIDATE_CAP,
+            );
         }
     }
 
@@ -1515,7 +1622,7 @@ fn search_raw_index_rust(
         out.extend(candidates);
     }
 
-    Ok(total_matches)
+    (total_matches, corrupt_skipped)
 }
 
 fn raw_row_matches(sq: &SearchQuery, title: &str, body: &str, extra: &str) -> bool {
@@ -2052,22 +2159,119 @@ fn rpc_get_node(
 ) -> Result<Option<GraphNodeDetail>> {
     store.with_read_conn(|conn| {
         let has_rigor = has_column(conn, "episodes", "epistemic_status");
-        let prefer_chapter = kind
-            .map(|k| k.trim().eq_ignore_ascii_case("chapter"))
-            .unwrap_or(false);
+        let has_fact_rigor = has_column(conn, "facts", "epistemic_status");
+        let kind_lc = kind.map(|k| k.trim().to_ascii_lowercase());
 
-        if prefer_chapter {
+        if kind_lc.as_deref() == Some("fact") {
+            if let Some(f) = load_fact_node_detail(conn, id, has_fact_rigor)? {
+                return Ok(Some(f));
+            }
+            if let Some(ep) = load_episode_node_detail(conn, id, has_rigor)? {
+                return Ok(Some(ep));
+            }
+            return load_chapter_node_detail(conn, id);
+        }
+
+        if kind_lc.as_deref() == Some("chapter") {
             if let Some(ch) = load_chapter_node_detail(conn, id)? {
                 return Ok(Some(ch));
             }
-            return load_episode_node_detail(conn, id, has_rigor);
+            if let Some(ep) = load_episode_node_detail(conn, id, has_rigor)? {
+                return Ok(Some(ep));
+            }
+            return load_fact_node_detail(conn, id, has_fact_rigor);
         }
 
         if let Some(ep) = load_episode_node_detail(conn, id, has_rigor)? {
             return Ok(Some(ep));
         }
-        load_chapter_node_detail(conn, id)
+        if let Some(ch) = load_chapter_node_detail(conn, id)? {
+            return Ok(Some(ch));
+        }
+        load_fact_node_detail(conn, id, has_fact_rigor)
     })
+}
+
+fn load_fact_node_detail(
+    conn: &Connection,
+    id: &str,
+    has_rigor: bool,
+) -> Result<Option<GraphNodeDetail>> {
+    if !has_table(conn, "facts") {
+        return Ok(None);
+    }
+    let rigor_cols = if has_rigor {
+        "epistemic_status, investigation_status, evidence_basis, evidence_ref, rival_refutation, reconsider_if"
+    } else {
+        "NULL, NULL, NULL, NULL, NULL, NULL"
+    };
+    let sql = format!(
+        "SELECT id, subject, predicate, object, scope, author_agent, valid_from, valid_to,
+                superseded_by, recorded_at, notes, {rigor_cols}
+         FROM facts
+         WHERE id = ?1"
+    );
+    let mut detail = conn
+        .query_row(&sql, params![id], |r| {
+            let subject: String = r.get(1)?;
+            let predicate: String = r.get(2)?;
+            let object: String = r.get(3)?;
+            let scope: String = r.get(4)?;
+            let valid_from: String = r.get(6)?;
+            let valid_to: Option<String> = r.get(7)?;
+            let superseded_by: Option<String> = r.get(8)?;
+            let recorded_at: String = r.get(9)?;
+            let notes: String = r.get(10)?;
+            let is_active = valid_to.is_none() && superseded_by.is_none();
+            let date_src = if !valid_from.trim().is_empty() {
+                valid_from.as_str()
+            } else {
+                recorded_at.as_str()
+            };
+            let date: String = date_src.chars().take(10).collect();
+            let occurred_at = if !recorded_at.trim().is_empty() {
+                recorded_at
+            } else {
+                valid_from
+            };
+            let narrative = if notes.trim().is_empty() {
+                object
+            } else {
+                format!("{object}\n\nNotes: {notes}")
+            };
+            Ok(GraphNodeDetail {
+                id: r.get(0)?,
+                kind: "fact".to_string(),
+                title: format!("{subject}.{predicate}"),
+                author_agent: r.get(5)?,
+                date,
+                occurred_at,
+                category: scope,
+                significance: if is_active {
+                    "active".to_string()
+                } else {
+                    "retired".to_string()
+                },
+                mood: None,
+                pinned: false,
+                narrative,
+                tags: Vec::new(),
+                projects: Vec::new(),
+                people: Vec::new(),
+                epistemic_status: r.get(11)?,
+                investigation_status: r.get(12)?,
+                evidence_basis: r.get(13)?,
+                evidence_ref: r.get(14)?,
+                rival_refutation: r.get(15)?,
+                reconsider_if: r.get(16)?,
+                edges: Vec::new(),
+            })
+        })
+        .optional()?;
+    if let Some(ref mut node) = detail {
+        node.edges = load_item_edges(conn, id);
+    }
+    Ok(detail)
 }
 
 fn load_episode_node_detail(
@@ -2499,11 +2703,31 @@ fn rpc_item_evidence(
 // ============================================================================
 
 fn rpc_rigor_snapshot(store: &ChronicleStore) -> Result<RigorSnapshot> {
-    let disk_cfg = if store.config.data_dir.join("config.toml").is_file() {
-        Some(crate::config::ChronicleConfig::from_env(
-            Some(store.config.data_dir.clone()),
-            Some(&store.config.default_agent_id),
-        ))
+    let cfg_path = store.config.data_dir.join("config.toml");
+    let mut config_error: Option<String> = None;
+    let disk_cfg = if cfg_path.is_file() {
+        match std::fs::read_to_string(&cfg_path) {
+            Ok(raw) => match toml::from_str::<crate::config::FileConfig>(&raw) {
+                Ok(_) => Some(crate::config::ChronicleConfig::from_env(
+                    Some(store.config.data_dir.clone()),
+                    Some(&store.config.default_agent_id),
+                )),
+                Err(e) => {
+                    config_error = Some(format!(
+                        "config.toml at '{}' failed to parse: {e}",
+                        cfg_path.display()
+                    ));
+                    None
+                }
+            },
+            Err(e) => {
+                config_error = Some(format!(
+                    "config.toml at '{}' could not be read: {e}",
+                    cfg_path.display()
+                ));
+                None
+            }
+        }
     } else {
         None
     };
@@ -2511,10 +2735,14 @@ fn rpc_rigor_snapshot(store: &ChronicleStore) -> Result<RigorSnapshot> {
         .as_ref()
         .map(|c| &c.rigor)
         .unwrap_or(&store.config.rigor);
-    let mode = match rigor_cfg.mode.trim().to_ascii_lowercase().as_str() {
-        "advisory" => "advisory".to_string(),
-        "strict" => "strict".to_string(),
-        _ => "off".to_string(),
+    let mode = if config_error.is_some() {
+        "error".to_string()
+    } else {
+        match rigor_cfg.mode.trim().to_ascii_lowercase().as_str() {
+            "advisory" => "advisory".to_string(),
+            "strict" => "strict".to_string(),
+            _ => "off".to_string(),
+        }
     };
 
     store.with_read_conn(|conn| {
@@ -2523,6 +2751,7 @@ fn rpc_rigor_snapshot(store: &ChronicleStore) -> Result<RigorSnapshot> {
             return Ok(RigorSnapshot {
                 has_schema: false,
                 mode,
+                config_error: config_error.clone(),
                 tagged_episodes: 0,
                 tagged_facts: 0,
                 evidence_links: 0,
@@ -2832,6 +3061,7 @@ fn rpc_rigor_snapshot(store: &ChronicleStore) -> Result<RigorSnapshot> {
         Ok(RigorSnapshot {
             has_schema: true,
             mode,
+            config_error: config_error.clone(),
             tagged_episodes,
             tagged_facts,
             evidence_links,

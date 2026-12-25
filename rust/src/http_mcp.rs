@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::config::ChronicleConfig;
-use crate::mcp::{CallContext, handle_jsonrpc_message};
+use crate::mcp::CallContext;
 use crate::storage::ChronicleStore;
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -306,27 +306,29 @@ fn verify_hmac_auth_header(
         return None;
     }
     // Constant-time MAC passed; enforce single-use nonce within the skew window.
-    if let Ok(mut cache) = replay_cache.lock() {
+    // Fail closed if the replay cache mutex is poisoned.
+    let Ok(mut cache) = replay_cache.lock() else {
+        return None;
+    };
+    if cache.len() >= MAX_REPLAY_NONCES {
+        cache.retain(|_, &mut seen_ts| now.abs_diff(seen_ts) <= HMAC_MAX_SKEW_SECS as u64);
         if cache.len() >= MAX_REPLAY_NONCES {
-            cache.retain(|_, &mut seen_ts| now.abs_diff(seen_ts) <= HMAC_MAX_SKEW_SECS as u64);
-            if cache.len() >= MAX_REPLAY_NONCES {
-                // Evict only the single oldest entry rather than wiping the entire replay window.
-                if let Some(oldest_key) = cache
-                    .iter()
-                    .min_by_key(|(_, seen_ts)| **seen_ts)
-                    .map(|(k, _)| k.clone())
-                {
-                    cache.remove(&oldest_key);
-                }
+            // Evict only the single oldest entry rather than wiping the entire replay window.
+            if let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, seen_ts)| **seen_ts)
+                .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest_key);
             }
         }
-        if let Some(&seen_ts) = cache.get(nonce)
-            && now.abs_diff(seen_ts) <= HMAC_MAX_SKEW_SECS as u64
-        {
-            return None;
-        }
-        cache.insert(nonce.to_string(), ts);
     }
+    if let Some(&seen_ts) = cache.get(nonce)
+        && now.abs_diff(seen_ts) <= HMAC_MAX_SKEW_SECS as u64
+    {
+        return None;
+    }
+    cache.insert(nonce.to_string(), ts);
     Some(nonce.to_string())
 }
 
@@ -607,7 +609,7 @@ fn is_loopback_ip(ip: IpAddr) -> bool {
 fn is_allowed_loopback_host(host: &str) -> bool {
     let h = host.trim().to_ascii_lowercase();
     if h.is_empty() {
-        return true;
+        return false;
     }
     // Strip optional :port (handling IPv6 bracketed form `[::1]:port`)
     let host_only = if let Some(rest) = h.strip_prefix('[') {
@@ -1144,12 +1146,14 @@ fn handle_http_connection(
         let close = !req.keep_alive;
         let (path, qparams) = parse_query_params(&req.target);
 
-        // 1. Anti-DNS-rebinding Host validation when bound to loopback
+        // 1. Anti-DNS-rebinding Host validation when bound to loopback (fail-closed on missing/empty Host)
         if state.loopback_only
-            && let Some(host) = req.headers.get("host")
-            && !is_allowed_loopback_host(host)
+            && !req
+                .headers
+                .get("host")
+                .is_some_and(|host| is_allowed_loopback_host(host))
         {
-            let body = br#"{"error":"forbidden Host header on loopback listener"}"#;
+            let body = br#"{"error":"missing or forbidden Host header on loopback listener"}"#;
             write_simple_response(
                 &mut writer,
                 403,
@@ -1469,7 +1473,45 @@ fn handle_http_connection(
                     .cloned()
                     .or_else(|| qparams.get("agent_id").cloned())
                     .filter(|s| !s.trim().is_empty());
-                let default_agent_id = hdr_agent
+                let effective_locked = (!peer_is_loopback)
+                    .then(|| {
+                        state
+                            .store
+                            .config
+                            .http
+                            .locked_agent_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| state.store.resolve_agent(Some(s)))
+                    })
+                    .flatten();
+                if let Some(ref locked) = effective_locked
+                    && let Some(ref supplied) = hdr_agent
+                {
+                    let resolved = state.store.resolve_agent(Some(supplied));
+                    if resolved != *locked {
+                        let body = serde_json::to_vec(&json!({
+                            "error": format!(
+                                "HTTP endpoint is locked to agent_id '{locked}'; refusing agent header/query '{supplied}'"
+                            )
+                        }))?;
+                        let h = with_resp_mac(&cors_headers, 403, &body);
+                        write_simple_response(
+                            &mut writer,
+                            403,
+                            "Forbidden",
+                            "application/json",
+                            &h,
+                            &body,
+                            true,
+                        )?;
+                        break;
+                    }
+                }
+                let default_agent_id = effective_locked
+                    .clone()
+                    .or(hdr_agent)
                     .or_else(|| sess_meta.as_ref().map(|m| m.default_agent_id.clone()))
                     .unwrap_or_else(|| state.store.config.default_agent_id.clone());
 
@@ -1644,9 +1686,14 @@ fn handle_http_connection(
 
 /// Dispatch one authenticated HTTP JSON-RPC 2.0 request across `chronicle/*`, `daemon/status`,
 /// and standard MCP tool calls, bumping the unified live chronicle revision on mutations.
-/// Operator-level `chronicle/*` and `daemon/status` RPCs are strictly restricted to loopback peers
-/// so remote/Tailscale MCP clients holding the shared HTTP token can never bypass lineage isolation.
-fn dispatch_http_jsonrpc(
+///
+/// Security model:
+/// - Operator-level `chronicle/*` and `daemon/status` RPCs are strictly restricted to loopback peers.
+/// - For remote MCP `tools/call` requests, when `[http] locked_agent_id` is unset, remote HTTP
+///   Bearer/HMAC carries trusted-owner multi-lineage scope (matching local MCP). When
+///   `[http] locked_agent_id` IS configured, non-loopback peers are pinned to that single principal
+///   and any mismatched client-supplied `agent_id`/`author_agent`/`caller_agent` is rejected.
+pub fn dispatch_http_jsonrpc(
     store: &ChronicleStore,
     req: &Value,
     ctx: &CallContext,
@@ -1672,6 +1719,7 @@ fn dispatch_http_jsonrpc(
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
+                    "daemon_sig": crate::daemon::binary_build_signature_for_config(&store.config),
                     "pid": std::process::id(),
                     "healthy": store.is_healthy(),
                     "rev": crate::daemon::effective_chronicle_rev(store),
@@ -1682,6 +1730,17 @@ fn dispatch_http_jsonrpc(
             })
         });
     }
+    let locked_agent = (!peer_is_loopback)
+        .then(|| {
+            store
+                .config
+                .http
+                .locked_agent_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .flatten();
     let mutates_chronicle = method == "tools/call"
         && matches!(
             req.pointer("/params/name").and_then(Value::as_str),
@@ -1695,7 +1754,7 @@ fn dispatch_http_jsonrpc(
                     | "kiroku_agents"
             )
         );
-    let resp = handle_jsonrpc_message(store, req, ctx);
+    let resp = crate::mcp::handle_jsonrpc_message_with_locked_agent(store, req, ctx, locked_agent);
     if mutates_chronicle {
         crate::daemon::bump_chronicle_rev();
     }

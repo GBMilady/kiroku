@@ -268,6 +268,12 @@ pub struct HttpSection {
     /// to prevent localhost CSRF/DNS-rebinding; non-browser MCP clients omit `Origin`).
     #[serde(default)]
     pub allowed_origins: Vec<String>,
+    /// Optional single-lineage principal lock for non-loopback HTTP MCP endpoints (default: `None`,
+    /// meaning remote Bearer/HMAC holders have trusted-owner multi-lineage scope while `chronicle/*`
+    /// remains loopback-only). When set (e.g. `"neon"`), non-loopback HTTP MCP calls are strictly
+    /// pinned to this lineage and requests naming a different `agent_id`/`author_agent` are rejected.
+    #[serde(default)]
+    pub locked_agent_id: Option<String>,
 }
 
 impl Default for HttpSection {
@@ -277,6 +283,7 @@ impl Default for HttpSection {
             bind: default_http_bind(),
             token_file: None,
             allowed_origins: Vec::new(),
+            locked_agent_id: None,
         }
     }
 }
@@ -811,6 +818,7 @@ impl SleepSection {
 
     /// Resolve the root sleep sandbox directory: uses `sandbox_dir` (expanding `~`, joining relative
     /// paths onto `data_dir`) when configured and non-empty, else `<data_dir>/.sleep_sandbox`.
+    /// Rejects any path containing `..` parent traversal components, falling back to `<data_dir>/.sleep_sandbox`.
     pub fn resolve_sandbox_root(&self, data_dir: &Path) -> PathBuf {
         if let Some(raw) = self
             .sandbox_dir
@@ -819,6 +827,15 @@ impl SleepSection {
             .filter(|s| !s.is_empty())
         {
             let expanded = expand_tilde(raw);
+            if expanded
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                eprintln!(
+                    "[kiroku] warning: refusing [sleep].sandbox_dir={raw:?} containing '..' path traversal; falling back to <data_dir>/.sleep_sandbox"
+                );
+                return data_dir.join(".sleep_sandbox");
+            }
             if expanded.is_relative() {
                 data_dir.join(expanded)
             } else {
@@ -1079,14 +1096,15 @@ pub struct EmbedderSection {
     pub chunk_chars: Option<usize>,
     /// Overlap between consecutive chunks, in characters. Default 15% of `chunk_chars`.
     pub chunk_overlap_chars: Option<usize>,
-    /// Optional pinned SHA-256 (hex) of `model_optimized.onnx` (`KIROKU_EMBED_MODEL_SHA256`).
+    /// Optional pinned SHA-256 (hex) of `model_int8.onnx` (or `model_optimized.onnx` for legacy fast; `KIROKU_EMBED_MODEL_SHA256`).
     /// On mismatch the ONNX embedder is not loaded (FTS-only degraded mode).
     pub model_sha256: Option<String>,
     /// Optional pinned SHA-256 (hex) of the ONNX Runtime library (`KIROKU_ORT_SHA256`).
     pub ort_sha256: Option<String>,
     /// Minimum cosine similarity (0..1) for a semantic hit (`KIROKU_EMBED_MIN_SIMILARITY`).
-    /// Model-specific: unset means 0.62 for `bge-{small,base,large}-en*`, 0.05 for `hash` and
-    /// 0.30 for any other model (bge-m3 scores correct matches around 0.43-0.59).
+    /// Model-specific: unset means 0.58 for `bge-base-en-v1.5`, 0.62 for `bge-small-en-v1.5`,
+    /// 0.32 for `snowflake-arctic-embed-m-v2.0`, 0.38 for `bge-m3`, 0.05 for `hash`, and 0.30
+    /// for any other model.
     pub min_similarity: Option<f32>,
     /// ONNX Runtime execution provider (`KIROKU_EMBED_EP` / `KIROKU_EMBED_DEVICE`):
     /// `"cpu"` (default), `"auto"`, `"coreml"`, `"coreml-ane"`, `"coreml-gpu"`, `"cuda"`,
@@ -2222,6 +2240,21 @@ impl ChronicleConfig {
                 .filter(|s| !s.is_empty())
                 .collect();
         }
+        if let Some(v) = env_kiroku("HTTP_LOCKED_AGENT_ID") {
+            let trimmed = v.trim();
+            http.locked_agent_id = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        } else {
+            http.locked_agent_id = http
+                .locked_agent_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
         let http_token = env_kiroku("HTTP_TOKEN").map(|s| s.trim().to_string());
 
         let mut reranker = file_cfg.reranker.clone();
@@ -2269,6 +2302,12 @@ impl ChronicleConfig {
         let mut rigor = file_cfg.rigor.clone();
         if let Some(v) = env_kiroku("RIGOR_MODE") {
             rigor.mode = v.trim().to_ascii_lowercase();
+        }
+        let raw_rigor_mode = rigor.mode.trim().to_ascii_lowercase();
+        if !matches!(raw_rigor_mode.as_str(), "" | "off" | "advisory" | "strict") {
+            eprintln!(
+                "[kiroku] warning: unrecognized [rigor].mode={raw_rigor_mode:?}; expected 'off', 'advisory', or 'strict' (falling back to 'off')"
+            );
         }
         rigor.mode = rigor.normalized_mode().to_string();
         if let Some(v) = env_kiroku("RIGOR_CATEGORIES") {
@@ -2577,12 +2616,20 @@ impl ChronicleConfig {
     }
 
     /// Backwards-compatible DB path: uses existing `chronicle.db` if present, otherwise `kiroku.db`.
+    /// If `chronicle.db` is a stray 0-byte file while `kiroku.db` exists and is non-empty, prefers
+    /// `kiroku.db` so an empty placeholder never shadows a live store.
     pub fn db_path(&self) -> PathBuf {
         let legacy = self.data_dir.join("chronicle.db");
+        let modern = self.data_dir.join("kiroku.db");
         if legacy.exists() {
+            let legacy_len = fs::metadata(&legacy).map(|m| m.len()).unwrap_or(0);
+            let modern_len = fs::metadata(&modern).map(|m| m.len()).unwrap_or(0);
+            if legacy_len == 0 && modern_len > 0 {
+                return modern;
+            }
             return legacy;
         }
-        self.data_dir.join("kiroku.db")
+        modern
     }
 
     pub fn config_toml_path(&self) -> PathBuf {
