@@ -1959,9 +1959,11 @@ pub fn uninstall_embedder_model(config: &ChronicleConfig, preset_or_slug: &str) 
         .unwrap_or_else(|| raw.to_string());
     let models_root = config.data_dir.join("models");
     let target_dir = models_root.join(&slug);
-    if !target_dir.is_dir() {
+    let smeta = fs::symlink_metadata(&target_dir)
+        .map_err(|_| anyhow!("Model directory not found at {}", target_dir.display()))?;
+    if smeta.file_type().is_symlink() || !smeta.is_dir() {
         return Err(anyhow!(
-            "Model directory not found at {}",
+            "Refusing to uninstall non-directory or symlink path {}",
             target_dir.display()
         ));
     }
@@ -1977,14 +1979,25 @@ pub fn uninstall_embedder_model(config: &ChronicleConfig, preset_or_slug: &str) 
             "Refusing to uninstall active embedding model '{slug}' — switch to another model first"
         ));
     }
-    let mut freed_bytes = 0u64;
-    if let Ok(rd) = fs::read_dir(&target_dir) {
-        for e in rd.flatten() {
-            if let Ok(m) = e.metadata() {
-                freed_bytes += m.len();
+    fn recursive_dir_bytes(p: &Path) -> u64 {
+        let Ok(m) = fs::symlink_metadata(p) else {
+            return 0;
+        };
+        if m.file_type().is_symlink() {
+            return 0;
+        }
+        if m.is_file() {
+            return m.len();
+        }
+        let mut total = 0u64;
+        if let Ok(rd) = fs::read_dir(p) {
+            for e in rd.flatten() {
+                total += recursive_dir_bytes(&e.path());
             }
         }
+        total
     }
+    let freed_bytes = recursive_dir_bytes(&target_dir);
     fs::remove_dir_all(&target_dir)?;
     Ok(json!({
         "uninstalled": true,
@@ -2278,18 +2291,28 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
     }
 
     let daemon_config_stale = crate::daemon::is_daemon_embedder_config_stale(config);
-    let vector_drift = Connection::open(config.db_path())
+    let vector_drift = if db_exists {
+        Connection::open_with_flags(
+            config.db_path(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
         .ok()
-        .map(|c| ChronicleStore::embedder_vector_drift_conn(&c, config))
-        .unwrap_or_else(|| {
-            json!({
-                "rechunk_required": false,
-                "changed_fields": [],
-                "stored": null,
-                "configured": crate::config::embedder_vector_fingerprint(config),
-                "remediation": null,
-            })
-        });
+        .map(|c| {
+            let _ = c.busy_timeout(std::time::Duration::from_secs(5));
+            ChronicleStore::embedder_vector_drift_conn(&c, config)
+        })
+    } else {
+        None
+    }
+    .unwrap_or_else(|| {
+        json!({
+            "rechunk_required": false,
+            "changed_fields": [],
+            "stored": null,
+            "configured": crate::config::embedder_vector_fingerprint(config),
+            "remediation": null,
+        })
+    });
     let custom_models = crate::embedder::discover_custom_onnx_models(&config.data_dir);
     if daemon_config_stale {
         warnings.push(

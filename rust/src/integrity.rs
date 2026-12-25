@@ -1423,6 +1423,9 @@ fn verify_raw_turn_stored_digest(
 /// Zstd frame magic header (`28 B5 2F FD`) used to transparently detect compressed `raw_index.content` BLOBs (Issue #36).
 pub const RAW_CONTENT_ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 const RAW_CONTENT_COMPRESS_MIN_BYTES: usize = 128;
+/// Hard output cap when decompressing a single `raw_index.content` Zstd frame (32 MiB) so a
+/// crafted/corrupted Zstd bomb can never OOM-kill the daemon or CLI.
+const MAX_RAW_CONTENT_DECODED_BYTES: usize = 32 * 1024 * 1024;
 
 /// Compress `raw_index.content` with Zstd level 3 when it saves bytes (>= 128 B); otherwise store plaintext `TEXT`.
 /// Existing integrity digests ALWAYS hash the decompressed canonical UTF-8 so chains verify identically.
@@ -1439,19 +1442,43 @@ pub fn encode_raw_content(text: &str) -> rusqlite::types::Value {
 }
 
 /// Decode a `raw_index.content` SQLite cell transparently whether stored as legacy plaintext `TEXT`
-/// or Zstd-compressed `BLOB` (Issue #36).
+/// or Zstd-compressed `BLOB` (Issue #36), with a hard 32 MiB decompressed output cap.
 pub fn decode_raw_content_ref(val: rusqlite::types::ValueRef<'_>) -> rusqlite::Result<String> {
     match val {
         rusqlite::types::ValueRef::Text(bytes) => Ok(String::from_utf8_lossy(bytes).into_owned()),
         rusqlite::types::ValueRef::Blob(bytes) => {
             if bytes.len() >= 4 && bytes[0..4] == RAW_CONTENT_ZSTD_MAGIC {
-                let decoded = zstd::stream::decode_all(bytes).map_err(|e| {
+                let decoder = zstd::stream::Decoder::new(bytes).map_err(|e| {
                     rusqlite::Error::FromSqlConversionFailure(
                         0,
                         rusqlite::types::Type::Blob,
                         Box::new(e),
                     )
                 })?;
+                let mut decoded = Vec::new();
+                use std::io::Read;
+                decoder
+                    .take((MAX_RAW_CONTENT_DECODED_BYTES + 1) as u64)
+                    .read_to_end(&mut decoded)
+                    .map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Blob,
+                            Box::new(e),
+                        )
+                    })?;
+                if decoded.len() > MAX_RAW_CONTENT_DECODED_BYTES {
+                    return Err(rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Blob,
+                        Box::new(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "raw_index.content zstd frame exceeded {MAX_RAW_CONTENT_DECODED_BYTES} byte safety cap"
+                            ),
+                        )),
+                    ));
+                }
                 String::from_utf8(decoded).map_err(|e| {
                     rusqlite::Error::FromSqlConversionFailure(
                         0,
@@ -4333,29 +4360,39 @@ fn verify_integrity_inner(
                     thread_title, workspace, content, content_sha256
              FROM raw_index",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, String>(7)?,
-                r.get::<_, String>(8)?,
-                get_raw_content_col(r, 9)?,
-                r.get::<_, String>(10)?,
-            ))
-        })?;
-        for r in rows {
-            let (id, cid, step, role, occ, author, model, title, ws, content, stored) = r?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let author: String = r.get(5)?;
+            // Filter by lineage BEFORE decompressing Zstd content so a corrupted blob in another
+            // lineage never breaks or slows a single-lineage verify!
             if let Some(filter) = scopes_filter
                 && !filter.contains(&author)
             {
                 continue;
             }
+            let id: String = r.get(0)?;
+            let cid: String = r.get(1)?;
+            let step: i64 = r.get(2)?;
+            let role: String = r.get(3)?;
+            let occ: String = r.get(4)?;
+            let model: String = r.get(6)?;
+            let title: String = r.get(7)?;
+            let ws: String = r.get(8)?;
+            let stored: String = r.get(10)?;
             raw_turns_checked += 1;
+            let content = match get_raw_content_col(r, 9) {
+                Ok(c) => c,
+                Err(e) => {
+                    anomalies.push(json!({
+                        "kind": "raw_index_tampered",
+                        "scope": author,
+                        "item_type": "raw_index",
+                        "item_id": id,
+                        "detail": format!("raw_index turn `{id}` corrupt_zstd_or_utf8 content blob ({e})"),
+                    }));
+                    continue;
+                }
+            };
             match verify_raw_turn_stored_digest(
                 &stored, key, &id, &cid, step, &role, &occ, &author, &model, &title, &ws, &content,
             ) {
@@ -5211,15 +5248,26 @@ pub fn verify_single_item(
                         r.get::<_, String>(6)?,
                         r.get::<_, String>(7)?,
                         r.get::<_, String>(8)?,
-                        get_raw_content_col(r, 9)?,
+                        get_raw_content_col(r, 9).map_err(|e| e.to_string()),
                         r.get::<_, String>(10)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((id, cid, step, role, occ, author, model, title, ws, content, stored)) = row
+        let Some((id, cid, step, role, occ, author, model, title, ws, content_res, stored)) = row
         else {
             return Ok(("missing".into(), None));
+        };
+        let content = match content_res {
+            Ok(c) => c,
+            Err(e) => {
+                return Ok((
+                    "tampered".into(),
+                    Some(format!(
+                        "raw_index turn `{item_id}` corrupt_zstd_or_utf8 content blob ({e})"
+                    )),
+                ));
+            }
         };
         return match verify_raw_turn_stored_digest(
             &stored, key, &id, &cid, step, &role, &occ, &author, &model, &title, &ws, &content,
@@ -5667,9 +5715,13 @@ pub fn reseal_integrity(
                         thread_title, workspace, content, content_sha256
                  FROM raw_index",
             )?;
-            let rows = stmt.query_map([], |r| {
-                let id: String = r.get(0)?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
                 let author: String = r.get(5)?;
+                if !scopes_filter.map(|f| f.contains(&author)).unwrap_or(true) {
+                    continue;
+                }
+                let id: String = r.get(0)?;
                 let stored: String = r.get(10)?;
                 let content = get_raw_content_col(r, 9)?;
                 let d = digest_raw_turn(
@@ -5685,13 +5737,7 @@ pub fn reseal_integrity(
                     &r.get::<_, String>(8)?,
                     &content,
                 );
-                Ok((id, author, stored, d))
-            })?;
-            for r in rows {
-                let (id, author, stored, d) = r?;
-                if scopes_filter.map(|f| f.contains(&author)).unwrap_or(true) {
-                    raw_updates.push((id, stored, d));
-                }
+                raw_updates.push((id, stored, d));
             }
         }
         let raw_resealed = raw_updates.len();
@@ -5992,30 +6038,27 @@ pub fn reseal_integrity(
                     thread_title, workspace, content, content_sha256
              FROM raw_index",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, String>(7)?,
-                r.get::<_, String>(8)?,
-                get_raw_content_col(r, 9)?,
-                r.get::<_, String>(10)?,
-            ))
-        })?;
-        for r in rows {
-            let (id, cid, step, role, occ, author, model, title, ws, content, stored) = r?;
-            if scopes_filter.map(|f| f.contains(&author)).unwrap_or(true) {
-                let desired = digest_raw_turn(
-                    key, &id, &cid, step, &role, &occ, &author, &model, &title, &ws, &content,
-                );
-                if stored != desired {
-                    raw_updates.push((id, stored, desired));
-                }
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let author: String = r.get(5)?;
+            if !scopes_filter.map(|f| f.contains(&author)).unwrap_or(true) {
+                continue;
+            }
+            let id: String = r.get(0)?;
+            let cid: String = r.get(1)?;
+            let step: i64 = r.get(2)?;
+            let role: String = r.get(3)?;
+            let occ: String = r.get(4)?;
+            let model: String = r.get(6)?;
+            let title: String = r.get(7)?;
+            let ws: String = r.get(8)?;
+            let content = get_raw_content_col(r, 9)?;
+            let stored: String = r.get(10)?;
+            let desired = digest_raw_turn(
+                key, &id, &cid, step, &role, &occ, &author, &model, &title, &ws, &content,
+            );
+            if stored != desired {
+                raw_updates.push((id, stored, desired));
             }
         }
     }

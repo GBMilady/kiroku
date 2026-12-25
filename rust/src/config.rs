@@ -2169,6 +2169,52 @@ impl ChronicleConfig {
     pub fn brain_dir(&self) -> PathBuf {
         self.antigravity_dir.join("brain")
     }
+
+    /// Return a clone with `[embedder]` fields loaded strictly from on-disk `<data_dir>/config.toml`
+    /// (ignoring per-process `KIROKU_EMBED*` env overrides) whenever `config.toml` exists.
+    /// Prevents multi-harness env-var daemon kill ping-pong and lets a live daemon detect
+    /// `config.toml` edits without env shadowing (Issue #34).
+    pub fn embedder_from_disk_file_or_self(&self) -> Self {
+        let cfg_path = self.data_dir.join("config.toml");
+        let Ok(raw) = fs::read_to_string(&cfg_path) else {
+            return self.clone();
+        };
+        let Ok(fc) = toml::from_str::<FileConfig>(&raw) else {
+            return self.clone();
+        };
+        let mut out = self.clone();
+        let e = fc.embedder;
+        out.embedding_backend = e
+            .backend
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "onnx".to_string());
+        out.embedding_model = e
+            .model
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_EMBEDDING_MODEL.to_string());
+        out.embedding_http_url = e.http_url.filter(|s| !s.trim().is_empty());
+        out.embedding_http_api_key = e.http_api_key.filter(|s| !s.trim().is_empty());
+        out.embedding_dims = e.dims;
+        out.embedding_query_prefix = e.query_prefix;
+        out.embedding_doc_prefix = e.doc_prefix;
+        out.embedding_chunk_chars = e.chunk_chars;
+        out.embedding_chunk_overlap_chars = e.chunk_overlap_chars;
+        out.embedding_model_sha256 = e.model_sha256.filter(|s| !s.trim().is_empty());
+        out.ort_sha256 = e.ort_sha256.filter(|s| !s.trim().is_empty());
+        out.embedding_min_similarity = e.min_similarity;
+        out.embedding_execution_provider = e
+            .execution_provider
+            .as_deref()
+            .map(normalize_execution_provider)
+            .unwrap_or_else(|| "cpu".to_string());
+        out.embedding_device_id = e.device_id.unwrap_or(0).max(0);
+        out.embedding_storage_quant = e
+            .storage_quant
+            .as_deref()
+            .map(normalize_storage_quant)
+            .unwrap_or_else(|| "auto".to_string());
+        out
+    }
 }
 
 /// Canonical 8-field stored-vector fingerprint covering ONLY `[embedder]` settings that affect
@@ -2178,10 +2224,22 @@ impl ChronicleConfig {
 /// `execution_provider`, `device_id`, `ort_sha256`, `storage_quant`).
 pub fn embedder_vector_fingerprint(cfg: &ChronicleConfig) -> serde_json::Value {
     let (chunk_chars, chunk_overlap_chars) = crate::embedder::chunk_params(cfg);
+    let catalog_spec = crate::embedder::lookup_onnx_model(&cfg.embedding_model);
     let effective_dims = if cfg.embedding_backend.eq_ignore_ascii_case("onnx") {
-        let spec = crate::embedder::lookup_onnx_model(&cfg.embedding_model)
-            .unwrap_or_else(crate::embedder::default_onnx_spec);
-        Some(spec.resolve_dims(cfg.embedding_dims))
+        if let Some(spec) = catalog_spec {
+            Some(spec.resolve_dims(cfg.embedding_dims))
+        } else if cfg.embedding_dims.is_some() {
+            cfg.embedding_dims
+        } else {
+            // Custom BYO ONNX folder: read `hidden_size` from `config.json` when present
+            // instead of blindly defaulting to the stock catalog model's 768 dims.
+            let mdir = cfg.models_dir();
+            fs::read_to_string(mdir.join("config.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|v| v.get("hidden_size").and_then(|h| h.as_u64()))
+                .map(|h| h as usize)
+        }
     } else {
         cfg.embedding_dims
     };
@@ -2191,6 +2249,30 @@ pub fn embedder_vector_fingerprint(cfg: &ChronicleConfig) -> serde_json::Value {
             .unwrap_or("")
             .to_string(),
     };
+    let effective_model_sha = match cfg.embedding_model_sha256.as_deref() {
+        Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+        _ if cfg.embedding_backend.eq_ignore_ascii_case("onnx") && catalog_spec.is_none() => {
+            // Custom BYO ONNX model without explicit pin: fingerprint resolved file name + size + mtime
+            // so in-place `.onnx` swaps inside `<data_dir>/models/<custom>/` trigger drift detection.
+            let onnx_p = crate::embedder::resolve_onnx_model_path(&cfg.models_dir(), None);
+            if let Ok(meta) = fs::metadata(&onnx_p) {
+                let fname = onnx_p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("model.onnx");
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                format!("custom:{fname}:{}:{mtime}", meta.len())
+            } else {
+                String::new()
+            }
+        }
+        _ => String::new(),
+    };
     serde_json::json!({
         "backend": cfg.embedding_backend.to_ascii_lowercase(),
         "model": cfg.embedding_model,
@@ -2199,7 +2281,7 @@ pub fn embedder_vector_fingerprint(cfg: &ChronicleConfig) -> serde_json::Value {
         "chunk_chars": chunk_chars,
         "chunk_overlap_chars": chunk_overlap_chars,
         "doc_prefix": effective_doc_prefix,
-        "model_sha256": cfg.embedding_model_sha256.as_deref().unwrap_or(""),
+        "model_sha256": effective_model_sha,
     })
 }
 

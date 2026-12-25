@@ -88,17 +88,47 @@ pub fn is_daemon_embedder_config_stale(config: &ChronicleConfig) -> bool {
     let Some(live_sig) = read_daemon_embedder_sig(&config.data_dir) else {
         return false;
     };
-    live_sig != crate::config::embedder_runtime_config_hash(config)
+    let effective = config.embedder_from_disk_file_or_self();
+    live_sig != crate::config::embedder_runtime_config_hash(&effective)
 }
 
 fn write_daemon_embedder_sig(config: &ChronicleConfig) {
     let p = daemon_embedder_sig_path(&config.data_dir);
-    let _ = std::fs::write(&p, crate::config::embedder_runtime_config_hash(config));
+    let tmp = config
+        .data_dir
+        .join(format!(".daemon_embedder_sig.tmp.{}", std::process::id()));
+    let val = crate::config::embedder_runtime_config_hash(config);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+        {
+            use std::io::Write;
+            if f.write_all(val.as_bytes()).is_ok() {
+                let _ = f.sync_all();
+                let _ = std::fs::rename(&tmp, &p);
+                return;
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
     }
+    #[cfg(not(unix))]
+    {
+        if std::fs::write(&tmp, val).is_ok() {
+            let _ = std::fs::rename(&tmp, &p);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+fn remove_daemon_embedder_sig(data_dir: &std::path::Path) {
+    let _ = std::fs::remove_file(daemon_embedder_sig_path(data_dir));
 }
 
 /// Hot-reload `<data_dir>/config.toml` for background daemon loops (sleep / backup),
@@ -403,7 +433,8 @@ mod platform {
 
     pub fn binary_build_signature_for_config(config: &ChronicleConfig) -> String {
         let kfp = crate::integrity::key_fingerprint(config.integrity_key.as_deref());
-        let emb_hash = crate::config::embedder_runtime_config_hash(config);
+        let effective = config.embedder_from_disk_file_or_self();
+        let emb_hash = crate::config::embedder_runtime_config_hash(&effective);
         binary_build_signature_with_kfp(&kfp, &emb_hash)
     }
 
@@ -625,6 +656,7 @@ mod platform {
         let _ = store.wait_async_embeds_idle(Duration::from_secs(2));
 
         let _ = fs::remove_file(&pid_path);
+        super::remove_daemon_embedder_sig(&cfg_for_bg.data_dir);
         if sock != default_sock {
             let _ = fs::remove_file(&sock_marker);
         }
@@ -1118,23 +1150,33 @@ mod platform {
             }
         }
 
-        // Spawn detached daemon process pointing at the exact same data_dir + embedder backend
+        // Spawn detached daemon process pointing at the exact same data_dir.
+        // When `config.toml` exists on disk, let the daemon load `[embedder]` directly from
+        // `config.toml` (and scrub inherited `KIROKU_EMBED*` env overrides) so hot-reloads
+        // never get shadowed and harnesses with per-process env vars don't ping-pong restart!
         let exe = env::current_exe().context("current_exe")?;
         let mut cmd = Command::new(exe);
         cmd.arg("--data-dir")
             .arg(&config.data_dir)
             .arg("daemon")
-            .env("KIROKU_EMBEDDER", &config.embedding_backend)
-            .env("KIROKU_EMBED_MODEL", &config.embedding_model)
             .env("KIROKU_TZ", &config.timezone_name)
             .env("KIROKU_SOCKET", sock)
-            .env("NEON_CHRONICLE_EMBEDDER", &config.embedding_backend)
-            .env("NEON_CHRONICLE_EMBED_MODEL", &config.embedding_model)
             .env("NEON_CHRONICLE_TZ", &config.timezone_name)
             .env("NEON_CHRONICLE_SOCKET", sock)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        if config.data_dir.join("config.toml").is_file() {
+            cmd.env_remove("KIROKU_EMBEDDER")
+                .env_remove("KIROKU_EMBED_MODEL")
+                .env_remove("NEON_CHRONICLE_EMBEDDER")
+                .env_remove("NEON_CHRONICLE_EMBED_MODEL");
+        } else {
+            cmd.env("KIROKU_EMBEDDER", &config.embedding_backend)
+                .env("KIROKU_EMBED_MODEL", &config.embedding_model)
+                .env("NEON_CHRONICLE_EMBEDDER", &config.embedding_backend)
+                .env("NEON_CHRONICLE_EMBED_MODEL", &config.embedding_model);
+        }
         crate::setup::sanitize_child_tmpdir(
             &mut cmd,
             Some(&config.data_dir.join(".sleep_sandbox")),
@@ -1682,6 +1724,7 @@ mod platform {
         }
         let _ = store.wait_async_embeds_idle(Duration::from_secs(2));
         let _ = fs::remove_file(&pid_path);
+        super::remove_daemon_embedder_sig(&cfg_for_bg.data_dir);
         let _ = fs::remove_file(&hb_path);
         let _ = fs::remove_file(&stop_path);
         drop(store);
@@ -1732,6 +1775,7 @@ mod platform {
             );
         }
         let _ = fs::remove_file(&pid_path);
+        super::remove_daemon_embedder_sig(&cfg_for_bg.data_dir);
         let _ = fs::remove_file(&hb_path);
         Ok(true)
     }

@@ -1698,7 +1698,12 @@ pub fn resolve_onnx_model_path(model_dir: &Path, spec: Option<&OnnxModelSpec>) -
             return p;
         }
     }
-    if let Ok(entries) = std::fs::read_dir(model_dir) {
+    // Only scan for arbitrary `*.onnx` filenames in custom (non-catalog) BYO model folders;
+    // stock catalog presets must match their expected pinned filename so an unrelated `.onnx`
+    // dropped into a stock directory can never silently substitute the graph.
+    if spec.is_none()
+        && let Ok(entries) = std::fs::read_dir(model_dir)
+    {
         let mut onnx_files: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())
@@ -1909,7 +1914,12 @@ pub fn detect_vector_format(blob: &[u8], dims: usize) -> Option<VectorStorageFor
     {
         Some(VectorStorageFormat::F16)
     } else if dims >= COMPACT_VECTOR_MIN_DIMS && blob.len() == dims + 6 && blob[0..2] == MAGIC_I8 {
-        Some(VectorStorageFormat::Int8)
+        let scale = f32::from_le_bytes([blob[2], blob[3], blob[4], blob[5]]);
+        if scale.is_finite() && scale >= 0.0 {
+            Some(VectorStorageFormat::Int8)
+        } else {
+            None
+        }
     } else {
         None
     }
@@ -1931,7 +1941,7 @@ fn f32_to_f16(v: f32) -> u16 {
     if unb > 15 {
         return sign | 0x7bff;
     }
-    if unb < -24 {
+    if unb < -25 {
         return sign;
     }
     if unb < -14 {
@@ -1990,7 +2000,9 @@ pub fn encode_vector(vec: &[f32]) -> Vec<u8> {
 
 /// Encode `vec` into the requested on-disk binary format (`f32`, `f16`, or `i8`).
 pub fn encode_vector_with_format(vec: &[f32], fmt: VectorStorageFormat) -> Vec<u8> {
-    if vec.len() < COMPACT_VECTOR_MIN_DIMS {
+    // Preserve exact IEEE-754 bits for tiny synthetic dims OR non-finite elements (never silently
+    // launder NaN/Inf into 0.0 inside compact f16/i8 encodings).
+    if vec.len() < COMPACT_VECTOR_MIN_DIMS || vec.iter().any(|v| !v.is_finite()) {
         return encode_vector(vec);
     }
     match fmt {

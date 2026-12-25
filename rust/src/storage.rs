@@ -29,7 +29,7 @@ use crate::models::{
 
 /// Monotonic SQLite schema version (`PRAGMA user_version`).
 /// Increment ONLY when adding a new ordered, non-destructive entry to `apply_versioned_migrations`.
-pub const CURRENT_SCHEMA_VERSION: i64 = 3;
+pub const CURRENT_SCHEMA_VERSION: i64 = 4;
 
 pub const VALID_SCOPES: &[&str] = &["episodes", "chapters", "facts", "raw_index"];
 /// Advisory-only soft working-memory slot recommendation for active unarchived pinned episodes
@@ -629,6 +629,7 @@ struct CacheSig {
     model: String,
     count: i64,
     max_updated: String,
+    max_rowid: i64,
     state_extra: i64,
 }
 
@@ -963,7 +964,7 @@ impl ChronicleStore {
                                         &job.item_id,
                                         &model,
                                         &vecs,
-                                        &worker_store.config.embedding_storage_quant,
+                                        &worker_store.config,
                                     )
                                     .is_ok()
                                 {
@@ -1040,15 +1041,8 @@ impl ChronicleStore {
         if let Some((model, vecs)) = self.embed_item_live(item_type, header, body)
             && let Ok(conn) = self.conn.lock()
             && let Ok(tx) = conn.unchecked_transaction()
-            && Self::replace_embeddings_conn(
-                &tx,
-                item_type,
-                item_id,
-                &model,
-                &vecs,
-                &self.config.embedding_storage_quant,
-            )
-            .is_ok()
+            && Self::replace_embeddings_conn(&tx, item_type, item_id, &model, &vecs, &self.config)
+                .is_ok()
         {
             let _ = tx.commit();
         }
@@ -1109,10 +1103,10 @@ impl ChronicleStore {
                     return;
                 };
                 let db_stamp = (dv, conn.total_changes());
-                let Ok((cnt, mx)) = conn.query_row(
-                    "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM embeddings WHERE item_type = ?1 AND model = ?2",
+                let Ok((cnt, mx, max_rid)) = conn.query_row(
+                    "SELECT COUNT(*), COALESCE(MAX(updated_at), ''), COALESCE(MAX(rowid), 0) FROM embeddings WHERE item_type = ?1 AND model = ?2",
                     params![scope, &model_name],
-                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
                 ) else {
                     continue;
                 };
@@ -1143,6 +1137,7 @@ impl ChronicleStore {
                     model: model_name.clone(),
                     count: cnt,
                     max_updated: mx,
+                    max_rowid: max_rid,
                     state_extra,
                 };
                 let use_int8 = crate::config::resolve_scope_cache_int8(
@@ -1375,12 +1370,17 @@ impl ChronicleStore {
             config.integrity_key.as_deref(),
             allow_keyed_genesis,
         )?;
-        // Seed `embedder_vector_fingerprint` once on upgrade if embeddings already exist with no stored fingerprint.
-        if Self::kv_meta_get_conn(&conn, "embedder_vector_fingerprint")?.is_none() {
+        // Seed `embedder_vector_fingerprint` once on upgrade ONLY if embeddings already exist AND
+        // every stored `(model, dims)` matches the active config (never launder real model/dims drift
+        // or stamp when backend == "none"!).
+        if !config.embedding_backend.eq_ignore_ascii_case("none")
+            && !config.embedding_backend.eq_ignore_ascii_case("disabled")
+            && Self::kv_meta_get_conn(&conn, "embedder_vector_fingerprint")?.is_none()
+        {
             let emb_cnt: i64 = conn
                 .query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0))
                 .unwrap_or(0);
-            if emb_cnt > 0 {
+            if emb_cnt > 0 && Self::stored_embeddings_match_config_conn(&conn, &config).is_empty() {
                 Self::stamp_embedder_vector_fingerprint_conn(&conn, &config)?;
             }
         }
@@ -1539,22 +1539,30 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             )?;
         }
 
-        // Additive covering index for O(log N + K) incremental vec_cache delta appends (Issue #35).
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_type, model, updated_at)",
-            [],
-        )?;
-
         // Additive key-value metadata table for persisted embedder vector fingerprint & maintenance state (Issue #34).
         conn.execute(
             "CREATE TABLE IF NOT EXISTS kv_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)",
             [],
         )?;
 
-        // Idempotently upgrade legacy content-storing `raw_index_fts` to `content='', contentless_delete=1`
-        // (Issue #36: eliminates the redundant 100% copy of `raw_index.content` in `raw_index_fts_content`,
-        // keys FTS5 directly on `raw_index.rowid`, and runs FTS5 optimize).
-        Self::ensure_raw_index_fts_contentless_conn(conn)?;
+        if from_ver < 4 {
+            // v4: Compact storage & contentless-delete `raw_index_fts` (Issues #34/#35/#36).
+            // Runs under `.restore.lock` (EX) after stopping any live v1.4.10 daemon and creating a
+            // SHA-256-verified `v3-to-v4` pre-migration rollback snapshot.
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_type, model, updated_at)",
+                [],
+            )?;
+            Self::ensure_raw_index_fts_contentless_conn(conn)?;
+            let now = now_utc_iso();
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations(version, name, applied_at, kiroku_version, pre_migration_backup) VALUES (4, 'v4_compact_storage_and_contentless_raw_fts', ?1, ?2, ?3)",
+                params![now, env!("CARGO_PKG_VERSION"), pre_backup_path],
+            )?;
+            tx.pragma_update(None, "user_version", 4i64)?;
+            tx.commit()?;
+        }
 
         Ok(())
     }
@@ -1588,6 +1596,82 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         Self::kv_meta_set_conn(conn, "embedder_vector_fingerprint", &fp.to_string())
     }
 
+    /// Expected `(model, dims)` in the `embeddings` table for `cfg` so unseeded legacy DBs can
+    /// distinguish clean upgrades from genuine pre-upgrade `[embedder]` drift without laundering.
+    fn expected_embedding_model_and_dims(cfg: &ChronicleConfig) -> (String, Option<usize>) {
+        match cfg.embedding_backend.trim().to_ascii_lowercase().as_str() {
+            "hash" => {
+                let d = cfg.embedding_dims.unwrap_or(128);
+                (format!("hash-{d}"), Some(d))
+            }
+            "http" | "openai" => (cfg.embedding_model.clone(), cfg.embedding_dims),
+            _ => {
+                let fp = crate::config::embedder_vector_fingerprint(cfg);
+                let dims = fp["dims"].as_u64().map(|d| d as usize);
+                let model =
+                    if let Some(spec) = crate::embedder::lookup_onnx_model(&cfg.embedding_model) {
+                        let mdir = cfg.models_dir();
+                        if mdir
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|n| n.eq_ignore_ascii_case(spec.dir_slug))
+                        {
+                            spec.model_id.to_string()
+                        } else {
+                            let legacy = crate::embedder::legacy_fast_onnx_spec();
+                            if mdir
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|n| n.eq_ignore_ascii_case(legacy.dir_slug))
+                            {
+                                legacy.model_id.to_string()
+                            } else {
+                                cfg.embedding_model.clone()
+                            }
+                        }
+                    } else {
+                        cfg.embedding_model.clone()
+                    };
+                (model, dims)
+            }
+        }
+    }
+
+    /// Check `SELECT DISTINCT model, dims FROM embeddings` against `cfg`, returning any drifted
+    /// field names (`"model"`, `"dims"`). Empty means all stored embeddings match `cfg`.
+    fn stored_embeddings_match_config_conn(
+        conn: &Connection,
+        cfg: &ChronicleConfig,
+    ) -> Vec<&'static str> {
+        let (exp_model, exp_dims) = Self::expected_embedding_model_and_dims(cfg);
+        let mut model_mismatch = false;
+        let mut dims_mismatch = false;
+        if let Ok(mut stmt) = conn.prepare("SELECT DISTINCT model, dims FROM embeddings")
+            && let Ok(rows) =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+        {
+            for r in rows.flatten() {
+                let (m, d) = r;
+                if m != exp_model {
+                    model_mismatch = true;
+                }
+                if let Some(ed) = exp_dims
+                    && d.max(0) as usize != ed
+                {
+                    dims_mismatch = true;
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if model_mismatch {
+            out.push("model");
+        }
+        if dims_mismatch {
+            out.push("dims");
+        }
+        out
+    }
+
     /// Compare the persisted 8-field stored-vector fingerprint in SQLite against `cfg` (Issue #34).
     /// Returns `{ rechunk_required, changed_fields, stored, configured, remediation }`.
     pub fn embedder_vector_drift_conn(conn: &Connection, cfg: &ChronicleConfig) -> Value {
@@ -1601,7 +1685,10 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         let emb_cnt: i64 = conn
             .query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0))
             .unwrap_or(0);
-        if emb_cnt == 0 || cfg.embedding_backend.eq_ignore_ascii_case("none") {
+        if emb_cnt == 0
+            || cfg.embedding_backend.eq_ignore_ascii_case("none")
+            || cfg.embedding_backend.eq_ignore_ascii_case("disabled")
+        {
             return json!({
                 "rechunk_required": false,
                 "changed_fields": [],
@@ -1626,6 +1713,10 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     changed_fields.push(field);
                 }
             }
+        } else {
+            // Unseeded legacy DB: compare actual `embeddings.(model, dims)` against active config
+            // so real pre-upgrade model/dims drift is never silently hidden!
+            changed_fields = Self::stored_embeddings_match_config_conn(conn, cfg);
         }
         let rechunk_required = !changed_fields.is_empty();
         json!({
@@ -1672,6 +1763,8 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         Ok(())
     }
 
+    /// Stream `raw_index` in bounded 1,000-row batches into the contentless `raw_index_fts` table
+    /// (avoiding materializing the entire transcript table's plaintext in RAM at once).
     fn repopulate_raw_index_fts_conn(conn: &Connection, wipe_first: bool) -> Result<usize> {
         if wipe_first {
             conn.execute(
@@ -1679,29 +1772,34 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 [],
             )?;
         }
-        let rows: Vec<(i64, String, String, String, String, String)> = {
-            let mut stmt = conn.prepare(
-                "SELECT rowid, id, thread_title, content, local_date, role FROM raw_index",
-            )?;
-            let mapped = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    crate::integrity::get_raw_content_col(r, 3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                ))
-            })?;
-            mapped.collect::<std::result::Result<Vec<_>, _>>()?
-        };
-        let count = rows.len();
-        {
-            let mut ins = conn.prepare(
-                "INSERT INTO raw_index_fts(rowid, id, thread_title, content, local_date, role) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )?;
-            for (rowid, id, title, content, date, role) in &rows {
+        let mut count = 0usize;
+        let mut last_rowid = 0i64;
+        let mut sel = conn.prepare(
+            "SELECT rowid, id, thread_title, content, local_date, role FROM raw_index WHERE rowid > ?1 ORDER BY rowid ASC LIMIT 1000",
+        )?;
+        let mut ins = conn.prepare(
+            "INSERT INTO raw_index_fts(rowid, id, thread_title, content, local_date, role) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        loop {
+            let batch: Vec<(i64, String, String, String, String, String)> = sel
+                .query_map(params![last_rowid], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        crate::integrity::get_raw_content_col(r, 3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            if batch.is_empty() {
+                break;
+            }
+            for (rowid, id, title, content, date, role) in &batch {
                 ins.execute(params![rowid, id, title, content, date, role])?;
+                last_rowid = *rowid;
+                count += 1;
             }
         }
         if count > 0 {
@@ -1714,75 +1812,116 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
     }
 
     /// Compress legacy plaintext `raw_index.content` rows in place with Zstd (preserving exact
-    /// UTF-8 integrity hashes), run FTS5 `optimize`, and optionally `VACUUM` (Issue #36).
+    /// UTF-8 integrity hashes) using bounded streaming pages + CAS guards on `content_sha256`
+    /// so concurrent streaming writes are never clobbered. Runs FTS5 `optimize`, and when
+    /// `vacuum = true`, immediately resynchronizes `raw_index_fts` after `VACUUM` so implicit
+    /// `raw_index.rowid` renumbering after prior deletions can never desync FTS5 (Issue #36).
     pub fn compact_raw_storage(&self, optimize_fts: bool, vacuum: bool) -> Result<Value> {
         let mut compressed_rows = 0usize;
         let mut skipped_rows = 0usize;
         let mut bytes_before = 0u64;
         let mut bytes_after = 0u64;
+        let mut last_rowid = 0i64;
 
-        let candidates: Vec<(i64, Vec<u8>)> = {
-            let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
-            let mut stmt =
-                conn.prepare("SELECT rowid, content FROM raw_index ORDER BY rowid ASC")?;
-            let mut out = Vec::new();
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                let rowid: i64 = r.get(0)?;
-                match r.get_ref(1)? {
-                    rusqlite::types::ValueRef::Text(b) => {
-                        bytes_before += b.len() as u64;
-                        if b.len() >= 128
-                            && let Ok(z) = zstd::bulk::compress(b, 3)
-                            && z.len() < b.len()
-                        {
-                            bytes_after += z.len() as u64;
-                            compressed_rows += 1;
-                            out.push((rowid, z));
-                        } else {
-                            bytes_after += b.len() as u64;
+        loop {
+            let (page_updates, next_rowid, page_count): (
+                Vec<(i64, String, Vec<u8>, u64, u64)>,
+                i64,
+                usize,
+            ) = {
+                let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+                let mut stmt = conn.prepare_cached(
+                    "SELECT rowid, content_sha256, content FROM raw_index WHERE rowid > ?1 ORDER BY rowid ASC LIMIT 1000",
+                )?;
+                let mut updates = Vec::new();
+                let mut rows = stmt.query(params![last_rowid])?;
+                let mut max_rid = last_rowid;
+                let mut seen = 0usize;
+                while let Some(r) = rows.next()? {
+                    seen += 1;
+                    let rowid: i64 = r.get(0)?;
+                    max_rid = rowid;
+                    let sha: String = r.get(1)?;
+                    match r.get_ref(2)? {
+                        rusqlite::types::ValueRef::Text(b) => {
+                            let orig_len = b.len() as u64;
+                            if b.len() >= 128
+                                && let Ok(z) = zstd::bulk::compress(b, 3)
+                                && z.len() < b.len()
+                            {
+                                let z_len = z.len() as u64;
+                                updates.push((rowid, sha, z, orig_len, z_len));
+                            } else {
+                                bytes_before += orig_len;
+                                bytes_after += orig_len;
+                                skipped_rows += 1;
+                            }
+                        }
+                        rusqlite::types::ValueRef::Blob(b) => {
+                            let len = b.len() as u64;
+                            bytes_before += len;
+                            bytes_after += len;
+                            skipped_rows += 1;
+                        }
+                        _ => {
                             skipped_rows += 1;
                         }
                     }
-                    rusqlite::types::ValueRef::Blob(b) => {
-                        bytes_before += b.len() as u64;
-                        bytes_after += b.len() as u64;
-                        skipped_rows += 1;
-                    }
-                    _ => {
-                        skipped_rows += 1;
-                    }
                 }
-            }
-            out
-        };
+                (updates, max_rid, seen)
+            };
 
-        for chunk in candidates.chunks(1000) {
-            let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
-            let tx = conn.transaction()?;
-            {
-                let mut upd =
-                    tx.prepare_cached("UPDATE raw_index SET content = ?1 WHERE rowid = ?2")?;
-                for (rowid, blob) in chunk {
-                    upd.execute(params![blob, rowid])?;
-                }
+            if page_count == 0 {
+                break;
             }
-            tx.commit()?;
+            last_rowid = next_rowid;
+
+            if !page_updates.is_empty() {
+                let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+                let tx = conn.transaction()?;
+                {
+                    let mut upd = tx.prepare_cached(
+                        "UPDATE raw_index SET content = ?1 WHERE rowid = ?2 AND content_sha256 = ?3 AND typeof(content) = 'text'",
+                    )?;
+                    for (rowid, sha, blob, orig_len, z_len) in page_updates {
+                        let changed = upd.execute(params![blob, rowid, sha])?;
+                        if changed == 1 {
+                            bytes_before += orig_len;
+                            bytes_after += z_len;
+                            compressed_rows += 1;
+                        } else {
+                            // Row mutated concurrently between scan and write — preserve the newer turn!
+                            skipped_rows += 1;
+                        }
+                    }
+                }
+                tx.commit()?;
+            }
         }
 
-        if optimize_fts {
+        let mut vacuumed = false;
+        let mut fts_resynced = false;
+        if vacuum {
+            let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+            conn.execute_batch("VACUUM;")?;
+            vacuumed = true;
+            // CRITICAL: `raw_index` has `id TEXT PRIMARY KEY` (implicit SQLite rowid).
+            // Rebuild `raw_index_fts` immediately after `VACUUM` so any rowid renumbering
+            // across prior DELETE gaps can never desync `raw_index.rowid = raw_index_fts.rowid`!
+            let tx = conn.transaction()?;
+            Self::repopulate_raw_index_fts_conn(&tx, true)?;
+            tx.commit()?;
+            fts_resynced = true;
+            drop(conn);
+            for &sc in VALID_SCOPES {
+                self.invalidate_vec_cache(sc);
+            }
+        } else if optimize_fts {
             let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
             let _ = conn.execute(
                 "INSERT INTO raw_index_fts(raw_index_fts) VALUES('optimize')",
                 [],
             );
-        }
-
-        let mut vacuumed = false;
-        if vacuum {
-            let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
-            conn.execute_batch("VACUUM;")?;
-            vacuumed = true;
         }
 
         Ok(json!({
@@ -1791,7 +1930,8 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             "bytes_before": bytes_before,
             "bytes_after": bytes_after,
             "bytes_saved": bytes_before.saturating_sub(bytes_after),
-            "fts_optimized": optimize_fts,
+            "fts_optimized": optimize_fts || fts_resynced,
+            "fts_resynced_after_vacuum": fts_resynced,
             "vacuumed": vacuumed,
         }))
     }
@@ -3514,7 +3654,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     &ep.id,
                     &model,
                     &vecs,
-                    &self.config.embedding_storage_quant,
+                    &self.config,
                 )?;
             }
             crate::integrity::seal_episode_by_id(
@@ -3887,7 +4027,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     &ch.id,
                     &model,
                     &vecs,
-                    &self.config.embedding_storage_quant,
+                    &self.config,
                 )?;
             }
             if ch.author_agent != GROUP_SCOPE {
@@ -4219,14 +4359,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 params![fact.id, fact.subject, fact.predicate, fact.object, fact.notes],
             )?;
             if let Some((ref model, ref vecs)) = embed_vec {
-                Self::replace_embeddings_conn(
-                    &tx,
-                    "facts",
-                    &fact.id,
-                    model,
-                    vecs,
-                    &self.config.embedding_storage_quant,
-                )?;
+                Self::replace_embeddings_conn(&tx, "facts", &fact.id, model, vecs, &self.config)?;
             }
 
             // Advisory 1: Sibling-predicate echo when inserting a brand-new active predicate on an
@@ -4587,21 +4720,23 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
     // Raw Index & Embeddings
     // ------------------------------------------------------------------
     /// Replace every stored chunk vector of one item with `vecs` (chunks `0..n`) under `model`,
-    /// encoded using the configured on-disk `storage_quant` format (`i8`/`f16`/`f32`, Issue #35).
+    /// encoded using the configured on-disk `storage_quant` format (`i8`/`f16`/`f32`, Issue #35),
+    /// and auto-stamp `kv_meta.embedder_vector_fingerprint` on fresh installs if no conflicting
+    /// vectors exist (Issue #34).
     fn replace_embeddings_conn(
         conn: &Connection,
         item_type: &str,
         item_id: &str,
         model: &str,
         vecs: &[Vec<f32>],
-        storage_quant: &str,
+        cfg: &ChronicleConfig,
     ) -> Result<()> {
         conn.execute(
             "DELETE FROM embeddings WHERE item_type = ?1 AND item_id = ?2",
             params![item_type, item_id],
         )?;
         let now = now_utc_iso();
-        let fmt = resolve_storage_vector_format(storage_quant, item_type);
+        let fmt = resolve_storage_vector_format(&cfg.embedding_storage_quant, item_type);
         let mut stmt = conn.prepare_cached(
             "INSERT INTO embeddings(item_type, item_id, chunk_ix, model, dims, vector, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )?;
@@ -4615,6 +4750,14 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 encode_vector_with_format(vec, fmt),
                 now
             ])?;
+        }
+        if !vecs.is_empty()
+            && !cfg.embedding_backend.eq_ignore_ascii_case("none")
+            && !cfg.embedding_backend.eq_ignore_ascii_case("disabled")
+            && Self::kv_meta_get_conn(conn, "embedder_vector_fingerprint")?.is_none()
+            && Self::stored_embeddings_match_config_conn(conn, cfg).is_empty()
+        {
+            Self::stamp_embedder_vector_fingerprint_conn(conn, cfg)?;
         }
         Ok(())
     }
@@ -4831,6 +4974,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
 
     pub fn index_raw_turns(&self, turns: &[RawTurn], embed: bool) -> Result<Value> {
         let changed: usize;
+        let updated_existing_turn: bool;
         {
             let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
             // Refuse unkeyed raw_index writes onto an HMAC-protected store!
@@ -4938,6 +5082,9 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 }
             }
             changed = changed_turns.len();
+            updated_existing_turn = changed_turns
+                .iter()
+                .any(|(_, _, _, old_sha)| old_sha.is_some());
             if changed > 0 {
                 let bulk_fts = changed > 256;
                 let mut raw_count_delta = 0i64;
@@ -5057,7 +5204,11 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             }
         }
         if changed > 0 {
-            self.mark_vec_cache_dirty("raw_index");
+            if updated_existing_turn {
+                self.invalidate_vec_cache("raw_index");
+            } else {
+                self.mark_vec_cache_dirty("raw_index");
+            }
         }
         let embedded = if embed {
             self.embed_missing(&["raw_index"], 64)?
@@ -5385,14 +5536,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
                 let tx = conn.transaction()?;
                 for (id, vecs) in &ready {
-                    Self::replace_embeddings_conn(
-                        &tx,
-                        itype,
-                        id,
-                        &model_name,
-                        vecs,
-                        &self.config.embedding_storage_quant,
-                    )?;
+                    Self::replace_embeddings_conn(&tx, itype, id, &model_name, vecs, &self.config)?;
                     report.chunks += vecs.len();
                 }
                 tx.commit()?;
@@ -5414,7 +5558,8 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 self.invalidate_vec_cache(sc);
             }
         }
-        // Stamp the active 8-field embedder vector fingerprint once embeddings are initialized or cleanly rechunked (Issue #34).
+        // Stamp the active 8-field embedder vector fingerprint once embeddings are cleanly rechunked
+        // or initialized without any mismatched legacy vectors (Issue #34).
         if report.failed == 0 && max_items_per_scope.is_none() {
             let all_scopes_covered = VALID_SCOPES.iter().all(|s| item_types.contains(s));
             if let Ok(conn) = self.conn.lock() {
@@ -5422,9 +5567,11 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     .ok()
                     .flatten()
                     .is_none();
+                let clean_match =
+                    Self::stored_embeddings_match_config_conn(&conn, &self.config).is_empty();
                 if (full_drift_rebuild && all_scopes_covered)
-                    || (missing_fp && report.embedded > 0)
                     || (rechunk && all_scopes_covered)
+                    || (missing_fp && report.embedded > 0 && clean_match)
                 {
                     let _ = Self::stamp_embedder_vector_fingerprint_conn(&conn, &self.config);
                 }
@@ -5552,59 +5699,107 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             let mut scope_before = 0u64;
             let mut scope_after = 0u64;
 
-            let rows: Vec<(String, i64, i64, Vec<u8>)> = {
-                let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
-                let mut stmt = conn.prepare(
-                    "SELECT item_id, chunk_ix, dims, vector FROM embeddings WHERE item_type = ?1 ORDER BY item_id, chunk_ix",
-                )?;
-                let mapped = stmt.query_map(params![scope], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, i64>(2)?,
-                        r.get::<_, Vec<u8>>(3)?,
-                    ))
-                })?;
-                mapped.collect::<std::result::Result<Vec<_>, _>>()?
-            };
-
-            let mut updates: Vec<(String, i64, Vec<u8>)> = Vec::new();
+            let mut last_rowid = 0i64;
             let mut f32_buf: Vec<f32> = Vec::new();
-            for (item_id, chunk_ix, dims_i64, blob) in rows {
-                let dims = dims_i64.max(0) as usize;
-                let cur_len = blob.len() as u64;
-                scope_before += cur_len;
-                let cur_fmt = detect_vector_format(&blob, dims);
-                if cur_fmt == Some(target_fmt) || dims < 8 {
-                    scope_skipped += 1;
-                    scope_after += cur_len;
-                    continue;
-                }
-                f32_buf.clear();
-                if !decode_vector_into(&blob, dims, &mut f32_buf) || f32_buf.len() != dims {
-                    scope_skipped += 1;
-                    scope_after += cur_len;
-                    continue;
-                }
-                let encoded = encode_vector_with_format(&f32_buf, target_fmt);
-                scope_after += encoded.len() as u64;
-                scope_repacked += 1;
-                updates.push((item_id, chunk_ix, encoded));
-            }
-
-            // Apply in bounded 1,000-row transactions so WAL growth stays modest.
-            for chunk in updates.chunks(1000) {
-                let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
-                let tx = conn.transaction()?;
-                {
-                    let mut stmt = tx.prepare_cached(
-                        "UPDATE embeddings SET vector = ?1 WHERE item_type = ?2 AND item_id = ?3 AND chunk_ix = ?4",
+            loop {
+                let (updates, next_rowid, page_count): (
+                    Vec<(String, i64, String, i64, String, Vec<u8>, Vec<u8>, u64, u64)>,
+                    i64,
+                    usize,
+                ) = {
+                    let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT rowid, item_id, chunk_ix, model, dims, updated_at, vector
+                         FROM embeddings
+                         WHERE item_type = ?1 AND rowid > ?2
+                         ORDER BY rowid ASC
+                         LIMIT 1000",
                     )?;
-                    for (item_id, chunk_ix, vec_blob) in chunk {
-                        stmt.execute(params![vec_blob, scope, item_id, chunk_ix])?;
+                    let mut page_updates = Vec::new();
+                    let mut rows = stmt.query(params![scope, last_rowid])?;
+                    let mut max_rid = last_rowid;
+                    let mut seen = 0usize;
+                    while let Some(r) = rows.next()? {
+                        seen += 1;
+                        let rowid: i64 = r.get(0)?;
+                        max_rid = rowid;
+                        let item_id: String = r.get(1)?;
+                        let chunk_ix: i64 = r.get(2)?;
+                        let model: String = r.get(3)?;
+                        let dims_i64: i64 = r.get(4)?;
+                        let updated_at: String = r.get(5)?;
+                        let blob: Vec<u8> = r.get(6)?;
+                        let dims = dims_i64.max(0) as usize;
+                        let cur_len = blob.len() as u64;
+                        let cur_fmt = detect_vector_format(&blob, dims);
+                        if cur_fmt == Some(target_fmt) || dims < 8 {
+                            scope_before += cur_len;
+                            scope_after += cur_len;
+                            scope_skipped += 1;
+                            continue;
+                        }
+                        f32_buf.clear();
+                        if !decode_vector_into(&blob, dims, &mut f32_buf)
+                            || f32_buf.len() != dims
+                            || f32_buf.iter().any(|v| !v.is_finite())
+                        {
+                            scope_before += cur_len;
+                            scope_after += cur_len;
+                            scope_skipped += 1;
+                            continue;
+                        }
+                        let encoded = encode_vector_with_format(&f32_buf, target_fmt);
+                        let new_len = encoded.len() as u64;
+                        page_updates.push((
+                            item_id, chunk_ix, model, dims_i64, updated_at, blob, encoded, cur_len,
+                            new_len,
+                        ));
                     }
+                    (page_updates, max_rid, seen)
+                };
+
+                if page_count == 0 {
+                    break;
                 }
-                tx.commit()?;
+                last_rowid = next_rowid;
+
+                if !updates.is_empty() {
+                    let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+                    let tx = conn.transaction()?;
+                    {
+                        let mut stmt = tx.prepare_cached(
+                            "UPDATE embeddings SET vector = ?1
+                             WHERE item_type = ?2 AND item_id = ?3 AND chunk_ix = ?4
+                               AND model = ?5 AND dims = ?6 AND updated_at = ?7 AND vector = ?8",
+                        )?;
+                        for (
+                            item_id,
+                            chunk_ix,
+                            model,
+                            dims_i64,
+                            updated_at,
+                            old_blob,
+                            new_blob,
+                            cur_len,
+                            new_len,
+                        ) in updates
+                        {
+                            let changed = stmt.execute(params![
+                                new_blob, scope, item_id, chunk_ix, model, dims_i64, updated_at,
+                                old_blob
+                            ])?;
+                            if changed == 1 {
+                                scope_before += cur_len;
+                                scope_after += new_len;
+                                scope_repacked += 1;
+                            } else {
+                                // Concurrently re-embedded — preserve the newer vector!
+                                scope_skipped += 1;
+                            }
+                        }
+                    }
+                    tx.commit()?;
+                }
             }
 
             if scope_repacked > 0 {
@@ -5629,9 +5824,18 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
 
         let mut vacuumed = false;
         if vacuum && total_repacked > 0 {
-            let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+            let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
             conn.execute_batch("VACUUM;")?;
             vacuumed = true;
+            // Rebuild contentless `raw_index_fts` after VACUUM so implicit `raw_index.rowid`
+            // renumbering across deleted-row gaps can never desync FTS5 joins!
+            let tx = conn.transaction()?;
+            Self::repopulate_raw_index_fts_conn(&tx, true)?;
+            tx.commit()?;
+            drop(conn);
+            for &sc in VALID_SCOPES {
+                self.invalidate_vec_cache(sc);
+            }
         }
 
         Ok(json!({
@@ -6037,8 +6241,12 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             }));
         }
 
-        let daemon_stale = crate::daemon::is_daemon_embedder_config_stale(&self.config);
-        let vec_drift = Self::embedder_vector_drift_conn(conn, &self.config);
+        // Compare against on-disk `config.toml` (ignoring frozen daemon-startup `self.config`
+        // and process env overrides) so live daemon `kiroku_boot` calls notice `[embedder]` edits
+        // immediately (Issue #34).
+        let live_disk_cfg = self.config.embedder_from_disk_file_or_self();
+        let daemon_stale = crate::daemon::is_daemon_embedder_config_stale(&live_disk_cfg);
+        let vec_drift = Self::embedder_vector_drift_conn(conn, &live_disk_cfg);
         if daemon_stale {
             nudges.push(json!({
                 "kind": "embedder_daemon_stale",
@@ -7285,10 +7493,10 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         if !fast_hit {
             let sig = {
                 let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
-                let (cnt, mx): (i64, String) = conn.query_row(
-                    "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM embeddings WHERE item_type = ?1 AND model = ?2",
+                let (cnt, mx, max_rid): (i64, String, i64) = conn.query_row(
+                    "SELECT COUNT(*), COALESCE(MAX(updated_at), ''), COALESCE(MAX(rowid), 0) FROM embeddings WHERE item_type = ?1 AND model = ?2",
                     params![scope, model_name],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )?;
                 let state_extra: i64 = match scope {
                     "episodes" => conn.query_row("SELECT COUNT(*) FROM episodes WHERE archived = 1", [], |r| r.get(0))?,
@@ -7300,6 +7508,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     model: model_name.to_string(),
                     count: cnt,
                     max_updated: mx,
+                    max_rowid: max_rid,
                     state_extra,
                 }
             };
@@ -7320,8 +7529,8 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     needs_reload = false;
                 } else if slab.sig.state_extra == sig.state_extra
                     && sig.count > slab.sig.count
-                    && !slab.sig.max_updated.is_empty()
-                    && sig.max_updated > slab.sig.max_updated
+                    && slab.sig.max_rowid > 0
+                    && sig.max_rowid > slab.sig.max_rowid
                 {
                     let expected_delta = (sig.count - slab.sig.count) as usize;
                     let delta_opt = {
@@ -7331,23 +7540,33 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                             scope,
                             model_name,
                             dims,
-                            &slab.sig.max_updated,
+                            slab.sig.max_rowid,
                             &slab.item_ids,
                             expected_delta,
                         )?
                     };
                     if let Some(delta_rows) = delta_opt {
+                        let mut all_ok = true;
+                        let start_ids = slab.ids.len();
                         for (id, blob, meta) in delta_rows {
-                            let ok = slab.vectors.decode_push(&blob, dims);
-                            debug_assert!(ok, "pre-validated vector blob failed decode");
+                            if !slab.vectors.decode_push(&blob, dims) {
+                                all_ok = false;
+                                break;
+                            }
                             slab.item_ids.insert(id.clone());
                             slab.ids.push(id);
                             slab.meta.push(meta);
                         }
-                        slab.sig = sig.clone();
-                        slab.db_stamp = db_stamp;
-                        slab.incremental_appends += 1;
-                        needs_reload = false;
+                        if all_ok {
+                            slab.sig = sig.clone();
+                            slab.db_stamp = db_stamp;
+                            slab.incremental_appends += 1;
+                            needs_reload = false;
+                        } else {
+                            // Never leave ids/meta/vectors out of sync — force clean full reload!
+                            slab.ids.truncate(start_ids);
+                            slab.meta.truncate(start_ids);
+                        }
                     }
                 }
             }
@@ -7606,16 +7825,17 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         })
     }
 
-    /// Fetch strictly additive delta rows (`updated_at > after_updated_at`) for an existing
-    /// cached scope slab. Returns `Ok(None)` if any row overlaps an already-cached `item_id`,
-    /// fails validation, or does not match `expected_delta` — guaranteeing exactness by falling
-    /// back to a clean full reload whenever a replacement/deletion/same-second write occurred.
+    /// Fetch strictly additive delta rows (`em.rowid > after_rowid`) for an existing
+    /// cached scope slab. Keying on monotonic SQLite `rowid` makes incremental append 100% immune
+    /// to 1-second UTC clock collisions and same-second delete+insert races: any overlapping
+    /// `item_id`, non-finite/invalid vector, or row count mismatch returns `Ok(None)` and falls
+    /// back to a clean full reload.
     fn try_fetch_scope_slab_delta(
         conn: &Connection,
         scope: &str,
         model_name: &str,
         dims: usize,
-        after_updated_at: &str,
+        after_rowid: i64,
         existing_ids: &HashSet<String>,
         expected_delta: usize,
     ) -> Result<Option<Vec<(String, Vec<u8>, ScopeMeta)>>> {
@@ -7623,9 +7843,9 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         match scope {
             "episodes" => {
                 let mut stmt = conn.prepare(
-                    "SELECT em.item_id, em.dims, em.vector, e.author_agent, e.visibility, e.category, e.local_date, e.archived FROM embeddings em JOIN episodes e ON e.id = em.item_id WHERE em.item_type = 'episodes' AND em.model = ?1 AND em.updated_at > ?2 ORDER BY em.item_id, em.chunk_ix",
+                    "SELECT em.item_id, em.dims, em.vector, e.author_agent, e.visibility, e.category, e.local_date, e.archived FROM embeddings em JOIN episodes e ON e.id = em.item_id WHERE em.item_type = 'episodes' AND em.model = ?1 AND em.rowid > ?2 ORDER BY em.item_id, em.chunk_ix",
                 )?;
-                let mut rows = stmt.query(params![model_name, after_updated_at])?;
+                let mut rows = stmt.query(params![model_name, after_rowid])?;
                 while let Some(r) = rows.next()? {
                     let d: i64 = r.get(1)?;
                     if d as usize != dims {
@@ -7660,9 +7880,9 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             }
             "chapters" => {
                 let mut stmt = conn.prepare(
-                    "SELECT em.item_id, em.dims, em.vector, c.author_agent, c.start_date, c.end_date, c.archived FROM embeddings em JOIN chapters c ON c.id = em.item_id WHERE em.item_type = 'chapters' AND em.model = ?1 AND em.updated_at > ?2 ORDER BY em.item_id, em.chunk_ix",
+                    "SELECT em.item_id, em.dims, em.vector, c.author_agent, c.start_date, c.end_date, c.archived FROM embeddings em JOIN chapters c ON c.id = em.item_id WHERE em.item_type = 'chapters' AND em.model = ?1 AND em.rowid > ?2 ORDER BY em.item_id, em.chunk_ix",
                 )?;
-                let mut rows = stmt.query(params![model_name, after_updated_at])?;
+                let mut rows = stmt.query(params![model_name, after_rowid])?;
                 while let Some(r) = rows.next()? {
                     let d: i64 = r.get(1)?;
                     if d as usize != dims {
@@ -7692,9 +7912,9 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             }
             "facts" => {
                 let mut stmt = conn.prepare(
-                    "SELECT em.item_id, em.dims, em.vector, f.scope, f.author_agent, f.valid_from, f.valid_to, f.superseded_by FROM embeddings em JOIN facts f ON f.id = em.item_id WHERE em.item_type = 'facts' AND em.model = ?1 AND em.updated_at > ?2 ORDER BY em.item_id, em.chunk_ix",
+                    "SELECT em.item_id, em.dims, em.vector, f.scope, f.author_agent, f.valid_from, f.valid_to, f.superseded_by FROM embeddings em JOIN facts f ON f.id = em.item_id WHERE em.item_type = 'facts' AND em.model = ?1 AND em.rowid > ?2 ORDER BY em.item_id, em.chunk_ix",
                 )?;
-                let mut rows = stmt.query(params![model_name, after_updated_at])?;
+                let mut rows = stmt.query(params![model_name, after_rowid])?;
                 while let Some(r) = rows.next()? {
                     let d: i64 = r.get(1)?;
                     if d as usize != dims {
@@ -7727,9 +7947,9 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             }
             "raw_index" => {
                 let mut stmt = conn.prepare(
-                    "SELECT em.item_id, em.dims, em.vector, r.author_agent, r.local_date, r.char_count, r.thread_kind FROM embeddings em JOIN raw_index r ON r.id = em.item_id WHERE em.item_type = 'raw_index' AND em.model = ?1 AND em.updated_at > ?2 ORDER BY em.item_id, em.chunk_ix",
+                    "SELECT em.item_id, em.dims, em.vector, r.author_agent, r.local_date, r.char_count, r.thread_kind FROM embeddings em JOIN raw_index r ON r.id = em.item_id WHERE em.item_type = 'raw_index' AND em.model = ?1 AND em.rowid > ?2 ORDER BY em.item_id, em.chunk_ix",
                 )?;
-                let mut rows = stmt.query(params![model_name, after_updated_at])?;
+                let mut rows = stmt.query(params![model_name, after_rowid])?;
                 while let Some(r) = rows.next()? {
                     let d: i64 = r.get(1)?;
                     if d as usize != dims {
@@ -9343,7 +9563,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                         &ep.id,
                         &model,
                         &vecs,
-                        &self.config.embedding_storage_quant,
+                        &self.config,
                     )?;
                     tx.commit()?;
                 } else {
@@ -9508,7 +9728,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     &ch.id,
                     &model,
                     &vecs,
-                    &self.config.embedding_storage_quant,
+                    &self.config,
                 )?;
                 tx.commit()?;
             } else {
@@ -9519,7 +9739,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 )?;
             }
         }
-        self.mark_vec_cache_dirty("chapters");
+        self.invalidate_vec_cache("chapters");
         self.write_chapter_markdown(&ch)?;
         Ok(json!({
             "amended": true,
