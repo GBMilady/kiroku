@@ -3561,8 +3561,9 @@ button:disabled { cursor: not-allowed; }
   font-family: var(--mono); font-size: 10.5px; font-weight: 800; letter-spacing: 0.08em;
   padding: 5px 10px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
 }
-.setup-step:hover { color: var(--white); border-color: var(--cyan); }
+.setup-step:hover:not(:disabled) { color: var(--white); border-color: var(--cyan); }
 .setup-step.active { color: var(--white); border-color: var(--cyan); background: var(--cyan-soft); }
+.setup-step:disabled { opacity: 0.38; cursor: not-allowed; }
 .setup-body {
   flex: 1; min-height: 0; overflow-y: auto; padding: 16px;
   display: flex; flex-direction: column; gap: 14px;
@@ -3572,9 +3573,11 @@ button:disabled { cursor: not-allowed; }
   padding: 11px 16px; border-top: 1px solid var(--border-bright); background: var(--bg); flex-shrink: 0;
 }
 .setup-busy {
-  display: flex; align-items: center; gap: 10px; padding: 9px 12px;
+  display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 9px 12px;
   border: 1px solid var(--cyan); background: var(--cyan-soft);
 }
+.setup-busy .embed-dl-progress { margin-left: auto; }
+.setup-lineage-inline { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .setup-choose-intro { display: flex; flex-direction: column; gap: 4px; }
 .setup-choice-grid {
   display: grid; grid-template-columns: 1fr 1fr; gap: 14px;
@@ -4738,6 +4741,11 @@ mark.hl { background: rgb(var(--cyan-rgb) / 0.2); color: var(--white); font-weig
 /* Pause ambient GPU keyframe layers when window is unfocused/hidden so idle GPU burn stays zero */
 body.window-inactive .chain-health-track.busy::after,
 body.window-inactive .chain-pill.busy .cp-dot,
+body.window-inactive .chain-status-strip.busy .chain-dot,
+body.window-inactive .seal-state-dot.busy,
+body.window-inactive .cursor-bar,
+body.window-inactive .edge-pulse,
+body.window-inactive .handoff-dot.wait,
 body.window-inactive .pulse-dot,
 body.window-inactive .idx-dot,
 body.window-inactive .search-idx-fill::after,
