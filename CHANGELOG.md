@@ -30,11 +30,16 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - **Sleep Sandbox Isolation, Shared Workspace Coordination & Soft Dream Deadlines (`setup.rs`, `config.rs`, `mcp.rs`):**
   - Added configurable `[sleep] sandbox_dir` (default `<data_dir>/.sleep_sandbox`) with isolated `0700` per-lineage subdirectories `<sandbox_dir>/<agent_id>/` and opt-in `[sleep] shared_workspace = true` backed by advisory `flock` exclusivity + explicit shared-workspace coordination instructions.
   - Added per-pass (`pass1_timeout_mode`, `pass2_timeout_mode`, default `"soft"`) and per-agent soft/hard deadline controls with live MCP wrap-up clock cues (`KIROKU_SLEEP_*`), configurable `soft_grace_secs` / `stall_timeout_secs`, and sleep cycle status telemetry.
-- **Plaintext Markdown Mirror Privacy/ACL Controls & Orchestrator Discovery (`config.rs`, `storage.rs`, `extractor.rs`, `setup.rs`, `daemon.rs`):**
-  - Added `[markdown]` privacy/ACL controls (`include_private`, `include_discreet`, `exclude_agents`, `0700`/`0600` permissions) and updated `SECURITY.md` / `EPISTEMIC_INTEGRITY.md` threat model docs.
+- **Plaintext Markdown Mirror Privacy/ACL Controls, Backup Hardening & CI Guardrails (`config.rs`, `storage.rs`, `backup.rs`, `extractor.rs`, `setup.rs`, `daemon.rs`, `.github/workflows/`):**
+  - Added `[markdown]` privacy/ACL controls (`enabled`, `include_private`, `include_discreet`, `exclude_agents`, `0700`/`0600` permissions), `[backup] include_markdown` (auto-pruning `markdown/` from offsite vaults when disabled), `[backup] restrict_permissions` (recursive `0700`/`0600` lockdown across snapshots, replays, vault trees & manifests), and updated `SECURITY.md` / `EPISTEMIC_INTEGRITY.md` threat model docs.
   - Added daemon automatic background embed catch-up on watcher ticks, decoupled `T3 Code` & `Herdr` as first-class orchestrators, stripped thinking-effort suffixes during model discovery, and added per-conversation harness provenance (`harnesses`) to `backfill-prepare --discover`.
+  - Added cross-platform `Desktop CI` (`ubuntu-24.04`, `macos-15`, `windows-latest`: JS check, zero native `<select>`, `fmt`, `clippy -D warnings`, `test`) and a `ci.yml` headless GUI-free guard ensuring `rust/` never pulls in `tauri`/`wry`/`tao`/`webkit2gtk`/`gtk`.
 
 ### Security
+- **Daemon, Vault & IPC Boundary Hardening (`daemon.rs`, `http_mcp.rs`, `backup.rs`):**
+  - Added `4 MiB` bounded NDJSON frame cap (`read_bounded_ndjson_once`), `64`-client accept cap, and per-client `catch_unwind` isolation on the Unix daemon socket.
+  - Gated `chronicle/*` and `daemon/status` over HTTP strictly to loopback peers so remote bearer-token holders cannot bypass lineage isolation.
+  - Refused offsite Git vault pushes over cleartext non-loopback `http://` remotes (`is_cleartext_non_loopback_http_url`) and enforced recursive `0700`/`0600` permission hardening (`restrict_tree_permissions`, skipping symlinks & `.git`) when `[backup] restrict_permissions = true`.
 - **Desktop & Config Writer Hardening (Savant / Grok / Carbon Triple Audit):**
   - Rewrote `strip_jsonc_comments_and_trailing_commas` to iterate UTF-8 scalar values (`char_indices()`) instead of raw bytes (preventing Latin-1 mojibake on UTF-8 strings) and added comment-preserving in-place `KIROKU_AGENT_ID`/`KIROKU_BRIEF_BUDGET` splicing for `opencode.jsonc` (refusing destructive comment stripping).
   - Enforced `0600` + `O_EXCL|O_NOFOLLOW` `write_private_atomic`, safe backups (`write_safe_backup`), and symlink rejection across `codex`, `grok`, `opencode`, and `$HOME`-confined `apply_custom_mcp_json`.
