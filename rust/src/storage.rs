@@ -408,6 +408,61 @@ pub fn parse_timestamp_utc(ts: &str) -> Result<DateTime<Utc>> {
     Ok(dt.with_timezone(&Utc))
 }
 
+/// Maximum allowed forward clock skew (+5 minutes) on caller-supplied historical timestamps
+/// (`occurred_at`, `valid_from`, `retire_fact` `valid_to`) to tolerate minor NTP/VM drift while
+/// rejecting hallucinated future timestamps that would pin records to the top of timelines.
+pub const MAX_FUTURE_CLOCK_SKEW_SECS: i64 = 300;
+
+/// Normalize an optional caller-supplied timestamp that represents an event or fact start that has
+/// already occurred (not in the future). Omitted/blank values stamp `now` verbatim. Date-only
+/// `YYYY-MM-DD` values for today (local or UTC) clamp to `now` when `T12:00:00Z` would exceed
+/// `now`, while dates strictly after `max(today_local, today_utc)` and explicit timestamps beyond
+/// `now + MAX_FUTURE_CLOCK_SKEW_SECS` are rejected with actionable guidance.
+pub fn resolve_non_future_timestamp(
+    ts: Option<&str>,
+    field_name: &str,
+    tz_name: &str,
+    now: DateTime<Utc>,
+) -> Result<String> {
+    let now_iso = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let Some(raw) = ts.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(now_iso);
+    };
+    let tz: Tz = tz_name.parse().unwrap_or(chrono_tz::UTC);
+    let today_utc = now.date_naive();
+    let today_local = now.with_timezone(&tz).date_naive();
+    let max_allowed_date = today_utc.max(today_local);
+
+    if raw.len() == 10 && raw.as_bytes()[4] == b'-' && raw.as_bytes()[7] == b'-' {
+        let d = NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+            .with_context(|| format!("invalid date for {field_name}: {raw:?}"))?;
+        if d > max_allowed_date {
+            return Err(anyhow!(
+                "{field_name} ({raw}) is in the future (today is {today_local} local / {today_utc} UTC). For current events, omit {field_name} so Kiroku stamps the exact server UTC clock; only pass {field_name} for historical backfills, initial seeding, or past events."
+            ));
+        }
+        let noon = DateTime::<Utc>::from_naive_utc_and_offset(
+            d.and_hms_opt(12, 0, 0)
+                .ok_or_else(|| anyhow!("invalid date for {field_name}: {raw:?}"))?,
+            Utc,
+        );
+        if noon > now {
+            return Ok(now_iso);
+        }
+        return Ok(format!("{raw}T12:00:00Z"));
+    }
+
+    let parsed = parse_timestamp_utc(raw)?;
+    let max_allowed = now + chrono::Duration::seconds(MAX_FUTURE_CLOCK_SKEW_SECS);
+    if parsed > max_allowed {
+        let parsed_iso = parsed.format("%Y-%m-%dT%H:%M:%SZ");
+        return Err(anyhow!(
+            "{field_name} ({parsed_iso}) is in the future relative to server UTC ({now_iso}; max clock-skew tolerance +5m). For current events, omit {field_name} so Kiroku stamps the exact server UTC clock automatically; only pass explicit {field_name} for historical backfills, initial seeding, or past events using the source timestamp."
+        ));
+    }
+    Ok(parsed.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+}
+
 pub fn normalize_iso(ts: Option<&str>) -> Result<String> {
     match ts {
         None => Ok(now_utc_iso()),
@@ -3313,9 +3368,15 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 EPISODE_CATEGORIES.join(", ")
             ));
         }
-        let utc_iso = normalize_iso(opts.occurred_at)?;
+        let now_dt = Utc::now();
+        let utc_iso = resolve_non_future_timestamp(
+            opts.occurred_at,
+            "occurred_at",
+            &self.config.timezone_name,
+            now_dt,
+        )?;
         let local_date = to_local_date(&utc_iso, &self.config.timezone_name);
-        let now = now_utc_iso();
+        let now = now_dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let short_hex = &Uuid::new_v4().simple().to_string()[..6];
         let ep_id = opts.episode_id.map(str::to_string).unwrap_or_else(|| {
             // Never embed private episode title words inside episode IDs — even if later scrubbed
@@ -3827,6 +3888,16 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 "start_date ({sd_clean}) cannot be after end_date ({ed_clean})"
             ));
         }
+        let now_dt = Utc::now();
+        let tz: Tz = self.config.timezone_name.parse().unwrap_or(chrono_tz::UTC);
+        let today_utc = now_dt.date_naive();
+        let today_local = now_dt.with_timezone(&tz).date_naive();
+        let max_allowed_date = today_utc.max(today_local);
+        if ed_parsed > max_allowed_date {
+            return Err(anyhow!(
+                "end_date ({ed_clean}) cannot be in the future (today is {today_local} local / {today_utc} UTC); chapters summarize past/current episodes"
+            ));
+        }
         let ep_ids: Vec<String> = episode_ids
             .iter()
             .map(|e| e.trim().to_string())
@@ -4160,7 +4231,13 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 "Cannot write a fact into another lineage's scope (scope='{resolved_scope}', author='{author}'); use scope='group' for shared facts or pass author_agent='{resolved_scope}'"
             ));
         }
-        let vf = normalize_iso(valid_from)?;
+        let now_dt = Utc::now();
+        let vf = resolve_non_future_timestamp(
+            valid_from,
+            "valid_from",
+            &self.config.timezone_name,
+            now_dt,
+        )?;
         let vt = match valid_to {
             Some(s) if !s.trim().is_empty() => {
                 let norm = normalize_iso(Some(s))?;
@@ -4173,7 +4250,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             }
             _ => None,
         };
-        let now = now_utc_iso();
+        let now = now_dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let short_hex = &Uuid::new_v4().simple().to_string()[..6];
         let fact_id = format!(
             "fact-{}-{}-{short_hex}",
@@ -4574,10 +4651,9 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 "Cannot retire a fact in another lineage's scope (scope='{resolved_scope}', caller='{caller}'); use scope='group' for shared facts or pass author_agent='{resolved_scope}'"
             ));
         }
-        let retire_ts = match valid_to {
-            Some(s) if !s.trim().is_empty() => normalize_iso(Some(s))?,
-            _ => now_utc_iso(),
-        };
+        let now_dt = Utc::now();
+        let retire_ts =
+            resolve_non_future_timestamp(valid_to, "valid_to", &self.config.timezone_name, now_dt)?;
         let note_clean = notes.trim();
 
         let (retired_ids, effective_valid_to, all_active_for_md) = {
@@ -10491,7 +10567,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
              ## Protocol\n\
              1. Call `kiroku_boot(agent_id=\"{ag}\")` first to ground yourself in your current `self_core`, `group_core`, and recent timeline.\n\
              2. Review the **{sess_cnt} settled unreviewed session(s)** below (all authored by `{ag}`). Drill into full turns with `kiroku_read(\"raw_index\", \"<turn_id>\", context_window=3)` whenever a detail matters.\n\
-             3. For genuinely meaningful milestones, decisions, breakthroughs, or self-discoveries, record concise atomic episodes with `kiroku_record(author_agent=\"{ag}\", category=..., pinned=..., caused_by=...)`. Skip trivial/routine chatter.\n\
+             3. For genuinely meaningful milestones, decisions, breakthroughs, or self-discoveries, record concise atomic episodes with `kiroku_record(author_agent=\"{ag}\", category=..., pinned=..., caused_by=...)`. When recording an event from an earlier session below, pass `occurred_at` using that session's exact UTC `ended_at` timestamp (never guess future times); for a brand-new right-now reflection, omit `occurred_at` so Kiroku stamps exact server UTC. Skip trivial/routine chatter.\n\
              4. If you have enough unconsolidated episodes ({ep_cnt} currently unlinked), optionally synthesize a `week` or `era` chapter via `kiroku_consolidate` from their underlying episode IDs (never summaries of summaries).{batch_hint}\n\
              5. **Slow-Wave Anchor Hygiene (strictly your own `{ag}` pins):** Review your pinned anchors and any consolidated `day`/`arc`/`era` chapters. When a chapter rolls up `>= 3` incremental pinned milestones on the same project, consider calling `kiroku_amend(item_type=\"episode\", item_id=..., agent_id=\"{ag}\", pinned=false, reason=...)` on intermediate stepping stones while keeping the apex/inflection point and all `self_model` / `relational` anchors pinned. Strictly your own choice—never touch other lineages' episodes, and never delete or archive valid history.\n\
              6. **Fact GC & Deduplication (bi-temporal ledger, strictly `group` + `{ag}` scope):** Review `## Active Facts by Subject` and any `## Stale Volatile Facts` below. Spot synonymous predicates on the same subject (e.g. `release_status` vs `latest_release`) or cross-subject duplicates, supersede stale version/status strings via `kiroku_fact_set`, and retire dead project paths or duplicate predicates via `kiroku_fact_set(..., retire=true)`—everything stays audited in the bi-temporal ledger, never erasing history. Prefer canonical predicates: `latest_release`, `workspace_path`, `architecture`, `status`, `github_repo`, `policy`, `preference`.\n\

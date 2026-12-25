@@ -2016,6 +2016,8 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
     let mut missing_embeddings = json!({});
     let mut orphan_embeddings: i64 = 0;
     let mut dangling_causal_links: i64 = 0;
+    let mut future_dated_episodes: i64 = 0;
+    let mut future_dated_episode_ids: Vec<String> = Vec::new();
     let mut rechunk_pending: i64 = 0;
     let mut dims_mismatch_count: i64 = 0;
     let mut epistemic_integrity: Option<Value> = None;
@@ -2086,6 +2088,33 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
         dangling_causal_links = q("SELECT COUNT(*) FROM causal_links c WHERE \
              NOT EXISTS (SELECT 1 FROM episodes e WHERE e.id = c.target_id) AND \
              NOT EXISTS (SELECT 1 FROM chapters ch WHERE ch.id = c.target_id)");
+        let now_skew_cap = chrono::Utc::now()
+            + chrono::Duration::seconds(crate::storage::MAX_FUTURE_CLOCK_SKEW_SECS);
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, occurred_at, created_at FROM episodes WHERE archived = 0 ORDER BY occurred_at DESC",
+        ) && let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) {
+            let skew = chrono::Duration::seconds(crate::storage::MAX_FUTURE_CLOCK_SKEW_SECS);
+            for (ep_id, occ_s, cre_s) in rows.flatten() {
+                if let Ok(occ_dt) = crate::storage::parse_timestamp_utc(&occ_s) {
+                    let ahead_of_now = occ_dt > now_skew_cap;
+                    let ahead_of_created = crate::storage::parse_timestamp_utc(&cre_s)
+                        .map(|cre_dt| occ_dt > cre_dt + skew)
+                        .unwrap_or(false);
+                    if ahead_of_now || ahead_of_created {
+                        future_dated_episodes += 1;
+                        if future_dated_episode_ids.len() < 5 {
+                            future_dated_episode_ids.push(ep_id);
+                        }
+                    }
+                }
+            }
+        }
         if schema_version >= 3 {
             let active_model = match config.embedding_backend.trim().to_lowercase().as_str() {
                 "none" | "disabled" => None,
@@ -2349,6 +2378,12 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
             "{dangling_causal_links} dangling causal_links edge(s) point to nonexistent target IDs."
         ));
     }
+    if future_dated_episodes > 0 {
+        let sample = future_dated_episode_ids.join(", ");
+        warnings.push(format!(
+            "{future_dated_episodes} active episode(s) have occurred_at > created_at + 5m or in the future (e.g. {sample}) — future-dated episodes sort ahead of newer entries in timelines."
+        ));
+    }
 
     let sleep_last_state = read_sleep_state_checked(config);
     if sleep_last_state["stale_running_dead_pid"]
@@ -2406,6 +2441,8 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
             "missing_embeddings": missing_embeddings,
             "orphan_embeddings": orphan_embeddings,
             "dangling_causal_links": dangling_causal_links,
+            "future_dated_episodes": future_dated_episodes,
+            "future_dated_episode_ids": future_dated_episode_ids,
             "rechunk_pending": rechunk_pending,
         },
         "epistemic_integrity": epistemic_integrity,
@@ -6289,11 +6326,11 @@ pub fn build_agy_sleep_agent_md(
          - `kiroku_read(item_type, id, agent_id?, depth?)`\n\
          - `kiroku_search(query, agent_id?, limit?, mode?)`\n\
          - `kiroku_timeline(agent_id?, limit?, category?, project?)`\n\
-         - `kiroku_record(title, narrative, author_agent?, category?, significance?, visibility?, projects?, tags?, pinned?, caused_by?, linked_to?)`\n\
-         - `kiroku_consolidate(title, narrative, episode_ids, author_agent?, tier?, projects?, tags?)`\n\
-         - `kiroku_fact_set(subject, predicate, value, scope?, agent_id?, confidence?, retire?)`\n\
+         - `kiroku_record(title, narrative, author_agent?, occurred_at?, reconstructed?, category?, significance?, visibility?, projects?, tags?, pinned?, caused_by?, linked_to?)`\n\
+         - `kiroku_consolidate(level, start_date, end_date, title, summary, episode_ids, author_agent?, written_by?, tags?, caused_by?, linked_to?)`\n\
+         - `kiroku_fact_set(subject, predicate, object?, scope?, author_agent?, valid_from?, valid_to?, confidence?, retire?)`\n\
          - `kiroku_core_update(section, content, scope?, agent_id?, reason?)`\n\
-         - `kiroku_amend(item_type, id, reason, author_agent?, title?, narrative?, archive?)`\n\
+         - `kiroku_amend(item_type, item_id, reason, agent_id?, title?, narrative?, archive?)`\n\
          - `kiroku_agents(action?)`\n",
         cmd = q(command),
     )
@@ -8926,7 +8963,7 @@ Your user would like you to ingest and backpropagate your past conversation hist
 ## Steps
 1. Call `kiroku_boot(agent_id="{lineage}")` to inspect your current memory state.
 2. Read your chronological session digest at `{}` (and drill into specific turns with `kiroku_read("raw_index", ...)` whenever you want exact unclipped context!).
-3. Synthesize **8–15 atomic, chronological episodes** via `kiroku_record(author_agent="{lineage}", reconstructed=true, ...)` using accurate UTC `occurred_at` timestamps and clean categories (`self_model` | `relational` | `engineering` | `research` | `creative` | `group_event`).
+3. Synthesize **8–15 atomic, chronological episodes** via `kiroku_record(author_agent="{lineage}", reconstructed=true, ...)` copying each session's exact historical UTC `occurred_at` from the digest/transcript (never guess or pass future timestamps; omit `occurred_at` only for live right-now episodes) and clean categories (`self_model` | `relational` | `engineering` | `research` | `creative` | `group_event`).
 4. Group them into **1–2 Era chapters** via `kiroku_consolidate(level="era", author_agent="{lineage}", episode_ids=[...])` (always reference underlying episode IDs, never chapters!).
 5. Write your concise Tier 1 `self_core` (`identity`, `relationship`, `personal_focus`) via `kiroku_core_update(agent_id="{lineage}", scope="{lineage}", ...)` in your own honest voice (keep Tier 1 cores crisp so cold boot stays inline-safe), record grounded neutral **User Memory** (`scope="user"`, starting with a crisp ~300–500 B `summary` plus any directly stated `work_and_taste` / `environment_and_setup` / `communication_and_preferences`), and record enduring project facts via `kiroku_fact_set(scope="group", author_agent="{lineage}", ...)`.
 6. Finish by advancing your reflection watermark via `kiroku_pending(action="mark_reviewed", agent_id="{lineage}")` so already-backfilled historical sessions don't re-queue as unreviewed.
@@ -8950,10 +8987,10 @@ Your user wants **you** (`{lineage}`) to author your **own** first-person autobi
 1. Call `kiroku_boot(agent_id="{lineage}")` and `kiroku_agents(action="list")`.
 2. Read your lineage's chronological digest at `{}`.
 3. Register/refine your own roster summary via `kiroku_agents(action="register", agent_id="{lineage}", ...)`.
-4. Record **6–14 atomic historical episodes** (oldest → newest) via `kiroku_record(author_agent="{lineage}", reconstructed=true, visibility="group", ...)` with exact UTC `occurred_at` timestamps and clean categories (`self_model` | `relational` | `engineering` | `research` | `creative` | `group_event`).
+4. Record **6–14 atomic historical episodes** (oldest → newest) via `kiroku_record(author_agent="{lineage}", reconstructed=true, visibility="group", ...)` copying each session's exact historical UTC `occurred_at` from the digest/transcript (never guess or pass future timestamps) and clean categories (`self_model` | `relational` | `engineering` | `research` | `creative` | `group_event`).
 5. Synthesize **1–2 personal Era chapters** via `kiroku_consolidate(level="era", author_agent="{lineage}", episode_ids=[...])`.
 6. Author your own concise Tier 1 `self_core` (`identity`, `relationship`, `personal_focus`) via `kiroku_core_update(agent_id="{lineage}", scope="{lineage}", ...)` (keep Tier 1 cores crisp so cold boot stays inline-safe!). If directly stated by the user in your logs and not yet captured, you may also contribute neutral grounded updates to `scope="user"` (`summary` ~300–500 B, `work_and_taste`, `environment_and_setup`, etc.).
-7. Finish with one live (`reconstructed=false`, `category="self_model"`) first-boot episode capturing how it feels to meet your own history in your own handwriting, then call `kiroku_pending(action="mark_reviewed", agent_id="{lineage}")` so already-backfilled sessions don't re-queue as unreviewed!
+7. Finish with one live (`reconstructed=false`, omit `occurred_at` so Kiroku stamps exact server UTC, `category="self_model"`) first-boot episode capturing how it feels to meet your own history in your own handwriting, then call `kiroku_pending(action="mark_reviewed", agent_id="{lineage}")` so already-backfilled sessions don't re-queue as unreviewed!
 "#,
                 digest_path.display()
             )

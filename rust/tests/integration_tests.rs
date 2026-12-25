@@ -21167,3 +21167,287 @@ fn test_issue_39_offsite_vault_bounded_history_zstd_and_restore() {
         "embedder_from_disk_file_or_self must expand ONNX preset shorthands identically to from_env"
     );
 }
+
+#[test]
+fn test_issue_41_future_timestamp_bounds_backfill_tz_and_doctor() {
+    use chrono::{Duration, TimeZone, Utc};
+    use kiroku::storage::resolve_non_future_timestamp;
+
+    // 1. Direct timezone-safe unit tests for `resolve_non_future_timestamp`:
+    //    - 03:00 EST (08:00Z) on 2026-12-24: date-only "2026-12-24" clamps to 08:00Z instead of future 12:00Z
+    let early_est = Utc.with_ymd_and_hms(2026, 12, 24, 8, 0, 0).unwrap();
+    assert_eq!(
+        resolve_non_future_timestamp(
+            Some("2026-12-24"),
+            "occurred_at",
+            "America/New_York",
+            early_est
+        )
+        .unwrap(),
+        "2026-12-24T08:00:00Z"
+    );
+    //    - 01:00 JST (UTC+9) on 2026-12-25 = 16:00Z on 2026-12-24: local date-only "2026-12-25" clamps cleanly
+    let early_jst = Utc.with_ymd_and_hms(2026, 12, 24, 16, 0, 0).unwrap();
+    assert_eq!(
+        resolve_non_future_timestamp(Some("2026-12-25"), "occurred_at", "Asia/Tokyo", early_jst)
+            .unwrap(),
+        "2026-12-24T16:00:00Z"
+    );
+    //    - Tomorrow+1 date-only is rejected
+    assert!(
+        resolve_non_future_timestamp(Some("2026-12-26"), "occurred_at", "Asia/Tokyo", early_jst)
+            .is_err()
+    );
+    //    - +4m NTP skew grace accepted; +6m rejected
+    assert_eq!(
+        resolve_non_future_timestamp(
+            Some("2026-12-24T08:04:00Z"),
+            "occurred_at",
+            "America/New_York",
+            early_est
+        )
+        .unwrap(),
+        "2026-12-24T08:04:00Z"
+    );
+    let err_skew = resolve_non_future_timestamp(
+        Some("2026-12-24T08:06:00Z"),
+        "occurred_at",
+        "America/New_York",
+        early_est,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err_skew.contains("in the future") && err_skew.contains("omit occurred_at"),
+        "unexpected error: {err_skew}"
+    );
+    //    - Historical backfill date-only keeps T12:00:00Z
+    assert_eq!(
+        resolve_non_future_timestamp(
+            Some("2026-12-10"),
+            "occurred_at",
+            "America/New_York",
+            early_est
+        )
+        .unwrap(),
+        "2026-12-10T12:00:00Z"
+    );
+
+    // 2. Live store tests for record_episode, set_fact, retire_fact, consolidate_chapter
+    let td = tempfile::tempdir().unwrap();
+    let data_dir = td.path().join("data");
+    let (cfg, store) = make_store(data_dir);
+
+    let now = Utc::now();
+    let future_iso = (now + Duration::minutes(15))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let past_iso = (now - Duration::days(3))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let future_date = (now + Duration::days(3)).format("%Y-%m-%d").to_string();
+    let past_date = (now - Duration::days(3)).format("%Y-%m-%d").to_string();
+
+    // Live episode with omitted occurred_at succeeds
+    let ep_live = store
+        .record_episode(
+            "Live Current Episode",
+            "Server stamps exact UTC now.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(!ep_live.reconstructed);
+
+    // Historical backfill episode with explicit past occurred_at succeeds
+    let ep_hist = store
+        .record_episode(
+            "Historical Backfill Episode",
+            "Reconstructed from past transcript digest.",
+            RecordEpisodeOpts {
+                occurred_at: Some(&past_iso),
+                author_agent: Some("neon"),
+                reconstructed: true,
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(ep_hist.occurred_at, past_iso);
+    assert!(ep_hist.reconstructed);
+
+    // Future occurred_at (> +5m) rejected
+    let ep_err = store
+        .record_episode(
+            "Time-Traveling Episode",
+            "Should never pin to top of feed.",
+            RecordEpisodeOpts {
+                occurred_at: Some(&future_iso),
+                author_agent: Some("neon"),
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(ep_err.contains("in the future"));
+
+    // Facts: future valid_from rejected; past valid_from + future valid_to expiry allowed; retire with future valid_to rejected
+    let fact_err = store
+        .fact_set(
+            "Kiroku",
+            "status",
+            "future fact",
+            "group",
+            Some("neon"),
+            Some(&future_iso),
+            None,
+            None,
+            1.0,
+            "",
+            true,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(fact_err.contains("valid_from") && fact_err.contains("in the future"));
+
+    let _ok_fact = store
+        .fact_set(
+            "Kiroku",
+            "lease",
+            "active until planned expiry",
+            "group",
+            Some("neon"),
+            Some(&past_iso),
+            Some(&future_iso),
+            None,
+            1.0,
+            "",
+            true,
+            false,
+        )
+        .unwrap();
+
+    let _active_fact = store
+        .fact_set(
+            "Kiroku",
+            "temp_flag",
+            "enabled",
+            "group",
+            Some("neon"),
+            None,
+            None,
+            None,
+            1.0,
+            "",
+            true,
+            false,
+        )
+        .unwrap();
+    let retire_err = store
+        .fact_retire(
+            "Kiroku",
+            "temp_flag",
+            "group",
+            Some("neon"),
+            Some(&future_iso),
+            "cannot retire in the future",
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(retire_err.contains("valid_to") && retire_err.contains("in the future"));
+
+    // Chapters: future end_date rejected; valid historical range succeeds
+    let ch_err = store
+        .consolidate_chapter(
+            "day",
+            &past_date,
+            &future_date,
+            "Future Chapter",
+            "Cannot summarize episodes that haven't happened yet.",
+            std::slice::from_ref(&ep_hist.id),
+            Some("neon"),
+            Some("neon"),
+            &[],
+            &[],
+            &[],
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(ch_err.contains("end_date") && ch_err.contains("in the future"));
+
+    let _ok_ch = store
+        .consolidate_chapter(
+            "day",
+            &past_date,
+            &past_date,
+            "Past Day Chapter",
+            "Valid summary of historical episode.",
+            std::slice::from_ref(&ep_hist.id),
+            Some("neon"),
+            Some("neon"),
+            &[],
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+
+    // 3. Doctor hygiene warning catches legacy future-dated episodes (occurred_at > created_at + 5m)
+    let doc_clean = kiroku::setup::run_doctor(&cfg).unwrap();
+    assert_eq!(doc_clean["database"]["future_dated_episodes"], json!(0));
+    {
+        let c = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        let legacy_created = (now - Duration::hours(4))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let legacy_future_occ = (now - Duration::hours(1))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        c.execute(
+            "INSERT INTO episodes(id, occurred_at, local_date, title, narrative, author_agent, visibility, category, reconstructed, archived, pinned, tags_json, people_json, projects_json, significance, created_at) VALUES ('ep-legacy-time-travel', ?1, ?2, 'Legacy Time Traveler', 'Recorded with guessed future clock.', 'savant', 'group', 'engineering', 0, 0, 0, '[]', '[]', '[]', 'medium', ?3)",
+            rusqlite::params![legacy_future_occ, past_date, legacy_created],
+        )
+        .unwrap();
+    }
+    let doc_warn = kiroku::setup::run_doctor(&cfg).unwrap();
+    assert_eq!(doc_warn["database"]["future_dated_episodes"], json!(1));
+    assert_eq!(
+        doc_warn["database"]["future_dated_episode_ids"],
+        json!(["ep-legacy-time-travel"])
+    );
+    let warnings_str = serde_json::to_string(&doc_warn["warnings"]).unwrap();
+    assert!(
+        warnings_str.contains("ep-legacy-time-travel")
+            && warnings_str.contains("occurred_at > created_at + 5m"),
+        "expected doctor warning for future-dated episode: {warnings_str}"
+    );
+
+    // 4. MCP tool schema explicitly instructs BOTH live omission AND historical backfill usage
+    let ctx = CallContext {
+        default_agent_id: "neon".into(),
+        ..Default::default()
+    };
+    let tools_resp = handle_jsonrpc_message(
+        &store,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+        &ctx,
+    )
+    .unwrap();
+    let tools = tools_resp["result"]["tools"].as_array().unwrap();
+    let rec_tool = tools.iter().find(|t| t["name"] == "kiroku_record").unwrap();
+    let occ_desc = rec_tool["inputSchema"]["properties"]["occurred_at"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(
+        occ_desc.contains("historical backfills")
+            && occ_desc.contains("OMIT")
+            && occ_desc.contains("rejected"),
+        "occurred_at schema description must clearly cover both live & backfill: {occ_desc}"
+    );
+}
