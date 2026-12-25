@@ -1437,8 +1437,9 @@ pub fn compute_tag_entropy(
 
     let advisory = if collapsed {
         Some(format!(
-            "Tag-entropy collapse detected across {total} recent in-scope tagged items: `{dominant_status}` accounts for {:.1}% (normalized entropy={normalized_entropy:.2}). Re-calibrate tags so `epistemic_status` keeps carrying real epistemic signal.",
-            dominant_share * 100.0
+            "One-sided confidence tags across {total} recent in-scope tagged items: `{dominant_status}` accounts for {:.1}% (balance {:.0}%, H={normalized_entropy:.2}). Calibration notice only (not a database error) — re-calibrate tags so `epistemic_status` keeps carrying real epistemic signal.",
+            dominant_share * 100.0,
+            normalized_entropy * 100.0
         ))
     } else {
         None

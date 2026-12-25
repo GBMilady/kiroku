@@ -9918,21 +9918,24 @@
       if (ent && ent.total_tagged > 0) {
         const minSamples = Number(d.rigor_entropy_min_samples || 10);
         const hasEnough = ent.total_tagged >= minSamples;
+        const balancePct = Math.round(ent.normalized_entropy * 100);
         const entHead = el('div', 'hero-card-row');
         const leftLbl = hasEnough
-          ? `CONFIDENCE MIX · H=${ent.normalized_entropy.toFixed(2)}`
+          ? `CONFIDENCE MIX · BALANCE ${balancePct}%`
           : 'CONFIDENCE MIX';
         const leftEl = el('span', 'meta-k', leftLbl);
         leftEl.title = hasEnough
-          ? `Normalized Shannon entropy across ${ent.total_tagged} tagged claims (0 = single tag, 1 = balanced)`
-          : `Needs ${minSamples}+ tagged claims for balance check (${ent.total_tagged}/${minSamples})`;
-        entHead.append(
-          leftEl,
-          el('span', ent.collapsed ? 'pin-pill' : 'mono-dim',
-            ent.collapsed
-              ? `COLLAPSE RISK · ${(ent.dominant_tag || '').toUpperCase()} ${Math.round(ent.dominant_share * 100)}%`
-              : `${ent.confirmed} confirmed · ${ent.inferred} inferred · ${ent.speculation} speculative · ${ent.refuted} refuted`)
-        );
+          ? `Tag variety across ${ent.total_tagged} tagged claims (H=${ent.normalized_entropy.toFixed(2)}; 0% = all one tag, 100% = even mix).`
+          : `Needs ${minSamples}+ tagged claims for variety check (${ent.total_tagged}/${minSamples})`;
+        const splitSummary = `${ent.confirmed} confirmed · ${ent.inferred} inferred · ${ent.speculation} speculative · ${ent.refuted} refuted`;
+        const rightEl = el('span', ent.collapsed ? 'pin-pill' : 'mono-dim',
+          ent.collapsed
+            ? `LOW VARIETY · ${Math.round(ent.dominant_share * 100)}% ${(ent.dominant_tag || '').toUpperCase()}`
+            : splitSummary);
+        if (ent.collapsed) {
+          rightEl.title = `Calibration telemetry only (not a database error): ${Math.round(ent.dominant_share * 100)}% of tagged claims are "${ent.dominant_tag}" (${splitSummary}). Agents may be overusing one confidence tag.`;
+        }
+        entHead.append(leftEl, rightEl);
         statusBanner.appendChild(entHead);
         const bar = el('div', 'entropy-bar');
         [
@@ -10140,7 +10143,7 @@
     gR2.appendChild(lockRow(
       makeRow(
         'Confidence Balance Min Samples',
-        'Minimum tagged claims before checking for confidence tag collapse.',
+        'Minimum tagged claims before flagging one-sided confidence tags.',
         makeStepper(d.rigor_entropy_min_samples, { min: 2, max: 200, step: 1 }, (v) => { d.rigor_entropy_min_samples = v; })
       ),
       rigorOff,
