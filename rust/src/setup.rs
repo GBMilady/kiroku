@@ -8861,30 +8861,42 @@ fn harness_command_timeout_secs(
 
 fn terminate_child_gracefully(child: &mut std::process::Child, term_grace: Duration) {
     #[cfg(unix)]
-    unsafe {
-        let pgid = -(child.id() as libc::pid_t);
-        libc::kill(pgid, libc::SIGTERM);
+    let pgid = child.id() as libc::pid_t;
+
+    #[cfg(unix)]
+    if pgid > 0 {
+        unsafe {
+            libc::killpg(pgid, libc::SIGTERM);
+        }
     }
     #[cfg(not(unix))]
     let _ = child.kill();
 
     let term_deadline = std::time::Instant::now() + term_grace;
+    let mut exited = false;
     loop {
         if let Ok(Some(_)) = child.try_wait() {
-            return;
+            exited = true;
+            break;
         }
         if std::time::Instant::now() >= term_deadline {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+
+    // Unconditionally SIGKILL the process group even if the direct child already exited
+    // on SIGTERM so orphaned grandchildren (spawned MCP/shell helpers) are always reaped.
     #[cfg(unix)]
-    unsafe {
-        let pgid = -(child.id() as libc::pid_t);
-        libc::kill(pgid, libc::SIGKILL);
+    if pgid > 0 {
+        unsafe {
+            libc::killpg(pgid, libc::SIGKILL);
+        }
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    if !exited {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 #[allow(clippy::too_many_arguments, dead_code)]

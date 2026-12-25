@@ -4,7 +4,8 @@
 //! pooled `SQLITE_OPEN_READ_ONLY` WAL connections so Desktop UI reads never open
 //! `chronicle.db` directly or stall behind daemon write locks.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::cmp::Ordering;
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow};
@@ -19,6 +20,9 @@ use crate::storage::ChronicleStore;
 const MAX_RPC_LIMIT: usize = 500;
 const MAX_RPC_OFFSET: usize = 1_000_000;
 const CANDIDATE_CAP: usize = 150;
+const RAW_FTS_PREFILTER_LIMIT: i64 = 600;
+const CONSTELLATION_MAX_EPISODES: i64 = 1500;
+const CONSTELLATION_MAX_CHAPTERS: i64 = 500;
 const MAX_QUERY_CHARS: usize = 256;
 const MAX_QUERY_TOKENS: usize = 32;
 const MAX_NON_ASCII_FOLDS: usize = 16;
@@ -1232,61 +1236,199 @@ fn rpc_search(
     })
 }
 
-fn search_raw_index_rust(
-    conn: &Connection,
-    sq: &SearchQuery,
-    wanted: bool,
-    out: &mut Vec<SearchCandidate>,
-) -> Result<usize> {
-    if !has_table(conn, "raw_index") {
-        return Ok(0);
+struct WorstFirstCandidate(SearchCandidate);
+
+impl WorstFirstCandidate {
+    fn cmp_key(&self, other: &Self) -> Ordering {
+        // Higher Ordering = WORSE candidate so BinaryHeap::peek()/pop() evicts the worst kept item.
+        // Matches final sort order: score DESC, occurred_at DESC, id ASC.
+        other
+            .0
+            .hit
+            .score
+            .cmp(&self.0.hit.score)
+            .then_with(|| other.0.hit.occurred_at.cmp(&self.0.hit.occurred_at))
+            .then_with(|| self.0.hit.id.cmp(&other.0.hit.id))
+    }
+}
+
+impl PartialEq for WorstFirstCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp_key(other) == Ordering::Equal
+    }
+}
+
+impl Eq for WorstFirstCandidate {}
+
+impl PartialOrd for WorstFirstCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for WorstFirstCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.cmp_key(other)
+    }
+}
+
+fn push_bounded_candidate(
+    heap: &mut BinaryHeap<WorstFirstCandidate>,
+    candidate: SearchCandidate,
+    cap: usize,
+) {
+    if cap == 0 {
+        return;
+    }
+    let wrapped = WorstFirstCandidate(candidate);
+    if heap.len() < cap {
+        heap.push(wrapped);
+    } else if let Some(worst) = heap.peek()
+        && wrapped < *worst
+    {
+        heap.pop();
+        heap.push(wrapped);
+    }
+}
+
+fn build_raw_fts_queries(sq: &SearchQuery) -> Option<(String, Option<String>)> {
+    let mut clauses: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for tok in &sq.tokens {
+        let alnum_parts: Vec<&str> = tok
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if alnum_parts.is_empty() {
+            continue;
+        }
+        let phrase = alnum_parts.join(" ");
+        if seen.insert(phrase.clone()) {
+            // Double-quoting alphanumeric-only segments prevents FTS5 syntax/operator injection.
+            // Combining exact phrase (porter-stemmed) with prefix match handles both stemmed forms
+            // ("running" -> "run") and prefix substrings ("telemet" -> "telemetry").
+            if alnum_parts.len() == 1 {
+                clauses.push(format!("(\"{phrase}\" OR \"{phrase}\"*)"));
+            } else {
+                let prefix_phrase = alnum_parts
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, part)| {
+                        if idx + 1 == alnum_parts.len() {
+                            format!("\"{part}\"*")
+                        } else {
+                            format!("\"{part}\"")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" + ");
+                clauses.push(format!("(\"{phrase}\" OR ({prefix_phrase}))"));
+            }
+        }
     }
 
-    // Iterate newest rowid first so identical re-ingested rows collapse to max(rowid).
-    let mut stmt = conn.prepare(
-        "SELECT id, ifnull(conversation_id, ''), ifnull(occurred_at, ''), ifnull(role, ''),
-                ifnull(local_date, ''), ifnull(thread_title, ''), ifnull(workspace, ''),
-                ifnull(author_agent, ''), ifnull(model_name, ''), content
-         FROM raw_index
-         ORDER BY rowid DESC",
-    )?;
-    let mut rows = stmt.query([])?;
-    let mut seen: HashSet<(String, String, String, [u8; 32])> = HashSet::new();
-    let mut total_matches: usize = 0;
-    let mut candidates: Vec<SearchCandidate> = Vec::new();
+    if clauses.is_empty() {
+        return None;
+    }
+    let and_q = clauses.join(" AND ");
+    let or_q = (clauses.len() > 1).then(|| clauses.join(" OR "));
+    Some((and_q, or_q))
+}
 
-    while let Some(r) = rows.next()? {
-        let id: String = r.get(0)?;
-        let conversation_id: String = r.get(1)?;
-        let occurred_at: String = r.get(2)?;
-        let role: String = r.get(3)?;
-        let local_date: String = r.get(4)?;
-        let title: String = r.get(5)?;
-        let workspace: String = r.get(6)?;
-        let author_agent: String = r.get(7)?;
-        let model_name: String = r.get(8)?;
-        let body = ChronicleStore::decode_raw_content(r.get_ref(9)?)?;
-
-        let extra = format!("{workspace} {author_agent} {model_name}");
-        if !raw_row_matches(sq, &title, &body, &extra) {
-            continue;
+fn raw_index_fts_ready(conn: &Connection) -> bool {
+    if !has_table(conn, "raw_index_fts") {
+        return false;
+    }
+    // O(1) check on contentless FTS5 docsize table so unpopulated FTS falls back cleanly.
+    if has_table(conn, "raw_index_fts_docsize") {
+        let has_fts_rows = conn
+            .query_row("SELECT 1 FROM raw_index_fts_docsize LIMIT 1", [], |_| {
+                Ok(true)
+            })
+            .unwrap_or(false);
+        if has_fts_rows {
+            return true;
         }
-        let body_hash: [u8; 32] = sha2::Sha256::digest(body.as_bytes()).into();
-        if !seen.insert((conversation_id, occurred_at.clone(), role, body_hash)) {
-            continue;
-        }
-        total_matches += 1;
+        let has_raw_rows = conn
+            .query_row("SELECT 1 FROM raw_index LIMIT 1", [], |_| Ok(true))
+            .unwrap_or(false);
+        return !has_raw_rows;
+    }
+    true
+}
 
-        if wanted {
-            let meta = if workspace.trim().is_empty()
-                || workspace.trim().eq_ignore_ascii_case("unknown")
-            {
+fn prefilter_raw_index_rowids(conn: &Connection, sq: &SearchQuery) -> Option<Vec<i64>> {
+    if !raw_index_fts_ready(conn) {
+        return None;
+    }
+    let (and_q, or_q) = build_raw_fts_queries(sq)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT rowid FROM raw_index_fts
+             WHERE raw_index_fts MATCH ?1
+             ORDER BY bm25(raw_index_fts, 0.0, 2.0, 1.0, 0.05, 0.0) ASC, rowid DESC
+             LIMIT ?2",
+        )
+        .ok()?;
+    let mut rowids: Vec<i64> = stmt
+        .query_map(params![and_q, RAW_FTS_PREFILTER_LIMIT], |r| r.get(0))
+        .ok()?
+        .collect::<rusqlite::Result<Vec<i64>>>()
+        .ok()?;
+    if rowids.is_empty()
+        && let Some(or_expr) = or_q
+        && let Ok(rows) = stmt.query_map(params![or_expr, RAW_FTS_PREFILTER_LIMIT], |r| r.get(0))
+        && let Ok(or_ids) = rows.collect::<rusqlite::Result<Vec<i64>>>()
+    {
+        rowids = or_ids;
+    }
+    // Sort descending so identical re-ingested rows collapse deterministically to max(rowid).
+    rowids.sort_unstable_by(|a, b| b.cmp(a));
+    rowids.dedup();
+    Some(rowids)
+}
+
+fn process_raw_index_row(
+    r: &rusqlite::Row<'_>,
+    sq: &SearchQuery,
+    wanted: bool,
+    seen: &mut HashSet<(String, String, String, [u8; 32])>,
+    total_matches: &mut usize,
+    top_k: &mut BinaryHeap<WorstFirstCandidate>,
+) -> Result<()> {
+    let id: String = r.get(0)?;
+    let conversation_id: String = r.get(1)?;
+    let occurred_at: String = r.get(2)?;
+    let role: String = r.get(3)?;
+    let local_date: String = r.get(4)?;
+    let title: String = r.get(5)?;
+    let workspace: String = r.get(6)?;
+    let author_agent: String = r.get(7)?;
+    let model_name: String = r.get(8)?;
+    let body = ChronicleStore::decode_raw_content(r.get_ref(9)?)?;
+
+    let extra = format!("{workspace} {author_agent} {model_name}");
+    if !raw_row_matches(sq, &title, &body, &extra) {
+        return Ok(());
+    }
+    let body_hash: [u8; 32] = sha2::Sha256::digest(body.as_bytes()).into();
+    if !seen.insert((conversation_id, occurred_at.clone(), role, body_hash)) {
+        return Ok(());
+    }
+    *total_matches += 1;
+
+    if wanted {
+        let meta =
+            if workspace.trim().is_empty() || workspace.trim().eq_ignore_ascii_case("unknown") {
                 String::new()
             } else {
                 workspace
             };
-            let score = sq.score(&title, &body, false);
-            candidates.push(SearchCandidate {
+        let score = sq.score(&title, &body, false);
+        push_bounded_candidate(
+            top_k,
+            SearchCandidate {
                 hit: SpotlightHit {
                     kind: "raw".to_string(),
                     id,
@@ -1300,11 +1442,69 @@ fn search_raw_index_rust(
                 },
                 body,
                 extra,
-            });
+            },
+            CANDIDATE_CAP,
+        );
+    }
+    Ok(())
+}
+
+fn search_raw_index_rust(
+    conn: &Connection,
+    sq: &SearchQuery,
+    wanted: bool,
+    out: &mut Vec<SearchCandidate>,
+) -> Result<usize> {
+    if !has_table(conn, "raw_index") {
+        return Ok(0);
+    }
+
+    let mut seen: HashSet<(String, String, String, [u8; 32])> = HashSet::new();
+    let mut total_matches: usize = 0;
+    let mut top_k: BinaryHeap<WorstFirstCandidate> =
+        BinaryHeap::with_capacity(if wanted { CANDIDATE_CAP + 1 } else { 0 });
+
+    if let Some(rowids) = prefilter_raw_index_rowids(conn, sq) {
+        if !rowids.is_empty() {
+            let mut stmt = conn.prepare(
+                "SELECT id, ifnull(conversation_id, ''), ifnull(occurred_at, ''), ifnull(role, ''),
+                        ifnull(local_date, ''), ifnull(thread_title, ''), ifnull(workspace, ''),
+                        ifnull(author_agent, ''), ifnull(model_name, ''), content
+                 FROM raw_index
+                 WHERE rowid = ?1",
+            )?;
+            for rowid in rowids {
+                let mut rows = stmt.query(params![rowid])?;
+                if let Some(r) = rows.next()? {
+                    process_raw_index_row(
+                        r,
+                        sq,
+                        wanted,
+                        &mut seen,
+                        &mut total_matches,
+                        &mut top_k,
+                    )?;
+                }
+            }
+        }
+    } else {
+        // Fallback when raw_index_fts is absent/unpopulated or query yields no FTS5 tokens
+        // (e.g. pure punctuation): stream newest rowid first with strictly bounded O(CANDIDATE_CAP) memory.
+        let mut stmt = conn.prepare(
+            "SELECT id, ifnull(conversation_id, ''), ifnull(occurred_at, ''), ifnull(role, ''),
+                    ifnull(local_date, ''), ifnull(thread_title, ''), ifnull(workspace, ''),
+                    ifnull(author_agent, ''), ifnull(model_name, ''), content
+             FROM raw_index
+             ORDER BY rowid DESC",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            process_raw_index_row(r, sq, wanted, &mut seen, &mut total_matches, &mut top_k)?;
         }
     }
 
-    if wanted && !candidates.is_empty() {
+    if wanted && !top_k.is_empty() {
+        let mut candidates: Vec<SearchCandidate> = top_k.into_iter().map(|w| w.0).collect();
         candidates.sort_by(|a, b| {
             b.hit
                 .score
@@ -1312,7 +1512,6 @@ fn search_raw_index_rust(
                 .then_with(|| b.hit.occurred_at.cmp(&a.hit.occurred_at))
                 .then_with(|| a.hit.id.cmp(&b.hit.id))
         });
-        candidates.truncate(CANDIDATE_CAP);
         out.extend(candidates);
     }
 
@@ -1508,10 +1707,31 @@ fn rpc_full_constellation(store: &ChronicleStore) -> Result<CausalGraph> {
         let mut seen: HashSet<String> = HashSet::new();
 
         let mut ch_stmt = conn.prepare(
-            "SELECT id, title, author_agent, end_date, level, summary
-             FROM chapters WHERE archived = 0 ORDER BY end_date ASC",
+            "WITH deg AS (
+                SELECT src_id AS nid FROM causal_links
+                UNION ALL
+                SELECT target_id AS nid FROM causal_links
+             ),
+             counts AS (
+                SELECT nid, count(*) AS c FROM deg GROUP BY nid
+             )
+             SELECT id, title, author_agent, end_date, level, summary
+             FROM (
+                SELECT ch.id, ch.title, ch.author_agent, ch.end_date, ch.level, ch.summary
+                FROM chapters ch
+                LEFT JOIN counts d ON d.nid = ch.id
+                WHERE ch.archived = 0
+                ORDER BY
+                    CASE WHEN COALESCE(d.c, 0) >= 4 THEN 0
+                         WHEN COALESCE(d.c, 0) >= 1 THEN 1
+                         ELSE 2 END ASC,
+                    ch.end_date DESC,
+                    COALESCE(d.c, 0) DESC
+                LIMIT ?1
+             )
+             ORDER BY end_date ASC",
         )?;
-        let ch_rows = ch_stmt.query_map([], |r| {
+        let ch_rows = ch_stmt.query_map(params![CONSTELLATION_MAX_CHAPTERS], |r| {
             let id: String = r.get(0)?;
             let summary: String = r.get(5)?;
             let deg = *degree.get(&id).unwrap_or(&0);
@@ -1538,17 +1758,40 @@ fn rpc_full_constellation(store: &ChronicleStore) -> Result<CausalGraph> {
         }
 
         let ep_rigor_cols = if has_rigor {
-            "epistemic_status, investigation_status, evidence_basis, evidence_ref, rival_refutation, reconsider_if"
+            "e.epistemic_status, e.investigation_status, e.evidence_basis, e.evidence_ref, e.rival_refutation, e.reconsider_if"
         } else {
-            "NULL, NULL, NULL, NULL, NULL, NULL"
+            "NULL AS epistemic_status, NULL AS investigation_status, NULL AS evidence_basis, NULL AS evidence_ref, NULL AS rival_refutation, NULL AS reconsider_if"
         };
         let ep_sql = format!(
-            "SELECT id, title, author_agent, local_date, category, narrative, pinned,
-                    {ep_rigor_cols}
-             FROM episodes WHERE archived = 0 ORDER BY occurred_at ASC"
+            "WITH deg AS (
+                SELECT src_id AS nid FROM causal_links
+                UNION ALL
+                SELECT target_id AS nid FROM causal_links
+             ),
+             counts AS (
+                SELECT nid, count(*) AS c FROM deg GROUP BY nid
+             )
+             SELECT id, title, author_agent, local_date, category, narrative, pinned,
+                    epistemic_status, investigation_status, evidence_basis,
+                    evidence_ref, rival_refutation, reconsider_if
+             FROM (
+                SELECT e.id, e.title, e.author_agent, e.local_date, e.category, e.narrative, e.pinned,
+                       e.occurred_at, {ep_rigor_cols}
+                FROM episodes e
+                LEFT JOIN counts d ON d.nid = e.id
+                WHERE e.archived = 0
+                ORDER BY
+                    CASE WHEN e.pinned != 0 OR COALESCE(d.c, 0) >= 4 THEN 0
+                         WHEN COALESCE(d.c, 0) >= 1 THEN 1
+                         ELSE 2 END ASC,
+                    e.occurred_at DESC,
+                    COALESCE(d.c, 0) DESC
+                LIMIT ?1
+             )
+             ORDER BY occurred_at ASC"
         );
         let mut ep_stmt = conn.prepare(&ep_sql)?;
-        let ep_rows = ep_stmt.query_map([], |r| {
+        let ep_rows = ep_stmt.query_map(params![CONSTELLATION_MAX_EPISODES], |r| {
             let id: String = r.get(0)?;
             let nar: String = r.get(5)?;
             let pinned: i64 = r.get(6)?;

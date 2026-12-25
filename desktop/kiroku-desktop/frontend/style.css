@@ -3364,7 +3364,7 @@ button:disabled { cursor: not-allowed; }
   transition: color 120ms ease;
 }
 .cfg-path-btn:not(:disabled):hover .cfg-path-copy { color: var(--cyan); }
-.cfg-path-copy.copied { color: var(--green) !important; }
+.cfg-path-copy.copied { color: var(--emerald) !important; }
 .cfg-copy-ico { width: 10px; height: 10px; flex-shrink: 0; }
 .cfg-path-text {
   display: block;
@@ -4143,7 +4143,7 @@ mark.hl { background: rgb(var(--cyan-rgb) / 0.2); color: var(--white); font-weig
   box-shadow: 0 16px 42px var(--shade);
   display: flex; flex-direction: column;
 }
-.tray-popover.offline { border-top-color: var(--red); }
+.tray-popover.offline { border-top-color: var(--orange); }
 .tray-rows {
   display: flex; flex-direction: column;
   border-bottom: 1px solid var(--border);
@@ -4160,7 +4160,7 @@ mark.hl { background: rgb(var(--cyan-rgb) / 0.2); color: var(--white); font-weig
 .tray-row-dot.ok { background: var(--emerald); }
 .tray-row-dot.cyan { background: var(--cyan); }
 .tray-row-dot.warn { background: var(--amber); }
-.tray-row-dot.fault { background: var(--red); }
+.tray-row-dot.fault { background: var(--orange); }
 .tray-row-k {
   font-size: 10px; font-weight: 800; letter-spacing: 0.09em; color: var(--text-dim);
 }
@@ -4171,7 +4171,7 @@ mark.hl { background: rgb(var(--cyan-rgb) / 0.2); color: var(--white); font-weig
 }
 .tray-row-v.muted { color: var(--text-muted); }
 .tray-row-v.warn { color: var(--amber); }
-.tray-row-v.fault { color: var(--red); }
+.tray-row-v.fault { color: var(--orange); }
 .tray-row-chev { font-size: 11px; color: var(--text-muted); transition: transform 90ms ease, color 90ms ease; }
 .tray-row:hover .tray-row-chev { color: var(--cyan); transform: translateX(2px); }
 .tray-actions { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px 9px; }

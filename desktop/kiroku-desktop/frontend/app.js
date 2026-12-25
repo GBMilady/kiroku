@@ -228,6 +228,7 @@
     verifyResult: null,
     verifyingChain: false,
     backingUp: false,
+    syncingMarkdown: false,
     daemonBusy: false,
     sleepBusy: false,
     sleepConsole: null,
@@ -361,7 +362,7 @@
     return `${date} ${p.hour}:${p.minute}${mode === 'full' ? ` ${p.timeZoneName}` : ''}`;
   }
 
-  function fnv1a(str) {
+  function fnv1a36(str) {
     let h = 2166136261;
     const s = String(str || '');
     for (let i = 0; i < s.length; i += 1) {
@@ -376,7 +377,7 @@
     const k = String(agentId || '').toLowerCase();
     const ident = state.agentIdentities[k];
     if (!ident) return `0:${avatarRev}`;
-    const src = ident.avatar_data_uri ? fnv1a(ident.avatar_data_uri.slice(0, 128) + ident.avatar_data_uri.length) : '';
+    const src = ident.avatar_data_uri ? fnv1a36(ident.avatar_data_uri.slice(0, 128) + ident.avatar_data_uri.length) : '';
     return `${avatarRev}:${ident.harness || ''}:${ident.avatar_source || ''}:${src}`;
   }
 
@@ -1813,6 +1814,7 @@
     const elSplash = $('boot-splash');
     if (!elSplash) { bootSplash.active = false; return; }
     clearSplashPreviewTimers();
+    if (state.setup && state.setup._savedReal) restoreRealSetupState();
     bootSplash.previewMode = false;
     const dock = $('boot-preview-dock');
     if (dock) dock.classList.add('hidden');
@@ -2713,7 +2715,7 @@
         $('fault-panel').classList.remove('hidden');
         invoke('get_setup_status').then((st) => {
           state.setup.status = st;
-          if (st && st.needs_onboarding) openSetupWizard('choose');
+          if (!bootSplash.active && st && st.needs_onboarding) openSetupWizard('choose');
         }).catch(() => {});
       }
     } finally {
@@ -3166,10 +3168,10 @@
     const pinMark = state.pinnedItem && state.pinnedItem.item === r ? '1' : '0';
     const av = avatarSigFor(mode === 'raw' && r.role === 'user' ? 'user' : r.author_agent);
     if (mode === 'raw') {
-      return `raw:${r.id}:${r.step_index}:${r.char_count}:${r.occurred_at}:${r.thread_title}:${fnv1a(r.snippet)}:${r.workspace || ''}:${r.model_name || ''}:${pinMark}:${av}:${state.theme}`;
+      return `raw:${r.id}:${r.step_index}:${r.char_count}:${r.occurred_at}:${r.thread_title}:${fnv1a36(r.snippet)}:${r.workspace || ''}:${r.model_name || ''}:${pinMark}:${av}:${state.theme}`;
     }
     if (mode === 'chapters') {
-      return `ch:${r.id}:${r.title}:${fnv1a(r.summary)}:${r.start_date}:${r.end_date}:${r.level}:${pinMark}:${av}:${state.theme}`;
+      return `ch:${r.id}:${r.title}:${fnv1a36(r.summary)}:${r.start_date}:${r.end_date}:${r.level}:${pinMark}:${av}:${state.theme}`;
     }
     return `ep:${r.id}:${r.title}:${r.occurred_at}:${r.category}:${r.significance}:${r.pinned ? 1 : 0}:${r.link_count || 0}:${r.epistemic_status || ''}:${r.investigation_status || ''}:${pinMark}:${av}:${state.theme}`;
   }
@@ -3410,12 +3412,12 @@
   function readerFingerprint(item, raw) {
     const av = avatarSigFor(raw && item.role === 'user' ? 'user' : item.author_agent);
     if (raw) {
-      return `raw:${item.id}:${item.char_count}:${item.occurred_at}:${fnv1a(item.snippet)}:${state.rawViewMode}:${av}:${state.theme}:${readerForceGen}`;
+      return `raw:${item.id}:${item.char_count}:${item.occurred_at}:${fnv1a36(item.snippet)}:${state.rawViewMode}:${av}:${state.theme}:${readerForceGen}`;
     }
     if (item.isChapter) {
-      return `ch:${item.id}:${fnv1a(item.title)}:${fnv1a(item.summary)}:${item.start_date}:${item.end_date}:${item.level || ''}:${av}:${state.theme}:${readerForceGen}`;
+      return `ch:${item.id}:${fnv1a36(item.title)}:${fnv1a36(item.summary)}:${item.start_date}:${item.end_date}:${item.level || ''}:${av}:${state.theme}:${readerForceGen}`;
     }
-    return `ep:${item.id}:${fnv1a(item.title)}:${fnv1a(item.narrative)}:${item.occurred_at || ''}:${item.category || ''}:${item.significance || ''}:${item.mood || ''}:${(item.tags || []).join(',')}:${(item.projects || []).join(',')}:${(item.people || []).join(',')}:${item.pinned ? 1 : 0}:${item.link_count || 0}:${item.epistemic_status || ''}:${item.investigation_status || ''}:${fnv1a(item.evidence_ref || '')}:${fnv1a(item.rival_refutation || '')}:${fnv1a(item.reconsider_if || '')}:${av}:${state.theme}:${readerForceGen}`;
+    return `ep:${item.id}:${fnv1a36(item.title)}:${fnv1a36(item.narrative)}:${item.occurred_at || ''}:${item.category || ''}:${item.significance || ''}:${item.mood || ''}:${(item.tags || []).join(',')}:${(item.projects || []).join(',')}:${(item.people || []).join(',')}:${item.pinned ? 1 : 0}:${item.link_count || 0}:${item.epistemic_status || ''}:${item.investigation_status || ''}:${fnv1a36(item.evidence_ref || '')}:${fnv1a36(item.rival_refutation || '')}:${fnv1a36(item.reconsider_if || '')}:${av}:${state.theme}:${readerForceGen}`;
   }
   function selectRow(item) {
     const mode = state.feedMode;
@@ -3805,9 +3807,11 @@
   function focusGraphNode(targetId, { pushHistory = true } = {}) {
     if (!targetId) return;
     const curCenter = state.graph && state.graph.center_id;
-    if (pushHistory && curCenter && curCenter !== targetId) {
-      if (state.graphHistory[state.graphHistory.length - 1] !== curCenter) {
-        state.graphHistory.push(curCenter);
+    if (pushHistory && (state.graphAllMode || (curCenter && curCenter !== targetId))) {
+      const entry = { allMode: Boolean(state.graphAllMode), centerId: state.graphAllMode ? null : curCenter };
+      const top = state.graphHistory[state.graphHistory.length - 1];
+      if (!top || top.allMode !== entry.allMode || top.centerId !== entry.centerId) {
+        state.graphHistory.push(entry);
         if (state.graphHistory.length > 24) state.graphHistory.shift();
       }
       updateGraphBackBtn();
@@ -3839,7 +3843,7 @@
       return;
     }
 
-    const nextSig = `${state.graphAllMode ? 'all' : `${state.graphMaxHops}h`}|${graph.center_id || ''}|${graph.nodes.map((n) => `${n.id}:${n.hop}:${n.kind || ''}:${n.author_agent || ''}:${avatarSigFor(n.author_agent)}:${n.epistemic_status || ''}:${n.investigation_status || ''}:${fnv1a(n.title)}`).join(',')}|${graph.edges.map((e) => `${e.src_id}>${e.target_id}:${e.rel_type}`).join(',')}`;
+    const nextSig = `${state.graphAllMode ? 'all' : `${state.graphMaxHops}h`}|${graph.center_id || ''}|${graph.nodes.map((n) => `${n.id}:${n.hop}:${n.kind || ''}:${n.author_agent || ''}:${avatarSigFor(n.author_agent)}:${n.epistemic_status || ''}:${n.investigation_status || ''}:${fnv1a36(n.title)}`).join(',')}|${graph.edges.map((e) => `${e.src_id}>${e.target_id}:${e.rel_type}`).join(',')}`;
     if (live && state.graph && nextSig === lastGraphSig) {
       renderHubList();
       return;
@@ -3931,7 +3935,7 @@
       rows = state.hubs;
     }
 
-    const sig = `${q}|${state.graphSearchLoading ? 1 : 0}|${centerId}|${state.hubsHasMore ? 1 : 0}|${state.theme}|${rows.map((h) => `${h.id}:${h.degree}:${h.date}:${avatarSigFor(h.author_agent)}:${fnv1a(h.title)}`).join('|')}`;
+    const sig = `${q}|${state.graphSearchLoading ? 1 : 0}|${centerId}|${state.hubsHasMore ? 1 : 0}|${state.theme}|${rows.map((h) => `${h.id}:${h.degree}:${h.date}:${avatarSigFor(h.author_agent)}:${fnv1a36(h.title)}`).join('|')}`;
     if (!force && sig === lastHubsSig && host.childElementCount > 0) return;
     lastHubsSig = sig;
     const keepScroll = host.scrollTop;
@@ -4612,7 +4616,7 @@
     window.addEventListener('mouseup', () => { drag2d = false; });
     svg.addEventListener('wheel', (e) => {
       e.preventDefault();
-      state.graphTransform.scale = Math.max(0.45, Math.min(2.4, state.graphTransform.scale * (e.deltaY < 0 ? 1.1 : 0.91)));
+      state.graphTransform.scale = Math.max(0.45, Math.min(4.5, state.graphTransform.scale * (e.deltaY < 0 ? 1.1 : 0.91)));
       applyGraphTransform();
     }, { passive: false });
 
@@ -4715,7 +4719,10 @@
       backBtn.addEventListener('click', () => {
         const prev = state.graphHistory.pop();
         updateGraphBackBtn();
-        if (prev) loadGraph(prev, true);
+        if (prev) {
+          loadGraph(prev.centerId, !prev.allMode);
+          saveGraphPrefs();
+        }
       });
     }
     const gSearch = $('graph-search-input');
@@ -4875,7 +4882,7 @@
       const st = state.coreHistoryOpen.get(`${s.scope}:${s.section}`);
       return st ? `${st.idx}:${st.loading ? 1 : 0}:${st.revisions.length}:${st.error ? 1 : 0}` : '-';
     }).join(',');
-    const sig = `${state.selectedScope || ''}|${state.theme}|${revSig}|${items.map((s) => `${s.section}:${s.version}:${s.updated_by || ''}:${s.history_count || 0}:${s.updated_at}:${fnv1a(s.content)}`).join('|')}`;
+    const sig = `${state.selectedScope || ''}|${state.theme}|${revSig}|${items.map((s) => `${s.section}:${s.version}:${s.updated_by || ''}:${s.history_count || 0}:${s.updated_at}:${fnv1a36(s.content)}`).join('|')}`;
     if (!force && sig === lastCoreSectionsSig && host.childElementCount > 0) return;
     lastCoreSectionsSig = sig;
     const keepScroll = host.scrollTop;
@@ -6549,7 +6556,7 @@
     const opsBtn = $('btn-ops-backup');
     const trayBtn = $('tray-act-backup');
     if (opsBtn) { opsBtn.disabled = true; setBtnLabel(opsBtn, 'BACKING UP…'); }
-    if (trayBtn) { trayBtn.disabled = true; trayBtn.textContent = '↻ BACKING UP…'; }
+    if (trayBtn) { trayBtn.disabled = true; setBtnLabel(trayBtn, 'BACKING UP…'); }
     try {
       const res = await invoke('run_backup_now');
       showToast(res.summary || 'Backup complete');
@@ -6558,11 +6565,204 @@
     } finally {
       state.backingUp = false;
       if (opsBtn) { opsBtn.disabled = false; setBtnLabel(opsBtn, 'RUN BACKUP'); }
-      if (trayBtn) { trayBtn.disabled = false; trayBtn.textContent = '↻ RUN BACKUP NOW'; }
+      if (trayBtn) { trayBtn.disabled = false; setBtnLabel(trayBtn, 'BACKUP NOW'); }
     }
   }
 
+  async function runSyncMarkdownNow(btn = null) {
+    if (state.syncingMarkdown) return;
+    state.syncingMarkdown = true;
+    const targetBtn = btn || $('btn-sync-markdown');
+    if (targetBtn) { targetBtn.disabled = true; targetBtn.textContent = 'SYNCING…'; }
+    try {
+      const res = await invoke('run_sync_markdown');
+      showToast(res.summary || 'Markdown mirror synced', !res.ok);
+    } catch (err) {
+      reportFault('Markdown sync failed')(err);
+    } finally {
+      state.syncingMarkdown = false;
+      const doneBtn = btn || $('btn-sync-markdown');
+      if (doneBtn) { doneBtn.disabled = false; doneBtn.textContent = 'SYNC MARKDOWN NOW'; }
+    }
+  }
+
+  const isFreshPreviewMode = () => Boolean(bootSplash.inSplashOnboarding && bootSplash.previewMode);
+
+  function createFreshPreviewFixtures() {
+    const status = {
+      db_exists: false,
+      needs_onboarding: true,
+      episodes: 0,
+      raw_turns: 0,
+      kiroku_bin: '/Applications/Kiroku Chronicle.app/Contents/MacOS/kiroku',
+      data_dir: '~/.local/share/kiroku',
+      os_username: 'user',
+      existing_prompts: [],
+      bootstrap_md: (state.setup.status && state.setup.status.bootstrap_md)
+        || '# Kiroku BOOTSTRAP.md (Preview)\n\n1. Run `kiroku init --recommend`\n2. Run `kiroku install-mcp --apply`\n3. Run `kiroku backfill-prepare --discover`\n',
+    };
+    const harnesses = [
+      {
+        slug: 'claude',
+        name: 'Claude Code',
+        kind: 'harness',
+        detected: true,
+        mcp_wired: false,
+        config_path: '~/.claude.json',
+        default_brief_budget: 8192,
+        wired_brief_budget: null,
+        wired_agent_id: null,
+        available_lineages: ['opus', 'sonnet'],
+      },
+      {
+        slug: 'antigravity',
+        name: 'Antigravity',
+        kind: 'harness',
+        detected: true,
+        mcp_wired: false,
+        config_path: '~/.gemini/antigravity/mcp_config.json',
+        default_brief_budget: 16384,
+        wired_brief_budget: null,
+        wired_agent_id: null,
+        available_lineages: ['neon', 'helium'],
+      },
+      {
+        slug: 'opencode',
+        name: 'OpenCode',
+        kind: 'harness',
+        detected: true,
+        mcp_wired: false,
+        config_path: '~/.config/opencode/opencode.json',
+        default_brief_budget: 8192,
+        wired_brief_budget: null,
+        wired_agent_id: null,
+        available_lineages: ['opus', 'codex'],
+      },
+      {
+        slug: 'codex',
+        name: 'Codex CLI',
+        kind: 'harness',
+        detected: true,
+        mcp_wired: false,
+        config_path: '~/.codex/config.toml',
+        default_brief_budget: 8192,
+        wired_brief_budget: null,
+        wired_agent_id: null,
+        available_lineages: ['codex'],
+      },
+    ];
+    const initDraft = {
+      agent_id: 'default',
+      embed_model: 'balanced',
+      user_aliases: ['user'],
+      timezone: 'UTC',
+      watcher_enabled: true,
+      watcher_interval_secs: 60,
+      force_config: false,
+    };
+    const discover = {
+      total_turns: 428,
+      harnesses: [
+        ['claude_code', 214],
+        ['antigravity', 132],
+        ['codex', 82],
+      ],
+      by_agent: [
+        ['opus', 214],
+        ['neon', 132],
+        ['default', 82],
+      ],
+      models_discovered: [
+        {
+          model_name: 'claude-opus-4-6',
+          turns: 214,
+          sessions: 14,
+          resolved_lineage: 'opus',
+          is_fallback: false,
+          harnesses: ['claude_code'],
+        },
+        {
+          model_name: 'gemini-3-pro',
+          turns: 132,
+          sessions: 9,
+          resolved_lineage: 'neon',
+          is_fallback: false,
+          harnesses: ['antigravity'],
+        },
+        {
+          model_name: 'gpt-5.3-codex-preview',
+          turns: 82,
+          sessions: 5,
+          resolved_lineage: 'default',
+          is_fallback: true,
+          harnesses: ['codex'],
+        },
+      ],
+    };
+    return { status, harnesses, initDraft, discover };
+  }
+
+  function recomputePreviewByAgent(disc) {
+    if (!disc || !Array.isArray(disc.models_discovered)) return;
+    const map = new Map();
+    disc.models_discovered.forEach((m) => {
+      const ag = m.resolved_lineage || 'default';
+      map.set(ag, (map.get(ag) || 0) + (m.turns || 0));
+    });
+    disc.by_agent = [...map.entries()].sort((a, b) => b[1] - a[1]);
+  }
+
+  function restoreRealSetupState() {
+    const saved = state.setup._savedReal;
+    if (!saved) return;
+    state.setup.status = saved.status;
+    state.setup.initDraft = saved.initDraft;
+    state.setup.discover = saved.discover;
+    state.setup.backfillResult = saved.backfillResult;
+    state.setup.finishHarnessAgents = saved.finishHarnessAgents;
+    state.setup.editHarnessSlug = saved.editHarnessSlug;
+    state.setup.customHarnessOpen = saved.customHarnessOpen;
+    state.setup.remapModel = saved.remapModel;
+    state.setup.expandedPrompt = saved.expandedPrompt;
+    state.setup.handoffProbe = saved.handoffProbe;
+    delete state.setup.previewHarnesses;
+    delete state.setup._savedReal;
+  }
+
+  function wizardHarnesses() {
+    return isFreshPreviewMode()
+      ? (state.setup.previewHarnesses || [])
+      : ((state.ops && state.ops.harnesses) || []);
+  }
+
+  function wizardLineageOptions(current) {
+    if (!isFreshPreviewMode()) return defaultLineageOptions(current);
+    const discAgents = ((state.setup.discover && state.setup.discover.by_agent) || []).map(([ag]) => ag);
+    const ids = uniqueValues([current, 'default', 'opus', 'neon', 'sonnet', 'codex', ...discAgents])
+      .map((id) => String(id || '').trim())
+      .filter((id) => id && !NON_AGENTS.has(id.toLowerCase()));
+    return ids.map((id) => ({
+      value: id,
+      label: id.toUpperCase(),
+      sub: id === 'default' ? 'FALLBACK' : 'PREVIEW',
+      agentId: id,
+    }));
+  }
+
   async function applySelectedHarnessMcp(harnessOverride) {
+    if (isFreshPreviewMode()) {
+      const hs = state.setup.previewHarnesses || [];
+      if (harnessOverride === 'all') {
+        hs.forEach((item) => { item.mcp_wired = true; });
+        showToast('Preview mode: wired MCP into all detected harnesses');
+      } else {
+        const target = hs.find((item) => item.slug === harnessOverride);
+        if (target) target.mcp_wired = true;
+        showToast(`Preview mode: wired MCP into ${target ? target.name : harnessOverride}`);
+      }
+      if (setupOpen()) renderSetupWizard();
+      return;
+    }
     const h = harnessOverride || (selectedHarness() && selectedHarness().slug);
     if (!h) return;
     const agentId = state.wizardAgent || (state.configOriginal && state.configOriginal.default_agent_id) || 'default';
@@ -6584,6 +6784,10 @@
   }
 
   async function runSyncHarnesses(initMarkers = true) {
+    if (isFreshPreviewMode()) {
+      showToast('Preview mode: synced skills & plugins');
+      return;
+    }
     const btn = $('btn-sync-harnesses');
     if (btn) { btn.disabled = true; btn.textContent = 'SYNCING…'; }
     try {
@@ -6607,8 +6811,10 @@
   }
 
   function closeSetupWizard() {
+    if (state.setup.busy) return;
     closeActiveDropdown();
     stopSplashAgentWatcher();
+    restoreRealSetupState();
     const bd = $('setup-backdrop');
     bd.classList.add('hidden');
     bd.classList.remove('in-splash');
@@ -6626,7 +6832,7 @@
   }
 
   function buildAutonomousBootstrapPrompt(st) {
-    const detected = ((state.ops && state.ops.harnesses) || [])
+    const detected = wizardHarnesses()
       .filter((h) => h.detected)
       .map((h) => `${h.name} (${h.mcp_wired ? (h.slug === 'hermes' ? 'plugin wired' : 'wired') : 'not wired'})`);
     const existing = st && st.db_exists;
@@ -7041,6 +7247,39 @@
     $('tray-popover').classList.add('hidden');
     $('setup-backdrop').classList.remove('hidden');
     state.setup.step = step || 'choose';
+
+    if (isFreshPreviewMode()) {
+      if (!state.setup._savedReal) {
+        state.setup._savedReal = {
+          status: state.setup.status,
+          initDraft: state.setup.initDraft,
+          discover: state.setup.discover,
+          backfillResult: state.setup.backfillResult,
+          finishHarnessAgents: state.setup.finishHarnessAgents,
+          editHarnessSlug: state.setup.editHarnessSlug,
+          customHarnessOpen: state.setup.customHarnessOpen,
+          remapModel: state.setup.remapModel,
+          expandedPrompt: state.setup.expandedPrompt,
+          handoffProbe: state.setup.handoffProbe,
+        };
+      }
+      const fx = createFreshPreviewFixtures();
+      state.setup.status = fx.status;
+      state.setup.previewHarnesses = fx.harnesses;
+      state.setup.initDraft = fx.initDraft;
+      state.setup.discover = fx.discover;
+      state.setup.backfillResult = null;
+      state.setup.finishHarnessAgents = {};
+      state.setup.editHarnessSlug = null;
+      state.setup.customHarnessOpen = false;
+      state.setup.remapModel = null;
+      state.setup.expandedPrompt = null;
+      state.setup.handoffProbe = null;
+      renderSetupWizard();
+      if (state.setup.step === 'choose') drawSetupChoiceCanvases();
+      return;
+    }
+
     renderSetupWizard();
     try {
       const [st, cat] = await Promise.all([
@@ -7070,6 +7309,9 @@
     }
     renderSetupWizard();
     if (state.setup.step === 'choose') drawSetupChoiceCanvases();
+    if (state.setup.step === 'autonomous' && typeof state._startSplashAgentWatcherIfNeeded === 'function') {
+      state._startSplashAgentWatcherIfNeeded();
+    }
     if (state.setup.step === 'backfill' && !state.setup.discover && state.setup.status && state.setup.status.kiroku_bin) {
       runBackfillDiscover({ quiet: true });
     }
@@ -7078,6 +7320,13 @@
   async function runSetupInit() {
     const s = state.setup;
     if (s.busy || !s.initDraft) return;
+    if (isFreshPreviewMode()) {
+      if (s.status) s.status.db_exists = true;
+      showToast('Preview mode: initialized Kiroku store & config.toml');
+      s.step = 'harnesses';
+      renderSetupWizard();
+      return;
+    }
     s.busy = 'Initializing Kiroku store, config.toml & ONNX model…';
     renderSetupWizard();
     try {
@@ -7098,6 +7347,14 @@
   async function runBackfillDiscover({ quiet = false } = {}) {
     const s = state.setup;
     if (s.busy || s.discovering) return;
+    if (isFreshPreviewMode()) {
+      if (!s.discover) s.discover = createFreshPreviewFixtures().discover;
+      if (!quiet) {
+        showToast(`Preview mode: scanned ${fmtNum(s.discover.total_turns)} sample turns across ${s.discover.harnesses.length} harnesses`);
+      }
+      renderSetupWizard();
+      return;
+    }
     s.discovering = true;
     s.busy = 'Scanning installed harnesses for historical transcripts…';
     renderSetupWizard();
@@ -7117,6 +7374,18 @@
 
   async function quickMapModelAlias(modelName, targetLineage) {
     const slug = targetLineage.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^[-_]+|[-_]+$/g, '');
+    if (isFreshPreviewMode()) {
+      if (!slug || !state.setup.discover) return;
+      const m = (state.setup.discover.models_discovered || []).find((x) => x.model_name === modelName);
+      if (m) {
+        m.resolved_lineage = slug;
+        m.is_fallback = false;
+      }
+      recomputePreviewByAgent(state.setup.discover);
+      showToast(`Preview mode: mapped ${modelName} → ${slug}`);
+      renderSetupWizard();
+      return;
+    }
     if (!slug || !state.configOriginal) return;
     state.setup.busy = `Mapping ${modelName} → ${slug} in config.toml…`;
     renderSetupWizard();
@@ -7153,6 +7422,25 @@
       return;
     }
     s.confirmSingleAgent = false;
+    if (isFreshPreviewMode()) {
+      const disc = s.discover || createFreshPreviewFixtures().discover;
+      const agents = s.backfillMode === 'single'
+        ? [[s.backfillTarget || (s.initDraft && s.initDraft.agent_id) || 'default', disc.total_turns]]
+        : (s.backfillTarget
+          ? (disc.by_agent || []).filter(([ag]) => ag === s.backfillTarget)
+          : (disc.by_agent || []));
+      s.backfillResult = {
+        summary: `Preview mode: generated ${agents.length} sample catch-up prompt(s)`,
+        prompts: agents.map(([lineage, turns]) => ({
+          lineage,
+          turns,
+          prompt_text: `# ${lineage.toUpperCase()} Historical Backfill Brief (Preview)\n\nRead your ${turns} imported sample turns and record key autobiographical episodes with \`kiroku_record(author_agent="${lineage}")\`.`,
+        })),
+      };
+      showToast(s.backfillResult.summary);
+      renderSetupWizard();
+      return;
+    }
     s.busy = s.backfillEmbed
       ? 'Extracting transcripts, indexing raw turns & computing ONNX embeddings…'
       : 'Extracting transcripts & generating per-lineage backfill briefs…';
@@ -7316,10 +7604,10 @@
       const probe = s.handoffProbe || null;
       const storeOk = isFreshPreview ? false : Boolean(probe ? probe.store_exists : st.db_exists);
       const daemonOk = isFreshPreview ? false : Boolean(probe && probe.daemon_online && probe.daemon_protocol >= 3);
-      const detectedHarnesses = ((state.ops && state.ops.harnesses) || []).filter((h) => h.detected);
+      const detectedHarnesses = wizardHarnesses().filter((h) => h.detected);
       const wiredCount = isFreshPreview ? 0 : detectedHarnesses.filter((h) => h.mcp_wired).length;
       const totalHarnesses = isFreshPreview
-        ? Math.max(5, detectedHarnesses.length)
+        ? detectedHarnesses.length
         : (probe ? probe.detected_harnesses_count : detectedHarnesses.length);
 
       const tracker = el('div', 'handoff-tracker');
@@ -7424,7 +7712,8 @@
       btnNext.addEventListener('click', () => { s.step = 'harnesses'; renderSetupWizard(); });
       footActions.append(btnBack, btnRun, btnNext);
     } else if (s.step === 'harnesses') {
-      const cfgOrig = state.configOriginal;
+      const isFreshPreview = isFreshPreviewMode();
+      const cfgOrig = isFreshPreview ? null : state.configOriginal;
       const g = el('div', 'cfg-group');
       const head = makeGroupTitle('DETECTED HARNESSES & PLUGINS');
       head.classList.add('with-action');
@@ -7521,7 +7810,7 @@
         agField.appendChild(el('span', 'meta-k', 'DEFAULT LINEAGE (OPTIONAL)'));
         const customAgentOpts = [
           { value: '', label: 'INHERIT MASTER DEFAULT', sub: 'omit KIROKU_AGENT_ID' },
-          ...defaultLineageOptions(ch.agentId || ''),
+          ...wizardLineageOptions(ch.agentId || ''),
         ];
         agField.appendChild(makeSelect(
           customAgentOpts,
@@ -7583,6 +7872,12 @@
         syncCustomWireState();
 
         btnWireCustom.addEventListener('click', async () => {
+          if (isFreshPreview) {
+            ch.transcriptDir = '';
+            showToast('Preview mode: saved custom MCP harness configuration');
+            renderSetupWizard();
+            return;
+          }
           s.busy = 'Wiring custom MCP harness…';
           renderSetupWizard();
           try {
@@ -7630,7 +7925,7 @@
         herdr: [{ key: 'extra_transcript_dirs', field: 'paths_extra_transcript_dirs', label: 'Exported Herdr / Extra Transcript Dirs', ph: '~/exported-herdr-logs', list: true }],
       };
 
-      const harnesses = (state.ops && state.ops.harnesses) || [];
+      const harnesses = wizardHarnesses();
       if (!harnesses.length) {
         g.appendChild(el('div', 'mono-dim', 'Initialize Kiroku first to inspect detected harnesses.'));
       } else {
@@ -7810,6 +8105,7 @@
       });
       footActions.append(btnBack, btnNext);
     } else if (s.step === 'backfill') {
+      const isFreshPreview = isFreshPreviewMode();
       if (!s.discover && !s.discovering && !s.busy && st.kiroku_bin) {
         // runBackfillDiscover sets s.discovering + s.busy and renders cleanly once; return here
         // so this outer render never appends a duplicate second copy of the backfill pane!
@@ -7827,8 +8123,21 @@
       if (unmappedModels.length) {
         const btnAutoMap = el('button', 'mini-btn accent', `AUTO-ASSIGN UNMAPPED (${unmappedModels.length})`);
         btnAutoMap.type = 'button';
-        btnAutoMap.disabled = Boolean(s.busy) || !state.configOriginal;
+        btnAutoMap.disabled = Boolean(s.busy) || (!isFreshPreview && !state.configOriginal);
         btnAutoMap.addEventListener('click', async () => {
+          if (isFreshPreview) {
+            unmappedModels.forEach((m) => {
+              const tail = String(m.model_name).split('/').pop().replace(/^~/, '').toLowerCase();
+              const base = tail.split(/[-_:.\s]+/).filter(Boolean)[0] || 'custom';
+              const slug = base.replace(/[^a-z0-9_]/g, '').slice(0, 20) || 'custom';
+              m.resolved_lineage = slug;
+              m.is_fallback = false;
+            });
+            recomputePreviewByAgent(s.discover);
+            showToast(`Preview mode: auto-assigned ${unmappedModels.length} model alias(es)`);
+            renderSetupWizard();
+            return;
+          }
           s.busy = `Auto-assigning ${unmappedModels.length} unmapped model(s)…`;
           renderSetupWizard();
           try {
@@ -7996,8 +8305,8 @@
 
               if (isEditing && m.model_name) {
                 const editor = el('div', 'model-remap-bar');
-                const existingOpts = defaultLineageOptions(m.resolved_lineage);
-                let picked = m.resolved_lineage || (state.configOriginal && state.configOriginal.default_agent_id) || 'default';
+                const existingOpts = wizardLineageOptions(m.resolved_lineage);
+                let picked = m.resolved_lineage || (!isFreshPreview && state.configOriginal && state.configOriginal.default_agent_id) || 'default';
                 const sel = makeSelect(existingOpts, picked, (v) => { picked = v; customInp.value = ''; }, { searchable: true });
                 const customInp = el('input', 'tact-input map-mini-inp');
                 customInp.placeholder = 'or type new lineage name…';
@@ -8064,7 +8373,7 @@
         );
         gRun.appendChild(warn);
       }
-      const targetOpts = [{ value: '', label: 'ALL DISCOVERED LINEAGES' }, ...defaultLineageOptions('')];
+      const targetOpts = [{ value: '', label: 'ALL DISCOVERED LINEAGES' }, ...wizardLineageOptions('')];
       gRun.appendChild(makeRow(
         'Generate Catch-Up Prompts For',
         'Leave on ALL DISCOVERED LINEAGES to generate a catch-up prompt for every AI, or pick one lineage to run first.',
@@ -8102,7 +8411,6 @@
       body.append(gScan, gRun);
 
       const freshRun = Boolean(s.backfillResult && s.backfillResult.prompts);
-      const isFreshPreview = Boolean(bootSplash.inSplashOnboarding && bootSplash.previewMode);
       const prompts = freshRun ? s.backfillResult.prompts : (isFreshPreview ? [] : (st.existing_prompts || []));
       if (prompts.length) {
         const gPrompts = el('div', 'cfg-group');
@@ -8155,11 +8463,12 @@
       btnNext.addEventListener('click', () => { s.step = 'finish'; renderSetupWizard(); });
       footActions.append(btnBack, btnExec, btnNext);
     } else if (s.step === 'finish') {
-      const cfg = state.configOriginal;
+      const isFreshPreview = isFreshPreviewMode();
+      const cfg = isFreshPreview ? null : state.configOriginal;
       const d = s.initDraft || { agent_id: (cfg && cfg.default_agent_id) || 'default' };
       s.initDraft = d;
       const discAgents = ((s.discover && s.discover.by_agent) || []).map(([ag]) => ag);
-      const baseOpts = defaultLineageOptions(d.agent_id);
+      const baseOpts = wizardLineageOptions(d.agent_id);
       const seenVals = new Set(baseOpts.map((o) => o.value.toLowerCase()));
       discAgents.forEach((ag) => {
         if (!ag || NON_AGENTS.has(ag.toLowerCase()) || seenVals.has(ag.toLowerCase())) return;
@@ -8178,11 +8487,13 @@
         'Used when a tool call or harness does not specify KIROKU_AGENT_ID.',
         makeSelect(baseOpts, currentVal, (v) => { d.agent_id = v; renderSetupWizard(); }, { searchable: true })
       ));
-      const changed = Boolean(cfg && cfg.default_agent_id !== d.agent_id);
+      const changed = isFreshPreview
+        ? Boolean(d.agent_id && d.agent_id !== 'default')
+        : Boolean(cfg && cfg.default_agent_id !== d.agent_id);
       body.appendChild(g);
 
       // Per-harness default identity assignments (clamped to each harness's available lineages!)
-      const detectedHarnesses = ((state.ops && state.ops.harnesses) || [])
+      const detectedHarnesses = wizardHarnesses()
         .filter((h) => h.detected && h.kind !== 'orchestrator' && h.slug !== 'hermes');
       if (detectedHarnesses.length) {
         s.finishHarnessAgents = s.finishHarnessAgents || {};
@@ -8203,8 +8514,10 @@
               const k = String(raw || '').trim().toLowerCase();
               if (!k || seenH.has(k)) return;
               seenH.add(k);
-              const disp = lineageNameFor(k);
-              const mod = mappedModelFor(k, h.slug);
+              const disp = isFreshPreview
+                ? (KNOWN_LINEAGE_NAMES[k] || k.replace(/[-_]+/g, ' ').replace(/\b[a-z]/g, (c) => c.toUpperCase()))
+                : lineageNameFor(k);
+              const mod = isFreshPreview ? '' : mappedModelFor(k, h.slug);
               const sub = mod && mod.toLowerCase() !== k ? `${k} · ${mod}` : (disp.toLowerCase() === k ? '' : k);
               opts.push({ value: k, label: disp, sub, color: colorFor(k), agentId: k });
             });
@@ -8249,6 +8562,22 @@
           if (unconfigured) btnAct.title = 'No models configured or observed for this harness yet';
           else if (alreadySynced) btnAct.title = `${h.name} is already wired with ${curSel.toUpperCase()}`;
           btnAct.addEventListener('click', async () => {
+            if (isFreshPreview) {
+              if (canApply) {
+                h.mcp_wired = true;
+                h.wired_agent_id = curSel;
+                delete s.finishHarnessAgents[h.slug];
+                showToast(`Preview mode: ${h.name} default set to ${curSel.toUpperCase()}`);
+                renderSetupWizard();
+              } else {
+                const prevAg = state.wizardAgent;
+                state.wizardAgent = curSel || currentVal;
+                const snip = buildHarnessPreview(h).config;
+                state.wizardAgent = prevAg;
+                copyText(snip, `${h.name} CONFIG`);
+              }
+              return;
+            }
             if (canApply) {
               s.busy = `Applying ${curSel.toUpperCase()} default to ${h.name}…`;
               renderSetupWizard();
@@ -8286,6 +8615,13 @@
       btnDone.type = 'button';
       btnDone.disabled = Boolean(s.busy);
       btnDone.addEventListener('click', async () => {
+        if (isFreshPreview) {
+          showToast(changed
+            ? `Preview mode: fallback lineage set to ${d.agent_id.toUpperCase()}`
+            : 'Preview mode: setup complete');
+          closeSetupWizard();
+          return;
+        }
         if (!changed || !state.configOriginal) {
           closeSetupWizard();
           return;
@@ -10148,6 +10484,7 @@
     if (!mount) return;
     clear(mount);
     const cfg = state.configOriginal;
+    const overviewLineages = (state.overview && Array.isArray(state.overview.lineages)) ? state.overview.lineages : [];
 
     if (!state.selectedHarnessSlug && state.ops && Array.isArray(state.ops.harnesses)) {
       const firstDet = state.ops.harnesses.find((h) => h.detected) || state.ops.harnesses[0];
@@ -10371,7 +10708,7 @@
     try {
       const res = await invoke('download_embedder_model', { preset: model.preset });
       state.embedderCatalog = await invoke('get_embedder_catalog');
-      showToast(res.summary, !res.ok);
+      showToast(res.summary, !res.installed);
     } catch (err) {
       reportFault('MODEL DOWNLOAD FAILED')(err);
     } finally {
@@ -11560,21 +11897,11 @@
           'Private markdown files on disk bypass MCP caller isolation for local tools, OS indexers, and sleep agents with read_only / autonomous filesystem access.'
         ));
       }
-      const syncMdBtn = el('button', 'mini-btn', 'SYNC MARKDOWN NOW');
+      const syncMdBtn = el('button', 'mini-btn', state.syncingMarkdown ? 'SYNCING…' : 'SYNC MARKDOWN NOW');
+      syncMdBtn.id = 'btn-sync-markdown';
       syncMdBtn.type = 'button';
-      syncMdBtn.addEventListener('click', async () => {
-        syncMdBtn.disabled = true;
-        syncMdBtn.textContent = 'SYNCING…';
-        try {
-          const res = await invoke('run_sync_markdown');
-          showToast(res.summary || 'Markdown mirror synced', !res.ok);
-        } catch (err) {
-          reportFault('Markdown sync failed')(err);
-        } finally {
-          syncMdBtn.disabled = false;
-          syncMdBtn.textContent = 'SYNC MARKDOWN NOW';
-        }
-      });
+      syncMdBtn.disabled = Boolean(state.syncingMarkdown);
+      syncMdBtn.addEventListener('click', () => runSyncMarkdownNow(syncMdBtn));
       gMd.appendChild(makeRow(
         'Sync & Prune Markdown Mirror',
         'Regenerates & prunes `<data_dir>/markdown/` from saved `config.toml`.',
@@ -11675,7 +12002,7 @@
       const gCore = el('div', 'cfg-group');
       gCore.appendChild(makeGroupTitle('SHARED CORE PROTECTION (`[core]`)'));
       const rosterSuggestions = uniqueValues([
-        ...((state.overview && state.overview.lineages) || []).map((l) => l.agent),
+        ...((state.overview && state.overview.lineages) || []).map((l) => l.agent_id),
         ...Object.keys(state.agentIdentities || {}),
         ...((d.aliases || []).map(([, target]) => target)),
       ])
@@ -12346,7 +12673,7 @@
 
     const cv = state.verifyResult;
     const heads = state.ops.integrity_heads || [];
-    const algo = heads.some((h) => String(h.algorithm || '').toLowerCase().includes('hmac'))
+    const algo = heads.some((h) => String(h.algo || '').toLowerCase().includes('hmac'))
       ? 'HMAC-256'
       : 'SHA-256';
     let chainDot = 'cyan';
@@ -12781,7 +13108,7 @@
     requestAnimationFrame(() => {
       const host = $('settings-main');
       if (!host) return;
-      const leafCandidates = host.querySelectorAll('.cfg-row, .lineage-reg-card, .model-card');
+      const leafCandidates = host.querySelectorAll('.cfg-row, .lineage-reg-card, .model-card, .embed-model-row');
       const groupCandidates = host.querySelectorAll('.cfg-group');
       let hit = null;
       for (const node of leafCandidates) {
@@ -13461,7 +13788,7 @@
       else if (k.startsWith('[paths]')) dirtySecs.add('paths');
       else if (k.startsWith('[watcher]') || k.startsWith('[embedder]') || k.startsWith('[reranker]') || k.startsWith('[search]')) dirtySecs.add('watcher');
       else if (k.startsWith('[markdown]') || k.startsWith('[backup]')) dirtySecs.add('backup');
-      else if (k.startsWith('[integrity]') || k.startsWith('[http]')) dirtySecs.add('security');
+      else if (k.startsWith('[integrity]') || k.startsWith('[core]') || k.startsWith('[http]')) dirtySecs.add('security');
     });
     document.querySelectorAll('[data-dirty-sec]').forEach((dot) => {
       dot.classList.toggle('hidden', !dirtySecs.has(dot.dataset.dirtySec));
@@ -14916,7 +15243,7 @@
     if (state.previewBadge === 'update') {
       return { kind: 'update', tooltip: 'Kiroku Chronicle — Update Available (Preview)' };
     }
-    if (state.configOriginal && state.configOriginal.parse_error) {
+    if (state.configOriginal && state.configOriginal.config_error) {
       return { kind: 'alert', tooltip: 'Kiroku Chronicle — config.toml parse error' };
     }
     if (state.verifyResult && state.verifyResult.ok === false) {
@@ -15979,6 +16306,7 @@
   $('btn-fault-setup').addEventListener('click', () => openSetupWizard('choose'));
   $('setup-backdrop').addEventListener('click', (e) => { if (e.target === $('setup-backdrop')) closeSetupWizard(); });
   document.querySelectorAll('.setup-step').forEach((btn) => btn.addEventListener('click', () => {
+    if (state.setup.busy) return;
     state.setup.step = btn.dataset.step;
     $('setup-body').scrollTop = 0;
     renderSetupWizard();
@@ -16081,16 +16409,24 @@
         return;
       }
     }
+    if (bootSplash.active) {
+      if (bootSplash.inSplashOnboarding && e.key === 'Escape') {
+        if (activeDropdownCloser) closeActiveDropdown();
+        else if (setupOpen()) closeSetupWizard();
+      }
+      return;
+    }
     const inInput = document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'TEXTAREA');
-    const anyModal = cmdkOpen() || spotOpen() || setupOpen() || updateOpen() || reembedOpen() || postUpdateOpen() || reportOpen() || avatarCropOpen() || hmacOpen();
+    const blockingModal = setupOpen() || hmacOpen() || updateOpen() || reembedOpen() || postUpdateOpen() || reportOpen() || avatarCropOpen();
+    const anyModal = cmdkOpen() || spotOpen() || blockingModal;
     const hasMod = e.metaKey || e.ctrlKey || e.altKey;
 
-    if (matchesKeybind(e, 'cmdk') && (hasMod || (!inInput && !anyModal))) {
+    if (matchesKeybind(e, 'cmdk') && !blockingModal && (hasMod || (!inInput && !anyModal))) {
       e.preventDefault();
       if (cmdkOpen()) closeCmdk(); else openCmdk();
       return;
     }
-    if (matchesKeybind(e, 'spotlight_mod') && (hasMod || (!inInput && !anyModal))) {
+    if (matchesKeybind(e, 'spotlight_mod') && !blockingModal && (hasMod || (!inInput && !anyModal))) {
       e.preventDefault();
       openSpotlight();
       return;
@@ -16431,21 +16767,37 @@
     state._resumeBootAfterOnboarding = retryBootFlow;
 
     const startSplashAgentWatcherIfNeeded = () => {
-      if (!bootSplash.inSplashOnboarding || bootSplash.previewMode) return;
+      if (!setupOpen() || state.setup.step !== 'autonomous' || bootSplash.previewMode) return;
       stopSplashAgentWatcher();
+      const wasAlreadyReady = !bootSplash.inSplashOnboarding
+        && Boolean(state.setup.status && state.setup.status.db_exists)
+        && Boolean(state.ops && state.ops.daemon_socket_present);
       bootSplash.agentWatchTimer = setInterval(async () => {
-        if (!bootSplash.inSplashOnboarding || !setupOpen() || state.setup.step !== 'autonomous') {
+        if (!setupOpen() || state.setup.step !== 'autonomous' || bootSplash.previewMode) {
           stopSplashAgentWatcher();
           return;
         }
         const probe = await invoke('boot_preflight').catch(() => null);
-        state.setup.handoffProbe = probe;
-        if (probe && probe.store_exists && probe.daemon_online && probe.daemon_protocol >= 3) {
+        if (!setupOpen() || state.setup.step !== 'autonomous' || bootSplash.previewMode) {
           stopSplashAgentWatcher();
-          closeSetupWizard();
           return;
         }
-        if (setupOpen() && state.setup.step === 'autonomous') renderSetupWizard();
+        state.setup.handoffProbe = probe;
+        if (probe && probe.store_exists && probe.daemon_online && probe.daemon_protocol >= 3) {
+          if (bootSplash.inSplashOnboarding) {
+            stopSplashAgentWatcher();
+            closeSetupWizard();
+            return;
+          }
+          if (!wasAlreadyReady) {
+            stopSplashAgentWatcher();
+            closeSetupWizard();
+            refreshAll();
+            showToast('Store & daemon ready ✓');
+            return;
+          }
+        }
+        renderSetupWizard();
       }, 2000);
     };
     state._startSplashAgentWatcherIfNeeded = startSplashAgentWatcherIfNeeded;

@@ -3547,9 +3547,14 @@ impl DesktopStore {
             .parse()
             .context("existing config.toml has a TOML syntax error; fix it before saving")?;
 
+        let mut cfg_snap: Option<RedactedConfigSnapshot> = None;
         let mut applied = 0usize;
         for ch in &req.changes {
-            apply_validated_config_change(&mut doc, ch)?;
+            if ch.section.trim() == "integrity" && ch.key.trim() == "key_file" && cfg_snap.is_none()
+            {
+                cfg_snap = Some(self.read_config_redacted()?);
+            }
+            apply_validated_config_change(&mut doc, ch, data_dir, cfg_snap.as_ref())?;
             applied += 1;
         }
         if let Some(agents) = &req.sleep_agents {
@@ -3839,6 +3844,7 @@ impl DesktopStore {
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)?;
             }
+            reject_symlink(&target)?;
             let raw = if target.exists() {
                 std::fs::read_to_string(&target)?
             } else {
@@ -3878,12 +3884,8 @@ impl DesktopStore {
             env_tbl["KIROKU_AGENT_ID"] = toml_edit::value(ag);
             env_tbl["KIROKU_BRIEF_BUDGET"] = toml_edit::value(budget_clamped.to_string());
 
-            if target.exists() {
-                let _ = std::fs::copy(&target, target.with_extension("toml.kiroku.bak"));
-            }
-            let tmp = target.with_extension(format!("kiroku.tmp.{}", std::process::id()));
-            std::fs::write(&tmp, doc.to_string())?;
-            std::fs::rename(&tmp, &target)?;
+            write_safe_backup(&target, "toml.kiroku.bak")?;
+            write_private_atomic(&target, doc.to_string().as_bytes())?;
             return Ok(CliActionResult {
                 ok: true,
                 summary: format!("Wired MCP for {h_norm} (agent={ag})"),
@@ -3896,19 +3898,41 @@ impl DesktopStore {
                 user_home_dir().ok_or_else(|| anyhow::anyhow!("cannot determine home dir"))?;
             let primary = home.join(".config").join("opencode").join("opencode.jsonc");
             let fallback = home.join(".config").join("opencode").join("opencode.json");
-            let target = if primary.exists() || !fallback.exists() {
-                primary
-            } else {
-                fallback
-            };
+            let target =
+                if primary.symlink_metadata().is_ok() || fallback.symlink_metadata().is_err() {
+                    primary
+                } else {
+                    fallback
+                };
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)?;
             }
+            reject_symlink(&target)?;
             let mut doc: serde_json::Value = if target.exists() {
                 let raw = std::fs::read_to_string(&target)?;
                 let cleaned = strip_jsonc_comments_and_trailing_commas(&raw);
-                serde_json::from_str(&cleaned)
-                    .with_context(|| format!("failed to parse {}", target.display()))?
+                let parsed: serde_json::Value = serde_json::from_str(&cleaned)
+                    .with_context(|| format!("failed to parse {}", target.display()))?;
+                if jsonc_has_comments(&raw) {
+                    if let Some(spliced) =
+                        splice_opencode_kiroku_env_in_place(&raw, ag, &budget_clamped.to_string())
+                    {
+                        write_safe_backup(&target, "kiroku.bak")?;
+                        write_private_atomic(&target, spliced.as_bytes())?;
+                        return Ok(CliActionResult {
+                            ok: true,
+                            summary: format!("Wired MCP for opencode (agent={ag})"),
+                            detail: Some(format!(
+                                "Updated {} in place (preserved JSONC comments)",
+                                target.display()
+                            )),
+                        });
+                    }
+                    anyhow::bail!(
+                        "opencode.jsonc contains comments; refusing to strip comments — paste the snippet from COPY CFG or use opencode.json"
+                    );
+                }
+                parsed
             } else {
                 serde_json::json!({})
             };
@@ -3938,12 +3962,9 @@ impl DesktopStore {
             } else {
                 mcp_obj.insert("kiroku".to_string(), entry);
             }
-            if target.exists() {
-                let _ = std::fs::copy(&target, target.with_extension("kiroku.bak"));
-            }
-            let tmp = target.with_extension(format!("kiroku.tmp.{}", std::process::id()));
-            std::fs::write(&tmp, serde_json::to_string_pretty(&doc)? + "\n")?;
-            std::fs::rename(&tmp, &target)?;
+            write_safe_backup(&target, "kiroku.bak")?;
+            let rendered = serde_json::to_string_pretty(&doc)? + "\n";
+            write_private_atomic(&target, rendered.as_bytes())?;
             return Ok(CliActionResult {
                 ok: true,
                 summary: format!("Wired MCP for opencode (agent={ag})"),
@@ -4210,7 +4231,7 @@ impl DesktopStore {
                 o.iter()
                     .filter_map(|(lineage, path_v)| {
                         let p = path_v.as_str()?;
-                        let text = std::fs::read_to_string(p).unwrap_or_default();
+                        let text = read_confined_backfill_prompt(data_dir, Path::new(p))?;
                         Some(BackfillPromptItem {
                             lineage: lineage.clone(),
                             prompt_path: p.to_string(),
@@ -4385,11 +4406,21 @@ impl DesktopStore {
             .map(|s| s.to_string())
             .unwrap_or_else(default_hmac_key_path_display);
         let expanded = expand_tilde_path(&raw_target, home.as_deref());
+        if Path::new(&raw_target)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+            || expanded
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            anyhow::bail!("HMAC key path cannot contain parent traversal (`..`)");
+        }
         if !expanded.is_absolute() {
             anyhow::bail!(
                 "HMAC key path must be an absolute path (e.g. ~/.config/kiroku/hmac.key)"
             );
         }
+        reject_symlink(&expanded)?;
         let resolved = resolve_lexical_canonical(&expanded)?;
         validate_safe_hmac_key_path(&resolved, data_dir, &cfg, home.as_deref())?;
 
@@ -4757,6 +4788,15 @@ impl DesktopStore {
     /// a user-specified JSON config file (`mcpServers` / `context_servers` / `mcp`) and/or adding
     /// an extra transcript directory into `[paths] extra_transcript_dirs`.
     pub fn apply_custom_mcp_json(&self, req: &CustomMcpApplyRequest) -> Result<CliActionResult> {
+        let home = user_home_dir();
+        self.apply_custom_mcp_json_with_home(req, home.as_deref())
+    }
+
+    fn apply_custom_mcp_json_with_home(
+        &self,
+        req: &CustomMcpApplyRequest,
+        home: Option<&Path>,
+    ) -> Result<CliActionResult> {
         let data_dir = self.data_dir();
         let container = req.container_key.trim();
         if !matches!(container, "mcpServers" | "context_servers" | "mcp") {
@@ -4775,24 +4815,41 @@ impl DesktopStore {
 
         let mut actions: Vec<String> = Vec::new();
 
-        // 1. Optional safe JSON merge into target MCP client config file
+        // 1. Optional safe JSON merge into target MCP client config file (strictly confined under $HOME)
         if let Some(raw_path) = req
             .config_path
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let home = user_home_dir();
-            let target = expand_tilde_path(raw_path, home.as_deref());
+            let home_dir =
+                home.ok_or_else(|| anyhow::anyhow!("cannot determine user home directory"))?;
+            if Path::new(raw_path)
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                anyhow::bail!("MCP config path cannot contain parent traversal (`..`)");
+            }
+            let target = expand_tilde_path(raw_path, Some(home_dir));
+            if target
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                anyhow::bail!("MCP config path cannot contain parent traversal (`..`)");
+            }
             if !target.is_absolute() {
                 anyhow::bail!("MCP config path must be absolute or start with ~/");
             }
-            if target
-                .symlink_metadata()
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false)
-            {
-                anyhow::bail!("refusing to write through symlink: {}", target.display());
+            reject_symlink(&target)?;
+            let canon_home =
+                std::fs::canonicalize(home_dir).unwrap_or_else(|_| home_dir.to_path_buf());
+            let resolved_target = resolve_lexical_canonical(&target)?;
+            if resolved_target == canon_home || !resolved_target.starts_with(&canon_home) {
+                anyhow::bail!(
+                    "refusing to write MCP config outside user home directory ({}): {}",
+                    canon_home.display(),
+                    target.display()
+                );
             }
             let mut doc: serde_json::Value = if target.exists() {
                 let raw = std::fs::read_to_string(&target)
@@ -4860,13 +4917,9 @@ impl DesktopStore {
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            if target.exists() {
-                let bak = target.with_extension("json.kiroku.bak");
-                let _ = std::fs::copy(&target, &bak);
-            }
-            let tmp = target.with_extension(format!("kiroku.tmp.{}", std::process::id()));
-            std::fs::write(&tmp, serde_json::to_string_pretty(&doc)? + "\n")?;
-            std::fs::rename(&tmp, &target)?;
+            write_safe_backup(&target, "json.kiroku.bak")?;
+            let rendered = serde_json::to_string_pretty(&doc)? + "\n";
+            write_private_atomic(&target, rendered.as_bytes())?;
             actions.push(format!("wired {container}.kiroku in {}", target.display()));
         }
 
@@ -4971,7 +5024,8 @@ impl DesktopStore {
         let data_dir = self.data_dir();
         let current = env!("CARGO_PKG_VERSION").to_string();
         let cli_version = detect_kiroku_cli_version(data_dir);
-        let (check_enabled, repo, interval_hours) = read_updates_config(data_dir);
+        let (check_enabled, _, interval_hours) = read_updates_config(data_dir);
+        let repo = CANONICAL_UPDATE_REPO;
         let now_secs = now_unix_secs();
 
         if !force && !check_enabled {
@@ -5029,7 +5083,7 @@ impl DesktopStore {
         {
             Ok(resp) => match resp.into_json::<serde_json::Value>() {
                 Ok(body) => {
-                    let parsed = parse_github_release_json(&body, &repo, &current, cli_version);
+                    let parsed = parse_github_release_json(&body, repo, &current, cli_version);
                     AppUpdateInfo {
                         check_enabled,
                         from_cache: false,
@@ -5094,7 +5148,7 @@ impl DesktopStore {
         let canonical_tag = format!("v{clean_ver}");
         let data_dir = self.data_dir();
         let current = env!("CARGO_PKG_VERSION").to_string();
-        let (_, repo, _) = read_updates_config(data_dir);
+        let repo = CANONICAL_UPDATE_REPO;
         let mut steps: Vec<ReconcileStep> = Vec::new();
 
         let url = format!("https://api.github.com/repos/{repo}/releases/tags/{canonical_tag}");
@@ -5111,7 +5165,7 @@ impl DesktopStore {
             .into_json()
             .map_err(|e| anyhow::anyhow!("failed to parse release {canonical_tag}: {e}"))?;
 
-        let rel = parse_github_release_json(&body, &repo, &current, None);
+        let rel = parse_github_release_json(&body, repo, &current, None);
 
         // 1. Pre-update WAL-safe backup (best-effort if backup destinations are configured)
         match self.run_backup_now() {
@@ -5157,7 +5211,7 @@ impl DesktopStore {
             });
         };
 
-        if !is_trusted_release_download_url(&asset.download_url, &repo, &canonical_tag, &asset.name)
+        if !is_trusted_release_download_url(&asset.download_url, repo, &canonical_tag, &asset.name)
         {
             anyhow::bail!(
                 "refusing untrusted installer asset URL: {}",
@@ -5180,7 +5234,7 @@ impl DesktopStore {
             .set("User-Agent", &format!("kiroku-chronicle/{current}"))
             .call()
             .map_err(|e| anyhow::anyhow!("download failed for {safe_name}: {e}"))?;
-        if !is_trusted_final_asset_url(resp.get_url(), &repo, &canonical_tag) {
+        if !is_trusted_final_asset_url(resp.get_url(), repo, &canonical_tag) {
             anyhow::bail!(
                 "refusing installer redirect to untrusted host: {}",
                 resp.get_url()
@@ -5226,7 +5280,7 @@ impl DesktopStore {
             );
         };
         let sums_name = sums_url.rsplit('/').next().unwrap_or("");
-        if !is_trusted_release_download_url(sums_url, &repo, &canonical_tag, sums_name) {
+        if !is_trusted_release_download_url(sums_url, repo, &canonical_tag, sums_name) {
             let _ = std::fs::remove_file(&tmp);
             anyhow::bail!("refusing untrusted SHA256SUMS URL: {sums_url}");
         }
@@ -5238,7 +5292,7 @@ impl DesktopStore {
                 let _ = std::fs::remove_file(&tmp);
                 anyhow::anyhow!("failed to download SHA256SUMS: {e}")
             })?;
-        if !is_trusted_final_asset_url(sums_resp.get_url(), &repo, &canonical_tag) {
+        if !is_trusted_final_asset_url(sums_resp.get_url(), repo, &canonical_tag) {
             let _ = std::fs::remove_file(&tmp);
             anyhow::bail!(
                 "refusing SHA256SUMS redirect to untrusted host: {}",
@@ -5268,18 +5322,19 @@ impl DesktopStore {
             detail: format!("SHA-256 verified ({}…)", &actual_sha[..12]),
         });
 
-        // 4. Clean daemon stop + stage post-update handoff marker so next boot runs reconciliation
+        // 4. Clean daemon stop (fail-closed!) + stage post-update handoff marker so next boot runs reconciliation
         if probe_daemon_live(data_dir).0 {
             let stopped = stop_running_daemon(data_dir);
+            if !stopped || probe_daemon_live(data_dir).0 {
+                anyhow::bail!(
+                    "refusing to launch installer for {canonical_tag}: running Kiroku daemon did not stop cleanly; stop the daemon manually and retry"
+                );
+            }
             steps.push(ReconcileStep {
                 id: "daemon_stop".into(),
                 label: "Drain & stop daemon".into(),
-                status: if stopped { "ok" } else { "warn" }.into(),
-                detail: if stopped {
-                    "Shared daemon drained and stopped cleanly.".into()
-                } else {
-                    "Shutdown sent; daemon finishing active work.".into()
-                },
+                status: "ok".into(),
+                detail: "Shared daemon drained and stopped cleanly.".into(),
             });
         }
 
@@ -5780,9 +5835,11 @@ fn verify_allowed_path_in_data_dir(canonical_root: &Path, candidate: &Path) -> R
     Ok(canonical_target)
 }
 
+const CANONICAL_UPDATE_REPO: &str = "GBMilady/kiroku";
+
 fn read_updates_config(data_dir: &Path) -> (bool, String, u64) {
     let mut enabled = true;
-    let mut repo = "GBMilady/kiroku".to_string();
+    let repo = CANONICAL_UPDATE_REPO.to_string();
     let mut interval_hours = 24u64;
     if let Ok(raw) = std::fs::read_to_string(data_dir.join("config.toml"))
         && let Ok(val) = toml::from_str::<toml::Value>(&raw)
@@ -5794,24 +5851,8 @@ fn read_updates_config(data_dir: &Path) -> (bool, String, u64) {
         if let Some(h) = u.get("check_interval_hours").and_then(|v| v.as_integer()) {
             interval_hours = h.clamp(1, 168) as u64;
         }
-        if let Some(r) = u.get("repo").and_then(|v| v.as_str())
-            && let Some(clean) = sanitize_github_repo_slug(r)
-        {
-            repo = clean;
-        }
     }
     (enabled, repo, interval_hours)
-}
-
-fn sanitize_github_repo_slug(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_matches('/');
-    let mut parts = trimmed.split('/');
-    let owner = parts.next()?;
-    let name = parts.next()?;
-    if parts.next().is_some() || !is_safe_slug(owner) || !is_safe_slug(name) {
-        return None;
-    }
-    Some(format!("{owner}/{name}"))
 }
 
 fn sanitize_semver_tag(raw: &str) -> Option<String> {
@@ -6400,10 +6441,30 @@ fn summarize_sync_markdown_output(stdout: &str) -> String {
     }
 }
 
+fn read_confined_backfill_prompt(data_dir: &Path, candidate: &Path) -> Option<String> {
+    let meta = candidate.symlink_metadata().ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let canon_extracted = std::fs::canonicalize(data_dir.join("extracted")).ok()?;
+    let canon_prompt = std::fs::canonicalize(candidate).ok()?;
+    if !canon_prompt.starts_with(&canon_extracted) {
+        return None;
+    }
+    std::fs::read_to_string(&canon_prompt).ok()
+}
+
 fn load_existing_backfill_prompts(data_dir: &Path) -> Vec<BackfillPromptItem> {
     let prompts_dir = data_dir.join("extracted").join("backfill_prompts");
     let lineages_dir = data_dir.join("extracted").join("lineages");
     let legacy_digests_dir = data_dir.join("extracted").join("backfill_digests");
+    if prompts_dir
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Vec::new();
+    }
     let Ok(entries) = std::fs::read_dir(&prompts_dir) else {
         return Vec::new();
     };
@@ -6413,7 +6474,7 @@ fn load_existing_backfill_prompts(data_dir: &Path) -> Vec<BackfillPromptItem> {
             let p = e.path();
             let name = p.file_name()?.to_str()?;
             let lineage = name.strip_suffix("_backfill.md")?.to_string();
-            let prompt_text = std::fs::read_to_string(&p).ok()?;
+            let prompt_text = read_confined_backfill_prompt(data_dir, &p)?;
             let primary_digest = lineages_dir.join(format!("{lineage}_history.md"));
             let legacy_digest = legacy_digests_dir.join(format!("{lineage}_digest.md"));
             let digest_path = if primary_digest.is_file() {
@@ -6473,6 +6534,48 @@ fn short_sha(s: &str) -> &str {
     }
 }
 
+fn reject_symlink(path: &Path) -> Result<()> {
+    if path
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        anyhow::bail!("refusing to operate on symlink: {}", path.display());
+    }
+    Ok(())
+}
+
+fn write_safe_backup(target: &Path, bak_ext: &str) -> Result<Option<PathBuf>> {
+    let meta = match target.symlink_metadata() {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("failed to stat {}", target.display())),
+    };
+    if meta.file_type().is_symlink() {
+        anyhow::bail!("refusing to back up symlink: {}", target.display());
+    }
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let bak = target.with_extension(bak_ext);
+    reject_symlink(&bak)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = opts
+        .open(target)
+        .with_context(|| format!("failed to open {} for backup", target.display()))?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut f, &mut bytes)
+        .with_context(|| format!("failed to read {} for backup", target.display()))?;
+    write_private_atomic(&bak, &bytes)?;
+    Ok(Some(bak))
+}
+
 fn write_private_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write as _;
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
@@ -6493,6 +6596,7 @@ fn write_private_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
+        opts.custom_flags(libc::O_NOFOLLOW);
     }
     let write_res = (|| -> Result<()> {
         let mut f = opts
@@ -6783,6 +6887,7 @@ fn validate_safe_hmac_key_path(
     cfg: &RedactedConfigSnapshot,
     home: Option<&Path>,
 ) -> Result<()> {
+    reject_symlink(resolved_key)?;
     let check_forbidden_root = |label: &str, raw_root: &Path| -> Result<()> {
         let root = std::fs::canonicalize(raw_root).unwrap_or_else(|_| raw_root.to_path_buf());
         if resolved_key == root || resolved_key.starts_with(&root) {
@@ -6902,9 +7007,95 @@ fn json_as_str<'a>(val: &'a serde_json::Value, field: &str) -> Result<&'a str> {
         .ok_or_else(|| anyhow::anyhow!("{field} must be a string"))
 }
 
+fn validate_http_bind(raw: &str) -> Result<()> {
+    let s = raw.trim();
+    if s.is_empty() {
+        anyhow::bail!("[http].bind cannot be empty");
+    }
+    let (host, port_str, is_bracketed) = if let Some(rest) = s.strip_prefix('[') {
+        let (h, p) = rest.split_once("]:").ok_or_else(|| {
+            anyhow::anyhow!("[http].bind must be formatted as host:port (e.g. [::1]:47717)")
+        })?;
+        (h, p, true)
+    } else {
+        let (h, p) = s.rsplit_once(':').ok_or_else(|| {
+            anyhow::anyhow!("[http].bind must be formatted as host:port (e.g. 127.0.0.1:47717)")
+        })?;
+        if h.contains(':') {
+            anyhow::bail!("[http].bind IPv6 hosts must be bracketed (e.g. [::1]:47717)");
+        }
+        (h, p, false)
+    };
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| anyhow::anyhow!("[http].bind port must be in 1..=65535"))?;
+    if port == 0 {
+        anyhow::bail!("[http].bind port must be in 1..=65535");
+    }
+    let host_allowed = if is_bracketed {
+        host.parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|v6| v6.is_loopback())
+    } else if host.eq_ignore_ascii_case("localhost") {
+        true
+    } else if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
+        let o = v4.octets();
+        v4.is_loopback() || (o[0] == 100 && (64..=127).contains(&o[1]))
+    } else {
+        false
+    };
+    if !host_allowed {
+        anyhow::bail!(
+            "[http].bind host '{host}' is not allowed; must be loopback (127.0.0.1, ::1, localhost) or Tailscale CGNAT IPv4 (100.64.0.0/10)"
+        );
+    }
+    Ok(())
+}
+
+fn validate_http_token_file(raw: &str, data_dir: &Path) -> Result<()> {
+    if Path::new(raw)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        anyhow::bail!("[http].token_file cannot contain parent traversal (`..`)");
+    }
+    let home = user_home_dir();
+    let expanded = expand_tilde_path(raw, home.as_deref());
+    let candidate = if expanded.is_absolute() {
+        expanded
+    } else {
+        data_dir.join(expanded)
+    };
+    if candidate
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        anyhow::bail!("[http].token_file cannot contain parent traversal (`..`)");
+    }
+    reject_symlink(&candidate)?;
+    let canon_data = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let resolved = resolve_lexical_canonical(&candidate)?;
+    if resolved == canon_data || !resolved.starts_with(&canon_data) {
+        anyhow::bail!(
+            "[http].token_file must resolve strictly inside data_dir ({})",
+            canon_data.display()
+        );
+    }
+    // Reject symlinks on any existing intermediate path component inside data_dir.
+    if let Ok(rel) = candidate.strip_prefix(data_dir) {
+        let mut cur = data_dir.to_path_buf();
+        for comp in rel.components() {
+            cur.push(comp);
+            reject_symlink(&cur)?;
+        }
+    }
+    Ok(())
+}
+
 fn apply_validated_config_change(
     doc: &mut toml_edit::DocumentMut,
     ch: &ConfigChange,
+    data_dir: &Path,
+    cfg_snap: Option<&RedactedConfigSnapshot>,
 ) -> Result<()> {
     let sec = ch.section.trim();
     let key = ch.key.trim();
@@ -7147,8 +7338,8 @@ fn apply_validated_config_change(
         }
         ("sleep", "idle_mins") => {
             let n = json_as_i64(val, &field)?;
-            if !(1..=1440).contains(&n) {
-                anyhow::bail!("{field} must be between 1 and 1440");
+            if !(0..=1440).contains(&n) {
+                anyhow::bail!("{field} must be between 0 and 1440");
             }
             toml_edit::value(n)
         }
@@ -7268,7 +7459,65 @@ fn apply_validated_config_change(
             }
             toml_edit::value(n)
         }
-        ("integrity", "key_file") => toml_edit::value(json_as_str(val, &field)?),
+        ("integrity", "key_file") => {
+            let s = json_as_str(val, &field)?.trim();
+            if !s.is_empty() {
+                if Path::new(s)
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    anyhow::bail!("[integrity].key_file cannot contain parent traversal (`..`)");
+                }
+                let home = user_home_dir();
+                let expanded = expand_tilde_path(s, home.as_deref());
+                if expanded
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    anyhow::bail!("[integrity].key_file cannot contain parent traversal (`..`)");
+                }
+                if !expanded.is_absolute() {
+                    anyhow::bail!(
+                        "[integrity].key_file must be an absolute path (e.g. ~/.config/kiroku/hmac.key)"
+                    );
+                }
+                reject_symlink(&expanded)?;
+                let resolved = resolve_lexical_canonical(&expanded)?;
+                let mut effective_cfg = cfg_snap
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "missing config snapshot for [integrity].key_file validation"
+                        )
+                    })?
+                    .clone();
+                if let Some(backup_tbl) = doc.get("backup").and_then(|v| v.as_table()) {
+                    if let Some(arr) = backup_tbl.get("dest").and_then(|v| v.as_array()) {
+                        for item in arr.iter().filter_map(|x| x.as_str()) {
+                            let st = item.to_string();
+                            if !effective_cfg.backup_dests_configured.contains(&st) {
+                                effective_cfg.backup_dests_configured.push(st);
+                            }
+                        }
+                    }
+                    if let Some(arr) = backup_tbl.get("transcript_dest").and_then(|v| v.as_array())
+                    {
+                        for item in arr.iter().filter_map(|x| x.as_str()) {
+                            let st = item.to_string();
+                            if !effective_cfg.backup_transcript_dests.contains(&st) {
+                                effective_cfg.backup_transcript_dests.push(st);
+                            }
+                        }
+                    }
+                    if let Some(v) = backup_tbl.get("vault_dir").and_then(|v| v.as_str())
+                        && !v.trim().is_empty()
+                    {
+                        effective_cfg.backup_vault_dir = Some(v.to_string());
+                    }
+                }
+                validate_safe_hmac_key_path(&resolved, data_dir, &effective_cfg, home.as_deref())?;
+            }
+            toml_edit::value(s)
+        }
         ("core", "shared_writers") => {
             let arr = val
                 .as_array()
@@ -7288,10 +7537,15 @@ fn apply_validated_config_change(
         }
         ("core", "confirm_major_rewrites") => toml_edit::value(json_as_bool(val, &field)?),
         ("http", "enabled") => toml_edit::value(json_as_bool(val, &field)?),
-        ("http", "bind" | "token_file") => {
+        ("http", "bind") => {
             let s = json_as_str(val, &field)?.trim();
-            if key == "bind" && s.is_empty() {
-                anyhow::bail!("{field} cannot be empty");
+            validate_http_bind(s)?;
+            toml_edit::value(s)
+        }
+        ("http", "token_file") => {
+            let s = json_as_str(val, &field)?.trim();
+            if !s.is_empty() {
+                validate_http_token_file(s, data_dir)?;
             }
             toml_edit::value(s)
         }
@@ -7819,16 +8073,20 @@ fn user_standalone_cli_candidates() -> Vec<PathBuf> {
     }
     #[cfg(windows)]
     {
-        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-            vec![
-                PathBuf::from(local)
-                    .join("kiroku")
-                    .join("bin")
-                    .join("kiroku.exe"),
-            ]
-        } else {
-            Vec::new()
+        let mut out = Vec::new();
+        if let Some(home) = user_home_dir() {
+            out.push(home.join("Kiroku").join("bin").join("kiroku.exe"));
         }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            let cand = PathBuf::from(local)
+                .join("kiroku")
+                .join("bin")
+                .join("kiroku.exe");
+            if !out.contains(&cand) {
+                out.push(cand);
+            }
+        }
+        out
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -7895,10 +8153,64 @@ fn find_out_of_sync_standalone_cli(sidecar: &Path, sidecar_ver: Option<&str>) ->
 }
 
 fn sync_standalone_cli_with_sidecar(sidecar: &Path) -> (Vec<String>, bool) {
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = sidecar;
         (Vec::new(), false)
+    }
+
+    #[cfg(windows)]
+    {
+        let mut notes = Vec::new();
+        let mut had_warn = false;
+        if !sidecar.is_file() {
+            return (notes, had_warn);
+        }
+        let sidecar_ver = detect_binary_version(sidecar);
+        let candidates = user_standalone_cli_candidates();
+        for cand in candidates {
+            if !cand.is_file() {
+                continue;
+            }
+            if !is_cli_out_of_sync(sidecar, sidecar_ver.as_deref(), &cand) {
+                continue;
+            }
+            let Some(parent) = cand.parent() else {
+                continue;
+            };
+            if !is_dir_writable(parent) {
+                continue;
+            }
+            let Some(name) = cand.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let staged = parent.join(format!("{name}.new.{}", std::process::id()));
+            let backup = parent.join(format!("{name}.old.{}", std::process::id()));
+            let _ = std::fs::remove_file(&staged);
+            let _ = std::fs::remove_file(&backup);
+            let res = std::fs::copy(sidecar, &staged).and_then(|_| {
+                std::fs::rename(&cand, &backup)?;
+                match std::fs::rename(&staged, &cand) {
+                    Ok(()) => {
+                        let _ = std::fs::remove_file(&backup);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        let _ = std::fs::rename(&backup, &cand);
+                        Err(e)
+                    }
+                }
+            });
+            match res {
+                Ok(()) => notes.push(format!("Synced CLI at {}", cand.display())),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&staged);
+                    had_warn = true;
+                    notes.push(format!("CLI sync skipped at {}: {e}", cand.display()));
+                }
+            }
+        }
+        (notes, had_warn)
     }
 
     #[cfg(unix)]
@@ -8930,13 +9242,12 @@ fn is_orchestrator_harness(canon: &str) -> bool {
 }
 
 fn strip_jsonc_comments_and_trailing_commas(raw: &str) -> String {
-    let bytes = raw.as_bytes();
+    // Pass 1: strip `//` and `/* ... */` comments outside JSON strings, preserving all UTF-8 scalar values.
     let mut no_comments = String::with_capacity(raw.len());
-    let mut i = 0usize;
+    let mut it = raw.char_indices().peekable();
     let mut in_str = false;
     let mut escaped = false;
-    while i < bytes.len() {
-        let ch = bytes[i] as char;
+    while let Some((_, ch)) = it.next() {
         if in_str {
             no_comments.push(ch);
             if escaped {
@@ -8946,51 +9257,43 @@ fn strip_jsonc_comments_and_trailing_commas(raw: &str) -> String {
             } else if ch == '"' {
                 in_str = false;
             }
-            i += 1;
             continue;
         }
         if ch == '"' {
             in_str = true;
             no_comments.push(ch);
-            i += 1;
             continue;
         }
-        if ch == '/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if ch == '/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                if bytes[i] == b'\n' {
+        if ch == '/' && matches!(it.peek(), Some(&(_, '/'))) {
+            it.next();
+            for (_, c) in it.by_ref() {
+                if c == '\n' {
                     no_comments.push('\n');
+                    break;
                 }
-                i += 1;
             }
-            i = (i + 2).min(bytes.len());
             continue;
         }
-        // Preserve multi-byte UTF-8 safely
-        let rest = &raw[i..];
-        if let Some(c) = rest.chars().next() {
-            no_comments.push(c);
-            i += c.len_utf8();
-        } else {
-            break;
+        if ch == '/' && matches!(it.peek(), Some(&(_, '*'))) {
+            it.next();
+            while let Some((_, c)) = it.next() {
+                if c == '\n' {
+                    no_comments.push('\n');
+                } else if c == '*' && matches!(it.peek(), Some(&(_, '/'))) {
+                    it.next();
+                    break;
+                }
+            }
+            continue;
         }
+        no_comments.push(ch);
     }
 
-    // Strip trailing commas before `}` or `]` outside strings
-    let nb = no_comments.as_bytes();
+    // Pass 2: strip trailing commas before `}` or `]` outside strings, preserving all UTF-8 scalar values.
     let mut out = String::with_capacity(no_comments.len());
-    let mut j = 0usize;
     in_str = false;
     escaped = false;
-    while j < nb.len() {
-        let ch = nb[j] as char;
+    for (idx, ch) in no_comments.char_indices() {
         if in_str {
             out.push(ch);
             if escaped {
@@ -9000,34 +9303,239 @@ fn strip_jsonc_comments_and_trailing_commas(raw: &str) -> String {
             } else if ch == '"' {
                 in_str = false;
             }
-            j += 1;
             continue;
         }
         if ch == '"' {
             in_str = true;
             out.push(ch);
-            j += 1;
             continue;
         }
         if ch == ',' {
-            let mut k = j + 1;
-            while k < nb.len() && nb[k].is_ascii_whitespace() {
-                k += 1;
-            }
-            if k < nb.len() && matches!(nb[k], b'}' | b']') {
-                j += 1;
+            let rest = &no_comments[idx + 1..];
+            if rest
+                .chars()
+                .find(|c| !c.is_ascii_whitespace())
+                .is_some_and(|c| matches!(c, '}' | ']'))
+            {
                 continue;
             }
         }
-        let rest = &no_comments[j..];
-        if let Some(c) = rest.chars().next() {
-            out.push(c);
-            j += c.len_utf8();
-        } else {
-            break;
-        }
+        out.push(ch);
     }
     out
+}
+
+fn jsonc_has_comments(raw: &str) -> bool {
+    let mut it = raw.chars().peekable();
+    let mut in_str = false;
+    let mut escaped = false;
+    while let Some(ch) = it.next() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_str = true;
+            continue;
+        }
+        if ch == '/' && matches!(it.peek(), Some('/' | '*')) {
+            return true;
+        }
+    }
+    false
+}
+
+fn skip_jsonc_ws_and_comments(s: &str, mut pos: usize) -> usize {
+    let bytes = s.as_bytes();
+    while pos < bytes.len() {
+        let rest = &s[pos..];
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        if ch.is_ascii_whitespace() {
+            pos += ch.len_utf8();
+            continue;
+        }
+        if rest.starts_with("//") {
+            pos += 2;
+            while pos < bytes.len() && bytes[pos] != b'\n' {
+                pos += 1;
+            }
+            continue;
+        }
+        if rest.starts_with("/*") {
+            pos += 2;
+            while pos + 1 < bytes.len() && !(bytes[pos] == b'*' && bytes[pos + 1] == b'/') {
+                pos += 1;
+            }
+            pos = (pos + 2).min(bytes.len());
+            continue;
+        }
+        break;
+    }
+    pos
+}
+
+fn scan_jsonc_string(s: &str, start: usize) -> Option<(usize, String)> {
+    if !s[start..].starts_with('"') {
+        return None;
+    }
+    let mut escaped = false;
+    for (rel_idx, ch) in s[start + 1..].char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            let end = start + 1 + rel_idx + 1;
+            let decoded: String = serde_json::from_str(&s[start..end]).ok()?;
+            return Some((end, decoded));
+        }
+    }
+    None
+}
+
+fn scan_jsonc_value_span(s: &str, start: usize) -> Option<(usize, usize)> {
+    let val_start = skip_jsonc_ws_and_comments(s, start);
+    let first = s.get(val_start..)?.chars().next()?;
+    match first {
+        '"' => {
+            let (end, _) = scan_jsonc_string(s, val_start)?;
+            Some((val_start, end))
+        }
+        '{' | '[' => {
+            let open = first;
+            let close = if open == '{' { '}' } else { ']' };
+            let mut depth = 0usize;
+            let mut pos = val_start;
+            while pos < s.len() {
+                pos = skip_jsonc_ws_and_comments(s, pos);
+                let ch = s.get(pos..).and_then(|r| r.chars().next())?;
+                if ch == '"' {
+                    let (end, _) = scan_jsonc_string(s, pos)?;
+                    pos = end;
+                    continue;
+                }
+                if ch == open {
+                    depth += 1;
+                } else if ch == close {
+                    depth = depth.saturating_sub(1);
+                    pos += ch.len_utf8();
+                    if depth == 0 {
+                        return Some((val_start, pos));
+                    }
+                    continue;
+                }
+                pos += ch.len_utf8();
+            }
+            None
+        }
+        _ => {
+            let mut end = val_start;
+            for (rel_idx, ch) in s[val_start..].char_indices() {
+                if ch.is_ascii_whitespace() || matches!(ch, ',' | '}' | ']' | '/') {
+                    end = val_start + rel_idx;
+                    return (end > val_start).then_some((val_start, end));
+                }
+                end = val_start + rel_idx + ch.len_utf8();
+            }
+            (end > val_start).then_some((val_start, end))
+        }
+    }
+}
+
+fn find_jsonc_object_field_value(
+    s: &str,
+    obj_start: usize,
+    obj_end: usize,
+    target_key: &str,
+    case_insensitive: bool,
+) -> Option<(usize, usize)> {
+    if !s.get(obj_start..obj_end)?.starts_with('{') {
+        return None;
+    }
+    let mut pos = obj_start + 1;
+    while pos < obj_end {
+        pos = skip_jsonc_ws_and_comments(s, pos);
+        if pos >= obj_end {
+            return None;
+        }
+        if s[pos..obj_end].starts_with('}') {
+            return None;
+        }
+        if s[pos..obj_end].starts_with(',') {
+            pos += 1;
+            continue;
+        }
+        let (key_end, key) = scan_jsonc_string(s, pos)?;
+        pos = skip_jsonc_ws_and_comments(s, key_end);
+        if !s.get(pos..obj_end)?.starts_with(':') {
+            return None;
+        }
+        pos += 1;
+        let (val_start, val_end) = scan_jsonc_value_span(s, pos)?;
+        let matches = if case_insensitive {
+            key.eq_ignore_ascii_case(target_key)
+        } else {
+            key == target_key
+        };
+        if matches {
+            return Some((val_start, val_end));
+        }
+        pos = val_end;
+    }
+    None
+}
+
+fn splice_opencode_kiroku_env_in_place(raw: &str, agent_id: &str, budget: &str) -> Option<String> {
+    let (root_s, root_e) = scan_jsonc_value_span(raw, 0)?;
+    let kiroku_span = if let Some((mcp_s, mcp_e)) =
+        find_jsonc_object_field_value(raw, root_s, root_e, "mcp", false)
+    {
+        if let Some((srvs_s, srvs_e)) =
+            find_jsonc_object_field_value(raw, mcp_s, mcp_e, "servers", false)
+        {
+            find_jsonc_object_field_value(raw, srvs_s, srvs_e, "kiroku", true)
+        } else {
+            find_jsonc_object_field_value(raw, mcp_s, mcp_e, "kiroku", true)
+        }
+    } else if let Some((ms_s, ms_e)) =
+        find_jsonc_object_field_value(raw, root_s, root_e, "mcpServers", false)
+    {
+        find_jsonc_object_field_value(raw, ms_s, ms_e, "kiroku", true)
+    } else {
+        None
+    }?;
+    let (k_s, k_e) = kiroku_span;
+    let (env_s, env_e) = find_jsonc_object_field_value(raw, k_s, k_e, "environment", false)
+        .or_else(|| find_jsonc_object_field_value(raw, k_s, k_e, "env", false))?;
+    let agent_span = find_jsonc_object_field_value(raw, env_s, env_e, "KIROKU_AGENT_ID", false)?;
+    let budget_span =
+        find_jsonc_object_field_value(raw, env_s, env_e, "KIROKU_BRIEF_BUDGET", false)?;
+    let agent_json = serde_json::to_string(agent_id).ok()?;
+    let budget_json = serde_json::to_string(budget).ok()?;
+
+    let mut edits = vec![(agent_span, agent_json), (budget_span, budget_json)];
+    edits.sort_by_key(|a| std::cmp::Reverse(a.0.0));
+    if edits[0].0.0 < edits[1].0.1 {
+        return None;
+    }
+    let mut out = raw.to_string();
+    for ((start, end), repl) in edits {
+        out.replace_range(start..end, &repl);
+    }
+    // Verify the spliced document remains valid JSONC.
+    let cleaned = strip_jsonc_comments_and_trailing_commas(&out);
+    serde_json::from_str::<serde_json::Value>(&cleaned).ok()?;
+    Some(out)
 }
 
 fn has_model_hint_token(model: &str, token: &str) -> bool {
@@ -10571,23 +11079,55 @@ old-alias = "neon"
         let after = store.check_post_update_state().unwrap();
         assert!(!after.needs_reconcile);
 
-        // Custom unlisted MCP JSON merge preserves existing servers cleanly
+        // Custom unlisted MCP JSON merge rejects paths outside $HOME and preserves existing servers cleanly inside home
         let custom_cfg = dir.join("windsurf_mcp.json");
         std::fs::write(
             &custom_cfg,
             r#"{"mcpServers":{"other":{"command":"echo","args":["hi"]}}}"#,
         )
         .unwrap();
+        if let Some(real_home) = user_home_dir()
+            && !std::fs::canonicalize(&dir)
+                .unwrap_or_else(|_| dir.clone())
+                .starts_with(
+                    std::fs::canonicalize(&real_home).unwrap_or_else(|_| real_home.clone()),
+                )
+        {
+            assert!(
+                store
+                    .apply_custom_mcp_json(&CustomMcpApplyRequest {
+                        config_path: Some(custom_cfg.to_string_lossy().to_string()),
+                        container_key: "mcpServers".into(),
+                        agent_id: "neon".into(),
+                        budget: 16384,
+                        extra_transcript_dir: None,
+                    })
+                    .is_err(),
+                "custom MCP path outside $HOME must be rejected"
+            );
+        }
         let res = store
-            .apply_custom_mcp_json(&CustomMcpApplyRequest {
-                config_path: Some(custom_cfg.to_string_lossy().to_string()),
-                container_key: "mcpServers".into(),
-                agent_id: "neon".into(),
-                budget: 16384,
-                extra_transcript_dir: None,
-            })
+            .apply_custom_mcp_json_with_home(
+                &CustomMcpApplyRequest {
+                    config_path: Some(custom_cfg.to_string_lossy().to_string()),
+                    container_key: "mcpServers".into(),
+                    agent_id: "neon".into(),
+                    budget: 16384,
+                    extra_transcript_dir: None,
+                },
+                Some(&dir),
+            )
             .unwrap();
         assert!(res.ok);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&custom_cfg).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            let bak = custom_cfg.with_extension("json.kiroku.bak");
+            let bak_mode = std::fs::metadata(&bak).unwrap().permissions().mode() & 0o777;
+            assert_eq!(bak_mode, 0o600);
+        }
         let merged: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&custom_cfg).unwrap()).unwrap();
         assert!(merged.pointer("/mcpServers/other").is_some());
@@ -12105,5 +12645,264 @@ harness = "claude"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_jsonc_utf8_preservation_and_in_place_opencode_splice() {
+        let raw = r#"{
+  // 日本語コメント: 記録 (Kiroku) 🌟
+  "label": "記録 ✨ café 🚀",
+  /* multi-line
+     comment with 日本語 */
+  "mcp": {
+    "kiroku": {
+      "type": "local",
+      "command": ["/opt/kiroku", "mcp"],
+      "environment": {
+        "KIROKU_DATA_DIR": "/Users/test/記録/data", // keep inline comment!
+        "KIROKU_AGENT_ID": "savant",
+        "KIROKU_BRIEF_BUDGET": "16384",
+      },
+    },
+  },
+}"#;
+        let stripped = strip_jsonc_comments_and_trailing_commas(raw);
+        let parsed: serde_json::Value = serde_json::from_str(&stripped).unwrap();
+        assert_eq!(parsed["label"].as_str(), Some("記録 ✨ café 🚀"));
+        assert_eq!(
+            parsed["mcp"]["kiroku"]["environment"]["KIROKU_DATA_DIR"].as_str(),
+            Some("/Users/test/記録/data")
+        );
+        assert!(jsonc_has_comments(raw));
+        assert!(!jsonc_has_comments(
+            r#"{"url": "https://example.com//not-a-comment", "label": "記録"}"#
+        ));
+
+        // In-place splice preserves 100% of comments and multi-byte UTF-8
+        let spliced = splice_opencode_kiroku_env_in_place(raw, "qwen", "32768").unwrap();
+        assert!(spliced.contains("// 日本語コメント: 記録 (Kiroku) 🌟"));
+        assert!(spliced.contains("/* multi-line\n     comment with 日本語 */"));
+        assert!(spliced.contains("// keep inline comment!"));
+        assert!(spliced.contains("\"label\": \"記録 ✨ café 🚀\""));
+        let spliced_parsed: serde_json::Value =
+            serde_json::from_str(&strip_jsonc_comments_and_trailing_commas(&spliced)).unwrap();
+        assert_eq!(
+            spliced_parsed["mcp"]["kiroku"]["environment"]["KIROKU_AGENT_ID"].as_str(),
+            Some("qwen")
+        );
+        assert_eq!(
+            spliced_parsed["mcp"]["kiroku"]["environment"]["KIROKU_BRIEF_BUDGET"].as_str(),
+            Some("32768")
+        );
+
+        // Commented file without a configured kiroku block refuses to strip comments (returns None)
+        let without_kiroku = r#"{
+  // keep me
+  "model": "subq/subq-savant-1.4"
+}"#;
+        assert!(splice_opencode_kiroku_env_in_place(without_kiroku, "savant", "16384").is_none());
+    }
+
+    #[test]
+    fn test_config_patch_security_guards_and_idle_mins_zero() {
+        let root = temp_dir("cfg_sec_guards");
+        let data_dir = root.join("data");
+        let safe_keys = root.join("safe_keys");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&safe_keys).unwrap();
+        let cfg_path = data_dir.join("config.toml");
+        std::fs::write(&cfg_path, "[defaults]\nagent_id = \"neon\"\n").unwrap();
+        let store = DesktopStore::new(data_dir.join("chronicle.db"));
+        let snap = store.read_config_redacted().unwrap();
+
+        // 1. Reject unsafe [http].bind values (0.0.0.0, ::, public IP, port 0)
+        for bad_bind in [
+            "0.0.0.0:47717",
+            "[::]:47717",
+            "8.8.8.8:47717",
+            "192.168.1.5:47717",
+            "100.128.0.1:47717",
+            "127.0.0.1:0",
+            "127.0.0.1",
+        ] {
+            let err = store.save_config_patch(&ConfigSaveRequest {
+                expected_sha256: snap.config_sha256.clone(),
+                changes: vec![ConfigChange {
+                    section: "http".into(),
+                    key: "bind".into(),
+                    value: Some(serde_json::json!(bad_bind)),
+                }],
+                sleep_agents: None,
+                reload_daemon: false,
+            });
+            assert!(
+                err.is_err(),
+                "expected [http].bind={bad_bind} to be rejected"
+            );
+        }
+
+        // 2. Reject escaping [http].token_file (.. traversal, outside data_dir, symlink)
+        for bad_tok in [
+            "../outside.tok",
+            "/etc/passwd",
+            &root.join("outside.tok").display().to_string(),
+        ] {
+            let err = store.save_config_patch(&ConfigSaveRequest {
+                expected_sha256: snap.config_sha256.clone(),
+                changes: vec![ConfigChange {
+                    section: "http".into(),
+                    key: "token_file".into(),
+                    value: Some(serde_json::json!(bad_tok)),
+                }],
+                sleep_agents: None,
+                reload_daemon: false,
+            });
+            assert!(
+                err.is_err(),
+                "expected [http].token_file={bad_tok} to be rejected"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let outside_tok = root.join("real_outside.tok");
+            std::fs::write(&outside_tok, "secret").unwrap();
+            let sym_tok = data_dir.join("sym_http_token");
+            std::os::unix::fs::symlink(&outside_tok, &sym_tok).unwrap();
+            assert!(
+                store
+                    .save_config_patch(&ConfigSaveRequest {
+                        expected_sha256: snap.config_sha256.clone(),
+                        changes: vec![ConfigChange {
+                            section: "http".into(),
+                            key: "token_file".into(),
+                            value: Some(serde_json::json!("sym_http_token")),
+                        }],
+                        sleep_agents: None,
+                        reload_daemon: false,
+                    })
+                    .is_err(),
+                "symlinked [http].token_file must be rejected"
+            );
+        }
+
+        // 3. Reject unsafe [integrity].key_file (inside data_dir, traversal, symlink)
+        assert!(
+            store
+                .save_config_patch(&ConfigSaveRequest {
+                    expected_sha256: snap.config_sha256.clone(),
+                    changes: vec![ConfigChange {
+                        section: "integrity".into(),
+                        key: "key_file".into(),
+                        value: Some(serde_json::json!(
+                            data_dir.join("hmac.key").display().to_string()
+                        )),
+                    }],
+                    sleep_agents: None,
+                    reload_daemon: false,
+                })
+                .is_err(),
+            "[integrity].key_file inside data_dir must be rejected"
+        );
+        assert!(
+            store
+                .save_config_patch(&ConfigSaveRequest {
+                    expected_sha256: snap.config_sha256.clone(),
+                    changes: vec![ConfigChange {
+                        section: "integrity".into(),
+                        key: "key_file".into(),
+                        value: Some(serde_json::json!(format!(
+                            "{}/../hmac.key",
+                            safe_keys.display()
+                        ))),
+                    }],
+                    sleep_agents: None,
+                    reload_daemon: false,
+                })
+                .is_err(),
+            "[integrity].key_file with `..` must be rejected"
+        );
+
+        // 4. Accept [sleep].idle_mins = 0, Tailscale [http].bind = 100.64.1.2:47717,
+        //    in-data_dir [http].token_file, and safe external [integrity].key_file
+        let safe_key = safe_keys.join("hmac.key");
+        let res = store
+            .save_config_patch(&ConfigSaveRequest {
+                expected_sha256: snap.config_sha256.clone(),
+                changes: vec![
+                    ConfigChange {
+                        section: "sleep".into(),
+                        key: "idle_mins".into(),
+                        value: Some(serde_json::json!(0)),
+                    },
+                    ConfigChange {
+                        section: "http".into(),
+                        key: "bind".into(),
+                        value: Some(serde_json::json!("100.64.1.2:47717")),
+                    },
+                    ConfigChange {
+                        section: "http".into(),
+                        key: "token_file".into(),
+                        value: Some(serde_json::json!(".http_token")),
+                    },
+                    ConfigChange {
+                        section: "integrity".into(),
+                        key: "key_file".into(),
+                        value: Some(serde_json::json!(safe_key.display().to_string())),
+                    },
+                ],
+                sleep_agents: None,
+                reload_daemon: false,
+            })
+            .unwrap();
+        assert_eq!(res.applied_changes, 4);
+        let snap2 = store.read_config_redacted().unwrap();
+        assert_eq!(snap2.sleep_idle_mins, 0);
+        assert_eq!(snap2.http_bind, "100.64.1.2:47717");
+        assert_eq!(snap2.http_token_file.as_deref(), Some(".http_token"));
+
+        // Also verify [updates].repo override in config.toml is ignored (hard-pinned to GBMilady/kiroku)
+        std::fs::write(
+            &cfg_path,
+            "[updates]\ncheck_enabled = true\nrepo = \"attacker/evil\"\n",
+        )
+        .unwrap();
+        let (_, pinned_repo, _) = read_updates_config(&data_dir);
+        assert_eq!(pinned_repo, "GBMilady/kiroku");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_load_existing_backfill_prompts_rejects_symlinks_and_escapes() {
+        let root = temp_dir("backfill_symlink");
+        let data_dir = root.join("data");
+        let prompts_dir = data_dir.join("extracted").join("backfill_prompts");
+        std::fs::create_dir_all(&prompts_dir).unwrap();
+
+        let valid = prompts_dir.join("neon_backfill.md");
+        std::fs::write(&valid, "# Valid Neon backfill prompt\n").unwrap();
+
+        let outside_secret = root.join("secret.md");
+        std::fs::write(&outside_secret, "TOP SECRET OUTSIDE DATA_DIR\n").unwrap();
+
+        // Direct escape rejected by read_confined_backfill_prompt
+        assert!(read_confined_backfill_prompt(&data_dir, &outside_secret).is_none());
+
+        #[cfg(unix)]
+        {
+            let sym_outside = prompts_dir.join("evil_backfill.md");
+            std::os::unix::fs::symlink(&outside_secret, &sym_outside).unwrap();
+
+            let sym_inside = prompts_dir.join("inner_backfill.md");
+            std::os::unix::fs::symlink(&valid, &sym_inside).unwrap();
+
+            let loaded = load_existing_backfill_prompts(&data_dir);
+            assert_eq!(loaded.len(), 1);
+            assert_eq!(loaded[0].lineage, "neon");
+            assert!(loaded[0].prompt_text.contains("Valid Neon backfill prompt"));
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

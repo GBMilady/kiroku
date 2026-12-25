@@ -1557,3 +1557,158 @@ fn test_causal_graph_configurable_max_hops_cross_lineage_and_evidence() {
     assert_eq!(g4_nodes.len(), 5);
     assert!(g4_nodes.iter().any(|n| n["id"] == n4.id && n["hop"] == 4));
 }
+
+#[test]
+fn test_search_raw_index_zstd_fts_prefilter_and_bounded_cap() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_cfg(&tmp);
+    let store = ChronicleStore::open(cfg).unwrap();
+
+    let filler = "compressible telemetry block ".repeat(14);
+    let mut turns: Vec<RawTurn> = Vec::with_capacity(225);
+
+    // 190 distinct Zstd-compressed matching rows (>250 bytes each)
+    for i in 0..190usize {
+        let content =
+            format!("Raw turn #{i:03} carrying zstdbeacon payload and marker ==> section {filler}");
+        turns.push(RawTurn {
+            id: format!("raw-cap-{i:03}"),
+            conversation_id: format!("cc:cap-sess-{}", i / 10),
+            step_index: (i % 10) as i64,
+            role: "assistant".to_string(),
+            occurred_at: format!("2026-12-25T01:{:02}:{:02}Z", i / 60, i % 60),
+            local_date: "2026-12-25".to_string(),
+            thread_title: format!("Bulk Session {i:03}"),
+            workspace: "Kiroku".to_string(),
+            content,
+            author_agent: if i % 2 == 0 { "opus" } else { "neon" }.to_string(),
+            model_name: "claude-opus-4-6".to_string(),
+            thread_kind: "coding".to_string(),
+            char_count: 420,
+            is_subagent: false,
+        });
+    }
+
+    // 10 exact duplicates of the first 10 rows (must deduplicate to 190, not 200)
+    for i in 0..10usize {
+        let content =
+            format!("Raw turn #{i:03} carrying zstdbeacon payload and marker ==> section {filler}");
+        turns.push(RawTurn {
+            id: format!("raw-cap-dup-{i:03}"),
+            conversation_id: format!("cc:cap-sess-{}", i / 10),
+            step_index: 99 + i as i64,
+            role: "assistant".to_string(),
+            occurred_at: format!("2026-12-25T01:{:02}:{:02}Z", i / 60, i % 60),
+            local_date: "2026-12-25".to_string(),
+            thread_title: format!("Bulk Session {i:03}"),
+            workspace: "Kiroku".to_string(),
+            content,
+            author_agent: if i % 2 == 0 { "opus" } else { "neon" }.to_string(),
+            model_name: "claude-opus-4-6".to_string(),
+            thread_kind: "coding".to_string(),
+            char_count: 420,
+            is_subagent: false,
+        });
+    }
+
+    // 1 title+body exact-phrase match that must outscore all 190 bulk body-only hits
+    let top_content =
+        format!("Top ranked zstdbeacon payload verified end-to-end with Zstd compression {filler}");
+    turns.push(RawTurn {
+        id: "raw-cap-top".to_string(),
+        conversation_id: "cc:cap-top".to_string(),
+        step_index: 0,
+        role: "assistant".to_string(),
+        occurred_at: "2026-12-25T00:00:01Z".to_string(),
+        local_date: "2026-12-25".to_string(),
+        thread_title: "zstdbeacon payload anchor".to_string(),
+        workspace: "Kiroku".to_string(),
+        content: top_content,
+        author_agent: "savant".to_string(),
+        model_name: "qwen-savant".to_string(),
+        thread_kind: "coding".to_string(),
+        char_count: 430,
+        is_subagent: false,
+    });
+
+    // 20 non-matching Zstd-compressed distractors
+    for i in 0..20usize {
+        turns.push(RawTurn {
+            id: format!("raw-noise-{i:02}"),
+            conversation_id: "cc:noise".to_string(),
+            step_index: i as i64,
+            role: "user".to_string(),
+            occurred_at: format!("2026-12-25T05:00:{i:02}Z"),
+            local_date: "2026-12-25".to_string(),
+            thread_title: "Unrelated Distractor".to_string(),
+            workspace: "Other".to_string(),
+            content: format!("Completely unrelated turn #{i} {filler}"),
+            author_agent: "neon".to_string(),
+            model_name: "gemini-4-neon".to_string(),
+            thread_kind: "chat".to_string(),
+            char_count: 400,
+            is_subagent: false,
+        });
+    }
+
+    store.index_raw_turns(&turns, false).unwrap();
+
+    // Verify contentless raw_index_fts is actually populated and content is Zstd-compressed
+    let conn = rusqlite::Connection::open(store.config.db_path()).unwrap();
+    let fts_docs: i64 = conn
+        .query_row("SELECT COUNT(*) FROM raw_index_fts_docsize", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let zstd_blobs: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM raw_index WHERE typeof(content) = 'blob'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    drop(conn);
+    assert_eq!(fts_docs, turns.len() as i64);
+    assert_eq!(zstd_blobs, turns.len() as i64);
+
+    // 1. FTS5-prefiltered search with limit=500 must stay capped at CANDIDATE_CAP (150)
+    let res = dispatch(
+        &store,
+        "chronicle/search",
+        &json!({ "query": "zstdbeacon payload", "kind": "raw", "limit": 500 }),
+    )
+    .unwrap();
+    assert_eq!(res["counts"]["raw"], 191);
+    let hits = res["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 150);
+    assert_eq!(hits[0]["id"], "raw-cap-top");
+    assert_eq!(hits[0]["author_agent"], "savant");
+    assert!(
+        hits[0]["excerpt"]
+            .as_str()
+            .unwrap()
+            .contains("zstdbeacon payload")
+    );
+    // Remaining 149 hits must be the newest matching bulk rows (score-tied, occurred_at DESC)
+    assert_eq!(hits[1]["id"], "raw-cap-189");
+
+    // 2. Multi-token query mixing content token + author_agent metadata token (exercises FTS OR fallback)
+    let res_meta = dispatch(
+        &store,
+        "chronicle/search",
+        &json!({ "query": "zstdbeacon savant", "kind": "raw", "limit": 20 }),
+    )
+    .unwrap();
+    assert_eq!(res_meta["counts"]["raw"], 1);
+    assert_eq!(res_meta["hits"][0]["id"], "raw-cap-top");
+
+    // 3. Pure-punctuation query (no FTS5 tokens -> exercises bounded streaming fallback path, capped <= 150)
+    let res_punct = dispatch(
+        &store,
+        "chronicle/search",
+        &json!({ "query": "==>", "kind": "raw", "limit": 500 }),
+    )
+    .unwrap();
+    assert_eq!(res_punct["counts"]["raw"], 190);
+    assert_eq!(res_punct["hits"].as_array().unwrap().len(), 150);
+}
