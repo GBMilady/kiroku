@@ -345,6 +345,7 @@ fn vec_evidence_links_opt(args: &Value, key: &str) -> anyhow::Result<Option<Vec<
         })?;
         let rel = obj
             .get("rel")
+            .or_else(|| obj.get("rel_type"))
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow::anyhow!("{key} entry missing string `rel`"))?;
         let target_id = obj
@@ -1217,14 +1218,20 @@ pub fn call_tool_with_locked_agent(
             }
         }
         "kiroku_consolidate" | "chronicle_consolidate" => {
-            let author = str_opt(args, "author_agent")
+            let raw_author = str_opt(args, "author_agent")
                 .or_else(|| str_opt(args, "agent_id"))
                 .unwrap_or(default_ag);
-            let writer = str_opt(args, "written_by").or(if author == "group" {
-                Some(str_opt(args, "agent_id").unwrap_or(default_ag))
+            let is_group_author = raw_author.eq_ignore_ascii_case("group");
+            let author = if is_group_author { "group" } else { raw_author };
+            let writer = if let Some(ref locked) = resolved_locked {
+                Some(locked.as_str())
             } else {
-                str_opt(args, "agent_id")
-            });
+                str_opt(args, "written_by").or(if is_group_author {
+                    Some(str_opt(args, "agent_id").unwrap_or(default_ag))
+                } else {
+                    str_opt(args, "agent_id")
+                })
+            };
             let ep_ids = vec_str_opt(args, "episode_ids").unwrap_or_default();
             let tags = vec_str_opt(args, "tags").unwrap_or_default();
             let caused_by = vec_str_opt(args, "caused_by").unwrap_or_default();

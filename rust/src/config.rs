@@ -1103,8 +1103,8 @@ pub struct EmbedderSection {
     pub ort_sha256: Option<String>,
     /// Minimum cosine similarity (0..1) for a semantic hit (`KIROKU_EMBED_MIN_SIMILARITY`).
     /// Model-specific: unset means 0.58 for `bge-base-en-v1.5`, 0.62 for `bge-small-en-v1.5`,
-    /// 0.32 for `snowflake-arctic-embed-m-v2.0`, 0.38 for `bge-m3`, 0.05 for `hash`, and 0.30
-    /// for any other model.
+    /// 0.32 for `snowflake-arctic-embed-m-v2.0`, 0.38 for `embeddinggemma`, 0.05 for `hash`,
+    /// and 0.30 for `bge-m3` and any other model.
     pub min_similarity: Option<f32>,
     /// ONNX Runtime execution provider (`KIROKU_EMBED_EP` / `KIROKU_EMBED_DEVICE`):
     /// `"cpu"` (default), `"auto"`, `"coreml"`, `"coreml-ane"`, `"coreml-gpu"`, `"cuda"`,
@@ -1901,6 +1901,8 @@ pub struct ChronicleConfig {
     pub updates: UpdatesSection,
     /// Optional HMAC-SHA256 secret key (from `KIROKU_INTEGRITY_KEY`, `KIROKU_INTEGRITY_KEY_FILE`, or `[integrity] key_file`).
     pub integrity_key: Option<Vec<u8>>,
+    /// Fail-closed error if `<data_dir>/config.toml` existed but could not be read or parsed.
+    pub config_parse_error: Option<String>,
     /// Fail-closed error if an integrity key file was configured but could not be loaded.
     pub integrity_key_error: Option<String>,
     /// Optional MCP Streamable HTTP transport settings.
@@ -1944,20 +1946,26 @@ impl ChronicleConfig {
         Ok(fresh)
     }
 
+    /// True when `<data_dir>/config.toml` existed on disk when this config was loaded.
+    pub fn has_config_file(&self) -> bool {
+        self.had_config_file
+    }
+
     pub fn from_env(data_dir: Option<PathBuf>, agent_id: Option<&str>) -> Self {
         let home = home_dir();
         let resolved_data = data_dir
             .or_else(|| env_kiroku("DATA_DIR").map(|s| expand_tilde(&s)))
             .unwrap_or_else(default_data_dir);
 
-        // Load optional `<data_dir>/config.toml` — fail closed if it exists and is malformed so
-        // `[integrity] key_file` can never be silently dropped on a parse error!
+        // Load optional `<data_dir>/config.toml` in a single read — fail closed if it exists and is
+        // malformed so `[integrity] key_file` can never be silently dropped on a parse error!
         let cfg_path = resolved_data.join("config.toml");
-        let had_config_file = cfg_path.exists();
+        let mut had_config_file = false;
         let mut config_parse_error: Option<String> = None;
-        let file_cfg: FileConfig = if had_config_file {
-            match fs::read_to_string(&cfg_path) {
-                Ok(raw) => match toml::from_str::<FileConfig>(&raw) {
+        let file_cfg: FileConfig = match fs::read_to_string(&cfg_path) {
+            Ok(raw) => {
+                had_config_file = true;
+                match toml::from_str::<FileConfig>(&raw) {
                     Ok(parsed) => parsed,
                     Err(e) => {
                         config_parse_error = Some(format!(
@@ -1966,17 +1974,17 @@ impl ChronicleConfig {
                         ));
                         FileConfig::default()
                     }
-                },
-                Err(e) => {
-                    config_parse_error = Some(format!(
-                        "config.toml at '{}' could not be read ({e}); refusing to open silently without verifying [integrity] settings",
-                        cfg_path.display()
-                    ));
-                    FileConfig::default()
                 }
             }
-        } else {
-            FileConfig::default()
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileConfig::default(),
+            Err(e) => {
+                had_config_file = true;
+                config_parse_error = Some(format!(
+                    "config.toml at '{}' could not be read ({e}); refusing to open silently without verifying [integrity] settings",
+                    cfg_path.display()
+                ));
+                FileConfig::default()
+            }
         };
 
         let user_aliases = if let Some(env_aliases) = env_kiroku("USER_ALIASES") {
@@ -2213,7 +2221,7 @@ impl ChronicleConfig {
             .unwrap_or_else(default_cursor_dir);
 
         let (integrity_key, key_err) = load_integrity_key(&file_cfg.integrity, &resolved_data);
-        let integrity_key_error = config_parse_error.or(key_err);
+        let integrity_key_error = config_parse_error.clone().or(key_err);
 
         let mut http = file_cfg.http.clone();
         if http.bind.trim().is_empty() {
@@ -2425,6 +2433,7 @@ impl ChronicleConfig {
             markdown: file_cfg.markdown,
             updates,
             integrity_key,
+            config_parse_error,
             integrity_key_error,
             http,
             http_token,
@@ -2497,6 +2506,7 @@ impl ChronicleConfig {
                 auto_sync_harnesses: false,
             },
             integrity_key: None,
+            config_parse_error: None,
             integrity_key_error: None,
             http: HttpSection::default(),
             http_token: None,

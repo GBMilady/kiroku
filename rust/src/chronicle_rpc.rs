@@ -21,6 +21,7 @@ pub const MAX_RPC_LIMIT: usize = 1000;
 const MAX_RPC_OFFSET: usize = 1_000_000;
 const CANDIDATE_CAP: usize = 150;
 const RAW_FTS_PREFILTER_LIMIT: i64 = 600;
+const RAW_FALLBACK_SCAN_LIMIT: usize = 2000;
 const CONSTELLATION_MAX_EPISODES: i64 = 1500;
 const CONSTELLATION_MAX_CHAPTERS: i64 = 500;
 const MAX_QUERY_CHARS: usize = 256;
@@ -556,7 +557,8 @@ fn dispatch_typed(
         }
         "chronicle/top_hubs" => {
             let limit = parse_limit(params, 12, MAX_RPC_LIMIT);
-            serde_json::to_value(rpc_top_hubs(store, limit)?)
+            let offset = parse_offset(params);
+            serde_json::to_value(rpc_top_hubs(store, limit, offset)?)
                 .context("serialize chronicle/top_hubs")?
         }
         "chronicle/causal_graph" => {
@@ -672,7 +674,7 @@ fn parse_limit(params: &Value, default: usize, max: usize) -> usize {
             .or_else(|| v.as_u64().map(|u| u.min(i64::MAX as u64) as i64))
     });
     match raw {
-        Some(n) => (n.max(1) as usize).clamp(1, max),
+        Some(n) => n.clamp(1, max as i64) as usize,
         None => default.clamp(1, max),
     }
 }
@@ -683,7 +685,7 @@ fn parse_offset(params: &Value) -> usize {
             .or_else(|| v.as_u64().map(|u| u.min(i64::MAX as u64) as i64))
     });
     match raw {
-        Some(n) => (n.max(0) as usize).min(MAX_RPC_OFFSET),
+        Some(n) => n.clamp(0, MAX_RPC_OFFSET as i64) as usize,
         None => 0,
     }
 }
@@ -1247,26 +1249,11 @@ fn collect_raw_candidates_in_tx(
         return Ok(Vec::new());
     }
     let mut rows_out: Vec<CollectedRawRow> = Vec::new();
-    if let Some(rowids) = prefilter_raw_index_rowids(conn, sq) {
-        if !rowids.is_empty() {
-            let mut stmt = conn.prepare(
-                "SELECT id, ifnull(conversation_id, ''), ifnull(occurred_at, ''), ifnull(role, ''),
-                        ifnull(local_date, ''), ifnull(thread_title, ''), ifnull(workspace, ''),
-                        ifnull(author_agent, ''), ifnull(model_name, ''), content
-                 FROM raw_index
-                 WHERE rowid = ?1",
-            )?;
-            for rowid in rowids {
-                let mut rows = stmt.query(params![rowid])?;
-                if let Some(r) = rows.next()? {
-                    rows_out.push(collect_raw_row(r)?);
-                }
-            }
-            return Ok(rows_out);
-        }
+    if let Some(mut rowids) = prefilter_raw_index_rowids(conn, sq) {
         // FTS5 only indexes `thread_title` and `content`, NOT `workspace` / `author_agent` / `model_name`.
-        // When FTS prefilter returns empty, run a bounded SQL metadata scan so queries targeting
-        // workspace, agent lineage, or model name still match `raw_index` cleanly.
+        // Always union bounded metadata candidate rowids (AND-first, fallback OR, capped at
+        // `RAW_FTS_PREFILTER_LIMIT`) with FTS rowids so metadata matches are never shadowed when
+        // FTS returns >= 1 hit.
         if !sq.tokens.is_empty() {
             let mut conds: Vec<String> = Vec::new();
             let mut sql_params: Vec<SqlValue> = Vec::new();
@@ -1286,20 +1273,51 @@ fn collect_raw_candidates_in_tx(
             }
             let lim_idx = sql_params.len() + 1;
             sql_params.push(SqlValue::Integer(RAW_FTS_PREFILTER_LIMIT));
-            let sql = format!(
+
+            let and_sql = format!(
+                "SELECT rowid FROM raw_index
+                 WHERE {}
+                 ORDER BY rowid DESC
+                 LIMIT ?{lim_idx}",
+                conds.join(" AND ")
+            );
+            let mut meta_rowids: Vec<i64> = {
+                let mut stmt = conn.prepare(&and_sql)?;
+                stmt.query_map(params_from_iter(sql_params.iter()), |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<i64>>>()?
+            };
+            if meta_rowids.is_empty() && conds.len() > 1 {
+                let or_sql = format!(
+                    "SELECT rowid FROM raw_index
+                     WHERE {}
+                     ORDER BY rowid DESC
+                     LIMIT ?{lim_idx}",
+                    conds.join(" OR ")
+                );
+                let mut stmt = conn.prepare(&or_sql)?;
+                meta_rowids = stmt
+                    .query_map(params_from_iter(sql_params.iter()), |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<i64>>>()?;
+            }
+            if !meta_rowids.is_empty() {
+                rowids.extend(meta_rowids);
+                rowids.sort_unstable_by(|a, b| b.cmp(a));
+                rowids.dedup();
+            }
+        }
+        if !rowids.is_empty() {
+            let mut stmt = conn.prepare(
                 "SELECT id, ifnull(conversation_id, ''), ifnull(occurred_at, ''), ifnull(role, ''),
                         ifnull(local_date, ''), ifnull(thread_title, ''), ifnull(workspace, ''),
                         ifnull(author_agent, ''), ifnull(model_name, ''), content
                  FROM raw_index
-                 WHERE {}
-                 ORDER BY rowid DESC
-                 LIMIT ?{lim_idx}",
-                conds.join(" OR ")
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let mut rows = stmt.query(params_from_iter(sql_params.iter()))?;
-            while let Some(r) = rows.next()? {
-                rows_out.push(collect_raw_row(r)?);
+                 WHERE rowid = ?1",
+            )?;
+            for rowid in rowids {
+                let mut rows = stmt.query(params![rowid])?;
+                if let Some(r) = rows.next()? {
+                    rows_out.push(collect_raw_row(r)?);
+                }
             }
         }
         return Ok(rows_out);
@@ -1312,9 +1330,10 @@ fn collect_raw_candidates_in_tx(
                 ifnull(local_date, ''), ifnull(thread_title, ''), ifnull(workspace, ''),
                 ifnull(author_agent, ''), ifnull(model_name, ''), content
          FROM raw_index
-         ORDER BY rowid DESC",
+         ORDER BY rowid DESC
+         LIMIT ?1",
     )?;
-    let mut rows = stmt.query([])?;
+    let mut rows = stmt.query(params![RAW_FALLBACK_SCAN_LIMIT as i64])?;
     while let Some(r) = rows.next()? {
         rows_out.push(collect_raw_row(r)?);
     }
@@ -1645,11 +1664,11 @@ fn raw_row_matches(sq: &SearchQuery, title: &str, body: &str, extra: &str) -> bo
 // 7. chronicle/top_hubs
 // ============================================================================
 
-fn rpc_top_hubs(store: &ChronicleStore, limit: usize) -> Result<Vec<HubNode>> {
-    store.with_read_conn(|conn| query_top_hubs(conn, limit))
+fn rpc_top_hubs(store: &ChronicleStore, limit: usize, offset: usize) -> Result<Vec<HubNode>> {
+    store.with_read_conn(|conn| query_top_hubs(conn, limit, offset))
 }
 
-fn query_top_hubs(conn: &Connection, limit: usize) -> Result<Vec<HubNode>> {
+fn query_top_hubs(conn: &Connection, limit: usize, offset: usize) -> Result<Vec<HubNode>> {
     let mut stmt = conn.prepare(
         "WITH deg AS (
             SELECT src_id AS nid FROM causal_links
@@ -1660,26 +1679,38 @@ fn query_top_hubs(conn: &Connection, limit: usize) -> Result<Vec<HubNode>> {
             SELECT nid, count(*) AS c FROM deg GROUP BY nid
          )
          SELECT c.nid,
-                COALESCE(e.title, ch.title, c.nid) AS title,
-                COALESCE(e.author_agent, ch.author_agent, 'group') AS author,
-                COALESCE(e.local_date, ch.end_date, '') AS dt,
+                COALESCE(
+                    e.title,
+                    ch.title,
+                    CASE WHEN f.id IS NOT NULL THEN f.subject || '.' || f.predicate END,
+                    c.nid
+                ) AS title,
+                COALESCE(e.author_agent, ch.author_agent, f.author_agent, 'group') AS author,
+                COALESCE(e.local_date, ch.end_date, substr(f.valid_from, 1, 10), '') AS dt,
                 c.c
          FROM counts c
          LEFT JOIN episodes e ON e.id = c.nid
          LEFT JOIN chapters ch ON ch.id = c.nid
-         ORDER BY c.c DESC
-         LIMIT ?1",
+         LEFT JOIN facts f ON f.id = c.nid
+         ORDER BY c.c DESC, dt DESC, c.nid ASC
+         LIMIT ?1 OFFSET ?2",
     )?;
     let rows = stmt
-        .query_map(params![limit.clamp(1, MAX_RPC_LIMIT) as i64], |r| {
-            Ok(HubNode {
-                id: r.get(0)?,
-                title: r.get(1)?,
-                author_agent: r.get(2)?,
-                date: r.get(3)?,
-                degree: r.get(4)?,
-            })
-        })?
+        .query_map(
+            params![
+                limit.clamp(1, MAX_RPC_LIMIT) as i64,
+                offset.min(MAX_RPC_OFFSET) as i64,
+            ],
+            |r| {
+                Ok(HubNode {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    author_agent: r.get(2)?,
+                    date: r.get(3)?,
+                    degree: r.get(4)?,
+                })
+            },
+        )?
         .flatten()
         .collect();
     Ok(rows)
@@ -1704,7 +1735,7 @@ fn rpc_causal_graph(
     store.with_read_conn(|conn| {
         let start_id = match center_id.map(str::trim).filter(|s| !s.is_empty()) {
             Some(id) => id.to_string(),
-            None => query_top_hubs(conn, 1)?
+            None => query_top_hubs(conn, 1, 0)?
                 .into_iter()
                 .next()
                 .map(|h| h.id)
@@ -2703,38 +2734,16 @@ fn rpc_item_evidence(
 // ============================================================================
 
 fn rpc_rigor_snapshot(store: &ChronicleStore) -> Result<RigorSnapshot> {
-    let cfg_path = store.config.data_dir.join("config.toml");
-    let mut config_error: Option<String> = None;
-    let disk_cfg = if cfg_path.is_file() {
-        match std::fs::read_to_string(&cfg_path) {
-            Ok(raw) => match toml::from_str::<crate::config::FileConfig>(&raw) {
-                Ok(_) => Some(crate::config::ChronicleConfig::from_env(
-                    Some(store.config.data_dir.clone()),
-                    Some(&store.config.default_agent_id),
-                )),
-                Err(e) => {
-                    config_error = Some(format!(
-                        "config.toml at '{}' failed to parse: {e}",
-                        cfg_path.display()
-                    ));
-                    None
-                }
-            },
-            Err(e) => {
-                config_error = Some(format!(
-                    "config.toml at '{}' could not be read: {e}",
-                    cfg_path.display()
-                ));
-                None
-            }
-        }
+    let disk_cfg = crate::config::ChronicleConfig::from_env(
+        Some(store.config.data_dir.clone()),
+        Some(&store.config.default_agent_id),
+    );
+    let config_error = disk_cfg.config_parse_error.clone();
+    let rigor_cfg = if disk_cfg.has_config_file() && config_error.is_none() {
+        &disk_cfg.rigor
     } else {
-        None
+        &store.config.rigor
     };
-    let rigor_cfg = disk_cfg
-        .as_ref()
-        .map(|c| &c.rigor)
-        .unwrap_or(&store.config.rigor);
     let mode = if config_error.is_some() {
         "error".to_string()
     } else {
@@ -3020,15 +3029,28 @@ fn rpc_rigor_snapshot(store: &ChronicleStore) -> Result<RigorSnapshot> {
         let mut open_cues_count = 0i64;
         let mut eureka_open = 0i64;
         let mut drift_open = 0i64;
-        if has_table(conn, "rigor_cues")
-            && let Ok(mut stmt) = conn.prepare(
+        if has_table(conn, "rigor_cues") {
+            if let Ok(mut cnt_stmt) = conn.prepare(
+                "SELECT cue_kind, COUNT(*) FROM rigor_cues WHERE status = 'open' GROUP BY cue_kind",
+            ) && let Ok(cnt_rows) = cnt_stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            {
+                for (kind, count) in cnt_rows.flatten() {
+                    open_cues_count += count;
+                    if kind == "morning_eureka" {
+                        eureka_open += count;
+                    } else if kind == "drift_review" {
+                        drift_open += count;
+                    }
+                }
+            }
+            if let Ok(mut stmt) = conn.prepare(
                 "SELECT id, agent_id, cue_kind, item_type, item_id, trigger_item_id,
                         summary, status, created_at, resolved_at, resolved_by, resolution_note
                  FROM rigor_cues
                  ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, created_at DESC
                  LIMIT 40",
-            )
-            && let Ok(rows) = stmt.query_map([], |r| {
+            ) && let Ok(rows) = stmt.query_map([], |r| {
                 Ok(RigorCueRow {
                     id: r.get(0)?,
                     agent_id: r.get(1)?,
@@ -3043,18 +3065,8 @@ fn rpc_rigor_snapshot(store: &ChronicleStore) -> Result<RigorSnapshot> {
                     resolved_by: r.get(10)?,
                     resolution_note: r.get(11)?,
                 })
-            })
-        {
-            for c in rows.flatten() {
-                if c.status == "open" {
-                    open_cues_count += 1;
-                    if c.cue_kind == "morning_eureka" {
-                        eureka_open += 1;
-                    } else if c.cue_kind == "drift_review" {
-                        drift_open += 1;
-                    }
-                }
-                cues.push(c);
+            }) {
+                cues.extend(rows.flatten());
             }
         }
 
@@ -3165,12 +3177,58 @@ fn rpc_ops_db_snapshot(store: &ChronicleStore) -> Result<OpsDbSnapshot> {
 // 15. chronicle/list_raw_turns
 // ============================================================================
 
+struct CollectedRawTurnBlob {
+    rowid: i64,
+    id: String,
+    conversation_id: String,
+    step_index: i64,
+    role: String,
+    local_date: String,
+    occurred_at: String,
+    thread_title: String,
+    workspace_raw: String,
+    author_agent: String,
+    model_name: String,
+    thread_kind: String,
+    content: OwnedRawContent,
+    char_count: i64,
+}
+
+fn collect_raw_turn_blob(r: &rusqlite::Row<'_>) -> rusqlite::Result<CollectedRawTurnBlob> {
+    let content = match r.get_ref(12)? {
+        rusqlite::types::ValueRef::Null => OwnedRawContent::Null,
+        rusqlite::types::ValueRef::Text(b) => {
+            OwnedRawContent::Text(String::from_utf8_lossy(b).into_owned())
+        }
+        rusqlite::types::ValueRef::Blob(b) => OwnedRawContent::Blob(b.to_vec()),
+        rusqlite::types::ValueRef::Integer(i) => OwnedRawContent::Text(i.to_string()),
+        rusqlite::types::ValueRef::Real(f) => OwnedRawContent::Text(f.to_string()),
+    };
+    Ok(CollectedRawTurnBlob {
+        rowid: r.get(0)?,
+        id: r.get(1)?,
+        conversation_id: r.get(2)?,
+        step_index: r.get(3)?,
+        role: r.get(4)?,
+        local_date: r.get(5)?,
+        occurred_at: r.get(6)?,
+        thread_title: r.get(7)?,
+        workspace_raw: r.get(8)?,
+        author_agent: r.get(9)?,
+        model_name: r.get(10)?,
+        thread_kind: r.get(11)?,
+        content,
+        char_count: r.get(13)?,
+    })
+}
+
 fn rpc_list_raw_turns(
     store: &ChronicleStore,
     query: Option<&str>,
     limit: usize,
     offset: usize,
 ) -> Result<Vec<RawTurnRow>> {
+    const BATCH_SIZE: usize = 512;
     let lim = limit.clamp(1, MAX_RPC_LIMIT);
     let off = offset.min(MAX_RPC_OFFSET);
     let sq = query
@@ -3178,45 +3236,89 @@ fn rpc_list_raw_turns(
         .filter(|s| !s.is_empty())
         .and_then(SearchQuery::parse);
 
-    store.with_read_conn(|conn| {
-        if !has_table(conn, "raw_index") {
-            return Ok(Vec::new());
-        }
-        let mut stmt = conn.prepare(
-            "SELECT id, ifnull(conversation_id, ''), step_index, ifnull(role, ''),
-                    ifnull(local_date, ''), ifnull(occurred_at, ''), ifnull(thread_title, ''),
-                    ifnull(workspace, ''), ifnull(author_agent, ''), ifnull(model_name, ''),
-                    ifnull(thread_kind, ''), content, char_count
-             FROM raw_index
-             ORDER BY occurred_at DESC, rowid DESC",
-        )?;
-        let mut raw_rows = stmt.query([])?;
-        let mut seen: HashSet<(String, String, String, [u8; 32])> = HashSet::new();
-        let mut skipped: usize = 0;
-        let mut out: Vec<RawTurnRow> = Vec::with_capacity(lim);
+    let mut seen: HashSet<(String, String, String, [u8; 32])> = HashSet::new();
+    let mut skipped: usize = 0;
+    let mut corrupt_skipped: usize = 0;
+    let mut out: Vec<RawTurnRow> = Vec::with_capacity(lim);
+    let mut cursor: Option<(String, i64)> = None;
 
-        while let Some(r) = raw_rows.next()? {
-            let conversation_id: String = r.get(1)?;
-            let role: String = r.get(3)?;
-            let occurred_at: String = r.get(5)?;
-            let thread_title: String = r.get(6)?;
-            let workspace_raw: String = r.get(7)?;
-            let author_agent: String = r.get(8)?;
-            let model_name: String = r.get(9)?;
-            let content = ChronicleStore::decode_raw_content(r.get_ref(11)?)?;
+    loop {
+        // Copy raw blobs in bounded keyset batches inside `with_read_conn`, then drop the SQLite
+        // read guard BEFORE running Zstd decompression so slow/corrupt blobs never stall the pool.
+        let batch: Vec<CollectedRawTurnBlob> = store.with_read_conn(|conn| {
+            if cursor.is_none() && !has_table(conn, "raw_index") {
+                return Ok(Vec::new());
+            }
+            let mut rows_out = Vec::with_capacity(BATCH_SIZE);
+            match cursor {
+                None => {
+                    let mut stmt = conn.prepare(
+                        "SELECT rowid, id, ifnull(conversation_id, ''), step_index, ifnull(role, ''),
+                                ifnull(local_date, ''), ifnull(occurred_at, ''), ifnull(thread_title, ''),
+                                ifnull(workspace, ''), ifnull(author_agent, ''), ifnull(model_name, ''),
+                                ifnull(thread_kind, ''), content, char_count
+                         FROM raw_index
+                         ORDER BY ifnull(occurred_at, '') DESC, rowid DESC
+                         LIMIT ?1",
+                    )?;
+                    let mut raw_rows = stmt.query(params![BATCH_SIZE as i64])?;
+                    while let Some(r) = raw_rows.next()? {
+                        rows_out.push(collect_raw_turn_blob(r)?);
+                    }
+                }
+                Some((ref last_occ, last_rowid)) => {
+                    let mut stmt = conn.prepare(
+                        "SELECT rowid, id, ifnull(conversation_id, ''), step_index, ifnull(role, ''),
+                                ifnull(local_date, ''), ifnull(occurred_at, ''), ifnull(thread_title, ''),
+                                ifnull(workspace, ''), ifnull(author_agent, ''), ifnull(model_name, ''),
+                                ifnull(thread_kind, ''), content, char_count
+                         FROM raw_index
+                         WHERE (ifnull(occurred_at, '') < ?1)
+                            OR (ifnull(occurred_at, '') = ?1 AND rowid < ?2)
+                         ORDER BY ifnull(occurred_at, '') DESC, rowid DESC
+                         LIMIT ?3",
+                    )?;
+                    let mut raw_rows = stmt.query(params![last_occ, last_rowid, BATCH_SIZE as i64])?;
+                    while let Some(r) = raw_rows.next()? {
+                        rows_out.push(collect_raw_turn_blob(r)?);
+                    }
+                }
+            }
+            Ok(rows_out)
+        })?;
+
+        if batch.is_empty() {
+            break;
+        }
+        let exhausted = batch.len() < BATCH_SIZE;
+        if let Some(last) = batch.last() {
+            cursor = Some((last.occurred_at.clone(), last.rowid));
+        }
+
+        for row in batch {
+            let content = match decode_owned_raw_content(&row.content) {
+                Ok(text) => text,
+                Err(_) => {
+                    corrupt_skipped += 1;
+                    continue;
+                }
+            };
 
             if let Some(ref q) = sq {
-                let extra = format!("{workspace_raw} {author_agent} {model_name}");
-                if !raw_row_matches(q, &thread_title, &content, &extra) {
+                let extra = format!(
+                    "{} {} {}",
+                    row.workspace_raw, row.author_agent, row.model_name
+                );
+                if !raw_row_matches(q, &row.thread_title, &content, &extra) {
                     continue;
                 }
             }
 
             let content_hash: [u8; 32] = sha2::Sha256::digest(content.as_bytes()).into();
             if !seen.insert((
-                conversation_id.clone(),
-                occurred_at.clone(),
-                role.clone(),
+                row.conversation_id.clone(),
+                row.occurred_at.clone(),
+                row.role.clone(),
                 content_hash,
             )) {
                 continue;
@@ -3225,32 +3327,42 @@ fn rpc_list_raw_turns(
                 skipped += 1;
                 continue;
             }
-            let workspace = if workspace_raw.trim().eq_ignore_ascii_case("unknown") {
+            let workspace = if row.workspace_raw.trim().eq_ignore_ascii_case("unknown") {
                 String::new()
             } else {
-                workspace_raw
+                row.workspace_raw
             };
             out.push(RawTurnRow {
-                id: r.get(0)?,
-                conversation_id,
-                step_index: r.get(2)?,
-                role,
-                local_date: r.get(4)?,
-                occurred_at,
-                thread_title,
+                id: row.id,
+                conversation_id: row.conversation_id,
+                step_index: row.step_index,
+                role: row.role,
+                local_date: row.local_date,
+                occurred_at: row.occurred_at,
+                thread_title: row.thread_title,
                 workspace,
-                author_agent,
-                model_name,
-                thread_kind: r.get(10)?,
+                author_agent: row.author_agent,
+                model_name: row.model_name,
+                thread_kind: row.thread_kind,
                 snippet: truncate_chars(strip_raw_boilerplate(&content), 260),
-                char_count: r.get(12)?,
+                char_count: row.char_count,
             });
             if out.len() >= lim {
                 break;
             }
         }
-        Ok(out)
-    })
+
+        if out.len() >= lim || exhausted {
+            break;
+        }
+    }
+
+    if corrupt_skipped > 0 {
+        eprintln!(
+            "[kiroku] warning: chronicle/list_raw_turns skipped {corrupt_skipped} corrupt raw_index row(s) during Zstd decode"
+        );
+    }
+    Ok(out)
 }
 
 // ============================================================================

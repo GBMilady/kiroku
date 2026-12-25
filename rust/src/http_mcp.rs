@@ -37,6 +37,7 @@ const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_JSONRPC_BATCH: usize = 64;
 const MAX_HTTP_CLIENTS: usize = 64;
 const MAX_SESSIONS: usize = 4096;
 const MAX_REPLAY_NONCES: usize = 8192;
@@ -132,6 +133,8 @@ pub fn read_existing_http_token(config: &ChronicleConfig) -> Option<String> {
 
 /// Load the configured Bearer token, or atomically generate & persist a `0600` token at
 /// `config.http_token_path()` (`<data_dir>/.http_token`) on first HTTP start.
+/// Uses `create_new(true)` so concurrent daemon + client startups (especially on Windows)
+/// always converge on the exact same token without overwriting a winner's file.
 pub fn load_or_create_http_token(config: &ChronicleConfig) -> Result<String> {
     if let Some(existing) = read_existing_http_token(config) {
         if existing.len() < 16 {
@@ -144,8 +147,57 @@ pub fn load_or_create_http_token(config: &ChronicleConfig) -> Result<String> {
     }
     let token = generate_bearer_token();
     let p = config.http_token_path();
-    write_token_file_atomic(&p, &token)?;
-    Ok(token)
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let create_res = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&p)
+        }
+        #[cfg(not(unix))]
+        {
+            fs::OpenOptions::new().write(true).create_new(true).open(&p)
+        }
+    };
+    match create_res {
+        Ok(mut f) => {
+            writeln!(f, "{token}")?;
+            f.sync_all()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+            }
+            Ok(token)
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            for attempt in 0..50 {
+                if let Some(existing) = read_existing_http_token(config) {
+                    if existing.len() < 16 {
+                        anyhow::bail!(
+                            "HTTP Bearer token is too short ({} chars; minimum 16). Rotate via `kiroku http-token --rotate` or set a stronger KIROKU_HTTP_TOKEN.",
+                            existing.len()
+                        );
+                    }
+                    return Ok(existing);
+                }
+                if attempt < 49 {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            anyhow::bail!(
+                "HTTP token file {} already existed during concurrent startup but remained empty",
+                p.display()
+            )
+        }
+        Err(e) => Err(e).with_context(|| format!("failed to create {}", p.display())),
+    }
 }
 
 /// Rotate the persisted HTTP Bearer token file atomically (`0600`) and return the new token.
@@ -507,6 +559,7 @@ impl SessionTable {
 
 struct HttpServerState {
     store: Arc<ChronicleStore>,
+    daemon_sig: String,
     token: String,
     allowed_origins: Vec<String>,
     loopback_only: bool,
@@ -532,8 +585,13 @@ pub fn start_http_mcp_server(
     let local_addr = listener.local_addr()?;
     listener.set_nonblocking(true)?;
 
+    // Snapshot daemon_sig once at startup (matching Unix daemon.rs) so live config.toml edits
+    // before a restart never break client `validate_http_daemon_sig` checks.
+    let daemon_sig = crate::daemon::binary_build_signature_for_config(&store.config);
+
     let state = Arc::new(HttpServerState {
         store,
+        daemon_sig,
         token: token.trim().to_string(),
         allowed_origins: allowed_origins
             .into_iter()
@@ -608,18 +666,32 @@ fn is_loopback_ip(ip: IpAddr) -> bool {
 
 fn is_allowed_loopback_host(host: &str) -> bool {
     let h = host.trim().to_ascii_lowercase();
-    if h.is_empty() {
+    if h.is_empty() || h.contains(',') || h.chars().any(|c| c.is_whitespace()) {
         return false;
     }
-    // Strip optional :port (handling IPv6 bracketed form `[::1]:port`)
-    let host_only = if let Some(rest) = h.strip_prefix('[') {
-        match rest.split_once(']') {
-            Some((inner, _)) => format!("[{inner}]"),
-            None => return false,
-        }
+    // RFC 3986 Host = IP-literal / IPv4address / reg-name, with optional :numeric_port.
+    let (host_only, port_opt) = if let Some(rest) = h.strip_prefix('[') {
+        let Some((inner, after)) = rest.split_once(']') else {
+            return false;
+        };
+        let port = if after.is_empty() {
+            None
+        } else if let Some(p) = after.strip_prefix(':') {
+            Some(p)
+        } else {
+            return false;
+        };
+        (format!("[{inner}]"), port)
+    } else if let Some((a, p)) = h.split_once(':') {
+        (a.to_string(), Some(p))
     } else {
-        h.split_once(':').map(|(a, _)| a).unwrap_or(&h).to_string()
+        (h, None)
     };
+    if let Some(p) = port_opt
+        && (p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().is_err())
+    {
+        return false;
+    }
     matches!(host_only.as_str(), "localhost" | "127.0.0.1" | "[::1]")
 }
 
@@ -1402,24 +1474,29 @@ fn handle_http_connection(
                     writer.write_all(head.as_bytes())?;
                     writer.flush()?;
                     let mut ticks = 0u32;
-                    while !shutdown.load(Ordering::SeqCst) {
+                    while !shutdown.load(Ordering::SeqCst) && state.store.is_healthy() {
                         thread::sleep(Duration::from_millis(250));
-                        let rev = crate::daemon::effective_chronicle_rev(&state.store);
-                        if rev != last_rev {
-                            last_rev = rev;
-                            ticks = 0;
-                            let ev = json!({
-                                "event": "chronicle_changed",
-                                "pid": std::process::id(),
-                                "rev": rev,
-                            });
-                            let frame = format!("event: chronicle_changed\ndata: {ev}\n\n");
-                            if writer.write_all(frame.as_bytes()).is_err()
-                                || writer.flush().is_err()
-                            {
-                                break;
+                        if !state.store.is_healthy() {
+                            break;
+                        }
+                        if peer_is_loopback {
+                            let rev = crate::daemon::effective_chronicle_rev(&state.store);
+                            if rev != last_rev {
+                                last_rev = rev;
+                                ticks = 0;
+                                let ev = json!({
+                                    "event": "chronicle_changed",
+                                    "pid": std::process::id(),
+                                    "rev": rev,
+                                });
+                                let frame = format!("event: chronicle_changed\ndata: {ev}\n\n");
+                                if writer.write_all(frame.as_bytes()).is_err()
+                                    || writer.flush().is_err()
+                                {
+                                    break;
+                                }
+                                continue;
                             }
-                            continue;
                         }
                         ticks += 1;
                         if ticks >= 100 {
@@ -1592,14 +1669,37 @@ fn handle_http_connection(
                                 &body,
                                 close,
                             )?;
+                        } else if items.len() > MAX_JSONRPC_BATCH {
+                            let body = serde_json::to_vec(&json!({
+                                "jsonrpc": "2.0",
+                                "id": Value::Null,
+                                "error": {
+                                    "code": -32600,
+                                    "message": format!(
+                                        "Invalid Request: JSON-RPC batch size {} exceeds maximum of {MAX_JSONRPC_BATCH}",
+                                        items.len()
+                                    )
+                                }
+                            }))?;
+                            let h = with_resp_mac(&resp_headers, 400, &body);
+                            write_simple_response(
+                                &mut writer,
+                                400,
+                                "Bad Request",
+                                "application/json",
+                                &h,
+                                &body,
+                                close,
+                            )?;
                         } else {
                             let mut replies = Vec::new();
                             for item in &items {
-                                if let Some(r) = dispatch_http_jsonrpc(
+                                if let Some(r) = dispatch_http_jsonrpc_with_sig(
                                     &state.store,
                                     item,
                                     &ctx,
                                     peer_is_loopback,
+                                    Some(&state.daemon_sig),
                                 ) {
                                     replies.push(r);
                                 }
@@ -1631,9 +1731,13 @@ fn handle_http_connection(
                         }
                     }
                     single => {
-                        if let Some(resp) =
-                            dispatch_http_jsonrpc(&state.store, &single, &ctx, peer_is_loopback)
-                        {
+                        if let Some(resp) = dispatch_http_jsonrpc_with_sig(
+                            &state.store,
+                            &single,
+                            &ctx,
+                            peer_is_loopback,
+                            Some(&state.daemon_sig),
+                        ) {
                             let body = serde_json::to_vec(&resp)?;
                             let h = with_resp_mac(&resp_headers, 200, &body);
                             write_simple_response(
@@ -1699,6 +1803,16 @@ pub fn dispatch_http_jsonrpc(
     ctx: &CallContext,
     peer_is_loopback: bool,
 ) -> Option<Value> {
+    dispatch_http_jsonrpc_with_sig(store, req, ctx, peer_is_loopback, None)
+}
+
+fn dispatch_http_jsonrpc_with_sig(
+    store: &ChronicleStore,
+    req: &Value,
+    ctx: &CallContext,
+    peer_is_loopback: bool,
+    snapshotted_daemon_sig: Option<&str>,
+) -> Option<Value> {
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     if method.starts_with("chronicle/") || method == "daemon/status" {
         if !peer_is_loopback {
@@ -1714,12 +1828,15 @@ pub fn dispatch_http_jsonrpc(
         if method.starts_with("chronicle/") {
             return crate::chronicle_rpc::handle_jsonrpc_chronicle(store, req, None);
         }
+        let daemon_sig = snapshotted_daemon_sig
+            .map(str::to_string)
+            .unwrap_or_else(|| crate::daemon::binary_build_signature_for_config(&store.config));
         return req.get("id").map(|id| {
             json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
-                    "daemon_sig": crate::daemon::binary_build_signature_for_config(&store.config),
+                    "daemon_sig": daemon_sig,
                     "pid": std::process::id(),
                     "healthy": store.is_healthy(),
                     "rev": crate::daemon::effective_chronicle_rev(store),

@@ -165,18 +165,21 @@ pub(crate) fn configure_spawned_daemon_embedder_env(
             "EMBED_HTTP_URL",
             "EMBED_HTTP_KEY",
             "EMBED_DIMS",
+            "EMBED_THREADS",
             "EMBED_QUERY_PREFIX",
             "EMBED_DOC_PREFIX",
             "EMBED_CHUNK_CHARS",
             "EMBED_CHUNK_OVERLAP_CHARS",
             "EMBED_MODEL_SHA256",
             "ORT_SHA256",
+            "ALLOW_UNVERIFIED_ONNX",
             "EMBED_MIN_SIMILARITY",
             "EMBED_EP",
             "EMBED_DEVICE",
             "EMBED_DEVICE_ID",
             "EMBED_STORAGE_QUANT",
             "EMBED_IDLE_UNLOAD_SECS",
+            "VECTOR_CACHE_QUANT",
         ] {
             cmd.env_remove(format!("KIROKU_{suffix}"))
                 .env_remove(format!("NEON_CHRONICLE_{suffix}"));
@@ -363,8 +366,8 @@ fn spawn_background_workers(
     }
 
     // 5. Idle memory diet reaper: unloads resident ONNX Runtime sessions after `[embedder] idle_unload_secs`
-    //    (hot-reloaded from config.toml) and trims excess idle SQLite read-pool caches (Issue #47).
-    //    Skips trimming completely when `idle_unload_secs == 0`.
+    //    (hot-reloaded from config.toml) and trims excess idle SQLite read-pool caches + runs 60s passive
+    //    WAL checkpoints even when `idle_unload_secs == 0` (Issue #47).
     {
         let st_mem = Arc::clone(&store);
         let mut cfg_mem = config;
@@ -377,9 +380,7 @@ fn spawn_background_workers(
             sleep_interruptible(initial_step, shutdown);
             while !shutdown.load(Ordering::SeqCst) {
                 cfg_mem = reload_daemon_config_or_keep(&cfg_mem);
-                if cfg_mem.embedding_idle_unload_secs > 0 {
-                    let _ = st_mem.trim_idle_resources(cfg_mem.embedding_idle_unload_secs);
-                }
+                let _ = st_mem.trim_idle_resources(cfg_mem.embedding_idle_unload_secs);
                 let step = if cfg_mem.embedding_idle_unload_secs > 0 {
                     cfg_mem.embedding_idle_unload_secs.clamp(1, 30)
                 } else {
@@ -1127,6 +1128,7 @@ mod platform {
                             | "kiroku_consolidate"
                             | "kiroku_core_update"
                             | "kiroku_pending"
+                            | "kiroku_agents"
                     )
                 );
 
@@ -2226,6 +2228,14 @@ mod platform {
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
 
+        // Ensure `.http_token` exists atomically BEFORE spawning the detached background daemon so
+        // cold-start daemon + client never race on token creation on Windows.
+        let http_token_opt = if !force_standalone {
+            crate::http_mcp::load_or_create_http_token(&config).ok()
+        } else {
+            None
+        };
+
         // Quietly auto-spawn the detached single-instance Windows daemon so all open harness tabs
         // share ONE ONNX session + ONE SQLite WAL connection over loopback `.ipc_addr`.
         if !force_standalone {
@@ -2235,7 +2245,7 @@ mod platform {
         // Proxy MCP calls over mutually HMAC-authenticated loopback Streamable HTTP (`.ipc_addr`,
         // `.http_addr`, or loopback `[http].bind`) so all open harness tabs share ONE ONNX session
         // + ONE vector slab even when `[http]` is disabled or bound to a Tailscale address.
-        if !force_standalone && let Ok(tok) = crate::http_mcp::load_or_create_http_token(&config) {
+        if let Some(tok) = http_token_opt {
             let ipc_addr_path = config.data_dir.join(".ipc_addr");
             let http_addr_path = config.data_dir.join(".http_addr");
             let resolve_loopback_candidates = || -> Vec<String> {

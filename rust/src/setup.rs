@@ -797,6 +797,85 @@ pub fn extract_ort_from_tgz(
 }
 
 /// Verify a bundled ONNX Runtime library against `expected_ort_sha` and atomically install it
+fn reject_symlink(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(anyhow!(
+            "refusing to write through symlink: {}",
+            path.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("failed to stat {}", path.display())),
+    }
+}
+
+/// Copy `src` to `dst` atomically via a unique temp file in `dst`'s parent directory,
+/// rejecting symlinks at `parent` or `dst` and opening the temp file with `O_CREAT|O_EXCL|O_NOFOLLOW`.
+fn copy_file_atomic_nofollow(src: &Path, dst: &Path, unix_mode: u32) -> Result<()> {
+    let parent = dst.parent().ok_or_else(|| {
+        anyhow!(
+            "destination path has no parent directory: {}",
+            dst.display()
+        )
+    })?;
+    reject_symlink(parent)?;
+    fs::create_dir_all(parent)?;
+    reject_symlink(parent)?;
+    reject_symlink(dst)?;
+
+    let fname = dst.file_name().and_then(|s| s.to_str()).unwrap_or("asset");
+    let unique = uuid::Uuid::new_v4().simple().to_string();
+    let tmp = parent.join(format!(
+        ".{fname}.tmp.{}.{}",
+        std::process::id(),
+        &unique[..8]
+    ));
+
+    let write_res: Result<()> = (|| {
+        let mut src_f = fs::File::open(src)
+            .with_context(|| format!("failed to open staged source {}", src.display()))?;
+        let mut tmp_f = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(unix_mode)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&tmp)?
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = unix_mode;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp)?
+            }
+        };
+        std::io::copy(&mut src_f, &mut tmp_f)?;
+        tmp_f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    #[cfg(unix)]
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(unix_mode));
+
+    if let Err(e) = reject_symlink(dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("failed to install {}", dst.display()));
+    }
+    Ok(())
+}
+
 /// into `data_lib_dir`, self-healing any existing `<data_dir>/lib/<lib_name>` that fails checksum
 /// verification (such as the macOS `.dSYM` file shipped in v1.4.1–v1.4.4 `-full` bundles).
 /// Returns `Ok(None)` when `data_lib_dir/<lib_name>` already exists and verifies cleanly.
@@ -806,7 +885,9 @@ pub fn install_bundled_ort_library(
     lib_name: &str,
     expected_ort_sha: Option<&str>,
 ) -> Result<Option<String>> {
+    reject_symlink(data_lib_dir)?;
     let data_dylib = data_lib_dir.join(lib_name);
+    reject_symlink(&data_dylib)?;
     let mut existing_corrupt = false;
     if data_dylib.is_file() {
         if let Some(exp) = expected_ort_sha {
@@ -828,32 +909,17 @@ pub fn install_bundled_ort_library(
             ));
         }
     }
-    fs::create_dir_all(data_lib_dir)?;
-    let unique = uuid::Uuid::new_v4().simple().to_string();
-    let tmp = data_lib_dir.join(format!(
-        ".{lib_name}.tmp.{}.{}",
-        std::process::id(),
-        &unique[..8]
-    ));
-    if let Err(e) = fs::copy(bundled_lib, &tmp) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e.into());
-    }
-    #[cfg(unix)]
-    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
-    if let Err(e) = fs::rename(&tmp, &data_dylib) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e.into());
-    }
+    copy_file_atomic_nofollow(bundled_lib, &data_dylib, 0o755)?;
     if let Some(prov_src) = bundled_lib
         .parent()
         .map(|d| d.join("onnxruntime_providers_shared.dll"))
         .filter(|p| p.is_file())
     {
-        let _ = fs::copy(
+        copy_file_atomic_nofollow(
             &prov_src,
-            data_lib_dir.join("onnxruntime_providers_shared.dll"),
-        );
+            &data_lib_dir.join("onnxruntime_providers_shared.dll"),
+            0o755,
+        )?;
     }
     let label = if existing_corrupt {
         format!("replaced_corrupt_from_bundle ({})", data_dylib.display())
@@ -1147,7 +1213,7 @@ model = {embed_model_toml}
 # Optional pinned SHA-256 of the ONNX model / runtime library (mismatch => FTS-only mode):
 # model_sha256 = "..."
 # ort_sha256 = "..."
-# Semantic-search cosine floor (model-specific; default 0.58 bge-base-en, 0.62 bge-small-en, 0.32 arctic-v2, 0.38 bge-m3, 0.30 others):
+# Semantic-search cosine floor (model-specific; default 0.58 bge-base-en, 0.62 bge-small-en, 0.32 arctic-v2, 0.38 embeddinggemma, 0.30 bge-m3/others):
 # min_similarity = 0.32
 # On-disk SQLite vector format ("auto" | "i8" | "f16" | "f32"; "auto" stores i8 for raw_index and f16 for episodes/chapters/facts):
 # storage_quant = "auto"
@@ -1232,7 +1298,9 @@ timeout_secs = 300
 # agent_id = "opus"
 # harness = "claude"           # claude | hermes | grok | opencode | pi | agy (or codex/omp/cursor with allow_unrestricted_tools = true)
 # model = "claude-opus-5-5"    # optional
+# profile = ""                 # optional named Hermes profile (harness = "hermes")
 # tool_policy = "kiroku_only"  # kiroku_only | read_only | autonomous
+# single_pass = false          # set true to run read_only/autonomous in a single pass
 # allow_web = false            # optional for read_only: enable WebSearch/WebFetch (claude) or `web` (hermes)
 # dream_on_idle = false        # optional for read_only/autonomous: run Pass 2 dream-time even on idle cycles
 # workdir = "~/Projects/lab"   # optional working directory for Pass 2 (Pass 1 always runs in .sleep_sandbox)
@@ -4017,23 +4085,36 @@ fn extract_semver_from_version_output(raw: &str) -> Option<String> {
     None
 }
 
-/// Extract & SHA-256-verify bundled `lib/` (ONNX Runtime) and `models/<slug>/*` (curated ONNX
-/// model files, e.g. `bge-base-en-v1.5-onnx-int8`) from a verified `-full` release archive into
-/// `<data_dir>/lib` and `<data_dir>/models`.
-fn extract_full_bundle_assets_from_archive(
+struct StagedFullBundleAssets {
+    _stage_td: tempfile::TempDir,
+    lib_name: &'static str,
+    expected_ort_sha: Option<String>,
+    staged_ort: Option<PathBuf>,
+    staged_ort_providers: Option<PathBuf>,
+    staged_models: Vec<(&'static OnnxModelSpec, &'static str, PathBuf)>,
+}
+
+/// Phase 1 of `--full` asset installation: extract & SHA-256-verify bundled `lib/` (ONNX Runtime)
+/// and `models/<slug>/*` from a verified `-full` release archive into an isolated temp directory
+/// BEFORE acquiring `.restore.lock` or stopping the live daemon.
+fn stage_full_bundle_assets_from_archive(
     archive_path: &Path,
     is_zip: bool,
     config: &ChronicleConfig,
-) -> Result<Value> {
+) -> Result<StagedFullBundleAssets> {
     const MAX_ENTRIES: usize = 256;
     const MAX_ASSET_BYTES: u64 = 512 * 1024 * 1024;
     let lib_name = ort_library_filename();
-    let expected_ort_sha = if config.allow_unverified_onnx {
+    let expected_ort_sha: Option<String> = if config.allow_unverified_onnx {
         None
     } else {
-        config.ort_sha256.as_deref().or_else(|| {
-            crate::embedder::current_platform_ort_slug().and_then(default_ort_lib_sha256)
-        })
+        config
+            .ort_sha256
+            .as_deref()
+            .or_else(|| {
+                crate::embedder::current_platform_ort_slug().and_then(default_ort_lib_sha256)
+            })
+            .map(str::to_string)
     };
 
     let stage_td = tempfile::Builder::new()
@@ -4214,8 +4295,17 @@ fn extract_full_bundle_assets_from_archive(
         }
     }
 
-    // Verify all staged model files BEFORE installing any of them.
+    // Verify ALL staged model files and ORT library BEFORE locking or stopping the live daemon.
     if !config.allow_unverified_onnx {
+        if let (Some(ort_path), Some(exp_sha)) = (&staged_ort, expected_ort_sha.as_deref()) {
+            let actual = sha256_file(ort_path)?;
+            if !actual.eq_ignore_ascii_case(exp_sha) {
+                return Err(anyhow!(
+                    "Bundled full-archive ONNX Runtime library {} failed SHA-256 verification (expected {exp_sha}, got {actual})",
+                    lib_name
+                ));
+            }
+        }
         for (spec, local_name, exp_sha, path) in &staged_models {
             let actual = sha256_file(path)?;
             if !actual.eq_ignore_ascii_case(exp_sha) {
@@ -4228,42 +4318,67 @@ fn extract_full_bundle_assets_from_archive(
         }
     }
 
+    Ok(StagedFullBundleAssets {
+        _stage_td: stage_td,
+        lib_name,
+        expected_ort_sha,
+        staged_ort,
+        staged_ort_providers,
+        staged_models: staged_models
+            .into_iter()
+            .map(|(spec, local_name, _sha, src)| (spec, local_name, src))
+            .collect(),
+    })
+}
+
+/// Phase 2 of `--full` asset installation: install verified staged `lib/` and `models/*`
+/// AFTER `.restore.lock` is held and any live daemon has been stopped, using `reject_symlink`
+/// and atomic `O_CREAT|O_EXCL|O_NOFOLLOW` temp+rename so live mapped files are never clobbered
+/// and symlinks are never followed.
+fn install_staged_full_bundle_assets(
+    staged: StagedFullBundleAssets,
+    config: &ChronicleConfig,
+) -> Result<Value> {
+    reject_symlink(&config.data_dir)?;
     let mut installed_ort: Option<String> = None;
     let data_lib_dir = config.data_dir.join("lib");
-    if let Some(ref ort_src) = staged_ort {
-        if let Some(status) =
-            install_bundled_ort_library(ort_src, &data_lib_dir, lib_name, expected_ort_sha)?
-        {
+    if let Some(ref ort_src) = staged.staged_ort {
+        if let Some(status) = install_bundled_ort_library(
+            ort_src,
+            &data_lib_dir,
+            staged.lib_name,
+            staged.expected_ort_sha.as_deref(),
+        )? {
             installed_ort = Some(status);
         } else {
             installed_ort = Some(format!(
                 "already_verified ({})",
-                data_lib_dir.join(lib_name).display()
+                data_lib_dir.join(staged.lib_name).display()
             ));
         }
-        if let Some(ref prov_src) = staged_ort_providers {
-            let _ = fs::create_dir_all(&data_lib_dir);
-            let _ = fs::copy(
+        if let Some(ref prov_src) = staged.staged_ort_providers {
+            copy_file_atomic_nofollow(
                 prov_src,
-                data_lib_dir.join("onnxruntime_providers_shared.dll"),
-            );
+                &data_lib_dir.join("onnxruntime_providers_shared.dll"),
+                0o755,
+            )?;
         }
     }
 
+    let models_root = config.data_dir.join("models");
+    if !staged.staged_models.is_empty() {
+        reject_symlink(&models_root)?;
+        fs::create_dir_all(&models_root)?;
+        reject_symlink(&models_root)?;
+    }
     let mut installed_models: Vec<String> = Vec::new();
-    for (spec, local_name, _exp_sha, src) in staged_models {
-        let mdir = config.data_dir.join("models").join(spec.dir_slug);
+    for (spec, local_name, src) in &staged.staged_models {
+        let mdir = models_root.join(spec.dir_slug);
+        reject_symlink(&mdir)?;
         fs::create_dir_all(&mdir)?;
+        reject_symlink(&mdir)?;
         let dst = mdir.join(local_name);
-        let tmp = mdir.join(format!(".{local_name}.tmp.{}", std::process::id()));
-        if let Err(e) = fs::copy(&src, &tmp) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e.into());
-        }
-        if let Err(e) = fs::rename(&tmp, &dst) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e.into());
-        }
+        copy_file_atomic_nofollow(src, &dst, 0o644)?;
         installed_models.push(format!("{}/{}", spec.dir_slug, local_name));
     }
 
@@ -4281,7 +4396,7 @@ fn detect_managed_install_hint(target_exe: &Path) -> Option<String> {
         );
     }
     let s = target_exe.to_string_lossy();
-    if s.contains(".app/Contents/MacOS/") {
+    if s.to_ascii_lowercase().contains(".app/contents/macos/") {
         return Some(
             "Installed inside a macOS .app bundle — upgrade the app bundle directly so its code signature stays intact (or pass `--install-dir` to override)."
                 .to_string(),
@@ -4339,7 +4454,14 @@ pub fn run_upgrade_with_repo(
         None => current_exe.clone(),
     };
 
-    if config.data_dir.join("chronicle.db").exists() && config.data_dir.join("kiroku.db").exists() {
+    let has_nonempty_db = |p: &Path| {
+        fs::metadata(p)
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false)
+    };
+    if has_nonempty_db(&config.data_dir.join("chronicle.db"))
+        && has_nonempty_db(&config.data_dir.join("kiroku.db"))
+    {
         return Err(anyhow!(
             "Ambiguous store: both chronicle.db and kiroku.db exist in {}; resolve the duplicate before upgrading",
             config.data_dir.display()
@@ -4668,12 +4790,26 @@ pub fn run_upgrade_with_repo(
     }
     let staged_version_out = String::from_utf8_lossy(&smoke.stdout).trim().to_string();
 
-    // When upgrading via `--from-file` without `--version`, parse the staged binary's actual
-    // semver from `--version` output and re-run downgrade + schema guards BEFORE locking/swapping!
-    if opts.from_file.is_some()
-        && opts.target_version.is_none()
-        && let Some(staged_ver) = extract_semver_from_version_output(&staged_version_out)
-    {
+    // When upgrading via `--from-file`, ALWAYS parse the staged binary's actual semver from
+    // `--version` output (even when `--version` was explicitly passed), refuse if it disagrees
+    // with an explicit `--version`, and re-run downgrade + schema guards BEFORE locking/swapping!
+    if opts.from_file.is_some() {
+        let Some(staged_ver) = extract_semver_from_version_output(&staged_version_out) else {
+            let _ = fs::remove_file(&staged_bin);
+            return Err(anyhow!(
+                "staged binary `--version` output did not contain a parseable semver: {staged_version_out:?}"
+            ));
+        };
+        if let Some(ref explicit_raw) = opts.target_version {
+            let explicit_ver =
+                sanitize_update_tag(explicit_raw).unwrap_or_else(|| explicit_raw.clone());
+            if staged_ver != explicit_ver {
+                let _ = fs::remove_file(&staged_bin);
+                return Err(anyhow!(
+                    "staged binary reports v{staged_ver} (`{staged_version_out}`), which disagrees with explicit --version v{explicit_ver}"
+                ));
+            }
+        }
         if let Err(e) = check_downgrade_guards(&staged_ver) {
             let _ = fs::remove_file(&staged_bin);
             return Err(e);
@@ -4682,11 +4818,12 @@ pub fn run_upgrade_with_repo(
         advisories = compute_upgrade_advisories(current, &target_ver);
     }
 
-    // When `--full` is requested, extract & SHA-256-verify bundled `lib/` and `models/*`
-    // from the verified Full archive into `<data_dir>/lib` and `<data_dir>/models`.
-    let full_bundle_assets = if opts.full_bundle {
-        match extract_full_bundle_assets_from_archive(&archive_local_path, is_zip, config) {
-            Ok(v) => Some(v),
+    // When `--full` is requested, extract & SHA-256-verify bundled `lib/` and `models/*` into an
+    // isolated temp dir FIRST, then install them AFTER `.restore.lock` is held and the live daemon
+    // has been stopped (never overwriting live mapped files under a running daemon).
+    let staged_full_assets = if opts.full_bundle {
+        match stage_full_bundle_assets_from_archive(&archive_local_path, is_zip, config) {
+            Ok(staged) => Some(staged),
             Err(e) => {
                 let _ = fs::remove_file(&staged_bin);
                 return Err(e);
@@ -4696,13 +4833,27 @@ pub fn run_upgrade_with_repo(
         None
     };
 
-    // Acquire .restore.lock EX, stop any live daemon cleanly, perform atomic swap, then RELEASE lock
-    // before invoking the new binary so child `verify` can acquire locks without deadlock.
+    // Acquire .restore.lock EX, stop any live daemon cleanly, install staged `--full` assets,
+    // perform atomic binary swap, then RELEASE lock before invoking the new binary so child
+    // `verify` can acquire locks without deadlock.
     let was_daemon_alive = check_daemon_alive(&config.socket_path);
+    let stopped_any;
+    let full_bundle_assets;
     {
         let _restore_guard =
             crate::daemon::FileLock::acquire_exclusive(&config.data_dir.join(".restore.lock"))?;
-        let _ = crate::daemon::stop_daemon_if_running(&config.socket_path, &config.data_dir)?;
+        stopped_any = crate::daemon::stop_daemon_if_running(&config.socket_path, &config.data_dir)?;
+        full_bundle_assets = if let Some(staged) = staged_full_assets {
+            match install_staged_full_bundle_assets(staged, config) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    let _ = fs::remove_file(&staged_bin);
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
         #[cfg(windows)]
         {
             let mut moved_old: Option<PathBuf> = None;
@@ -4793,8 +4944,10 @@ pub fn run_upgrade_with_repo(
     };
     let doctor_res = run_child(&["doctor"]);
 
-    // Respawn detached background daemon if it was alive before upgrade (unless --no-restart)
-    let daemon_restarted = if was_daemon_alive && !opts.no_restart {
+    // Respawn detached background daemon if any daemon (primary or legacy socket) was running
+    // before upgrade (unless --no-restart).
+    let daemon_was_running = was_daemon_alive || stopped_any;
+    let daemon_restarted = if daemon_was_running && !opts.no_restart {
         let mut cmd = std::process::Command::new(&target_exe);
         cmd.args(["--data-dir", &data_dir_str, "daemon"])
             .env("KIROKU_TZ", &config.timezone_name)
@@ -4841,7 +4994,7 @@ pub fn run_upgrade_with_repo(
         "sha256": actual_sha256,
         "sha256_verified": sha256_verified,
         "full_bundle_assets": full_bundle_assets,
-        "daemon_was_alive": was_daemon_alive,
+        "daemon_was_alive": daemon_was_running,
         "daemon_restarted": daemon_restarted,
         "post_upgrade": {
             "verify": verify_res,
@@ -6211,6 +6364,7 @@ pub fn run_install_mcp_full(
                 let path = home.join(".config").join("opencode").join("opencode.jsonc");
                 let snippet = json!({
                     "type": "local",
+                    "enabled": true,
                     "command": [bin, "mcp"],
                     "environment": {
                         "KIROKU_DATA_DIR": data_dir,
@@ -6220,9 +6374,9 @@ pub fn run_install_mcp_full(
                 });
                 json!({
                     "config_path": path.to_string_lossy(),
-                    "key": "mcp.servers.kiroku",
+                    "key": "mcp.kiroku",
                     "applied": false,
-                    "note": "Paste into opencode.jsonc under mcp.servers; set permission.mcp.* = \"allow\" (or run `opencode run --auto`) for zero-friction MCP calls",
+                    "note": "Paste into opencode.jsonc under mcp.kiroku; set permission.mcp.* = \"allow\" (or run `opencode run --auto`) for zero-friction MCP calls",
                     "snippet": snippet
                 })
             }
@@ -6772,7 +6926,6 @@ const KNOWN_STOCK_SKILL_SHA256S: &[&str] = &[
     "b1e8eeea9c36393061c974bb1cfb04075a4e5bf43a6cc0705cb0406a5fad28b1", // v1.0.0..v1.0.2
     "23f1680d0ad05fcd9cb19f8feeb69e1017c6d4173de57c1f2ea97c9a1a3451d2",
     "1e11e731eda12859a193f3bfbed129924621a36bf02f921584d0a4175188be72",
-    "d8046aa214c2063312ef52d59aa270e8099af1b442d60887f48770e65a050591",
     "36fd331521fdcddb1ebabf9607d6dc9749e4ad21c40716265526dd53683ef658",
     "206a8e657a40ff1f9448313895c1449892017fdc2f75b1c3251e971b6189846d",
 ];
@@ -8480,9 +8633,10 @@ fn build_agy_sleep_agent_md_with_envs(
          - `kiroku_record(title, narrative, author_agent?, occurred_at?, reconstructed?, category?, significance?, visibility?, projects?, tags?, pinned?, caused_by?, linked_to?, epistemic_status?, investigation_status?, evidence_basis?, evidence_ref?, rival_refutation?, reconsider_if?, evidence_links?)`\n\
          - `kiroku_consolidate(level, start_date, end_date, title, summary, episode_ids, author_agent?, written_by?, tags?, caused_by?, linked_to?)`\n\
          - `kiroku_fact_set(subject, predicate, object?, scope?, author_agent?, valid_from?, valid_to?, confidence?, retire?, epistemic_status?, investigation_status?, evidence_basis?, evidence_ref?, rival_refutation?, reconsider_if?, evidence_links?)`\n\
-         - `kiroku_core_update(section, content, scope?, agent_id?, reason?)`\n\
+         - `kiroku_core_update(section, content, scope?, agent_id?, reason?, source_episode_id?, confirm_rewrite?, expected_version?)`\n\
          - `kiroku_amend(item_type, item_id, reason, agent_id?, title?, body?, pinned?, tags?, visibility?, discreet?, epistemic_status?, investigation_status?, evidence_basis?, evidence_ref?, rival_refutation?, reconsider_if?, evidence_links?, archive?)`\n\
-         - `kiroku_agents(action?)`\n",
+         - `kiroku_agents(action?)`\n\
+         - `evidence_links` format: `[{{rel, target_id}}]` where `rel` is `derived_from` | `independently_reproduced` | `contradicts` | `supersedes`.\n",
         cmd = q(command),
     )
 }

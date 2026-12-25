@@ -15,6 +15,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
+#[cfg(unix)]
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,11 +28,13 @@ use kiroku::chronicle_rpc;
 use kiroku::config::{ChronicleConfig, SleepSection};
 use kiroku::http_mcp::{dispatch_http_jsonrpc, start_http_mcp_server};
 use kiroku::mcp::CallContext;
+#[cfg(unix)]
+use kiroku::setup::{CANONICAL_UPGRADE_REPO, UpgradeOptions, run_upgrade};
 use kiroku::setup::{
-    CANONICAL_UPGRADE_REPO, UpgradeOptions, build_agy_sleep_agent_md, parse_sha256sums_for_asset,
-    run_install_hermes_plugin, run_install_mcp_full, run_upgrade, write_default_config_toml,
+    build_agy_sleep_agent_md, parse_sha256sums_for_asset, run_install_hermes_plugin,
+    run_install_mcp_full, write_default_config_toml,
 };
-use kiroku::storage::{ChronicleStore, FactRigorOpts};
+use kiroku::storage::{ChronicleStore, FactRigorOpts, RecordEpisodeOpts};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -102,6 +105,14 @@ fn test_agy_sleep_prompt_exact_params_and_config_toml_template() {
         "kiroku_timeline(agent_id?, limit?, category?, epistemic_status?, investigation_status?)"
     ));
     assert!(md.contains("kiroku_search(query, agent_id?, limit?, mode?, scopes?, epistemic_status?, investigation_status?)"));
+    assert!(
+        md.contains("kiroku_core_update(section, content, scope?, agent_id?, reason?, source_episode_id?, confirm_rewrite?, expected_version?)"),
+        "kiroku_core_update must document guarded v1.5 params: {md}"
+    );
+    assert!(
+        md.contains("evidence_links") && md.contains("{rel, target_id}"),
+        "agy sleep prompt must document evidence_links {{rel, target_id}} legend: {md}"
+    );
     for param in [
         "cue_kind?",
         "item_type?",
@@ -142,6 +153,9 @@ fn test_agy_sleep_prompt_exact_params_and_config_toml_template() {
         "vault_keep_commits",
         "include_markdown",
         "restrict_permissions",
+        "0.38 embeddinggemma, 0.30 bge-m3/others",
+        "# profile =",
+        "# single_pass =",
     ] {
         assert!(raw.contains(key), "generated config.toml missing `{key}`");
     }
@@ -270,6 +284,16 @@ fn test_install_mcp_apply_creates_missing_claude_and_gemini_configs_and_hermes_s
     assert!(
         hermes_yaml.contains(r#"KIROKU_DATA_DIR: "C:\\Users\\alice\\AppData\\Local\\kiroku""#),
         "hermes yaml_snippet must escape Windows backslashes: {hermes_yaml}"
+    );
+
+    // OpenCode CLI snippet parity: `enabled: true` and `key: "mcp.kiroku"`
+    let res_oc = run_install_mcp_full(&cfg, "opencode", "neon", false, None, None, true).unwrap();
+    let oc = &res_oc["harnesses"]["opencode"];
+    assert_eq!(oc["key"], json!("mcp.kiroku"));
+    assert_eq!(oc["snippet"]["enabled"], json!(true));
+    assert!(
+        oc["note"].as_str().unwrap_or("").contains("mcp.kiroku"),
+        "opencode note must reference mcp.kiroku: {oc}"
     );
 
     // P0-8: run_install_hermes_plugin records stock hashes in .harness_sync_state.json
@@ -582,6 +606,24 @@ fn test_chronicle_rpc_fact_node_corrupt_zstd_metadata_fallback_limit_and_rigor_e
             params![rowid_meta],
         )
         .unwrap();
+
+        // Also insert an FTS-matching row containing 'mythos' in content so FTS returns >= 1 hit
+        // while `raw-meta-1` only matches via `author_agent = 'mythos'` (proving FTS+metadata union!).
+        let fts_mythos_zstd =
+            zstd::stream::encode_all("discussing mythos notes in body".as_bytes(), 3).unwrap();
+        conn.execute(
+            "INSERT INTO raw_index (id, conversation_id, step_index, role, content, char_count, occurred_at, local_date, workspace, thread_title, author_agent, model_name, thread_kind)
+             VALUES (?1, 'conv-4', 0, 'user', ?2, 31, '2026-12-25T10:03:00Z', '2026-12-25', 'ws-beta', 'body mention', 'neon', 'gemini-4-neon', 'direct')",
+            params!["raw-fts-mythos", fts_mythos_zstd],
+        )
+        .unwrap();
+        let rowid_fts_m = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO raw_index_fts(rowid, id, thread_title, content, local_date, role)
+             VALUES (?1, 'raw-fts-mythos', 'body mention', 'discussing mythos notes in body', '2026-12-25', 'user')",
+            params![rowid_fts_m],
+        )
+        .unwrap();
     }
 
     let search_corrupt = chronicle_rpc::dispatch(
@@ -595,8 +637,22 @@ fn test_chronicle_rpc_fact_node_corrupt_zstd_metadata_fallback_limit_and_rigor_e
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0]["id"], json!("raw-valid-1"));
 
-    // Metadata prefilter fallback when FTS returns empty
-    for meta_q in ["obsidian-orbit-lab", "claude-fable-9"] {
+    // chronicle/list_raw_turns must also skip corrupt Zstd rows instead of failing with Err
+    let list_raw = chronicle_rpc::dispatch(
+        &store,
+        "chronicle/list_raw_turns",
+        &json!({ "limit": 20, "offset": 0 }),
+    )
+    .expect("chronicle/list_raw_turns must skip corrupt Zstd rows instead of failing");
+    let raw_arr = list_raw.as_array().unwrap();
+    assert!(
+        raw_arr.iter().any(|r| r["id"] == json!("raw-valid-1"))
+            && !raw_arr.iter().any(|r| r["id"] == json!("raw-corrupt-1")),
+        "list_raw_turns must return valid rows and skip corrupt Zstd rows: {list_raw}"
+    );
+
+    // Metadata union with FTS (including when FTS returns >= 1 hit, as with `mythos`)
+    for meta_q in ["obsidian-orbit-lab", "mythos", "claude-fable-9"] {
         let meta_res = chronicle_rpc::dispatch(
             &store,
             "chronicle/search",
@@ -606,7 +662,7 @@ fn test_chronicle_rpc_fact_node_corrupt_zstd_metadata_fallback_limit_and_rigor_e
         let mhits = meta_res["hits"].as_array().unwrap();
         assert!(
             mhits.iter().any(|h| h["id"] == json!("raw-meta-1")),
-            "expected metadata fallback match for query={meta_q:?}, got {meta_res}"
+            "expected metadata fallback/union match for query={meta_q:?}, got {meta_res}"
         );
     }
 
@@ -934,4 +990,177 @@ fn test_upgrade_full_extracts_bundled_lib_and_models_and_init_preserves_comments
         "embedder comment was stripped: {updated_raw}"
     );
     assert!(updated_raw.contains("backend = \"http\""));
+}
+
+#[test]
+fn test_r2_audit_consolidate_group_locked_batch_cap_daemon_sig_snapshot_and_punctuation_limit() {
+    let td = tempfile::tempdir().unwrap();
+    let mut cfg = ChronicleConfig::for_test(td.path().to_path_buf());
+    cfg.http.locked_agent_id = Some("neon".to_string());
+    let store = Arc::new(ChronicleStore::open(cfg.clone()).unwrap());
+
+    // 1. kiroku_consolidate with mixed-case `author_agent = "Group"` under `locked_agent_id = "neon"`
+    //    must normalize to `group` and STILL stamp `written_by = "neon"` without bypassing lock!
+    let ep = store
+        .record_episode(
+            "Group consolidation source",
+            "Verified episode body for group chapter test",
+            RecordEpisodeOpts {
+                category: "engineering",
+                author_agent: Some("neon"),
+                visibility: "group",
+                embed: false,
+                ..RecordEpisodeOpts::default()
+            },
+        )
+        .unwrap();
+    let ctx = CallContext {
+        default_agent_id: "neon".to_string(),
+        thread_id: None,
+        brief_budget: Some(8192),
+    };
+    let consol_resp = dispatch_http_jsonrpc(
+        &store,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "kiroku_consolidate",
+                "arguments": {
+                    "level": "day",
+                    "start_date": "2026-12-25",
+                    "end_date": "2026-12-25",
+                    "title": "Mixed-case Group Chapter",
+                    "summary": "Consolidated under locked_agent_id with author_agent='Group'",
+                    "author_agent": "Group",
+                    "episode_ids": [ep.id]
+                }
+            }
+        }),
+        &ctx,
+        false,
+    )
+    .unwrap();
+    assert_eq!(consol_resp["result"]["isError"], json!(false));
+    let consol_payload: Value = serde_json::from_str(
+        consol_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(consol_payload["chapter"]["author_agent"], json!("group"));
+    assert_eq!(consol_payload["chapter"]["written_by"], json!("neon"));
+
+    // 2. Pure-punctuation `chronicle/search` fallback is strictly bounded by RAW_FALLBACK_SCAN_LIMIT (2000)
+    {
+        let mut conn = Connection::open(cfg.db_path()).unwrap();
+        let tx = conn.transaction().unwrap();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO raw_index (id, conversation_id, step_index, role, content, char_count, occurred_at, local_date, workspace, thread_title, author_agent, model_name, thread_kind)
+                     VALUES (?1, ?2, 0, 'user', ?3, 12, '2026-12-25T12:00:00Z', '2026-12-25', 'ws', 't', 'neon', 'm', 'direct')",
+                )
+                .unwrap();
+            for i in 0..2050 {
+                stmt.execute(params![
+                    format!("punct-{i}"),
+                    format!("conv-p-{i}"),
+                    format!("::: row {i}")
+                ])
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+    let punct_res = chronicle_rpc::dispatch(
+        &store,
+        "chronicle/search",
+        &json!({ "query": ":::", "kind": "raw", "limit": 10 }),
+    )
+    .unwrap();
+    let raw_count = punct_res["counts"]["raw"].as_u64().unwrap();
+    assert_eq!(
+        raw_count, 2000,
+        "pure-punctuation raw_index fallback must be capped at RAW_FALLBACK_SCAN_LIMIT=2000, got {raw_count}"
+    );
+
+    // 3. HTTP MCP: POST /mcp batch cap (> 64 rejected with 400 / -32600), RFC 3986 Host checks,
+    //    and snapshotted `daemon_sig` stability across live config.toml edits before restart!
+    let token = "fedcba9876543210fedcba9876543210".to_string();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let (addr, handle) = start_http_mcp_server(
+        Arc::clone(&store),
+        "127.0.0.1:0",
+        token.clone(),
+        Vec::new(),
+        Arc::clone(&shutdown),
+    )
+    .unwrap();
+
+    // 3a. RFC 3986 Host validation: reject `[::1]evil` and comma-joined duplicate `Host` headers
+    let bad_ipv6_resp = raw_http_exchange(
+        addr,
+        "GET /health HTTP/1.1\r\nHost: [::1]evil\r\nConnection: close\r\n\r\n",
+    );
+    assert!(
+        bad_ipv6_resp.starts_with("HTTP/1.1 403"),
+        "malformed bracketed IPv6 Host must be rejected: {bad_ipv6_resp}"
+    );
+    let dup_host_resp = raw_http_exchange(
+        addr,
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n",
+    );
+    assert!(
+        dup_host_resp.starts_with("HTTP/1.1 403"),
+        "duplicate Host headers must be rejected: {dup_host_resp}"
+    );
+
+    // 3b. POST /mcp batch > 64 -> HTTP 400 + JSON-RPC -32600
+    let big_batch: Vec<Value> = (0..65)
+        .map(|i| json!({ "jsonrpc": "2.0", "id": i, "method": "ping" }))
+        .collect();
+    let big_body = serde_json::to_string(&big_batch).unwrap();
+    let big_req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{big_body}",
+        addr.port(),
+        big_body.len()
+    );
+    let big_resp = raw_http_exchange(addr, &big_req);
+    assert!(
+        big_resp.starts_with("HTTP/1.1 400"),
+        "batch > 64 must return HTTP 400: {big_resp}"
+    );
+    let big_json: Value =
+        serde_json::from_str(big_resp.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap();
+    assert_eq!(big_json["error"]["code"], json!(-32600));
+
+    // 3c. daemon_sig snapshot stability across live config.toml edits before restart
+    let fetch_status_sig = || -> String {
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"daemon/status","params":{}}"#;
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            addr.port(),
+            body.len()
+        );
+        let resp = raw_http_exchange(addr, &req);
+        assert!(resp.starts_with("HTTP/1.1 200"), "status failed: {resp}");
+        let v: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap();
+        v["result"]["daemon_sig"].as_str().unwrap().to_string()
+    };
+    let sig_before = fetch_status_sig();
+    fs::write(
+        cfg.config_toml_path(),
+        "[embedder]\nbackend = \"onnx\"\nmodel = \"BAAI/bge-m3\"\n",
+    )
+    .unwrap();
+    let sig_after = fetch_status_sig();
+    assert_eq!(
+        sig_before, sig_after,
+        "HTTP daemon/status daemon_sig must stay snapshotted at server startup across live config.toml edits"
+    );
+
+    shutdown.store(true, Ordering::SeqCst);
+    let _ = handle.join();
 }
