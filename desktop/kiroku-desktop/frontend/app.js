@@ -7229,10 +7229,12 @@
     footStatus.textContent = '';
 
     if (s.step === 'choose') {
+      const isFreshPreview = Boolean(bootSplash.inSplashOnboarding && bootSplash.previewMode);
+      const hasExisting = isFreshPreview ? false : Boolean(st.db_exists);
       const intro = el('div', 'setup-choose-intro');
       intro.append(
-        el('div', 'mono-strong', st.db_exists ? 'CHOOSE HOW TO CONFIGURE OR BACKPROPAGATE KIROKU' : 'WELCOME TO KIROKU CHRONICLE'),
-        el('div', 'cfg-desc', st.db_exists
+        el('div', 'mono-strong', hasExisting ? 'CHOOSE HOW TO CONFIGURE OR BACKPROPAGATE KIROKU' : 'WELCOME TO KIROKU CHRONICLE'),
+        el('div', 'cfg-desc', hasExisting
           ? 'Hand the setup & backfill runbook to your primary AI agent, or walk through each step manually.'
           : 'Start fast by letting your primary AI agent run BOOTSTRAP.md, or configure everything step-by-step yourself.')
       );
@@ -7251,7 +7253,13 @@
         el('div', 'setup-choice-cta', 'GENERATE AGENT HANDOFF →')
       );
       cardAuto.append(canvasAuto, autoBody);
-      cardAuto.addEventListener('click', () => { s.step = 'autonomous'; renderSetupWizard(); });
+      cardAuto.addEventListener('click', () => {
+        s.step = 'autonomous';
+        if (typeof state._startSplashAgentWatcherIfNeeded === 'function') {
+          state._startSplashAgentWatcherIfNeeded();
+        }
+        renderSetupWizard();
+      });
 
       const cardHuman = el('button', 'setup-choice-card choice-human');
       cardHuman.type = 'button';
@@ -7266,10 +7274,21 @@
         el('div', 'setup-choice-cta', 'START MANUAL WIZARD →')
       );
       cardHuman.append(canvasHuman, humanBody);
-      cardHuman.addEventListener('click', () => { s.step = 'init'; renderSetupWizard(); });
+      cardHuman.addEventListener('click', () => {
+        stopSplashAgentWatcher();
+        s.step = 'init';
+        renderSetupWizard();
+      });
 
       grid.append(cardAuto, cardHuman);
       body.append(intro, grid);
+
+      const btnBackOrClose = el('button', 'mini-btn', bootSplash.inSplashOnboarding ? '← BACK' : 'CLOSE');
+      btnBackOrClose.type = 'button';
+      btnBackOrClose.addEventListener('click', closeSetupWizard);
+      footActions.appendChild(btnBackOrClose);
+
+      ensureAnimLoop();
       requestAnimationFrame(drawSetupChoiceCanvases);
       return;
     }
@@ -7325,12 +7344,9 @@
       const btnBack = el('button', 'mini-btn', '← BACK');
       btnBack.type = 'button';
       btnBack.addEventListener('click', () => {
-        if (bootSplash.inSplashOnboarding) {
-          closeSetupWizard();
-        } else {
-          s.step = 'choose';
-          renderSetupWizard();
-        }
+        stopSplashAgentWatcher();
+        s.step = 'choose';
+        renderSetupWizard();
       });
       const btnCheck = el('button', 'mini-btn', 'CHECK NOW');
       btnCheck.type = 'button';
@@ -7392,15 +7408,11 @@
       ));
       body.appendChild(g);
 
-      const btnBack = el('button', 'mini-btn', bootSplash.inSplashOnboarding ? '← BACK' : '← MODE');
+      const btnBack = el('button', 'mini-btn', '← BACK');
       btnBack.type = 'button';
       btnBack.addEventListener('click', () => {
-        if (bootSplash.inSplashOnboarding) {
-          closeSetupWizard();
-        } else {
-          s.step = 'choose';
-          renderSetupWizard();
-        }
+        s.step = 'choose';
+        renderSetupWizard();
       });
       const btnRun = el('button', st.db_exists ? 'mini-btn' : 'inv-btn', st.db_exists ? 'RE-RUN INIT' : 'INITIALIZE KIROKU');
       btnRun.type = 'button';
@@ -16185,7 +16197,27 @@
     };
     state._resumeBootAfterOnboarding = retryBootFlow;
 
-    const enterSplashOnboarding = (step, { preview = false } = {}) => {
+    const startSplashAgentWatcherIfNeeded = () => {
+      if (!bootSplash.inSplashOnboarding || bootSplash.previewMode) return;
+      stopSplashAgentWatcher();
+      bootSplash.agentWatchTimer = setInterval(async () => {
+        if (!bootSplash.inSplashOnboarding || !setupOpen() || state.setup.step !== 'autonomous') {
+          stopSplashAgentWatcher();
+          return;
+        }
+        const probe = await invoke('boot_preflight').catch(() => null);
+        state.setup.handoffProbe = probe;
+        if (probe && probe.store_exists && probe.daemon_online && probe.daemon_protocol >= 3) {
+          stopSplashAgentWatcher();
+          closeSetupWizard();
+          return;
+        }
+        if (setupOpen() && state.setup.step === 'autonomous') renderSetupWizard();
+      }, 2000);
+    };
+    state._startSplashAgentWatcherIfNeeded = startSplashAgentWatcherIfNeeded;
+
+    const enterSplashOnboarding = (step = 'choose', { preview = false } = {}) => {
       bootSplash.holdInteractive = true;
       bootSplash.inSplashOnboarding = true;
       const splashEl = $('boot-splash');
@@ -16195,21 +16227,8 @@
       if (bd) bd.classList.add('in-splash');
       if (preview && dock) dock.classList.add('hidden');
       openSetupWizard(step).then(() => {
-        if (step === 'autonomous' && bootSplash.inSplashOnboarding) {
-          if (preview) return;
-          stopSplashAgentWatcher();
-          bootSplash.agentWatchTimer = setInterval(async () => {
-            if (!bootSplash.inSplashOnboarding) { stopSplashAgentWatcher(); return; }
-            const probe = await invoke('boot_preflight').catch(() => null);
-            state.setup.handoffProbe = probe;
-            if (probe && probe.store_exists && probe.daemon_online && probe.daemon_protocol >= 3) {
-              stopSplashAgentWatcher();
-              closeSetupWizard();
-              return;
-            }
-            if (setupOpen() && state.setup.step === 'autonomous') renderSetupWizard();
-          }, 2000);
-        }
+        ensureAnimLoop();
+        if (step === 'autonomous') startSplashAgentWatcherIfNeeded();
       });
     };
 
@@ -16371,14 +16390,9 @@
           ],
           actions: [
             {
-              label: 'AGENT HANDOFF',
-              cls: 'mini-btn accent',
-              onClick: () => enterSplashOnboarding('autonomous'),
-            },
-            {
-              label: 'GUIDED SETUP →',
-              cls: 'mini-btn',
-              onClick: () => enterSplashOnboarding('init'),
+              label: 'BEGIN SETUP →',
+              cls: 'inv-btn',
+              onClick: () => enterSplashOnboarding('choose'),
             },
           ],
         });
@@ -16641,8 +16655,7 @@
               ['03', 'Detected AI harnesses', '5 FOUND', 'ok'],
             ],
             actions: [
-              { label: 'AGENT HANDOFF', cls: 'mini-btn accent', onClick: () => enterSplashOnboarding('autonomous', { preview: true }) },
-              { label: 'GUIDED SETUP →', cls: 'mini-btn', onClick: () => enterSplashOnboarding('init', { preview: true }) },
+              { label: 'BEGIN SETUP →', cls: 'inv-btn', onClick: () => enterSplashOnboarding('choose', { preview: true }) },
             ],
           }),
         },
