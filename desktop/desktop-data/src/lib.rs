@@ -3930,10 +3930,7 @@ impl DesktopStore {
                     "KIROKU_BRIEF_BUDGET": budget_clamped.to_string(),
                 }
             });
-            let use_servers_nest = mcp_obj
-                .get("servers")
-                .and_then(|v| v.as_object())
-                .is_some();
+            let use_servers_nest = mcp_obj.get("servers").and_then(|v| v.as_object()).is_some();
             if use_servers_nest {
                 if let Some(srvs) = mcp_obj.get_mut("servers").and_then(|v| v.as_object_mut()) {
                     srvs.insert("kiroku".to_string(), entry);
