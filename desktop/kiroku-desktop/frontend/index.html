@@ -118,22 +118,24 @@
       </div>
 
       <!-- Seal Telemetry Card -->
-      <div class="hero-card hud-frame">
+      <button class="hero-card hud-frame" id="btn-hero-chain" type="button" title="Open 05 OPS &amp; MCP — Cryptographic Seal Chain">
         <div class="hud-corner tl"></div><div class="hud-corner tr"></div>
         <div class="hud-corner bl"></div><div class="hud-corner br"></div>
         <div class="hero-card-row">
-          <span class="inv-pill" id="chain-badge">CHAIN --</span>
-          <span class="mono-dim" id="db-meta">SQLITE · -- MB</span>
+          <span class="pane-title">INTEGRITY CHAIN</span>
+          <span class="chain-pill muted" id="chain-badge">
+            <span class="cp-dot" aria-hidden="true"></span>
+            <span id="chain-badge-text">CHAIN --</span>
+          </span>
         </div>
-        <div class="scan-track"><div class="scan-fill"></div><div class="scan-laser"></div></div>
-        <div class="hero-card-meta">
-          <span>Head <strong id="chain-head">#--------</strong></span>
-          <span class="dot-sep">·</span>
-          <span id="scopes-meta">-- scopes</span>
-          <span class="dot-sep">·</span>
-          <span id="latest-date">--</span>
+        <div class="hero-card-rule" id="hero-card-rule" aria-hidden="true"></div>
+        <div class="hero-card-grid">
+          <span class="hc-col"><span class="hc-k">HEAD</span><span class="hc-v hash" id="chain-head">--------</span></span>
+          <span class="hc-col"><span class="hc-k">SCOPES</span><span class="hc-v" id="scopes-meta">--</span></span>
+          <span class="hc-col"><span class="hc-k">STORE</span><span class="hc-v" id="db-meta">-- MB</span></span>
+          <span class="hc-col r"><span class="hc-k">LATEST</span><span class="hc-v" id="latest-date">--</span></span>
         </div>
-      </div>
+      </button>
     </section>
 
     <!-- KPI Strip -->

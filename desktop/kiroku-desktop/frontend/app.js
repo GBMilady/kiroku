@@ -1942,11 +1942,12 @@
     // Reflect real verification status when auto-verify has completed; otherwise show stored seal state.
     const sealed = ov.chain_scopes > 0;
     syncHeroChainBadge();
-    $('db-meta').textContent = `SQLITE · ${ov.db_size_mb} MB`;
-    $('chain-head').textContent = sealed ? `#${ov.latest_chain_head}` : '—';
-    $('scopes-meta').textContent = `${ov.chain_scopes} ${ov.chain_scopes === 1 ? 'scope' : 'scopes'}`;
-    $('latest-date').textContent = ov.latest_occurred_at ? fmtStamp(ov.latest_occurred_at, 'date') : 'no episodes';
-    $('latest-date').title = ov.latest_occurred_at || '';
+    $('db-meta').textContent = `${ov.db_size_mb} MB`;
+    $('chain-head').textContent = sealed ? ov.latest_chain_head : '—';
+    $('scopes-meta').textContent = String(ov.chain_scopes);
+    const latestFull = ov.latest_occurred_at ? fmtStamp(ov.latest_occurred_at, 'date') : '';
+    $('latest-date').textContent = latestFull ? latestFull.slice(5) : '—';
+    $('latest-date').title = ov.latest_occurred_at ? `${latestFull} (${ov.latest_occurred_at})` : 'No episodes';
     $('footer-rss').textContent = `RAM ${ov.rss_mb} MB`;
 
     const online = !!(state.ops && state.ops.daemon_socket_present);
@@ -3309,29 +3310,49 @@
   function syncHeroChainBadge() {
     const ov = state.overview;
     const badge = $('chain-badge');
-    if (!ov || !badge) return;
+    const txt = $('chain-badge-text');
+    const card = $('btn-hero-chain');
+    const rule = $('hero-card-rule');
+    if (!ov || !badge || !txt) return;
     const sealed = ov.chain_scopes > 0;
-    const algo = (ov.latest_chain_algo || 'sha256').toUpperCase();
-    badge.classList.remove('muted', 'fault');
+    const algo = formatAlgoName(ov.latest_chain_algo || 'sha256');
+    badge.classList.remove('ok', 'busy', 'fault', 'muted');
+    if (card) card.classList.remove('fault');
+    if (rule) rule.classList.remove('ok', 'busy', 'fault');
+
     if (!sealed) {
-      badge.textContent = 'UNSEALED';
+      txt.textContent = 'UNSEALED';
       badge.classList.add('muted');
-      badge.title = 'No cryptographic seal heads recorded yet.';
+      if (card) card.title = 'No cryptographic seal heads recorded yet · Click to open 05 OPS & MCP';
+      return;
+    }
+    if (state.verifyingChain) {
+      txt.textContent = 'VERIFYING…';
+      badge.classList.add('busy');
+      if (rule) rule.classList.add('busy');
+      if (card) card.title = 'Verifying cryptographic seal chain…';
       return;
     }
     if (state.verifyResult) {
       if (state.verifyResult.ok) {
-        badge.textContent = `VERIFIED · ${algo}`;
-        badge.title = `Auto-verified intact across ${state.verifyResult.scopes_verified} scopes (${fmtStamp(state.verifyResult.checked_at, 'full')})`;
+        txt.textContent = `VERIFIED · ${algo}`;
+        badge.classList.add('ok');
+        if (rule) rule.classList.add('ok');
+        if (card) card.title = `Verified intact across ${state.verifyResult.scopes_verified} scopes (${fmtStamp(state.verifyResult.checked_at, 'full')}) · Click to open 05 OPS & MCP`;
       } else {
-        badge.textContent = `TAMPER ALERT (${state.verifyResult.anomaly_count})`;
+        txt.textContent = `TAMPER ALERT · ${state.verifyResult.anomaly_count}`;
         badge.classList.add('fault');
-        badge.title = 'Cryptographic integrity anomaly detected! Open 05 OPS & MCP to inspect.';
+        if (card) {
+          card.classList.add('fault');
+          card.title = 'Cryptographic integrity anomaly detected! Click to inspect in 05 OPS & MCP.';
+        }
+        if (rule) rule.classList.add('fault');
       }
       return;
     }
-    badge.textContent = `SEALED · ${algo}`;
-    badge.title = 'Stored seal head — automatic integrity check queued.';
+    txt.textContent = `SEALED · ${algo}`;
+    badge.classList.add('muted');
+    if (card) card.title = 'Stored seal head — automatic integrity check queued · Click to open 05 OPS & MCP';
   }
 
   let lastAutoVerifyKey = '';
@@ -3767,6 +3788,7 @@
     state.verifyingChain = true;
     const btn = $('btn-verify-chain');
     if (btn) { btn.disabled = true; btn.textContent = 'VERIFYING…'; }
+    syncHeroChainBadge();
     if (state.view === 'ops') renderOps();
     try {
       const res = await invoke('run_chain_verify', { skipRaw });
@@ -3785,6 +3807,7 @@
     } finally {
       state.verifyingChain = false;
       if (btn) { btn.disabled = false; btn.textContent = 'RE-VERIFY'; }
+      syncHeroChainBadge();
       if (state.view === 'ops') renderOps();
     }
   }
@@ -10744,6 +10767,7 @@
   $('kpi-btn-raw').addEventListener('click', () => { switchView('chronicle'); setFeedMode('raw'); });
   $('kpi-btn-links').addEventListener('click', () => switchView('graph'));
   $('kpi-btn-core').addEventListener('click', () => switchView('memory'));
+  $('btn-hero-chain').addEventListener('click', () => switchView('ops'));
   $('btn-theme').addEventListener('click', toggleTheme);
   $('search-idx-pill').addEventListener('click', (e) => {
     e.stopPropagation();
