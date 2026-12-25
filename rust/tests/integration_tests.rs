@@ -20129,3 +20129,78 @@ fn test_issue_34_embedder_drift_fingerprint_daemon_sig_and_cli_models() {
     assert_eq!(dl_res["download_only"], json!(true));
     assert!(!dl_cfg.config_toml_path().exists());
 }
+
+#[test]
+fn test_issue_37_tiered_full_vs_slim_zstd_backups_and_restore() {
+    let td = tempfile::tempdir().unwrap();
+    let mut cfg = ChronicleConfig::for_test(td.path().join("data"));
+    cfg.embedding_backend = "hash".into();
+    cfg.embedding_dims = Some(64);
+    cfg.backup.compression = "zstd".into();
+    cfg.backup.keep_full_snapshots = 1;
+
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+    store
+        .record_episode(
+            "Tiered Zstd Backup Episode",
+            "Verify full vs slim snapshot demotion and lossless Zstd restore.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    drop(store);
+
+    let dest = td.path().join("bk");
+    let chron = dest.join("chronicle");
+    // Seed an older synthetic snapshot with BOTH full + slim archives so demotion runs deterministically
+    let old_snap = chron.join("20261220T010000Z");
+    fs::create_dir_all(&old_snap).unwrap();
+    let res1 = kiroku::backup::backup_chronicle(&cfg, &[dest.clone()], 7, 2, true).unwrap();
+    let newest_dir = PathBuf::from(res1["destinations"][0]["destination"].as_str().unwrap());
+    assert!(newest_dir.join("chronicle.db.zst").is_file());
+    assert!(newest_dir.join("chronicle-slim.db.zst").is_file());
+
+    // Copy newest artifacts into old_snap so we have 2 snapshots with keep_full_snapshots=1
+    for f in [
+        "chronicle.db.zst",
+        "chronicle-slim.db.zst",
+        "manifest.json",
+        "markdown.tar.gz",
+    ] {
+        fs::copy(newest_dir.join(f), old_snap.join(f)).unwrap();
+    }
+    // Wait 1s so the next backup stamp is strictly newer, OR run backup_chronicle into dest:
+    // keep_full_snapshots=1 must demote old_snap to slim-only while keeping newest full!
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let res2 = kiroku::backup::backup_chronicle(&cfg, &[dest.clone()], 7, 2, true).unwrap();
+    let newest2 = PathBuf::from(res2["destinations"][0]["destination"].as_str().unwrap());
+    assert!(newest2.join("chronicle.db.zst").is_file());
+    assert!(
+        !old_snap.join("chronicle.db.zst").exists(),
+        "older snapshot must have full chronicle.db.zst pruned when slim exists"
+    );
+    assert!(
+        old_snap.join("chronicle-slim.db.zst").is_file(),
+        "older snapshot must retain lossless chronicle-slim.db.zst"
+    );
+
+    // Restore directly from the demoted slim Zstd snapshot -> 100% lossless episodes + clean verify!
+    let restore_cfg = ChronicleConfig::for_test(td.path().join("restored"));
+    let restored = kiroku::backup::restore_chronicle(&restore_cfg, &old_snap, true, false).unwrap();
+    assert_eq!(restored["episodes"], json!(1));
+    assert_eq!(restored["was_slim"], json!(true));
+    assert_eq!(restored["reembed_hint"], json!("kiroku embed-missing"));
+    assert_eq!(restored["epistemic_integrity"]["ok"], json!(true));
+
+    // Also test keep_full_snapshots = 0 (slim-only mode everywhere)
+    let mut slim_cfg = cfg.clone();
+    slim_cfg.backup.keep_full_snapshots = 0;
+    let slim_dest = td.path().join("bk-slim-only");
+    let res_slim = kiroku::backup::backup_chronicle(&slim_cfg, &[slim_dest], 7, 2, false).unwrap();
+    let slim_snap = PathBuf::from(res_slim["destinations"][0]["destination"].as_str().unwrap());
+    assert!(!slim_snap.join("chronicle.db.zst").exists());
+    assert!(slim_snap.join("chronicle-slim.db.zst").is_file());
+}

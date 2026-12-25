@@ -53,6 +53,31 @@ fn gzip_file(src: &Path, dst: &Path) -> Result<u64> {
     Ok(dst.metadata()?.len())
 }
 
+fn zstd_file(src: &Path, dst: &Path) -> Result<u64> {
+    let mut f_in = File::open(src)?;
+    let f_out = File::create(dst)?;
+    let mut enc = zstd::stream::Encoder::new(f_out, 3)?;
+    io::copy(&mut f_in, &mut enc)?;
+    enc.finish()?;
+    Ok(dst.metadata()?.len())
+}
+
+fn unzstd_file(src: &Path, dst: &Path) -> Result<u64> {
+    let f_in = File::open(src)?;
+    let mut dec = zstd::stream::Decoder::new(f_in)?;
+    let mut f_out = File::create(dst)?;
+    io::copy(&mut dec, &mut f_out)?;
+    Ok(dst.metadata()?.len())
+}
+
+fn compress_db_file(src: &Path, dst: &Path, use_zstd: bool) -> Result<u64> {
+    if use_zstd {
+        zstd_file(src, dst)
+    } else {
+        gzip_file(src, dst)
+    }
+}
+
 fn gunzip_file(src: &Path, dst: &Path) -> Result<u64> {
     let f_in = File::open(src)?;
     let mut dec = GzDecoder::new(f_in);
@@ -435,6 +460,62 @@ fn prune_snapshots(chron_root: &Path, keep_daily: usize, keep_weekly: usize) -> 
     pruned
 }
 
+/// Demote older kept snapshots beyond the newest `keep_full_snapshots` from full DB (`chronicle.db.*`)
+/// to lossless slim-only (`chronicle-slim.db.*`) — ONLY when a slim archive is already present in that
+/// snapshot directory (zero data loss!). Updates `manifest.json` cleanly and returns demoted stamps (Issue #37).
+fn demote_older_full_snapshots(chron_root: &Path, keep_full_snapshots: i32) -> Vec<String> {
+    if keep_full_snapshots < 0 {
+        return Vec::new();
+    }
+    let keep_n = keep_full_snapshots as usize;
+    let Ok(entries) = fs::read_dir(chron_root) else {
+        return Vec::new();
+    };
+    let mut snaps: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir() && p.join("manifest.json").exists())
+        .collect();
+    snaps.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+
+    let mut demoted = Vec::new();
+    for snap in snaps.into_iter().skip(keep_n) {
+        let has_slim = snap.join("chronicle-slim.db.zst").is_file()
+            || snap.join("chronicle-slim.db.gz").is_file();
+        if !has_slim {
+            continue;
+        }
+        let mut removed_any = false;
+        for fname in ["chronicle.db.zst", "chronicle.db.gz"] {
+            let full_p = snap.join(fname);
+            if full_p.is_file() && fs::remove_file(&full_p).is_ok() {
+                removed_any = true;
+            }
+        }
+        if removed_any {
+            let mpath = snap.join("manifest.json");
+            if let Ok(raw) = fs::read_to_string(&mpath)
+                && let Ok(mut manifest) = serde_json::from_str::<Value>(&raw)
+            {
+                if let Some(arts) = manifest.get_mut("artifacts").and_then(Value::as_object_mut) {
+                    arts.remove("chronicle.db.zst");
+                    arts.remove("chronicle.db.gz");
+                }
+                if let Some(obj) = manifest.as_object_mut() {
+                    obj.insert("tiered_to_slim".into(), json!(true));
+                }
+                if let Ok(pretty) = serde_json::to_string_pretty(&manifest) {
+                    let _ = fs::write(&mpath, pretty);
+                }
+            }
+            if let Some(name) = snap.file_name().and_then(|s| s.to_str()) {
+                demoted.push(name.to_string());
+            }
+        }
+    }
+    demoted
+}
+
 /// Incrementally mirror permanent ONNX model + libonnxruntime.dylib onto external backup volumes
 /// so bare-metal DR is 100% self-contained with zero Python dependency.
 fn mirror_runtime_assets(config: &ChronicleConfig, dest_root: &Path) -> Result<usize> {
@@ -565,20 +646,34 @@ pub fn backup_chronicle(
     let snap_db = tmp.join("chronicle.db");
     let snap_info = sqlite_online_backup(&config.db_path(), &snap_db)?;
 
-    let db_gz = tmp.join("chronicle.db.gz");
-    let db_gz_size = gzip_file(&snap_db, &db_gz)?;
+    let use_zstd =
+        crate::config::normalize_backup_compression(&config.backup.compression) == "zstd";
+    let ext = if use_zstd { "zst" } else { "gz" };
+    let full_fname = format!("chronicle.db.{ext}");
+    let slim_fname = format!("chronicle-slim.db.{ext}");
+    let keep_full = config.backup.keep_full_snapshots;
+    let write_full = keep_full != 0;
+    let write_slim = include_slim || keep_full == 0;
+
     let md_tgz = tmp.join("markdown.tar.gz");
     let md_tgz_size = tar_markdown(&config.markdown_dir(), &md_tgz)?;
 
     let mut artifacts = Map::new();
-    artifacts.insert(
-        "chronicle.db.gz".into(),
-        json!({
-            "size_bytes": db_gz_size,
-            "sha256": sha256_file(&db_gz)?,
-            "uncompressed_bytes": snap_info["size_bytes"],
-        }),
-    );
+    let full_archive = if write_full {
+        let p = tmp.join(&full_fname);
+        let sz = compress_db_file(&snap_db, &p, use_zstd)?;
+        artifacts.insert(
+            full_fname.clone(),
+            json!({
+                "size_bytes": sz,
+                "sha256": sha256_file(&p)?,
+                "uncompressed_bytes": snap_info["size_bytes"],
+            }),
+        );
+        Some(p)
+    } else {
+        None
+    };
     artifacts.insert(
         "markdown.tar.gz".into(),
         json!({
@@ -587,20 +682,20 @@ pub fn backup_chronicle(
         }),
     );
 
-    let slim_gz = if include_slim {
+    let slim_archive = if write_slim {
         let slim_db = tmp.join("chronicle-slim.db");
         let slim_uncomp = make_slim_db(&snap_db, &slim_db)?;
-        let s_gz = tmp.join("chronicle-slim.db.gz");
-        let s_sz = gzip_file(&slim_db, &s_gz)?;
+        let s_p = tmp.join(&slim_fname);
+        let s_sz = compress_db_file(&slim_db, &s_p, use_zstd)?;
         artifacts.insert(
-            "chronicle-slim.db.gz".into(),
+            slim_fname.clone(),
             json!({
                 "size_bytes": s_sz,
-                "sha256": sha256_file(&s_gz)?,
+                "sha256": sha256_file(&s_p)?,
                 "uncompressed_bytes": slim_uncomp,
             }),
         );
-        Some(s_gz)
+        Some(s_p)
     } else {
         None
     };
@@ -651,14 +746,16 @@ pub fn backup_chronicle(
         let chron_root = dest_p.join("chronicle");
         let snap_dir = chron_root.join(&stamp);
         let stage_dir = chron_root.join(format!(".staging-{stamp}-{}", std::process::id()));
-        let write_res: Result<(Vec<String>, Vec<String>)> = (|| {
+        let write_res: Result<(Vec<String>, Vec<String>, Vec<String>)> = (|| {
             fs::create_dir_all(&chron_root)?;
             let _ = fs::remove_dir_all(&stage_dir);
             fs::create_dir_all(&stage_dir)?;
-            fs::copy(&db_gz, stage_dir.join("chronicle.db.gz"))?;
+            if let Some(ref f_arc) = full_archive {
+                fs::copy(f_arc, stage_dir.join(&full_fname))?;
+            }
             fs::copy(&md_tgz, stage_dir.join("markdown.tar.gz"))?;
-            if let Some(ref s_gz) = slim_gz {
-                fs::copy(s_gz, stage_dir.join("chronicle-slim.db.gz"))?;
+            if let Some(ref s_arc) = slim_archive {
+                fs::copy(s_arc, stage_dir.join(&slim_fname))?;
             }
             fs::copy(&manifest_path, stage_dir.join("manifest.json"))?;
             if snap_dir.exists() {
@@ -677,15 +774,16 @@ pub fn backup_chronicle(
             )?;
             fs::rename(&latest_tmp, chron_root.join("latest.json"))?;
             let pruned = prune_snapshots(&chron_root, keep_daily, keep_weekly);
+            let demoted = demote_older_full_snapshots(&chron_root, keep_full);
             // Mirror ONNX model + ORT dylib incrementally onto external volumes for zero-Python DR
             if is_external_mount_path(dest_p) {
                 let _ = mirror_runtime_assets(config, dest_p);
             }
-            Ok((caught_up, pruned))
+            Ok((caught_up, pruned, demoted))
         })();
 
         match write_res {
-            Ok((caught_up, pruned)) => {
+            Ok((caught_up, pruned, demoted)) => {
                 if let Some(obj) = state.get_mut("chronicle").and_then(Value::as_object_mut) {
                     obj.insert(
                         dest_key.clone(),
@@ -704,6 +802,7 @@ pub fn backup_chronicle(
                     "status": "ok",
                     "caught_up": caught_up,
                     "pruned": pruned,
+                    "demoted_to_slim": demoted,
                 }));
             }
             Err(e) => {
@@ -1298,14 +1397,21 @@ pub fn restore_chronicle(
         .with_context(|| format!("Snapshot path not found: {}", snapshot_path.display()))?;
     let mut expected_sha: Option<String> = None;
     let db_artifact = if src.is_dir() {
-        let cand = if src.join("chronicle.db.gz").exists() {
+        let cand = if src.join("chronicle.db.zst").exists() {
+            src.join("chronicle.db.zst")
+        } else if src.join("chronicle.db.gz").exists() {
             src.join("chronicle.db.gz")
+        } else if src.join("chronicle-slim.db.zst").exists() {
+            src.join("chronicle-slim.db.zst")
         } else if src.join("chronicle-slim.db.gz").exists() {
             src.join("chronicle-slim.db.gz")
         } else if src.join("chronicle.db").exists() {
             src.join("chronicle.db")
         } else {
-            return Err(anyhow!("No chronicle.db(.gz) found in {}", src.display()));
+            return Err(anyhow!(
+                "No chronicle.db(.zst|.gz) found in {}",
+                src.display()
+            ));
         };
         if let Ok(txt) = fs::read_to_string(src.join("manifest.json"))
             && let Ok(m) = serde_json::from_str::<Value>(&txt)
@@ -1334,10 +1440,16 @@ pub fn restore_chronicle(
         .prefix(".kiroku-restore-")
         .tempdir_in(&config.data_dir)?;
     let staged = td.path().join("restored.db");
-    if db_artifact.extension().and_then(|s| s.to_str()) == Some("gz") {
-        gunzip_file(&db_artifact, &staged)?;
-    } else {
-        fs::copy(&db_artifact, &staged)?;
+    match db_artifact.extension().and_then(|s| s.to_str()) {
+        Some("zst") => {
+            unzstd_file(&db_artifact, &staged)?;
+        }
+        Some("gz") => {
+            gunzip_file(&db_artifact, &staged)?;
+        }
+        _ => {
+            fs::copy(&db_artifact, &staged)?;
+        }
     }
 
     let (ep_cnt, emb_cnt, fts_cnt) = {
@@ -1462,6 +1574,13 @@ pub fn restore_chronicle(
     drop(store);
     // _restore_lock drops at end of function -> paused MCP clients immediately spawn ONE fresh daemon on restored DB!
 
+    let was_slim = emb_cnt == 0 && ep_cnt > 0;
+    let reembed_hint = if was_slim && embedded == 0 {
+        Some("kiroku embed-missing")
+    } else {
+        None
+    };
+
     Ok(json!({
         "restored": true,
         "daemon_stopped": daemon_stopped,
@@ -1472,6 +1591,8 @@ pub fn restore_chronicle(
         "epistemic_integrity": epistemic_integrity,
         "pre_restore_safety_backup": safety_backup,
         "episodes": ep_cnt,
+        "was_slim": was_slim,
+        "reembed_hint": reembed_hint,
         "rebuilt_fts": rebuilt_fts,
         "embedded_missing": embedded,
         "markdown_synced": synced_md,
@@ -1502,6 +1623,11 @@ pub fn backup_status_report(config: &ChronicleConfig) -> Value {
                 "interval_hours": config.backup.interval_hours.max(1),
                 "due_now": config.backup.enabled && backup_schedule_due(config),
                 "dest_count": dests.len(),
+                "keep_daily": config.backup.keep_daily,
+                "keep_weekly": config.backup.keep_weekly,
+                "keep_full_snapshots": config.backup.keep_full_snapshots,
+                "compression": crate::config::normalize_backup_compression(&config.backup.compression),
+                "pre_migration_retention_days": config.backup.pre_migration_retention_days,
                 "include_slim": config.backup.include_slim,
                 "include_transcripts": config.backup.include_transcripts,
                 "vault_configured": config

@@ -571,6 +571,19 @@ pub struct BackupSection {
     /// Include redacted transcript replays in `vault_dir` (default true).
     #[serde(default = "default_backup_true")]
     pub vault_replays: bool,
+    /// Number of newest backup snapshots that retain the full DB with embedding vectors
+    /// (`2` default; `0` = slim-only everywhere; `-1` = keep full DB on every snapshot).
+    /// Older retained snapshots automatically demote to lossless `chronicle-slim` when present (Issue #37).
+    #[serde(default = "default_backup_keep_full_snapshots")]
+    pub keep_full_snapshots: i32,
+    /// Snapshot archive compression codec: `"gzip"` (default for compatibility) or `"zstd"` (faster & smaller).
+    /// `kiroku restore` transparently reads both `.zst` and `.gz` (Issue #37).
+    #[serde(default = "default_backup_compression")]
+    pub compression: String,
+    /// Grace window in days before verified pre-migration rollback backups become eligible for
+    /// delayed scheduled cleanup (default `3`, `0` = never auto-prune; Issue #38).
+    #[serde(default = "default_pre_migration_retention_days")]
+    pub pre_migration_retention_days: u64,
 }
 
 fn default_backup_true() -> bool {
@@ -584,6 +597,23 @@ fn default_backup_keep_daily() -> usize {
 }
 fn default_backup_keep_weekly() -> usize {
     4
+}
+fn default_backup_keep_full_snapshots() -> i32 {
+    2
+}
+fn default_backup_compression() -> String {
+    "gzip".to_string()
+}
+fn default_pre_migration_retention_days() -> u64 {
+    3
+}
+
+/// Normalize `[backup] compression` (`"zstd"` | `"gzip"`).
+pub fn normalize_backup_compression(raw: &str) -> String {
+    match raw.trim().to_lowercase().as_str() {
+        "zstd" | "zst" => "zstd".to_string(),
+        _ => "gzip".to_string(),
+    }
 }
 
 impl Default for BackupSection {
@@ -600,6 +630,9 @@ impl Default for BackupSection {
             vault_dir: None,
             vault_push: true,
             vault_replays: true,
+            keep_full_snapshots: default_backup_keep_full_snapshots(),
+            compression: default_backup_compression(),
+            pre_migration_retention_days: default_pre_migration_retention_days(),
         }
     }
 }
