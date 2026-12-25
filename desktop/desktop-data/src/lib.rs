@@ -1700,7 +1700,19 @@ impl DesktopStore {
         let path = self.resolve_allowed_local_path(target)?;
         #[cfg(target_os = "macos")]
         {
-            std::process::Command::new("open").arg(&path).spawn()?;
+            if matches!(target, "config" | "startup_log") {
+                // Prefer the user's bound editor for `.toml`/`.log`, falling back cleanly to the
+                // default plain-text editor (`open -t`) when no app is registered for the extension.
+                let status = std::process::Command::new("open").arg(&path).status();
+                if !matches!(status, Ok(s) if s.success()) {
+                    std::process::Command::new("open")
+                        .arg("-t")
+                        .arg(&path)
+                        .spawn()?;
+                }
+            } else {
+                std::process::Command::new("open").arg(&path).spawn()?;
+            }
         }
         #[cfg(target_os = "windows")]
         {

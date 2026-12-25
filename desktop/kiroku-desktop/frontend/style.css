@@ -372,16 +372,15 @@ button:disabled { cursor: not-allowed; }
 .boot-seq-steps { display: flex; flex-direction: column; }
 .boot-step {
   display: grid;
-  grid-template-columns: 22px minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: start;
-  gap: 8px 10px;
-  padding: 8px 12px;
+  gap: 8px 14px;
+  padding: 9px 13px;
   border-bottom: 1px solid var(--border);
   font-family: var(--mono);
   font-size: 11px;
 }
 .boot-step:last-child { border-bottom: 0; }
-.boot-step-num { color: var(--text-muted); font-size: 10px; font-weight: 700; padding-top: 1px; }
 .boot-step-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .boot-step-lbl { color: var(--text); font-weight: 600; line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .boot-step-lbl.dim { color: var(--text-muted); font-weight: 500; }
@@ -417,18 +416,18 @@ button:disabled { cursor: not-allowed; }
   background: var(--surface);
 }
 .boot-emblem {
-  margin-bottom: 18px;
+  margin-bottom: 22px;
 }
 .boot-mark {
-  width: 48px;
-  height: 48px;
+  width: 88px;
+  height: 88px;
   display: block;
-  border: 1px solid rgb(var(--cyan-rgb) / 0.45);
-  box-shadow: 0 0 24px rgb(var(--cyan-rgb) / 0.28);
+  border: 1px solid rgb(var(--cyan-rgb) / 0.52);
+  box-shadow: 0 0 32px rgb(var(--cyan-rgb) / 0.34), 0 8px 24px rgba(0, 0, 0, 0.45);
 }
 [data-theme="light"] .boot-mark {
   border-color: var(--border-bright);
-  box-shadow: 0 6px 20px var(--shade);
+  box-shadow: 0 8px 24px var(--shade);
 }
 .boot-preview-dock {
   position: fixed;
@@ -479,21 +478,20 @@ button:disabled { cursor: not-allowed; }
 }
 .boot-sub {
   margin-top: 14px;
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
+  display: inline-block;
   font-family: var(--mono);
-  font-size: clamp(11px, 1.1vw, 13px);
+  font-size: clamp(12.5px, 1.35vw, 15.5px);
   font-weight: 800;
-  letter-spacing: 0.28em;
+  letter-spacing: 0.24em;
+  text-indent: 0.24em;
   color: var(--cyan);
+  text-shadow: 0 0 18px rgb(var(--cyan-rgb) / 0.46), 0 1px 2px rgba(0, 0, 0, 0.85);
   text-transform: uppercase;
   white-space: nowrap;
 }
-.boot-reticle {
-  font-size: 14px;
-  line-height: 1;
-  text-shadow: 0 0 10px var(--cyan-glow);
+[data-theme="light"] .boot-sub {
+  color: #0f766e;
+  text-shadow: none;
 }
 .boot-track {
   margin-top: 28px;

@@ -6616,7 +6616,10 @@
       bootSplash.inSplashOnboarding = false;
       const splashEl = $('boot-splash');
       if (splashEl) splashEl.classList.remove('onboarding-active');
-      if (typeof state._resumeBootAfterOnboarding === 'function') {
+      if (bootSplash.previewMode) {
+        const dock = $('boot-preview-dock');
+        if (dock) dock.classList.remove('hidden');
+      } else if (typeof state._resumeBootAfterOnboarding === 'function') {
         state._resumeBootAfterOnboarding();
       }
     }
@@ -15753,7 +15756,7 @@
       }
       return;
     }
-    if (bootSplash.active && !bootSplash.exiting && e.key === 'Escape' && bootSplash.previewMode) {
+    if (bootSplash.active && !bootSplash.exiting && e.key === 'Escape' && bootSplash.previewMode && !bootSplash.inSplashOnboarding) {
       e.preventDefault();
       dismissBootSplash(true);
       return;
@@ -16039,13 +16042,12 @@
       const host = $('boot-seq-steps');
       if (host) {
         clear(host);
-        steps.forEach(([num, lbl, val, cls, detail]) => {
+        steps.forEach(([_num, lbl, val, cls, detail]) => {
           const row = el('div', 'boot-step');
           const main = el('div', 'boot-step-main');
           main.appendChild(el('span', 'boot-step-lbl' + (cls === 'dim' ? ' dim' : ''), lbl));
           if (detail) main.appendChild(el('span', 'boot-step-detail', detail));
           row.append(
-            el('span', 'boot-step-num', num),
             main,
             el('span', `boot-step-val ${cls}`, val)
           );
@@ -16083,7 +16085,7 @@
         bar: { visible: false },
         hold: true,
         steps: [
-          ['01', 'Chronicle RPC hydration', 'FAILED', 'err', 'Daemon did not respond to initial chronicle/overview snapshot.'],
+          ['01', 'Loading memory archive', 'FAILED', 'err', 'Daemon did not respond to initial chronicle/overview snapshot.'],
         ],
         errorDetail: detail || ($('fault-msg') && $('fault-msg').textContent) || 'Unable to reach Kiroku daemon.',
         actions: [
@@ -16115,17 +16117,22 @@
     };
     state._resumeBootAfterOnboarding = retryBootFlow;
 
-    const enterSplashOnboarding = (step) => {
+    const enterSplashOnboarding = (step, { preview = false } = {}) => {
       bootSplash.holdInteractive = true;
       bootSplash.inSplashOnboarding = true;
       const splashEl = $('boot-splash');
       const bd = $('setup-backdrop');
+      const dock = $('boot-preview-dock');
       if (splashEl) splashEl.classList.add('onboarding-active');
       if (bd) bd.classList.add('in-splash');
+      if (preview && dock) dock.classList.add('hidden');
       openSetupWizard(step).then(() => {
         if (step === 'autonomous' && bootSplash.inSplashOnboarding) {
           const stEl = $('setup-foot-status');
-          if (stEl) stEl.textContent = '◌ Listening for agent init & daemon…';
+          if (stEl) stEl.textContent = preview
+            ? '◌ Preview mode — close (× / Esc) to return to Splash Preview'
+            : '◌ Listening for agent init & daemon…';
+          if (preview) return;
           stopSplashAgentWatcher();
           bootSplash.agentWatchTimer = setInterval(async () => {
             if (!bootSplash.inSplashOnboarding) { stopSplashAgentWatcher(); return; }
@@ -16237,7 +16244,7 @@
         return 'held';
       }
 
-      paintSync(90, true, 'HYDRATING', 'cyan');
+      paintSync(90, true, 'LOADING', 'cyan');
       await refreshAll();
       if (!state.overview) return showSplashHydrationError();
       paintSync(100, false, 'PROTO v3 · READY', 'ok');
@@ -16328,7 +16335,7 @@
           steps: [
             ['01', 'Chronicle store', 'READY', 'ok'],
             ['02', 'Launching Kiroku daemon', 'STARTING…', 'run'],
-            ['03', 'Hydrating chronicle', 'PENDING', 'dim'],
+            ['03', 'Loading memory archive', 'PENDING', 'dim'],
           ],
         });
         const startRes = await invoke('daemon_control', { action: 'start' }).catch((err) => ({ ok: false, detail: errText(err) }));
@@ -16378,7 +16385,7 @@
           steps: [
             ['01', 'Chronicle store', 'READY', 'ok'],
             ['02', 'Kiroku daemon online', after.daemon_pid ? `PID ${after.daemon_pid}` : 'ONLINE', 'ok'],
-            ['03', 'Hydrating chronicle', 'LOADING…', 'run'],
+            ['03', 'Loading memory archive', 'LOADING…', 'run'],
           ],
         });
         await refreshAll();
@@ -16393,7 +16400,7 @@
           steps: [
             ['01', 'Chronicle store', 'READY', 'ok'],
             ['02', 'Kiroku daemon online', after.daemon_pid ? `PID ${after.daemon_pid}` : 'ONLINE', 'ok'],
-            ['03', 'Hydrating chronicle', 'READY', 'ok'],
+            ['03', 'Loading memory archive', 'READY', 'ok'],
           ],
         });
         await new Promise((resolve) => setTimeout(resolve, reduceMotion.matches ? 40 : 240));
@@ -16449,7 +16456,7 @@
               steps: [
                 ['01', 'Chronicle store', 'READY', 'ok'],
                 ['02', 'Launching Kiroku daemon', 'STARTING…', 'run'],
-                ['03', 'Hydrating chronicle', 'PENDING', 'dim'],
+                ['03', 'Loading memory archive', 'PENDING', 'dim'],
               ],
             });
             bootSplash.previewTimers.push(
@@ -16459,7 +16466,7 @@
                 steps: [
                   ['01', 'Chronicle store', 'READY', 'ok'],
                   ['02', 'Kiroku daemon online', 'PID 70093', 'ok'],
-                  ['03', 'Hydrating chronicle', 'LOADING…', 'run'],
+                  ['03', 'Loading memory archive', 'LOADING…', 'run'],
                 ],
               }), 650),
               setTimeout(() => setBootSeq({
@@ -16468,7 +16475,7 @@
                 steps: [
                   ['01', 'Chronicle store', 'READY', 'ok'],
                   ['02', 'Kiroku daemon online', 'PID 70093', 'ok'],
-                  ['03', 'Hydrating chronicle', 'READY', 'ok'],
+                  ['03', 'Loading memory archive', 'READY', 'ok'],
                 ],
               }), 1350)
             );
@@ -16567,8 +16574,8 @@
               ['03', 'Detected AI harnesses', '5 FOUND', 'ok'],
             ],
             actions: [
-              { label: 'AGENT HANDOFF', cls: 'mini-btn accent', onClick: () => showToast('Preview: AGENT HANDOFF (in-splash)') },
-              { label: 'GUIDED SETUP →', cls: 'mini-btn', onClick: () => showToast('Preview: GUIDED SETUP (in-splash)') },
+              { label: 'AGENT HANDOFF', cls: 'mini-btn accent', onClick: () => enterSplashOnboarding('autonomous', { preview: true }) },
+              { label: 'GUIDED SETUP →', cls: 'mini-btn', onClick: () => enterSplashOnboarding('init', { preview: true }) },
             ],
           }),
         },
