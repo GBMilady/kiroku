@@ -5,8 +5,14 @@ on:
     branches: [main]
     paths:
       - "BOOTSTRAP.md"
+      - "UPGRADING.md"
       - "skills/kiroku/SKILL.md"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional explicit release tag (e.g. v1.4.12); blank infers from rust/Cargo.toml"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -23,18 +29,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           COMMIT_SHA: ${{ github.sha }}
+          INPUT_TAG: ${{ inputs.tag || '' }}
         shell: bash
         run: |
           set -euo pipefail
-          VERSION=$(python3 - <<'PY'
-          import re
-          txt = open("rust/Cargo.toml", encoding="utf-8").read()
-          m = re.search(r'(?m)^\s*version\s*=\s*"([^"]+)"', txt)
-          assert m, "Could not parse version from rust/Cargo.toml"
-          print(m.group(1))
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            VERSION=$(python3 - <<'PY'
+          import tomllib
+          with open("rust/Cargo.toml", "rb") as fh:
+              print(tomllib.load(fh)["package"]["version"])
           PY
-          )
-          TAG="v${VERSION}"
+            )
+            TAG="v${VERSION}"
+          fi
           SHORT_SHA="${COMMIT_SHA:0:7}"
 
           if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
@@ -47,6 +56,10 @@ jobs:
           if [ -f BOOTSTRAP.md ]; then
             cp BOOTSTRAP.md /tmp/BOOTSTRAP.md
             ASSETS+=(/tmp/BOOTSTRAP.md)
+          fi
+          if [ -f UPGRADING.md ]; then
+            cp UPGRADING.md /tmp/UPGRADING.md
+            ASSETS+=(/tmp/UPGRADING.md)
           fi
           if [ -f skills/kiroku/SKILL.md ]; then
             cp skills/kiroku/SKILL.md /tmp/SKILL.md
@@ -75,6 +88,9 @@ jobs:
               f"- **Agent Bootstrap Guide (`BOOTSTRAP.md`):** "
               f"[Browse (`{tag}` docs)](https://github.com/{repo}/blob/{short_sha}/BOOTSTRAP.md) · "
               f"[Direct Download](https://github.com/{repo}/releases/download/{tag}/BOOTSTRAP.md)\n"
+              f"- **Upgrade & Migration Guide (`UPGRADING.md`):** "
+              f"[Browse (`{tag}` docs)](https://github.com/{repo}/blob/{short_sha}/UPGRADING.md) · "
+              f"[Direct Download](https://github.com/{repo}/releases/download/{tag}/UPGRADING.md)\n"
               f"- **Agent Skill (`SKILL.md`):** "
               f"[Browse (`{tag}` docs)](https://github.com/{repo}/blob/{short_sha}/skills/kiroku/SKILL.md) · "
               f"[Direct Download](https://github.com/{repo}/releases/download/{tag}/SKILL.md)\n"
@@ -90,9 +106,9 @@ jobs:
               new_body = block_re.sub(docs_block + "\n", body, count=1).rstrip()
           elif "**Full Changelog**:" in body:
               pre, post = body.split("**Full Changelog**:", 1)
-              new_body = pre.rstrip() + "\n\n" + docs_block + "\n\n**Full Changelog**:" + post
+              new_body = pre.rstrip() + "\n\n---\n\n" + docs_block + "\n\n---\n\n**Full Changelog**:" + post
           else:
-              new_body = body + "\n\n" + docs_block
+              new_body = body + "\n\n---\n\n" + docs_block
 
           if new_body.rstrip() != body.rstrip():
               with open("/tmp/reconciled-notes.md", "w", encoding="utf-8") as fh:

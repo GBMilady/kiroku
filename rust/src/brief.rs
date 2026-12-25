@@ -690,7 +690,7 @@ pub fn render_boot_two_stage(payload: &Value, soft_budget: usize) -> TwoStageBoo
             let url = crate::setup::build_github_release_url(repo, Some(&latest));
             lines.push(String::new());
             lines.push(format!(
-                "[UPDATE AVAILABLE: kiroku v{latest} (running v{current}) · {url} — upgrades auto-backup before schema migrations]"
+                "[UPDATE AVAILABLE: kiroku v{latest} (running v{current}) · run 'kiroku upgrade' or see UPGRADING.md · {url}]"
             ));
         }
 

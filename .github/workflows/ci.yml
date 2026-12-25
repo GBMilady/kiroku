@@ -5,6 +5,8 @@ on:
     branches: [main, dev]
     paths-ignore:
       - "**.md"
+      - "!CHANGELOG.md"
+      - "!UPGRADING.md"
       - "!skills/**"
       - "!plugins/**"
       - "assets/**"
@@ -13,6 +15,8 @@ on:
     branches: [main, dev]
     paths-ignore:
       - "**.md"
+      - "!CHANGELOG.md"
+      - "!UPGRADING.md"
       - "!skills/**"
       - "!plugins/**"
       - "assets/**"
@@ -28,6 +32,10 @@ jobs:
         os: [ubuntu-24.04, macos-15, windows-latest]
     steps:
       - uses: actions/checkout@v7
+
+      - name: Verify zero-lapse release hygiene
+        if: matrix.os == 'ubuntu-24.04'
+        run: python3 scripts/e2e_release_gate.py --hygiene-only
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -72,6 +80,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+
+      - name: Verify zero-lapse release hygiene
+        if: matrix.os == 'ubuntu-24.04'
+        run: python3 scripts/e2e_release_gate.py --hygiene-only
 
       - name: Build Docker image
         run: docker build -t kiroku:ci .

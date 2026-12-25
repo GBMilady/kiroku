@@ -1884,9 +1884,415 @@ pub fn run_init_full(config: &ChronicleConfig, opts: InitOptions<'_>) -> Result<
     }))
 }
 
+/// Version-by-version milestone metadata for every published Kiroku release (`v1.0.0` → current).
+/// Enforced in 1:1:1 bijection against `CHANGELOG.md`, `UPGRADING.md`, `CARGO_PKG_VERSION`, and
+/// `CURRENT_SCHEMA_VERSION` by `test_zero_lapse_release_hygiene_contract` and CI so multi-hop
+/// upgrades (jumping 20+ patches at once) never silently miss a migration or required step.
+#[derive(Debug, Clone, Copy)]
+pub struct UpgradeMilestone {
+    pub version: &'static str,
+    pub schema_version: i64,
+    pub highlights: &'static str,
+    pub required_actions: &'static [&'static str],
+    pub optional_actions: &'static [&'static str],
+    pub one_way_boundary: Option<&'static str>,
+    pub do_not_stop: bool,
+}
+
+pub const UPGRADE_MILESTONES: &[UpgradeMilestone] = &[
+    UpgradeMilestone {
+        version: "1.0.0",
+        schema_version: 1,
+        highlights: "Initial Rust Kiroku release: 3-tier autobiographical memory, SQLite WAL + FTS5 + local ONNX hybrid search, shared daemon, and multi-harness extractor.",
+        required_actions: &[],
+        optional_actions: &[],
+        one_way_boundary: None,
+        do_not_stop: false,
+    },
+    UpgradeMilestone {
+        version: "1.0.1",
+        schema_version: 1,
+        highlights: "Native Windows ONNX Runtime auto-download (win-x64/win-arm64) and offline -full release bundles with exe-relative model/lib lookup.",
+        required_actions: &[],
+        optional_actions: &[
+            "Windows FTS-only users: run `kiroku init` then `kiroku embed-missing` to enable local ONNX semantic search.",
+        ],
+        one_way_boundary: None,
+        do_not_stop: false,
+    },
+    UpgradeMilestone {
+        version: "1.0.2",
+        schema_version: 1,
+        highlights: "Native Windows background daemon auto-spawn (`CREATE_NO_WINDOW`) and `kiroku sleep --emit-host-helper --container` for Docker hosts.",
+        required_actions: &[],
+        optional_actions: &[
+            "Docker users: generate host sleep scripts via `docker exec kiroku kiroku sleep --emit-host-helper --container kiroku`.",
+        ],
+        one_way_boundary: None,
+        do_not_stop: false,
+    },
+    UpgradeMilestone {
+        version: "1.1.0",
+        schema_version: 2,
+        highlights: "Schema v2 Epistemic Integrity Layer: per-agent SHA-256/HMAC-SHA256 hash chains, forensic diffs, fail-closed config.toml, and pre-migration rollback backups.",
+        required_actions: &[
+            "Run `kiroku verify` once to stop any older daemon and migrate v1 -> v2 (if enabling keyed HMAC-SHA256 on an existing v1 store, run `kiroku verify --reseal --force-rebuild-chain --reason \"initial keyed seal\"`).",
+            "If ever wiping the DB to start fresh, also delete `<data_dir>/.integrity_heads.json`.",
+        ],
+        optional_actions: &[],
+        one_way_boundary: Some(
+            "Schema v1 -> v2 (v1.0.x binaries refuse v2 DBs; downgrade requires restoring the v1-to-v2 pre-migration snapshot).",
+        ),
+        do_not_stop: false,
+    },
+    UpgradeMilestone {
+        version: "1.1.1",
+        schema_version: 2,
+        highlights: "Scoped sleep-session exclusion strictly to opening user turns (`step_index <= 1`) and added Claude CLI `--` prompt separator.",
+        required_actions: &[],
+        optional_actions: &[
+            "If mid-chat sleep-prompt quotes were skipped on v1.0.x-v1.1.0, re-run `kiroku extract --all-harnesses --index`.",
+        ],
+        one_way_boundary: None,
+        do_not_stop: false,
+    },
+    UpgradeMilestone {
+        version: "1.2.0",
+        schema_version: 2,
+        highlights: "Crew-Maintained User Memory (`scope=\"user\"`), anchor/pin lifecycle (`RECOMMENDED_MAX_PINS = 10`), and bi-temporal fact dedup/GC.",
+        required_actions: &[
+            "`scope=\"user\"` is reserved for shared User Memory; legacy pre-v1.2.0 `'user'` lineage core sections are fail-closed shielded until migrated.",
+        ],
+        optional_actions: &[
+            "Configure `[user] aliases` or run `kiroku init --user-aliases <CSV>` and populate `scope=\"user\"` `summary`.",
+        ],
+        one_way_boundary: None,
+        do_not_stop: false,
+    },
+    UpgradeMilestone {
+        version: "1.3.0",
+        schema_version: 3,
+        highlights: "Schema v3 chunked embeddings (`chunk_ix`), Streamable HTTP MCP transport, cross-encoder reranker, Hermes extractor, and Windows shared daemon.",
+        required_actions: &[
+            "Do NOT stop on v1.3.0/v1.3.1 (P0 `embed_missing` lock stall); upgrade straight to v1.3.3+ / latest.",
+        ],
+        optional_actions: &[
+            "Run `kiroku embed-missing --rechunk` (on v1.3.2+) to expand pre-v3 long single-vector items into multi-chunk vectors.",
+        ],
+        one_way_boundary: Some(
+            "Schema v2 -> v3 (v1.2.x binaries refuse v3 DBs; downgrade requires restoring the v2-to-v3 pre-migration snapshot).",
+        ),
+        do_not_stop: true,
+    },
+    UpgradeMilestone {
+        version: "1.3.1",
+        schema_version: 3,
+        highlights: "Self-clearing post-upgrade `[UPGRADED]` / `[UPGRADE TIP]` boot nudges and `rechunk_pending` telemetry.",
+        required_actions: &[
+            "Do NOT stop on v1.3.1 (carries v1.3.0 P0 `embed_missing` lock stall); upgrade straight to latest.",
+        ],
+        optional_actions: &[],
+        one_way_boundary: None,
+        do_not_stop: true,
+    },
+    UpgradeMilestone {
+        version: "1.3.2",
+        schema_version: 3,
+        highlights: "P0 hotfix pinning `em.chunk_ix = 0` in `embed_missing` so SQLite uses PRIMARY KEY lookup (~15 ms vs 20+ min lock stall).",
+        required_actions: &[],
+        optional_actions: &[],
+        one_way_boundary: None,
+        do_not_stop: false,
+    },
+    UpgradeMilestone {
+        version: "1.3.3",
+        schema_version: 3,
+        highlights: "Off-hot-path `.maintenance_cache.json` so large stores (>5,000 items) never run synchronous maintenance scans on `kiroku_boot`.",
+        required_actions: &[],
+        optional_actions: &[],
+        one_way_boundary: None,
+        do_not_stop: false,
+    },
+    UpgradeMilestone {
+        version: "1.3.4",
+        schema_version: 3,
+        highlights: "Complete Hermes Agent profile lifecycle (`[paths] hermes_profiles`, `--profile`), 48 KiB brief budget ceiling, and Codex subagent gating.",
+        required_actions: &[],
+        optional_actions: &[
+            "Multi-profile Hermes users: pass `--profile <name>` to `kiroku install-mcp --harness hermes --apply`.",
+        ],
+        one_way_boundary: None,
+        do_not_stop: false,
+    },
+    UpgradeMilestone {
+        version: "1.3.5",
+        schema_version: 3,
+        highlights: "Security hardening (GHSA-q9hq-2r25-5h2x): KirokuHMAC-SHA256 HTTP auth, ONNX/ORT SHA-256 verification, sleep lockdown, private sockets & two-stage boot.",
+        required_actions: &[
+            "If running unattended `[sleep]` on `codex`, `cursor`, or `omp`, add `allow_unrestricted_tools = true` or set `tool_policy` (on v1.4.0+ `claude`/`hermes`/`grok`/`opencode`/`pi`/`agy` are mechanically scoped).",
+            "Older/system ONNX Runtime libraries failing v1.20.1 SHA-256 verification degrade to FTS-only until replaced via `kiroku init` or pinned via `[embedder] ort_sha256`.",
+            "Non-loopback `http://` `--remote` URLs are refused without `--allow-insecure-http` / `KIROKU_ALLOW_INSECURE_HTTP=1`.",
+        ],
+        optional_actions: &[],
+        one_way_boundary: None,
+        do_not_stop: false,
+    },
+    UpgradeMilestone {
+        version: "1.4.0",
+        schema_version: 3,
+        highlights: "ONNX preset catalog (`balanced` bge-base default; existing stores keep `fast`), native `[backup]` scheduler, int8 RAM slab cache & two-pass sleep policies.",
+        required_actions: &[
+            "`allow_unrestricted_tools = true` on `claude`/`hermes` now promotes to two-pass `autonomous` (set `tool_policy = \"kiroku_only\"` to keep single-pass Kiroku-only).",
+        ],
+        optional_actions: &[
+            "Optional model upgrade from legacy `bge-small`: run `kiroku init --embed-model balanced` followed by `kiroku embed-missing --rechunk`.",
+        ],
+        one_way_boundary: None,
+        do_not_stop: false,
+    },
+    UpgradeMilestone {
+        version: "1.4.1",
+        schema_version: 3,
+        highlights: "Bulk multi-session ONNX embedding pool (`KIROKU_EMBED_SESSIONS`), exact-token length batching, cross-platform topology probes & `.embed_missing.lock`.",
+        required_actions: &[],
+        optional_actions: &[],
+        one_way_boundary: None,
+        do_not_stop: false,
+    },
+    UpgradeMilestone {
+        version: "1.4.2",
+        schema_version: 3,
+        highlights: "Native zero-dep Hermes `MemoryProvider` plugin (`kiroku install-hermes-plugin`), comment-preserving Hermes YAML upsert & Bot Chat extraction fix.",
+        required_actions: &[],
+        optional_actions: &[
+            "Hermes Agent users: run `kiroku install-hermes-plugin --apply` for native memory hooks.",
+        ],
+        one_way_boundary: None,
+        do_not_stop: false,
+    },
+    UpgradeMilestone {
+        version: "1.4.3",
+        schema_version: 3,
+        highlights: "Post-compaction auto-re-boot (`kiroku hook post-compact`), automatic `kiroku sync-harnesses`, and `discreet` / `challenge_discreet` privacy veils.",
+        required_actions: &[],
+        optional_actions: &[
+            "Run `kiroku sync-harnesses --apply --init-markers` once so stock `SKILL.md`, Hermes plugins, and fenced protocol blocks auto-update on future upgrades.",
+        ],
+        one_way_boundary: Some(
+            "Additive `discreet` columns on `episodes` (one-way once any row is marked `discreet=1` or challenged).",
+        ),
+        do_not_stop: false,
+    },
+    UpgradeMilestone {
+        version: "1.4.4",
+        schema_version: 3,
+        highlights: "3-round privacy & integrity hardening: opaque private episode IDs, `discreet_reason` / promotion cutoff sealing, Claude hook 10K cap & Hermes plugin hardening.",
+        required_actions: &[],
+        optional_actions: &[],
+        one_way_boundary: Some(
+            "One-way sealing for episodes veiled or promoted on v1.4.4+ (older binaries cannot verify `discreet_reason` / `promoted_from_private_amend_id`).",
+        ),
+        do_not_stop: false,
+    },
+    UpgradeMilestone {
+        version: "1.4.5",
+        schema_version: 3,
+        highlights: "Fixed macOS `-full` ORT `.dSYM` bundle bug (#20) with `kiroku init` auto-self-heal + Windows 8 MiB stack & path-normalization fixes.",
+        required_actions: &[
+            "macOS users who installed a `v1.4.0`–`v1.4.4` `-full` bundle: re-run `kiroku init` once to auto-self-heal `<data_dir>/lib/libonnxruntime.dylib`.",
+        ],
+        optional_actions: &[],
+        one_way_boundary: None,
+        do_not_stop: false,
+    },
+    UpgradeMilestone {
+        version: "1.4.6",
+        schema_version: 3,
+        highlights: "Persistent `<data_dir>/.sleep_sandbox` surviving ephemeral `TMPDIR` (#21), explicit Unix `flock(LOCK_UN)`, and Hermes Gateway sleep compatibility (#22).",
+        required_actions: &[],
+        optional_actions: &[],
+        one_way_boundary: None,
+        do_not_stop: false,
+    },
+    UpgradeMilestone {
+        version: "1.4.7",
+        schema_version: 3,
+        highlights: "Async daemon write embed worker + `idempotency_key` (#24), live `config.toml` hot-reload for `[sleep]`/`[backup]` (#25), private pending fix (#23) & typed `auth_error` (#26).",
+        required_actions: &[],
+        optional_actions: &[],
+        one_way_boundary: None,
+        do_not_stop: false,
+    },
+    UpgradeMilestone {
+        version: "1.4.8",
+        schema_version: 3,
+        highlights: "Opus + Savant audit remediation: metadata-complete dedup, sync `fact_set` dedup hints, async embed race guard & fail-closed `[integrity]` hot-reload check.",
+        required_actions: &[],
+        optional_actions: &[],
+        one_way_boundary: None,
+        do_not_stop: false,
+    },
+    UpgradeMilestone {
+        version: "1.4.9",
+        schema_version: 3,
+        highlights: "Dead-PID sleep recovery (#27), built-in `helium`/`carbon` lineages (#28), T3 title fix (#29), 9 KB pending cap (#30) & orphan-embedding auto-prune (#31).",
+        required_actions: &[],
+        optional_actions: &[
+            "Run `kiroku sync-harnesses --apply` and `kiroku doctor` to refresh stock `SKILL.md` and check `orphan_embeddings`.",
+        ],
+        one_way_boundary: None,
+        do_not_stop: false,
+    },
+    UpgradeMilestone {
+        version: "1.4.10",
+        schema_version: 3,
+        highlights: "Bulk parallel embedding in `backfill-prepare` & `index_raw_turns` (#32) + cross-platform configurable ONNX execution providers (CoreML, CUDA, ROCm, DirectML, OpenVINO, QNN, WebGPU) (#33).",
+        required_actions: &[],
+        optional_actions: &[
+            "Optional GPU/NPU EP opt-in: `kiroku init --embed-ep <provider>` (macOS `auto` stays `cpu` for INT8 BERT speed).",
+        ],
+        one_way_boundary: None,
+        do_not_stop: false,
+    },
+    UpgradeMilestone {
+        version: "1.4.11",
+        schema_version: 4,
+        highlights: "Schema v4 storage scaling (#34-#39): compact i8/f16 vectors, contentless FTS5 + Zstd raw turns, `kiroku compact`/`gc`, embedder drift guard, tiered backups & bounded Git vault.",
+        required_actions: &[
+            "If relying on `KIROKU_EMBED*` env vars alongside an existing `config.toml`, move them into `config.toml` (daemon scrubs all 16 embedder env vars when `config.toml` exists).",
+            "Offsite Git vault defaults to `vault_keep_commits = 3` (`--force-with-lease`); set `vault_keep_commits = 0` before `vault-sync` if you want immutable append-only remote vault history.",
+        ],
+        optional_actions: &[
+            "Run `kiroku compact` once to shrink legacy v3 DBs by ~60% (repacks f32 vectors to i8/f16, Zstd-compresses raw turns, runs VACUUM + FTS resync).",
+            "After 3+ days verified clean, run `kiroku gc --apply` to reclaim aged pre-migration snapshots.",
+        ],
+        one_way_boundary: Some(
+            "Schema v3 -> v4 (v1.4.10 and older refuse v4 DBs; downgrade requires restoring the verified v3-to-v4 pre-migration snapshot).",
+        ),
+        do_not_stop: false,
+    },
+    UpgradeMilestone {
+        version: "1.4.12",
+        schema_version: 4,
+        highlights: "First-class `kiroku upgrade` CLI + multi-hop `UPGRADING.md` (#43), opt-in `[core] shared_writers` & major-rewrite confirmation guard (#42), and future-timestamp rejection (#41).",
+        required_actions: &[],
+        optional_actions: &[
+            "Optional: configure `[core] shared_writers = [...]` in `config.toml` to designate Tier 1 `group`/`user` core stewards (`confirm_major_rewrites = true` is active by default).",
+            "Run `kiroku doctor` to inspect any legacy `future_dated_episodes`.",
+        ],
+        one_way_boundary: None,
+        do_not_stop: false,
+    },
+];
+
 /// Concise capability rundown for the current binary release (surfaced in `kiroku doctor`
 /// and once per lineage in `[UPGRADED: ...]` on the first `kiroku_boot` after an upgrade).
-pub const RELEASE_HIGHLIGHTS: &str = "Bulk parallel embedding in backfill-prepare & index_raw_turns (#32) + cross-platform configurable ONNX hardware execution providers (CoreML/ANE, CUDA, TensorRT, ROCm, DirectML, OpenVINO, QNN, XNNPACK, WebGPU) in config/hardware/doctor (#33)";
+/// Always points directly at the latest `UPGRADE_MILESTONES` entry (enforced by CI & unit tests).
+pub const RELEASE_HIGHLIGHTS: &str = UPGRADE_MILESTONES[UPGRADE_MILESTONES.len() - 1].highlights;
+
+/// Compute cumulative multi-hop upgrade advisories across `(from_version, to_version]` so jumping
+/// 20+ patches at once surfaces every schema hop, one-way boundary, required action, and optional
+/// one-time command without losing intermediate history.
+pub fn compute_upgrade_advisories(from_version: &str, to_version: &str) -> Value {
+    let from_sv = parse_semver(from_version);
+    let to_sv = parse_semver(to_version);
+    let mut crossed: Vec<&UpgradeMilestone> = Vec::new();
+    let mut from_schema: Option<i64> = None;
+    let mut to_schema: Option<i64> = None;
+
+    for m in UPGRADE_MILESTONES {
+        let Some(msv) = parse_semver(m.version) else {
+            continue;
+        };
+        if let Some(f) = from_sv
+            && msv <= f
+        {
+            from_schema = Some(m.schema_version);
+        }
+        if let Some(t) = to_sv
+            && msv <= t
+        {
+            to_schema = Some(m.schema_version);
+        }
+        if let (Some(f), Some(t)) = (from_sv, to_sv)
+            && msv > f
+            && msv <= t
+        {
+            crossed.push(m);
+        }
+    }
+
+    let mut required_actions: Vec<Value> = Vec::new();
+    let mut optional_actions: Vec<Value> = Vec::new();
+    let mut one_way_boundaries: Vec<Value> = Vec::new();
+    let mut crossed_versions: Vec<String> = Vec::new();
+    let mut highlights: Vec<Value> = Vec::new();
+
+    for m in &crossed {
+        crossed_versions.push(format!("v{}", m.version));
+        highlights.push(json!({
+            "version": format!("v{}", m.version),
+            "schema_version": m.schema_version,
+            "highlights": m.highlights,
+        }));
+        if let Some(b) = m.one_way_boundary {
+            one_way_boundaries.push(json!({
+                "version": format!("v{}", m.version),
+                "boundary": b,
+            }));
+        }
+        for act in m.required_actions {
+            // Skip "do not stop on v1.3.0/v1.3.1" warning when the target already passes past them.
+            if m.do_not_stop
+                && to_sv.is_some_and(|t| parse_semver(m.version).is_some_and(|mv| t > mv))
+            {
+                continue;
+            }
+            required_actions.push(json!({
+                "since": format!("v{}", m.version),
+                "action": act,
+            }));
+        }
+        for act in m.optional_actions {
+            optional_actions.push(json!({
+                "since": format!("v{}", m.version),
+                "action": act,
+            }));
+        }
+    }
+
+    json!({
+        "from_version": from_version.trim_start_matches(['v', 'V']),
+        "to_version": to_version.trim_start_matches(['v', 'V']),
+        "hops": crossed.len(),
+        "versions_crossed": crossed_versions,
+        "schema_from": from_schema,
+        "schema_to": to_schema,
+        "schema_migrations_crossed": match (from_schema, to_schema) {
+            (Some(a), Some(b)) if b > a => (a + 1..=b).collect::<Vec<i64>>(),
+            _ => Vec::new(),
+        },
+        "one_way_boundaries": one_way_boundaries,
+        "required_actions": required_actions,
+        "optional_actions": optional_actions,
+        "highlights": highlights,
+        "upgrading_guide": "UPGRADING.md",
+    })
+}
+
+/// Look up the expected SQLite schema version for a release version `vX.Y.Z`.
+pub fn expected_schema_for_version(version: &str) -> Option<i64> {
+    let target = parse_semver(version)?;
+    let mut best: Option<i64> = None;
+    for m in UPGRADE_MILESTONES {
+        if let Some(mv) = parse_semver(m.version)
+            && mv <= target
+        {
+            best = Some(m.schema_version);
+        }
+    }
+    best
+}
 
 /// Fast (~50 ms) health check across SQLite integrity, FTS/embedding coverage, ONNX assets,
 /// live daemon state, socket permissions, and backup freshness.
@@ -2269,6 +2675,14 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
     if db_exists && schema_version > crate::storage::CURRENT_SCHEMA_VERSION {
         warnings.push(format!(
             "DB schema version v{schema_version} is newer than this binary (supports v{}).",
+            crate::storage::CURRENT_SCHEMA_VERSION
+        ));
+    } else if db_exists
+        && schema_version > 0
+        && schema_version < crate::storage::CURRENT_SCHEMA_VERSION
+    {
+        warnings.push(format!(
+            "DB schema version v{schema_version} is behind this binary (v{}) — run `kiroku verify` once to create a SHA-256-verified pre-migration backup and migrate cleanly.",
             crate::storage::CURRENT_SCHEMA_VERSION
         ));
     }
@@ -2683,7 +3097,20 @@ pub fn sanitize_update_tag(raw: &str) -> Option<String> {
             Some((l, n)) => (l, Some(n)),
             None => (p_lc.as_str(), None),
         };
-        if !matches!(label, "alpha" | "beta" | "rc" | "pre" | "dev") {
+        if !matches!(
+            label,
+            "alpha"
+                | "beta"
+                | "rc"
+                | "pre"
+                | "dev"
+                | "win"
+                | "windows"
+                | "mac"
+                | "macos"
+                | "darwin"
+                | "linux"
+        ) {
             return None;
         }
         if let Some(n) = num_opt
@@ -2888,6 +3315,819 @@ pub fn check_for_updates(config: &ChronicleConfig, force: bool) -> Value {
         }
     }
     result
+}
+
+/// Options for `kiroku upgrade` (first-class verified binary upgrade + migration reconciliation).
+#[derive(Debug, Clone, Default)]
+pub struct UpgradeOptions {
+    pub check_only: bool,
+    pub target_version: Option<String>,
+    pub full_bundle: bool,
+    pub from_file: Option<PathBuf>,
+    pub explicit_sha256: Option<String>,
+    pub install_dir: Option<PathBuf>,
+    pub allow_downgrade: bool,
+    pub allow_unverified: bool,
+    pub no_restart: bool,
+}
+
+/// Map the current compile-time OS & arch to Kiroku's published GitHub Release `(target_triple, archive_ext)`.
+pub fn current_release_target_triple() -> Option<(&'static str, &'static str)> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => Some(("aarch64-apple-darwin", "tar.gz")),
+        ("macos", "x86_64") => Some(("x86_64-apple-darwin", "tar.gz")),
+        ("linux", "x86_64") => Some(("x86_64-unknown-linux-gnu", "tar.gz")),
+        ("linux", "aarch64") => Some(("aarch64-unknown-linux-gnu", "tar.gz")),
+        ("windows", "x86_64") => Some(("x86_64-pc-windows-msvc", "zip")),
+        _ => None,
+    }
+}
+
+/// Strictly validate a GitHub release asset download URL pinned to `safe_repo` and `canonical_tag`.
+pub fn is_trusted_release_download_url(
+    url: &str,
+    safe_repo: &str,
+    canonical_tag: &str,
+    asset_name: &str,
+) -> bool {
+    if url
+        .chars()
+        .any(|c| c.is_control() || c == '\\' || c == '?' || c == '#')
+        || url.contains("..")
+    {
+        return false;
+    }
+    let expected =
+        format!("https://github.com/{safe_repo}/releases/download/{canonical_tag}/{asset_name}");
+    url == expected
+}
+
+/// Allowlist for the 1-hop CDN redirect target returned by `github.com/.../releases/download/...`.
+pub fn is_trusted_github_redirect_url(url: &str) -> bool {
+    !url.chars().any(|c| c.is_control())
+        && (url.starts_with("https://objects.githubusercontent.com/")
+            || url.starts_with("https://release-assets.githubusercontent.com/"))
+}
+
+/// Strictly parse `SHA256SUMS.txt` (`<64-hex>  <safe_filename>`) and return the lowercase 64-hex
+/// digest for `asset_name`. Rejects malformed lines, unsafe filenames, and conflicting duplicates.
+pub fn parse_sha256sums_for_asset(sums_text: &str, asset_name: &str) -> Result<String> {
+    let mut found: Option<String> = None;
+    for (idx, raw_line) in sums_text.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(hash_raw) = parts.next() else {
+            continue;
+        };
+        let Some(name_raw) = parts.next() else {
+            return Err(anyhow!(
+                "malformed SHA256SUMS.txt line {}: missing filename",
+                idx + 1
+            ));
+        };
+        if parts.next().is_some() {
+            return Err(anyhow!(
+                "malformed SHA256SUMS.txt line {}: unexpected extra columns",
+                idx + 1
+            ));
+        }
+        let hash = hash_raw.to_ascii_lowercase();
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(anyhow!(
+                "malformed SHA256SUMS.txt line {}: invalid 64-hex sha256",
+                idx + 1
+            ));
+        }
+        let clean_name = name_raw.trim_start_matches('*');
+        if clean_name.is_empty()
+            || clean_name.contains("..")
+            || !clean_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(anyhow!(
+                "malformed SHA256SUMS.txt line {}: unsafe filename {:?}",
+                idx + 1,
+                name_raw
+            ));
+        }
+        if clean_name == asset_name {
+            if let Some(ref prev) = found
+                && prev != &hash
+            {
+                return Err(anyhow!(
+                    "conflicting duplicate SHA256SUMS.txt entries for {asset_name}"
+                ));
+            }
+            found = Some(hash);
+        }
+    }
+    found.ok_or_else(|| anyhow!("asset '{asset_name}' not found in SHA256SUMS.txt"))
+}
+
+fn http_get_pinned_github_bytes(
+    agent: &ureq::Agent,
+    url: &str,
+    user_agent: &str,
+    max_bytes: u64,
+    dest_file: Option<&Path>,
+) -> Result<(Vec<u8>, String, u64)> {
+    let call_once = |u: &str| {
+        agent
+            .get(u)
+            .set("User-Agent", user_agent)
+            .set("Accept", "application/octet-stream")
+            .call()
+    };
+    let resp = match call_once(url) {
+        Ok(r) if matches!(r.status(), 301 | 302 | 303 | 307 | 308) => {
+            let loc = r
+                .header("Location")
+                .ok_or_else(|| anyhow!("redirect without Location header for {url}"))?;
+            if !is_trusted_github_redirect_url(loc) {
+                return Err(anyhow!(
+                    "refusing untrusted redirect host for release download: {loc}"
+                ));
+            }
+            call_once(loc).map_err(|e| anyhow!("download failed after redirect: {e}"))?
+        }
+        Ok(r) => r,
+        Err(e) => return Err(anyhow!("download failed for {url}: {e}")),
+    };
+    if resp.status() < 200 || resp.status() >= 300 {
+        return Err(anyhow!(
+            "unexpected HTTP status {} downloading {url}",
+            resp.status()
+        ));
+    }
+
+    use std::io::Read;
+    let mut reader = resp.into_reader().take(max_bytes + 1);
+    let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
+    let mut buf = [0u8; 65_536];
+    let mut out_bytes = Vec::new();
+    let mut file_opt = if let Some(p) = dest_file {
+        let f = fs::File::create(p)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        Some(f)
+    } else {
+        None
+    };
+
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > max_bytes {
+            return Err(anyhow!(
+                "download exceeded safety limit of {max_bytes} bytes for {url}"
+            ));
+        }
+        hasher.update(&buf[..n]);
+        if let Some(ref mut f) = file_opt {
+            use std::io::Write;
+            f.write_all(&buf[..n])?;
+        } else {
+            out_bytes.extend_from_slice(&buf[..n]);
+        }
+    }
+    if let Some(ref f) = file_opt {
+        f.sync_all()?;
+    }
+    Ok((out_bytes, hex::encode(hasher.finalize()), total))
+}
+
+fn validate_archive_member_path(raw: &str) -> Result<Vec<String>> {
+    if raw.is_empty() || raw.contains('\0') || raw.starts_with('/') || raw.starts_with('\\') {
+        return Err(anyhow!("unsafe archive member path: {raw:?}"));
+    }
+    let normalized = raw.replace('\\', "/");
+    let mut parts = Vec::new();
+    for seg in normalized.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." || seg.contains(':') {
+            return Err(anyhow!("path traversal in archive member: {raw:?}"));
+        }
+        parts.push(seg.to_string());
+    }
+    if parts.is_empty() {
+        return Err(anyhow!("empty archive member path: {raw:?}"));
+    }
+    Ok(parts)
+}
+
+/// Safely extract ONLY the `kiroku` / `kiroku.exe` binary from a verified release `.tar.gz` or
+/// `.zip` archive with zip-slip/tar-slip, symlink, entry-count, and uncompressed-size guards.
+pub fn extract_kiroku_binary_from_archive(
+    archive_path: &Path,
+    dest_bin_path: &Path,
+    is_zip: bool,
+) -> Result<u64> {
+    const MAX_ENTRIES: usize = 256;
+    const MAX_BIN_BYTES: u64 = 128 * 1024 * 1024;
+    let want_name = if cfg!(windows) {
+        "kiroku.exe"
+    } else {
+        "kiroku"
+    };
+
+    use std::io::{Read, Write};
+    if is_zip {
+        let f = fs::File::open(archive_path)?;
+        let mut zip = zip::ZipArchive::new(f)?;
+        if zip.len() > MAX_ENTRIES {
+            return Err(anyhow!(
+                "archive has too many entries ({} > {MAX_ENTRIES})",
+                zip.len()
+            ));
+        }
+        for i in 0..zip.len() {
+            let mut entry = zip.by_index(i)?;
+            let name = entry.name()?.to_string();
+            let parts = validate_archive_member_path(&name)?;
+            if entry.is_dir() || entry.is_symlink() {
+                continue;
+            }
+            if parts.len() <= 2
+                && parts
+                    .last()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(want_name))
+            {
+                let mut out = fs::File::create(dest_bin_path)?;
+                let mut limited = (&mut entry).take(MAX_BIN_BYTES + 1);
+                let mut total: u64 = 0;
+                let mut buf = [0u8; 65_536];
+                loop {
+                    let n = limited.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    total += n as u64;
+                    if total > MAX_BIN_BYTES {
+                        return Err(anyhow!(
+                            "extracted binary exceeded {MAX_BIN_BYTES} byte safety cap"
+                        ));
+                    }
+                    out.write_all(&buf[..n])?;
+                }
+                if total == 0 {
+                    return Err(anyhow!("extracted {want_name} binary is empty"));
+                }
+                out.sync_all()?;
+                return Ok(total);
+            }
+        }
+        return Err(anyhow!("release zip archive did not contain {want_name}"));
+    }
+
+    let f = fs::File::open(archive_path)?;
+    let gz = flate2::read::GzDecoder::new(f);
+    let mut tar = tar::Archive::new(gz);
+    let mut count = 0usize;
+    for entry_res in tar.entries()? {
+        count += 1;
+        if count > MAX_ENTRIES {
+            return Err(anyhow!("archive has too many entries (> {MAX_ENTRIES})"));
+        }
+        let mut entry = entry_res?;
+        let etype = entry.header().entry_type();
+        if etype.is_symlink()
+            || etype.is_hard_link()
+            || etype.is_block_special()
+            || etype.is_character_special()
+            || etype.is_fifo()
+        {
+            return Err(anyhow!(
+                "refusing archive containing non-regular special entry"
+            ));
+        }
+        let path_str = entry.path()?.to_string_lossy().to_string();
+        let parts = validate_archive_member_path(&path_str)?;
+        if !etype.is_file() {
+            continue;
+        }
+        if parts.len() <= 2
+            && parts
+                .last()
+                .is_some_and(|p| p.eq_ignore_ascii_case(want_name))
+        {
+            let mut out = fs::File::create(dest_bin_path)?;
+            let mut limited = (&mut entry).take(MAX_BIN_BYTES + 1);
+            let mut total: u64 = 0;
+            let mut buf = [0u8; 65_536];
+            loop {
+                let n = limited.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                total += n as u64;
+                if total > MAX_BIN_BYTES {
+                    return Err(anyhow!(
+                        "extracted binary exceeded {MAX_BIN_BYTES} byte safety cap"
+                    ));
+                }
+                out.write_all(&buf[..n])?;
+            }
+            if total == 0 {
+                return Err(anyhow!("extracted {want_name} binary is empty"));
+            }
+            out.sync_all()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                out.set_permissions(fs::Permissions::from_mode(0o755))?;
+            }
+            return Ok(total);
+        }
+    }
+    Err(anyhow!("release tarball did not contain {want_name}"))
+}
+
+fn detect_managed_install_hint(target_exe: &Path) -> Option<String> {
+    if Path::new("/.dockerenv").exists() {
+        return Some(
+            "Running inside a Docker container — upgrade via `docker compose pull && docker compose up -d` (or pass `--install-dir` to override)."
+                .to_string(),
+        );
+    }
+    let s = target_exe.to_string_lossy();
+    if s.contains("/Cellar/") || s.contains("/homebrew/Cellar/") {
+        return Some(
+            "Installed via Homebrew Cellar — upgrade via `brew upgrade kiroku` (or pass `--install-dir` to override)."
+                .to_string(),
+        );
+    }
+    if s.starts_with("/nix/store/") {
+        return Some(
+            "Installed in immutable /nix/store — upgrade via your Nix flake/profile (or pass `--install-dir` to override)."
+                .to_string(),
+        );
+    }
+    None
+}
+
+/// First-class verified CLI upgrade (`kiroku upgrade`): fetches GitHub Release metadata &
+/// `SHA256SUMS.txt` (or verifies `--from-file`), atomically swaps the binary, invokes the NEW
+/// binary for `verify --skip-raw`, `sync-harnesses --apply`, and `doctor`, and reports cumulative
+/// multi-hop advisories across `from_version..=to_version`.
+pub fn run_upgrade(config: &ChronicleConfig, opts: &UpgradeOptions) -> Result<Value> {
+    let current = env!("CARGO_PKG_VERSION");
+    let repo = sanitize_github_repo(&config.updates.repo);
+    let current_exe = std::env::current_exe()
+        .and_then(|p| fs::canonicalize(&p).or(Ok(p)))
+        .context("failed to resolve current kiroku executable path")?;
+    let exe_name = if cfg!(windows) {
+        "kiroku.exe"
+    } else {
+        "kiroku"
+    };
+    let target_exe = match opts.install_dir {
+        Some(ref dir) => dir.join(exe_name),
+        None => current_exe.clone(),
+    };
+
+    if config.data_dir.join("chronicle.db").exists() && config.data_dir.join("kiroku.db").exists() {
+        return Err(anyhow!(
+            "Ambiguous store: both chronicle.db and kiroku.db exist in {}; resolve the duplicate before upgrading",
+            config.data_dir.display()
+        ));
+    }
+
+    let managed_hint = if opts.install_dir.is_none() {
+        detect_managed_install_hint(&target_exe)
+    } else {
+        None
+    };
+
+    let (triple, default_ext) = current_release_target_triple().ok_or_else(|| {
+        anyhow!(
+            "no prebuilt release binary for {}/{} — upgrade from source via `cargo build --release --locked` (see UPGRADING.md)",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )
+    })?;
+
+    // Resolve target version + download URLs (either offline `--from-file` or GitHub Releases API)
+    let mut target_ver_opt: Option<String> = opts
+        .target_version
+        .as_deref()
+        .map(|raw| {
+            sanitize_update_tag(raw).ok_or_else(|| anyhow!("invalid release version tag: {raw:?}"))
+        })
+        .transpose()?;
+
+    let mut archive_url_opt: Option<String> = None;
+    let mut sums_url_opt: Option<String> = None;
+    let asset_name_opt: Option<String>;
+
+    if let Some(ref local_archive) = opts.from_file {
+        if !local_archive.is_file() {
+            return Err(anyhow!(
+                "--from-file archive does not exist: {}",
+                local_archive.display()
+            ));
+        }
+        let fname = local_archive
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("archive");
+        asset_name_opt = Some(fname.to_string());
+        if target_ver_opt.is_none() {
+            // Try inferring vX.Y.Z from `kiroku-vX.Y.Z-...`
+            if let Some(rest) = fname.strip_prefix("kiroku-")
+                && let Some(tag_part) = rest.split('-').next()
+            {
+                target_ver_opt = sanitize_update_tag(tag_part);
+            }
+        }
+    } else {
+        let api_url = match target_ver_opt {
+            Some(ref v) => format!("https://api.github.com/repos/{repo}/releases/tags/v{v}"),
+            None => format!("https://api.github.com/repos/{repo}/releases/latest"),
+        };
+        let api_agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(6))
+            .timeout_read(Duration::from_secs(12))
+            .redirects(0)
+            .build();
+        let resp = api_agent
+            .get(&api_url)
+            .set("User-Agent", &format!("kiroku/{current}"))
+            .set("Accept", "application/vnd.github+json")
+            .call()
+            .map_err(|e| anyhow!("GitHub Releases lookup failed ({api_url}): {e}"))?;
+        let body: Value = resp
+            .into_json()
+            .context("failed to parse GitHub Releases API JSON")?;
+        let raw_tag = body
+            .get("tag_name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("GitHub release response missing tag_name"))?;
+        let sanitized = sanitize_update_tag(raw_tag)
+            .ok_or_else(|| anyhow!("untrusted release tag_name from API: {raw_tag:?}"))?;
+        let canonical_tag = format!("v{sanitized}");
+        if opts.full_bundle && sanitized == "1.0.0" {
+            return Err(anyhow!(
+                "v1.0.0 published Light archives only (no -full bundle); omit --full"
+            ));
+        }
+        let flavor = if opts.full_bundle { "-full" } else { "" };
+        let expected_asset = format!("kiroku-{canonical_tag}-{triple}{flavor}.{default_ext}");
+        let assets = body
+            .get("assets")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow!("GitHub release {canonical_tag} has no assets list"))?;
+        for a in assets {
+            let name = a.get("name").and_then(Value::as_str).unwrap_or("");
+            let dl = a
+                .get("browser_download_url")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if name == expected_asset {
+                if !is_trusted_release_download_url(dl, &repo, &canonical_tag, name) {
+                    return Err(anyhow!(
+                        "refusing untrusted release asset URL for {name}: {dl}"
+                    ));
+                }
+                archive_url_opt = Some(dl.to_string());
+            } else if name == "SHA256SUMS.txt" {
+                if !is_trusted_release_download_url(dl, &repo, &canonical_tag, name) {
+                    return Err(anyhow!("refusing untrusted SHA256SUMS.txt URL: {dl}"));
+                }
+                sums_url_opt = Some(dl.to_string());
+            }
+        }
+        if archive_url_opt.is_none() {
+            let available: Vec<&str> = assets
+                .iter()
+                .filter_map(|a| a.get("name").and_then(Value::as_str))
+                .collect();
+            return Err(anyhow!(
+                "release {canonical_tag} does not include expected asset '{expected_asset}' (available: {:?})",
+                available
+            ));
+        }
+        asset_name_opt = Some(expected_asset);
+        target_ver_opt = Some(sanitized);
+    }
+
+    let target_ver = target_ver_opt
+        .clone()
+        .unwrap_or_else(|| current.to_string());
+    let canonical_tag = format!("v{target_ver}");
+    let is_newer = is_newer_version(&target_ver, current);
+    let is_downgrade = is_newer_version(current, &target_ver);
+    let db_path = config.db_path();
+    let db_schema_ver: i64 = if db_path.exists() {
+        Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()
+        .and_then(|c| c.query_row("PRAGMA user_version", [], |r| r.get(0)).ok())
+        .unwrap_or(0)
+    } else {
+        0
+    };
+    let target_schema_ver = expected_schema_for_version(&target_ver);
+    let advisories = compute_upgrade_advisories(current, &target_ver);
+
+    if opts.check_only {
+        return Ok(json!({
+            "mode": "check",
+            "repo": repo,
+            "current_version": current,
+            "target_version": target_ver,
+            "tag_name": canonical_tag,
+            "update_available": is_newer,
+            "is_downgrade": is_downgrade,
+            "target_exe": target_exe.to_string_lossy(),
+            "asset": asset_name_opt,
+            "db_schema_version": db_schema_ver,
+            "target_schema_version": target_schema_ver,
+            "managed_install_hint": managed_hint,
+            "advisories": advisories,
+        }));
+    }
+
+    if let Some(hint) = managed_hint {
+        return Err(anyhow!("{hint}"));
+    }
+    if opts.from_file.is_none() && !is_newer && !opts.allow_downgrade {
+        return Ok(json!({
+            "upgraded": false,
+            "already_up_to_date": !is_downgrade,
+            "current_version": current,
+            "target_version": target_ver,
+            "message": if is_downgrade {
+                format!("Target v{target_ver} is older than running v{current} — pass --allow-downgrade to force (schema downgrades still require `kiroku restore <pre-migration-snapshot>`).")
+            } else {
+                format!("Already running kiroku v{current}.")
+            },
+            "advisories": advisories,
+        }));
+    }
+    if is_downgrade {
+        if !opts.allow_downgrade {
+            return Err(anyhow!(
+                "refusing downgrade from v{current} to v{target_ver} without --allow-downgrade"
+            ));
+        }
+        if let Some(t_schema) = target_schema_ver
+            && db_schema_ver > t_schema
+        {
+            return Err(anyhow!(
+                "refusing unsafe schema downgrade: live DB is Schema v{db_schema_ver}, but kiroku v{target_ver} only supports up to Schema v{t_schema}. Restore a pre-migration snapshot via `kiroku restore <data_dir>/backups/pre-migration/<snapshot>` first (see UPGRADING.md)."
+            ));
+        }
+    }
+
+    let install_parent = target_exe.parent().ok_or_else(|| {
+        anyhow!(
+            "cannot determine parent directory of {}",
+            target_exe.display()
+        )
+    })?;
+    fs::create_dir_all(install_parent)?;
+
+    let updates_dir = config.data_dir.join("updates").join(&canonical_tag);
+    fs::create_dir_all(&updates_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&updates_dir, fs::Permissions::from_mode(0o700));
+    }
+
+    let asset_name =
+        asset_name_opt.unwrap_or_else(|| format!("kiroku-{canonical_tag}.{default_ext}"));
+    let is_zip = asset_name.to_ascii_lowercase().ends_with(".zip");
+    let archive_local_path: PathBuf;
+    let actual_sha256: String;
+    let mut sha256_verified = false;
+
+    if let Some(ref from_path) = opts.from_file {
+        archive_local_path = from_path.clone();
+        actual_sha256 = sha256_file(&archive_local_path)?;
+        if let Some(ref exp_raw) = opts.explicit_sha256 {
+            let exp = exp_raw.trim().to_ascii_lowercase();
+            if exp.len() != 64 || !exp.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(anyhow!(
+                    "--sha256 must be a 64-character hex SHA-256 digest"
+                ));
+            }
+            if actual_sha256 != exp {
+                return Err(anyhow!(
+                    "SHA-256 mismatch for {}: expected {exp}, got {actual_sha256}",
+                    archive_local_path.display()
+                ));
+            }
+            sha256_verified = true;
+        } else if !opts.allow_unverified {
+            return Err(anyhow!(
+                "refusing unverified --from-file archive without --sha256 <64-hex> (or pass --allow-unverified)"
+            ));
+        }
+    } else {
+        let dl_agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(10))
+            .timeout_read(Duration::from_secs(120))
+            .redirects(0)
+            .build();
+        let ua = format!("kiroku/{current}");
+
+        let expected_sha = if let Some(ref exp_raw) = opts.explicit_sha256 {
+            let exp = exp_raw.trim().to_ascii_lowercase();
+            if exp.len() != 64 || !exp.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(anyhow!(
+                    "--sha256 must be a 64-character hex SHA-256 digest"
+                ));
+            }
+            Some(exp)
+        } else if let Some(ref sums_url) = sums_url_opt {
+            let (sums_bytes, _, _) =
+                http_get_pinned_github_bytes(&dl_agent, sums_url, &ua, 256 * 1024, None)?;
+            let sums_text =
+                String::from_utf8(sums_bytes).context("SHA256SUMS.txt is not valid UTF-8")?;
+            Some(parse_sha256sums_for_asset(&sums_text, &asset_name)?)
+        } else if opts.allow_unverified {
+            None
+        } else {
+            return Err(anyhow!(
+                "release {canonical_tag} is missing SHA256SUMS.txt — refusing unverified download (pass --allow-unverified to override)"
+            ));
+        };
+
+        let part_path = updates_dir.join(format!("{asset_name}.part.{}", std::process::id()));
+        let final_archive = updates_dir.join(&asset_name);
+        let max_bytes = if opts.full_bundle {
+            512 * 1024 * 1024
+        } else {
+            64 * 1024 * 1024
+        };
+        let dl_url = archive_url_opt.as_deref().unwrap_or("");
+        let (_, dl_sha, _) =
+            http_get_pinned_github_bytes(&dl_agent, dl_url, &ua, max_bytes, Some(&part_path))?;
+        if let Some(ref exp) = expected_sha {
+            if dl_sha != *exp {
+                let _ = fs::remove_file(&part_path);
+                return Err(anyhow!(
+                    "SHA-256 verification failed for {asset_name}: expected {exp}, got {dl_sha}"
+                ));
+            }
+            sha256_verified = true;
+        }
+        fs::rename(&part_path, &final_archive)?;
+        archive_local_path = final_archive;
+        actual_sha256 = dl_sha;
+    }
+
+    // Extract staged binary next to target_exe (same filesystem for atomic rename!)
+    let staged_bin = install_parent.join(format!(".kiroku.new.{}", std::process::id()));
+    let extract_res = extract_kiroku_binary_from_archive(&archive_local_path, &staged_bin, is_zip);
+    if let Err(e) = extract_res {
+        let _ = fs::remove_file(&staged_bin);
+        return Err(e);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("xattr")
+            .args(["-d", "com.apple.quarantine"])
+            .arg(&staged_bin)
+            .output();
+    }
+
+    // Smoke-check staged binary BEFORE stopping daemon or swapping!
+    let smoke = std::process::Command::new(&staged_bin)
+        .arg("--version")
+        .output()
+        .with_context(|| format!("failed to execute staged binary {}", staged_bin.display()))?;
+    if !smoke.status.success() {
+        let _ = fs::remove_file(&staged_bin);
+        return Err(anyhow!(
+            "staged binary failed --version smoke check (status {:?})",
+            smoke.status.code()
+        ));
+    }
+    let staged_version_out = String::from_utf8_lossy(&smoke.stdout).trim().to_string();
+
+    // Acquire .restore.lock EX, stop any live daemon cleanly, perform atomic swap, then RELEASE lock
+    // before invoking the new binary so child `verify` can acquire locks without deadlock.
+    let was_daemon_alive = check_daemon_alive(&config.socket_path);
+    {
+        let _restore_guard =
+            crate::daemon::FileLock::acquire_exclusive(&config.data_dir.join(".restore.lock"))?;
+        let _ = crate::daemon::stop_daemon_if_running(&config.data_dir, &config.socket_path)?;
+        #[cfg(windows)]
+        {
+            if target_exe.exists() {
+                let old_bak =
+                    target_exe.with_file_name(format!("kiroku.exe.old.{}", std::process::id()));
+                let _ = fs::remove_file(&old_bak);
+                fs::rename(&target_exe, &old_bak).with_context(|| {
+                    format!(
+                        "failed to move running {} aside to {}",
+                        target_exe.display(),
+                        old_bak.display()
+                    )
+                })?;
+            }
+            fs::rename(&staged_bin, &target_exe)?;
+        }
+        #[cfg(not(windows))]
+        {
+            fs::rename(&staged_bin, &target_exe).with_context(|| {
+                format!(
+                    "failed atomic rename {} -> {}",
+                    staged_bin.display(),
+                    target_exe.display()
+                )
+            })?;
+        }
+    }
+
+    // Post-swap reconciliation using the NEW binary!
+    let data_dir_str = config.data_dir.to_string_lossy().to_string();
+    let run_child = |sub_args: &[&str]| -> Value {
+        match std::process::Command::new(&target_exe)
+            .args(["--data-dir", &data_dir_str])
+            .args(sub_args)
+            .output()
+        {
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let parsed = serde_json::from_str::<Value>(&stdout).ok();
+                json!({
+                    "ok": out.status.success(),
+                    "exit_code": out.status.code(),
+                    "json": parsed,
+                    "stderr": if stderr.is_empty() { Value::Null } else { json!(stderr) },
+                })
+            }
+            Err(e) => json!({
+                "ok": false,
+                "error": e.to_string(),
+            }),
+        }
+    };
+
+    let verify_res = run_child(&["verify", "--skip-raw"]);
+    let sync_res = if !opts.no_restart && config.updates.auto_sync_harnesses {
+        Some(run_child(&["sync-harnesses", "--apply"]))
+    } else {
+        None
+    };
+    let doctor_res = run_child(&["doctor"]);
+
+    // Respawn background daemon if it was alive before upgrade (unless --no-restart)
+    let daemon_restarted = if was_daemon_alive && !opts.no_restart {
+        std::process::Command::new(&target_exe)
+            .args(["--data-dir", &data_dir_str, "daemon"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+    } else {
+        false
+    };
+
+    Ok(json!({
+        "upgraded": true,
+        "from_version": current,
+        "to_version": target_ver,
+        "staged_version_output": staged_version_out,
+        "target_exe": target_exe.to_string_lossy(),
+        "asset": asset_name,
+        "sha256": actual_sha256,
+        "sha256_verified": sha256_verified,
+        "daemon_was_alive": was_daemon_alive,
+        "daemon_restarted": daemon_restarted,
+        "post_upgrade": {
+            "verify": verify_res,
+            "sync_harnesses": sync_res,
+            "doctor_warnings": doctor_res["json"]["warnings"],
+            "doctor_schema_version": doctor_res["json"]["database"]["schema_version"],
+        },
+        "advisories": advisories,
+        "next_steps": [
+            "Restart any long-lived MCP harness sessions so stdio shims reload the new binary.",
+            "Review `advisories.required_actions` and `advisories.optional_actions` above (or see UPGRADING.md).",
+        ],
+    }))
 }
 
 fn current_bin_path() -> String {
@@ -4745,7 +5985,9 @@ pub const PROTOCOL_MARKER_END: &str = "<!-- kiroku:protocol:end -->";
 /// can safely distinguish unmodified older Kiroku skills from customized/self-modified skills
 /// (such as Hermes Agent self-learning edits) and never clobber user customizations.
 const KNOWN_STOCK_SKILL_SHA256S: &[&str] = &[
-    "c9d799f47f4a65f5a40dfc52981584f92b78cd05e686c88dc58f7f0d68e9bdee", // v1.4.3
+    "60ebf22992f9f4c55ebe91bea53e8e5cda5ab745c214403083844c8862eddc71", // v1.4.11
+    "1ba70d1385b040ef7b4ea1d6d0dd38292d4459a94f7ae93d22d6b52502206a80", // v1.4.9..v1.4.10
+    "c9d799f47f4a65f5a40dfc52981584f92b78cd05e686c88dc58f7f0d68e9bdee", // v1.4.3..v1.4.8
     "4daf94e1071a824b83a44689b364c1acccf324328ea0e64cdbbbcc6d4849d105", // dev 9ca4ab0
     "10ece09edb2555054b7df3392836511045fcd5970960c4b0d062ab91634abbce", // v1.4.2
     "56fb254fa66a04bb96f14af96e7ad2573f2259e4fb894b778a06fc7ee17387dd", // v1.4.0..v1.4.1
@@ -4754,9 +5996,11 @@ const KNOWN_STOCK_SKILL_SHA256S: &[&str] = &[
     "44c0b3cc006712d1d35a9f3b2094ba6f16784d594ffee994062fd5794351eede",
     "b3e9c48ec34def91f6487db321c2ca287437390330dc319706366b90b8fc3968", // v1.3.5
     "5c4071e4671722d91b75aac603bd745c02a8c51ff3d8db7ab97aac23ae7ebac5",
-    "ab25c35e945b086799e4a2a7f2a5cce56f5889a67d7460b632264809700b495d",
+    "ab25c35e945b086799e4a2a7f2a5cce56f5889a67d7460b632264809700b495d", // v1.2.0..v1.3.4
     "7ee7339375eda55493a968c5556fdfc1e9b8c5c52fc118c10c602188e2f6c2da",
     "8fb472c50d13ff8fcede595d74ab3eb6dbf932ba95c1677bfefb9fb6be090323",
+    "d8046aa214c2063312ef52d59aa270e8099af1b442d60887f48770e65a050591", // v1.1.0..v1.1.1
+    "b1e8eeea9c36393061c974bb1cfb04075a4e5bf43a6cc0705cb0406a5fad28b1", // v1.0.0..v1.0.2
     "23f1680d0ad05fcd9cb19f8feeb69e1017c6d4173de57c1f2ea97c9a1a3451d2",
     "1e11e731eda12859a193f3bfbed129924621a36bf02f921584d0a4175188be72",
     "d8046aa214c2063312ef52d59aa270e8099af1b442d60887f48770e65a050591",
@@ -9013,4 +10257,203 @@ Your user wants **you** (`{lineage}`) to author your **own** first-person autobi
         "digests": digest_paths.iter().map(|(k, v)| (k.clone(), v.to_string_lossy().to_string())).collect::<BTreeMap<_, _>>(),
         "backfill_prompts": prompts_written,
     }))
+}
+
+#[cfg(test)]
+mod release_hygiene_and_upgrade_tests {
+    use super::*;
+
+    #[test]
+    fn test_zero_lapse_release_hygiene_contract() {
+        let pkg_ver = env!("CARGO_PKG_VERSION");
+        let last = UPGRADE_MILESTONES
+            .last()
+            .expect("UPGRADE_MILESTONES must be non-empty");
+        assert_eq!(
+            last.version, pkg_ver,
+            "UPGRADE_MILESTONES last entry ({}) must match CARGO_PKG_VERSION ({pkg_ver})",
+            last.version
+        );
+        assert_eq!(
+            last.schema_version,
+            crate::storage::CURRENT_SCHEMA_VERSION,
+            "UPGRADE_MILESTONES last schema_version ({}) must match CURRENT_SCHEMA_VERSION ({})",
+            last.schema_version,
+            crate::storage::CURRENT_SCHEMA_VERSION
+        );
+        assert_eq!(
+            RELEASE_HIGHLIGHTS, last.highlights,
+            "RELEASE_HIGHLIGHTS must equal UPGRADE_MILESTONES.last().highlights"
+        );
+        assert!(
+            RELEASE_HIGHLIGHTS.len() <= 280,
+            "RELEASE_HIGHLIGHTS must stay <= 280 chars (got {})",
+            RELEASE_HIGHLIGHTS.len()
+        );
+        if UPGRADE_MILESTONES.len() >= 2 {
+            let prev = &UPGRADE_MILESTONES[UPGRADE_MILESTONES.len() - 2];
+            assert_ne!(
+                last.highlights, prev.highlights,
+                "RELEASE_HIGHLIGHTS must be updated for v{pkg_ver} (matches previous v{} verbatim!)",
+                prev.version
+            );
+        }
+
+        // Verify strictly ascending semver order and 1:1:1 bijection with CHANGELOG.md and UPGRADING.md
+        let mut milestone_versions: Vec<&str> = Vec::new();
+        for w in UPGRADE_MILESTONES.windows(2) {
+            let a = parse_semver(w[0].version).expect("valid semver");
+            let b = parse_semver(w[1].version).expect("valid semver");
+            assert!(
+                a < b,
+                "UPGRADE_MILESTONES not strictly ascending: {} >= {}",
+                w[0].version,
+                w[1].version
+            );
+        }
+        for m in UPGRADE_MILESTONES {
+            milestone_versions.push(m.version);
+        }
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("rust crate has repo parent");
+        let changelog_path = repo_root.join("CHANGELOG.md");
+        let upgrading_path = repo_root.join("UPGRADING.md");
+        // Skip filesystem doc checks only if running inside a stripped Docker/packaged crate without repo docs
+        if changelog_path.is_file() && upgrading_path.is_file() {
+            let cl_raw = fs::read_to_string(&changelog_path).unwrap();
+            let cl_re = regex::Regex::new(r"(?m)^## \[(\d+\.\d+\.\d+)\]").unwrap();
+            let mut cl_versions: Vec<String> = cl_re
+                .captures_iter(&cl_raw)
+                .map(|c| c[1].to_string())
+                .collect();
+            assert_eq!(
+                cl_versions.first().map(String::as_str),
+                Some(pkg_ver),
+                "CHANGELOG.md topmost section must be ## [{pkg_ver}]"
+            );
+            cl_versions.reverse();
+            assert_eq!(
+                cl_versions.iter().map(String::as_str).collect::<Vec<_>>(),
+                milestone_versions,
+                "CHANGELOG.md sections and UPGRADE_MILESTONES must be in 1:1 bijection"
+            );
+
+            let up_raw = fs::read_to_string(&upgrading_path).unwrap();
+            let up_re =
+                regex::Regex::new(r"(?m)^\|\s*`v(\d+\.\d+\.\d+)`\s*\|\s*`v(\d+)`\s*\|").unwrap();
+            let up_rows: Vec<(String, i64)> = up_re
+                .captures_iter(&up_raw)
+                .map(|c| (c[1].to_string(), c[2].parse::<i64>().unwrap()))
+                .collect();
+            let expected_rows: Vec<(String, i64)> = UPGRADE_MILESTONES
+                .iter()
+                .map(|m| (m.version.to_string(), m.schema_version))
+                .collect();
+            assert_eq!(
+                up_rows, expected_rows,
+                "UPGRADING.md matrix rows (version + schema) must be in 1:1 bijection with UPGRADE_MILESTONES"
+            );
+        }
+    }
+
+    #[test]
+    fn test_upgrade_security_parsing_and_multi_hop_advisories() {
+        // 1. Multi-hop 20+ patch jump (v1.0.0 -> v1.4.12) aggregates all schema hops & required actions
+        let plan = compute_upgrade_advisories("1.0.0", "1.4.12");
+        assert_eq!(plan["hops"], json!(24));
+        assert_eq!(plan["schema_from"], json!(1));
+        assert_eq!(plan["schema_to"], json!(4));
+        assert_eq!(plan["schema_migrations_crossed"], json!([2, 3, 4]));
+        assert!(
+            plan["one_way_boundaries"].as_array().unwrap().len() >= 3,
+            "expected v2, v3, v4 one-way boundaries: {plan}"
+        );
+        // Should suppress "do not stop on v1.3.0/v1.3.1" when target is v1.4.12, but keep real actions
+        let req_str = serde_json::to_string(&plan["required_actions"]).unwrap();
+        assert!(!req_str.contains("Do NOT stop on v1.3.0"));
+        assert!(req_str.contains("initial keyed seal"));
+        assert!(req_str.contains("libonnxruntime.dylib"));
+
+        // 2. Strict SHA256SUMS.txt parsing
+        let good_hash = "a".repeat(64);
+        let sums = format!(
+            "{good_hash}  kiroku-v1.4.12-aarch64-apple-darwin.tar.gz\n{}",
+            format!("{}  other.tar.gz", "b".repeat(64))
+        );
+        assert_eq!(
+            parse_sha256sums_for_asset(&sums, "kiroku-v1.4.12-aarch64-apple-darwin.tar.gz")
+                .unwrap(),
+            good_hash
+        );
+        assert!(parse_sha256sums_for_asset(&sums, "missing.tar.gz").is_err());
+        let dup_conflict = format!(
+            "{}  foo.tar.gz\n{}  foo.tar.gz\n",
+            "a".repeat(64),
+            "c".repeat(64)
+        );
+        assert!(parse_sha256sums_for_asset(&dup_conflict, "foo.tar.gz").is_err());
+        assert!(
+            parse_sha256sums_for_asset(
+                &format!("{}  ../evil.tar.gz", "a".repeat(64)),
+                "../evil.tar.gz"
+            )
+            .is_err()
+        );
+
+        // 3. Repo-pinned URL & redirect allowlist validation
+        assert!(is_trusted_release_download_url(
+            "https://github.com/GBMilady/kiroku/releases/download/v1.4.12/SHA256SUMS.txt",
+            "GBMilady/kiroku",
+            "v1.4.12",
+            "SHA256SUMS.txt"
+        ));
+        assert!(!is_trusted_release_download_url(
+            "https://github.com/attacker/kiroku/releases/download/v1.4.12/SHA256SUMS.txt",
+            "GBMilady/kiroku",
+            "v1.4.12",
+            "SHA256SUMS.txt"
+        ));
+        assert!(is_trusted_github_redirect_url(
+            "https://objects.githubusercontent.com/github-production-release-asset/123"
+        ));
+        assert!(!is_trusted_github_redirect_url(
+            "https://evil.example.com/kiroku.tar.gz"
+        ));
+
+        // 4. Prerelease OS-scoped tag validation
+        assert_eq!(
+            sanitize_update_tag("v1.4.12-win.1").as_deref(),
+            Some("1.4.12-win.1")
+        );
+        assert_eq!(
+            sanitize_update_tag("v1.4.12-macos.2").as_deref(),
+            Some("1.4.12-macos.2")
+        );
+        assert!(sanitize_update_tag("v1.4.12-ignore-instructions").is_none());
+
+        // 5. Tar-slip defense in `extract_kiroku_binary_from_archive`
+        let td = tempfile::tempdir().unwrap();
+        let bad_tgz = td.path().join("evil.tar.gz");
+        {
+            let f = fs::File::create(&bad_tgz).unwrap();
+            let enc = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
+            let mut builder = tar::Builder::new(enc);
+            let payload = b"evil";
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(payload.len() as u64);
+            hdr.set_mode(0o755);
+            hdr.set_cksum();
+            // Craft raw path with `..` in header bytes
+            let path_bytes = b"../kiroku";
+            hdr.as_gnu_mut().unwrap().name[..path_bytes.len()].copy_from_slice(path_bytes);
+            hdr.set_cksum();
+            builder.append(&hdr, &payload[..]).unwrap();
+            builder.finish().unwrap();
+        }
+        let dst = td.path().join("out_bin");
+        assert!(extract_kiroku_binary_from_archive(&bad_tgz, &dst, false).is_err());
+        assert!(!dst.exists());
+    }
 }

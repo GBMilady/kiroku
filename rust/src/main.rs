@@ -177,10 +177,45 @@ enum Commands {
     },
 
     /// Check GitHub Releases for a newer Kiroku version (cached 24h by default; pass --force to bypass cache)
+    #[command(visible_alias = "check-update")]
     UpdateCheck {
         /// Bypass the local cache TTL and query GitHub Releases immediately
         #[arg(long)]
         force: bool,
+    },
+
+    /// Upgrade the local Kiroku binary atomically from GitHub Releases (SHA-256 verified), migrate DB & sync harnesses
+    Upgrade {
+        /// Dry-run only: resolve target release, schema hops & cumulative advisories without modifying disk
+        #[arg(long)]
+        check: bool,
+        /// Target a specific release tag (e.g. v1.4.12); defaults to the latest stable GitHub Release
+        #[arg(long)]
+        version: Option<String>,
+        /// Download the offline -full bundle instead of the default Light archive
+        #[arg(long)]
+        full: bool,
+        /// Offline/airgapped upgrade from a local release .tar.gz or .zip archive
+        #[arg(long)]
+        from_file: Option<PathBuf>,
+        /// Explicit expected 64-hex SHA-256 digest (required for --from-file unless --allow-unverified)
+        #[arg(long)]
+        sha256: Option<String>,
+        /// Override target install directory (defaults to the active kiroku executable's directory)
+        #[arg(long)]
+        install_dir: Option<PathBuf>,
+        /// Allow installing an older version (still hard-refuses unsafe SQLite schema downgrades)
+        #[arg(long)]
+        allow_downgrade: bool,
+        /// Opt-out escape hatch if a custom fork omits SHA256SUMS.txt (default: strict fail-closed)
+        #[arg(long)]
+        allow_unverified: bool,
+        /// Skip post-swap daemon restart and automatic harness sync
+        #[arg(long)]
+        no_restart: bool,
+        /// Non-interactive confirmation flag for scripts and agents
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
 
     /// Generate (or --apply) MCP configuration blocks and zero-friction auto-allow rules for supported harnesses
@@ -660,6 +695,32 @@ fn run_cli() -> Result<()> {
         }
         Commands::UpdateCheck { force } => {
             let res = check_for_updates(&cfg, force);
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::Upgrade {
+            check,
+            version,
+            full,
+            from_file,
+            sha256,
+            install_dir,
+            allow_downgrade,
+            allow_unverified,
+            no_restart,
+            yes: _,
+        } => {
+            let opts = kiroku::setup::UpgradeOptions {
+                check_only: check,
+                target_version: version,
+                full_bundle: full,
+                from_file,
+                explicit_sha256: sha256,
+                install_dir,
+                allow_downgrade,
+                allow_unverified,
+                no_restart,
+            };
+            let res = kiroku::setup::run_upgrade(&cfg, &opts)?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
         Commands::InstallMcp {

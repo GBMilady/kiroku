@@ -5,6 +5,33 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ---
 
+## [1.4.12] — 2026-12-24
+
+### Added
+- **First-class `kiroku upgrade` CLI, tag-audited `UPGRADING.md` & zero-lapse release gate ([#43](https://github.com/GBMilady/kiroku/issues/43), `setup.rs`, `main.rs`, `brief.rs`, `e2e_release_gate.py`, workflows):**
+  - Added `kiroku upgrade [--check] [--version <tag>] [--full] [--from-file <archive> --sha256 <hex>] [--install-dir <dir>] [--allow-downgrade] [--allow-unverified] [--no-restart]` with repo-pinned GitHub release download URLs, explicit 1-hop CDN redirect allowlisting (`objects.githubusercontent.com` / `release-assets.githubusercontent.com`), fail-closed `SHA256SUMS.txt` verification prior to extraction, zip-slip/tar-slip/symlink/size-cap archive guards, pre-swap `--version` smoke checks, `.restore.lock` EX + daemon stop + atomic OS-safe binary swap, post-swap child reconciliation (`verify --skip-raw`, `sync-harnesses --apply`, `doctor`), and cumulative multi-hop advisories (`UPGRADE_MILESTONES`) spanning `v1.0.0` through current.
+  - Added canonical multi-hop [`UPGRADING.md`](UPGRADING.md) covering all 25 releases (`v1.0.0`–`v1.4.12`), 20+ patch leap checklists, platform swap rules, and rollback steps; updated `[UPDATE AVAILABLE]` boot notices to point directly to `kiroku upgrade` and `UPGRADING.md`.
+  - Added mechanical zero-lapse release enforcement (`test_zero_lapse_release_hygiene_contract` + `scripts/e2e_release_gate.py --hygiene-only` wired unconditionally into `ci.yml` and `release.yml`, with `UPGRADING.md` bundled and synced by `release.yml` + `sync-release-docs.yml`).
+- **Tier 1 Core Memory guardrails ([#42](https://github.com/GBMilady/kiroku/issues/42), `config.rs`, `storage.rs`, `mcp.rs`, `setup.rs`):**
+  - Added optional `[core]` settings in `config.toml` (hot-read dynamically without daemon restart): `shared_writers = []` (empty = any lineage; non-empty steward allowlist restricts `scope="group"|"user"` `kiroku_core_update` while keeping `self_core`, `episodes`, `chapters`, and `facts` open to all lineages) and `confirm_major_rewrites = true`.
+  - Added soft pause-and-confirm major-rewrite detection on `kiroku_core_update`: when an edit shrinks an existing section (`>= 160` chars) by `>50%` or retains `<35%` of existing terms without `confirm_rewrite=true`, Kiroku mutates nothing and returns `updated: false, confirmation_required: true`, echoing `current_content`, `current_version`, and `usual_maintainers` (from `core_memory_history`) so agents can merge cleanly or intentionally confirm.
+  - Added optional `expected_version` optimistic concurrency guard on `kiroku_core_update` and surfaced `[core]` settings in `kiroku doctor`.
+- **Future-timestamp rejection & backfill bulletproofing ([#41](https://github.com/GBMilady/kiroku/issues/41), `storage.rs`, `mcp.rs`, `setup.rs`, `SKILL.md`):**
+  - Added timezone-safe `resolve_non_future_timestamp` (`+5m` NTP skew tolerance): rejects future `occurred_at` on `kiroku_record`, future `valid_from` on `kiroku_fact_set`, future `valid_to` on `retire=true`, and future `end_date` on `kiroku_consolidate`; clamps same-day date-only `YYYY-MM-DD` values (`<= max(today_local, today_utc)`) cleanly to `now_utc` instead of future noon UTC; keeps `kiroku_amend` timestamp-immutable.
+  - Added explicit MCP JSON-schema descriptions and updated sleep/backfill prompts (`render_reflection_prompt`, `backfill-prepare`, `build_agy_sleep_agent_md`, `SKILL.md`) covering both live omission and historical backfill timestamps.
+  - Added `database.future_dated_episodes` + `future_dated_episode_ids` hygiene warnings in `kiroku doctor`.
+
+### Fixed
+- **Multi-hop upgrade & Desktop CLI parity (`setup.rs`, `storage.rs`, `main.rs`):**
+  - Added `#[command(visible_alias = "check-update")]` on `Commands::UpdateCheck` for Kiroku Desktop CLI parity and widened `sanitize_update_tag` for OS-scoped hotfix tags (`-win.1`, `-macos.1`, `-linux.1`).
+  - Backfilled missing historical stock `SKILL.md` SHA-256 digests (`v1.0.0`–`v1.0.2`, `v1.4.9`–`v1.4.11`) into `KNOWN_STOCK_SKILL_SHA256S` so `sync-harnesses` never misclassifies unmodified older skills as customized.
+  - Added pending-migration warning in `kiroku doctor` (`0 < schema_version < CURRENT_SCHEMA_VERSION`), empty/desynced contentless `raw_index_fts` self-heal check (`raw_index_fts_docsize` vs `raw_index`), and unconditional idempotent `idx_episodes_author_created` creation.
+
+### Upgrade Notes (`v1.4.11` → `v1.4.12`)
+- Drop-in binary upgrade within **Schema v4** — zero DB migration required. Run `kiroku upgrade` (or swap binary + `kiroku verify` + `kiroku sync-harnesses --apply` + `kiroku doctor`).
+
+---
+
 ## [1.4.11] — 2026-12-24
 
 ### Added

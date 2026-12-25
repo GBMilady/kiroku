@@ -1650,6 +1650,10 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             "CREATE TABLE IF NOT EXISTS kv_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)",
             [],
         )?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_episodes_author_created ON episodes(author_agent, created_at)",
+            [],
+        )?;
 
         if from_ver < 4 {
             // v4: Compact storage & contentless-delete `raw_index_fts` (Issues #34/#35/#36).
@@ -1844,9 +1848,19 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             .optional()?;
         let already_contentless = fts_sql
             .as_deref()
-            .is_some_and(|s| s.contains("contentless_delete=1"));
+            .is_some_and(|s| s.to_ascii_lowercase().contains("contentless_delete=1"));
         if already_contentless {
-            return Ok(());
+            let raw_cnt: i64 = conn
+                .query_row("SELECT COUNT(*) FROM raw_index", [], |r| r.get(0))
+                .unwrap_or(0);
+            let fts_cnt: i64 = conn
+                .query_row("SELECT COUNT(*) FROM raw_index_fts_docsize", [], |r| {
+                    r.get(0)
+                })
+                .unwrap_or(-1);
+            if raw_cnt == 0 || fts_cnt == raw_cnt {
+                return Ok(());
+            }
         }
         let tx = conn.unchecked_transaction()?;
         tx.execute_batch(

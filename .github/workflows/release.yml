@@ -170,6 +170,15 @@ jobs:
               out.write(f"matrix={json.dumps({'include': selected}, separators=(',', ':'))}\n")
           PY
 
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && steps.plan.outputs.tag || github.ref }}
+
+      - name: Verify zero-lapse release hygiene (non-skippable)
+        env:
+          RELEASE_TAG: ${{ steps.plan.outputs.tag }}
+        run: python3 scripts/e2e_release_gate.py --hygiene-only --tag "$RELEASE_TAG"
+
   test:
     name: Verify tests (${{ needs.plan.outputs.test_os }})
     needs: plan
@@ -293,7 +302,7 @@ jobs:
           mkdir -p "dist/${STAGE}/skills/kiroku"
           cp "rust/target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${STAGE}/${{ matrix.bin }}"
           chmod +x "dist/${STAGE}/${{ matrix.bin }}"
-          cp README.md BOOTSTRAP.md LICENSE-MIT LICENSE-APACHE "dist/${STAGE}/"
+          cp README.md BOOTSTRAP.md UPGRADING.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "dist/${STAGE}/"
           cp skills/kiroku/SKILL.md "dist/${STAGE}/skills/kiroku/"
           tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
 
@@ -334,7 +343,7 @@ jobs:
           # 1. Light archive (~5 MB — fast upgrades & custom embedder setups)
           New-Item -ItemType Directory -Force -Path "dist/$stage/skills/kiroku" | Out-Null
           Copy-Item "rust/target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/$stage/${{ matrix.bin }}"
-          Copy-Item README.md, BOOTSTRAP.md, LICENSE-MIT, LICENSE-APACHE "dist/$stage/"
+          Copy-Item README.md, BOOTSTRAP.md, UPGRADING.md, CHANGELOG.md, LICENSE-MIT, LICENSE-APACHE "dist/$stage/"
           Copy-Item skills/kiroku/SKILL.md "dist/$stage/skills/kiroku/"
           Compress-Archive -Path "dist/$stage" -DestinationPath "dist/$stage.zip"
 
@@ -414,6 +423,10 @@ jobs:
             cp BOOTSTRAP.md dist/BOOTSTRAP.md
             DOC_ASSETS+=(dist/BOOTSTRAP.md)
           fi
+          if [ -f UPGRADING.md ]; then
+            cp UPGRADING.md dist/UPGRADING.md
+            DOC_ASSETS+=(dist/UPGRADING.md)
+          fi
           if [ -f skills/kiroku/SKILL.md ]; then
             cp skills/kiroku/SKILL.md dist/SKILL.md
             DOC_ASSETS+=(dist/SKILL.md)
@@ -465,24 +478,30 @@ jobs:
           ver = tag.lstrip("v").split("-", 1)[0]
 
           sections = []
-          if os.path.exists("CHANGELOG.md"):
-              txt = open("CHANGELOG.md", encoding="utf-8").read()
-              pat = re.compile(
-                  rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
-                  re.MULTILINE | re.DOTALL,
-              )
-              m = pat.search(txt)
-              if m:
-                  body = m.group(1).strip()
-                  body = re.sub(r"\n---\s*$", "", body).strip()
-                  if body:
-                      sections.append(body)
+          if not os.path.exists("CHANGELOG.md"):
+              raise SystemExit("CHANGELOG.md is missing")
+          txt = open("CHANGELOG.md", encoding="utf-8").read()
+          pat = re.compile(
+              rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              re.MULTILINE | re.DOTALL,
+          )
+          m = pat.search(txt)
+          if not m:
+              raise SystemExit(f"CHANGELOG.md is missing required section ## [{ver}]")
+          body = m.group(1).strip()
+          body = re.sub(r"\n---\s*$", "", body).strip()
+          if not body:
+              raise SystemExit(f"CHANGELOG.md section ## [{ver}] is empty")
+          sections.append(body)
 
           docs_block = (
               f"### Version-Pinned Docs & Bootstrap (`{tag}`)\n"
               f"- **Agent Bootstrap Guide (`BOOTSTRAP.md`):** "
               f"[Browse at `{tag}`](https://github.com/{repo}/blob/{tag}/BOOTSTRAP.md) · "
               f"[Direct Download](https://github.com/{repo}/releases/download/{tag}/BOOTSTRAP.md)\n"
+              f"- **Upgrade & Migration Guide (`UPGRADING.md`):** "
+              f"[Browse at `{tag}`](https://github.com/{repo}/blob/{tag}/UPGRADING.md) · "
+              f"[Direct Download](https://github.com/{repo}/releases/download/{tag}/UPGRADING.md)\n"
               f"- **Agent Skill (`SKILL.md`):** "
               f"[Browse at `{tag}`](https://github.com/{repo}/blob/{tag}/skills/kiroku/SKILL.md) · "
               f"[Direct Download](https://github.com/{repo}/releases/download/{tag}/SKILL.md)\n"
@@ -492,10 +511,14 @@ jobs:
           sections.append(docs_block)
 
           with open("/tmp/release-notes.md", "w", encoding="utf-8") as out:
-              out.write("\n\n---\n\n".join(sections) + "\n")
+              out.write("\n\n---\n\n".join(sections) + "\n\n---\n")
           PY
             NOTES_TEXT="$(cat /tmp/release-notes.md)"
+            PREV_STABLE_TAG=$(git tag --list 'v*' --sort=-version:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | grep -vxF "$RELEASE_TAG" | head -n 1 || true)
             CREATE_ARGS=(release create "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" --verify-tag "${ARCHIVES[@]}" "${DOC_ASSETS[@]}" dist/SHA256SUMS.txt --notes "$NOTES_TEXT" --generate-notes)
+            if [ "$PRERELEASE" != "true" ] && [ -n "$PREV_STABLE_TAG" ]; then
+              CREATE_ARGS+=(--notes-start-tag "$PREV_STABLE_TAG")
+            fi
             if [ "$PRERELEASE" = "true" ]; then
               echo "Creating OS-scoped prerelease $RELEASE_TAG ($PLATFORM — /releases/latest untouched)"
               CREATE_ARGS+=(--prerelease)

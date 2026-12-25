@@ -20,6 +20,7 @@ Exercises:
 import argparse
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -472,12 +473,87 @@ def run_real_db_staging(bin_path, real_db_path, max_ms):
                 raise AssertionError(f"Layer 4 latency budget exceeded on {label}: {dt:.1f} ms > {limit:.0f} ms")
 
 
+def verify_release_hygiene(repo_root, expected_tag=None):
+    """Enforce zero-lapse release hygiene across Cargo.toml, setup.rs, CHANGELOG.md, UPGRADING.md, and workflows."""
+    root = Path(repo_root)
+    cargo_txt = (root / "rust" / "Cargo.toml").read_text(encoding="utf-8")
+    m_pkg = re.search(r'(?ms)^\[package\].*?^\s*version\s*=\s*"([^"]+)"', cargo_txt)
+    assert m_pkg, "Could not parse [package].version from rust/Cargo.toml"
+    pkg_ver = m_pkg.group(1)
+
+    if expected_tag:
+        tag_core = expected_tag.lstrip("vV").split("-", 1)[0]
+        assert tag_core == pkg_ver, f"Release tag {expected_tag} does not match rust/Cargo.toml version {pkg_ver}"
+
+    storage_txt = (root / "rust" / "src" / "storage.rs").read_text(encoding="utf-8")
+    m_schema = re.search(r"pub const CURRENT_SCHEMA_VERSION:\s*i64\s*=\s*(\d+);", storage_txt)
+    assert m_schema, "Could not parse CURRENT_SCHEMA_VERSION from rust/src/storage.rs"
+    cur_schema = int(m_schema.group(1))
+
+    setup_txt = (root / "rust" / "src" / "setup.rs").read_text(encoding="utf-8")
+    m_table = re.search(
+        r"pub const UPGRADE_MILESTONES:\s*&\[UpgradeMilestone\]\s*=\s*&\[(.*?)\];",
+        setup_txt,
+        re.DOTALL,
+    )
+    assert m_table, "Missing UPGRADE_MILESTONES table in rust/src/setup.rs"
+    ms_rows = re.findall(
+        r'UpgradeMilestone\s*\{\s*version:\s*"(\d+\.\d+\.\d+)",\s*schema_version:\s*(\d+),\s*highlights:\s*"([^"]+)"',
+        m_table.group(1),
+        re.DOTALL,
+    )
+    assert ms_rows, "UPGRADE_MILESTONES table is empty"
+    last_ver, last_schema_s, last_hl = ms_rows[-1]
+    assert last_ver == pkg_ver, f"UPGRADE_MILESTONES last version ({last_ver}) != Cargo.toml ({pkg_ver})"
+    assert int(last_schema_s) == cur_schema, f"UPGRADE_MILESTONES last schema (v{last_schema_s}) != CURRENT_SCHEMA_VERSION (v{cur_schema})"
+    assert len(last_hl) <= 280, f"Latest highlights exceed 280 chars ({len(last_hl)})"
+    if len(ms_rows) >= 2:
+        assert last_hl != ms_rows[-2][2], f"Latest highlights duplicate previous v{ms_rows[-2][0]} highlights"
+
+    cl_txt = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    cl_versions = re.findall(r"(?m)^## \[(\d+\.\d+\.\d+)\]", cl_txt)
+    assert cl_versions and cl_versions[0] == pkg_ver, (
+        f"CHANGELOG.md topmost heading must be ## [{pkg_ver}], got {cl_versions[:1]}"
+    )
+    ms_versions = [v for v, _, _ in ms_rows]
+    assert list(reversed(cl_versions)) == ms_versions, (
+        f"CHANGELOG.md versions ({list(reversed(cl_versions))}) != UPGRADE_MILESTONES ({ms_versions})"
+    )
+
+    up_path = root / "UPGRADING.md"
+    assert up_path.is_file(), "UPGRADING.md is missing"
+    up_txt = up_path.read_text(encoding="utf-8")
+    up_rows = [(v, int(s)) for v, s in re.findall(r"(?m)^\|\s*`v(\d+\.\d+\.\d+)`\s*\|\s*`v(\d+)`\s*\|", up_txt)]
+    expected_up_rows = [(v, int(s)) for v, s, _ in ms_rows]
+    assert up_rows == expected_up_rows, (
+        f"UPGRADING.md matrix rows ({len(up_rows)}) do not match UPGRADE_MILESTONES ({len(expected_up_rows)})"
+    )
+
+    for wf_name in ("release.yml", "sync-release-docs.yml"):
+        wf_txt = (root / ".github" / "workflows" / wf_name).read_text(encoding="utf-8")
+        for doc in ("UPGRADING.md", "BOOTSTRAP.md", "SKILL.md"):
+            assert doc in wf_txt, f"{wf_name} missing required doc reference: {doc}"
+
+    print(
+        f"[HYGIENE] OK: v{pkg_ver} (Schema v{cur_schema}) — {len(ms_rows)} milestones in 1:1:1 bijection across setup.rs, CHANGELOG.md & UPGRADING.md"
+    )
+
+
 def main():
     ap = argparse.ArgumentParser(description="Kiroku Black-Box E2E & Layer 4 Staging Release Gate")
-    ap.add_argument("--bin", required=True, help="Path to compiled kiroku binary")
+    ap.add_argument("--bin", default=None, help="Path to compiled kiroku binary")
     ap.add_argument("--real-db", default=None, help="Optional path to real chronicle.db for isolated Layer 4 staging")
     ap.add_argument("--max-ms", type=float, default=500.0, help="Hot-path latency budget in ms for Layer 4 (default: 500)")
+    ap.add_argument("--hygiene-only", action="store_true", help="Run only the fast zero-lapse release hygiene check (no binary required)")
+    ap.add_argument("--tag", default=None, help="Optional expected release tag (e.g. v1.4.12) to verify against Cargo.toml")
     args = ap.parse_args()
+
+    repo_root = Path(__file__).resolve().parent.parent
+    verify_release_hygiene(repo_root, expected_tag=args.tag)
+    if args.hygiene_only:
+        return 0
+    if not args.bin:
+        ap.error("--bin is required unless --hygiene-only is passed")
 
     run_blackbox_e2e(args.bin)
     if args.real_db:
