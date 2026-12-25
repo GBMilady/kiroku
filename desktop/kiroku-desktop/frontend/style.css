@@ -2422,21 +2422,22 @@ button:disabled { cursor: not-allowed; }
 }
 .fact-hit-body { font-size: 12.5px; color: var(--text); margin-bottom: 6px; overflow-wrap: anywhere; }
 
-/* GLOBAL CUSTOM HUD TOOLTIP (replaces slow native WebKit title popups) */
+/* GLOBAL CUSTOM HUD TOOLTIP (crisp architectural instrument chrome) */
 .kc-tooltip {
   position: fixed; left: 0; top: 0; z-index: 9999; pointer-events: none;
-  max-width: 300px; padding: 7px 10px;
-  background: var(--surface); color: var(--white);
-  border: 1px solid var(--border-bright); border-left: 2px solid var(--cyan);
-  box-shadow: 0 10px 28px var(--shade);
-  font-family: var(--sans); font-size: 11.5px; font-weight: 500; line-height: 1.42;
-  opacity: 0; transform: translateY(3px);
-  transition: opacity 90ms ease, transform 90ms ease;
+  max-width: 268px; padding: 5px 8px;
+  background: var(--surface); color: var(--text);
+  border: 1px solid var(--border-bright);
+  box-shadow: 0 8px 22px var(--shade);
+  font-family: var(--mono); font-size: 10.5px; font-weight: 500; line-height: 1.44;
+  font-variant-numeric: tabular-nums; white-space: pre-line; overflow-wrap: anywhere;
+  opacity: 0; transform: translateY(2px);
+  transition: opacity 85ms ease, transform 85ms ease;
   will-change: opacity, transform;
 }
 .kc-tooltip.show { opacity: 1; transform: translateY(0); }
-.kc-tooltip.warn { border-left-color: var(--amber); }
-.kc-tooltip.locked { border-left-color: var(--text-muted); color: var(--text); }
+.kc-tooltip.warn { border-left: 2px solid var(--amber); color: var(--white); }
+.kc-tooltip.locked { color: var(--text-dim); }
 @media (prefers-reduced-motion: reduce) {
   .kc-tooltip { transition: none; transform: none; }
 }

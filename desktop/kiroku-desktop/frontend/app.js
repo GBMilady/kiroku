@@ -382,7 +382,7 @@
   // The stored UTC string stays one hover away.
   function stampEl(iso, mode = 'full', cls = 'mono-dim') {
     const node = el('span', `${cls} stamp`.trim(), fmtStamp(iso, mode));
-    if (iso) node.title = String(iso);
+    if (iso) node.title = fmtStamp(iso, 'full') || String(iso);
     return node;
   }
 
@@ -482,10 +482,8 @@
     box.style.height = `${size}px`;
     box.style.setProperty('--av-color', col);
 
-    const tipParts = [k.toUpperCase()];
-    if (ident && ident.display_name) tipParts[0] = `${ident.display_name} (${k})`;
-    if (harness) tipParts.push(`harness:${harness}`);
-    if (ident && ident.avatar_source) tipParts.push(`pfp:${ident.avatar_source}`);
+    const tipParts = [ident && ident.display_name ? `${ident.display_name} (${k})` : k.toUpperCase()];
+    if (harness) tipParts.push(harness);
     box.title = tipParts.join(' · ');
 
     const drawGlyph = () => {
@@ -514,7 +512,6 @@
         const cornerSvg = makeHarnessSvg(harness, '');
         if (cornerSvg) {
           const corner = el('span', 'agent-avatar-corner');
-          corner.title = `Core harness: ${harness}`;
           corner.appendChild(cornerSvg);
           box.appendChild(corner);
         }
@@ -2286,23 +2283,23 @@
     animateCounter($('kpi-links'), ov.causal_links);
     animateCounter($('kpi-core'), ov.core_sections);
 
-    // Rich hover tooltips on clickable KPI tiles (zero visual clutter)
+    // Compact secondary telemetry on KPI tiles (never repeats the giant count or says "Click to view")
     const days30 = (state.ops && state.ops.activity_30d) || [];
     const last7 = days30.slice(-7).reduce((acc, d) => acc + Number(d.total || 0), 0);
     const retiredFacts = Math.max(0, Number(ov.facts_total || 0) - Number(ov.facts_active || 0));
     const pendingSess = Number((state.ops && state.ops.pending_sessions_hint) || 0);
     const kEp = $('kpi-btn-episodes');
-    if (kEp) kEp.title = `${fmtNum(ov.episodes)} episodes (+${fmtNum(last7)} in last 7d) · Click to view Episodes`;
+    if (kEp) kEp.title = `+${fmtNum(last7)} in last 7d`;
     const kCh = $('kpi-btn-chapters');
-    if (kCh) kCh.title = `${fmtNum(ov.chapters)} chapters (${ov.chapters ? (ov.episodes / ov.chapters).toFixed(1) : '0'} ep/chapter) · Click to view Chapters`;
+    if (kCh) kCh.title = ov.chapters ? `${(ov.episodes / ov.chapters).toFixed(1)} episodes / chapter` : '';
     const kFa = $('kpi-btn-facts');
-    if (kFa) kFa.title = `${fmtNum(ov.facts_active)} active of ${fmtNum(ov.facts_total)} total facts (${fmtNum(retiredFacts)} retired) · Click to view Memory & Facts`;
+    if (kFa) kFa.title = `${fmtNum(retiredFacts)} retired · ${fmtNum(ov.facts_total)} total`;
     const kRw = $('kpi-btn-raw');
-    if (kRw) kRw.title = `${fmtNum(ov.raw_turns)} indexed raw turns (${fmtNum(pendingSess)} settled sessions pending review) · Click to view Raw Transcripts`;
+    if (kRw) kRw.title = pendingSess ? `${fmtNum(pendingSess)} settled sessions awaiting review` : 'All settled sessions reviewed';
     const kLn = $('kpi-btn-links');
-    if (kLn) kLn.title = `${fmtNum(ov.causal_links)} causal links (${ov.episodes ? (ov.causal_links / ov.episodes).toFixed(2) : '0'} links/ep) · Click to open Causal Graph`;
+    if (kLn) kLn.title = ov.episodes ? `${(ov.causal_links / ov.episodes).toFixed(2)} links / episode` : '';
     const kCo = $('kpi-btn-core');
-    if (kCo) kCo.title = `${fmtNum(ov.core_sections)} core sections across ${ov.lineages.length} lineages · Click to view Memory Core`;
+    if (kCo) kCo.title = `${ov.lineages.length} lineages`;
 
     // Reflect real verification status & O(1) integrity health bar in the twin hero HUD card.
     syncHeroChainBadge();
@@ -2624,7 +2621,7 @@
     top.forEach((l) => {
       const chip = el('button', 'hatch-chip');
       chip.type = 'button';
-      chip.title = `Filter chronicle to ${l.agent_id} (${fmtNum(l.episodes)} episodes, ${l.pct}%)`;
+      chip.title = `${displayNameFor(l.agent_id)} · ${fmtNum(l.episodes)} episodes (${l.pct}%)`;
       const sw = el('span', 'hatch-sw');
       sw.style.background = colorFor(l.agent_id);
       chip.append(
@@ -3225,7 +3222,7 @@
     $('btn-copy-id').disabled = !item;
     $('btn-open-graph').classList.toggle('hidden', raw || !!(item && item.isChapter));
     $('btn-open-graph').disabled = !item || !(item.link_count > 0);
-    $('btn-open-graph').title = $('btn-open-graph').disabled ? 'This episode has no causal links' : 'Inspect causal graph (g)';
+    $('btn-open-graph').title = $('btn-open-graph').disabled ? 'No causal links' : 'Causal graph · G';
   }
 
   function openSelectedInGraph() {
@@ -4356,7 +4353,7 @@
 
       const verBtn = el('button', 'core-ver-btn' + (revState ? ' open' : ''), `v${shownVersion}${revState ? ' ▴' : ' ▾'}`);
       verBtn.type = 'button';
-      verBtn.title = revState ? 'Close revision history' : `Inspect revision history (${s.history_count || s.version} rev)`;
+      verBtn.title = `Revision history (${s.history_count || s.version})`;
       verBtn.addEventListener('click', () => toggleCoreHistory(s.scope, s.section));
       hl.appendChild(verBtn);
 
@@ -4383,7 +4380,7 @@
           // revisions[] is newest-first: ‹ steps older (idx + 1), › steps newer (idx - 1)
           const prevBtn = el('button', 'core-rev-step', '‹');
           prevBtn.type = 'button';
-          prevBtn.title = 'Older revision';
+          prevBtn.title = 'Older';
           prevBtn.disabled = idx >= total - 1;
           prevBtn.addEventListener('click', () => {
             revState.idx = Math.min(total - 1, idx + 1);
@@ -4391,7 +4388,7 @@
           });
           const nextBtn = el('button', 'core-rev-step', '›');
           nextBtn.type = 'button';
-          nextBtn.title = 'Newer revision';
+          nextBtn.title = 'Newer';
           nextBtn.disabled = idx <= 0;
           nextBtn.addEventListener('click', () => {
             revState.idx = Math.max(0, idx - 1);
@@ -4442,10 +4439,6 @@
     const reqLimit = append
       ? FACT_LIMIT
       : (live && state.facts.length > FACT_LIMIT ? Math.min(LIVE_MAX_KEEP, state.facts.length) : FACT_LIMIT);
-    if (live && !append) {
-      state.factHistoryCache.clear();
-      state.factRevIdx.clear();
-    }
     if (append) {
       if (state.factsLoadingMore) return;
       state.factsLoadingMore = true;
@@ -4465,6 +4458,29 @@
       state.factsHasMore = rows.length >= reqLimit;
       state.facts = append ? [...state.facts, ...rows] : rows;
       state.factsLoadingMore = false;
+      // Only invalidate cached history when a fact's revision count or latest id actually changed;
+      // silently refresh the currently open fact in-place without flashing "Loading..."!
+      if (live && !append) {
+        const expandedFact = state.factExpandedId
+          ? state.facts.find((x) => x.id === state.factExpandedId)
+          : null;
+        const openKey = expandedFact ? factHistoryKey(expandedFact) : null;
+        const freshByKey = new Map(state.facts.map((x) => [factHistoryKey(x), x]));
+        for (const [k, entry] of [...state.factHistoryCache.entries()]) {
+          const cur = freshByKey.get(k);
+          const cachedTop = entry && entry.rows && entry.rows[0];
+          const unchanged = cur && cachedTop
+            && cachedTop.id === cur.id
+            && entry.rows.length === Number(cur.history_count || 1);
+          if (!unchanged) {
+            if (k === openKey && expandedFact && Number(expandedFact.history_count || 1) > 1) {
+              ensureFactHistory(expandedFact, { forceRefresh: true });
+            } else {
+              state.factHistoryCache.delete(k);
+            }
+          }
+        }
+      }
       renderFacts({ animateNew: Boolean(animate) && !append, force: true });
     } catch (err) {
       state.factsLoadingMore = false;
@@ -4556,12 +4572,15 @@
     return `${f.subject}\0${f.predicate}\0${f.scope || 'group'}`;
   }
 
-  async function ensureFactHistory(f) {
+  async function ensureFactHistory(f, { forceRefresh = false } = {}) {
     const key = factHistoryKey(f);
     const cur = state.factHistoryCache.get(key);
-    if (cur && (cur.loading || cur.rows)) return;
-    state.factHistoryCache.set(key, { loading: true, rows: null, error: null });
-    renderFacts({ force: true });
+    if (!forceRefresh && cur && (cur.loading || cur.rows)) return;
+    if (cur && cur.loading) return;
+    const prevRows = cur && cur.rows ? cur.rows : null;
+    // Keep existing rows visible during background refresh (zero "Loading..." flicker!)
+    state.factHistoryCache.set(key, { loading: !prevRows, rows: prevRows, error: null });
+    if (!prevRows) renderFacts({ force: true });
     try {
       const rows = await invoke('get_fact_history', {
         subject: f.subject,
@@ -4570,7 +4589,7 @@
       });
       state.factHistoryCache.set(key, { loading: false, rows: rows || [], error: null });
     } catch (err) {
-      state.factHistoryCache.set(key, { loading: false, rows: null, error: errText(err) });
+      state.factHistoryCache.set(key, { loading: false, rows: prevRows, error: prevRows ? null : errText(err) });
     }
     renderFacts({ force: true });
   }
@@ -4669,7 +4688,6 @@
       pill.style.borderColor = colorFor(sc);
       pill.style.color = colorFor(sc);
     }
-    pill.title = `Memory scope: ${sc}`;
     return pill;
   }
 
@@ -4680,7 +4698,7 @@
     const nm = el('span', '', aid);
     nm.style.color = colorFor(aid);
     pill.appendChild(nm);
-    pill.title = `Recorded by ${displayNameFor(aid)}`;
+    pill.title = displayNameFor(aid);
     return pill;
   }
 
@@ -4734,14 +4752,14 @@
 
       btnOlder = el('button', 'core-rev-step', '‹');
       btnOlder.type = 'button';
-      btnOlder.title = 'Older revision';
+      btnOlder.title = 'Older';
       verLbl = el('span', 'fact-scrub-ver', '');
       btnNewer = el('button', 'core-rev-step', '›');
       btnNewer.type = 'button';
-      btnNewer.title = 'Newer revision';
+      btnNewer.title = 'Newer';
       btnLatest = el('button', 'fact-act-btn hidden', 'LATEST');
       btnLatest.type = 'button';
-      btnLatest.title = 'Jump back to latest revision';
+      btnLatest.title = 'Jump to latest';
       nav.append(btnOlder, verLbl, btnNewer, btnLatest);
 
       const sMeta = el('div', 'fact-scrub-meta');
@@ -4751,7 +4769,7 @@
       const hSeg = el('div', 'fact-hist-seg');
       plainBtn = el('button', '', 'PLAIN');
       plainBtn.type = 'button';
-      plainBtn.title = 'Show clean revision text';
+      plainBtn.title = 'Plain text';
       diffBtn = el('button', '', 'DIFF');
       diffBtn.type = 'button';
       hSeg.append(plainBtn, diffBtn);
@@ -4827,7 +4845,7 @@
         diffBtn.classList.toggle('active', effDiff);
         diffBtn.setAttribute('aria-pressed', String(effDiff));
         diffBtn.disabled = !diffAllowed;
-        diffBtn.setAttribute('data-tip', diffAllowed ? `Diff v${verNum} against v${verNum - 1}` : 'No earlier revision to diff against');
+        diffBtn.setAttribute('data-tip', diffAllowed ? `Diff v${verNum} vs v${verNum - 1}` : 'Earliest revision');
       }
 
       clear(valEl);
@@ -4875,7 +4893,7 @@
       if (shown.source_episode_id) {
         const srcBtn = el('button', 'fact-act-btn', 'SOURCE EPISODE →');
         srcBtn.type = 'button';
-        srcBtn.title = `Open grounding episode ${shown.source_episode_id}`;
+        srcBtn.title = shown.source_episode_id;
         srcBtn.addEventListener('click', (e) => {
           e.stopPropagation();
           openFactSourceEpisode(shown.source_episode_id, srcBtn);
@@ -5047,7 +5065,7 @@
         const hCount = Number(f.history_count || 1);
         if (hCount > 1) {
           const vp = el('span', 'fact-ver-pill', `v${hCount}`);
-          vp.title = `${hCount} bi-temporal revisions — click row to inspect history`;
+          vp.title = `${hCount} revisions`;
           right.appendChild(vp);
         }
         const sc = String(f.scope || 'group').toLowerCase();
@@ -5059,12 +5077,12 @@
           const st = el('span', 'fact-scope-mini', 'PRIV');
           st.style.borderColor = colorFor(sc);
           st.style.color = colorFor(sc);
-          st.title = `Private scope: ${sc}`;
+          st.title = `Private · ${sc}`;
           right.appendChild(st);
         }
         right.appendChild(makeAgentAvatar(f.author_agent, { size: 16, cornerBadge: false }));
         const dt = el('span', 'fact-row-date', fmtFactShortDate(f.valid_from));
-        dt.title = f.valid_from || '';
+        if (f.valid_from) dt.title = fmtStamp(f.valid_from, 'full') || f.valid_from;
         right.appendChild(dt);
 
         row.append(predEl, valEl, right);
@@ -5373,7 +5391,7 @@
     const hashBtn = row.querySelector('.seal-hash-btn');
     if (hashBtn) {
       hashBtn.dataset.fullHash = h.head_hash;
-      hashBtn.title = `${h.head_hash}\nClick to copy full ${formatAlgoName(h.algo)} hash`;
+      hashBtn.title = h.head_hash;
       if (!hashBtn.classList.contains('copied')) {
         const sh = shortHash(h.head_hash);
         if (hashBtn.textContent !== sh) hashBtn.textContent = sh;
@@ -5620,7 +5638,7 @@
     const dbBtn = $('btn-ops-db-path');
     if (dbBtn) {
       dbBtn.disabled = !rawDb;
-      dbBtn.title = rawDb ? `${rawDb}\nClick to copy full database path` : '';
+      dbBtn.title = rawDb || '';
     }
 
     renderHarnessWizard({ force });
@@ -7648,50 +7666,50 @@
     const policy = legacyAuto ? 'autonomous' : (sa.tool_policy || 'kiroku_only');
 
     const dreamIdle = policy === 'kiroku_only'
-      ? { on: false, locked: true, title: 'Disabled in REFLECTION ONLY (Pass 2 requires SCOPED / CUSTOM or FULLY AUTONOMOUS)' }
-      : { on: Boolean(sa.dream_on_idle), locked: false, title: 'Run Pass 2 dream-time even when no new sessions need consolidation' };
+      ? { on: false, locked: true, title: 'Requires SCOPED / CUSTOM or FULLY AUTONOMOUS' }
+      : { on: Boolean(sa.dream_on_idle), locked: false, title: 'Run Pass 2 dream-time even when idle' };
 
     let allowWeb;
     if (policy === 'autonomous') {
-      allowWeb = { on: true, locked: true, title: 'Forced ON by FULLY AUTONOMOUS policy' };
+      allowWeb = { on: true, locked: true, title: 'Forced ON by FULLY AUTONOMOUS' };
     } else if (policy === 'read_only') {
       allowWeb = webWired
-        ? { on: Boolean(sa.allow_web), locked: false, title: 'Allow read-only web lookup during Pass 2' }
-        : { on: false, locked: true, title: 'Read-only web scoping is only wired for Claude and Hermes' };
+        ? { on: Boolean(sa.allow_web), locked: false, title: 'Read-only web lookup during Pass 2' }
+        : { on: false, locked: true, title: 'Web scoping supported on Claude & Hermes only' };
     } else {
       allowWeb = { on: false, locked: true, title: 'Disabled in REFLECTION ONLY' };
     }
 
     let unscoped;
     if (policy === 'autonomous') {
-      unscoped = { on: true, locked: true, needsWaiver: false, title: 'Forced ON by FULLY AUTONOMOUS policy' };
+      unscoped = { on: true, locked: true, needsWaiver: false, title: 'Forced ON by FULLY AUTONOMOUS' };
     } else if (policy === 'read_only') {
       unscoped = mechReadOnly
-        ? { on: false, locked: true, needsWaiver: false, title: `Harness "${h || 'unknown'}" mechanically enforces read-only scoping` }
+        ? { on: false, locked: true, needsWaiver: false, title: `${h || 'Harness'} enforces read-only natively` }
         : {
           on: Boolean(sa.allow_unrestricted_tools),
           locked: false,
           needsWaiver: !sa.allow_unrestricted_tools,
-          title: 'Harness cannot mechanically enforce read-only scoping — enable to waive or switch to Claude/Hermes/Codex',
+          title: `${h || 'Harness'} lacks native read-only scoping — enable waiver or use Claude/Hermes/Codex`,
         };
     } else {
       unscoped = mechScoped
-        ? { on: false, locked: true, needsWaiver: false, title: `Harness "${h || 'unknown'}" mechanically enforces REFLECTION ONLY` }
+        ? { on: false, locked: true, needsWaiver: false, title: `${h || 'Harness'} enforces reflection-only natively` }
         : {
           on: Boolean(sa.allow_unrestricted_tools),
           locked: false,
           needsWaiver: !sa.allow_unrestricted_tools,
-          title: 'Harness cannot mechanically enforce REFLECTION ONLY — enable to waive or switch to a scoped harness',
+          title: `${h || 'Harness'} lacks native MCP-only scoping — enable waiver or use a scoped harness`,
         };
     }
 
     let singlePass;
     if (policy === 'kiroku_only') {
-      singlePass = { on: true, locked: true, title: 'Forced ON in REFLECTION ONLY (always single-pass memory consolidation)' };
+      singlePass = { on: true, locked: true, title: 'Forced ON in REFLECTION ONLY' };
     } else if (!mechScoped) {
-      singlePass = { on: true, locked: true, title: 'Forced ON — harness lacks a mechanically scoped Pass 1 sandbox' };
+      singlePass = { on: true, locked: true, title: `Forced ON · ${h || 'harness'} lacks scoped Pass 1 sandbox` };
     } else {
-      singlePass = { on: Boolean(sa.single_pass), locked: false, title: 'Combine consolidation and dream-time into a single pass instead of isolated Pass 1 + Pass 2' };
+      singlePass = { on: Boolean(sa.single_pass), locked: false, title: 'Run consolidation and dream-time in one pass' };
     }
 
     const pass2Locked = policy === 'kiroku_only';
@@ -7787,8 +7805,8 @@
     wrap.setAttribute('role', 'group');
     wrap.setAttribute('aria-label', label);
     [
-      ['soft', 'SOFT', 'Soft target — live MCP wrap-up clock + grace window'],
-      ['hard', 'HARD', 'Hard wall-clock cutoff — terminates subprocess at limit'],
+      ['soft', 'SOFT', 'Soft target · live MCP clock + grace'],
+      ['hard', 'HARD', 'Hard cutoff · terminates at limit'],
     ].forEach(([val, text, tip]) => {
       const btn = el('button', 'mode-seg-btn' + (cur === val ? ` active ${val}` : ''), text);
       btn.type = 'button';
@@ -7909,7 +7927,7 @@
     );
     if (!anySoft) {
       graceRow.classList.add('is-locked');
-      graceRow.title = 'Inactive while both Pass 1 and Pass 2 are set to HARD';
+      graceRow.title = 'Inactive while Pass 1 and Pass 2 are HARD';
     }
     gCadence.appendChild(graceRow);
 
@@ -8029,7 +8047,7 @@
         const btnRun = el('button', 'mini-btn', 'RUN');
         btnRun.type = 'button';
         btnRun.disabled = state.sleepBusy;
-        btnRun.title = `Run sleep consolidation for ${sa.agent_id}`;
+        btnRun.title = `Run ${sa.agent_id} now`;
         btnRun.addEventListener('click', () => runSleepNow(sa.agent_id, false));
         const btnRemove = el('button', 'mini-btn danger', 'REMOVE');
         btnRemove.type = 'button';
@@ -8107,11 +8125,11 @@
         }
         const btnLastDream = el('button', 'dream-link-btn', 'LAST DREAM →');
         btnLastDream.type = 'button';
-        btnLastDream.title = `Open ${sa.agent_id}'s most recent dream or sleep consolidation episode`;
+        btnLastDream.title = `Latest ${sa.agent_id} dream episode`;
         btnLastDream.addEventListener('click', () => openAgentLastDream(sa.agent_id, btnLastDream));
         const btnAllDreams = el('button', 'dream-link-btn', 'ALL DREAMS');
         btnAllDreams.type = 'button';
-        btnAllDreams.title = `Filter 01 CHRONICLE to ${sa.agent_id}'s dream and sleep consolidation episodes`;
+        btnAllDreams.title = `Filter Chronicle to ${sa.agent_id} dream logs`;
         btnAllDreams.addEventListener('click', () => openAgentAllDreams(sa.agent_id));
         statusActions.append(btnLastDream, btnAllDreams);
         statusStrip.append(statusLeft, statusActions);
@@ -8176,7 +8194,7 @@
         wdInp.value = sa.workdir || '';
         wdInp.placeholder = resolveDreamWorkdirPlaceholder(d, sa.agent_id);
         wdInp.disabled = eff.pass2Locked;
-        if (eff.pass2Locked) wdWrap.title = 'Pass 2 workdir is only used in SCOPED / CUSTOM or FULLY AUTONOMOUS mode';
+        if (eff.pass2Locked) wdWrap.title = 'Inactive in REFLECTION ONLY';
         wdInp.addEventListener('input', (e) => {
           sa.workdir = e.target.value.trim() || null;
           sharedTag.classList.toggle('hidden', !(d.sleep_shared_workspace && !sa.workdir));
@@ -8191,7 +8209,7 @@
         agInp.value = sa.agenda || '';
         agInp.placeholder = 'Optional Pass 2 focus / curiosity prompt';
         agInp.disabled = eff.pass2Locked;
-        if (eff.pass2Locked) agWrap.title = 'Dream agenda is only used in SCOPED / CUSTOM or FULLY AUTONOMOUS mode';
+        if (eff.pass2Locked) agWrap.title = 'Inactive in REFLECTION ONLY';
         agInp.addEventListener('input', (e) => { sa.agenda = e.target.value.trim() || null; renderSettingsDiff(); });
         agWrap.appendChild(agInp);
 
@@ -8247,7 +8265,7 @@
           });
           if (eff.pass2Locked) {
             p2Step.querySelectorAll('button, input').forEach((n) => { n.disabled = true; });
-            r2.title = 'Pass 2 is inactive in KIROKU_ONLY mode';
+            r2.title = 'Inactive in REFLECTION ONLY';
           }
           c2.append(
             makeTimeoutModeSeg(sa.pass2_timeout_mode || p2Mode, (nextMode) => {
@@ -8518,9 +8536,7 @@
       btn.type = 'button';
       if (bytes > maxVal) {
         btn.disabled = true;
-        btn.title = `Exceeds harness ${Math.round(maxVal / 1024)} KiB ceiling`;
-      } else {
-        btn.title = `Set brief budget to ${bytes} B (${k} KiB)`;
+        btn.title = `Exceeds ${Math.round(maxVal / 1024)} KiB harness ceiling`;
       }
       btn.addEventListener('click', () => {
         state.wizardBudget = bytes;
@@ -8549,15 +8565,15 @@
     if (overCliff) {
       metaEl.textContent = `OVER ${maxK}K CLIFF`;
       metaEl.className = 'wiz-budget-meta warn';
-      metaEl.title = `${h ? h.name : 'Harness'} safe ceiling is ${ctx.maxVal} B (default ${ctx.defVal} B).`;
+      metaEl.title = `Safe ceiling ${ctx.maxVal} B · default ${ctx.defVal} B`;
     } else if (ctx.live && state.wizardBudget === ctx.value) {
       metaEl.textContent = `WIRED · ${Math.round(ctx.value / 1024)} KiB`;
       metaEl.className = 'wiz-budget-meta live';
-      metaEl.title = `Live configured value on disk (${ctx.value} B; safe ${recK}–${maxK} KiB).`;
+      metaEl.title = `Configured on disk: ${ctx.value} B`;
     } else {
       metaEl.textContent = `REC ${recK}K · MAX ${maxK}K`;
       metaEl.className = 'wiz-budget-meta';
-      metaEl.title = `${h ? h.name : 'Harness'} documented default ${ctx.defVal} B, ceiling ${ctx.maxVal} B.`;
+      metaEl.title = `Default ${ctx.defVal} B · ceiling ${ctx.maxVal} B`;
     }
   }
 
@@ -8691,7 +8707,7 @@
       lbl.appendChild(document.createTextNode(part));
       if (part === '/' || part === '\\') lbl.appendChild(document.createElement('wbr'));
     });
-    $('btn-cfg-path').title = full ? `${full}\nClick to copy full path` : '';
+    $('btn-cfg-path').title = full || '';
     $('btn-cfg-path').disabled = !full;
     const fault = cfg.config_error ? 'PARSE ERROR' : cfg.exists ? '' : 'NOT FOUND';
     $('cfg-path-status').textContent = fault;
@@ -8798,12 +8814,18 @@
     let list = null;
     let shown = options;
     let focusIdx = 0;
+    let openTriggerTop = null;
 
     const close = () => {
       if (menu) { menu.remove(); menu = null; list = null; }
+      openTriggerTop = null;
       wrap.classList.remove('open');
       trigger.setAttribute('aria-expanded', 'false');
       if (activeDropdownCloser === close) activeDropdownCloser = null;
+    };
+    close.shouldCloseOnScroll = () => {
+      if (!menu || openTriggerTop == null) return true;
+      return Math.abs(trigger.getBoundingClientRect().top - openTriggerTop) > 6;
     };
 
     const choose = (nextVal) => {
@@ -8836,7 +8858,17 @@
         const btn = makeOptionRow(opt, opt.value === val);
         if (!opt.disabled) {
           btn.addEventListener('mousemove', () => { if (focusIdx !== idx) setFocus(idx); });
-          btn.addEventListener('click', () => choose(opt.value));
+          // Commit on primary mousedown so WebKit focus/scroll micro-events cannot cancel selection
+          btn.addEventListener('mousedown', (e) => {
+            if (e.button !== 0) return;
+            e.preventDefault();
+            e.stopPropagation();
+            choose(opt.value);
+          });
+          btn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          });
         }
         list.appendChild(btn);
       });
@@ -8894,6 +8926,7 @@
       menu.appendChild(list);
       renderList('');
       placeMenu(menu, trigger);
+      openTriggerTop = trigger.getBoundingClientRect().top;
       setFocus(focusIdx, true);
       if (filter) filter.focus({ preventScroll: true });
       activeDropdownCloser = close;
@@ -9032,10 +9065,12 @@
     return wrap;
   }
 
-  // The menu is fixed to the viewport, so it would drift off its trigger if the pane scrolled.
+  // The menu is fixed to the viewport, so close it only if its trigger actually scrolled.
   document.addEventListener('scroll', (e) => {
-    // Text fields scroll themselves while typing; that moves nothing the menu is anchored to
-    if (!(e.target instanceof Element && e.target.closest('.cselect-menu, input'))) closeActiveDropdown();
+    if (e.target instanceof Element && e.target.closest('.cselect-menu, input')) return;
+    if (activeDropdownCloser && (!activeDropdownCloser.shouldCloseOnScroll || activeDropdownCloser.shouldCloseOnScroll())) {
+      closeActiveDropdown();
+    }
   }, true);
 
   function mountStatusFilterSelect() {
@@ -11548,7 +11583,7 @@
     const spotLabel = formatKeybind(getKeybind('spotlight'));
     const btnCmdk = $('btn-cmdk');
     if (btnCmdk) {
-      btnCmdk.title = getKeybind('cmdk') ? `Command Palette (${cmdkLabel})` : 'Command Palette';
+      btnCmdk.title = getKeybind('cmdk') ? `Command Palette · ${cmdkLabel}` : 'Command Palette';
       btnCmdk.setAttribute('aria-label', btnCmdk.title);
     }
     const kbdCmdk = $('cmdk-trigger-kbd');
@@ -13640,7 +13675,7 @@
     const modeLabel = pref === 'system'
       ? `System Sync (${state.theme === 'dark' ? 'Dark' : 'Light'})`
       : pref === 'light' ? 'Archival Paper Light' : 'Gunmetal Dark';
-    btn.title = `Theme: ${modeLabel} — click to cycle`;
+    btn.title = `Theme: ${modeLabel}`;
     btn.setAttribute('aria-label', `Theme: ${modeLabel}`);
     clear(svg);
     const ns = 'http://www.w3.org/2000/svg';
