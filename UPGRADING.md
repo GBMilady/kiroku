@@ -154,9 +154,9 @@ Kiroku Chronicle (`v1.5.0+`, Tauri v2) shares the exact same SQLite store, `conf
 
 - **Store discovery order (`resolve_db_path()`):**
   1. `KIROKU_DESKTOP_DB` (existing DB file only)
-  2. `KIROKU_DATA_DIR` / `NEON_CHRONICLE_DATA_DIR` (works for both fresh and existing stores; prefers `chronicle.db`, falls back to legacy `kiroku.db` and never lets a 0-byte file shadow a real DB)
+  2. `KIROKU_DATA_DIR` / `NEON_CHRONICLE_DATA_DIR` (works for both fresh and existing stores; checks `kiroku.db` [default for new CLI stores] and `chronicle.db` [legacy existing-file alias], never letting a 0-byte file shadow a real DB)
   3. Persisted `preferred_data_dir` from `desktop_prefs.json` (set via the **LOCATE EXISTING STORE** picker on the First-Time Setup splash, surviving Dock/Finder/Start-Menu launches that do not inherit shell env vars)
-  4. Portable CLI sibling `<exe_root>/data` (when a CLI lives under `<exe_root>/bin`), default platform target (`$XDG_DATA_HOME/kiroku/chronicle.db`, `%LOCALAPPDATA%\kiroku\chronicle.db`, or `~/.local/share/kiroku/chronicle.db`), and existing candidates (`~/Kiroku/data/chronicle.db`, legacy `kiroku.db`) — refusing silent shadowing if both non-empty `chronicle.db` and `kiroku.db` coexist in one directory
+  4. Portable CLI sibling `<exe_root>/data` (when a CLI lives under `<exe_root>/bin`), default platform target (`$XDG_DATA_HOME/kiroku/kiroku.db`, `%LOCALAPPDATA%\kiroku\kiroku.db`, or `~/.local/share/kiroku/kiroku.db`), and existing candidates (`~/Kiroku/data/kiroku.db`, legacy `chronicle.db` alias) — refusing silent shadowing if both non-empty `kiroku.db` and `chronicle.db` coexist in one directory
 - **4-step Splash Upgrade Sync:** On launch, Chronicle detects older daemons/schemas (and first-time CLI handoffs) and runs:
   1. **Drain legacy daemon** (stops any running proto `< 3` daemon — including Windows `v1.4.x` daemons holding `.daemon.lock`)
   2. **Verify store & schema migrations** (fail-closed `kiroku verify`, creating `v4-to-v5` rollback snapshot automatically)
@@ -164,7 +164,7 @@ Kiroku Chronicle (`v1.5.0+`, Tauri v2) shares the exact same SQLite store, `conf
   4. **Launch Kiroku daemon (proto v3)**
 - **`KIROKU_BIN` override:** Packaged release builds prefer the bundled sidecar alongside `kiroku-chronicle`; development builds check `KIROKU_BIN` first, then the sidecar, then standalone CLI paths (`<parent>/bin/kiroku`, `~/Kiroku/bin/kiroku`, `~/.local/bin/kiroku`, `~/.cargo/bin/kiroku`, `%LOCALAPPDATA%\kiroku\bin\kiroku.exe`, Homebrew/system paths, `PATH`). If an override points to an older proto `< 3` binary, Splash Sync flags a `KIROKU_BIN OVERRIDE MISMATCH` so you can switch to the bundled sidecar.
 - **Markdown mirror hygiene:** `kiroku upgrade` runs `kiroku sync-markdown` automatically during post-upgrade reconciliation (pruning pre-v1.5 private `.md` mirrors when `[markdown]` privacy toggles are off); re-run `kiroku sync-markdown` anytime you toggle `[markdown]` settings or restore a snapshot.
-- **Rolling back Desktop + CLI (`v5 → v4`):** Quit **Kiroku Chronicle**, follow the 4-step rollback above (swap the `v1.4.12` CLI binary first, then `kiroku restore "<data_dir>/backups/pre-migration/v4-to-v5-<timestamp>"`), and install/launch the matching older app if you previously upgraded Chronicle.
+- **Rolling back Desktop + CLI (`v5 → v4`):** Quit **Kiroku Chronicle**, follow the 4-step rollback above (swap the `v1.4.12` CLI binary first, then `kiroku restore "<data_dir>/backups/pre-migration/v4-to-v5-<timestamp>"`), and **do NOT relaunch `v1.5.0` Kiroku Chronicle** afterward (launching it will re-migrate the restored `v4` DB right back to `v5`). Install/launch the matching older app instead if you previously upgraded Chronicle.
 
 ---
 

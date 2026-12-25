@@ -578,11 +578,28 @@ def verify_release_hygiene(repo_root, expected_tag=None):
     assert m_archives, "release.yml missing ARCHIVES=(...) definition"
     m_sha_files = re.search(r"files=\(([^)]*)\)\s*\n\s*sha256sum", rel_wf)
     assert m_sha_files, "release.yml missing files=(...) before sha256sum for SHA256SUMS.txt"
-    for ext in (".dmg", ".AppImage", ".deb", ".exe"):
+    for ext in (".dmg", ".AppImage", ".deb", ".rpm", ".exe", ".msi"):
         assert f"*{ext}" in m_archives.group(1), f"release.yml ARCHIVES=() missing desktop extension *{ext}"
         assert f"*{ext}" in m_sha_files.group(1), (
             f"release.yml SHA256SUMS.txt files=() glob missing desktop extension *{ext}"
         )
+    assert re.search(r"(?m)^  build-desktop:\s*$", rel_wf), "release.yml missing `build-desktop:` job"
+    m_publish = re.search(r"(?ms)^  publish:\s*\n(.*?)(?=^  \S|\Z)", rel_wf)
+    assert m_publish, "release.yml missing `publish:` job"
+    m_needs = re.search(r"(?m)^\s*needs:\s*(.+)$", m_publish.group(1))
+    assert m_needs and "build-desktop" in m_needs.group(1), (
+        "release.yml `publish` job `needs:` must include `build-desktop`"
+    )
+    assert "merge-multiple: true" in rel_wf, "release.yml missing `merge-multiple: true` in artifact download"
+    assert "--config tauri.bundle.conf.json" in rel_wf, (
+        "release.yml missing `--config tauri.bundle.conf.json` in `cargo tauri build`"
+    )
+    assert "e2e_release_gate.py --hygiene-only" in rel_wf, (
+        "release.yml missing `e2e_release_gate.py --hygiene-only` invocation"
+    )
+    assert re.search(r"e2e_release_gate\.py\s+--bin\b", rel_wf), (
+        "release.yml missing `e2e_release_gate.py --bin` invocation"
+    )
 
     print(
         f"[HYGIENE] OK: v{pkg_ver} (Schema v{cur_schema}) — {len(ms_rows)} milestones in 1:1:1 bijection across setup.rs, CHANGELOG.md & UPGRADING.md; desktop versions & release.yml installer packaging OK"

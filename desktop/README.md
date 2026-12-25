@@ -12,9 +12,9 @@ cargo run --manifest-path desktop/Cargo.toml -p kiroku-desktop --release
 
 ### Environment Overrides
 
-- **`KIROKU_DATA_DIR=/path/to/data`** — Works for **both fresh and existing** stores (selects `chronicle.db` or legacy `kiroku.db` inside that directory; `NEON_CHRONICLE_DATA_DIR` also accepted). For GUI launches (Dock / Finder / Start Menu) without shell env vars, use **LOCATE EXISTING STORE** on the First-Time Setup splash to persist `preferred_data_dir` in your OS config dir (`desktop_prefs.json`).
-- **`KIROKU_DESKTOP_DB=/path/to/chronicle.db`** — Overrides directly to an **existing** SQLite DB file only (ignored if the file does not exist).
-- **`KIROKU_BIN=/path/to/kiroku`** — Overrides the `kiroku` server binary used for daemon spawn, `verify`, and `sync-harnesses`.
+- **`KIROKU_DATA_DIR=/path/to/data`** — Works for **both fresh and existing** stores (selects `kiroku.db` [default for new CLI stores] or legacy existing-file alias `chronicle.db` inside that directory; `NEON_CHRONICLE_DATA_DIR` also accepted). For GUI launches (Dock / Finder / Start Menu) without shell env vars, use **LOCATE EXISTING STORE** on the First-Time Setup splash to persist `preferred_data_dir` in your OS config dir (`desktop_prefs.json`).
+- **`KIROKU_DESKTOP_DB=/path/to/kiroku.db`** — Overrides directly to an **existing** SQLite DB file only (ignored if the file does not exist; accepts legacy `chronicle.db` paths too).
+- **`KIROKU_BIN=/path/to/kiroku`** — Overrides the `kiroku` server binary used for daemon spawn, `verify`, and `sync-harnesses` in development builds (ignored in packaged release builds when a bundled sidecar is present).
 
 ### Architecture (Zero-SQLite Daemon-Owned RPC v3)
 
@@ -28,7 +28,7 @@ Stage the `kiroku` sidecar first, then build with Tauri's bundle config (`extern
 
 ```bash
 desktop/scripts/stage-sidecar.sh
-cargo tauri build --config desktop/kiroku-desktop/tauri.bundle.conf.json
+cd desktop/kiroku-desktop && cargo tauri build --config tauri.bundle.conf.json
 ```
 
 Pass `--from /path/to/kiroku` or `--target <rust-triple>` to `stage-sidecar.sh` to reuse an existing binary or cross-stage a target.
@@ -37,7 +37,7 @@ Pass `--from /path/to/kiroku` or `--target <rust-triple>` to `stage-sidecar.sh` 
 
 - **Embedded Fonts (Zero CDN):** Variable WOFF2 builds of **JetBrains Mono** and **Inter** (SIL OFL 1.1; see `kiroku-desktop/frontend/fonts/LICENSES.txt`) are bundled directly into the app binary for consistent typography across macOS, Windows, and Linux, with native CJK fallbacks (`Hiragino Kaku Gothic ProN`, `Yu Gothic UI`, `Noto Sans CJK JP`) for `記録`.
 - **Instant-Reveal Window & Monitor Clamping:** The window starts hidden (`visible: false`), waits for embedded fonts and Frame 1 of the 3D startup canvas, then reveals cleanly with native dark/light titlebar synchronization. Minimum and launch window bounds adapt automatically to the active monitor's logical work area so smaller 1080p@125%/150% displays never clip the bottom navigation bar.
-- **macOS (`11.0+`):** Unsigned `v1.5.0` `.dmg` builds require clearing Gatekeeper quarantine once: `xattr -cr "/Applications/Kiroku Chronicle.app"`.
+- **macOS (`11.0+`):** Open the `.dmg` and drag `Kiroku Chronicle.app` into `/Applications` first; unsigned `v1.5.0` builds require clearing Gatekeeper quarantine once: `xattr -cr "/Applications/Kiroku Chronicle.app"`.
 - **Linux (Build & Runtime):**
   - Build deps (Debian/Ubuntu): `libwebkit2gtk-4.1-dev`, `libayatana-appindicator3-dev`, `libxdo-dev`, `librsvg2-dev`, `libssl-dev`, `build-essential`, `curl`, `wget`, `file`.
   - `.AppImage` runtime: `libfuse2` (on distros without FUSE 2 installed by default).

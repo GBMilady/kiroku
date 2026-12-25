@@ -95,14 +95,15 @@ grok=Grok | neon=Neon | opus=Opus
 
 ### Kiroku Chronicle (Desktop App — Recommended for Desktop Users)
 
-Download the **Kiroku Chronicle** Light installer for your platform from **GitHub Releases** (`.dmg` on macOS, `.AppImage` / `.deb` / `.rpm` on Linux, NSIS `-setup.exe` on Windows)—built on **Tauri v2** with the bundled `kiroku` daemon sidecar and zero direct SQLite access in the UI (`protocol_version = 3`, 21 `chronicle/*` RPC methods).
+Download the **Kiroku Chronicle** Light installer for your platform from **GitHub Releases** (`.dmg` on macOS, `x86_64` `.AppImage` / `.deb` / `.rpm` on Linux, NSIS `-setup.exe` on Windows)—built on **Tauri v2** with the bundled `kiroku` daemon sidecar and zero direct SQLite access in the UI (`protocol_version = 3`, 21 `chronicle/*` RPC methods).
 
 - **First-run setup:** On initial `kiroku init`, Chronicle downloads & SHA-256-verifies ONNX Runtime + your chosen embedding preset with a live progress bar (or choose `--skip-model` for FTS-only fallback offline).
-- **Unsigned `v1.5.0` installer unblock notes:**
-  - **macOS:** If Gatekeeper blocks launch, clear the quarantine attribute once:
+- **Platform & unsigned `v1.5.0` installer notes:**
+  - **macOS:** Open the `.dmg` and drag `Kiroku Chronicle.app` into `/Applications` **first**; then, if Gatekeeper blocks launch, clear the quarantine attribute once:
     ```bash
     xattr -cr "/Applications/Kiroku Chronicle.app"
     ```
+  - **Linux (`x86_64`):** `.AppImage` requires `chmod +x Kiroku-Chronicle_*.AppImage` before launching (and `libfuse2` on distros without FUSE 2 installed by default).
   - **Windows:** If SmartScreen warns on the unsigned NSIS installer, click **More info → Run anyway** (or unblock the downloaded `.exe` via file Properties / `Unblock-File`).
 - **Existing CLI users:** Chronicle discovers existing stores automatically and runs a 4-step Splash Upgrade Sync (see [UPGRADING.md](UPGRADING.md#cli--kiroku-chronicle-desktop-migration--rollback) and [desktop/README.md](desktop/README.md)).
 
@@ -357,7 +358,7 @@ Because Kiroku keys memory by **agent identity** rather than orchestrator, every
 - **`[paths]`**: optional overrides or extra transcript directories (`t3_userdata_dir`, `antigravity_dirs`, `claude_projects_dir`, `opencode_db_path`, `hermes_state_db`, `hermes_sources` (default `["local", "cli", "tui", "gui", "desktop", "oneshot", "subagent"]`; `cron` and Hermes-bridged chat platforms stay out unless listed; set `hermes_sources = []` to disable Hermes ingestion completely), `hermes_profiles` (explicit opt-in allowlist for named Hermes profiles), `codex_sessions_dir`, `grok_sessions_dir`, `cursor_dir`, `pi_omp_dirs`, `extra_transcript_dirs`). **Isolating / excluding a harness from watcher & backfill:** the background watcher automatically extracts recent turns from every detected local harness; to wall off a harness you want kept separate from your shared Kiroku store, set `hermes_sources = []` (for Hermes) or override that harness's `[paths]` key to a nonexistent path (e.g. `codex_sessions_dir = "/nonexistent"` or `antigravity_dirs = ["/nonexistent"]`) and restart `kiroku daemon`.
 - **`[integrity]`**: optional `key_file` (or `KIROKU_INTEGRITY_KEY` / `KIROKU_INTEGRITY_KEY_FILE` stored outside `<data_dir>`) to upgrade the default SHA-256 tamper-evident hash chain to keyed **HMAC-SHA256**
 - **`[markdown]`**: one-way derivative plaintext mirror at `<data_dir>/markdown/` (`enabled = true` default; privacy-by-default flags `include_private_episodes = false`, `include_self_core = false`, `include_private_facts = false` keep private episodes, `agents/<id>/CORE.md`, and agent-scoped private facts SQLite-only unless opted in; `0700` dirs / `0600` files on Unix; `kiroku sync-markdown` regenerates and prunes stale `.md` files whenever toggles change or data is restored)
-- **`[http]`**: optional MCP Streamable HTTP listener (`enabled`, `bind = "127.0.0.1:47717"`, `token_file`, `allowed_origins`) for remote/Tailscale sharing and Windows shared-daemon mode (`kiroku http-token [--rotate]`, `kiroku install-mcp --http`, `kiroku mcp --remote <url>`)
+- **`[http]`**: optional MCP Streamable HTTP listener (`enabled`, `bind = "127.0.0.1:47717"`, `token_file`, `allowed_origins`, `locked_agent_id`) for remote/Tailscale sharing and Windows shared-daemon mode (`kiroku http-token [--rotate]`, `kiroku install-mcp --http`, `kiroku mcp --remote <url>`)
 
 ---
 

@@ -221,7 +221,8 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && needs.plan.outputs.tag || github.ref }}
-      - name: Verify Cargo.toml versions match release tag
+      - name: Verify Cargo.toml versions match release tag (Unix)
+        if: runner.os != 'Windows'
         env:
           RELEASE_TAG: ${{ needs.plan.outputs.tag }}
         shell: bash
@@ -241,6 +242,22 @@ jobs:
                   raise SystemExit(f"{path} version {actual!r} does not match release tag {tag!r} (expected {expected!r})")
               print(f"Version check OK: {path}={actual} matches tag={tag}")
           PY
+      - name: Verify Cargo.toml versions match release tag (Windows)
+        if: runner.os == 'Windows'
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        shell: pwsh
+        run: |
+          $expected = ($env:RELEASE_TAG -replace '^v', '').Split('-')[0]
+          foreach ($path in @("rust/Cargo.toml", "desktop/desktop-data/Cargo.toml", "desktop/kiroku-desktop/Cargo.toml")) {
+            $m = Select-String -Path $path -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1
+            if (-not $m) { throw "Could not read version from $path" }
+            $actual = $m.Matches.Groups[1].Value
+            if ($actual -ne $expected) {
+              throw "$path version '$actual' does not match release tag '$($env:RELEASE_TAG)' (expected '$expected')"
+            }
+            Write-Host "Version check OK: $path=$actual matches tag=$($env:RELEASE_TAG)"
+          }
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -258,7 +275,21 @@ jobs:
           if [ -f "rust/target/debug/kiroku.exe" ]; then
             BIN="rust/target/debug/kiroku.exe"
           fi
-          python3 scripts/e2e_release_gate.py --bin "$BIN"
+          PY=""
+          for cand in python3 python; do
+            if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "import sys; sys.exit(0 if sys.version_info[0] == 3 else 1)" >/dev/null 2>&1; then
+              PY="$cand"
+              break
+            fi
+          done
+          if [ -n "$PY" ]; then
+            "$PY" scripts/e2e_release_gate.py --bin "$BIN"
+          elif command -v py >/dev/null 2>&1 && py -3 -c "import sys" >/dev/null 2>&1; then
+            py -3 scripts/e2e_release_gate.py --bin "$BIN"
+          else
+            echo "Python 3 interpreter not found on runner" >&2
+            exit 1
+          fi
 
   build:
     name: Build (${{ matrix.target }})
@@ -447,7 +478,8 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && needs.plan.outputs.tag || github.ref }}
 
-      - name: Verify Cargo.toml versions match release tag
+      - name: Verify Cargo.toml versions match release tag (Unix)
+        if: runner.os != 'Windows'
         env:
           RELEASE_TAG: ${{ needs.plan.outputs.tag }}
         shell: bash
@@ -467,6 +499,22 @@ jobs:
                   raise SystemExit(f"{path} version {actual!r} does not match release tag {tag!r} (expected {expected!r})")
           PY
 
+      - name: Verify Cargo.toml versions match release tag (Windows)
+        if: runner.os == 'Windows'
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        shell: pwsh
+        run: |
+          $expected = ($env:RELEASE_TAG -replace '^v', '').Split('-')[0]
+          foreach ($path in @("rust/Cargo.toml", "desktop/desktop-data/Cargo.toml", "desktop/kiroku-desktop/Cargo.toml")) {
+            $m = Select-String -Path $path -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1
+            if (-not $m) { throw "Could not read version from $path" }
+            $actual = $m.Matches.Groups[1].Value
+            if ($actual -ne $expected) {
+              throw "$path version '$actual' does not match release tag '$($env:RELEASE_TAG)' (expected '$expected')"
+            }
+          }
+
       - name: Install Linux Tauri v2 & bundle dependencies
         if: runner.os == 'Linux'
         run: |
@@ -483,6 +531,7 @@ jobs:
             librsvg2-dev \
             patchelf \
             rpm
+          sudo apt-get install -y libfuse2t64 || sudo apt-get install -y libfuse2 || true
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -518,6 +567,8 @@ jobs:
       - name: Stage Kiroku sidecar binary (Unix)
         if: runner.os != 'Windows'
         shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ runner.os == 'macOS' && '11.0' || '' }}
         run: bash desktop/scripts/stage-sidecar.sh --target "${{ matrix.target }}"
 
       - name: Stage Kiroku sidecar binary (Windows)
@@ -527,6 +578,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           $triple = "${{ matrix.target }}"
           cargo build --manifest-path rust/Cargo.toml --release --locked --target $triple
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
           $targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "rust/target" }
           $src = Join-Path $targetRoot "$triple/release/kiroku.exe"
           if (-not (Test-Path $src)) {
@@ -543,12 +595,23 @@ jobs:
             throw "Staged sidecar --version smoke check failed (exit $LASTEXITCODE)"
           }
 
+      - name: Detach stale DMG volumes (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          shopt -s nullglob
+          for v in /Volumes/dmg.*; do
+            hdiutil detach "$v" -force || true
+          done
+
       - name: Build Tauri desktop installers (Light installer profile)
         working-directory: desktop/kiroku-desktop
         env:
           KIROKU_BUILD_CHANNEL: release
           NO_STRIP: ${{ runner.os == 'Linux' && 'true' || '' }}
-        run: cargo tauri build --config tauri.bundle.conf.json --target ${{ matrix.target }}
+          APPIMAGE_EXTRACT_AND_RUN: ${{ runner.os == 'Linux' && '1' || '' }}
+          MACOSX_DEPLOYMENT_TARGET: ${{ runner.os == 'macOS' && '11.0' || '' }}
+        run: cargo tauri build --config tauri.bundle.conf.json --target ${{ matrix.target }} -- --locked
 
       - name: Rename installers to canonical space-free filenames (Unix)
         if: runner.os != 'Windows'
@@ -650,6 +713,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           ref: ${{ needs.plan.outputs.tag }}
+          fetch-depth: 0
 
       - name: Download built artifacts
         uses: actions/download-artifact@v8
