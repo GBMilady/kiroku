@@ -1787,14 +1787,21 @@
     dataReady: false,
     holdInteractive: false,
     inSplashOnboarding: false,
+    previewMode: false,
+    previewTimers: [],
     agentWatchTimer: null,
     realPct: 0,
     startedAt: performance.now(),
     exitingAt: 0,
-    minDurationMs: 680,
+    minDurationMs: 620,
     drawnStatic: false,
     finishTimer: null,
   };
+
+  function clearSplashPreviewTimers() {
+    bootSplash.previewTimers.forEach((id) => clearTimeout(id));
+    bootSplash.previewTimers = [];
+  }
 
   function bootEaseOutCubic(u) {
     const c = Math.max(0, Math.min(1, u));
@@ -1805,6 +1812,10 @@
     if (!bootSplash.active || bootSplash.exiting) return;
     const elSplash = $('boot-splash');
     if (!elSplash) { bootSplash.active = false; return; }
+    clearSplashPreviewTimers();
+    bootSplash.previewMode = false;
+    const dock = $('boot-preview-dock');
+    if (dock) dock.classList.add('hidden');
     const elapsed = performance.now() - bootSplash.startedAt;
     const wait = immediate || reduceMotion.matches
       ? 0
@@ -1818,13 +1829,19 @@
     bootSplash.exiting = true;
     bootSplash.exitingAt = performance.now();
     const bar = $('boot-bar');
-    if (bar) bar.style.width = '100%';
+    if (bar) {
+      bar.style.width = '100%';
+      bar.classList.remove('shimmer');
+      bar.classList.add('done');
+    }
     elSplash.classList.add('exiting');
     setTimeout(() => {
       bootSplash.active = false;
       bootSplash.exiting = false;
       elSplash.classList.add('hidden');
-      elSplash.classList.remove('exiting');
+      elSplash.classList.remove('exiting', 'holding', 'onboarding-active');
+      const seqEl = $('boot-seq');
+      if (seqEl) seqEl.classList.add('hidden');
       if (state._pendingSplashRefresh) {
         state._pendingSplashRefresh = false;
         refreshAll({ background: true });
@@ -1836,17 +1853,53 @@
     const elSplash = $('boot-splash');
     if (!elSplash) return;
     clearTimeout(bootSplash.finishTimer);
+    clearSplashPreviewTimers();
     bootSplash.active = true;
     bootSplash.exiting = false;
     bootSplash.dataReady = true;
+    bootSplash.holdInteractive = false;
+    bootSplash.previewMode = false;
     bootSplash.startedAt = performance.now();
     bootSplash.exitingAt = 0;
     ensureAnimLoop();
     bootSplash.drawnStatic = false;
+    const seqEl = $('boot-seq');
+    if (seqEl) seqEl.classList.add('hidden');
+    const dock = $('boot-preview-dock');
+    if (dock) dock.classList.add('hidden');
+    const track = document.querySelector('.boot-track');
+    if (track) track.classList.remove('hidden');
     const bar = $('boot-bar');
-    if (bar) bar.style.width = '0%';
-    elSplash.classList.remove('hidden', 'exiting');
-    bootSplash.finishTimer = setTimeout(() => dismissBootSplash(true), reduceMotion.matches ? 400 : 1650);
+    if (bar) {
+      bar.classList.remove('done', 'shimmer');
+      bar.style.width = '0%';
+    }
+    elSplash.classList.remove('hidden', 'exiting', 'holding', 'onboarding-active', 'revealed');
+    void elSplash.offsetWidth;
+    elSplash.classList.add('revealed');
+    if (reduceMotion.matches) {
+      if (bar) { bar.style.width = '100%'; bar.classList.add('done'); }
+      bootSplash.finishTimer = setTimeout(() => dismissBootSplash(true), 420);
+      return;
+    }
+    bootSplash.previewTimers.push(
+      setTimeout(() => {
+        if (!bootSplash.active || bootSplash.exiting || !bar) return;
+        bar.classList.add('shimmer');
+        bar.style.width = '34%';
+      }, 90),
+      setTimeout(() => {
+        if (!bootSplash.active || bootSplash.exiting || !bar) return;
+        bar.style.width = '78%';
+      }, 480),
+      setTimeout(() => {
+        if (!bootSplash.active || bootSplash.exiting || !bar) return;
+        bar.classList.remove('shimmer');
+        bar.classList.add('done');
+        bar.style.width = '100%';
+      }, 960)
+    );
+    bootSplash.finishTimer = setTimeout(() => dismissBootSplash(true), 1340);
   }
 
   function drawBootSplash3D(now) {
@@ -13163,6 +13216,18 @@
       });
     });
 
+    // Dev-only splash permutation inspector (dev channel only; compiled out of release/beta/nightly)
+    if (state.buildInfo && (state.buildInfo.debug_tools || state.buildInfo.channel === 'dev')) {
+      items.push({
+        group: 'DEV TOOLS',
+        label: 'Preview Splash States',
+        sub: 'Dev-only · Inspect all 8 startup splash permutations live',
+        keywords: 'dev preview splash startup boot cold upgrade sync config error onboarding',
+        hint: 'DEV',
+        run: () => { if (typeof state._openSplashPreview === 'function') state._openSplashPreview(); },
+      });
+    }
+
     // Dev-only preview commands (compiled out of release / beta / nightly via debug_tools)
     if (isDebugToolsEnabled()) {
       items.push({
@@ -15654,7 +15719,7 @@
   }
 
   $('boot-splash').addEventListener('click', () => {
-    if (bootSplash.holdInteractive) return;
+    if (bootSplash.holdInteractive || !bootSplash.dataReady) return;
     if (performance.now() - bootSplash.startedAt > 220) dismissBootSplash(true);
   });
 
@@ -15681,7 +15746,12 @@
       }
       return;
     }
-    if (bootSplash.active && !bootSplash.exiting && !bootSplash.holdInteractive && (e.key === 'Escape' || e.key === 'Enter' || e.key === ' ')) {
+    if (bootSplash.active && !bootSplash.exiting && e.key === 'Escape' && bootSplash.previewMode) {
+      e.preventDefault();
+      dismissBootSplash(true);
+      return;
+    }
+    if (bootSplash.active && !bootSplash.exiting && !bootSplash.holdInteractive && bootSplash.dataReady && (e.key === 'Escape' || e.key === 'Enter' || e.key === ' ')) {
       if (performance.now() - bootSplash.startedAt > 220) {
         e.preventDefault();
         dismissBootSplash(true);
@@ -15883,8 +15953,8 @@
     }
     applyTheme(resolveEffectiveTheme(state.themePref));
 
-    // Hydrate native OS appearance prefs & login auto-launch status from Rust
-    invoke('get_appearance_prefs').then((snap) => {
+    // Hydrate native OS appearance prefs BEFORE first paint (tight 80ms cap) so dark/light never snaps mid-splash!
+    const appearanceBoot = invoke('get_appearance_prefs').then((snap) => {
       if (!snap) return;
       state.themePref = snap.ui_theme || state.themePref;
       state.trayStyle = snap.tray_style || 'monochrome';
@@ -15895,6 +15965,8 @@
       if (applyTheme(resolveEffectiveTheme(state.themePref))) redrawThemedSurfaces();
       else if (state.view === 'settings' && state.settingsSection === 'general') renderSettingsPanel();
     }).catch(() => {});
+    await Promise.race([appearanceBoot, new Promise((resolve) => setTimeout(resolve, 80))]);
+
     invoke('get_autostart_status').then((st) => {
       if (!st) return;
       state.autostart = st;
@@ -15904,6 +15976,12 @@
     mountRetiredToggle();
     renderSpotKinds();
     wireTauriEvents();
+
+    const shortenSplashPath = (p) => {
+      const s = String(p || '');
+      if (!s) return '—';
+      return s.replace(/^\/(?:Users|home)\/[^/]+/, '~');
+    };
 
     const setBootBar = ({ visible = true, pct = 0, active = false, done = false } = {}) => {
       const track = document.querySelector('.boot-track');
@@ -15936,7 +16014,13 @@
       if (splashEl) splashEl.classList.toggle('holding', hold);
       if (centerEl) centerEl.classList.toggle('interactive', hold);
       if (bar !== null) setBootBar(bar);
-      if (seqEl) seqEl.classList.toggle('hidden', !showBox);
+      if (seqEl) {
+        seqEl.classList.toggle('hidden', !showBox);
+        seqEl.classList.remove('tone-ok', 'tone-warn', 'tone-err');
+        if (badgeCls === 'ok' || badgeCls === 'warn' || badgeCls === 'err') {
+          seqEl.classList.add(`tone-${badgeCls}`);
+        }
+      }
       if (!showBox) return;
 
       if ($('boot-seq-hd-left')) $('boot-seq-hd-left').textContent = title;
@@ -15948,11 +16032,14 @@
       const host = $('boot-seq-steps');
       if (host) {
         clear(host);
-        steps.forEach(([num, lbl, val, cls]) => {
+        steps.forEach(([num, lbl, val, cls, detail]) => {
           const row = el('div', 'boot-step');
+          const main = el('div', 'boot-step-main');
+          main.appendChild(el('span', 'boot-step-lbl' + (cls === 'dim' ? ' dim' : ''), lbl));
+          if (detail) main.appendChild(el('span', 'boot-step-detail', detail));
           row.append(
             el('span', 'boot-step-num', num),
-            el('span', 'boot-step-lbl' + (cls === 'dim' ? ' dim' : ''), lbl),
+            main,
             el('span', `boot-step-val ${cls}`, val)
           );
           host.appendChild(row);
@@ -15978,7 +16065,44 @@
       }
     };
 
+    const showSplashHydrationError = (detail) => {
+      const fp = $('fault-panel');
+      if (fp) fp.classList.add('hidden');
+      setBootSeq({
+        showBox: true,
+        title: 'CONNECTION INTERRUPTED',
+        badge: 'OFFLINE',
+        badgeCls: 'err',
+        bar: { visible: false },
+        hold: true,
+        steps: [
+          ['01', 'Chronicle RPC hydration', 'FAILED', 'err', 'Daemon did not respond to initial chronicle/overview snapshot.'],
+        ],
+        errorDetail: detail || ($('fault-msg') && $('fault-msg').textContent) || 'Unable to reach Kiroku daemon.',
+        actions: [
+          { label: 'RETRY', cls: 'mini-btn accent', onClick: retryBootFlow },
+          {
+            label: 'OPEN LOGS',
+            cls: 'mini-btn',
+            onClick: () => invoke('open_local_path', { target: 'logs' }).catch(() => {}),
+          },
+        ],
+      });
+      return 'held';
+    };
+
     const retryBootFlow = async () => {
+      setBootSeq({
+        showBox: true,
+        title: 'RECHECKING INSTALLATION',
+        badge: 'CHECKING',
+        badgeCls: 'cyan',
+        bar: { visible: true, pct: 18, active: true },
+        hold: true,
+        steps: [
+          ['01', 'Probing chronicle store & daemon', 'RUNNING…', 'run'],
+        ],
+      });
       const res = await runNetworkBootSequence();
       if (res === 'hydrated') finishSplashToApp();
     };
@@ -16008,36 +16132,52 @@
       });
     };
 
+    const syncStatusTag = (st, detail) => {
+      const d = String(detail || '');
+      if (st === 'run') return 'RUNNING…';
+      if (st === 'warn') return 'WARNING';
+      if (st === 'err') return 'FAILED';
+      if (st === 'ok') return /^SKIPPED/i.test(d) ? 'SKIPPED' : 'OK';
+      return String(st || 'PENDING').toUpperCase();
+    };
+
     const runUpgradeSyncFlow = async (pf, ignoreEnvOverride = false) => {
       const liveSteps = [
-        ['01', 'Drain legacy daemon', 'PENDING', 'dim'],
-        ['02', 'Verify store & schema migrations', 'PENDING', 'dim'],
-        ['03', 'Sync CLI binary & AI harnesses', 'PENDING', 'dim'],
-        ['04', 'Launch Kiroku daemon (proto v3)', 'PENDING', 'dim'],
+        ['01', 'Drain legacy daemon', 'PENDING', 'dim', ''],
+        ['02', 'Verify store & schema migrations', 'PENDING', 'dim', ''],
+        ['03', 'Sync CLI binary & AI harnesses', 'PENDING', 'dim', ''],
+        ['04', 'Launch Kiroku daemon (proto v3)', 'PENDING', 'dim', ''],
       ];
-      const paintSync = (completedCount, active) => {
-        const pct = Math.round((completedCount / 4) * 100);
+      const paintSync = (pct, active, badgeTxt, badgeCls) => {
         setBootSeq({
           showBox: true,
           title: 'SYNCHRONIZING INSTALLATION',
-          badge: active ? 'SYNCING' : 'PROTO v3 · READY',
-          badgeCls: active ? 'cyan' : 'ok',
-          bar: { visible: true, pct, active, done: !active && completedCount >= 4 },
+          badge: badgeTxt || (active ? 'SYNCING' : 'PROTO v3 · READY'),
+          badgeCls: badgeCls || (active ? 'cyan' : 'ok'),
+          bar: { visible: true, pct, active, done: !active && pct >= 100 },
           hold: true,
           steps: liveSteps,
         });
       };
       state._onBootProgress = (ev) => {
-        const total = Math.max(1, Number(ev.total || ev.total_steps) || 4);
         const stepNum = Number(ev.step || ev.step_index) || 1;
         const idx = Math.max(0, Math.min(liveSteps.length - 1, stepNum - 1));
         const st = ev.status || 'run';
-        const val = ev.detail || (st === 'ok' ? 'OK' : st === 'run' ? 'RUNNING…' : st.toUpperCase());
-        liveSteps[idx] = [String(idx + 1).padStart(2, '0'), ev.label || liveSteps[idx][1], val, st];
+        const detail = String(ev.detail || '').replace(/^(?:OK|SKIPPED)\s*[—-]\s*/i, '');
+        liveSteps[idx] = [
+          String(idx + 1).padStart(2, '0'),
+          ev.label || liveSteps[idx][1],
+          syncStatusTag(st, ev.detail),
+          st,
+          detail,
+        ];
+        // Strictly monotonic 10..80% across steps 1..4 (reserving 90% -> 100% for chronicle hydration!)
         const doneCount = liveSteps.filter((r) => r[3] === 'ok' || r[3] === 'warn').length;
-        paintSync(Math.round((doneCount / total) * 4), st === 'run');
+        const activeBump = st === 'run' ? 10 : 0;
+        const pct = Math.min(80, doneCount * 20 + activeBump);
+        paintSync(pct, true, 'SYNCING', 'cyan');
       };
-      paintSync(0, true);
+      paintSync(10, true, 'SYNCING', 'cyan');
       const syncRes = await invoke('run_splash_upgrade_sync', { ignoreEnvOverride }).catch((err) => ({
         ok: false,
         steps: [],
@@ -16080,8 +16220,8 @@
           hold: true,
           steps: envShadow
             ? [
-                ['01', 'KIROKU_BIN env override', after.env_bin_override, 'warn'],
-                ['02', 'Bundled sidecar available', after.sidecar_path, 'ok'],
+                ['01', 'KIROKU_BIN env override', 'MISMATCH', 'warn', shortenSplashPath(after.env_bin_override)],
+                ['02', 'Bundled sidecar binary', 'READY', 'ok', shortenSplashPath(after.sidecar_path)],
               ]
             : liveSteps,
           errorDetail: (syncRes && syncRes.error) || 'Upgrade sync did not complete.',
@@ -16090,18 +16230,21 @@
         return 'held';
       }
 
-      setBootBar({ visible: true, pct: 90, active: true });
+      paintSync(90, true, 'HYDRATING', 'cyan');
       await refreshAll();
-      setBootBar({ visible: true, pct: 100, active: false, done: true });
+      if (!state.overview) return showSplashHydrationError();
+      paintSync(100, false, 'PROTO v3 · READY', 'ok');
+      await new Promise((resolve) => setTimeout(resolve, reduceMotion.matches ? 40 : 240));
       return 'hydrated';
     };
 
-    const runNetworkBootSequence = async () => {
-      setBootBar({ visible: true, pct: 15, active: true });
-      const pf = await invoke('boot_preflight').catch(() => null);
+    const runNetworkBootSequence = async (preflightPromise = null) => {
+      setBootBar({ visible: true, pct: 22, active: true });
+      const pf = await (preflightPromise || invoke('boot_preflight').catch(() => null));
       if (!pf) {
-        setBootBar({ visible: true, pct: 50, active: true });
+        setBootBar({ visible: true, pct: 58, active: true });
         await refreshAll();
+        if (!state.overview) return showSplashHydrationError();
         setBootBar({ visible: true, pct: 100, active: false, done: true });
         return 'hydrated';
       }
@@ -16116,7 +16259,7 @@
           bar: { visible: false },
           hold: true,
           steps: [
-            ['01', 'Config file', pf.config_path || 'config.toml', 'err'],
+            ['01', 'Config file', 'INVALID TOML', 'err', shortenSplashPath(pf.config_path || 'config.toml')],
           ],
           errorDetail: pf.config_error,
           actions: [
@@ -16141,8 +16284,8 @@
           bar: { visible: false },
           hold: true,
           steps: [
-            ['01', 'Chronicle store', pf.store_exists ? 'FOUND' : 'NOT INITIALIZED', pf.store_exists ? 'ok' : 'warn'],
-            ['02', 'Kiroku server binary', pf.binary_version ? `v${pf.binary_version} · READY` : (pf.binary_path ? 'READY' : 'NOT FOUND'), pf.binary_path ? 'ok' : 'warn'],
+            ['01', 'Chronicle store', pf.store_exists ? 'FOUND' : 'NOT INITIALIZED', pf.store_exists ? 'ok' : 'warn', shortenSplashPath(pf.data_dir_path)],
+            ['02', 'Kiroku server binary', pf.binary_version ? `v${pf.binary_version}` : (pf.binary_path ? 'READY' : 'NOT FOUND'), pf.binary_path ? 'ok' : 'warn', pf.binary_path ? shortenSplashPath(pf.binary_path) : 'Install via Agent Handoff or Guided Setup'],
             ['03', 'Detected AI harnesses', `${pf.detected_harnesses_count} FOUND`, pf.detected_harnesses_count ? 'ok' : 'dim'],
           ],
           actions: [
@@ -16166,7 +16309,7 @@
         return runUpgradeSyncFlow(pf, false);
       }
 
-      // 4. Cold boot (store exists, daemon offline) — 3 real discrete steps
+      // 4. Cold boot (store exists, daemon offline) — 3 real discrete steps (held until fully hydrated!)
       if (!pf.daemon_online) {
         setBootSeq({
           showBox: true,
@@ -16211,7 +16354,7 @@
             hold: true,
             steps: [
               ['01', 'Daemon socket', 'UNREACHABLE', 'err'],
-              ['02', 'Server binary', after.binary_path ? (after.binary_version ? `v${after.binary_version}` : 'FOUND') : 'NOT FOUND', after.binary_path ? 'ok' : 'err'],
+              ['02', 'Server binary', after.binary_path ? (after.binary_version ? `v${after.binary_version}` : 'FOUND') : 'NOT FOUND', after.binary_path ? 'ok' : 'err', after.binary_path ? shortenSplashPath(after.binary_path) : ''],
             ],
             errorDetail: (startRes && startRes.detail) || 'Daemon failed to become ready.',
             actions,
@@ -16221,10 +16364,10 @@
         setBootSeq({
           showBox: true,
           title: 'DAEMON STARTUP',
-          badge: `PROTO v${after.daemon_protocol} · READY`,
-          badgeCls: 'ok',
-          bar: { visible: true, pct: 67, active: true },
-          hold: false,
+          badge: `PROTO v${after.daemon_protocol}`,
+          badgeCls: 'cyan',
+          bar: { visible: true, pct: 68, active: true },
+          hold: true,
           steps: [
             ['01', 'Chronicle store', 'READY', 'ok'],
             ['02', 'Kiroku daemon online', after.daemon_pid ? `PID ${after.daemon_pid}` : 'ONLINE', 'ok'],
@@ -16232,19 +16375,243 @@
           ],
         });
         await refreshAll();
-        setBootBar({ visible: true, pct: 100, active: false, done: true });
+        if (!state.overview) return showSplashHydrationError();
+        setBootSeq({
+          showBox: true,
+          title: 'DAEMON STARTUP',
+          badge: `PROTO v${after.daemon_protocol} · READY`,
+          badgeCls: 'ok',
+          bar: { visible: true, pct: 100, active: false, done: true },
+          hold: true,
+          steps: [
+            ['01', 'Chronicle store', 'READY', 'ok'],
+            ['02', 'Kiroku daemon online', after.daemon_pid ? `PID ${after.daemon_pid}` : 'ONLINE', 'ok'],
+            ['03', 'Hydrating chronicle', 'READY', 'ok'],
+          ],
+        });
+        await new Promise((resolve) => setTimeout(resolve, reduceMotion.matches ? 40 : 240));
         return 'hydrated';
       }
 
-      // 5. Warm fast boot (daemon online @ proto v3, no sync needed) — zero box flash, real 2-step bar!
+      // 5. Warm fast boot (daemon online @ proto v3, no sync needed) — zero box flash, smooth real 2-step bar!
       setBootSeq({
         showBox: false,
-        bar: { visible: true, pct: 50, active: true },
+        bar: { visible: true, pct: 54, active: true },
         hold: false,
       });
       await refreshAll();
+      if (!state.overview) return showSplashHydrationError();
       setBootBar({ visible: true, pct: 100, active: false, done: true });
       return 'hydrated';
+    };
+
+    // Dev-only interactive Splash State Preview (inspect all 8 permutations without mutating daemon/DB)
+    state._openSplashPreview = () => {
+      const elSplash = $('boot-splash');
+      const dock = $('boot-preview-dock');
+      if (!elSplash || !dock) return;
+      clearTimeout(bootSplash.finishTimer);
+      clearSplashPreviewTimers();
+      bootSplash.active = true;
+      bootSplash.exiting = false;
+      bootSplash.previewMode = true;
+      bootSplash.holdInteractive = true;
+      bootSplash.startedAt = performance.now();
+      bootSplash.drawnStatic = false;
+      ensureAnimLoop();
+      elSplash.classList.remove('hidden', 'exiting', 'onboarding-active', 'revealed');
+      void elSplash.offsetWidth;
+      elSplash.classList.add('revealed', 'holding');
+
+      const previewStates = [
+        {
+          id: 'warm',
+          label: 'WARM',
+          run: () => {
+            setBootSeq({ showBox: false, bar: { visible: true, pct: 54, active: true }, hold: true });
+            bootSplash.previewTimers.push(setTimeout(() => setBootBar({ visible: true, pct: 100, active: false, done: true }), 720));
+          },
+        },
+        {
+          id: 'cold',
+          label: 'COLD',
+          run: () => {
+            setBootSeq({
+              showBox: true, title: 'DAEMON STARTUP', badge: 'STARTING', badgeCls: 'cyan',
+              bar: { visible: true, pct: 33, active: true }, hold: true,
+              steps: [
+                ['01', 'Chronicle store', 'READY', 'ok'],
+                ['02', 'Launching Kiroku daemon', 'STARTING…', 'run'],
+                ['03', 'Hydrating chronicle', 'PENDING', 'dim'],
+              ],
+            });
+            bootSplash.previewTimers.push(
+              setTimeout(() => setBootSeq({
+                showBox: true, title: 'DAEMON STARTUP', badge: 'PROTO v3', badgeCls: 'cyan',
+                bar: { visible: true, pct: 68, active: true }, hold: true,
+                steps: [
+                  ['01', 'Chronicle store', 'READY', 'ok'],
+                  ['02', 'Kiroku daemon online', 'PID 70093', 'ok'],
+                  ['03', 'Hydrating chronicle', 'LOADING…', 'run'],
+                ],
+              }), 650),
+              setTimeout(() => setBootSeq({
+                showBox: true, title: 'DAEMON STARTUP', badge: 'PROTO v3 · READY', badgeCls: 'ok',
+                bar: { visible: true, pct: 100, active: false, done: true }, hold: true,
+                steps: [
+                  ['01', 'Chronicle store', 'READY', 'ok'],
+                  ['02', 'Kiroku daemon online', 'PID 70093', 'ok'],
+                  ['03', 'Hydrating chronicle', 'READY', 'ok'],
+                ],
+              }), 1350)
+            );
+          },
+        },
+        {
+          id: 'cold-fail',
+          label: 'COLD FAIL',
+          run: () => setBootSeq({
+            showBox: true, title: 'DAEMON STARTUP FAILED', badge: 'OFFLINE', badgeCls: 'err',
+            bar: { visible: false }, hold: true,
+            steps: [
+              ['01', 'Daemon socket', 'UNREACHABLE', 'err'],
+              ['02', 'Server binary', 'v1.5.0', 'ok', '~/Kiroku/bin/kiroku'],
+            ],
+            errorDetail: 'Daemon exited with status 1: address already in use (chronicle.sock).',
+            actions: [
+              { label: 'RETRY', cls: 'mini-btn accent', onClick: () => showToast('Preview: RETRY') },
+              { label: 'OPEN LOGS', cls: 'mini-btn', onClick: () => showToast('Preview: OPEN LOGS') },
+            ],
+          }),
+        },
+        {
+          id: 'sync',
+          label: 'SYNC 1–4',
+          run: () => {
+            const frames = [
+              [10, 'SYNCING', 'cyan', [
+                ['01', 'Drain legacy daemon', 'RUNNING…', 'run', 'Stopping running daemon (proto v2)…'],
+                ['02', 'Verify store & schema migrations', 'PENDING', 'dim'],
+                ['03', 'Sync CLI binary & AI harnesses', 'PENDING', 'dim'],
+                ['04', 'Launch Kiroku daemon (proto v3)', 'PENDING', 'dim'],
+              ]],
+              [30, 'SYNCING', 'cyan', [
+                ['01', 'Drain legacy daemon', 'OK', 'ok', 'Stopped daemon PID 11517 (proto v2).'],
+                ['02', 'Verify store & schema migrations', 'RUNNING…', 'run', 'Running kiroku verify…'],
+                ['03', 'Sync CLI binary & AI harnesses', 'PENDING', 'dim'],
+                ['04', 'Launch Kiroku daemon (proto v3)', 'PENDING', 'dim'],
+              ]],
+              [50, 'SYNCING', 'cyan', [
+                ['01', 'Drain legacy daemon', 'OK', 'ok', 'Stopped daemon PID 11517 (proto v2).'],
+                ['02', 'Verify store & schema migrations', 'OK', 'ok', 'Store verified and schema migrations up to date.'],
+                ['03', 'Sync CLI binary & AI harnesses', 'RUNNING…', 'run', 'Syncing standalone CLI & AI harnesses…'],
+                ['04', 'Launch Kiroku daemon (proto v3)', 'PENDING', 'dim'],
+              ]],
+              [70, 'SYNCING', 'cyan', [
+                ['01', 'Drain legacy daemon', 'OK', 'ok', 'Stopped daemon PID 11517 (proto v2).'],
+                ['02', 'Verify store & schema migrations', 'OK', 'ok', 'Store verified and schema migrations up to date.'],
+                ['03', 'Sync CLI binary & AI harnesses', 'OK', 'ok', 'Updated ~/Kiroku/bin/kiroku · 4 harnesses synced.'],
+                ['04', 'Launch Kiroku daemon (proto v3)', 'RUNNING…', 'run', 'Launching Kiroku daemon…'],
+              ]],
+              [100, 'PROTO v3 · READY', 'ok', [
+                ['01', 'Drain legacy daemon', 'OK', 'ok', 'Stopped daemon PID 11517 (proto v2).'],
+                ['02', 'Verify store & schema migrations', 'OK', 'ok', 'Store verified and schema migrations up to date.'],
+                ['03', 'Sync CLI binary & AI harnesses', 'OK', 'ok', 'Updated ~/Kiroku/bin/kiroku · 4 harnesses synced.'],
+                ['04', 'Launch Kiroku daemon (proto v3)', 'OK', 'ok', 'Daemon online PID 70093 (proto v3).'],
+              ]],
+            ];
+            frames.forEach(([pct, badge, cls, steps], i) => {
+              bootSplash.previewTimers.push(setTimeout(() => {
+                setBootSeq({
+                  showBox: true, title: 'SYNCHRONIZING INSTALLATION', badge, badgeCls: cls,
+                  bar: { visible: true, pct, active: pct < 100, done: pct >= 100 }, hold: true, steps,
+                });
+              }, i * 580));
+            });
+          },
+        },
+        {
+          id: 'shadow',
+          label: 'BIN SHADOW',
+          run: () => setBootSeq({
+            showBox: true, title: 'KIROKU_BIN OVERRIDE MISMATCH', badge: 'ACTION REQUIRED', badgeCls: 'warn',
+            bar: { visible: false }, hold: true,
+            steps: [
+              ['01', 'KIROKU_BIN env override', 'MISMATCH', 'warn', '~/.local/bin/kiroku (v1.4.12 · proto v2)'],
+              ['02', 'Bundled sidecar binary', 'READY', 'ok', 'Kiroku Chronicle.app/Contents/MacOS/kiroku'],
+            ],
+            errorDetail: 'Running daemon reports protocol v2 (requires v3). Switch to the bundled sidecar binary or update KIROKU_BIN.',
+            actions: [
+              { label: 'USE BUNDLED SERVER', cls: 'mini-btn accent', onClick: () => showToast('Preview: USE BUNDLED SERVER') },
+              { label: 'RETRY', cls: 'mini-btn', onClick: () => showToast('Preview: RETRY') },
+              { label: 'OPEN LOGS', cls: 'mini-btn', onClick: () => showToast('Preview: OPEN LOGS') },
+            ],
+          }),
+        },
+        {
+          id: 'fresh',
+          label: 'FRESH',
+          run: () => setBootSeq({
+            showBox: true, title: 'FIRST-TIME SETUP', badge: 'NEW STORE', badgeCls: 'cyan',
+            bar: { visible: false }, hold: true,
+            steps: [
+              ['01', 'Chronicle store', 'NOT INITIALIZED', 'warn', '~/Kiroku/data'],
+              ['02', 'Kiroku server binary', 'v1.5.0', 'ok', '~/Kiroku/bin/kiroku'],
+              ['03', 'Detected AI harnesses', '5 FOUND', 'ok'],
+            ],
+            actions: [
+              { label: 'AGENT HANDOFF', cls: 'mini-btn accent', onClick: () => showToast('Preview: AGENT HANDOFF (in-splash)') },
+              { label: 'GUIDED SETUP →', cls: 'mini-btn', onClick: () => showToast('Preview: GUIDED SETUP (in-splash)') },
+            ],
+          }),
+        },
+        {
+          id: 'cfg-err',
+          label: 'BAD CONFIG',
+          run: () => setBootSeq({
+            showBox: true, title: 'CONFIGURATION ERROR', badge: 'SYNTAX ERROR', badgeCls: 'err',
+            bar: { visible: false }, hold: true,
+            steps: [
+              ['01', 'Config file', 'INVALID TOML', 'err', '~/Kiroku/data/config.toml'],
+            ],
+            errorDetail: 'config.toml parse error: expected `=` after key at line 42 column 12',
+            actions: [
+              { label: 'OPEN CONFIG', cls: 'mini-btn accent', onClick: () => showToast('Preview: OPEN CONFIG') },
+              { label: 'RETRY', cls: 'mini-btn', onClick: () => showToast('Preview: RETRY') },
+            ],
+          }),
+        },
+        {
+          id: 'hydrate-err',
+          label: 'HYDRATE ERR',
+          run: () => showSplashHydrationError('RPC timeout waiting for chronicle/overview on chronicle.sock'),
+        },
+      ];
+
+      let activeId = 'warm';
+      const paintDock = () => {
+        clear(dock);
+        dock.appendChild(el('span', 'boot-preview-lbl', 'SPLASH PREVIEW'));
+        previewStates.forEach((ps) => {
+          const b = el('button', 'mini-btn' + (ps.id === activeId ? ' active' : ''), ps.label);
+          b.type = 'button';
+          b.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            clearSplashPreviewTimers();
+            activeId = ps.id;
+            paintDock();
+            ps.run();
+          });
+          dock.appendChild(b);
+        });
+        const exitBtn = el('button', 'mini-btn danger', '✕ EXIT');
+        exitBtn.type = 'button';
+        exitBtn.addEventListener('click', (ev) => { ev.stopPropagation(); dismissBootSplash(true); });
+        dock.appendChild(exitBtn);
+      };
+      dock.classList.remove('hidden');
+      paintDock();
+      previewStates[0].run();
     };
 
     const finishSplashToApp = () => {
@@ -16269,8 +16636,9 @@
       }, 1500);
     };
 
-    // Start preflight + hydration off the main thread immediately while preparing Frame 1 of the 3D splash.
-    const bootOutcome = runNetworkBootSequence();
+    // Kick off fast read-only preflight off the main thread while preparing Frame 1,
+    // without touching the progress bar until the window is actually visible!
+    const preflightPromise = invoke('boot_preflight').catch(() => null);
 
     // Ensure embedded WOFF2 fonts + initial 3D frame are painted before revealing the window
     // (capped tightly so hidden-window rAF throttling on macOS/Windows/Wayland can never stall launch).
@@ -16284,10 +16652,12 @@
       new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
       new Promise((resolve) => setTimeout(resolve, 90)),
     ]);
-    bootSplash.startedAt = performance.now();
-    drawBootSplash3D(bootSplash.startedAt);
     try { await invoke('show_main_window'); } catch (_) { /* browser / headless harness */ }
     bootSplash.startedAt = performance.now();
+    const splashRevealEl = $('boot-splash');
+    if (splashRevealEl) splashRevealEl.classList.add('revealed');
+    drawBootSplash3D(bootSplash.startedAt);
+    const bootOutcome = runNetworkBootSequence(preflightPromise);
 
     // Silently warm secondary views (Chapters, Core/Facts, Hubs, Embedder Catalog, Setup & Backfill)
     // off the main thread after boot so every tab & wizard step opens instantaneously with zero pop-in.
