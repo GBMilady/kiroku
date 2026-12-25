@@ -7575,8 +7575,8 @@
         cursor: [{ key: 'cursor_dir', field: 'paths_cursor_dir', label: 'Cursor User Dir', ph: '~/Library/Application Support/Cursor/User', list: false }],
         opencode: [{ key: 'opencode_db_path', field: 'paths_opencode_db_path', label: 'OpenCode SQLite DB', ph: '~/.local/share/opencode/opencode.db', list: false }],
         hermes: [
-          { key: 'hermes_profiles', field: 'paths_hermes_profiles', label: 'Hermes Profiles Allowlist', ph: 'leona', list: true },
-          { key: 'hermes_state_db', field: 'paths_hermes_state_db', label: 'Hermes Root state.db Override', ph: '~/.hermes/state.db (or /dev/null)', list: false },
+          { key: 'hermes_profiles', field: 'paths_hermes_profiles', label: 'Hermes Profiles Allowlist', ph: 'Add profile name…', list: true },
+          { key: 'hermes_state_db', field: 'paths_hermes_state_db', label: 'Hermes Root state.db Override', ph: '~/.hermes/state.db', hint: 'Leave blank for default ~/.hermes/state.db, or set /dev/null to ignore root and watch only the named profiles above.', list: false },
         ],
         grok: [{ key: 'grok_sessions_dir', field: 'paths_grok_sessions_dir', label: 'Grok Sessions Dir', ph: '~/.grok/sessions', list: false }],
         omp: [{ key: 'pi_omp_dirs', field: 'paths_pi_omp_dirs', label: 'Pi / OMP Session Dirs', ph: '~/.omp/agent/sessions', list: true }],
@@ -7601,7 +7601,7 @@
           const left = el('div', 'lbar-ident');
           const isOrch = h.kind === 'orchestrator';
           left.append(
-            makeAgentAvatar(h.slug, { size: 22, harness: h.slug }),
+            makeHarnessBadge(h.slug, 22),
             el('span', 'mono-strong', h.name),
             ...(isOrch ? [el('span', 'orch-pill', 'ORCHESTRATOR')] : []),
             el('span', 'mono-dim', h.detected ? 'detected' : 'not found')
@@ -7613,14 +7613,18 @@
               ? (isOrch ? 'INHERITED ✓' : isHermes ? 'PLUGIN ✓' : 'WIRED ✓')
               : (isOrch ? 'WIRE CLIS' : 'NOT WIRED')));
           if (pathSpecs.length && cfgOrig) {
-            const btnPath = el('button', 'mini-btn' + (isEditingPaths ? ' active' : ''), hasOverride ? 'PATHS •' : 'PATHS');
+            const btnPath = el('button', 'mini-btn' + (isEditingPaths ? ' active' : ''));
             btnPath.type = 'button';
+            btnPath.append(el('span', '', 'PATHS'));
+            if (hasOverride) btnPath.appendChild(el('span', 'path-ov-dot'));
             btnPath.title = 'Configure custom install or transcript paths in config.toml';
             btnPath.addEventListener('click', () => {
               s.editHarnessSlug = isEditingPaths ? null : h.slug;
               renderSetupWizard();
             });
             right.appendChild(btnPath);
+          } else {
+            right.appendChild(el('span', ''));
           }
           if (APPLY_HARNESSES.has(h.slug)) {
             const btnLabel = isHermes
@@ -7656,6 +7660,7 @@
                 inp.value = draftVals[sp.key];
                 inp.addEventListener('input', () => { draftVals[sp.key] = inp.value; });
                 f.appendChild(inp);
+                if (sp.hint) f.appendChild(el('div', 'harness-path-hint', sp.hint));
               }
               drawer.appendChild(f);
             });
@@ -7766,17 +7771,59 @@
         return;
       }
       body.appendChild(el('div', 'cfg-desc',
-        'Backpropagation indexes your past chat logs into raw_index and generates a self-authoring prompt per lineage so each AI can write its own autobiographical memories.'));
+        'Import your past AI chat history into Kiroku and generate a personal catch-up prompt for each AI lineage so they can write their own memories in their own voice.'));
 
       const gScan = el('div', 'cfg-group');
       const scanHead = makeGroupTitle('DISCOVERED TRANSCRIPTS & LINEAGE ROUTING');
       scanHead.classList.add('with-action');
+      const scanActs = el('div', 'reader-actions');
+      const unmappedModels = (s.discover && s.discover.models_discovered || []).filter((m) => m.is_fallback && m.model_name);
+      if (unmappedModels.length) {
+        const btnAutoMap = el('button', 'mini-btn accent', `AUTO-ASSIGN UNMAPPED (${unmappedModels.length})`);
+        btnAutoMap.type = 'button';
+        btnAutoMap.disabled = Boolean(s.busy) || !state.configOriginal;
+        btnAutoMap.addEventListener('click', async () => {
+          s.busy = `Auto-assigning ${unmappedModels.length} unmapped model(s)…`;
+          renderSetupWizard();
+          try {
+            const changes = [];
+            unmappedModels.forEach((m) => {
+              const tail = String(m.model_name).split('/').pop().replace(/^~/, '').toLowerCase();
+              const base = tail.split(/[-_:.\s]+/).filter(Boolean)[0] || 'custom';
+              const slug = base.replace(/[^a-z0-9_]/g, '').slice(0, 20) || 'custom';
+              changes.push({ section: 'aliases', key: m.model_name, value: slug });
+            });
+            await invoke('save_config_patch', {
+              req: {
+                expected_sha256: state.configOriginal.config_sha256 || '',
+                changes,
+                sleep_agents: null,
+                reload_daemon: false,
+              },
+            });
+            const cfg = await invoke('get_config_redacted');
+            state.configOriginal = cfg;
+            if (state.configDraft) Object.assign(state.configDraft, JSON.parse(JSON.stringify(cfg)));
+            s.discover = await invoke('discover_backfill');
+            showToast(`Assigned ${changes.length} best-guess lineage alias(es)`);
+          } catch (err) {
+            reportFault('AUTO-ASSIGN FAILED')(err);
+          } finally {
+            s.busy = null;
+            renderSetupWizard();
+          }
+        });
+        scanActs.appendChild(btnAutoMap);
+      }
       const btnScan = el('button', 'mini-btn', 'RE-SCAN');
       btnScan.type = 'button';
       btnScan.disabled = Boolean(s.busy) || !st.kiroku_bin;
       btnScan.addEventListener('click', () => runBackfillDiscover({ quiet: false }));
-      scanHead.appendChild(btnScan);
+      scanActs.appendChild(btnScan);
+      scanHead.appendChild(scanActs);
       gScan.appendChild(scanHead);
+      gScan.appendChild(el('div', 'cfg-desc',
+        'Kiroku scans your installed harnesses automatically and assigns each model to its best-guess lineage out of the gate. Keep the defaults or click REMAP on any model to merge, split, or name a new lineage.'));
 
       if (s.discover) {
         const disc = s.discover;
@@ -7793,13 +7840,15 @@
         };
         const hStrip = el('div', 'harness-stats-bar');
         hStrip.appendChild(el('span', 'harness-total-metric', `${fmtNum(disc.total_turns)} TURNS`));
+        const hItems = el('div', 'harness-stat-items');
         disc.harnesses.forEach(([h, n]) => {
           const [label, iconSlug] = HARNESS_META[h] || [h.replace(/_/g, ' '), null];
           const item = el('span', 'harness-stat-item');
           if (iconSlug) item.appendChild(makeHarnessBadge(iconSlug, 15));
           item.append(el('span', 'harness-stat-name', label), el('span', 'harness-stat-num', fmtNum(n)));
-          hStrip.appendChild(item);
+          hItems.appendChild(item);
         });
+        hStrip.appendChild(hItems);
         gScan.appendChild(hStrip);
 
         if (disc.by_agent && disc.by_agent.length) {
@@ -7836,11 +7885,11 @@
             linName.style.color = linColor;
             linTarget.append(makeAgentAvatar(m.resolved_lineage, { size: 22 }), linName);
             right.append(el('span', 'mono-dim', '→'), linTarget);
-            if (m.is_fallback) right.appendChild(el('span', 'embed-tag warn', 'FALLBACK'));
+            if (m.is_fallback) right.appendChild(el('span', 'embed-tag warn', 'UNMAPPED'));
 
             const isEditing = s.remapModel === m.model_name;
             if (m.model_name) {
-              const btnToggle = el('button', 'mini-btn remap-btn' + (m.is_fallback ? ' accent' : ''), isEditing ? 'CANCEL' : 'REMAP');
+              const btnToggle = el('button', 'mini-btn remap-btn' + (m.is_fallback ? ' accent' : ''), isEditing ? 'CANCEL' : (m.is_fallback ? 'ASSIGN' : 'REMAP'));
               btnToggle.type = 'button';
               btnToggle.disabled = Boolean(s.busy);
               btnToggle.addEventListener('click', () => {
@@ -7857,8 +7906,8 @@
               let picked = m.resolved_lineage || (state.configOriginal && state.configOriginal.default_agent_id) || 'default';
               const sel = makeSelect(existingOpts, picked, (v) => { picked = v; customInp.value = ''; }, { searchable: true });
               const customInp = el('input', 'tact-input map-mini-inp');
-              customInp.placeholder = 'or new lineage…';
-              const btnSave = el('button', 'mini-btn accent remap-save-btn', 'SAVE ALIAS');
+              customInp.placeholder = 'or type new lineage name…';
+              const btnSave = el('button', 'mini-btn accent remap-save-btn', 'SAVE');
               btnSave.type = 'button';
               btnSave.disabled = Boolean(s.busy);
               const commit = () => {
@@ -7869,7 +7918,7 @@
               };
               btnSave.addEventListener('click', commit);
               customInp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); commit(); } });
-              editor.append(el('span', 'meta-k', 'ROUTE TO'), sel, customInp, btnSave);
+              editor.append(el('span', 'meta-k', 'ASSIGN TO'), sel, customInp, btnSave);
               row.appendChild(editor);
             }
 
@@ -7921,8 +7970,8 @@
       }
       const targetOpts = [{ value: '', label: 'ALL DISCOVERED LINEAGES' }, ...defaultLineageOptions('')];
       gRun.appendChild(makeRow(
-        'Filter Lineage (Optional)',
-        'Generate a prompt for one specific lineage, or leave as ALL.',
+        'Generate Catch-Up Prompts For',
+        'Leave on ALL DISCOVERED LINEAGES to generate a catch-up prompt for every AI, or pick one lineage to run first.',
         makeSelect(targetOpts, s.backfillTarget, (v) => { s.backfillTarget = v; }, { searchable: true })
       ));
       gRun.appendChild(makeRow(
@@ -7960,14 +8009,10 @@
       const prompts = freshRun ? s.backfillResult.prompts : (st.existing_prompts || []);
       if (prompts.length) {
         const gPrompts = el('div', 'cfg-group');
-        gPrompts.appendChild(makeGroupTitle(
-          freshRun
-            ? `READY-TO-PASTE SELF-AUTHORING PROMPTS (${prompts.length})`
-            : `SAVED SELF-AUTHORING PROMPTS (${prompts.length})`
-        ));
+        gPrompts.appendChild(makeGroupTitle(`LINEAGE CATCH-UP PROMPTS (${prompts.length})`));
         gPrompts.appendChild(el('div', 'cfg-desc', freshRun
-          ? 'Paste each prompt into a chat with that AI lineage so it reads its extracted digest and authors its own first-person memories.'
-          : 'Previously generated on disk. Click INDEX & GENERATE PROMPTS below to build fresh prompts for all discovered lineages.'));
+          ? 'Paste a lineage’s prompt into a chat with that AI (e.g. paste OPUS’s prompt into Claude) so it reads its imported past chats and writes its own memories.'
+          : 'Paste a lineage’s prompt into a chat with that AI so it can read its imported past chats and write its own memories. Click INDEX & GENERATE PROMPTS below to refresh these anytime.'));
         const plist = el('div', 'prompt-list');
         prompts.forEach((p) => {
           const card = el('div', 'prompt-card');
@@ -8030,10 +8075,10 @@
       }
 
       const g = el('div', 'cfg-group');
-      g.appendChild(makeGroupTitle('FALLBACK LINEAGE (`defaults.agent_id`)'));
+      g.appendChild(makeGroupTitle('MASTER FALLBACK LINEAGE (`defaults.agent_id`)'));
       g.appendChild(makeRow(
-        'Default / Fallback Lineage',
-        'Now that your lineages are mapped, choose which identity handles any call that omits KIROKU_AGENT_ID.',
+        'Master Fallback Identity',
+        'Handles any tool call or unconfigured harness that does not set a per-harness KIROKU_AGENT_ID.',
         makeSelect(baseOpts, currentVal, (v) => { d.agent_id = v; renderSetupWizard(); }, { searchable: true })
       ));
       const activeName = (d.agent_id || 'default').toUpperCase();
@@ -8042,11 +8087,92 @@
       const left = el('div', 'fallback-preview-ident');
       const nm = el('span', 'fallback-preview-name', activeName);
       nm.style.color = colorFor(d.agent_id || 'default');
-      left.append(makeAgentAvatar(d.agent_id || 'default', { size: 30 }), nm, el('span', 'mono-dim', 'active fallback identity'));
+      left.append(makeAgentAvatar(d.agent_id || 'default', { size: 30 }), nm, el('span', 'mono-dim', 'master fallback identity'));
       const changed = Boolean(cfg && cfg.default_agent_id !== d.agent_id);
       summary.append(left, el('span', changed ? 'embed-tag rec' : 'wired-pill', changed ? 'UNSAVED' : 'SAVED ✓'));
       g.appendChild(summary);
       body.appendChild(g);
+
+      // Per-harness default identity assignments (clamped to each harness's available lineages!)
+      const detectedHarnesses = ((state.ops && state.ops.harnesses) || [])
+        .filter((h) => h.detected && h.kind !== 'orchestrator' && h.slug !== 'hermes');
+      if (detectedHarnesses.length) {
+        s.finishHarnessAgents = s.finishHarnessAgents || {};
+        const gH = el('div', 'cfg-group');
+        gH.appendChild(makeGroupTitle('PER-HARNESS DEFAULT IDENTITIES'));
+        gH.appendChild(el('div', 'cfg-desc',
+          'Each AI harness can default to its own primary lineage (clamped to models available in that harness).'));
+        const hList = el('div', 'finish-harness-list');
+        detectedHarnesses.forEach((h) => {
+          const probed = Array.isArray(h.available_lineages) && h.available_lineages.length
+            ? h.available_lineages
+            : null;
+          const opts = [];
+          const seenH = new Set();
+          (probed || []).forEach((raw) => {
+            const k = String(raw || '').trim().toLowerCase();
+            if (!k || seenH.has(k)) return;
+            seenH.add(k);
+            const disp = lineageNameFor(k);
+            const mod = mappedModelFor(k, h.slug);
+            const sub = mod && mod.toLowerCase() !== k ? `${k} · ${mod}` : (disp.toLowerCase() === k ? '' : k);
+            opts.push({ value: k, label: disp, sub, color: colorFor(k), agentId: k });
+          });
+          const unconfigured = !opts.length;
+          if (unconfigured) {
+            opts.push({ value: '', label: 'NOT CONFIGURED', sub: 'No models detected' });
+          }
+          const wiredCur = (h.wired_agent_id || '').toLowerCase();
+          const curSel = s.finishHarnessAgents[h.slug]
+            || (wiredCur && seenH.has(wiredCur) ? wiredCur : (opts[0] ? opts[0].value : ''));
+          if (!unconfigured) s.finishHarnessAgents[h.slug] = curSel;
+
+          const row = el('div', 'finish-harness-row');
+          const idWrap = el('div', 'lbar-ident');
+          idWrap.append(
+            makeHarnessBadge(h.slug, 20),
+            el('span', 'mono-strong', h.name),
+            el('span', 'mono-dim', h.mcp_wired ? 'wired' : 'unwired')
+          );
+          const sel = makeSelect(
+            opts,
+            curSel,
+            (v) => { s.finishHarnessAgents[h.slug] = v; renderSetupWizard(); },
+            { searchable: opts.length > 8, disabled: unconfigured || opts.length <= 1 }
+          );
+          const canApply = APPLY_HARNESSES.has(h.slug) && !unconfigured && Boolean(st.kiroku_bin);
+          const btnAct = el('button', 'mini-btn' + (canApply && curSel !== wiredCur ? ' accent' : ''), canApply ? 'APPLY' : 'COPY CFG');
+          btnAct.type = 'button';
+          btnAct.disabled = Boolean(s.busy) || unconfigured;
+          btnAct.addEventListener('click', async () => {
+            if (canApply) {
+              s.busy = `Applying ${curSel.toUpperCase()} default to ${h.name}…`;
+              renderSetupWizard();
+              try {
+                const bud = (h.agent_budgets && h.agent_budgets[curSel]) || (h.slug === 'claude' ? 16384 : 8192);
+                await invoke('apply_harness_mcp', { harness: h.slug, agentId: curSel, budget: bud });
+                await refreshAll();
+                showToast(`${h.name} default set to ${curSel.toUpperCase()}`);
+              } catch (err) {
+                reportFault('HARNESS APPLY FAILED')(err);
+              } finally {
+                s.busy = null;
+                renderSetupWizard();
+              }
+            } else {
+              const prevAg = state.wizardAgent;
+              state.wizardAgent = curSel || currentVal;
+              const snip = buildHarnessPreview(h).config;
+              state.wizardAgent = prevAg;
+              copyText(snip, `${h.name} CONFIG`);
+            }
+          });
+          row.append(idWrap, sel, btnAct);
+          hList.appendChild(row);
+        });
+        gH.appendChild(hList);
+        body.appendChild(gH);
+      }
 
       const btnBack = el('button', 'mini-btn', '← BACKFILL');
       btnBack.type = 'button';
@@ -9877,44 +10003,46 @@
     ));
   }
 
+  const KNOWN_LINEAGE_NAMES = {
+    neon: 'Neon-chan',
+    opus: 'Opus',
+    mythos: 'Mythos-chan',
+    sonnet: 'Sonnet',
+    haiku: 'Haiku',
+    grok: 'Grok',
+    savant: 'SubQ Savant',
+    astra: 'Sol / Astra',
+    qwen: 'Qwen4-Cyber',
+    leona: 'Leona',
+    carbon: 'Carbon',
+    helium: 'Helium-chan',
+  };
+
+  function lineageNameFor(id) {
+    const k = String(id || '').toLowerCase();
+    const overviewLineages = (state.overview && Array.isArray(state.overview.lineages)) ? state.overview.lineages : [];
+    const ov = overviewLineages.find((l) => String(l.agent_id || '').toLowerCase() === k);
+    if (ov && ov.display_name) return ov.display_name;
+    const ident = agentIdentityFor(k);
+    if (ident && ident.display_name) return ident.display_name;
+    return KNOWN_LINEAGE_NAMES[k] || k.replace(/[-_]+/g, ' ').replace(/\b[a-z]/g, (c) => c.toUpperCase());
+  }
+
+  function mappedModelFor(id, harnessSlug) {
+    const k = String(id || '').toLowerCase();
+    const cfg = state.configOriginal;
+    const sleepAgents = (cfg && Array.isArray(cfg.sleep_agents)) ? cfg.sleep_agents : [];
+    const sa = sleepAgents.find((a) => String(a.agent_id || '').toLowerCase() === k
+      && (!harnessSlug || !a.harness || a.harness.toLowerCase() === harnessSlug.toLowerCase()
+        || (harnessSlug === 'antigravity' && a.harness.toLowerCase() === 'agy')));
+    return sa && sa.model && sa.model !== 'default' ? sa.model : '';
+  }
+
   function mountWizardControls() {
     const mount = $('wiz-agent');
     if (!mount) return;
     clear(mount);
-    const knownNames = {
-      neon: 'Neon-chan',
-      opus: 'Opus',
-      mythos: 'Mythos-chan',
-      sonnet: 'Sonnet',
-      haiku: 'Haiku',
-      grok: 'Grok',
-      savant: 'SubQ Savant',
-      astra: 'Sol / Astra',
-      qwen: 'Qwen4-Cyber',
-      leona: 'Leona',
-      carbon: 'Carbon',
-      helium: 'Helium-chan',
-    };
     const cfg = state.configOriginal;
-    const overviewLineages = (state.overview && Array.isArray(state.overview.lineages)) ? state.overview.lineages : [];
-    const sleepAgents = (cfg && Array.isArray(cfg.sleep_agents)) ? cfg.sleep_agents : [];
-    const prettyFallbackName = (slug) => slug.replace(/[-_]+/g, ' ').replace(/\b[a-z]/g, (c) => c.toUpperCase());
-    const lineageNameFor = (id) => {
-      const k = String(id || '').toLowerCase();
-      const ov = overviewLineages.find((l) => String(l.agent_id || '').toLowerCase() === k);
-      if (ov && ov.display_name) return ov.display_name;
-      const ident = agentIdentityFor(k);
-      if (ident && ident.display_name) return ident.display_name;
-      return knownNames[k] || prettyFallbackName(k);
-    };
-    const mappedModelFor = (id, harnessSlug) => {
-      const k = String(id || '').toLowerCase();
-      const sa = sleepAgents.find((a) => String(a.agent_id || '').toLowerCase() === k
-        && (!harnessSlug || !a.harness || a.harness.toLowerCase() === harnessSlug.toLowerCase()
-          || (harnessSlug === 'antigravity' && a.harness.toLowerCase() === 'agy')));
-      const m = sa && sa.model && sa.model !== 'default' ? sa.model : '';
-      return m;
-    };
 
     if (!state.selectedHarnessSlug && state.ops && Array.isArray(state.ops.harnesses)) {
       const firstDet = state.ops.harnesses.find((h) => h.detected) || state.ops.harnesses[0];
