@@ -7551,9 +7551,24 @@
 
         const polSel = makeSelect(
           [
-            { value: 'kiroku_only', label: 'KIROKU_ONLY', sub: 'Memory MCP only', color: token('emerald') },
-            { value: 'read_only', label: 'READ_ONLY', sub: 'Epistemic inspect', color: token('cyan') },
-            { value: 'autonomous', label: 'AUTONOMOUS', sub: 'Full dream-lab', color: token('amber') },
+            {
+              value: 'kiroku_only',
+              label: 'MEMORY ONLY',
+              desc: 'Consolidate memories via Kiroku MCP only — no files, shell, or web',
+              color: token('emerald'),
+            },
+            {
+              value: 'read_only',
+              label: 'INSPECT ONLY',
+              desc: 'Read files & verify claims in workdir — no edits or shell writes',
+              color: token('cyan'),
+            },
+            {
+              value: 'autonomous',
+              label: 'AUTONOMOUS',
+              desc: 'Full tools in workdir — explore, prototype & leave morning notes',
+              color: token('amber'),
+            },
           ],
           eff.policy,
           (nextVal) => {
@@ -8272,7 +8287,7 @@
 
   function makeOptionRow(opt, active) {
     const disabled = Boolean(opt.disabled);
-    const btn = el('button', 'cselect-opt' + (active ? ' active' : '') + (disabled ? ' disabled' : ''));
+    const btn = el('button', 'cselect-opt' + (active ? ' active' : '') + (disabled ? ' disabled' : '') + (opt.desc ? ' has-desc' : ''));
     btn.type = 'button';
     btn.tabIndex = -1;
     btn.setAttribute('role', 'option');
@@ -8287,7 +8302,13 @@
     if (lead) left.appendChild(lead);
     left.appendChild(el('span', '', opt.label));
     if (opt.sub) left.appendChild(el('span', 'cselect-sub', opt.sub));
-    btn.append(left, el('span', 'cselect-check', '▪'));
+    if (opt.desc) {
+      const stack = el('span', 'cselect-opt-stack');
+      stack.append(left, el('span', 'cselect-desc', opt.desc));
+      btn.append(stack, el('span', 'cselect-check', '▪'));
+    } else {
+      btn.append(left, el('span', 'cselect-check', '▪'));
+    }
     return btn;
   }
 

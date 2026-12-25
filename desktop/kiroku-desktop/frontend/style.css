@@ -2675,6 +2675,13 @@ button:disabled { cursor: not-allowed; }
 }
 .reembed-foot { justify-content: flex-end; }
 .cselect-opt-left { display: inline-flex; align-items: center; gap: 8px; min-width: 0; white-space: nowrap; }
+.cselect-opt.has-desc { align-items: flex-start; padding: 9px 11px; }
+.cselect-opt-stack { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }
+.cselect-desc {
+  padding-left: 16px; font-family: var(--sans); font-size: 11px; font-weight: 500;
+  line-height: 1.35; color: var(--text-dim); white-space: normal; max-width: 280px;
+}
+.cselect-opt.active .cselect-desc { color: var(--text); }
 .cselect-check { font-size: 11px; font-weight: 900; color: var(--cyan); opacity: 0; }
 .cselect-opt.active .cselect-check { opacity: 1; }
 
