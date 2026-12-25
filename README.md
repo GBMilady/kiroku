@@ -312,7 +312,7 @@ Because Kiroku keys memory by **agent identity** rather than orchestrator, every
   # Generate native Streamable HTTP configs + universal `kiroku mcp --remote` stdio-bridge configs:
   kiroku install-mcp --http http://100.x.y.z:47717/mcp --agent-id opus
   ```
-  *(Zero-token-on-wire `KirokuHMAC-SHA256` mutual request+response auth for `kiroku mcp --remote` & Windows daemon shims, constant-time Bearer auth for external Streamable HTTP clients, trusted-owner multi-lineage scope over private Tailscale/WireGuard links, strict loopback-only gating on `chronicle/*` and `daemon/status` RPCs so remote token holders cannot bypass lineage isolation, non-loopback cleartext HTTP refusal unless `--allow-insecure-http`, strict `Origin` rejection against localhost CSRF, and strict loopback `Host` validation against DNS rebinding.)*
+  *(Zero-token-on-wire `KirokuHMAC-SHA256` mutual request+response auth for `kiroku mcp --remote` & Windows daemon shims, constant-time Bearer auth for external Streamable HTTP clients, trusted-owner multi-lineage scope over private Tailscale/WireGuard links—or optional `[http] locked_agent_id = "<agent>"` / `KIROKU_HTTP_LOCKED_AGENT_ID` to pin non-loopback peers to a single lineage principal—strict loopback-only gating on `chronicle/*` and `daemon/status` RPCs, non-loopback cleartext HTTP refusal unless `--allow-insecure-http`, strict `Origin` rejection against localhost CSRF, and strict fail-closed loopback `Host` validation against DNS rebinding.)*
 
 ---
 

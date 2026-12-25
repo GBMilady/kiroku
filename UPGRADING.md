@@ -154,15 +154,16 @@ Kiroku Chronicle (`v1.5.0+`, Tauri v2) shares the exact same SQLite store, `conf
 
 - **Store discovery order (`resolve_db_path()`):**
   1. `KIROKU_DESKTOP_DB` (existing DB file only)
-  2. `KIROKU_DATA_DIR` / `NEON_CHRONICLE_DATA_DIR` (works for both fresh and existing stores; prefers `chronicle.db`, falls back to legacy `kiroku.db`)
-  3. Default platform target (`$XDG_DATA_HOME/kiroku/chronicle.db`, `%LOCALAPPDATA%\kiroku\chronicle.db`, or `~/.local/share/kiroku/chronicle.db`) and existing candidates (`~/Kiroku/data/chronicle.db`, legacy `kiroku.db` in default dir, `~/Kiroku/data/kiroku.db`, `~/.local/share/kiroku/kiroku.db`)
-- **4-step Splash Upgrade Sync:** On launch, Chronicle detects older daemons/schemas and runs:
-  1. **Drain legacy daemon** (stops any running proto `< 3` daemon)
+  2. `KIROKU_DATA_DIR` / `NEON_CHRONICLE_DATA_DIR` (works for both fresh and existing stores; prefers `chronicle.db`, falls back to legacy `kiroku.db` and never lets a 0-byte file shadow a real DB)
+  3. Persisted `preferred_data_dir` from `desktop_prefs.json` (set via the **LOCATE EXISTING STORE** picker on the First-Time Setup splash, surviving Dock/Finder/Start-Menu launches that do not inherit shell env vars)
+  4. Portable CLI sibling `<exe_root>/data` (when a CLI lives under `<exe_root>/bin`), default platform target (`$XDG_DATA_HOME/kiroku/chronicle.db`, `%LOCALAPPDATA%\kiroku\chronicle.db`, or `~/.local/share/kiroku/chronicle.db`), and existing candidates (`~/Kiroku/data/chronicle.db`, legacy `kiroku.db`) — refusing silent shadowing if both non-empty `chronicle.db` and `kiroku.db` coexist in one directory
+- **4-step Splash Upgrade Sync:** On launch, Chronicle detects older daemons/schemas (and first-time CLI handoffs) and runs:
+  1. **Drain legacy daemon** (stops any running proto `< 3` daemon — including Windows `v1.4.x` daemons holding `.daemon.lock`)
   2. **Verify store & schema migrations** (fail-closed `kiroku verify`, creating `v4-to-v5` rollback snapshot automatically)
-  3. **Sync CLI binary & AI harnesses** (AMFI-safe stage-and-rename sync from bundled sidecar to standalone CLI candidates when out of sync, plus `kiroku sync-harnesses --apply`)
+  3. **Sync CLI binary & AI harnesses** (AMFI-safe stage-and-rename sync from bundled sidecar to older standalone CLI candidates — strictly semver non-downgrading, repairing dangling symlinks — plus `kiroku sync-harnesses --apply`)
   4. **Launch Kiroku daemon (proto v3)**
-- **`KIROKU_BIN` override:** Chronicle checks `KIROKU_BIN` first, then its bundled sidecar alongside `kiroku-chronicle`, then standalone CLI paths (`<parent>/bin/kiroku`, `~/Kiroku/bin/kiroku`, `~/.local/bin/kiroku`, `~/.cargo/bin/kiroku`, Homebrew/system paths, `PATH`). If `KIROKU_BIN` points to an older proto `< 3` binary, Splash Sync flags a `KIROKU_BIN OVERRIDE MISMATCH` so you can update `KIROKU_BIN` or switch to the bundled sidecar.
-- **Markdown mirror hygiene:** Whenever `[markdown]` toggles change or a store is restored, run `kiroku sync-markdown` to regenerate `<data_dir>/markdown/` and prune stale `.md` files (including private files if privacy toggles are off).
+- **`KIROKU_BIN` override:** Packaged release builds prefer the bundled sidecar alongside `kiroku-chronicle`; development builds check `KIROKU_BIN` first, then the sidecar, then standalone CLI paths (`<parent>/bin/kiroku`, `~/Kiroku/bin/kiroku`, `~/.local/bin/kiroku`, `~/.cargo/bin/kiroku`, `%LOCALAPPDATA%\kiroku\bin\kiroku.exe`, Homebrew/system paths, `PATH`). If an override points to an older proto `< 3` binary, Splash Sync flags a `KIROKU_BIN OVERRIDE MISMATCH` so you can switch to the bundled sidecar.
+- **Markdown mirror hygiene:** `kiroku upgrade` runs `kiroku sync-markdown` automatically during post-upgrade reconciliation (pruning pre-v1.5 private `.md` mirrors when `[markdown]` privacy toggles are off); re-run `kiroku sync-markdown` anytime you toggle `[markdown]` settings or restore a snapshot.
 - **Rolling back Desktop + CLI (`v5 → v4`):** Quit **Kiroku Chronicle**, follow the 4-step rollback above (swap the `v1.4.12` CLI binary first, then `kiroku restore "<data_dir>/backups/pre-migration/v4-to-v5-<timestamp>"`), and install/launch the matching older app if you previously upgraded Chronicle.
 
 ---

@@ -12,7 +12,7 @@ cargo run --manifest-path desktop/Cargo.toml -p kiroku-desktop --release
 
 ### Environment Overrides
 
-- **`KIROKU_DATA_DIR=/path/to/data`** — Works for **both fresh and existing** stores (selects `chronicle.db` or legacy `kiroku.db` inside that directory; `NEON_CHRONICLE_DATA_DIR` also accepted).
+- **`KIROKU_DATA_DIR=/path/to/data`** — Works for **both fresh and existing** stores (selects `chronicle.db` or legacy `kiroku.db` inside that directory; `NEON_CHRONICLE_DATA_DIR` also accepted). For GUI launches (Dock / Finder / Start Menu) without shell env vars, use **LOCATE EXISTING STORE** on the First-Time Setup splash to persist `preferred_data_dir` in your OS config dir (`desktop_prefs.json`).
 - **`KIROKU_DESKTOP_DB=/path/to/chronicle.db`** — Overrides directly to an **existing** SQLite DB file only (ignored if the file does not exist).
 - **`KIROKU_BIN=/path/to/kiroku`** — Overrides the `kiroku` server binary used for daemon spawn, `verify`, and `sync-harnesses`.
 
@@ -42,4 +42,4 @@ Pass `--from /path/to/kiroku` or `--target <rust-triple>` to `stage-sidecar.sh` 
   - Build deps (Debian/Ubuntu): `libwebkit2gtk-4.1-dev`, `libayatana-appindicator3-dev`, `libxdo-dev`, `librsvg2-dev`, `libssl-dev`, `build-essential`, `curl`, `wget`, `file`.
   - `.AppImage` runtime: `libfuse2` (on distros without FUSE 2 installed by default).
   - **WebKitGTK + NVIDIA / Wayland:** WebKitGTK 2.42+ can render blank or corrupted GPU surfaces under proprietary NVIDIA drivers on Wayland. On Linux, `kiroku-desktop` automatically sets `WEBKIT_DISABLE_DMABUF_RENDERER=1` at startup when both Wayland and `/proc/driver/nvidia/version` are detected and the variable is unset. Override explicitly in your environment (e.g. `WEBKIT_DISABLE_DMABUF_RENDERER=0` to force DMA-BUF, or `WEBKIT_DISABLE_DMABUF_RENDERER=1` on other drivers if needed).
-- **Windows:** Requires the **WebView2** runtime (Tauri bundle config embeds the silent bootstrapper). On unsigned NSIS `-setup.exe` installers, click **More info → Run anyway** on SmartScreen. Native Windows uses the authenticated loopback `[http]` shared daemon (`127.0.0.1:47717`, `KirokuHMAC-SHA256`).
+- **Windows:** Requires the **WebView2** runtime (Tauri bundle config embeds the silent bootstrapper). On unsigned NSIS `-setup.exe` installers, click **More info → Run anyway** on SmartScreen. Native Windows always binds an automatic loopback-only local IPC listener (`<data_dir>/.ipc_addr`, mutually authenticated with `KirokuHMAC-SHA256`) independent of `[http].bind`, so local Chronicle Desktop and `kiroku mcp` keep working even when `[http]` is disabled or bound to a Tailscale CGNAT address.
