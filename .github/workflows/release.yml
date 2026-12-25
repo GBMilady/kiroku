@@ -41,6 +41,9 @@ env:
   BGE_BASE_DIR: "bge-base-en-v1.5-onnx-int8"
   BGE_BASE_ONNX_SHA256: "b83dfe249580ff1c2d0dcebe61ee565b1f6dcd5c2469632773d4508b9efd0889"
   BGE_BASE_TOK_SHA256: "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66"
+  BGE_BASE_CONFIG_SHA256: "d83c21fa7366994560727112ef0a31d8a2ec1c280c2a3e66326fdb877f64c91e"
+  BGE_BASE_SPECIAL_TOK_SHA256: "b6d346be366a7d1d48332dbc9fdf3bf8960b5d879522b7799ddba59e76237ee3"
+  BGE_BASE_TOK_CFG_SHA256: "9261e7d79b44c8195c1cada2b453e55b00aeb81e907a6664974b4d7776172ab3"
 
 jobs:
   plan:
@@ -52,6 +55,7 @@ jobs:
       prerelease: ${{ steps.plan.outputs.prerelease }}
       allow_replace: ${{ steps.plan.outputs.allow_replace }}
       matrix: ${{ steps.plan.outputs.matrix }}
+      desktop_matrix: ${{ steps.plan.outputs.desktop_matrix }}
       test_os: ${{ steps.plan.outputs.test_os }}
       run_tests: ${{ steps.plan.outputs.run_tests }}
     steps:
@@ -155,6 +159,34 @@ jobs:
           if not selected:
               raise SystemExit(f"Unknown platform selector: {platform!r}")
 
+          all_desktop_targets = [
+              {
+                  "group": "macos",
+                  "os": "macos-14",
+                  "target": "aarch64-apple-darwin",
+                  "arch": "aarch64",
+              },
+              {
+                  "group": "macos",
+                  "os": "macos-14",
+                  "target": "x86_64-apple-darwin",
+                  "arch": "x64",
+              },
+              {
+                  "group": "linux",
+                  "os": "ubuntu-24.04",
+                  "target": "x86_64-unknown-linux-gnu",
+                  "arch": "amd64",
+              },
+              {
+                  "group": "windows",
+                  "os": "windows-latest",
+                  "target": "x86_64-pc-windows-msvc",
+                  "arch": "x64",
+              },
+          ]
+          selected_desktop = [t for t in all_desktop_targets if platform == "all" or t["group"] == platform]
+
           test_os = {
               "windows": "windows-latest",
               "macos": "macos-15",
@@ -168,6 +200,7 @@ jobs:
               out.write(f"test_os={test_os}\n")
               out.write(f"run_tests={'false' if skip_tests else 'true'}\n")
               out.write(f"matrix={json.dumps({'include': selected}, separators=(',', ':'))}\n")
+              out.write(f"desktop_matrix={json.dumps({'include': selected_desktop}, separators=(',', ':'))}\n")
           PY
 
       - uses: actions/checkout@v7
@@ -188,7 +221,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && needs.plan.outputs.tag || github.ref }}
-      - name: Verify Cargo.toml version matches release tag
+      - name: Verify Cargo.toml versions match release tag
         env:
           RELEASE_TAG: ${{ needs.plan.outputs.tag }}
         shell: bash
@@ -197,15 +230,16 @@ jobs:
           import os, re
           tag = os.environ["RELEASE_TAG"]
           expected = tag.lstrip("v").split("-", 1)[0]
-          with open("rust/Cargo.toml", "r", encoding="utf-8") as f:
-              text = f.read()
-          m = re.search(r'(?ms)^\[package\].*?^\s*version\s*=\s*"([^"]+)"', text)
-          if not m:
-              raise SystemExit("Could not read [package].version from rust/Cargo.toml")
-          actual = m.group(1)
-          if actual != expected:
-              raise SystemExit(f"Cargo.toml version {actual!r} does not match release tag {tag!r} (expected {expected!r})")
-          print(f"Version check OK: Cargo.toml={actual} matches tag={tag}")
+          for path in ("rust/Cargo.toml", "desktop/desktop-data/Cargo.toml", "desktop/kiroku-desktop/Cargo.toml"):
+              with open(path, "r", encoding="utf-8") as f:
+                  text = f.read()
+              m = re.search(r'(?ms)^\[package\].*?^\s*version\s*=\s*"([^"]+)"', text)
+              if not m:
+                  raise SystemExit(f"Could not read [package].version from {path}")
+              actual = m.group(1)
+              if actual != expected:
+                  raise SystemExit(f"{path} version {actual!r} does not match release tag {tag!r} (expected {expected!r})")
+              print(f"Version check OK: {path}={actual} matches tag={tag}")
           PY
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -239,7 +273,7 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && needs.plan.outputs.tag || github.ref }}
 
-      - name: Verify Cargo.toml version matches release tag (Unix)
+      - name: Verify Cargo.toml versions match release tag (Unix)
         if: matrix.archive == 'tar.gz'
         env:
           RELEASE_TAG: ${{ needs.plan.outputs.tag }}
@@ -249,28 +283,31 @@ jobs:
           import os, re
           tag = os.environ["RELEASE_TAG"]
           expected = tag.lstrip("v").split("-", 1)[0]
-          with open("rust/Cargo.toml", "r", encoding="utf-8") as f:
-              text = f.read()
-          m = re.search(r'(?ms)^\[package\].*?^\s*version\s*=\s*"([^"]+)"', text)
-          if not m:
-              raise SystemExit("Could not read [package].version from rust/Cargo.toml")
-          actual = m.group(1)
-          if actual != expected:
-              raise SystemExit(f"Cargo.toml version {actual!r} does not match release tag {tag!r} (expected {expected!r})")
+          for path in ("rust/Cargo.toml", "desktop/desktop-data/Cargo.toml", "desktop/kiroku-desktop/Cargo.toml"):
+              with open(path, "r", encoding="utf-8") as f:
+                  text = f.read()
+              m = re.search(r'(?ms)^\[package\].*?^\s*version\s*=\s*"([^"]+)"', text)
+              if not m:
+                  raise SystemExit(f"Could not read [package].version from {path}")
+              actual = m.group(1)
+              if actual != expected:
+                  raise SystemExit(f"{path} version {actual!r} does not match release tag {tag!r} (expected {expected!r})")
           PY
 
-      - name: Verify Cargo.toml version matches release tag (Windows)
+      - name: Verify Cargo.toml versions match release tag (Windows)
         if: matrix.archive == 'zip'
         env:
           RELEASE_TAG: ${{ needs.plan.outputs.tag }}
         shell: pwsh
         run: |
           $expected = ($env:RELEASE_TAG -replace '^v', '').Split('-')[0]
-          $m = Select-String -Path "rust/Cargo.toml" -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1
-          if (-not $m) { throw "Could not read version from rust/Cargo.toml" }
-          $actual = $m.Matches.Groups[1].Value
-          if ($actual -ne $expected) {
-            throw "Cargo.toml version '$actual' does not match release tag '$($env:RELEASE_TAG)' (expected '$expected')"
+          foreach ($path in @("rust/Cargo.toml", "desktop/desktop-data/Cargo.toml", "desktop/kiroku-desktop/Cargo.toml")) {
+            $m = Select-String -Path $path -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1
+            if (-not $m) { throw "Could not read version from $path" }
+            $actual = $m.Matches.Groups[1].Value
+            if ($actual -ne $expected) {
+              throw "$path version '$actual' does not match release tag '$($env:RELEASE_TAG)' (expected '$expected')"
+            }
           }
 
       - name: Install Rust toolchain
@@ -326,6 +363,9 @@ jobs:
           done
           echo "${BGE_BASE_ONNX_SHA256}  dist/${FULL_STAGE}/models/${BGE_BASE_DIR}/model_int8.onnx" | (sha256sum -c - || shasum -a 256 -c -)
           echo "${BGE_BASE_TOK_SHA256}  dist/${FULL_STAGE}/models/${BGE_BASE_DIR}/tokenizer.json" | (sha256sum -c - || shasum -a 256 -c -)
+          echo "${BGE_BASE_CONFIG_SHA256}  dist/${FULL_STAGE}/models/${BGE_BASE_DIR}/config.json" | (sha256sum -c - || shasum -a 256 -c -)
+          echo "${BGE_BASE_SPECIAL_TOK_SHA256}  dist/${FULL_STAGE}/models/${BGE_BASE_DIR}/special_tokens_map.json" | (sha256sum -c - || shasum -a 256 -c -)
+          echo "${BGE_BASE_TOK_CFG_SHA256}  dist/${FULL_STAGE}/models/${BGE_BASE_DIR}/tokenizer_config.json" | (sha256sum -c - || shasum -a 256 -c -)
 
           tar -C dist -czf "dist/${FULL_STAGE}.tar.gz" "${FULL_STAGE}"
           rm -rf "dist/${STAGE}" "dist/${FULL_STAGE}" /tmp/ort-dl
@@ -368,10 +408,20 @@ jobs:
           foreach ($f in @("tokenizer.json", "config.json", "special_tokens_map.json", "tokenizer_config.json")) {
             Invoke-WebRequest -Uri "$env:HF_BGE_BASE/$f" -OutFile "dist/$fullStage/models/$env:BGE_BASE_DIR/$f"
           }
-          $onnxHash = (Get-FileHash "dist/$fullStage/models/$env:BGE_BASE_DIR/model_int8.onnx" -Algorithm SHA256).Hash.ToLower()
-          if ($onnxHash -ne $env:BGE_BASE_ONNX_SHA256) { throw "model_int8.onnx SHA-256 mismatch: $onnxHash" }
-          $tokHash = (Get-FileHash "dist/$fullStage/models/$env:BGE_BASE_DIR/tokenizer.json" -Algorithm SHA256).Hash.ToLower()
-          if ($tokHash -ne $env:BGE_BASE_TOK_SHA256) { throw "tokenizer.json SHA-256 mismatch: $tokHash" }
+          $expectedModelHashes = @{
+            "model_int8.onnx"         = $env:BGE_BASE_ONNX_SHA256
+            "tokenizer.json"          = $env:BGE_BASE_TOK_SHA256
+            "config.json"             = $env:BGE_BASE_CONFIG_SHA256
+            "special_tokens_map.json" = $env:BGE_BASE_SPECIAL_TOK_SHA256
+            "tokenizer_config.json"   = $env:BGE_BASE_TOK_CFG_SHA256
+          }
+          foreach ($entry in $expectedModelHashes.GetEnumerator()) {
+            $filePath = "dist/$fullStage/models/$env:BGE_BASE_DIR/$($entry.Key)"
+            $actualHash = (Get-FileHash $filePath -Algorithm SHA256).Hash.ToLower()
+            if ($actualHash -ne $entry.Value) {
+              throw "$($entry.Key) SHA-256 mismatch: expected $($entry.Value), got $actualHash"
+            }
+          }
 
           Compress-Archive -Path "dist/$fullStage" -DestinationPath "dist/$fullStage.zip"
           Remove-Item -Recurse -Force "dist/$stage", "dist/$fullStage", "$env:TEMP/ort-dl"
@@ -384,9 +434,216 @@ jobs:
             dist/*.tar.gz
             dist/*.zip
 
+  build-desktop:
+    name: Build Desktop (${{ matrix.target }})
+    needs: [plan, test]
+    if: ${{ always() && needs.plan.result == 'success' && (needs.test.result == 'success' || needs.test.result == 'skipped') }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.desktop_matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && needs.plan.outputs.tag || github.ref }}
+
+      - name: Verify Cargo.toml versions match release tag
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, re
+          tag = os.environ["RELEASE_TAG"]
+          expected = tag.lstrip("v").split("-", 1)[0]
+          for path in ("rust/Cargo.toml", "desktop/desktop-data/Cargo.toml", "desktop/kiroku-desktop/Cargo.toml"):
+              with open(path, "r", encoding="utf-8") as f:
+                  text = f.read()
+              m = re.search(r'(?ms)^\[package\].*?^\s*version\s*=\s*"([^"]+)"', text)
+              if not m:
+                  raise SystemExit(f"Could not read [package].version from {path}")
+              actual = m.group(1)
+              if actual != expected:
+                  raise SystemExit(f"{path} version {actual!r} does not match release tag {tag!r} (expected {expected!r})")
+          PY
+
+      - name: Install Linux Tauri v2 & bundle dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            rpm
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust dependencies (CLI sidecar)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          key: desktop-sidecar-${{ matrix.target }}
+
+      - name: Cache Rust dependencies (Desktop)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+          key: desktop-app-${{ matrix.target }}
+
+      - name: Cache Tauri CLI v2
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-tauri*
+          key: ${{ runner.os }}-tauri-cli-v2-locked
+
+      - name: Install Tauri CLI v2
+        shell: bash
+        run: |
+          if ! cargo tauri --version >/dev/null 2>&1; then
+            cargo install tauri-cli --version "^2" --locked
+          fi
+          cargo tauri --version
+
+      - name: Stage Kiroku sidecar binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash desktop/scripts/stage-sidecar.sh --target "${{ matrix.target }}"
+
+      - name: Stage Kiroku sidecar binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $triple = "${{ matrix.target }}"
+          cargo build --manifest-path rust/Cargo.toml --release --locked --target $triple
+          $targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "rust/target" }
+          $src = Join-Path $targetRoot "$triple/release/kiroku.exe"
+          if (-not (Test-Path $src)) {
+            throw "Source kiroku.exe not found at $src"
+          }
+          $binDir = "desktop/kiroku-desktop/binaries"
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          $dst = Join-Path $binDir "kiroku-$triple.exe"
+          Copy-Item -Force $src $dst
+          $hash = (Get-FileHash $dst -Algorithm SHA256).Hash.ToLower()
+          "$hash  $(Split-Path -Leaf $dst)" | Set-Content -Path "$dst.sha256" -Encoding utf8
+          & $dst --version
+          if ($LASTEXITCODE -ne 0) {
+            throw "Staged sidecar --version smoke check failed (exit $LASTEXITCODE)"
+          }
+
+      - name: Build Tauri desktop installers (Light installer profile)
+        working-directory: desktop/kiroku-desktop
+        env:
+          KIROKU_BUILD_CHANNEL: release
+          NO_STRIP: ${{ runner.os == 'Linux' && 'true' || '' }}
+        run: cargo tauri build --config tauri.bundle.conf.json --target ${{ matrix.target }}
+
+      - name: Rename installers to canonical space-free filenames (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          VER="${RELEASE_TAG#v}"
+          VER="${VER%%-*}"
+          BUNDLE_ROOT="desktop/target/${TARGET}/release/bundle"
+          OUT="dist-desktop"
+          mkdir -p "${OUT}"
+
+          if [ "${RUNNER_OS}" = "macOS" ]; then
+            DMG="$(find "${BUNDLE_ROOT}/dmg" -maxdepth 1 -type f -name '*.dmg' | head -n 1)"
+            test -n "${DMG}" || { echo "Missing .dmg under ${BUNDLE_ROOT}/dmg" >&2; exit 1; }
+            cp "${DMG}" "${OUT}/Kiroku-Chronicle_${VER}_${ARCH}.dmg"
+          else
+            APPIMAGE="$(find "${BUNDLE_ROOT}/appimage" -maxdepth 1 -type f -name '*.AppImage' | head -n 1)"
+            test -n "${APPIMAGE}" || { echo "Missing .AppImage under ${BUNDLE_ROOT}/appimage" >&2; exit 1; }
+            cp "${APPIMAGE}" "${OUT}/Kiroku-Chronicle_${VER}_${ARCH}.AppImage"
+            chmod +x "${OUT}/Kiroku-Chronicle_${VER}_${ARCH}.AppImage"
+
+            DEB="$(find "${BUNDLE_ROOT}/deb" -maxdepth 1 -type f -name '*.deb' | head -n 1)"
+            test -n "${DEB}" || { echo "Missing .deb under ${BUNDLE_ROOT}/deb" >&2; exit 1; }
+            cp "${DEB}" "${OUT}/Kiroku-Chronicle_${VER}_${ARCH}.deb"
+
+            RPM="$(find "${BUNDLE_ROOT}/rpm" -maxdepth 1 -type f -name '*.rpm' | head -n 1)"
+            test -n "${RPM}" || { echo "Missing .rpm under ${BUNDLE_ROOT}/rpm" >&2; exit 1; }
+            cp "${RPM}" "${OUT}/Kiroku-Chronicle_${VER}_x86_64.rpm"
+          fi
+
+          # Fail closed if any staged filename contains whitespace
+          shopt -s nullglob
+          STAGED=("${OUT}"/*)
+          test "${#STAGED[@]}" -gt 0 || { echo "No desktop installers staged in ${OUT}/" >&2; exit 1; }
+          for f in "${STAGED[@]}"; do
+            base="$(basename "$f")"
+            if [[ "$base" =~ [[:space:]] ]]; then
+              echo "Forbidden whitespace in installer filename: $base" >&2
+              exit 1
+            fi
+            echo "Staged desktop installer: $base"
+          done
+
+      - name: Rename installers to canonical space-free filenames (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = ($env:RELEASE_TAG -replace '^v', '').Split('-')[0]
+          $bundleRoot = "desktop/target/$env:TARGET/release/bundle"
+          $out = "dist-desktop"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+
+          $nsis = Get-ChildItem -Path "$bundleRoot/nsis" -Filter "*-setup.exe" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $nsis) {
+            throw "Missing NSIS *-setup.exe under $bundleRoot/nsis"
+          }
+          $nsisDst = Join-Path $out "Kiroku-Chronicle_${ver}_$($env:ARCH)-setup.exe"
+          Copy-Item -Force $nsis.FullName $nsisDst
+
+          $msi = Get-ChildItem -Path "$bundleRoot/msi" -Filter "*.msi" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($msi) {
+            $msiDst = Join-Path $out "Kiroku-Chronicle_${ver}_$($env:ARCH).msi"
+            Copy-Item -Force $msi.FullName $msiDst
+          }
+
+          $staged = Get-ChildItem -Path $out -File
+          if (-not $staged -or $staged.Count -eq 0) {
+            throw "No desktop installers staged in $out/"
+          }
+          foreach ($f in $staged) {
+            if ($f.Name -match '\s') {
+              throw "Forbidden whitespace in installer filename: $($f.Name)"
+            }
+            Write-Host "Staged desktop installer: $($f.Name)"
+          }
+
+      - name: Upload desktop installers
+        uses: actions/upload-artifact@v7
+        with:
+          name: kiroku-desktop-${{ matrix.target }}
+          path: dist-desktop/*
+
   publish:
     name: Publish GitHub Release (${{ needs.plan.outputs.tag }} · ${{ needs.plan.outputs.platform }})
-    needs: [plan, build]
+    needs: [plan, build, build-desktop]
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout release tag docs
@@ -412,11 +669,18 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          ARCHIVES=(dist/*.tar.gz dist/*.zip)
+          ARCHIVES=(dist/*.tar.gz dist/*.zip dist/*.dmg dist/*.AppImage dist/*.deb dist/*.rpm dist/*.exe dist/*.msi)
           if [ "${#ARCHIVES[@]}" -eq 0 ]; then
             echo "No release archives found in dist/" >&2
             exit 1
           fi
+          for f in "${ARCHIVES[@]}"; do
+            base="$(basename "$f")"
+            if [[ "$base" =~ [[:space:]] ]]; then
+              echo "Forbidden whitespace in release asset filename: $base" >&2
+              exit 1
+            fi
+          done
 
           DOC_ASSETS=()
           if [ -f BOOTSTRAP.md ]; then
@@ -435,7 +699,7 @@ jobs:
           (
             cd dist
             shopt -s nullglob
-            files=(*.tar.gz *.zip)
+            files=(*.tar.gz *.zip *.dmg *.AppImage *.deb *.rpm *.exe *.msi)
             sha256sum "${files[@]}"
           ) > /tmp/new-sums.txt
 

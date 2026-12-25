@@ -3,13 +3,20 @@ name: Desktop CI
 on:
   push:
     branches: [main, dev]
+    tags: ["v*"]
     paths:
       - "desktop/**"
+      - "desktop/scripts/**"
+      - "rust/src/chronicle_rpc.rs"
+      - "rust/src/daemon.rs"
       - ".github/workflows/desktop.yml"
   pull_request:
     branches: [main, dev]
     paths:
       - "desktop/**"
+      - "desktop/scripts/**"
+      - "rust/src/chronicle_rpc.rs"
+      - "rust/src/daemon.rs"
       - ".github/workflows/desktop.yml"
 
 jobs:
@@ -56,6 +63,12 @@ jobs:
             echo "Found forbidden native <select> element in desktop frontend" >&2
             exit 1
           fi
+
+      - name: Sidecar staging & Tauri config smoke check
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          bash -n desktop/scripts/stage-sidecar.sh
+          python3 -c 'import json; [json.load(open(p, encoding="utf-8")) for p in ("desktop/kiroku-desktop/tauri.conf.json", "desktop/kiroku-desktop/tauri.bundle.conf.json")]; print("Tauri JSON configs valid")'
 
       - name: Check formatting
         working-directory: desktop

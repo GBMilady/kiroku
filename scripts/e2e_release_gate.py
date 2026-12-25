@@ -383,18 +383,39 @@ profile = "coder"
 
                 sleep_env = base_env.copy()
                 sleep_env["PATH"] = f"{mock_bin}:{sleep_env.get('PATH', '')}"
+
+                # Default soft timeout mode: timeout_secs (90) + soft_grace_secs (300) = 390
                 out_slp, _ = run_cli(bin_path, data_dir, ["sleep", "--agent", "opus"], env=sleep_env)
                 slp = json.loads(out_slp)
-                assert slp["results"][0]["status"] == "ok", f"sleep failed: {slp}"
-                got_argv = json.loads(argv_dump.read_text(encoding="utf-8"))
-                assert "--yolo" not in got_argv, f"hermes sleep must never pass --yolo: {got_argv}"
-                assert "--source" not in got_argv, f"hermes sleep must omit --source for Gateway compatibility: {got_argv}"
-                assert got_argv[:12] == [
+                assert slp["results"][0]["status"] == "ok", f"sleep (soft) failed: {slp}"
+                got_argv_soft = json.loads(argv_dump.read_text(encoding="utf-8"))
+                assert "--yolo" not in got_argv_soft, f"hermes sleep must never pass --yolo: {got_argv_soft}"
+                assert "--source" not in got_argv_soft, f"hermes sleep must omit --source for Gateway compatibility: {got_argv_soft}"
+                assert got_argv_soft[:12] == [
+                    "-p", "coder", "chat", "--oneshot", "-Q", "--toolsets", "mcp-kiroku",
+                    "--run-budget", "390",
+                    "-m", "claude-sonnet-4", "-q",
+                ], f"unexpected hermes sleep argv (soft mode): {got_argv_soft[:12]}"
+
+                # Explicit hard timeout mode: strict timeout_secs (90)
+                argv_dump.unlink()
+                cfg_txt = cfg_path.read_text(encoding="utf-8")
+                cfg_path.write_text(
+                    cfg_txt.replace("timeout_secs = 90", 'timeout_secs = 90\ntimeout_mode = "hard"', 1),
+                    encoding="utf-8",
+                )
+                out_slp_hard, _ = run_cli(bin_path, data_dir, ["sleep", "--agent", "opus"], env=sleep_env)
+                slp_hard = json.loads(out_slp_hard)
+                assert slp_hard["results"][0]["status"] == "ok", f"sleep (hard) failed: {slp_hard}"
+                got_argv_hard = json.loads(argv_dump.read_text(encoding="utf-8"))
+                assert "--yolo" not in got_argv_hard, f"hermes sleep must never pass --yolo: {got_argv_hard}"
+                assert "--source" not in got_argv_hard, f"hermes sleep must omit --source for Gateway compatibility: {got_argv_hard}"
+                assert got_argv_hard[:12] == [
                     "-p", "coder", "chat", "--oneshot", "-Q", "--toolsets", "mcp-kiroku",
                     "--run-budget", "90",
                     "-m", "claude-sonnet-4", "-q",
-                ], f"unexpected hermes sleep argv: {got_argv[:12]}"
-                print("[E2E] 6/7 live `kiroku sleep` -> mock `hermes` subprocess spawn OK")
+                ], f"unexpected hermes sleep argv (hard mode): {got_argv_hard[:12]}"
+                print("[E2E] 6/7 live `kiroku sleep` -> mock `hermes` subprocess spawn OK (soft=390, hard=90)")
             else:
                 print("[E2E] 6/7 skipped mock POSIX exec on Windows (covered by Rust integration tests)")
 
@@ -485,6 +506,17 @@ def verify_release_hygiene(repo_root, expected_tag=None):
         tag_core = expected_tag.lstrip("vV").split("-", 1)[0]
         assert tag_core == pkg_ver, f"Release tag {expected_tag} does not match rust/Cargo.toml version {pkg_ver}"
 
+    for desk_rel in ("desktop/desktop-data/Cargo.toml", "desktop/kiroku-desktop/Cargo.toml"):
+        desk_path = root / desk_rel
+        assert desk_path.is_file(), f"Missing desktop manifest: {desk_rel}"
+        desk_txt = desk_path.read_text(encoding="utf-8")
+        m_desk = re.search(r'(?ms)^\[package\].*?^\s*version\s*=\s*"([^"]+)"', desk_txt)
+        assert m_desk, f"Could not parse [package].version from {desk_rel}"
+        desk_ver = m_desk.group(1)
+        assert desk_ver == pkg_ver, (
+            f"{desk_rel} version ({desk_ver}) does not match rust/Cargo.toml ({pkg_ver})"
+        )
+
     storage_txt = (root / "rust" / "src" / "storage.rs").read_text(encoding="utf-8")
     m_schema = re.search(r"pub const CURRENT_SCHEMA_VERSION:\s*i64\s*=\s*(\d+);", storage_txt)
     assert m_schema, "Could not parse CURRENT_SCHEMA_VERSION from rust/src/storage.rs"
@@ -538,8 +570,22 @@ def verify_release_hygiene(repo_root, expected_tag=None):
         for doc in ("UPGRADING.md", "BOOTSTRAP.md", "SKILL.md"):
             assert doc in wf_txt, f"{wf_name} missing required doc reference: {doc}"
 
+    rel_wf = (root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "tauri build" in rel_wf, "release.yml missing desktop `tauri build` step"
+    assert "stage-sidecar" in rel_wf, "release.yml missing `stage-sidecar` step"
+    assert "Kiroku-Chronicle_" in rel_wf, "release.yml missing space-free `Kiroku-Chronicle_` installer naming"
+    m_archives = re.search(r"ARCHIVES=\(([^)]*)\)", rel_wf)
+    assert m_archives, "release.yml missing ARCHIVES=(...) definition"
+    m_sha_files = re.search(r"files=\(([^)]*)\)\s*\n\s*sha256sum", rel_wf)
+    assert m_sha_files, "release.yml missing files=(...) before sha256sum for SHA256SUMS.txt"
+    for ext in (".dmg", ".AppImage", ".deb", ".exe"):
+        assert f"*{ext}" in m_archives.group(1), f"release.yml ARCHIVES=() missing desktop extension *{ext}"
+        assert f"*{ext}" in m_sha_files.group(1), (
+            f"release.yml SHA256SUMS.txt files=() glob missing desktop extension *{ext}"
+        )
+
     print(
-        f"[HYGIENE] OK: v{pkg_ver} (Schema v{cur_schema}) — {len(ms_rows)} milestones in 1:1:1 bijection across setup.rs, CHANGELOG.md & UPGRADING.md"
+        f"[HYGIENE] OK: v{pkg_ver} (Schema v{cur_schema}) — {len(ms_rows)} milestones in 1:1:1 bijection across setup.rs, CHANGELOG.md & UPGRADING.md; desktop versions & release.yml installer packaging OK"
     )
 
 
