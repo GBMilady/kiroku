@@ -740,6 +740,7 @@ pub struct RedactedConfigSnapshot {
     pub embedder_doc_prefix: Option<String>,
     pub embedder_model_sha256: Option<String>,
     pub embedder_ort_sha256: Option<String>,
+    pub embedder_storage_quant: String,
     pub vector_cache_quant: String,
     pub recency_weight: f64,
     pub recency_half_life_days: f64,
@@ -757,6 +758,9 @@ pub struct RedactedConfigSnapshot {
     pub backup_interval_hours: i64,
     pub backup_keep_daily: i64,
     pub backup_keep_weekly: i64,
+    pub backup_keep_full_snapshots: i64,
+    pub backup_compression: String,
+    pub backup_pre_migration_retention_days: i64,
     pub backup_include_slim: bool,
     pub backup_include_transcripts: bool,
     pub backup_include_markdown: bool,
@@ -767,6 +771,7 @@ pub struct RedactedConfigSnapshot {
     pub backup_vault_dir: Option<String>,
     pub backup_vault_push: bool,
     pub backup_vault_replays: bool,
+    pub backup_vault_keep_commits: i64,
     pub paths_antigravity_dirs: Vec<String>,
     pub paths_t3_userdata_dir: Option<String>,
     pub paths_claude_projects_dir: Option<String>,
@@ -2781,6 +2786,15 @@ impl DesktopStore {
             embedder_doc_prefix: get_opt_str("embedder", "doc_prefix"),
             embedder_model_sha256: get_opt_str("embedder", "model_sha256"),
             embedder_ort_sha256: get_opt_str("embedder", "ort_sha256"),
+            embedder_storage_quant: {
+                let raw = get_str("embedder", "storage_quant", "auto");
+                match raw.trim().to_ascii_lowercase().as_str() {
+                    "i8" | "int8" | "q8" => "i8".into(),
+                    "f16" | "fp16" | "half" => "f16".into(),
+                    "f32" | "fp32" | "float32" | "off" | "none" => "f32".into(),
+                    _ => "auto".into(),
+                }
+            },
             vector_cache_quant: get_str("search", "vector_cache_quant", "auto"),
             recency_weight: get_f64("search", "recency_weight", 0.0),
             recency_half_life_days: get_f64("search", "recency_half_life_days", 45.0),
@@ -2802,6 +2816,16 @@ impl DesktopStore {
             backup_interval_hours: get_i64("backup", "interval_hours", 6),
             backup_keep_daily: get_i64("backup", "keep_daily", 14),
             backup_keep_weekly: get_i64("backup", "keep_weekly", 4),
+            backup_keep_full_snapshots: get_i64("backup", "keep_full_snapshots", 2).clamp(-1, 365),
+            backup_compression: {
+                let raw = get_str("backup", "compression", "gzip");
+                match raw.trim().to_ascii_lowercase().as_str() {
+                    "zstd" | "zst" => "zstd".into(),
+                    _ => "gzip".into(),
+                }
+            },
+            backup_pre_migration_retention_days: get_i64("backup", "pre_migration_retention_days", 3)
+                .clamp(0, 365),
             backup_include_slim: get_bool("backup", "include_slim", false),
             backup_include_transcripts: get_bool("backup", "include_transcripts", false),
             backup_include_markdown: get_bool("backup", "include_markdown", true),
@@ -2812,6 +2836,7 @@ impl DesktopStore {
             backup_vault_dir: get_opt_str("backup", "vault_dir"),
             backup_vault_push: get_bool("backup", "vault_push", true),
             backup_vault_replays: get_bool("backup", "vault_replays", true),
+            backup_vault_keep_commits: get_i64("backup", "vault_keep_commits", 3).clamp(0, 500),
             paths_antigravity_dirs: get_str_vec("paths", "antigravity_dirs"),
             paths_t3_userdata_dir: get_opt_str("paths", "t3_userdata_dir"),
             paths_claude_projects_dir: get_opt_str("paths", "claude_projects_dir"),
@@ -6465,6 +6490,17 @@ fn apply_validated_config_change(
             }
             toml_edit::value(n)
         }
+        ("embedder", "storage_quant") => {
+            let s = json_as_str(val, &field)?.trim().to_ascii_lowercase();
+            let norm = match s.as_str() {
+                "auto" => "auto",
+                "i8" | "int8" | "q8" => "i8",
+                "f16" | "fp16" | "half" => "f16",
+                "f32" | "fp32" | "float32" => "f32",
+                _ => anyhow::bail!("{field} must be one of auto, i8, f16, f32"),
+            };
+            toml_edit::value(norm)
+        }
         ("search", "vector_cache_quant") => {
             let s = json_as_str(val, &field)?.trim().to_ascii_lowercase();
             if !matches!(s.as_str(), "auto" | "f32" | "int8") {
@@ -6563,6 +6599,36 @@ fn apply_validated_config_change(
             let n = json_as_i64(val, &field)?;
             if !(0..=520).contains(&n) {
                 anyhow::bail!("{field} must be between 0 and 520");
+            }
+            toml_edit::value(n)
+        }
+        ("backup", "keep_full_snapshots") => {
+            let n = json_as_i64(val, &field)?;
+            if !(-1..=365).contains(&n) {
+                anyhow::bail!("{field} must be between -1 and 365");
+            }
+            toml_edit::value(n)
+        }
+        ("backup", "compression") => {
+            let s = json_as_str(val, &field)?.trim().to_ascii_lowercase();
+            let norm = match s.as_str() {
+                "zstd" | "zst" => "zstd",
+                "gzip" | "gz" => "gzip",
+                _ => anyhow::bail!("{field} must be either zstd or gzip"),
+            };
+            toml_edit::value(norm)
+        }
+        ("backup", "pre_migration_retention_days") => {
+            let n = json_as_i64(val, &field)?;
+            if !(0..=365).contains(&n) {
+                anyhow::bail!("{field} must be between 0 and 365");
+            }
+            toml_edit::value(n)
+        }
+        ("backup", "vault_keep_commits") => {
+            let n = json_as_i64(val, &field)?;
+            if !(0..=500).contains(&n) {
+                anyhow::bail!("{field} must be between 0 and 500");
             }
             toml_edit::value(n)
         }
@@ -9828,6 +9894,7 @@ chunk_chars = 1200
 chunk_overlap_chars = 180
 query_prefix = "search_query: "
 doc_prefix = "search_document: "
+storage_quant = "f16"
 
 [search]
 vector_cache_quant = "int8"
@@ -9864,11 +9931,15 @@ dest = ["~/backups"]
 transcript_dest = ["~/replays"]
 keep_daily = 21
 keep_weekly = 6
+keep_full_snapshots = 3
+compression = "zstd"
+pre_migration_retention_days = 7
 include_markdown = false
 restrict_permissions = false
 vault_dir = "~/vault"
 vault_push = false
 vault_replays = false
+vault_keep_commits = 5
 
 [updates]
 check_enabled = false
@@ -9901,6 +9972,7 @@ allowed_origins = ["http://localhost:3000"]
             vec![("neon".into(), "~/avatars/neon.png".into())]
         );
         assert_eq!(cfg.embedder_dims, Some(256));
+        assert_eq!(cfg.embedder_storage_quant, "f16");
         assert_eq!(cfg.recency_half_life_days, 30.0);
         assert_eq!(cfg.reranker_candidates, 40);
         assert_eq!(cfg.reranker_model.as_deref(), Some("bge-reranker-v2"));
@@ -9920,6 +9992,10 @@ allowed_origins = ["http://localhost:3000"]
         assert!(!cfg.backup_include_markdown);
         assert!(!cfg.backup_restrict_permissions);
         assert!(!cfg.backup_vault_replays);
+        assert_eq!(cfg.backup_keep_full_snapshots, 3);
+        assert_eq!(cfg.backup_compression, "zstd");
+        assert_eq!(cfg.backup_pre_migration_retention_days, 7);
+        assert_eq!(cfg.backup_vault_keep_commits, 5);
         assert!(!cfg.updates_check_enabled);
         assert_eq!(cfg.updates_check_interval_hours, 48);
         assert!(!cfg.updates_auto_sync_harnesses);
@@ -10046,6 +10122,31 @@ old-alias = "neon"
                         key: "restrict_permissions".into(),
                         value: Some(serde_json::json!(false)),
                     },
+                    ConfigChange {
+                        section: "backup".into(),
+                        key: "keep_full_snapshots".into(),
+                        value: Some(serde_json::json!(4)),
+                    },
+                    ConfigChange {
+                        section: "backup".into(),
+                        key: "compression".into(),
+                        value: Some(serde_json::json!("zstd")),
+                    },
+                    ConfigChange {
+                        section: "backup".into(),
+                        key: "pre_migration_retention_days".into(),
+                        value: Some(serde_json::json!(14)),
+                    },
+                    ConfigChange {
+                        section: "backup".into(),
+                        key: "vault_keep_commits".into(),
+                        value: Some(serde_json::json!(5)),
+                    },
+                    ConfigChange {
+                        section: "embedder".into(),
+                        key: "storage_quant".into(),
+                        value: Some(serde_json::json!("f16")),
+                    },
                 ],
                 sleep_agents: Some(vec![SleepAgentPreview {
                     agent_id: "neon".into(),
@@ -10063,7 +10164,7 @@ old-alias = "neon"
                 reload_daemon: false,
             })
             .unwrap();
-        assert_eq!(res.applied_changes, 10);
+        assert_eq!(res.applied_changes, 15);
         assert!(res.backup_path.is_some());
         assert!(dir.join("config.toml.bak").is_file());
 
@@ -10091,6 +10192,11 @@ old-alias = "neon"
         assert!(after.markdown_include_private_facts);
         assert!(!after.backup_include_markdown);
         assert!(!after.backup_restrict_permissions);
+        assert_eq!(after.backup_keep_full_snapshots, 4);
+        assert_eq!(after.backup_compression, "zstd");
+        assert_eq!(after.backup_pre_migration_retention_days, 14);
+        assert_eq!(after.backup_vault_keep_commits, 5);
+        assert_eq!(after.embedder_storage_quant, "f16");
         assert_eq!(after.sleep_agents.len(), 1);
         assert_eq!(after.sleep_agents[0].tool_policy, "read_only");
         assert!(after.sleep_agents[0].dream_on_idle);

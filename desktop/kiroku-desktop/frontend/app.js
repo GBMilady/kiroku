@@ -8692,6 +8692,21 @@
           g2.appendChild(makeRow('Pinned ONNX SHA-256 (`embedder.model_sha256`)', 'Optional hex checksum lock for custom local ONNX models.', makeTextInput(d.embedder_model_sha256, 'built-in catalog pin', (v) => { d.embedder_model_sha256 = v; }, { optional: true })));
           g2.appendChild(makeRow('Pinned ORT SHA-256 (`embedder.ort_sha256`)', 'Optional hex checksum lock for `libonnxruntime`.', makeTextInput(d.embedder_ort_sha256, 'built-in pin', (v) => { d.embedder_ort_sha256 = v; }, { optional: true })));
         }
+        const selStorageQ = makeSelect(
+          [
+            { value: 'auto', label: 'AUTO', sub: 'i8 raw · f16 sem' },
+            { value: 'i8', label: 'INT8', sub: '4× compact' },
+            { value: 'f16', label: 'FP16', sub: '2× compact' },
+            { value: 'f32', label: 'FP32', sub: 'Full float' },
+          ],
+          d.embedder_storage_quant || 'auto',
+          (nextVal) => { d.embedder_storage_quant = nextVal; renderSettingsDiff(); }
+        );
+        g2.appendChild(makeRow(
+          'On-Disk Vector Storage (`embedder.storage_quant`)',
+          '`auto` packs raw turns as `i8` (4× smaller) and episodes/chapters/facts as `f16` (2× smaller); existing rows stay readable.',
+          selStorageQ
+        ));
       }
 
       const gSearch = el('div', 'cfg-group');
@@ -8793,8 +8808,27 @@
       g1.appendChild(makeRow('Scheduled Backups Enabled', 'Native in-daemon backup scheduler (zero cron/launchd glue).', makeToggle(d.backup_enabled, (v) => { d.backup_enabled = v; })));
       g1.appendChild(makeRow('Backup Interval (`backup.interval_hours`)', 'How often to snapshot chronicle.db safely.', makeStepper(d.backup_interval_hours, { min: 1, max: 168, step: 1, unit: 'h' }, (v) => { d.backup_interval_hours = v; })));
       g1.appendChild(makeRow('Daily Retention (`backup.keep_daily`)', 'Daily snapshots retained per destination.', makeStepper(d.backup_keep_daily || 14, { min: 1, max: 365, step: 1, unit: 'd' }, (v) => { d.backup_keep_daily = v; })));
-      g1.appendChild(makeRow('Weekly Retention (`backup.keep_weekly`)', 'Weekly snapshots retained per destination.', makeStepper(d.backup_keep_weekly || 4, { min: 0, max: 52, step: 1, unit: 'w' }, (v) => { d.backup_keep_weekly = v; })));
-      g1.appendChild(makeRow('Include Slim DB Snapshot (`backup.include_slim`)', 'Writes compact `chronicle-slim.db.gz` without raw transcripts/vectors.', makeToggle(d.backup_include_slim, (v) => { d.backup_include_slim = v; })));
+      g1.appendChild(makeRow('Weekly Retention (`backup.keep_weekly`)', 'Weekly snapshots retained per destination.', makeStepper(d.backup_keep_weekly ?? 4, { min: 0, max: 52, step: 1, unit: 'w' }, (v) => { d.backup_keep_weekly = v; })));
+      g1.appendChild(makeRow(
+        'Full Snapshot Retention (`backup.keep_full_snapshots`)',
+        'Newest snapshots kept with full vectors (`-1` = keep all full, `0` = slim-only everywhere; older ones auto-demote to verified slim).',
+        makeStepper(d.backup_keep_full_snapshots ?? 2, { min: -1, max: 365, step: 1 }, (v) => { d.backup_keep_full_snapshots = v; })
+      ));
+      const selCodec = makeSelect(
+        [
+          { value: 'zstd', label: 'ZSTD', sub: 'Faster & smaller' },
+          { value: 'gzip', label: 'GZIP', sub: 'Compat default' },
+        ],
+        d.backup_compression || 'gzip',
+        (nextVal) => { d.backup_compression = nextVal; renderSettingsDiff(); }
+      );
+      g1.appendChild(makeRow('Snapshot Compression (`backup.compression`)', 'Archive codec for new snapshots (`restore` reads both `.zst` and `.gz` transparently).', selCodec));
+      g1.appendChild(makeRow(
+        'Pre-Migration Rollback Window (`backup.pre_migration_retention_days`)',
+        'Days before verified pre-migration rollback snapshots become eligible for scheduled pruning (`0` = keep forever).',
+        makeStepper(d.backup_pre_migration_retention_days ?? 3, { min: 0, max: 365, step: 1, unit: 'd' }, (v) => { d.backup_pre_migration_retention_days = v; })
+      ));
+      g1.appendChild(makeRow('Always Include Slim DB (`backup.include_slim`)', 'Writes compact `chronicle-slim.db.{zst,gz}` without raw transcripts/vectors on every run.', makeToggle(d.backup_include_slim, (v) => { d.backup_include_slim = v; })));
       g1.appendChild(makeRow('Include Markdown in Vault & Snapshots (`backup.include_markdown`)', 'Bundles the `markdown/` mirror alongside DB snapshots & Git vault commits.', makeToggle(d.backup_include_markdown, (v) => { d.backup_include_markdown = v; })));
       g1.appendChild(makeRow('Restrict Backup Permissions 0700/0600 (`backup.restrict_permissions`)', 'Enforces owner-only Unix permissions on backup snapshots, replays & vault artifacts.', makeToggle(d.backup_restrict_permissions, (v) => { d.backup_restrict_permissions = v; })));
       g1.appendChild(makeRow('Mirror Raw Transcript Replays (`backup.include_transcripts`)', 'Copies RAW unredacted harness logs/DBs for lossless DR (secrets/tokens intact — keep destination private).', makeToggle(d.backup_include_transcripts, (v) => { d.backup_include_transcripts = v; })));
@@ -8835,6 +8869,11 @@
       }, { optional: true })));
       gVault.appendChild(makeRow('Auto-Push Vault Commits (`backup.vault_push`)', 'Pushes to the configured Git remote after each snapshot commit.', makeToggle(d.backup_vault_push, (v) => { d.backup_vault_push = v; })));
       gVault.appendChild(makeRow('Include Redacted Replays in Vault (`backup.vault_replays`)', 'Mirrors secret-redacted transcripts into the Git vault.', makeToggle(d.backup_vault_replays, (v) => { d.backup_vault_replays = v; })));
+      gVault.appendChild(makeRow(
+        'Max Vault Git Commits (`backup.vault_keep_commits`)',
+        'Bounds binary snapshot history via `commit-tree` + `git gc` + `--force-with-lease` (`3` default; `0` = unlimited append-only).',
+        makeStepper(d.backup_vault_keep_commits ?? 3, { min: 0, max: 500, step: 1 }, (v) => { d.backup_vault_keep_commits = v; })
+      ));
       gVault.appendChild(vaultWarn);
       host.append(gMd, g1, g2, gVault);
     } else if (state.settingsSection === 'security') {
@@ -8919,6 +8958,7 @@
       ['[embedder] doc_prefix', orig.embedder_doc_prefix || null, d.embedder_doc_prefix || null],
       ['[embedder] model_sha256', orig.embedder_model_sha256 || null, d.embedder_model_sha256 || null],
       ['[embedder] ort_sha256', orig.embedder_ort_sha256 || null, d.embedder_ort_sha256 || null],
+      ['[embedder] storage_quant', orig.embedder_storage_quant || 'auto', d.embedder_storage_quant || 'auto'],
       ['[search] vector_cache_quant', orig.vector_cache_quant, d.vector_cache_quant],
       ['[search] recency_weight', orig.recency_weight, d.recency_weight],
       ['[search] recency_half_life_days', orig.recency_half_life_days, d.recency_half_life_days],
@@ -8940,6 +8980,9 @@
       ['[backup] interval_hours', orig.backup_interval_hours, d.backup_interval_hours],
       ['[backup] keep_daily', orig.backup_keep_daily, d.backup_keep_daily],
       ['[backup] keep_weekly', orig.backup_keep_weekly, d.backup_keep_weekly],
+      ['[backup] keep_full_snapshots', orig.backup_keep_full_snapshots ?? 2, d.backup_keep_full_snapshots ?? 2],
+      ['[backup] compression', orig.backup_compression || 'gzip', d.backup_compression || 'gzip'],
+      ['[backup] pre_migration_retention_days', orig.backup_pre_migration_retention_days ?? 3, d.backup_pre_migration_retention_days ?? 3],
       ['[backup] include_slim', orig.backup_include_slim, d.backup_include_slim],
       ['[backup] include_markdown', orig.backup_include_markdown, d.backup_include_markdown],
       ['[backup] restrict_permissions', orig.backup_restrict_permissions, d.backup_restrict_permissions],
@@ -8949,6 +8992,7 @@
       ['[backup] vault_dir', orig.backup_vault_dir || null, d.backup_vault_dir || null],
       ['[backup] vault_push', orig.backup_vault_push, d.backup_vault_push],
       ['[backup] vault_replays', orig.backup_vault_replays, d.backup_vault_replays],
+      ['[backup] vault_keep_commits', orig.backup_vault_keep_commits ?? 3, d.backup_vault_keep_commits ?? 3],
       ['[paths] hermes_profiles', orig.paths_hermes_profiles || [], d.paths_hermes_profiles || []],
       ['[paths] hermes_sources', orig.paths_hermes_sources ?? null, d.paths_hermes_sources ?? null],
       ['[paths] hermes_state_db', orig.paths_hermes_state_db || null, d.paths_hermes_state_db || null],
@@ -9035,6 +9079,7 @@
       ['embedder', 'doc_prefix', orig.embedder_doc_prefix || null, d.embedder_doc_prefix || null],
       ['embedder', 'model_sha256', orig.embedder_model_sha256 || null, d.embedder_model_sha256 || null],
       ['embedder', 'ort_sha256', orig.embedder_ort_sha256 || null, d.embedder_ort_sha256 || null],
+      ['embedder', 'storage_quant', orig.embedder_storage_quant || 'auto', d.embedder_storage_quant || 'auto'],
       ['search', 'vector_cache_quant', orig.vector_cache_quant, d.vector_cache_quant],
       ['search', 'recency_weight', orig.recency_weight, d.recency_weight],
       ['search', 'recency_half_life_days', orig.recency_half_life_days, d.recency_half_life_days],
@@ -9056,6 +9101,9 @@
       ['backup', 'interval_hours', orig.backup_interval_hours, d.backup_interval_hours],
       ['backup', 'keep_daily', orig.backup_keep_daily, d.backup_keep_daily],
       ['backup', 'keep_weekly', orig.backup_keep_weekly, d.backup_keep_weekly],
+      ['backup', 'keep_full_snapshots', orig.backup_keep_full_snapshots ?? 2, d.backup_keep_full_snapshots ?? 2],
+      ['backup', 'compression', orig.backup_compression || 'gzip', d.backup_compression || 'gzip'],
+      ['backup', 'pre_migration_retention_days', orig.backup_pre_migration_retention_days ?? 3, d.backup_pre_migration_retention_days ?? 3],
       ['backup', 'include_slim', orig.backup_include_slim, d.backup_include_slim],
       ['backup', 'include_markdown', orig.backup_include_markdown, d.backup_include_markdown],
       ['backup', 'restrict_permissions', orig.backup_restrict_permissions, d.backup_restrict_permissions],
@@ -9065,6 +9113,7 @@
       ['backup', 'vault_dir', orig.backup_vault_dir || null, d.backup_vault_dir || null],
       ['backup', 'vault_push', orig.backup_vault_push, d.backup_vault_push],
       ['backup', 'vault_replays', orig.backup_vault_replays, d.backup_vault_replays],
+      ['backup', 'vault_keep_commits', orig.backup_vault_keep_commits ?? 3, d.backup_vault_keep_commits ?? 3],
       ['paths', 'hermes_profiles', orig.paths_hermes_profiles || [], d.paths_hermes_profiles || []],
       ['paths', 'hermes_sources', orig.paths_hermes_sources ?? null, d.paths_hermes_sources ?? null],
       ['paths', 'hermes_state_db', orig.paths_hermes_state_db || null, d.paths_hermes_state_db || null],
@@ -10038,12 +10087,12 @@
       },
       {
         group: 'SETTINGS',
-        label: 'Vector Cache Quantization & Recency Decay',
-        sub: 'Watcher / Embedder · search.vector_cache_quant / recency_weight',
-        val: d ? `${String(d.vector_cache_quant || 'auto').toUpperCase()}` : '',
-        keywords: 'quantization int8 f16 f32 ram memory search recency decay half life ranking',
+        label: 'On-Disk Vector Storage & Cache Quantization',
+        sub: 'Watcher / Embedder · embedder.storage_quant / search.vector_cache_quant',
+        val: d ? `${String(d.embedder_storage_quant || 'auto').toUpperCase()} · ${String(d.vector_cache_quant || 'auto').toUpperCase()}` : '',
+        keywords: 'quantization storage_quant int8 i8 f16 fp16 f32 ram disk vector cache search recency decay half life ranking',
         hint: 'DIAL',
-        run: () => jumpToSetting('watcher', 'vector_cache_quant'),
+        run: () => { state.embedderAdvOpen = true; jumpToSetting('watcher', 'embedder.storage_quant'); },
       },
       {
         group: 'SETTINGS',
@@ -10057,13 +10106,13 @@
       },
       {
         group: 'SETTINGS',
-        label: 'Scheduled 3-2-1 Backups, Retention & Drives',
-        sub: 'Mirror / Backups · [backup]',
-        val: d ? (d.backup_enabled ? `ON · ${d.backup_interval_hours}h` : 'OFF') : '',
+        label: 'Scheduled 3-2-1 Backups, Tiered Retention & Codec',
+        sub: 'Mirror / Backups · [backup] keep_full_snapshots / compression',
+        val: d ? (d.backup_enabled ? `ON · ${d.backup_interval_hours}h · ${String(d.backup_compression || 'gzip').toUpperCase()}` : 'OFF') : '',
         valTone: d ? onTone(d.backup_enabled) : '',
-        keywords: 'backup schedule retention daily weekly slim drives external nvme lacie dest',
+        keywords: 'backup schedule tiered retention daily weekly slim full snapshots keep_full_snapshots compression zstd gzip pre_migration rollback drives external nvme lacie dest',
         hint: 'DIAL',
-        run: () => jumpToSetting('backup', 'backup.interval_hours'),
+        run: () => jumpToSetting('backup', 'backup.keep_full_snapshots'),
       },
       {
         group: 'SETTINGS',
@@ -10087,13 +10136,13 @@
       },
       {
         group: 'SETTINGS',
-        label: 'Offsite Git Vault Sync & Auto-Push',
-        sub: 'Mirror / Backups · backup.vault_dir / vault_push',
-        val: d && d.backup_vault_dir ? (d.backup_vault_push ? 'PUSH ON' : 'LOCAL ONLY') : 'UNSET',
+        label: 'Offsite Git Vault Sync, Push & Commit Limit',
+        sub: 'Mirror / Backups · backup.vault_dir / vault_push / vault_keep_commits',
+        val: d && d.backup_vault_dir ? `${d.backup_vault_push ? 'PUSH ON' : 'LOCAL'} · ${d.backup_vault_keep_commits ?? 3}c` : 'UNSET',
         valTone: d && d.backup_vault_dir ? 'warn' : '',
-        keywords: 'vault git github offsite remote push private repo replays',
+        keywords: 'vault git github offsite remote push private repo replays vault_keep_commits history gc compact',
         hint: 'DIAL',
-        run: () => jumpToSetting('backup', 'backup.vault_dir'),
+        run: () => jumpToSetting('backup', 'backup.vault_keep_commits'),
       },
       {
         group: 'SETTINGS',
