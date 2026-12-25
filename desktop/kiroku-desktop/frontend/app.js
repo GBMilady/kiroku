@@ -265,8 +265,8 @@
       editHarnessSlug: null,
       customHarnessOpen: false,
       customHarness: {
-        preset: 'windsurf',
-        configPath: '~/.codeium/windsurf/mcp_config.json',
+        preset: 'generic',
+        configPath: '',
         containerKey: 'mcpServers',
         agentId: '',
         budget: 16384,
@@ -7082,6 +7082,7 @@
     renderSetupWizard();
     try {
       const res = await invoke('run_kiroku_init', { req: s.initDraft });
+      await invoke('daemon_control', { action: 'start' }).catch(() => null);
       s.status = await invoke('get_setup_status');
       await refreshAll();
       showToast(res.summary);
@@ -7384,7 +7385,7 @@
       ));
       g.appendChild(makeRow(
         'Local Timezone (`defaults.timezone`)',
-        'Used for daily chapters and local date bucketing.',
+        'Sets local dates for episodes and daily chapters.',
         makeSelect(timezoneOptions(d.timezone), d.timezone, (v) => { d.timezone = v; }, { searchable: true })
       ));
       const cat = state.embedderCatalog;
@@ -7398,7 +7399,7 @@
       ];
       g.appendChild(makeRow(
         'Embedding Model Tier',
-        'Downloaded with SHA-256 verification into `<data_dir>/models/`.',
+        'Local semantic search model (verified on download).',
         makeSelect(embedOpts, d.embed_model, (v) => { d.embed_model = v; }, { searchable: false })
       ));
       g.appendChild(makeRow(
@@ -7431,9 +7432,6 @@
       btnCustom.type = 'button';
       btnCustom.addEventListener('click', () => {
         s.customHarnessOpen = !s.customHarnessOpen;
-        if (s.customHarnessOpen && !s.customHarness.agentId) {
-          s.customHarness.agentId = (cfgOrig && cfgOrig.default_agent_id) || 'default';
-        }
         renderSetupWizard();
       });
       const btnSync = el('button', 'mini-btn', 'SYNC SKILLS & PLUGINS');
@@ -7449,15 +7447,37 @@
       head.appendChild(actWrap);
       g.appendChild(head);
 
-      // Custom / unlisted MCP-compatible harness wiring panel (Windsurf, Zed, Cline, Roo, Claude Desktop, generic)
+      // Custom / unlisted MCP-compatible harness wiring panel (Generic MCP default + Windsurf, Zed, Cline, Claude Desktop)
       if (s.customHarnessOpen) {
         const ch = s.customHarness;
+        const isWin = state.platform === 'windows';
+        const isMac = state.platform === 'macos';
         const CUSTOM_PRESETS = [
+          { id: 'generic', label: 'Generic MCP', path: '', key: 'mcpServers', budget: 16384 },
           { id: 'windsurf', label: 'Windsurf', path: '~/.codeium/windsurf/mcp_config.json', key: 'mcpServers', budget: 16384 },
-          { id: 'zed', label: 'Zed', path: '~/.config/zed/settings.json', key: 'context_servers', budget: 16384 },
-          { id: 'cline', label: 'Cline / Roo', path: '~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json', key: 'mcpServers', budget: 16384 },
-          { id: 'claude_desktop', label: 'Claude Desktop', path: '~/Library/Application Support/Claude/claude_desktop_config.json', key: 'mcpServers', budget: 16384 },
-          { id: 'generic', label: 'Generic MCP', path: '', key: 'mcpServers', budget: 8192 },
+          { id: 'zed', label: 'Zed', path: isWin ? '%APPDATA%\\Zed\\settings.json' : '~/.config/zed/settings.json', key: 'context_servers', budget: 16384 },
+          {
+            id: 'cline',
+            label: 'Cline / Roo',
+            path: isMac
+              ? '~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json'
+              : (isWin
+                ? '%APPDATA%\\Code\\User\\globalStorage\\saoudrizwan.claude-dev\\settings\\cline_mcp_settings.json'
+                : '~/.config/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json'),
+            key: 'mcpServers',
+            budget: 16384,
+          },
+          {
+            id: 'claude_desktop',
+            label: 'Claude Desktop',
+            path: isMac
+              ? '~/Library/Application Support/Claude/claude_desktop_config.json'
+              : (isWin
+                ? '%APPDATA%\\Claude\\claude_desktop_config.json'
+                : '~/.config/Claude/claude_desktop_config.json'),
+            key: 'mcpServers',
+            budget: 16384,
+          },
         ];
         const panel = el('div', 'custom-harness-panel');
         const pRow = el('div', 'custom-harness-presets');
@@ -7478,20 +7498,19 @@
 
         const cGrid = el('div', 'custom-harness-grid');
         const pathField = el('div', 'custom-harness-field span-2');
-        pathField.appendChild(el('span', 'meta-k', 'MCP CONFIG JSON PATH (OPTIONAL — FOR 1-CLICK MERGE)'));
+        pathField.appendChild(el('span', 'meta-k', 'TARGET MCP CONFIG JSON (OPTIONAL — FOR 1-CLICK MERGE)'));
         const pathInp = el('input', 'tact-input');
-        pathInp.placeholder = '~/.config/my-agent/mcp.json';
+        pathInp.placeholder = 'Leave blank to copy JSON manually, or enter path (e.g. ~/.config/my-agent/mcp.json)';
         pathInp.value = ch.configPath || '';
-        pathInp.addEventListener('input', () => { ch.configPath = pathInp.value; });
         pathField.appendChild(pathInp);
 
         const keyField = el('div', 'custom-harness-field');
-        keyField.appendChild(el('span', 'meta-k', 'JSON SCHEMA'));
+        keyField.appendChild(el('span', 'meta-k', 'CONFIG FORMAT'));
         keyField.appendChild(makeSelect(
           [
             { value: 'mcpServers', label: 'mcpServers (Standard MCP)' },
             { value: 'context_servers', label: 'context_servers (Zed)' },
-            { value: 'mcp', label: 'mcp (OpenCode-style)' },
+            { value: 'mcp', label: 'mcp (OpenCode)' },
           ],
           ch.containerKey || 'mcpServers',
           (v) => { ch.containerKey = v; renderSetupWizard(); },
@@ -7499,20 +7518,23 @@
         ));
 
         const agField = el('div', 'custom-harness-field');
-        agField.appendChild(el('span', 'meta-k', 'KIROKU_AGENT_ID'));
+        agField.appendChild(el('span', 'meta-k', 'DEFAULT LINEAGE (OPTIONAL)'));
+        const customAgentOpts = [
+          { value: '', label: 'INHERIT MASTER DEFAULT', sub: 'omit KIROKU_AGENT_ID' },
+          ...defaultLineageOptions(ch.agentId || ''),
+        ];
         agField.appendChild(makeSelect(
-          defaultLineageOptions(ch.agentId || (cfgOrig && cfgOrig.default_agent_id) || 'default'),
-          ch.agentId || (cfgOrig && cfgOrig.default_agent_id) || 'default',
+          customAgentOpts,
+          ch.agentId || '',
           (v) => { ch.agentId = v; renderSetupWizard(); },
-          { searchable: true }
+          { searchable: customAgentOpts.length > 8 }
         ));
 
         const trField = el('div', 'custom-harness-field span-2');
-        trField.appendChild(el('span', 'meta-k', 'TRANSCRIPT / SESSION DIR (OPTIONAL — SAVED TO [paths] extra_transcript_dirs)'));
+        trField.appendChild(el('span', 'meta-k', 'TRANSCRIPT FOLDER (OPTIONAL — AUTO-WATCHED FOR BACKFILL & MEMORY)'));
         const trInp = el('input', 'tact-input');
         trInp.placeholder = '~/.my-agent/sessions (JSONL / JSON / Markdown logs)';
         trInp.value = ch.transcriptDir || '';
-        trInp.addEventListener('input', () => { ch.transcriptDir = trInp.value; });
         trField.appendChild(trInp);
 
         cGrid.append(pathField, keyField, agField, trField);
@@ -7520,23 +7542,46 @@
 
         const binPath = st.kiroku_bin || 'kiroku';
         const dataDir = st.data_dir || '~/.local/share/kiroku';
-        const agVal = ch.agentId || (cfgOrig && cfgOrig.default_agent_id) || 'default';
+        const agVal = (ch.agentId || '').trim();
         const budVal = String(ch.budget || 16384);
+        const envObj = agVal
+          ? { KIROKU_AGENT_ID: agVal, KIROKU_BRIEF_BUDGET: budVal }
+          : { KIROKU_BRIEF_BUDGET: budVal };
         const snippetObj = ch.containerKey === 'context_servers'
-          ? { context_servers: { kiroku: { command: { path: binPath, args: ['--data-dir', dataDir, 'mcp'], env: { KIROKU_AGENT_ID: agVal, KIROKU_BRIEF_BUDGET: budVal } } } } }
+          ? { context_servers: { kiroku: { command: { path: binPath, args: ['--data-dir', dataDir, 'mcp'], env: envObj } } } }
           : ch.containerKey === 'mcp'
-            ? { mcp: { kiroku: { type: 'local', command: [binPath, '--data-dir', dataDir, 'mcp'], environment: { KIROKU_AGENT_ID: agVal, KIROKU_BRIEF_BUDGET: budVal }, enabled: true } } }
-            : { mcpServers: { kiroku: { command: binPath, args: ['--data-dir', dataDir, 'mcp'], env: { KIROKU_AGENT_ID: agVal, KIROKU_BRIEF_BUDGET: budVal } } } };
+            ? { mcp: { kiroku: { type: 'local', command: [binPath, '--data-dir', dataDir, 'mcp'], environment: envObj, enabled: true } } }
+            : { mcpServers: { kiroku: { command: binPath, args: ['--data-dir', dataDir, 'mcp'], env: envObj } } };
         const snippetText = JSON.stringify(snippetObj, null, 2);
         panel.appendChild(el('pre', 'custom-harness-code', snippetText));
 
+        const cFoot = el('div', 'custom-harness-foot');
+        const cHint = el('span', 'mono-dim', '');
         const cActs = el('div', 'reader-actions');
         const btnCopyJson = el('button', 'mini-btn', 'COPY JSON');
         btnCopyJson.type = 'button';
         btnCopyJson.addEventListener('click', () => copyText(snippetText, 'CUSTOM MCP JSON'));
         const btnWireCustom = el('button', 'mini-btn accent', 'WIRE & SAVE');
         btnWireCustom.type = 'button';
-        btnWireCustom.disabled = Boolean(s.busy);
+
+        const syncCustomWireState = () => {
+          const hasPath = Boolean((ch.configPath || '').trim());
+          const hasTr = Boolean((ch.transcriptDir || '').trim());
+          const canWrite = hasPath || hasTr;
+          btnWireCustom.disabled = Boolean(s.busy) || !canWrite;
+          btnWireCustom.dataset.tip = canWrite
+            ? ''
+            : 'Enter a target MCP config path or transcript folder to save automatically, or use COPY JSON.';
+          cHint.textContent = hasPath
+            ? `Merges kiroku into ${ch.configPath.trim()} (creates .bak backup)`
+            : (hasTr
+              ? `Registers ${ch.transcriptDir.trim()} for transcript watching`
+              : 'Copy this JSON into your MCP client config, or enter a path above for 1-click merge.');
+        };
+        pathInp.addEventListener('input', () => { ch.configPath = pathInp.value; syncCustomWireState(); });
+        trInp.addEventListener('input', () => { ch.transcriptDir = trInp.value; syncCustomWireState(); });
+        syncCustomWireState();
+
         btnWireCustom.addEventListener('click', async () => {
           s.busy = 'Wiring custom MCP harness…';
           renderSetupWizard();
@@ -7561,7 +7606,8 @@
           }
         });
         cActs.append(btnCopyJson, btnWireCustom);
-        panel.appendChild(cActs);
+        cFoot.append(cHint, cActs);
+        panel.appendChild(cFoot);
         g.appendChild(panel);
       }
 
@@ -7866,68 +7912,118 @@
         }
 
         if (disc.models_discovered.length) {
+          const harnessRank = new Map();
+          disc.harnesses.forEach(([h], idx) => harnessRank.set(h, idx));
+          const inferHarnessForModel = (m) => {
+            if (Array.isArray(m.harnesses) && m.harnesses.length) return m.harnesses[0];
+            const nm = String(m.model_name || '').toLowerCase();
+            if (nm.includes('gemini') || nm.includes('neon') || nm.includes('helium') || nm.includes('carbon')) return 'antigravity';
+            if (nm.includes('claude') || nm.includes('opus') || nm.includes('sonnet') || nm.includes('fable') || nm.includes('haiku')) return 'claude_code';
+            if (nm.includes('gpt') || nm.includes('codex') || nm.includes('o1') || nm.includes('o3') || nm.includes('o4')) return 'codex';
+            if (nm.includes('grok')) return 'grok';
+            if (nm.includes('deepseek') && nm.startsWith('~')) return 'hermes';
+            if (nm.includes('/')) return 'opencode';
+            return 'other';
+          };
+
           const mlist = el('div', 'model-map-list');
-          const shownModels = s.showAllModels ? disc.models_discovered : disc.models_discovered.slice(0, 12);
+          const shownModels = s.showAllModels ? disc.models_discovered : disc.models_discovered.slice(0, 24);
+          const groupsMap = new Map();
           shownModels.forEach((m) => {
-            const linColor = colorFor(m.resolved_lineage);
-            const row = el('div', 'model-map-row' + (m.is_fallback ? ' fallback' : ''));
-            row.style.borderLeft = `3px solid ${m.is_fallback ? 'var(--orange)' : linColor}`;
+            const hKey = inferHarnessForModel(m);
+            if (!groupsMap.has(hKey)) groupsMap.set(hKey, []);
+            groupsMap.get(hKey).push(m);
+          });
+          const sortedGroups = [...groupsMap.entries()].sort((a, b) => {
+            const ra = harnessRank.has(a[0]) ? harnessRank.get(a[0]) : 999;
+            const rb = harnessRank.has(b[0]) ? harnessRank.get(b[0]) : 999;
+            if (ra !== rb) return ra - rb;
+            const ta = a[1].reduce((acc, x) => acc + (x.turns || 0), 0);
+            const tb = b[1].reduce((acc, x) => acc + (x.turns || 0), 0);
+            return tb - ta;
+          });
 
-            const left = el('div', 'model-map-left');
-            left.append(
-              el('span', 'mono-strong', m.model_name || '(unknown model)'),
-              el('span', 'mono-dim', `${fmtNum(m.turns)} turns · ${m.sessions} sessions`)
-            );
+          sortedGroups.forEach(([hKey, models]) => {
+            models.sort((a, b) => (b.turns || 0) - (a.turns || 0) || String(a.model_name).localeCompare(String(b.model_name)));
+            const [hLabel, hIcon] = HARNESS_META[hKey] || [hKey === 'other' ? 'Other / Custom' : hKey.replace(/_/g, ' '), null];
+            const grp = el('div', 'model-harness-group');
+            const head = el('div', 'model-harness-head');
+            const hLeft = el('div', 'model-harness-head-left');
+            if (hIcon) hLeft.appendChild(makeHarnessBadge(hIcon, 15));
+            hLeft.appendChild(el('span', 'model-harness-title', hLabel));
+            const grpTurns = models.reduce((acc, x) => acc + (x.turns || 0), 0);
+            head.append(hLeft, el('span', 'mono-dim', `${models.length} ${models.length === 1 ? 'model' : 'models'} · ${fmtNum(grpTurns)} turns`));
+            grp.appendChild(head);
 
-            const right = el('div', 'model-map-right');
-            const linTarget = el('span', 'lineage-target');
-            const linName = el('span', 'mono-strong', (m.resolved_lineage || 'default').toUpperCase());
-            linName.style.color = linColor;
-            linTarget.append(makeAgentAvatar(m.resolved_lineage, { size: 22 }), linName);
-            right.append(el('span', 'mono-dim', '→'), linTarget);
-            if (m.is_fallback) right.appendChild(el('span', 'embed-tag warn', 'UNMAPPED'));
+            models.forEach((m) => {
+              const linColor = colorFor(m.resolved_lineage);
+              const row = el('div', 'model-map-row' + (m.is_fallback ? ' fallback' : ''));
+              row.style.borderLeft = `3px solid ${m.is_fallback ? 'var(--orange)' : linColor}`;
 
-            const isEditing = s.remapModel === m.model_name;
-            if (m.model_name) {
-              const btnToggle = el('button', 'mini-btn remap-btn' + (m.is_fallback ? ' accent' : ''), isEditing ? 'CANCEL' : (m.is_fallback ? 'ASSIGN' : 'REMAP'));
-              btnToggle.type = 'button';
-              btnToggle.disabled = Boolean(s.busy);
-              btnToggle.addEventListener('click', () => {
-                s.remapModel = isEditing ? null : m.model_name;
-                renderSetupWizard();
+              const left = el('div', 'model-map-left');
+              const subLine = el('div', 'lbar-ident');
+              subLine.appendChild(el('span', 'mono-dim', `${fmtNum(m.turns)} turns · ${m.sessions} sessions`));
+              const extraHarnesses = Array.isArray(m.harnesses) ? m.harnesses.slice(1) : [];
+              extraHarnesses.forEach((eh) => {
+                const [eLabel] = HARNESS_META[eh] || [eh.replace(/_/g, ' '), null];
+                subLine.appendChild(el('span', 'model-also-tag', `+ ${eLabel}`));
               });
-              right.appendChild(btnToggle);
-            }
-            row.append(left, right);
+              left.append(
+                el('span', 'mono-strong', m.model_name || '(unknown model)'),
+                subLine
+              );
 
-            if (isEditing && m.model_name) {
-              const editor = el('div', 'model-remap-bar');
-              const existingOpts = defaultLineageOptions(m.resolved_lineage);
-              let picked = m.resolved_lineage || (state.configOriginal && state.configOriginal.default_agent_id) || 'default';
-              const sel = makeSelect(existingOpts, picked, (v) => { picked = v; customInp.value = ''; }, { searchable: true });
-              const customInp = el('input', 'tact-input map-mini-inp');
-              customInp.placeholder = 'or type new lineage name…';
-              const btnSave = el('button', 'mini-btn accent remap-save-btn', 'SAVE');
-              btnSave.type = 'button';
-              btnSave.disabled = Boolean(s.busy);
-              const commit = () => {
-                const tgt = (customInp.value.trim() || picked || '').trim();
-                if (!tgt) return;
-                s.remapModel = null;
-                quickMapModelAlias(m.model_name, tgt);
-              };
-              btnSave.addEventListener('click', commit);
-              customInp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); commit(); } });
-              editor.append(el('span', 'meta-k', 'ASSIGN TO'), sel, customInp, btnSave);
-              row.appendChild(editor);
-            }
+              const right = el('div', 'model-map-right');
+              const linTarget = el('span', 'lineage-target');
+              const linName = el('span', 'mono-strong', (m.resolved_lineage || 'default').toUpperCase());
+              linName.style.color = linColor;
+              linTarget.append(makeAgentAvatar(m.resolved_lineage, { size: 22 }), linName);
+              right.append(el('span', 'mono-dim', '→'), linTarget);
+              if (m.is_fallback) right.appendChild(el('span', 'embed-tag warn', 'UNMAPPED'));
 
-            mlist.appendChild(row);
+              const isEditing = s.remapModel === m.model_name;
+              if (m.model_name) {
+                const btnToggle = el('button', 'mini-btn remap-btn' + (m.is_fallback ? ' accent' : ''), isEditing ? 'CANCEL' : (m.is_fallback ? 'ASSIGN' : 'REMAP'));
+                btnToggle.type = 'button';
+                btnToggle.disabled = Boolean(s.busy);
+                btnToggle.addEventListener('click', () => {
+                  s.remapModel = isEditing ? null : m.model_name;
+                  renderSetupWizard();
+                });
+                right.appendChild(btnToggle);
+              }
+              row.append(left, right);
+
+              if (isEditing && m.model_name) {
+                const editor = el('div', 'model-remap-bar');
+                const existingOpts = defaultLineageOptions(m.resolved_lineage);
+                let picked = m.resolved_lineage || (state.configOriginal && state.configOriginal.default_agent_id) || 'default';
+                const sel = makeSelect(existingOpts, picked, (v) => { picked = v; customInp.value = ''; }, { searchable: true });
+                const customInp = el('input', 'tact-input map-mini-inp');
+                customInp.placeholder = 'or type new lineage name…';
+                const btnSave = el('button', 'mini-btn accent remap-save-btn', 'SAVE');
+                btnSave.type = 'button';
+                btnSave.disabled = Boolean(s.busy);
+                const commit = () => {
+                  const tgt = (customInp.value.trim() || picked || '').trim();
+                  if (!tgt) return;
+                  s.remapModel = null;
+                  quickMapModelAlias(m.model_name, tgt);
+                };
+                btnSave.addEventListener('click', commit);
+                customInp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); commit(); } });
+                editor.append(el('span', 'meta-k', 'ASSIGN TO'), sel, customInp, btnSave);
+                row.appendChild(editor);
+              }
+
+              grp.appendChild(row);
+            });
+            mlist.appendChild(grp);
           });
           gScan.appendChild(mlist);
-          if (disc.models_discovered.length > 12) {
+          if (disc.models_discovered.length > 24) {
             const btnMore = el('button', 'mini-btn', s.showAllModels
-              ? 'SHOW TOP 12 MODELS'
+              ? 'SHOW TOP 24 MODELS'
               : `SHOW ALL ${disc.models_discovered.length} DISCOVERED MODELS`);
             btnMore.type = 'button';
             btnMore.addEventListener('click', () => {
@@ -7945,11 +8041,11 @@
       gRun.appendChild(makeGroupTitle('BACKPROPAGATION OPTIONS'));
       gRun.appendChild(makeRow(
         'Lineage Mode',
-        'Multi-lineage is Kiroku’s core design: every model keeps its own voice-isolated history.',
+        'Separate memory per AI model lineage, or merge all chats into one identity.',
         makeSelect(
           [
-            { value: 'multi-lineage', label: 'MULTI-LINEAGE', sub: 'Recommended · voice-isolated', color: token('cyan') },
-            { value: 'single', label: 'SINGLE AGENT', sub: 'Not recommended · merges all', color: token('orange') },
+            { value: 'multi-lineage', label: 'MULTI-LINEAGE', sub: 'Recommended · separate per model', color: token('cyan') },
+            { value: 'single', label: 'SINGLE AGENT', sub: 'Merges all models together', color: token('orange') },
           ],
           s.backfillMode,
           (v) => {
@@ -7975,8 +8071,8 @@
         makeSelect(targetOpts, s.backfillTarget, (v) => { s.backfillTarget = v; }, { searchable: true })
       ));
       gRun.appendChild(makeRow(
-        'Embed Turns Synchronously',
-        'Off (recommended): finishes in seconds while the background watcher embeds asynchronously. Turn on only to block until all vectors finish.',
+        'Wait for Vector Embeddings',
+        'Off (default): finishes in seconds while the daemon embeds in the background. Turn on to block until every vector finishes.',
         makeToggle(s.backfillEmbed, (v) => { s.backfillEmbed = v; })
       ));
 
@@ -8006,7 +8102,8 @@
       body.append(gScan, gRun);
 
       const freshRun = Boolean(s.backfillResult && s.backfillResult.prompts);
-      const prompts = freshRun ? s.backfillResult.prompts : (st.existing_prompts || []);
+      const isFreshPreview = Boolean(bootSplash.inSplashOnboarding && bootSplash.previewMode);
+      const prompts = freshRun ? s.backfillResult.prompts : (isFreshPreview ? [] : (st.existing_prompts || []));
       if (prompts.length) {
         const gPrompts = el('div', 'cfg-group');
         gPrompts.appendChild(makeGroupTitle(`LINEAGE CATCH-UP PROMPTS (${prompts.length})`));
@@ -8075,22 +8172,13 @@
       }
 
       const g = el('div', 'cfg-group');
-      g.appendChild(makeGroupTitle('MASTER FALLBACK LINEAGE (`defaults.agent_id`)'));
+      g.appendChild(makeGroupTitle('FALLBACK LINEAGE (`defaults.agent_id`)'));
       g.appendChild(makeRow(
-        'Master Fallback Identity',
-        'Handles any tool call or unconfigured harness that does not set a per-harness KIROKU_AGENT_ID.',
+        '',
+        'Used when a tool call or harness does not specify KIROKU_AGENT_ID.',
         makeSelect(baseOpts, currentVal, (v) => { d.agent_id = v; renderSetupWizard(); }, { searchable: true })
       ));
-      const activeName = (d.agent_id || 'default').toUpperCase();
-      const summary = el('div', 'fallback-preview-row');
-      summary.style.borderLeft = `3px solid ${colorFor(d.agent_id || 'default')}`;
-      const left = el('div', 'fallback-preview-ident');
-      const nm = el('span', 'fallback-preview-name', activeName);
-      nm.style.color = colorFor(d.agent_id || 'default');
-      left.append(makeAgentAvatar(d.agent_id || 'default', { size: 30 }), nm, el('span', 'mono-dim', 'master fallback identity'));
       const changed = Boolean(cfg && cfg.default_agent_id !== d.agent_id);
-      summary.append(left, el('span', changed ? 'embed-tag rec' : 'wired-pill', changed ? 'UNSAVED' : 'SAVED ✓'));
-      g.appendChild(summary);
       body.appendChild(g);
 
       // Per-harness default identity assignments (clamped to each harness's available lineages!)
@@ -8104,27 +8192,33 @@
           'Each AI harness can default to its own primary lineage (clamped to models available in that harness).'));
         const hList = el('div', 'finish-harness-list');
         detectedHarnesses.forEach((h) => {
-          const probed = Array.isArray(h.available_lineages) && h.available_lineages.length
-            ? h.available_lineages
-            : null;
+          const rawProbed = Array.isArray(h.available_lineages) ? h.available_lineages : [];
+          const onlyDefaultUnwired = !h.mcp_wired
+            && rawProbed.length === 1
+            && String(rawProbed[0] || '').trim().toLowerCase() === 'default';
           const opts = [];
           const seenH = new Set();
-          (probed || []).forEach((raw) => {
-            const k = String(raw || '').trim().toLowerCase();
-            if (!k || seenH.has(k)) return;
-            seenH.add(k);
-            const disp = lineageNameFor(k);
-            const mod = mappedModelFor(k, h.slug);
-            const sub = mod && mod.toLowerCase() !== k ? `${k} · ${mod}` : (disp.toLowerCase() === k ? '' : k);
-            opts.push({ value: k, label: disp, sub, color: colorFor(k), agentId: k });
-          });
+          if (!onlyDefaultUnwired) {
+            rawProbed.forEach((raw) => {
+              const k = String(raw || '').trim().toLowerCase();
+              if (!k || seenH.has(k)) return;
+              seenH.add(k);
+              const disp = lineageNameFor(k);
+              const mod = mappedModelFor(k, h.slug);
+              const sub = mod && mod.toLowerCase() !== k ? `${k} · ${mod}` : (disp.toLowerCase() === k ? '' : k);
+              opts.push({ value: k, label: disp, sub, color: colorFor(k), agentId: k });
+            });
+          }
           const unconfigured = !opts.length;
           if (unconfigured) {
             opts.push({ value: '', label: 'NOT CONFIGURED', sub: 'No models detected' });
           }
           const wiredCur = (h.wired_agent_id || '').toLowerCase();
-          const curSel = s.finishHarnessAgents[h.slug]
-            || (wiredCur && seenH.has(wiredCur) ? wiredCur : (opts[0] ? opts[0].value : ''));
+          const curSel = unconfigured
+            ? ''
+            : (s.finishHarnessAgents[h.slug] && seenH.has(s.finishHarnessAgents[h.slug])
+              ? s.finishHarnessAgents[h.slug]
+              : (wiredCur && seenH.has(wiredCur) ? wiredCur : (opts[0] ? opts[0].value : '')));
           if (!unconfigured) s.finishHarnessAgents[h.slug] = curSel;
 
           const row = el('div', 'finish-harness-row');
@@ -8141,16 +8235,27 @@
             { searchable: opts.length > 8, disabled: unconfigured || opts.length <= 1 }
           );
           const canApply = APPLY_HARNESSES.has(h.slug) && !unconfigured && Boolean(st.kiroku_bin);
-          const btnAct = el('button', 'mini-btn' + (canApply && curSel !== wiredCur ? ' accent' : ''), canApply ? 'APPLY' : 'COPY CFG');
+          const alreadySynced = h.mcp_wired && Boolean(wiredCur) && curSel === wiredCur;
+          const btnLabel = unconfigured
+            ? 'UNAVAILABLE'
+            : alreadySynced
+              ? 'WIRED ✓'
+              : canApply
+                ? 'APPLY'
+                : 'COPY CFG';
+          const btnAct = el('button', 'mini-btn' + (canApply && !alreadySynced ? ' accent' : ''), btnLabel);
           btnAct.type = 'button';
-          btnAct.disabled = Boolean(s.busy) || unconfigured;
+          btnAct.disabled = Boolean(s.busy) || unconfigured || alreadySynced;
+          if (unconfigured) btnAct.title = 'No models configured or observed for this harness yet';
+          else if (alreadySynced) btnAct.title = `${h.name} is already wired with ${curSel.toUpperCase()}`;
           btnAct.addEventListener('click', async () => {
             if (canApply) {
               s.busy = `Applying ${curSel.toUpperCase()} default to ${h.name}…`;
               renderSetupWizard();
               try {
-                const bud = (h.agent_budgets && h.agent_budgets[curSel]) || (h.slug === 'claude' ? 16384 : 8192);
+                const bud = (h.agent_budgets && h.agent_budgets[curSel]) || h.wired_brief_budget || h.default_brief_budget || 8192;
                 await invoke('apply_harness_mcp', { harness: h.slug, agentId: curSel, budget: bud });
+                delete s.finishHarnessAgents[h.slug];
                 await refreshAll();
                 showToast(`${h.name} default set to ${curSel.toUpperCase()}`);
               } catch (err) {
@@ -9564,7 +9669,7 @@
     };
   }
 
-  const APPLY_HARNESSES = new Set(['claude', 'cursor', 'antigravity', 'agy', 'gemini', 'omp', 'pi', 'hermes']);
+  const APPLY_HARNESSES = new Set(['claude', 'codex', 'cursor', 'opencode', 'grok', 'antigravity', 'agy', 'gemini', 'omp', 'pi', 'hermes']);
 
   const selectedHarness = () => state.ops && state.ops.harnesses.find((x) => x.slug === state.selectedHarnessSlug);
 

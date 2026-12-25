@@ -5361,6 +5361,12 @@ pub fn run_install_mcp_full(
         ));
     };
 
+    let budget_str = |default_budget: usize| -> String {
+        budget_override
+            .map(|b| b.clamp(2048, 49_152))
+            .unwrap_or(default_budget)
+            .to_string()
+    };
     let mut out = serde_json::Map::new();
     for h in selected {
         let entry = match h {
@@ -5373,7 +5379,7 @@ pub fn run_install_mcp_full(
                     "env": {
                         "KIROKU_DATA_DIR": data_dir,
                         "KIROKU_AGENT_ID": agent_id,
-                        "KIROKU_BRIEF_BUDGET": "16384",
+                        "KIROKU_BRIEF_BUDGET": budget_str(16384),
                     }
                 });
                 let mut applied = false;
@@ -5430,7 +5436,7 @@ pub fn run_install_mcp_full(
                     "env": {
                         "KIROKU_DATA_DIR": data_dir,
                         "KIROKU_AGENT_ID": agent_id,
-                        "KIROKU_BRIEF_BUDGET": "16384",
+                        "KIROKU_BRIEF_BUDGET": budget_str(16384),
                     }
                 });
                 let mut applied = false;
@@ -5492,7 +5498,7 @@ pub fn run_install_mcp_full(
                     "env": {
                         "KIROKU_DATA_DIR": data_dir,
                         "KIROKU_AGENT_ID": agent_id,
-                        "KIROKU_BRIEF_BUDGET": "8192",
+                        "KIROKU_BRIEF_BUDGET": budget_str(8192),
                     }
                 });
                 let mut applied = false;
@@ -5541,7 +5547,7 @@ pub fn run_install_mcp_full(
                     "env": {
                         "KIROKU_DATA_DIR": data_dir,
                         "KIROKU_AGENT_ID": agent_id,
-                        "KIROKU_BRIEF_BUDGET": "16384",
+                        "KIROKU_BRIEF_BUDGET": budget_str(16384),
                     }
                 });
                 let mut applied = false;
@@ -5579,7 +5585,7 @@ pub fn run_install_mcp_full(
                     "environment": {
                         "KIROKU_DATA_DIR": data_dir,
                         "KIROKU_AGENT_ID": agent_id,
-                        "KIROKU_BRIEF_BUDGET": "16384",
+                        "KIROKU_BRIEF_BUDGET": budget_str(16384),
                     }
                 });
                 json!({
@@ -5592,8 +5598,9 @@ pub fn run_install_mcp_full(
             }
             "codex" => {
                 let path = home.join(".codex").join("config.toml");
+                let b = budget_str(8192);
                 let toml_snippet = format!(
-                    "[mcp_servers.kiroku]\ncommand = \"{bin}\"\nargs = [\"mcp\"]\n\n[mcp_servers.kiroku.env]\nKIROKU_DATA_DIR = \"{data_dir}\"\nKIROKU_AGENT_ID = \"{agent_id}\"\nKIROKU_BRIEF_BUDGET = \"8192\"\n"
+                    "[mcp_servers.kiroku]\ncommand = \"{bin}\"\nargs = [\"mcp\"]\n\n[mcp_servers.kiroku.env]\nKIROKU_DATA_DIR = \"{data_dir}\"\nKIROKU_AGENT_ID = \"{agent_id}\"\nKIROKU_BRIEF_BUDGET = \"{b}\"\n"
                 );
                 json!({
                     "config_path": path.to_string_lossy(),
@@ -5604,8 +5611,9 @@ pub fn run_install_mcp_full(
             }
             "grok" => {
                 let path = home.join(".grok").join("config.toml");
+                let b = budget_str(16384);
                 let toml_snippet = format!(
-                    "[mcp_servers.kiroku]\ncommand = \"{bin}\"\nargs = [\"mcp\"]\nenabled = true\n\n[mcp_servers.kiroku.env]\nKIROKU_DATA_DIR = \"{data_dir}\"\nKIROKU_AGENT_ID = \"{agent_id}\"\nKIROKU_BRIEF_BUDGET = \"16384\"\n"
+                    "[mcp_servers.kiroku]\ncommand = \"{bin}\"\nargs = [\"mcp\"]\nenabled = true\n\n[mcp_servers.kiroku.env]\nKIROKU_DATA_DIR = \"{data_dir}\"\nKIROKU_AGENT_ID = \"{agent_id}\"\nKIROKU_BRIEF_BUDGET = \"{b}\"\n"
                 );
                 json!({
                     "config_path": path.to_string_lossy(),
@@ -11303,7 +11311,10 @@ pub fn run_set_default_agent(config: &ChronicleConfig, lineage: &str) -> Result<
     }))
 }
 
-fn summarize_discovered_models(turns: &[crate::models::RawTurn]) -> (Vec<Value>, Vec<Value>) {
+fn summarize_discovered_models(
+    turns: &[crate::models::RawTurn],
+    harness_by_cid: &std::collections::HashMap<String, String>,
+) -> (Vec<Value>, Vec<Value>) {
     use std::collections::BTreeSet;
     let generic_fallbacks = [
         "default",
@@ -11317,12 +11328,17 @@ fn summarize_discovered_models(turns: &[crate::models::RawTurn]) -> (Vec<Value>,
         "omp",
         "antigravity",
     ];
-    // Key: (raw_model_name, resolved_lineage) -> (turns, sessions, workspaces).
+    // Key: (raw_model_name, resolved_lineage) -> (turns, sessions, workspaces, harness_turn_counts).
     // Workspaces are keyed by comparison key (Windows paths compare
     // case-insensitively) and keep the first-seen spelling for display.
     let mut by_model: BTreeMap<
         (String, String),
-        (usize, BTreeSet<String>, BTreeMap<String, String>),
+        (
+            usize,
+            BTreeSet<String>,
+            BTreeMap<String, String>,
+            BTreeMap<String, usize>,
+        ),
     > = BTreeMap::new();
     let mut by_ws: BTreeMap<String, (String, usize, BTreeSet<String>)> = BTreeMap::new();
 
@@ -11335,12 +11351,15 @@ fn summarize_discovered_models(turns: &[crate::models::RawTurn]) -> (Vec<Value>,
         };
         let ent = by_model
             .entry((model_lbl, t.author_agent.clone()))
-            .or_insert_with(|| (0, BTreeSet::new(), BTreeMap::new()));
+            .or_insert_with(|| (0, BTreeSet::new(), BTreeMap::new(), BTreeMap::new()));
         ent.0 += 1;
         ent.1.insert(t.conversation_id.clone());
         if !t.workspace.is_empty() {
             let key = crate::config::workspace_comparison_key(&t.workspace);
             ent.2.entry(key).or_insert_with(|| t.workspace.clone());
+        }
+        if let Some(h) = harness_by_cid.get(&t.conversation_id) {
+            *ent.3.entry(h.clone()).or_insert(0) += 1;
         }
 
         if !t.workspace.is_empty() {
@@ -11355,9 +11374,12 @@ fn summarize_discovered_models(turns: &[crate::models::RawTurn]) -> (Vec<Value>,
 
     let mut models_vec: Vec<(usize, Value)> = by_model
         .into_iter()
-        .map(|((model, lineage), (tcnt, sess, wss))| {
+        .map(|((model, lineage), (tcnt, sess, wss, hcounts))| {
             let is_fallback = generic_fallbacks.contains(&lineage.as_str());
             let ws_list: Vec<String> = wss.into_values().take(6).collect();
+            let mut h_ranked: Vec<(String, usize)> = hcounts.into_iter().collect();
+            h_ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let harnesses: Vec<String> = h_ranked.into_iter().map(|(h, _)| h).collect();
             (
                 tcnt,
                 json!({
@@ -11366,6 +11388,7 @@ fn summarize_discovered_models(turns: &[crate::models::RawTurn]) -> (Vec<Value>,
                     "turns": tcnt,
                     "sessions": sess.len(),
                     "workspaces": ws_list,
+                    "harnesses": harnesses,
                     "is_fallback": is_fallback,
                 }),
             )
@@ -11428,7 +11451,8 @@ pub fn run_backfill_prepare_with_options(
 
     let extracted = extract_all_harnesses(config, false, None, None);
     let turns = extracted.turns;
-    let (models_discovered, workspaces_discovered) = summarize_discovered_models(&turns);
+    let (models_discovered, workspaces_discovered) =
+        summarize_discovered_models(&turns, &extracted.harness_by_cid);
 
     if discover {
         let mut hints = vec![

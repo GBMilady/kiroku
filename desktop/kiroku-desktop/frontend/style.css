@@ -2866,7 +2866,7 @@ button:disabled { cursor: not-allowed; }
 .cselect-caret svg { transition: transform 140ms ease; }
 
 .cselect-menu {
-  position: fixed; z-index: 90;
+  position: fixed; z-index: 300;
   background: var(--surface); border: 1px solid var(--cyan);
   box-shadow: 0 16px 44px var(--shade), 0 0 22px rgb(var(--cyan-rgb) / 0.18);
   max-width: calc(100vw - 16px); display: flex; flex-direction: column;
@@ -3735,9 +3735,54 @@ button:disabled { cursor: not-allowed; }
   line-height: 1.48;
   color: var(--cyan);
   overflow-x: auto;
-  max-height: 170px;
+  max-height: 220px;
   -webkit-user-select: text;
   user-select: text;
+}
+.custom-harness-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.model-harness-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.model-harness-group + .model-harness-group {
+  margin-top: 10px;
+}
+.model-harness-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 2px;
+  border-bottom: 1px solid var(--border);
+}
+.model-harness-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.model-harness-title {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: var(--text);
+  text-transform: uppercase;
+}
+.model-also-tag {
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-dim);
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
 }
 .harness-stats-bar {
   display: flex; align-items: flex-start; gap: 12px;
@@ -4667,7 +4712,7 @@ mark.hl { background: rgb(var(--cyan-rgb) / 0.2); color: var(--white); font-weig
 .toast.fault { border-left-color: var(--orange); }
 .toast {
   max-width: 520px; overflow-wrap: anywhere;
-  position: fixed; bottom: 56px; right: 20px; z-index: 60;
+  position: fixed; bottom: 56px; right: 20px; z-index: 310;
   padding: 9px 15px; background: var(--inv-bg); color: var(--inv-fg);
   font-family: var(--mono); font-size: 11.5px; font-weight: 800; letter-spacing: 0.06em;
   border-left: 4px solid var(--cyan); box-shadow: 0 10px 30px var(--shade), 0 0 18px var(--cyan-glow);

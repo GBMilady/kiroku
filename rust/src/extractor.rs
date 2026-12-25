@@ -2430,6 +2430,7 @@ pub struct AllHarnessesResult {
     pub turns: Vec<RawTurn>,
     pub counts: Value,
     pub by_agent: BTreeMap<String, usize>,
+    pub harness_by_cid: HashMap<String, String>,
 }
 
 /// Extract Pi / Oh My Pi (`omp` / `pi`) JSONL sessions from `~/.omp/agent/sessions` and `~/.pi/agent/sessions`.
@@ -3237,6 +3238,25 @@ pub fn extract_all_harnesses_with_known(
         t3.len(),
         extra.len(),
     );
+    let mut harness_by_cid: HashMap<String, String> = HashMap::new();
+    for (hname, slice) in [
+        ("antigravity", &ag),
+        ("claude_code", &cc),
+        ("opencode", &oc),
+        ("hermes", &hm),
+        ("grok", &gk),
+        ("codex", &cx),
+        ("cursor", &cur),
+        ("pi_omp", &pi),
+        ("t3_statev2", &t3),
+        ("extra_dirs", &extra),
+    ] {
+        for t in slice {
+            harness_by_cid
+                .entry(t.conversation_id.clone())
+                .or_insert_with(|| hname.to_string());
+        }
+    }
     all.extend(ag);
     all.extend(cc);
     all.extend(oc);
@@ -3297,6 +3317,7 @@ pub fn extract_all_harnesses_with_known(
         turns: all,
         counts,
         by_agent,
+        harness_by_cid,
     }
 }
 

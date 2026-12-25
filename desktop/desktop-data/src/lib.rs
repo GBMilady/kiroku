@@ -642,6 +642,8 @@ pub struct DiscoveredModelRow {
     pub sessions: usize,
     pub turns: usize,
     pub workspaces: Vec<String>,
+    #[serde(default)]
+    pub harnesses: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3830,6 +3832,128 @@ impl DesktopStore {
             });
         }
 
+        if matches!(h_norm, "codex" | "grok") {
+            let home =
+                user_home_dir().ok_or_else(|| anyhow::anyhow!("cannot determine home dir"))?;
+            let target = home.join(format!(".{h_norm}")).join("config.toml");
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let raw = if target.exists() {
+                std::fs::read_to_string(&target)?
+            } else {
+                String::new()
+            };
+            let mut doc = raw
+                .parse::<toml_edit::DocumentMut>()
+                .with_context(|| format!("failed to parse {}", target.display()))?;
+            if !doc.contains_key("mcp_servers") {
+                let mut t = toml_edit::Table::new();
+                t.set_implicit(true);
+                doc["mcp_servers"] = toml_edit::Item::Table(t);
+            }
+            let mcp_servers = doc["mcp_servers"].as_table_mut().ok_or_else(|| {
+                anyhow::anyhow!("[mcp_servers] in {} is not a table", target.display())
+            })?;
+            if !mcp_servers.contains_key("kiroku") {
+                mcp_servers["kiroku"] = toml_edit::Item::Table(toml_edit::Table::new());
+            }
+            let kiroku_tbl = mcp_servers["kiroku"]
+                .as_table_mut()
+                .ok_or_else(|| anyhow::anyhow!("[mcp_servers.kiroku] is not a table"))?;
+            kiroku_tbl["command"] = toml_edit::value(bin.to_string_lossy().as_ref());
+            let mut args_arr = toml_edit::Array::new();
+            args_arr.push("mcp");
+            kiroku_tbl["args"] = toml_edit::value(args_arr);
+            if h_norm == "grok" {
+                kiroku_tbl["enabled"] = toml_edit::value(true);
+            }
+            if !kiroku_tbl.contains_key("env") {
+                kiroku_tbl["env"] = toml_edit::Item::Table(toml_edit::Table::new());
+            }
+            let env_tbl = kiroku_tbl["env"]
+                .as_table_mut()
+                .ok_or_else(|| anyhow::anyhow!("[mcp_servers.kiroku.env] is not a table"))?;
+            env_tbl["KIROKU_DATA_DIR"] = toml_edit::value(data_dir.to_string_lossy().as_ref());
+            env_tbl["KIROKU_AGENT_ID"] = toml_edit::value(ag);
+            env_tbl["KIROKU_BRIEF_BUDGET"] = toml_edit::value(budget_clamped.to_string());
+
+            if target.exists() {
+                let _ = std::fs::copy(&target, target.with_extension("toml.kiroku.bak"));
+            }
+            let tmp = target.with_extension(format!("kiroku.tmp.{}", std::process::id()));
+            std::fs::write(&tmp, doc.to_string())?;
+            std::fs::rename(&tmp, &target)?;
+            return Ok(CliActionResult {
+                ok: true,
+                summary: format!("Wired MCP for {h_norm} (agent={ag})"),
+                detail: Some(format!("Updated {}", target.display())),
+            });
+        }
+
+        if h_norm == "opencode" {
+            let home =
+                user_home_dir().ok_or_else(|| anyhow::anyhow!("cannot determine home dir"))?;
+            let primary = home.join(".config").join("opencode").join("opencode.jsonc");
+            let fallback = home.join(".config").join("opencode").join("opencode.json");
+            let target = if primary.exists() || !fallback.exists() {
+                primary
+            } else {
+                fallback
+            };
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut doc: serde_json::Value = if target.exists() {
+                let raw = std::fs::read_to_string(&target)?;
+                let cleaned = strip_jsonc_comments_and_trailing_commas(&raw);
+                serde_json::from_str(&cleaned)
+                    .with_context(|| format!("failed to parse {}", target.display()))?
+            } else {
+                serde_json::json!({})
+            };
+            let root = doc
+                .as_object_mut()
+                .ok_or_else(|| anyhow::anyhow!("{} must be a JSON object", target.display()))?;
+            let mcp_obj = root
+                .entry("mcp".to_string())
+                .or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
+                .ok_or_else(|| anyhow::anyhow!("'mcp' in {} is not an object", target.display()))?;
+            let entry = serde_json::json!({
+                "type": "local",
+                "command": [bin.to_string_lossy(), "mcp"],
+                "enabled": true,
+                "environment": {
+                    "KIROKU_DATA_DIR": data_dir.to_string_lossy(),
+                    "KIROKU_AGENT_ID": ag,
+                    "KIROKU_BRIEF_BUDGET": budget_clamped.to_string(),
+                }
+            });
+            let use_servers_nest = mcp_obj
+                .get("servers")
+                .and_then(|v| v.as_object())
+                .is_some();
+            if use_servers_nest {
+                if let Some(srvs) = mcp_obj.get_mut("servers").and_then(|v| v.as_object_mut()) {
+                    srvs.insert("kiroku".to_string(), entry);
+                }
+            } else {
+                mcp_obj.insert("kiroku".to_string(), entry);
+            }
+            if target.exists() {
+                let _ = std::fs::copy(&target, target.with_extension("kiroku.bak"));
+            }
+            let tmp = target.with_extension(format!("kiroku.tmp.{}", std::process::id()));
+            std::fs::write(&tmp, serde_json::to_string_pretty(&doc)? + "\n")?;
+            std::fs::rename(&tmp, &target)?;
+            return Ok(CliActionResult {
+                ok: true,
+                summary: format!("Wired MCP for opencode (agent={ag})"),
+                detail: Some(format!("Updated {}", target.display())),
+            });
+        }
+
         let out = std::process::Command::new(&bin)
             .arg("--data-dir")
             .arg(data_dir)
@@ -3954,6 +4078,15 @@ impl DesktopStore {
                             .collect()
                     })
                     .unwrap_or_default();
+                let model_harnesses: Vec<String> = m
+                    .get("harnesses")
+                    .and_then(|v| v.as_array())
+                    .map(|hs| {
+                        hs.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
 
                 let entry = merged_models
                     .entry((base_name.to_ascii_lowercase(), lineage.clone()))
@@ -3964,6 +4097,7 @@ impl DesktopStore {
                         sessions: 0,
                         turns: 0,
                         workspaces: Vec::new(),
+                        harnesses: Vec::new(),
                     });
                 entry.sessions += sessions;
                 entry.turns += turns;
@@ -3971,6 +4105,11 @@ impl DesktopStore {
                 for w in workspaces {
                     if !entry.workspaces.contains(&w) {
                         entry.workspaces.push(w);
+                    }
+                }
+                for h in model_harnesses {
+                    if !entry.harnesses.contains(&h) {
+                        entry.harnesses.push(h);
                     }
                 }
             }
@@ -4629,7 +4768,7 @@ impl DesktopStore {
             );
         }
         let agent = req.agent_id.trim();
-        if !is_safe_slug(agent) {
+        if !agent.is_empty() && !is_safe_slug(agent) {
             anyhow::bail!("invalid agent_id '{agent}'");
         }
         let budget = req.budget.clamp(2048, 49152);
@@ -4674,16 +4813,26 @@ impl DesktopStore {
                 anyhow::anyhow!("{} root must be a JSON object", target.display())
             })?;
 
+            let mut env_map = serde_json::Map::new();
+            if !agent.is_empty() {
+                env_map.insert(
+                    "KIROKU_AGENT_ID".to_string(),
+                    serde_json::Value::String(agent.to_string()),
+                );
+            }
+            env_map.insert(
+                "KIROKU_BRIEF_BUDGET".to_string(),
+                serde_json::Value::String(budget.to_string()),
+            );
+            let env_val = serde_json::Value::Object(env_map);
+
             let entry = if container == "context_servers" {
                 // Zed context_servers schema
                 serde_json::json!({
                     "command": {
                         "path": kiroku_bin,
                         "args": ["--data-dir", data_dir.to_string_lossy(), "mcp"],
-                        "env": {
-                            "KIROKU_AGENT_ID": agent,
-                            "KIROKU_BRIEF_BUDGET": budget.to_string(),
-                        }
+                        "env": env_val,
                     }
                 })
             } else if container == "mcp" {
@@ -4691,10 +4840,7 @@ impl DesktopStore {
                 serde_json::json!({
                     "type": "local",
                     "command": [kiroku_bin, "--data-dir", data_dir.to_string_lossy(), "mcp"],
-                    "environment": {
-                        "KIROKU_AGENT_ID": agent,
-                        "KIROKU_BRIEF_BUDGET": budget.to_string(),
-                    },
+                    "environment": env_val,
                     "enabled": true,
                 })
             } else {
@@ -4702,10 +4848,7 @@ impl DesktopStore {
                 serde_json::json!({
                     "command": kiroku_bin,
                     "args": ["--data-dir", data_dir.to_string_lossy(), "mcp"],
-                    "env": {
-                        "KIROKU_AGENT_ID": agent,
-                        "KIROKU_BRIEF_BUDGET": budget.to_string(),
-                    }
+                    "env": env_val,
                 })
             };
 
@@ -6262,7 +6405,8 @@ fn summarize_sync_markdown_output(stdout: &str) -> String {
 
 fn load_existing_backfill_prompts(data_dir: &Path) -> Vec<BackfillPromptItem> {
     let prompts_dir = data_dir.join("extracted").join("backfill_prompts");
-    let digests_dir = data_dir.join("extracted").join("backfill_digests");
+    let lineages_dir = data_dir.join("extracted").join("lineages");
+    let legacy_digests_dir = data_dir.join("extracted").join("backfill_digests");
     let Ok(entries) = std::fs::read_dir(&prompts_dir) else {
         return Vec::new();
     };
@@ -6273,10 +6417,15 @@ fn load_existing_backfill_prompts(data_dir: &Path) -> Vec<BackfillPromptItem> {
             let name = p.file_name()?.to_str()?;
             let lineage = name.strip_suffix("_backfill.md")?.to_string();
             let prompt_text = std::fs::read_to_string(&p).ok()?;
-            let digest_candidate = digests_dir.join(format!("{lineage}_digest.md"));
-            let digest_path = digest_candidate
-                .is_file()
-                .then(|| digest_candidate.to_string_lossy().into_owned());
+            let primary_digest = lineages_dir.join(format!("{lineage}_history.md"));
+            let legacy_digest = legacy_digests_dir.join(format!("{lineage}_digest.md"));
+            let digest_path = if primary_digest.is_file() {
+                Some(primary_digest.to_string_lossy().into_owned())
+            } else if legacy_digest.is_file() {
+                Some(legacy_digest.to_string_lossy().into_owned())
+            } else {
+                None
+            };
             Some(BackfillPromptItem {
                 lineage,
                 prompt_path: p.to_string_lossy().into_owned(),
