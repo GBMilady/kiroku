@@ -7737,15 +7737,7 @@
         const customOn = hasCustomSleepLimits(sa);
         const ovBar = el('div', 'dream-overrides-bar');
         const ovHead = el('div', 'dream-overrides-head');
-        ovHead.appendChild(el('span', 'meta-k', 'CUSTOM TIME LIMITS'));
-        const effP1S = sa.timeout_secs != null ? sa.timeout_secs : p1Secs;
-        const effP1M = (sa.timeout_mode || p1Mode).toUpperCase();
-        const effP2S = sa.pass2_timeout_secs != null ? sa.pass2_timeout_secs : p2Secs;
-        const effP2M = (sa.pass2_timeout_mode || p2Mode).toUpperCase();
-        const summaryText = customOn
-          ? `P1 ${fmtDurShort(effP1S)} ${effP1M}` + (eff.pass2Locked ? '' : ` · P2 ${fmtDurShort(effP2S)} ${effP2M}`)
-          : 'INHERITING GLOBAL CADENCE';
-        ovHead.appendChild(el('span', 'mono-dim', summaryText));
+        ovHead.appendChild(el('span', 'meta-k', 'CUSTOM TIME LIMIT'));
         const ovToggle = makeToggle(customOn, (nextOn) => {
           if (nextOn) {
             sa.timeout_secs = p1Secs;
