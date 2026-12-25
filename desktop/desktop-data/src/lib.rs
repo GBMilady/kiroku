@@ -6965,6 +6965,7 @@ fn verify_unix_peer_uid(stream: &std::os::unix::net::UnixStream, expected_uid: u
     Ok(())
 }
 
+#[cfg(unix)]
 fn read_bounded_line<R: std::io::BufRead>(
     reader: &mut R,
     max_bytes: usize,
@@ -6989,6 +6990,7 @@ fn read_bounded_line<R: std::io::BufRead>(
     Ok(Some(s))
 }
 
+#[cfg(unix)]
 const MAX_DAEMON_RPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 impl DesktopStore {
