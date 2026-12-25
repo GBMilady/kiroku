@@ -182,12 +182,12 @@
     graphSearchLoading: false,
     graphHistory: [],
     graph: null,
-    graphAllMode: false,
+    graphAllMode: true,
     graph3dMode: true,
     graphTransform: { x: 0, y: 0, scale: 1 },
     _labelEase: new Map(),
     _nodeAnim: new Map(),
-    orbit: { yaw: 0.42, pitch: 0.32, zoom: 0.96, dragging: false, hoverId: null, selectedId: null },
+    orbit: { yaw: 0.42, pitch: 0.48, zoom: 0.96, panX: 0, panY: 0, dragging: false, panning: false, hoverId: null, selectedId: null, pointerX: 0, pointerY: 0, pointerInside: false },
     projected3d: [],
     projectedLabels3d: [],
     nodeDetailCache: new Map(),
@@ -1004,49 +1004,95 @@
     const golden = Math.PI * (3 - Math.sqrt(5));
 
     if (state.graphAllMode && gData.nodes.length > 40) {
-      // FULL GALAXY CONSTELLATION:
-      // Each lineage occupies an angular sector of a 3D multi-shell sphere, with chapters & hubs
-      // closer to the luminous core and episodes radiating outward chronologically!
-      const lineageList = [...new Set(gData.nodes.map((n) => n.author_agent))].sort();
-      const sectorAngle = new Map();
-      lineageList.forEach((ag, i) => sectorAngle.set(ag, (i / Math.max(1, lineageList.length)) * Math.PI * 2));
-
-      const byLineage = new Map();
-      gData.nodes.forEach((n) => {
-        if (!byLineage.has(n.author_agent)) byLineage.set(n.author_agent, []);
-        byLineage.get(n.author_agent).push(n);
+      // 3-ARM LOGARITHMIC GALAXY SPIRAL / NEBULA LAYOUT
+      // Group by connected component first so causal webs form luminous star clusters along balanced arms.
+      const adj = new Map();
+      const degMap = new Map();
+      gData.nodes.forEach((n) => { adj.set(n.id, []); degMap.set(n.id, 0); });
+      gData.edges.forEach((e) => {
+        if (adj.has(e.src_id) && adj.has(e.target_id)) {
+          adj.get(e.src_id).push(e.target_id);
+          adj.get(e.target_id).push(e.src_id);
+          degMap.set(e.src_id, (degMap.get(e.src_id) || 0) + 1);
+          degMap.set(e.target_id, (degMap.get(e.target_id) || 0) + 1);
+        }
       });
 
-      const sectorWidth = (Math.PI * 2) / Math.max(1, lineageList.length);
-      byLineage.forEach((list, ag) => {
-        const baseTheta = sectorAngle.get(ag) || 0;
-        const count = list.length;
+      const nodeById = new Map(gData.nodes.map((n) => [n.id, n]));
+      const visited = new Set();
+      const components = [];
+      gData.nodes.forEach((n) => {
+        if (visited.has(n.id)) return;
+        const comp = [];
+        const stack = [n.id];
+        visited.add(n.id);
+        while (stack.length) {
+          const cur = stack.pop();
+          comp.push(nodeById.get(cur));
+          (adj.get(cur) || []).forEach((nb) => {
+            if (!visited.has(nb)) { visited.add(nb); stack.push(nb); }
+          });
+        }
+        components.push(comp);
+      });
+      components.sort((a, b) => b.length - a.length);
+
+      const ARM_COUNT = 3;
+      const arms = Array.from({ length: ARM_COUNT }, () => []);
+      components.forEach((comp) => {
+        // Place large connected clusters together on the lightest arm for 360-deg visual balance
+        let bestArm = 0;
+        for (let a = 1; a < ARM_COUNT; a++) {
+          if (arms[a].length < arms[bestArm].length) bestArm = a;
+        }
+        comp.forEach((n) => arms[bestArm].push(n));
+      });
+
+      const hash01 = (str, salt) => {
+        let h = 2166136261 ^ salt;
+        for (let i = 0; i < str.length; i++) {
+          h ^= str.charCodeAt(i);
+          h = Math.imul(h, 16777619);
+        }
+        return ((h >>> 0) % 10000) / 10000;
+      };
+
+      arms.forEach((list, armIdx) => {
+        // Prominent hubs & chapters gravitate toward the luminous galactic core; outer episodes sweep out along the spiral arm
+        list.sort((a, b) => {
+          const score = (n) => (degMap.get(n.id) || 0) * 3 + (n.kind === 'chapter' ? 4 : 0) + (n.hop === 0 ? 5 : 0);
+          return score(b) - score(a);
+        });
+        const baseArmAngle = (armIdx / ARM_COUNT) * Math.PI * 2;
+        const count = Math.max(1, list.length - 1);
         list.forEach((n, i) => {
-          const frac = i / Math.max(1, count - 1);
-          // Shell radius: chapters & hubs near inner core (95..220), episodes spread across 155..395
-          const baseR = n.kind === 'chapter'
-            ? 105 + ((i * 37) % 100)
-            : n.hop === 0
-              ? 135 + frac * 130
-              : 175 + frac * 225;
-          // Deterministic phyllotaxis jitter inside the lineage's 3D wedge
-          const thetaOffset = (((i * golden) % 1) - 0.5) * sectorWidth * 0.76;
-          const phi = Math.acos(1 - 2 * (((i * 0.6180339887) % 1) * 0.84 + 0.08)) - Math.PI * 0.5;
-          const theta = baseTheta + thetaOffset;
-          const x = Math.cos(theta) * Math.cos(phi) * baseR;
-          const y = Math.sin(phi) * baseR * 0.78;
-          const z = Math.sin(theta) * Math.cos(phi) * baseR;
-          coords.set(n.id, { x, y, z });
+          const u = i / count; // 0 = core, 1 = outer nebula rim
+          const rCurve = Math.pow(u, 0.72);
+          const j1 = hash01(n.id, 17) - 0.5;
+          const j2 = hash01(n.id, 53) - 0.5;
+          const j3 = hash01(n.id, 97) - 0.5;
+          const armWidth = 0.28 + 0.52 * u;
+          const radius = Math.max(24, 42 + rCurve * 388 + j1 * (32 + 54 * u));
+          const spiralTwist = 2.65 * Math.pow(u, 0.86);
+          const theta = baseArmAngle + spiralTwist + j2 * armWidth;
+          // Galactic bulge thick near core (+-82), flattening smoothly into a graceful cosmic disk (+-28) at outer arms
+          const bulgeThickness = 82 * Math.exp(-u * 2.2) + 28;
+          const y = j3 * 2 * bulgeThickness;
+          coords.set(n.id, {
+            x: Math.cos(theta) * radius,
+            y,
+            z: Math.sin(theta) * radius,
+          });
         });
       });
 
-      // Gentle 3-iteration spring pull along causal edges so linked clusters visually cohere!
-      for (let iter = 0; iter < 3; iter++) {
+      // Gentle 5-iteration spring attraction along causal edges so linked clusters visually cohere along the spiral arms
+      for (let iter = 0; iter < 5; iter++) {
         gData.edges.forEach((e) => {
           const a = coords.get(e.src_id);
           const b = coords.get(e.target_id);
           if (!a || !b) return;
-          const pull = 0.14;
+          const pull = 0.16;
           const mx = (a.x + b.x) * 0.5, my = (a.y + b.y) * 0.5, mz = (a.z + b.z) * 0.5;
           a.x += (mx - a.x) * pull; a.y += (my - a.y) * pull; a.z += (mz - a.z) * pull;
           b.x += (mx - b.x) * pull; b.y += (my - b.y) * pull; b.z += (mz - b.z) * pull;
@@ -1088,7 +1134,7 @@
         scale: s,
       };
     }
-    const { yaw, pitch, zoom } = state.orbit;
+    const { yaw, pitch, zoom, panX = 0, panY = 0 } = state.orbit;
     const cy = Math.cos(yaw), sy = Math.sin(yaw);
     const cp = Math.cos(pitch), sp = Math.sin(pitch);
 
@@ -1098,12 +1144,12 @@
     const z2 = pt.y * sp + z1 * cp;
 
     const fov = 720 * zoom;
-    const camDist = state.graphAllMode ? 840 : 640;
+    const camDist = state.graphAllMode ? 880 : 640;
     const denom = Math.max(110, camDist + z2);
     const scale = fov / denom;
     return {
-      sx: w * 0.5 + x1 * scale,
-      sy: h * 0.5 + y2 * scale,
+      sx: w * 0.5 + panX + x1 * scale,
+      sy: h * 0.5 + panY + y2 * scale,
       z: z2,
       scale,
     };
@@ -1127,7 +1173,8 @@
     ctx.clearRect(0, 0, w, h);
 
     if (state.graph3dMode && !state.orbit.dragging && !state.orbit.hoverId) {
-      state.orbit.yaw += dt * 0.216;
+      // Stately cosmic orbit (50% slower for calm readability)
+      state.orbit.yaw += dt * 0.105;
     }
 
     const gData = state.graph;
@@ -1163,9 +1210,36 @@
     };
 
     const isFull = state.graphAllMode && gData.nodes.length > 40;
-    drawOrbitalRing(isFull ? 210 : 175, 0, 0, pal.ring1, false);
-    drawOrbitalRing(isFull ? 390 : 315, 0.28, -0.18, pal.ring2, true);
-    if (state.graph3dMode) drawOrbitalRing(isFull ? 305 : 245, Math.PI * 0.42, 0.35, pal.ring3, true);
+    if (isFull) {
+      // Subtle volumetric galactic core + 3 spiral arm nebula washes (fast GPU radial gradients)
+      const nebulae = [
+        { pt: { x: 0, y: 0, z: 0 }, rad: 245, col: isLight ? 'rgba(15, 118, 110, 0.06)' : 'rgba(56, 232, 255, 0.075)' },
+        { pt: { x: 185, y: 6, z: 95 }, rad: 190, col: isLight ? 'rgba(3, 105, 161, 0.045)' : 'rgba(99, 102, 241, 0.055)' },
+        { pt: { x: -165, y: -8, z: 120 }, rad: 190, col: isLight ? 'rgba(126, 34, 206, 0.04)' : 'rgba(217, 70, 239, 0.05)' },
+        { pt: { x: -20, y: 8, z: -205 }, rad: 195, col: isLight ? 'rgba(15, 118, 110, 0.045)' : 'rgba(62, 232, 168, 0.05)' },
+        { pt: { x: 260, y: -6, z: -135 }, rad: 165, col: isLight ? 'rgba(180, 83, 9, 0.035)' : 'rgba(245, 158, 11, 0.042)' },
+        { pt: { x: -255, y: 4, z: -115 }, rad: 165, col: isLight ? 'rgba(15, 118, 110, 0.04)' : 'rgba(56, 232, 255, 0.045)' },
+      ];
+      ctx.save();
+      nebulae.forEach(({ pt, rad, col }) => {
+        const p = projectGraphPoint(pt, w, h);
+        const sr = Math.max(40, rad * p.scale);
+        const grad = ctx.createRadialGradient(p.sx, p.sy, 0, p.sx, p.sy, sr);
+        grad.addColorStop(0, col);
+        grad.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(p.sx, p.sy, sr, 0, Math.PI * 2);
+        ctx.fill();
+      });
+      ctx.restore();
+      drawOrbitalRing(200, 0, 0, pal.ring1, true);
+      drawOrbitalRing(415, 0, 0, pal.ring2, true);
+    } else {
+      drawOrbitalRing(175, 0, 0, pal.ring1, false);
+      drawOrbitalRing(315, 0.28, -0.18, pal.ring2, true);
+      if (state.graph3dMode) drawOrbitalRing(245, Math.PI * 0.42, 0.35, pal.ring3, true);
+    }
 
     const projMap = new Map();
     const projectedList = [];
@@ -1188,7 +1262,28 @@
       });
     }
 
-    const focusId = state.orbit.hoverId;
+    // Build edge-degree lookup for current graph so floating cards & proximity reveal know real hub prominence
+    const degMap = new Map();
+    gData.edges.forEach((e) => {
+      degMap.set(e.src_id, (degMap.get(e.src_id) || 0) + 1);
+      degMap.set(e.target_id, (degMap.get(e.target_id) || 0) + 1);
+    });
+
+    // In Global galaxy mode, allow mouse proximity to gently illuminate the nearest cluster even when not touching a dot
+    let activeFocusId = state.orbit.hoverId;
+    if (isFull && !activeFocusId && state.orbit.pointerInside && !state.orbit.dragging) {
+      let bestId = null;
+      let bestDist = 42;
+      for (let i = 0; i < projectedList.length; i++) {
+        const it = projectedList[i];
+        if (it.depthT < 0.22) continue;
+        const d = Math.hypot(it.sx - state.orbit.pointerX, it.sy - state.orbit.pointerY);
+        if (d < bestDist) { bestDist = d; bestId = it.node.id; }
+      }
+      activeFocusId = bestId;
+    }
+
+    const focusId = activeFocusId;
     const neighbors = new Set();
     if (focusId) {
       neighbors.add(focusId);
@@ -1239,10 +1334,13 @@
       const color = (state.evidenceOverlay && isEvidence)
         ? evidenceEdgeColor(e.rel_type)
         : (e.rel_type === 'caused_by' ? pal.caused : pal.linked);
-      const baseAlpha = isFull ? (strong ? 0.46 : 0.28) : (strong ? 0.86 : 0.65);
+      const zoomEdgeBoost = isFull ? Math.max(0, Math.min(0.32, (state.orbit.zoom - 1.0) * 0.16)) : 0;
+      const baseAlpha = isFull
+        ? (strong ? (0.30 + zoomEdgeBoost) : (0.18 + zoomEdgeBoost * 0.8))
+        : (strong ? 0.86 : 0.65);
       const rawAlpha = hot
         ? baseAlpha + (0.94 - baseAlpha) * edgeVis
-        : 0.14 + (baseAlpha - 0.14) * edgeVis;
+        : (isFull ? 0.08 : 0.14) + (baseAlpha - (isFull ? 0.08 : 0.14)) * edgeVis;
       const alpha = Math.round(rawAlpha * 25) / 25;
       const width = hot ? 2.1 : (strong ? (isFull ? 1.25 : 1.9) : (isFull ? 0.85 : 1.3));
       const dash = !strong ? '4,4' : (e.rel_type === 'contradicts' || e.rel_type === 'supersedes' ? '6,3' : '');
@@ -1392,10 +1490,20 @@
       }
       ctx.restore();
 
-      // Queue HUD callout labels: in 2-hop mode keep ALL cards rendered (smoothly faded to faint
-      // ghost when unconnected instead of abruptly vanishing!); in 600+ global mode show focus/hubs.
+      // Queue HUD callout labels:
+      // - 2-hop mode: keep all cards rendered (faint ghost when unconnected).
+      // - Global galaxy mode: reveal hovered/selected + neighbors AND progressively surface forefront
+      //   cluster cards near the cursor or viewport center as you zoom in!
+      const inView = sx > 36 && sx < w - 36 && sy > 36 && sy < h - 54;
+      const zoomReveal = isFull && inView && state.orbit.zoom >= 1.22 && depthT >= 0.42;
+      const nearCursor = isFull && inView && state.orbit.pointerInside
+        && Math.hypot(sx - state.orbit.pointerX, sy - state.orbit.pointerY) < 110 && depthT >= 0.48;
       const showLabel = (!isFull)
-        || (vis > 0.25 && (isHover || isSel || isCenter || (focusId && neighbors.has(n.id))));
+        || isHover
+        || isSel
+        || (focusId && neighbors.has(n.id))
+        || zoomReveal
+        || nearCursor;
       if (showLabel) labelQueue.push({ item, r, accent, isCenter, isHover, isSel, vis, emph, selT });
     });
 
@@ -1427,18 +1535,31 @@
       return lines;
     };
 
-    // Build edge-degree lookup for current graph so floating cards carry real connectivity context
-    const degMap = new Map();
-    gData.edges.forEach((e) => {
-      degMap.set(e.src_id, (degMap.get(e.src_id) || 0) + 1);
-      degMap.set(e.target_id, (degMap.get(e.target_id) || 0) + 1);
-    });
-
     // Draw queued HUD callout tags in true back-to-front 3D painter's order (hover/selected pop to forefront!)
-    const maxLabels = isFull ? 10 : 60;
+    const globalCardBudget = isFull
+      ? (focusId
+        ? Math.min(10, 6 + Math.max(0, Math.floor((state.orbit.zoom - 1.2) * 2.5)))
+        : (state.orbit.zoom >= 1.22
+          ? Math.min(12, Math.round(3 + (state.orbit.zoom - 1.15) * 4.2))
+          : (state.orbit.pointerInside ? 3 : (state.orbit.selectedId ? 1 : 0))))
+      : 60;
+    const maxLabels = globalCardBudget;
+    const refX = state.orbit.pointerInside ? state.orbit.pointerX : w * 0.5;
+    const refY = state.orbit.pointerInside ? state.orbit.pointerY : h * 0.5;
+    const priorityScore = (l) => {
+      if (l.isHover) return 10000;
+      if (l.isSel) return 9000;
+      if (focusId && neighbors.has(l.item.node.id)) return 7500 + (degMap.get(l.item.node.id) || 0) * 15;
+      const dist = Math.hypot(l.item.sx - refX, l.item.sy - refY);
+      const deg = degMap.get(l.item.node.id) || 0;
+      return l.item.depthT * 320 + deg * 28 - dist * 0.55;
+    };
     const rank = (l) => (l.isHover ? 2 : l.isSel ? 1 : 0);
-    labelQueue.sort((a, b) => (rank(a) - rank(b)) || (b.item.z - a.item.z));
-    const chosen = labelQueue.slice(-maxLabels).map((entry) => {
+    // Select top candidates first, then paint back-to-front by Z depth (with hover/selected at forefront)
+    labelQueue.sort((a, b) => priorityScore(a) - priorityScore(b));
+    const selectedQueue = labelQueue.slice(-maxLabels);
+    selectedQueue.sort((a, b) => (rank(a) - rank(b)) || (b.item.z - a.item.z));
+    const chosen = selectedQueue.map((entry) => {
       const { item, r, isCenter, isSel, emph } = entry;
       const { node: n, sx, sy, depthT } = item;
       const rLabel = state.evidenceOverlay ? nodeRigorLabel(n) : '';
@@ -1477,7 +1598,8 @@
       return { ...entry, titleLines, titleFont, metaFont, lineH, tagLeft, tagRight, bw, bh, placeLeft, bx, by, cardScale, depthAlpha };
     });
 
-    if (!isFull) {
+    // Anti-overlap slot solver for BOTH 2-hop and zoomed-in Global cards so cards never stack illegibly
+    if (chosen.length > 1) {
       const floor = h - 46;
       const eased = state._labelEase;
       const placed = [];
@@ -3639,10 +3761,12 @@
     state.projectedLabels3d = [];
     if (!live) {
       state.orbit.hoverId = null;
-      state.orbit.selectedId = g.center_id;
+      state.orbit.panX = 0;
+      state.orbit.panY = 0;
+      state.orbit.selectedId = state.graphAllMode ? null : g.center_id;
       state.graphTransform = { x: 0, y: 0, scale: 1 };
     } else {
-      state.orbit.selectedId = keepNode ? keepNode.id : g.center_id;
+      state.orbit.selectedId = keepNode ? keepNode.id : (state.graphAllMode ? null : g.center_id);
     }
     if (!state.evidenceOverlayTouched && g.has_rigor_data) state.evidenceOverlay = true;
     syncEvidenceUi();
@@ -3650,15 +3774,25 @@
     setGraphNotice(g.nodes.length ? '' : 'No causal links recorded yet. Links appear here once episodes use caused_by or linked_to.');
     renderHubList();
     updateGraphBackBtn();
-    const initialNode = keepNode || centerNode || g.nodes[0];
-    if (initialNode && (!live || !state.graphDetailNode || state.graphDetailNode.id !== initialNode.id || state.graphDetailNode.title !== initialNode.title)) {
-      showGraphNodeDetail(initialNode);
+    if (state.graphAllMode && !state.orbit.selectedId) {
+      state.graphDetailNode = null;
+      $('graph-hop-badge').textContent = 'GALAXY';
+      const detailHost = $('graph-node-detail');
+      clear(detailHost);
+      detailHost.appendChild(el('div', 'empty-state', 'Hover or click any star in the galaxy to inspect it. Scroll to zoom in, Shift-drag to pan, or double-click a star to focus its causal web.'));
+    } else {
+      const initialNode = keepNode || centerNode || g.nodes[0];
+      if (initialNode && (!live || !state.graphDetailNode || state.graphDetailNode.id !== initialNode.id || state.graphDetailNode.title !== initialNode.title)) {
+        showGraphNodeDetail(initialNode);
+      }
     }
   }
 
   function renderHubList({ force = false } = {}) {
     const host = $('hub-list');
-    const centerId = state.graph ? state.graph.center_id : '';
+    const centerId = state.graphAllMode
+      ? (state.orbit.selectedId || '')
+      : (state.graph ? state.graph.center_id : '');
     const q = (state.graphSearchQuery || '').trim();
     const railTitle = $('graph-rail-title');
     if (railTitle) railTitle.textContent = q ? 'GRAPH MATCHES' : 'CAUSAL HUBS';
@@ -4080,44 +4214,68 @@
 
     c3d.addEventListener('mousedown', (e) => {
       state.orbit.dragging = true;
+      state.orbit.panning = Boolean(e.shiftKey || e.button === 1 || e.button === 2);
       moved = false;
       lx = e.clientX; ly = e.clientY;
     });
+    c3d.addEventListener('contextmenu', (e) => { e.preventDefault(); });
     window.addEventListener('mousemove', (e) => {
       if (state.orbit.dragging) {
         const dx = e.clientX - lx, dy = e.clientY - ly;
         if (Math.abs(dx) + Math.abs(dy) > 3) moved = true;
         lx = e.clientX; ly = e.clientY;
-        if (state.graph3dMode) {
+        if (state.graph3dMode && !state.orbit.panning) {
           state.orbit.yaw += dx * 0.008;
           state.orbit.pitch = Math.max(-1.25, Math.min(1.25, state.orbit.pitch + dy * 0.008));
+        } else if (state.graph3dMode && state.orbit.panning) {
+          state.orbit.panX = (state.orbit.panX || 0) + dx;
+          state.orbit.panY = (state.orbit.panY || 0) + dy;
         } else {
           state.graphTransform.x += dx;
           state.graphTransform.y += dy;
         }
       } else if (state.view === 'graph' && (state.graph3dMode || state.graphAllMode)) {
-        const hit = e.target === c3d ? hitTest3D(e.clientX, e.clientY) : null;
+        const overCanvas = e.target === c3d;
+        state.orbit.pointerInside = overCanvas;
+        if (overCanvas) {
+          const rect = c3d.getBoundingClientRect();
+          state.orbit.pointerX = e.clientX - rect.left;
+          state.orbit.pointerY = e.clientY - rect.top;
+        }
+        const hit = overCanvas ? hitTest3D(e.clientX, e.clientY) : null;
         state.orbit.hoverId = hit ? hit.id : null;
         c3d.style.cursor = hit ? 'pointer' : 'grab';
       }
     });
-    window.addEventListener('mouseup', () => { state.orbit.dragging = false; });
+    window.addEventListener('mouseup', () => { state.orbit.dragging = false; state.orbit.panning = false; });
 
     c3d.addEventListener('click', (e) => {
       if (moved) return;
       const hit = hitTest3D(e.clientX, e.clientY);
-      if (hit) showGraphNodeDetail(hit);
+      if (hit) {
+        showGraphNodeDetail(hit);
+        if (state.graphAllMode) renderHubList();
+      } else if (state.graphAllMode && state.orbit.selectedId) {
+        state.orbit.selectedId = null;
+        state.graphDetailNode = null;
+        $('graph-hop-badge').textContent = 'GALAXY';
+        const detailHost = $('graph-node-detail');
+        clear(detailHost);
+        detailHost.appendChild(el('div', 'empty-state', 'Hover or click any star in the galaxy to inspect it. Scroll to zoom in, Shift-drag to pan, or double-click a star to focus its causal web.'));
+        renderHubList();
+      }
     });
     c3d.addEventListener('dblclick', (e) => {
       const hit = hitTest3D(e.clientX, e.clientY);
       if (hit) focusGraphNode(hit.id);
     });
     c3d.addEventListener('mouseleave', () => {
+      state.orbit.pointerInside = false;
       if (!state.orbit.dragging) state.orbit.hoverId = null;
     });
     c3d.addEventListener('wheel', (e) => {
       e.preventDefault();
-      state.orbit.zoom = Math.max(0.45, Math.min(2.4, state.orbit.zoom * (e.deltaY < 0 ? 1.09 : 0.92)));
+      state.orbit.zoom = Math.max(0.45, Math.min(4.5, state.orbit.zoom * (e.deltaY < 0 ? 1.09 : 0.92)));
     }, { passive: false });
 
     // 2D SVG Pan/Zoom
@@ -4145,7 +4303,7 @@
       $('graph-3d-hint').classList.toggle('hidden', !useCanvas || !(state.graph && state.graph.nodes.length));
       $('graph-ev-legend').classList.toggle('centered', !useCanvas); // the 2D columns leave the middle free
       $('graph-3d-hint').textContent = state.graph3dMode
-        ? 'DRAG TO ORBIT · SCROLL TO ZOOM · CLICK NODE · DOUBLE-CLICK TO FOCUS'
+        ? 'DRAG TO ORBIT · SHIFT-DRAG TO PAN · SCROLL TO ZOOM · CLICK NODE · DOUBLE-CLICK TO FOCUS'
         : 'DRAG TO PAN · SCROLL TO ZOOM · CLICK NODE · DOUBLE-CLICK TO FOCUS';
       $('causal-svg').classList.toggle('hidden', useCanvas);
       if (!useCanvas) renderCausalGraph2D();
@@ -4163,15 +4321,15 @@
     $('btn-dim-2d').addEventListener('click', () => setGraphDim(false));
     $('btn-dim-3d').addEventListener('click', () => setGraphDim(true));
     $('btn-zoom-in').addEventListener('click', () => {
-      if (state.graph3dMode || state.graphAllMode) state.orbit.zoom = Math.min(2.4, state.orbit.zoom * 1.18);
-      else { state.graphTransform.scale = Math.min(2.4, state.graphTransform.scale * 1.18); applyGraphTransform(); }
+      if (state.graph3dMode || state.graphAllMode) state.orbit.zoom = Math.min(4.5, state.orbit.zoom * 1.18);
+      else { state.graphTransform.scale = Math.min(4.5, state.graphTransform.scale * 1.18); applyGraphTransform(); }
     });
     $('btn-zoom-out').addEventListener('click', () => {
       if (state.graph3dMode || state.graphAllMode) state.orbit.zoom = Math.max(0.45, state.orbit.zoom * 0.85);
       else { state.graphTransform.scale = Math.max(0.45, state.graphTransform.scale * 0.85); applyGraphTransform(); }
     });
     $('btn-zoom-reset').addEventListener('click', () => {
-      state.orbit = { ...state.orbit, yaw: 0.42, pitch: 0.34, zoom: 0.96 };
+      state.orbit = { ...state.orbit, yaw: 0.42, pitch: 0.48, zoom: 0.96, panX: 0, panY: 0 };
       state.graphTransform = { x: 0, y: 0, scale: 1 };
       if (!state.graph3dMode && !state.graphAllMode) applyGraphTransform();
     });
