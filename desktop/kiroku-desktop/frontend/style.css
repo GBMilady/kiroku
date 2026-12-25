@@ -3540,8 +3540,13 @@ button:disabled { cursor: not-allowed; }
 .verify-anomalies { display: flex; flex-direction: column; gap: 4px; color: var(--orange); overflow-wrap: anywhere; }
 
 /* SETUP & BACKPROPAGATION WIZARD */
+.modal-backdrop.modal-centered {
+  align-items: center;
+  padding: 28px;
+}
 .setup-modal {
-  width: 860px; max-width: 94vw; max-height: calc(100vh - 110px);
+  width: min(1040px, 90vw);
+  max-height: min(840px, 88vh);
   display: flex; flex-direction: column;
   background: var(--surface); border: 1px solid var(--cyan);
   box-shadow: 0 28px 80px var(--shade), 0 0 34px rgb(var(--cyan-rgb) / 0.2);
@@ -3603,7 +3608,33 @@ button:disabled { cursor: not-allowed; }
   font-family: var(--mono); font-size: 11px; font-weight: 800; letter-spacing: 0.08em; color: var(--cyan);
 }
 .setup-choice-card.choice-human .setup-choice-cta { color: var(--emerald); }
-.auto-brief-pre { max-height: 360px; }
+.auto-brief-pre { min-height: 260px; max-height: min(460px, 46vh); }
+.handoff-tracker {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1px;
+  background: var(--border);
+  border: 1px solid var(--border-bright);
+  margin-top: 2px;
+}
+.handoff-cell {
+  background: var(--bg);
+  padding: 9px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--mono);
+  min-width: 0;
+}
+.handoff-cell-l { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.handoff-dot { width: 6px; height: 6px; flex-shrink: 0; background: var(--text-muted); }
+.handoff-dot.wait { background: var(--cyan); animation: idx-pulse 1.4s ease-in-out infinite; }
+.handoff-dot.ok { background: var(--emerald); }
+.handoff-k { font-size: 10px; font-weight: 800; letter-spacing: 0.08em; color: var(--text-dim); }
+.handoff-v { font-size: 10.5px; font-weight: 800; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.handoff-v.ok { color: var(--emerald); }
+.handoff-v.wait { color: var(--cyan); }
 
 .setup-harness-list, .model-map-list, .prompt-list { display: flex; flex-direction: column; gap: 7px; }
 .harness-path-drawer {

@@ -2371,7 +2371,7 @@
     if (bootSplash.active) {
       drawBootSplash3D(now);
     }
-    if (!bootSplash.active && setupOpen() && state.setup.step === 'choose') {
+    if (setupOpen() && state.setup.step === 'choose') {
       drawSetupChoiceCanvases();
     }
     // Ambient hero canvas at 30fps (paused while splash is opaque or window is unfocused!)
@@ -7182,9 +7182,21 @@
     if (!setupOpen()) return;
     const s = state.setup;
     const st = s.status;
+    const stepsNav = $('setup-steps');
+    const titleEl = $('setup-modal-title');
+    const hideSteps = s.step === 'autonomous' || s.step === 'choose';
+    if (stepsNav) stepsNav.classList.toggle('hidden', hideSteps);
+    if (titleEl) {
+      titleEl.textContent = s.step === 'autonomous'
+        ? 'AGENT HANDOFF'
+        : 'KIROKU SETUP & BACKPROPAGATION';
+    }
     document.querySelectorAll('.setup-step').forEach((b) => {
-      const active = b.dataset.step === s.step || (s.step === 'autonomous' && b.dataset.step === 'choose');
+      const active = b.dataset.step === s.step;
       b.classList.toggle('active', active);
+      if (b.dataset.step === 'choose') {
+        b.classList.toggle('hidden', Boolean(bootSplash.inSplashOnboarding));
+      }
     });
 
     const body = $('setup-body');
@@ -7263,7 +7275,11 @@
     }
 
     if (s.step === 'autonomous') {
-      const promptText = buildAutonomousBootstrapPrompt(st);
+      const isFreshPreview = Boolean(bootSplash.inSplashOnboarding && bootSplash.previewMode);
+      const effectiveSt = isFreshPreview
+        ? { ...st, db_exists: false, episodes: 0, raw_turns: 0 }
+        : st;
+      const promptText = buildAutonomousBootstrapPrompt(effectiveSt);
       const g = el('div', 'cfg-group');
       const head = makeGroupTitle('AUTONOMOUS AGENT HANDOFF (`BOOTSTRAP.md`)');
       head.classList.add('with-action');
@@ -7274,20 +7290,65 @@
       acts.append(btnCopyMd);
       head.appendChild(acts);
       g.appendChild(head);
-      g.appendChild(el('div', 'cfg-desc', 'Paste this brief into your primary coding agent. It confirms your preferences first, probes hardware, wires MCP/Hermes, and prepares historical backfill.'));
+      g.appendChild(el('div', 'cfg-desc', 'Copy and paste this brief into your primary coding agent. Chronicle polls automatically every 2s and launches the moment your agent initializes the store and starts the daemon.'));
       g.appendChild(el('pre', 'prompt-preview auto-brief-pre', promptText));
+
+      const probe = s.handoffProbe || null;
+      const storeOk = isFreshPreview ? false : Boolean(probe ? probe.store_exists : st.db_exists);
+      const daemonOk = isFreshPreview ? false : Boolean(probe && probe.daemon_online && probe.daemon_protocol >= 3);
+      const detectedHarnesses = ((state.ops && state.ops.harnesses) || []).filter((h) => h.detected);
+      const wiredCount = isFreshPreview ? 0 : detectedHarnesses.filter((h) => h.mcp_wired).length;
+      const totalHarnesses = isFreshPreview
+        ? Math.max(5, detectedHarnesses.length)
+        : (probe ? probe.detected_harnesses_count : detectedHarnesses.length);
+
+      const tracker = el('div', 'handoff-tracker');
+      const addBeacon = (label, stateCls, valText) => {
+        const cell = el('div', 'handoff-cell');
+        const l = el('span', 'handoff-cell-l');
+        l.append(el('span', `handoff-dot ${stateCls}`), el('span', 'handoff-k', label));
+        cell.append(l, el('span', `handoff-v ${stateCls}`, valText));
+        tracker.appendChild(cell);
+      };
+      addBeacon('STORE', storeOk ? 'ok' : 'wait', storeOk ? 'INITIALIZED' : 'WAITING…');
+      addBeacon('DAEMON', daemonOk ? 'ok' : 'wait', daemonOk ? (probe.daemon_pid ? `PID ${probe.daemon_pid}` : 'ONLINE') : 'WAITING…');
+      addBeacon('HARNESSES', wiredCount > 0 ? 'ok' : '', totalHarnesses ? `${wiredCount}/${totalHarnesses} WIRED` : 'NONE DETECTED');
+      g.appendChild(tracker);
       body.appendChild(g);
 
-      const btnBack = el('button', 'mini-btn', '← MODE');
+      footStatus.textContent = isFreshPreview
+        ? '◌ Preview mode — close (← Back / Esc) to return to Splash Preview'
+        : (storeOk && daemonOk
+          ? '✓ Store & daemon ready'
+          : '◌ Watching for agent init & daemon…');
+
+      const btnBack = el('button', 'mini-btn', '← BACK');
       btnBack.type = 'button';
-      btnBack.addEventListener('click', () => { s.step = 'choose'; renderSetupWizard(); });
+      btnBack.addEventListener('click', () => {
+        if (bootSplash.inSplashOnboarding) {
+          closeSetupWizard();
+        } else {
+          s.step = 'choose';
+          renderSetupWizard();
+        }
+      });
+      const btnCheck = el('button', 'mini-btn', 'CHECK NOW');
+      btnCheck.type = 'button';
+      btnCheck.addEventListener('click', async () => {
+        if (isFreshPreview) { showToast('Preview: polled boot_preflight()'); return; }
+        const p = await invoke('boot_preflight').catch(() => null);
+        s.handoffProbe = p;
+        if (bootSplash.inSplashOnboarding && p && p.store_exists && p.daemon_online && p.daemon_protocol >= 3) {
+          closeSetupWizard();
+          return;
+        }
+        renderSetupWizard();
+        showToast(p && p.store_exists && p.daemon_online ? 'Store & daemon detected ✓' : 'Still waiting for agent setup…');
+      });
       const btnCopyMain = el('button', 'inv-btn', 'COPY AGENT PROMPT');
       btnCopyMain.type = 'button';
       btnCopyMain.addEventListener('click', () => copyText(promptText, 'AUTONOMOUS SETUP PROMPT'));
-      const btnHuman = el('button', 'mini-btn', 'HUMAN SETUP →');
-      btnHuman.type = 'button';
-      btnHuman.addEventListener('click', () => { s.step = 'init'; renderSetupWizard(); });
-      footActions.append(btnBack, btnHuman, btnCopyMain);
+      footActions.append(btnBack, btnCheck, btnCopyMain);
       return;
     }
 
@@ -7331,9 +7392,16 @@
       ));
       body.appendChild(g);
 
-      const btnBack = el('button', 'mini-btn', '← MODE');
+      const btnBack = el('button', 'mini-btn', bootSplash.inSplashOnboarding ? '← BACK' : '← MODE');
       btnBack.type = 'button';
-      btnBack.addEventListener('click', () => { s.step = 'choose'; renderSetupWizard(); });
+      btnBack.addEventListener('click', () => {
+        if (bootSplash.inSplashOnboarding) {
+          closeSetupWizard();
+        } else {
+          s.step = 'choose';
+          renderSetupWizard();
+        }
+      });
       const btnRun = el('button', st.db_exists ? 'mini-btn' : 'inv-btn', st.db_exists ? 'RE-RUN INIT' : 'INITIALIZE KIROKU');
       btnRun.type = 'button';
       btnRun.disabled = Boolean(s.busy) || !st.kiroku_bin;
@@ -16128,20 +16196,19 @@
       if (preview && dock) dock.classList.add('hidden');
       openSetupWizard(step).then(() => {
         if (step === 'autonomous' && bootSplash.inSplashOnboarding) {
-          const stEl = $('setup-foot-status');
-          if (stEl) stEl.textContent = preview
-            ? '◌ Preview mode — close (× / Esc) to return to Splash Preview'
-            : '◌ Listening for agent init & daemon…';
           if (preview) return;
           stopSplashAgentWatcher();
           bootSplash.agentWatchTimer = setInterval(async () => {
             if (!bootSplash.inSplashOnboarding) { stopSplashAgentWatcher(); return; }
             const probe = await invoke('boot_preflight').catch(() => null);
+            state.setup.handoffProbe = probe;
             if (probe && probe.store_exists && probe.daemon_online && probe.daemon_protocol >= 3) {
               stopSplashAgentWatcher();
               closeSetupWizard();
+              return;
             }
-          }, 2500);
+            if (setupOpen() && state.setup.step === 'autonomous') renderSetupWizard();
+          }, 2000);
         }
       });
     };
