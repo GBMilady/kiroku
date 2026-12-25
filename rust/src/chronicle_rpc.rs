@@ -9,7 +9,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, anyhow};
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{Connection, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Digest as _;
@@ -200,6 +200,47 @@ pub struct CoreSectionRow {
     pub content: String,
     pub version: i64,
     pub updated_at: String,
+    #[serde(default)]
+    pub updated_by: Option<String>,
+    #[serde(default)]
+    pub history_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoreRevisionRow {
+    pub scope: String,
+    pub section: String,
+    pub version: i64,
+    pub content: String,
+    pub author_agent: Option<String>,
+    pub reason: String,
+    pub updated_at: String,
+    pub source_episode_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphNodeDetail {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub author_agent: String,
+    pub date: String,
+    pub occurred_at: String,
+    pub category: String,
+    pub significance: String,
+    pub mood: Option<String>,
+    pub pinned: bool,
+    pub narrative: String,
+    pub tags: Vec<String>,
+    pub projects: Vec<String>,
+    pub people: Vec<String>,
+    pub epistemic_status: Option<String>,
+    pub investigation_status: Option<String>,
+    pub evidence_basis: Option<String>,
+    pub evidence_ref: Option<String>,
+    pub rival_refutation: Option<String>,
+    pub reconsider_if: Option<String>,
+    pub edges: Vec<EvidenceEdgeRow>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -397,7 +438,7 @@ impl From<anyhow::Error> for RpcErr {
     }
 }
 
-/// Dispatch one of the 18 read-only `chronicle/*` RPC methods against `store`.
+/// Dispatch one of the 20 read-only `chronicle/*` RPC methods against `store`.
 pub fn dispatch(store: &ChronicleStore, method: &str, params: &Value) -> Result<Value> {
     dispatch_typed(store, method, params).map_err(|e| anyhow!("{}", e.message()))
 }
@@ -508,6 +549,18 @@ fn dispatch_typed(
             .context("serialize chronicle/full_constellation")?,
         "chronicle/list_core_sections" => serde_json::to_value(rpc_list_core_sections(store)?)
             .context("serialize chronicle/list_core_sections")?,
+        "chronicle/core_history" => {
+            let scope = req_str(params, "scope")?;
+            let section = req_str(params, "section")?;
+            serde_json::to_value(rpc_core_history(store, &scope, &section)?)
+                .context("serialize chronicle/core_history")?
+        }
+        "chronicle/get_node" => {
+            let kind = opt_str(params, "kind");
+            let id = req_str(params, "id")?;
+            serde_json::to_value(rpc_get_node(store, kind.as_deref(), &id)?)
+                .context("serialize chronicle/get_node")?
+        }
         "chronicle/list_facts" => {
             let include_retired = params
                 .get("include_retired")
@@ -1495,6 +1548,55 @@ fn rpc_full_constellation(store: &ChronicleStore) -> Result<CausalGraph> {
 
 fn rpc_list_core_sections(store: &ChronicleStore) -> Result<Vec<CoreSectionRow>> {
     store.with_read_conn(|conn| {
+        let has_history = has_table(conn, "core_memory_history");
+        let has_author = has_history && has_column(conn, "core_memory_history", "author_agent");
+
+        let mut latest_authors: HashMap<(String, String), String> = HashMap::new();
+        if has_author
+            && let Ok(mut h_stmt) = conn.prepare(
+                "SELECT scope, section, author_agent
+                 FROM core_memory_history
+                 WHERE author_agent IS NOT NULL AND trim(author_agent) != ''
+                 ORDER BY version DESC, id DESC",
+            )
+            && let Ok(h_rows) = h_stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+        {
+            for (scope, section, author) in h_rows.flatten() {
+                let trimmed = author.trim();
+                if !trimmed.is_empty() {
+                    latest_authors
+                        .entry((scope, section))
+                        .or_insert_with(|| trimmed.to_string());
+                }
+            }
+        }
+
+        let mut history_counts: HashMap<(String, String), i64> = HashMap::new();
+        if has_history
+            && let Ok(mut c_stmt) = conn.prepare(
+                "SELECT scope, section, COUNT(*)
+                 FROM core_memory_history
+                 GROUP BY scope, section",
+            )
+            && let Ok(c_rows) = c_stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+        {
+            for (scope, section, cnt) in c_rows.flatten() {
+                history_counts.insert((scope, section), cnt);
+            }
+        }
+
         let mut stmt = conn.prepare(
             "SELECT scope, section, content, version, updated_at
              FROM core_memory
@@ -1502,18 +1604,321 @@ fn rpc_list_core_sections(store: &ChronicleStore) -> Result<Vec<CoreSectionRow>>
         )?;
         let rows = stmt
             .query_map([], |r| {
+                let scope: String = r.get(0)?;
+                let section: String = r.get(1)?;
+                let key = (scope.clone(), section.clone());
+                let updated_by = latest_authors.get(&key).cloned().or_else(|| {
+                    if scope != "group" && scope != "user" {
+                        Some(scope.clone())
+                    } else {
+                        None
+                    }
+                });
+                let history_count = history_counts.get(&key).copied().unwrap_or(0).max(1);
                 Ok(CoreSectionRow {
-                    scope: r.get(0)?,
-                    section: r.get(1)?,
+                    scope,
+                    section,
                     content: r.get(2)?,
                     version: r.get(3)?,
                     updated_at: r.get(4)?,
+                    updated_by,
+                    history_count,
                 })
             })?
             .flatten()
             .collect();
         Ok(rows)
     })
+}
+
+// ============================================================================
+// 10b. chronicle/core_history
+// ============================================================================
+
+fn rpc_core_history(
+    store: &ChronicleStore,
+    scope: &str,
+    section: &str,
+) -> Result<Vec<CoreRevisionRow>> {
+    store.with_read_conn(|conn| {
+        let mut rows: Vec<CoreRevisionRow> = Vec::new();
+        let has_history = has_table(conn, "core_memory_history");
+        if has_history {
+            let has_author = has_column(conn, "core_memory_history", "author_agent");
+            let has_source_ep = has_column(conn, "core_memory_history", "source_episode_id");
+            let author_col = if has_author { "author_agent" } else { "NULL" };
+            let source_ep_col = if has_source_ep {
+                "source_episode_id"
+            } else {
+                "NULL"
+            };
+            let sql = format!(
+                "SELECT scope, section, version, content, {author_col}, ifnull(reason, ''),
+                        updated_at, {source_ep_col}
+                 FROM core_memory_history
+                 WHERE scope = ?1 AND section = ?2
+                 ORDER BY version DESC, id DESC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mapped = stmt.query_map(params![scope, section], |r| {
+                let row_scope: String = r.get(0)?;
+                let raw_author: Option<String> = r.get(4)?;
+                let author_agent = raw_author
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        if row_scope != "group" && row_scope != "user" {
+                            Some(row_scope.clone())
+                        } else {
+                            None
+                        }
+                    });
+                let raw_ep: Option<String> = r.get(7)?;
+                let source_episode_id = raw_ep
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                Ok(CoreRevisionRow {
+                    scope: row_scope,
+                    section: r.get(1)?,
+                    version: r.get(2)?,
+                    content: r.get(3)?,
+                    author_agent,
+                    reason: r.get(5)?,
+                    updated_at: r.get(6)?,
+                    source_episode_id,
+                })
+            })?;
+            for item in mapped.flatten() {
+                rows.push(item);
+            }
+        }
+
+        if let Some((cur_scope, cur_section, cur_content, cur_version, cur_updated_at)) = conn
+            .query_row(
+                "SELECT scope, section, content, version, updated_at
+                 FROM core_memory
+                 WHERE scope = ?1 AND section = ?2",
+                params![scope, section],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                },
+            )
+            .optional()?
+            && !rows.iter().any(|r| r.version == cur_version)
+        {
+            let fallback_author = if cur_scope != "group" && cur_scope != "user" {
+                Some(cur_scope.clone())
+            } else {
+                None
+            };
+            rows.insert(
+                0,
+                CoreRevisionRow {
+                    scope: cur_scope,
+                    section: cur_section,
+                    version: cur_version,
+                    content: cur_content,
+                    author_agent: fallback_author,
+                    reason: String::new(),
+                    updated_at: cur_updated_at,
+                    source_episode_id: None,
+                },
+            );
+        }
+
+        Ok(rows)
+    })
+}
+
+// ============================================================================
+// 10c. chronicle/get_node
+// ============================================================================
+
+fn rpc_get_node(
+    store: &ChronicleStore,
+    kind: Option<&str>,
+    id: &str,
+) -> Result<Option<GraphNodeDetail>> {
+    store.with_read_conn(|conn| {
+        let has_rigor = has_column(conn, "episodes", "epistemic_status");
+        let prefer_chapter = kind
+            .map(|k| k.trim().eq_ignore_ascii_case("chapter"))
+            .unwrap_or(false);
+
+        if prefer_chapter {
+            if let Some(ch) = load_chapter_node_detail(conn, id)? {
+                return Ok(Some(ch));
+            }
+            return load_episode_node_detail(conn, id, has_rigor);
+        }
+
+        if let Some(ep) = load_episode_node_detail(conn, id, has_rigor)? {
+            return Ok(Some(ep));
+        }
+        load_chapter_node_detail(conn, id)
+    })
+}
+
+fn load_episode_node_detail(
+    conn: &Connection,
+    id: &str,
+    has_rigor: bool,
+) -> Result<Option<GraphNodeDetail>> {
+    if !has_table(conn, "episodes") {
+        return Ok(None);
+    }
+    let rigor_cols = if has_rigor {
+        "epistemic_status, investigation_status, evidence_basis, evidence_ref, rival_refutation, reconsider_if"
+    } else {
+        "NULL, NULL, NULL, NULL, NULL, NULL"
+    };
+    let sql = format!(
+        "SELECT id, title, author_agent, local_date, occurred_at, category, significance,
+                mood, pinned, narrative, tags_json, projects_json, people_json,
+                {rigor_cols}
+         FROM episodes
+         WHERE id = ?1"
+    );
+    let mut detail = conn
+        .query_row(&sql, params![id], |r| {
+            let pinned_i: i64 = r.get(8)?;
+            let tags_json: String = r.get(10)?;
+            let projects_json: String = r.get(11)?;
+            let people_json: String = r.get(12)?;
+            Ok(GraphNodeDetail {
+                id: r.get(0)?,
+                kind: "episode".to_string(),
+                title: r.get(1)?,
+                author_agent: r.get(2)?,
+                date: r.get(3)?,
+                occurred_at: r.get(4)?,
+                category: r.get(5)?,
+                significance: r.get(6)?,
+                mood: r.get(7)?,
+                pinned: pinned_i != 0,
+                narrative: r.get(9)?,
+                tags: serde_json::from_str(&tags_json).unwrap_or_default(),
+                projects: serde_json::from_str(&projects_json).unwrap_or_default(),
+                people: serde_json::from_str(&people_json).unwrap_or_default(),
+                epistemic_status: r.get(13)?,
+                investigation_status: r.get(14)?,
+                evidence_basis: r.get(15)?,
+                evidence_ref: r.get(16)?,
+                rival_refutation: r.get(17)?,
+                reconsider_if: r.get(18)?,
+                edges: Vec::new(),
+            })
+        })
+        .optional()?;
+    if let Some(ref mut node) = detail {
+        node.edges = load_item_edges(conn, id);
+    }
+    Ok(detail)
+}
+
+fn load_chapter_node_detail(conn: &Connection, id: &str) -> Result<Option<GraphNodeDetail>> {
+    if !has_table(conn, "chapters") {
+        return Ok(None);
+    }
+    let mut detail = conn
+        .query_row(
+            "SELECT id, title, summary, author_agent, level, start_date, end_date,
+                    tags_json, created_at
+             FROM chapters
+             WHERE id = ?1",
+            params![id],
+            |r| {
+                let start_date: String = r.get(5)?;
+                let end_date: String = r.get(6)?;
+                let tags_json: String = r.get(7)?;
+                let created_at: String = r.get(8)?;
+                let date = if !end_date.trim().is_empty() {
+                    end_date.clone()
+                } else {
+                    start_date
+                };
+                let occurred_at = if !created_at.trim().is_empty() {
+                    created_at
+                } else {
+                    date.clone()
+                };
+                Ok(GraphNodeDetail {
+                    id: r.get(0)?,
+                    kind: "chapter".to_string(),
+                    title: r.get(1)?,
+                    author_agent: r.get(3)?,
+                    date,
+                    occurred_at,
+                    category: r.get(4)?,
+                    significance: String::new(),
+                    mood: None,
+                    pinned: false,
+                    narrative: r.get(2)?,
+                    tags: serde_json::from_str(&tags_json).unwrap_or_default(),
+                    projects: Vec::new(),
+                    people: Vec::new(),
+                    epistemic_status: None,
+                    investigation_status: None,
+                    evidence_basis: None,
+                    evidence_ref: None,
+                    rival_refutation: None,
+                    reconsider_if: None,
+                    edges: Vec::new(),
+                })
+            },
+        )
+        .optional()?;
+    if let Some(ref mut node) = detail {
+        node.edges = load_item_edges(conn, id);
+    }
+    Ok(detail)
+}
+
+fn load_item_edges(conn: &Connection, item_id: &str) -> Vec<EvidenceEdgeRow> {
+    let mut edges: Vec<EvidenceEdgeRow> = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT rel_type, target_id FROM causal_links
+         WHERE src_id = ?1
+         ORDER BY created_at DESC",
+    ) && let Ok(rows) = stmt.query_map(params![item_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    }) {
+        for (rel_type, target_id) in rows.flatten() {
+            let (peer_kind, peer_title) = lookup_item_label(conn, &target_id);
+            edges.push(EvidenceEdgeRow {
+                rel_type,
+                peer_id: target_id,
+                peer_title,
+                peer_kind,
+                direction: "outgoing".to_string(),
+            });
+        }
+    }
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT rel_type, src_id FROM causal_links
+         WHERE target_id = ?1
+         ORDER BY created_at DESC",
+    ) && let Ok(rows) = stmt.query_map(params![item_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    }) {
+        for (rel_type, src_id) in rows.flatten() {
+            let (peer_kind, peer_title) = lookup_item_label(conn, &src_id);
+            edges.push(EvidenceEdgeRow {
+                rel_type,
+                peer_id: src_id,
+                peer_title,
+                peer_kind,
+                direction: "incoming".to_string(),
+            });
+        }
+    }
+    edges
 }
 
 // ============================================================================
@@ -1630,43 +2035,7 @@ fn rpc_item_evidence(
     item_id: &str,
 ) -> Result<ItemEvidenceDetails> {
     store.with_read_conn(|conn| {
-        let mut edges: Vec<EvidenceEdgeRow> = Vec::new();
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT rel_type, target_id FROM causal_links
-             WHERE src_id = ?1
-             ORDER BY created_at DESC",
-        ) && let Ok(rows) = stmt.query_map(params![item_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        }) {
-            for (rel_type, target_id) in rows.flatten() {
-                let (peer_kind, peer_title) = lookup_item_label(conn, &target_id);
-                edges.push(EvidenceEdgeRow {
-                    rel_type,
-                    peer_id: target_id,
-                    peer_title,
-                    peer_kind,
-                    direction: "outgoing".to_string(),
-                });
-            }
-        }
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT rel_type, src_id FROM causal_links
-             WHERE target_id = ?1
-             ORDER BY created_at DESC",
-        ) && let Ok(rows) = stmt.query_map(params![item_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        }) {
-            for (rel_type, src_id) in rows.flatten() {
-                let (peer_kind, peer_title) = lookup_item_label(conn, &src_id);
-                edges.push(EvidenceEdgeRow {
-                    rel_type,
-                    peer_id: src_id,
-                    peer_title,
-                    peer_kind,
-                    direction: "incoming".to_string(),
-                });
-            }
-        }
+        let edges = load_item_edges(conn, item_id);
 
         let mut transitions: Vec<EpistemicTransitionRow> = Vec::new();
         if has_table(conn, "epistemic_transitions")

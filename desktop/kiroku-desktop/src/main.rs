@@ -4,13 +4,14 @@ use kiroku_desktop_data::{
     AgentIdentity, AppUpdateInfo, AppUpdateInstallResult, AvatarSaveResult,
     BackfillDiscoverSnapshot, BackfillRunRequest, BackfillRunResult, BootPreflightStatus,
     CausalGraph, ChainVerifyResult, ChapterDetail, CliActionResult, ConfigSaveRequest,
-    ConfigSaveResult, CoreSectionRow, CustomMcpApplyRequest, DaemonControlResult, DesktopStore,
-    EmbedderCatalogSnapshot, EmbedderDownloadResult, EpisodeRow, FactRow, HmacProvisionRequest,
-    HmacProvisionResult, HttpTokenCopyResult, HubNode, IndexProgressSnapshot, InitRequest,
-    InitResult, ItemEvidenceDetails, OpsSnapshot, OverviewStats, PickedAvatarImage,
-    PostUpdateReconcileResult, PostUpdateState, RawTurnRow, RedactedConfigSnapshot, RigorSnapshot,
-    SetupStatusSnapshot, SpotlightResponse, TailscaleStatus, open_verified_github_url,
-    read_avatar_source_image, run_live_event_loop,
+    ConfigSaveResult, CoreRevisionRow, CoreSectionRow, CustomMcpApplyRequest, DaemonControlResult,
+    DesktopStore, EmbedderCatalogSnapshot, EmbedderDownloadResult, EpisodeRow, FactRow,
+    GraphNodeDetail, HmacProvisionRequest, HmacProvisionResult, HttpTokenCopyResult, HubNode,
+    IndexProgressSnapshot, InitRequest, InitResult, ItemEvidenceDetails, OpsSnapshot,
+    OverviewStats, PickedAvatarImage, PostUpdateReconcileResult, PostUpdateState, RawTurnRow,
+    RedactedConfigSnapshot, RigorSnapshot, SetupStatusSnapshot, SplashSyncResult,
+    SpotlightResponse, TailscaleStatus, open_verified_github_url, read_avatar_source_image,
+    run_live_event_loop,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1041,8 +1042,11 @@ fn list_chapters(
 }
 
 #[tauri::command(async)]
-fn get_top_hubs(state: State<'_, AppState>) -> Result<Vec<HubNode>, String> {
-    state.store.top_hubs(12).map_err(|e| e.to_string())
+fn get_top_hubs(state: State<'_, AppState>, limit: Option<usize>) -> Result<Vec<HubNode>, String> {
+    state
+        .store
+        .top_hubs(limit.unwrap_or(12).clamp(1, 200))
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command(async)]
@@ -1062,8 +1066,32 @@ fn get_full_graph(state: State<'_, AppState>) -> Result<CausalGraph, String> {
 }
 
 #[tauri::command(async)]
+fn get_graph_node(
+    state: State<'_, AppState>,
+    kind: Option<String>,
+    id: String,
+) -> Result<Option<GraphNodeDetail>, String> {
+    state
+        .store
+        .get_graph_node(kind.as_deref(), &id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
 fn list_core_sections(state: State<'_, AppState>) -> Result<Vec<CoreSectionRow>, String> {
     state.store.list_core_sections().map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn get_core_history(
+    state: State<'_, AppState>,
+    scope: String,
+    section: String,
+) -> Result<Vec<CoreRevisionRow>, String> {
+    state
+        .store
+        .core_section_history(&scope, &section)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command(async)]
@@ -1249,6 +1277,50 @@ fn get_setup_status(state: State<'_, AppState>) -> Result<SetupStatusSnapshot, S
 #[tauri::command(async)]
 fn boot_preflight(state: State<'_, AppState>) -> BootPreflightStatus {
     state.store.boot_preflight()
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct BootProgressEvent {
+    step: usize,
+    total: usize,
+    label: String,
+    status: String,
+    detail: String,
+}
+
+#[tauri::command]
+async fn run_splash_upgrade_sync(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    ignore_env_override: Option<bool>,
+) -> Result<SplashSyncResult, String> {
+    let db_path = state.store.db_path().to_path_buf();
+    let ignore_env = ignore_env_override.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = DesktopStore::new(db_path);
+        store.run_splash_upgrade_sync(ignore_env, |step, total, label, status, detail| {
+            let _ = app.emit(
+                "boot_progress",
+                BootProgressEvent {
+                    step,
+                    total,
+                    label: label.to_string(),
+                    status: status.to_string(),
+                    detail: detail.to_string(),
+                },
+            );
+        })
+    })
+    .await
+    .map_err(|e| format!("splash upgrade sync task failed: {e}"))
+}
+
+#[tauri::command]
+fn open_local_path(state: State<'_, AppState>, target: String) -> Result<(), String> {
+    state
+        .store
+        .open_allowed_local_path(&target)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command(async)]
@@ -1758,7 +1830,9 @@ fn main() {
             get_top_hubs,
             get_causal_graph,
             get_full_graph,
+            get_graph_node,
             list_core_sections,
+            get_core_history,
             list_facts,
             get_ops_snapshot,
             list_raw_turns,
@@ -1777,6 +1851,8 @@ fn main() {
             uninstall_embedder_model,
             save_config_patch,
             boot_preflight,
+            run_splash_upgrade_sync,
+            open_local_path,
             get_setup_status,
             run_kiroku_init,
             apply_harness_mcp,

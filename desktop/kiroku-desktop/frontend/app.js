@@ -173,13 +173,24 @@
     scopeFilter: '',
     pinnedFact: null,
     hubs: [],
+    hubsLimit: 40,
+    hubsHasMore: false,
+    graphSearchQuery: '',
+    graphSearchResults: null,
+    graphSearchLoading: false,
+    graphHistory: [],
     graph: null,
     graphAllMode: false,
     graph3dMode: true,
     graphTransform: { x: 0, y: 0, scale: 1 },
     _labelEase: new Map(),
+    _nodeAnim: new Map(),
     orbit: { yaw: 0.42, pitch: 0.32, zoom: 0.96, dragging: false, hoverId: null, selectedId: null },
     projected3d: [],
+    projectedLabels3d: [],
+    nodeDetailCache: new Map(),
+    coreHistoryCache: new Map(),
+    coreHistoryOpen: new Map(),
     evidenceOverlay: false,
     evidenceOverlayTouched: false,
     agentPickerOpen: false,
@@ -1159,6 +1170,26 @@
       });
     }
 
+    // Smooth ~100ms per-node & per-edge transition state (size, contrast, unconnected fadeaway)
+    const animK = reduceMotion.matches ? 1 : (1 - Math.exp(-Math.min(dt, 0.05) / 0.036));
+    const nodeAnim = state._nodeAnim || (state._nodeAnim = new Map());
+    gData.nodes.forEach((n) => {
+      let a = nodeAnim.get(n.id);
+      if (!a) {
+        a = { vis: 1, emph: state.orbit.selectedId === n.id ? 1 : 0, sel: state.orbit.selectedId === n.id ? 1 : 0 };
+        nodeAnim.set(n.id, a);
+      }
+      const isHover = focusId === n.id;
+      const isSel = state.orbit.selectedId === n.id;
+      const dimmed = Boolean(focusId && !neighbors.has(n.id));
+      const tVis = dimmed ? 0 : 1;
+      const tEmph = (isHover || isSel) ? 1 : 0;
+      const tSel = isSel ? 1 : 0;
+      a.vis += (tVis - a.vis) * animK;
+      a.emph += (tEmph - a.emph) * animK;
+      a.sel += (tSel - a.sel) * animK;
+    });
+
     // 2. Causal beams + traveling packets. Edges sharing a style go into one path, and bloom is a
     // wide translucent under-stroke, so there is no per-edge state change or shadowBlur.
     const beams = new Map();
@@ -1172,13 +1203,20 @@
       const strong = isEvidence || e.rel_type === 'caused_by';
       const hot = !!focusId && (e.src_id === focusId || e.target_id === focusId);
       const connected = !focusId || hot;
+      const animA = nodeAnim.get(e.src_id);
+      const animB = nodeAnim.get(e.target_id);
+      const edgeVis = (animA && animB) ? Math.min(animA.vis, animB.vis) : 1;
       const color = (state.evidenceOverlay && isEvidence)
         ? evidenceEdgeColor(e.rel_type)
         : (e.rel_type === 'caused_by' ? pal.caused : pal.linked);
-      const alpha = focusId ? (hot ? 0.92 : 0.05) : (isFull ? (strong ? 0.46 : 0.28) : (strong ? 0.86 : 0.65));
+      const baseAlpha = isFull ? (strong ? 0.46 : 0.28) : (strong ? 0.86 : 0.65);
+      const rawAlpha = hot
+        ? baseAlpha + (0.94 - baseAlpha) * edgeVis
+        : 0.14 + (baseAlpha - 0.14) * edgeVis;
+      const alpha = Math.round(rawAlpha * 25) / 25;
       const width = hot ? 2.1 : (strong ? (isFull ? 1.25 : 1.9) : (isFull ? 0.85 : 1.3));
       const dash = !strong ? '4,4' : (e.rel_type === 'contradicts' || e.rel_type === 'supersedes' ? '6,3' : '');
-      const glow = pal.bloom && strong && connected && (!isFull || hot);
+      const glow = pal.bloom && strong && edgeVis > 0.4 && (!isFull || hot);
       const key = `${color}|${alpha}|${width}|${dash}|${glow}`;
       if (!beams.has(key)) beams.set(key, { color, alpha, width, dash, glow, segs: [] });
       beams.get(key).segs.push(a, b);
@@ -1239,41 +1277,62 @@
       const isChapter = n.kind === 'chapter';
       const isHover = state.orbit.hoverId === n.id;
       const isSel = state.orbit.selectedId === n.id;
-      const dimmed = focusId && !neighbors.has(n.id);
+      const anim = nodeAnim.get(n.id) || { vis: 1, emph: 0, sel: 0 };
+      const vis = anim.vis;
+      const emph = anim.emph;
+      const selT = anim.sel;
       const depthAlpha = Math.max(0.28, Math.min(1, scale * 1.15));
+      const nodeAlpha = depthAlpha * (0.24 + 0.76 * vis);
 
-      const baseR = isFull
+      const restR = isFull
         ? (isCenter ? 10.5 : isChapter ? 6.2 : isHub ? 5.8 : n.hop === 1 ? 4.2 : 3.0)
-        : (isCenter ? 15 : n.hop === 1 ? 10 : 7.5);
+        : (isCenter ? 14.5 : n.hop === 1 ? 10 : 7.5);
+      const boostR = isFull ? 2.4 : 3.4;
+      const baseR = restR + emph * boostR;
       const r = baseR * Math.max(0.55, Math.min(1.5, scale));
 
       ctx.save();
-      ctx.globalAlpha = dimmed ? 0.12 : depthAlpha;
+      ctx.globalAlpha = nodeAlpha;
 
-      // Fast concentric halo bloom (zero shadowBlur overhead for 600 stars!)
-      if (pal.bloom && !dimmed && (isHub || isChapter || isHover || isSel || !isFull)) {
+      // Fast concentric halo bloom (smoothly scales with vis + emph)
+      if (pal.bloom && (isHub || isChapter || emph > 0.05 || !isFull)) {
         ctx.fillStyle = accent;
-        ctx.globalAlpha = (dimmed ? 0.04 : depthAlpha) * (isCenter || isHover ? 0.36 : 0.20);
-        const hr = r * (isCenter || isHover ? 2.4 : 1.85);
+        ctx.globalAlpha = nodeAlpha * (0.18 + (isCenter ? 0.14 : 0) + emph * 0.24) * (0.25 + 0.75 * vis);
+        const hr = r * (1.8 + (isCenter ? 0.35 : 0) + emph * 0.5);
         ctx.beginPath();
         ctx.moveTo(sx, sy - hr); ctx.lineTo(sx + hr, sy);
         ctx.lineTo(sx, sy + hr); ctx.lineTo(sx - hr, sy);
         ctx.closePath();
         ctx.fill();
-        ctx.globalAlpha = dimmed ? 0.12 : depthAlpha;
+        ctx.globalAlpha = nodeAlpha;
       }
 
-      if (pal.bloom && (isCenter || isHover || isSel)) {
+      // Crisp selection reticle ring (smoothly animates in/out over 100ms)
+      if (selT > 0.02) {
+        const rr = r + 3.5 + selT * 3.5;
+        ctx.save();
+        ctx.strokeStyle = accent;
+        ctx.lineWidth = 1.8;
+        ctx.globalAlpha = nodeAlpha * 0.9 * selT;
+        ctx.beginPath();
+        ctx.moveTo(sx, sy - rr); ctx.lineTo(sx + rr, sy);
+        ctx.lineTo(sx, sy + rr); ctx.lineTo(sx - rr, sy);
+        ctx.closePath();
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      if (pal.bloom && (isCenter || emph > 0.08)) {
         ctx.shadowColor = accent;
-        ctx.shadowBlur = 18;
+        ctx.shadowBlur = (isCenter ? 14 : 0) + emph * 16;
       }
 
       // Crisp faceted diamond (chapters = crisp square, episodes = diamond!)
       if (isChapter) {
-        ctx.fillStyle = isHover || isSel ? accent : pal.nodeBg;
+        ctx.fillStyle = emph > 0.45 ? accent : pal.nodeBg;
         ctx.fillRect(sx - r, sy - r, r * 2, r * 2);
-        ctx.lineWidth = isHover || isSel ? 2 : 1.3;
-        ctx.strokeStyle = accent;
+        ctx.lineWidth = 1.3 + emph * 1.3;
+        ctx.strokeStyle = selT > 0.5 ? (isLight ? '#14221e' : '#ffffff') : accent;
         ctx.strokeRect(sx - r, sy - r, r * 2, r * 2);
       } else {
         ctx.beginPath();
@@ -1282,113 +1341,229 @@
         ctx.lineTo(sx, sy + r);
         ctx.lineTo(sx - r, sy);
         ctx.closePath();
-        ctx.fillStyle = (isCenter || isHover || isSel || (isFull && n.hop === 2)) ? accent : pal.nodeBg;
+        ctx.fillStyle = (isCenter || emph > 0.45 || (isFull && n.hop === 2)) ? accent : pal.nodeBg;
         ctx.fill();
-        ctx.lineWidth = isCenter || isHover || isSel ? 2.1 : 1.2;
-        ctx.strokeStyle = accent;
+        ctx.lineWidth = (isCenter ? 1.9 : 1.2) + emph * 1.1;
+        ctx.strokeStyle = selT > 0.5 ? (isLight ? '#14221e' : '#ffffff') : accent;
         ctx.stroke();
       }
 
       if (r >= 4.8) {
-        ctx.fillStyle = isCenter || isHover ? (isLight ? '#ffffff' : '#0b0e14') : accent;
-        const cr = Math.max(1.8, r * 0.32);
+        ctx.fillStyle = (isCenter || emph > 0.45) ? (isLight ? '#ffffff' : '#0b0e14') : accent;
+        const cr = Math.max(2.0, r * 0.34);
         ctx.fillRect(sx - cr, sy - cr, cr * 2, cr * 2);
       }
       ctx.restore();
 
-      // Queue HUD callout labels so they draw cleanly ON TOP of all nodes:
-      // - In 2-HOP mode: show EVERY node's label!
-      // - In ALL NODES (600+) mode: show hovered, selected, direct hovered neighbors (up to 6), and top hubs!
-      const showLabel = !dimmed && (
-        isHover || isSel || isCenter
-        || (!isFull)
-        || (focusId && neighbors.has(n.id))
-      );
-      if (showLabel) labelQueue.push({ item, r, accent, isCenter, isHover, isSel });
+      // Queue HUD callout labels: in 2-hop mode keep ALL cards rendered (smoothly faded to faint
+      // ghost when unconnected instead of abruptly vanishing!); in 600+ global mode show focus/hubs.
+      const showLabel = (!isFull)
+        || (vis > 0.25 && (isHover || isSel || isCenter || (focusId && neighbors.has(n.id))));
+      if (showLabel) labelQueue.push({ item, r, accent, isCenter, isHover, isSel, vis, emph, selT });
     });
 
-    // Draw queued HUD callout tags (smart left/right placement + overlap nudge in 2-hop mode!)
+    // Helper: wrap title cleanly into up to 2 lines within maxW pixels
+    const wrapCardLines = (text, maxW, maxLines) => {
+      const words = String(text || '').trim().split(/\s+/).filter(Boolean);
+      if (!words.length) return [''];
+      const lines = [];
+      let cur = '';
+      for (let i = 0; i < words.length; i++) {
+        const w0 = words[i];
+        const cand = cur ? `${cur} ${w0}` : w0;
+        if (ctx.measureText(cand).width <= maxW) {
+          cur = cand;
+        } else if (!cur) {
+          lines.push(fitText(w0, ctx.font, maxW));
+          if (lines.length === maxLines) return lines;
+        } else {
+          lines.push(cur);
+          if (lines.length === maxLines - 1) {
+            const rest = words.slice(i).join(' ');
+            lines.push(fitText(rest, ctx.font, maxW));
+            return lines;
+          }
+          cur = w0;
+        }
+      }
+      if (cur && lines.length < maxLines) lines.push(cur);
+      return lines;
+    };
+
+    // Build edge-degree lookup for current graph so floating cards carry real connectivity context
+    const degMap = new Map();
+    gData.edges.forEach((e) => {
+      degMap.set(e.src_id, (degMap.get(e.src_id) || 0) + 1);
+      degMap.set(e.target_id, (degMap.get(e.target_id) || 0) + 1);
+    });
+
+    // Draw queued HUD callout tags (stable base geometry + silky 100ms scale/contrast/fade interpolation!)
     const maxLabels = isFull ? 10 : 60;
-    const rank = (l) => (l.isHover ? 3 : l.isSel ? 2 : l.isCenter ? 1 : 0);
-    labelQueue.sort((a, b) => rank(a) - rank(b)); // the cap below must never drop the hovered label
+    const rank = (l) => (l.isHover ? 4 : l.isSel ? 3 : l.isCenter ? 2 : 0);
+    labelQueue.sort((a, b) => rank(a) - rank(b));
     const chosen = labelQueue.slice(-maxLabels).map((entry) => {
-      const { item, r, isCenter } = entry;
+      const { item, r, isCenter, isSel, emph } = entry;
       const { node: n, sx, sy } = item;
-      const shortTitle = n.title.length > 26 ? n.title.slice(0, 25) + '…' : n.title;
       const rLabel = state.evidenceOverlay ? nodeRigorLabel(n) : '';
-      const tagText = rLabel
+      const deg = degMap.get(n.id) || 0;
+      const degTxt = deg > 0 ? `${deg} ${deg === 1 ? 'LINK' : 'LINKS'}` : '';
+      const dateTxt = n.date ? n.date.slice(5) : '';
+      const hopTxt = isFull ? (n.kind === 'chapter' ? 'CHAPTER' : 'EPISODE') : `HOP ${n.hop}`;
+      const tagLeft = rLabel
         ? `${n.author_agent.toUpperCase()} · ${rLabel}`
-        : `${n.author_agent.toUpperCase()} · ${isFull ? n.kind.toUpperCase() : `HOP ${n.hop}`}`;
+        : `${n.author_agent.toUpperCase()} · ${hopTxt}`;
+      const tagRight = [degTxt, dateTxt].filter(Boolean).join(' · ');
 
-      ctx.font = '700 9.5px "Kiroku Mono", "SF Mono", "Cascadia Mono", Consolas, monospace';
-      const tw1 = ctx.measureText(tagText).width;
-      ctx.font = '700 11.5px "Kiroku Sans", -apple-system, "Segoe UI", system-ui, sans-serif';
-      const tw2 = ctx.measureText(shortTitle).width;
-      const bw = Math.max(tw1, tw2) + 18;
-      const bh = 34;
-      const placeLeft = sx < w * 0.47 && !isCenter;
-      const bx = Math.max(6, Math.min(w - bw - 6, placeLeft ? (sx - r - 12 - bw) : (sx + r + 12)));
-      const by = Math.max(6, Math.min(h - bh - 6, sy - bh * 0.5));
-      return { ...entry, shortTitle, tagText, bw, bh, placeLeft, bx, by };
+      // Keep typography & layout stable so hovering smoothly scales the card instead of re-wrapping lines!
+      const titleFont = '700 11.5px "Kiroku Sans", -apple-system, "Segoe UI", system-ui, sans-serif';
+      const metaFont = '800 9.5px "Kiroku Mono", "SF Mono", "Cascadia Mono", Consolas, monospace';
+
+      const maxTextW = 208;
+      ctx.font = titleFont;
+      const titleLines = wrapCardLines(n.title, maxTextW, 2);
+      const titleW = Math.max(...titleLines.map((ln) => ctx.measureText(ln).width), 0);
+      ctx.font = metaFont;
+      const metaW = ctx.measureText(tagLeft).width + (tagRight ? ctx.measureText(tagRight).width + 14 : 0);
+
+      const bw = Math.min(258, Math.max(194, Math.max(titleW, metaW) + 22));
+      const lineH = 14.5;
+      const bh = 25 + titleLines.length * lineH;
+      const placeLeft = sx < w * 0.47 && !isCenter && !isSel;
+      const bx = Math.max(10, Math.min(w - bw - 10, placeLeft ? (sx - r - 14 - bw) : (sx + r + 14)));
+      const by = Math.max(10, Math.min(h - bh - 10, sy - bh * 0.5));
+      const cardScale = 1 + emph * 0.085;
+      return { ...entry, titleLines, titleFont, metaFont, lineH, tagLeft, tagRight, bw, bh, placeLeft, bx, by, cardScale };
     });
 
-    // Give each tag the nearest free slot, preferring the one it already holds so tags do not
-    // flicker while orbiting. A tag with no room close to its node stays hidden until hovered.
     if (!isFull) {
-      const floor = h - 46; // keep clear of the hint strip
+      const floor = h - 46;
       const eased = state._labelEase;
       const placed = [];
-      const free = (c, y) => y >= 6 && y + c.bh <= floor
-        && !placed.some((p) => c.bx < p.bx + p.bw + 6 && p.bx < c.bx + c.bw + 6 && Math.abs(y - p.slot) < c.bh + 4);
+      const overlapAmt = (c, y) => {
+        let ov = 0;
+        for (const p of placed) {
+          if (c.bx < p.bx + p.bw + 6 && p.bx < c.bx + c.bw + 6) {
+            const dy = (Math.max(c.bh, p.bh) + 5) - Math.abs(y - p.slot);
+            if (dy > 0) ov += dy;
+          }
+        }
+        return ov;
+      };
+      const free = (c, y) => y >= 8 && y + c.bh <= floor && overlapAmt(c, y) === 0;
       [...chosen].sort((a, b) => rank(b) - rank(a) || a.item.node.hop - b.item.node.hop || a.item.idx - b.item.idx).forEach((c) => {
         const id = c.item.node.id;
-        const held = eased.get(id) || { want: 0, at: 0, alpha: 0 };
-        const reach = rank(c) ? 400 : 64;
+        const held = eased.get(id) || { want: 0, at: 0, alpha: 1 };
+        const reach = rank(c) ? 400 : 220;
         const offsets = [held.want];
         for (let d = 0; d <= reach; d += 8) offsets.push(d, -d);
-        const want = offsets.find((d) => free(c, c.by + d));
-        c.hidden = want === undefined;
-        const k = reduceMotion.matches ? 1 : Math.min(1, dt * 10);
-        if (!c.hidden) {
-          c.slot = c.by + want;
-          placed.push(c);
-          held.at = held.alpha < 0.05 ? want : held.at + (want - held.at) * k;
-          held.want = want;
+        let want = offsets.find((d) => free(c, c.by + d));
+        if (want === undefined) {
+          // Never vanish behind the active node during orbit: pick the least-overlapping valid slot!
+          let bestD = 0;
+          let bestScore = Infinity;
+          for (const d of offsets) {
+            const y = c.by + d;
+            if (y < 8 || y + c.bh > floor) continue;
+            const score = overlapAmt(c, y) * 10 + Math.abs(d) * 0.15;
+            if (score < bestScore) { bestScore = score; bestD = d; }
+          }
+          want = bestD;
         }
-        held.alpha += ((c.hidden ? 0 : 1) - held.alpha) * k;
+        c.hidden = false;
+        const k = reduceMotion.matches ? 1 : (1 - Math.exp(-Math.min(dt, 0.05) / 0.045));
+        c.slot = c.by + want;
+        placed.push(c);
+        held.at = held.alpha < 0.05 ? want : held.at + (want - held.at) * k;
+        held.want = want;
+        held.alpha += (1 - held.alpha) * k;
         eased.set(id, held);
         c.by += held.at;
         c.alpha = held.alpha;
       });
     }
 
-    chosen.forEach(({ item, r, accent, isCenter, isHover, isSel, shortTitle, tagText, bw, bh, placeLeft, bx, by, alpha = 1 }) => {
+    // Pass 1: Draw ALL leader lines BEHIND every card so no tether line ever cuts across card text!
+    chosen.forEach(({ item, r, accent, vis, emph, bw, bh, placeLeft, bx, by, alpha = 1 }) => {
       if (alpha < 0.03) return;
       const { sx, sy } = item;
+      const cardAlpha = alpha * (0.20 + 0.80 * vis);
+      const anchorX = placeLeft ? (bx + bw) : bx;
+      const anchorY = by + bh * 0.5;
       ctx.save();
-      ctx.globalAlpha = alpha;
+      ctx.globalAlpha = cardAlpha;
       ctx.strokeStyle = accent;
-      ctx.lineWidth = 1.2;
+      ctx.lineWidth = 1.1 + emph * 0.75;
       ctx.beginPath();
       ctx.moveTo(placeLeft ? sx - r : sx + r, sy);
-      ctx.lineTo(placeLeft ? bx + bw : bx, by + bh * 0.5);
+      ctx.lineTo(anchorX, anchorY);
       ctx.stroke();
-
-      ctx.fillStyle = isLight ? 'rgba(255,255,255,0.95)' : 'rgba(18,24,36,0.93)';
-      ctx.fillRect(bx, by, bw, bh);
-      ctx.strokeStyle = isCenter || isHover || isSel ? accent : pal.nodeStroke;
-      ctx.strokeRect(bx, by, bw, bh);
-      ctx.fillStyle = accent;
-      ctx.fillRect(placeLeft ? bx + bw - 3 : bx, by, 3, bh);
-
-      ctx.fillStyle = accent;
-      ctx.font = '800 9.5px "Kiroku Mono", "SF Mono", "Cascadia Mono", Consolas, monospace';
-      ctx.fillText(tagText, bx + (placeLeft ? 8 : 10), by + 13);
-      ctx.fillStyle = pal.nodeTitle;
-      ctx.font = '700 11.5px "Kiroku Sans", -apple-system, "Segoe UI", system-ui, sans-serif';
-      ctx.fillText(shortTitle, bx + (placeLeft ? 8 : 10), by + 27);
       ctx.restore();
     });
+
+    // Pass 2: Draw ALL floating cards cleanly ON TOP of all leader lines (in ascending rank order)
+    const hitLabels = [];
+    chosen.forEach(({ item, accent, isCenter, vis, emph, titleLines, titleFont, metaFont, lineH, tagLeft, tagRight, bw, bh, placeLeft, bx, by, cardScale, alpha = 1 }) => {
+      if (alpha < 0.03) return;
+      const { node: n } = item;
+      const cardAlpha = alpha * (0.20 + 0.80 * vis);
+      // Anchor scale smoothly on the tether edge so the card breathes outward without detaching from its leader line
+      const anchorX = placeLeft ? (bx + bw) : bx;
+      const anchorY = by + bh * 0.5;
+      const scaledW = bw * cardScale;
+      const scaledH = bh * cardScale;
+      const hitX = placeLeft ? (anchorX - scaledW) : anchorX;
+      const hitY = anchorY - scaledH * 0.5;
+      if (alpha >= 0.35) hitLabels.push({ node: n, bx: hitX, by: hitY, bw: scaledW, bh: scaledH });
+
+      ctx.save();
+      ctx.globalAlpha = cardAlpha;
+      ctx.translate(anchorX, anchorY);
+      ctx.scale(cardScale, cardScale);
+      ctx.translate(-anchorX, -anchorY);
+
+      if (emph > 0.04) {
+        ctx.save();
+        ctx.shadowColor = isLight ? `rgba(20, 34, 30, ${(0.22 * emph).toFixed(3)})` : accent;
+        ctx.shadowBlur = (isLight ? 14 : 18) * emph;
+        ctx.shadowOffsetY = isLight ? 4 * emph : 0;
+        ctx.fillStyle = isLight
+          ? `rgba(255, 255, 255, ${(0.95 + 0.05 * emph).toFixed(3)})`
+          : `rgba(13, 19, 32, ${(0.93 + 0.06 * emph).toFixed(3)})`;
+        ctx.fillRect(bx, by, bw, bh);
+        ctx.restore();
+      } else {
+        ctx.fillStyle = isLight ? 'rgba(251, 250, 247, 0.94)' : 'rgba(16, 22, 34, 0.92)';
+        ctx.fillRect(bx, by, bw, bh);
+      }
+
+      ctx.strokeStyle = (emph > 0.25 || isCenter) ? accent : pal.nodeStroke;
+      ctx.lineWidth = 1.1 + emph * 1.15;
+      ctx.strokeRect(bx, by, bw, bh);
+
+      const railW = 3 + emph * 1.2;
+      ctx.fillStyle = accent;
+      ctx.fillRect(placeLeft ? bx + bw - railW : bx, by, railW, bh);
+
+      const padL = placeLeft ? 9 : (railW + 8);
+      const padR = placeLeft ? (railW + 8) : 9;
+      ctx.font = metaFont;
+      ctx.fillStyle = accent;
+      ctx.fillText(tagLeft, bx + padL, by + 13);
+      if (tagRight) {
+        ctx.fillStyle = isLight ? '#4c625b' : '#94a3b8';
+        ctx.textAlign = 'right';
+        ctx.fillText(tagRight, bx + bw - padR, by + 13);
+        ctx.textAlign = 'left';
+      }
+
+      ctx.fillStyle = emph > 0.45 ? (isLight ? '#0c1815' : '#ffffff') : pal.nodeTitle;
+      ctx.font = titleFont;
+      titleLines.forEach((ln, idx) => {
+        ctx.fillText(ln, bx + padL, by + 27.5 + idx * lineH);
+      });
+      ctx.restore();
+    });
+    state.projectedLabels3d = hitLabels;
   }
 
   // ---- FULL-WINDOW CYBER-MIL 3D STARTUP SPLASH (GEODESIC CORE + DUAL TOPOGRAPHIC TERRAIN + GYRO RINGS) ----
@@ -1430,9 +1605,13 @@
     active: true,
     exiting: false,
     dataReady: false,
+    holdInteractive: false,
+    inSplashOnboarding: false,
+    agentWatchTimer: null,
+    realPct: 0,
     startedAt: performance.now(),
     exitingAt: 0,
-    minDurationMs: 1280,
+    minDurationMs: 680,
     drawnStatic: false,
     finishTimer: null,
   };
@@ -1517,14 +1696,7 @@
       ? bootEaseOutCubic((now - bootSplash.exitingAt) / 340)
       : 0;
 
-    // Update lean lock-on scan bar smoothly while booting
-    const bar = $('boot-bar');
-    if (bar && !bootSplash.exiting) {
-      const targetPct = bootSplash.dataReady
-        ? Math.min(98, 22 + (elapsedMs / bootSplash.minDurationMs) * 76)
-        : Math.min(82, 16 + (1 - Math.exp(-elapsedMs / 650)) * 66);
-      bar.style.width = `${targetPct.toFixed(1)}%`;
-    }
+    // Progress bar is strictly driven by real discrete boot steps (never fake elapsed-time eyecandy).
 
     const cx = w * 0.5;
     const horizonY = h * 0.50;
@@ -3339,7 +3511,31 @@
   let graphSeq = 0;
   let lastGraphSig = '';
   let lastHubsSig = '';
-  async function loadGraph(centerId, forceFocus, { live = false } = {}) {
+  let graphSearchSeq = 0;
+  let graphSearchTimer = null;
+
+  function updateGraphBackBtn() {
+    const btn = $('btn-graph-back');
+    if (!btn) return;
+    const len = state.graphHistory.length;
+    btn.classList.toggle('hidden', len === 0);
+    if (len > 0) btn.textContent = len > 1 ? `← BACK (${len})` : '← BACK';
+  }
+
+  function focusGraphNode(targetId, { pushHistory = true } = {}) {
+    if (!targetId) return;
+    const curCenter = state.graph && state.graph.center_id;
+    if (pushHistory && curCenter && curCenter !== targetId) {
+      if (state.graphHistory[state.graphHistory.length - 1] !== curCenter) {
+        state.graphHistory.push(curCenter);
+        if (state.graphHistory.length > 24) state.graphHistory.shift();
+      }
+      updateGraphBackBtn();
+    }
+    loadGraph(targetId, true);
+  }
+
+  async function loadGraph(centerId, forceFocus, { live = false, reloadHubs = false } = {}) {
     const seq = ++graphSeq;
     if (forceFocus === true) state.graphAllMode = false;
     else if (forceFocus === false) state.graphAllMode = true;
@@ -3347,12 +3543,15 @@
     let hubs;
     let graph;
     try {
+      const fetchHubs = reloadHubs || !state.hubs.length || live;
       [hubs, graph] = await Promise.all([
-        state.hubs.length ? state.hubs : invoke('get_top_hubs'),
+        fetchHubs ? invoke('get_top_hubs', { limit: state.hubsLimit }) : state.hubs,
         state.graphAllMode ? invoke('get_full_graph') : invoke('get_causal_graph', { centerId: centerId || null }),
       ]);
       if (seq !== graphSeq) return;
       state.hubs = hubs;
+      state.hubsHasMore = hubs.length >= state.hubsLimit && state.hubsLimit < 200;
+      if (live) state.nodeDetailCache.clear();
     } catch (err) {
       if (seq === graphSeq && !live) setGraphNotice(`Graph load failed: ${errText(err)}`);
       return;
@@ -3377,7 +3576,9 @@
 
     state._coords3d = build3DNodeCoords(g);
     state._labelEase = new Map();
+    if (!live) state._nodeAnim = new Map();
     state.projected3d = [];
+    state.projectedLabels3d = [];
     if (!live) {
       state.orbit.hoverId = null;
       state.orbit.selectedId = g.center_id;
@@ -3390,6 +3591,7 @@
     state._syncGraphSurface();
     setGraphNotice(g.nodes.length ? '' : 'No causal links recorded yet. Links appear here once episodes use caused_by or linked_to.');
     renderHubList();
+    updateGraphBackBtn();
     const initialNode = keepNode || centerNode || g.nodes[0];
     if (initialNode && (!live || !state.graphDetailNode || state.graphDetailNode.id !== initialNode.id || state.graphDetailNode.title !== initialNode.title)) {
       showGraphNodeDetail(initialNode);
@@ -3399,64 +3601,226 @@
   function renderHubList({ force = false } = {}) {
     const host = $('hub-list');
     const centerId = state.graph ? state.graph.center_id : '';
-    const sig = `${centerId}|${state.theme}|${state.hubs.map((h) => `${h.id}:${h.degree}:${h.date}:${avatarSigFor(h.author_agent)}:${fnv1a(h.title)}`).join('|')}`;
+    const q = (state.graphSearchQuery || '').trim();
+    const railTitle = $('graph-rail-title');
+    if (railTitle) railTitle.textContent = q ? 'GRAPH MATCHES' : 'CAUSAL HUBS';
+
+    let rows;
+    if (q) {
+      const ql = q.toLowerCase();
+      const hubById = new Map(state.hubs.map((h) => [h.id, h]));
+      const seen = new Set();
+      rows = [];
+      // 1. Instant local matches from loaded hubs (preserve link-degree rank)
+      state.hubs.forEach((h) => {
+        if (h.title.toLowerCase().includes(ql) || h.author_agent.toLowerCase().includes(ql) || h.id.toLowerCase().includes(ql)) {
+          seen.add(h.id);
+          rows.push(h);
+        }
+      });
+      // 2. Live server matches across ALL episodes & chapters
+      (state.graphSearchResults || []).forEach((hit) => {
+        if (seen.has(hit.id)) return;
+        seen.add(hit.id);
+        const existingHub = hubById.get(hit.id);
+        rows.push({
+          id: hit.id,
+          title: hit.title,
+          author_agent: hit.author_agent || 'default',
+          date: hit.date || (hit.occurred_at || '').slice(0, 10),
+          degree: existingHub ? existingHub.degree : 0,
+          kind: hit.kind,
+        });
+      });
+    } else {
+      rows = state.hubs;
+    }
+
+    const sig = `${q}|${state.graphSearchLoading ? 1 : 0}|${centerId}|${state.hubsHasMore ? 1 : 0}|${state.theme}|${rows.map((h) => `${h.id}:${h.degree}:${h.date}:${avatarSigFor(h.author_agent)}:${fnv1a(h.title)}`).join('|')}`;
     if (!force && sig === lastHubsSig && host.childElementCount > 0) return;
     lastHubsSig = sig;
     const keepScroll = host.scrollTop;
     clear(host);
-    const hubCnt = $('hub-count');
-    if (hubCnt) hubCnt.textContent = '';
-    if (!state.hubs.length) { host.appendChild(el('div', 'empty-state', 'No linked episodes yet.')); return; }
-    state.hubs.forEach((h) => {
-      const item = el('div', 'hub-item' + (state.graph && state.graph.center_id === h.id ? ' active' : ''));
+
+    if (!rows.length) {
+      host.appendChild(el('div', 'empty-state', q
+        ? (state.graphSearchLoading ? 'Searching graph nodes…' : `No episodes or chapters matching "${q}".`)
+        : 'No linked episodes yet.'));
+      return;
+    }
+
+    rows.forEach((h) => {
+      const item = el('div', 'hub-item' + (centerId === h.id ? ' active' : ''));
       const top = el('div', 'hub-top');
       const authWrap = el('span', 'lbar-ident');
-      authWrap.appendChild(makeAgentAvatar(h.author_agent, { size: 18 }));
+      authWrap.appendChild(makeAgentAvatar(h.author_agent, { size: 19 }));
       const auth = el('span', 'lbar-name', h.author_agent);
       auth.style.color = colorFor(h.author_agent);
       authWrap.appendChild(auth);
-      top.append(authWrap, el('span', '', `${h.degree} LINKS · ${h.date}`));
+      const rightMeta = el('span', 'hub-meta-r');
+      const degEl = el('span', 'hub-deg' + (h.degree > 0 ? '' : ' isolated'),
+        h.degree > 0 ? `${h.degree} ${h.degree === 1 ? 'LINK' : 'LINKS'}` : '0 LINKS');
+      rightMeta.append(degEl, document.createTextNode('·'), el('span', '', h.date || ''));
+      top.append(authWrap, rightMeta);
       const title = el('div', 'hub-title', h.title);
       title.title = h.title;
       item.append(top, title);
-      host.appendChild(actionable(item, () => loadGraph(h.id, true)));
+      host.appendChild(actionable(item, () => focusGraphNode(h.id)));
     });
+
+    if (!q && state.hubsHasMore) {
+      const wrap = el('div', 'hub-more-wrap');
+      const btn = el('button', 'mini-btn', `LOAD MORE HUBS (${state.hubs.length} SHOWN)`);
+      btn.type = 'button';
+      btn.addEventListener('click', () => {
+        state.hubsLimit = Math.min(200, state.hubsLimit + 40);
+        loadGraph(state.graph ? state.graph.center_id : null, !state.graphAllMode, { reloadHubs: true });
+      });
+      wrap.appendChild(btn);
+      host.appendChild(wrap);
+    }
     host.scrollTop = keepScroll;
   }
 
   // In the full constellation Rust reuses `hop` as a connectivity tier, not a distance.
   const TIER_NAMES = ['HUB', 'LINKED', 'STANDALONE'];
+  let nodeDetailSeq = 0;
+
+  function renderGraphNodeDetailBody(n, detail) {
+    const host = $('graph-node-detail');
+    clear(host);
+    const kind = (detail && detail.kind) || n.kind || 'episode';
+    const author = (detail && detail.author_agent) || n.author_agent || 'default';
+    const title = (detail && detail.title) || n.title || '';
+    const date = (detail && detail.date) || n.date || '';
+    const category = (detail && detail.category) || n.category || '';
+    const significance = (detail && detail.significance) || '';
+    const mood = (detail && detail.mood) || '';
+    const rigorSrc = detail || n;
+
+    const headRow = el('div', 'node-detail-head');
+    const ident = el('div', 'node-detail-ident');
+    ident.appendChild(makeAgentAvatar(author, { size: 26, cornerBadge: false }));
+    ident.append(makeLineageChip(author, 24), ...rigorBadges(rigorSrc));
+    if (category) ident.appendChild(el('span', 'tag-chip', category.toUpperCase()));
+    if (significance && significance !== 'medium') ident.appendChild(el('span', 'tag-chip', significance.toUpperCase()));
+    if (mood) ident.appendChild(el('span', 'tag-chip', mood));
+    headRow.appendChild(ident);
+
+    const titleEl = el('div', 'node-detail-title', title);
+    const metaRow = el('div', 'node-detail-meta');
+    if (date) metaRow.appendChild(stampEl((detail && detail.occurred_at) || date, 'date', ''));
+    metaRow.appendChild(appendBreakable(el('span', 'node-detail-id'), n.id));
+
+    host.append(headRow, titleEl, metaRow);
+
+    if (rigorSrc.evidence_ref || rigorSrc.reconsider_if || rigorSrc.rival_refutation) {
+      const box = el('div', 'fact-rigor-detail');
+      if (rigorSrc.evidence_ref) box.appendChild(el('div', '', `REF: ${rigorSrc.evidence_ref}`));
+      if (rigorSrc.reconsider_if) box.appendChild(el('div', '', `RECONSIDER IF: ${rigorSrc.reconsider_if}`));
+      if (rigorSrc.rival_refutation) box.appendChild(el('div', '', `RIVAL: ${rigorSrc.rival_refutation}`));
+      host.appendChild(box);
+    }
+
+    const bodyWrap = el('div', 'node-detail-body');
+    const fullText = (detail && detail.narrative) || n.snippet || '';
+    if (fullText) {
+      bodyWrap.appendChild(renderSafeMarkdown(fullText));
+    } else {
+      bodyWrap.appendChild(el('div', 'mono-dim', 'No narrative recorded.'));
+    }
+    host.appendChild(bodyWrap);
+
+    if (detail) {
+      const chips = [
+        ...(detail.projects || []).map((p) => `#${p}`),
+        ...(detail.tags || []),
+        ...(detail.people || []).map((p) => `@${p}`),
+      ];
+      if (chips.length) {
+        const tagWrap = el('div', 'node-detail-tags');
+        chips.slice(0, 14).forEach((t) => tagWrap.appendChild(el('span', 'tag-chip', t)));
+        host.appendChild(tagWrap);
+      }
+    }
+
+    const actions = el('div', 'node-detail-actions');
+    if (state.graph && (n.id !== state.graph.center_id || state.graphAllMode)) {
+      const focusBtn = el('button', 'mini-btn accent', 'FOCUS GRAPH HERE');
+      focusBtn.type = 'button';
+      focusBtn.addEventListener('click', () => focusGraphNode(n.id));
+      actions.appendChild(focusBtn);
+    }
+    const openBtn = el('button', 'mini-btn', 'OPEN IN FEED →');
+    openBtn.type = 'button';
+    openBtn.addEventListener('click', () => openSpotHit({ kind, id: n.id, title, author_agent: author, date }));
+    actions.appendChild(openBtn);
+    host.appendChild(actions);
+
+    // Direct causal links (from full detail or current graph edges)
+    const edges = (detail && Array.isArray(detail.edges) && detail.edges.length)
+      ? detail.edges
+      : ((state.graph && state.graph.edges) || [])
+          .filter((e) => e.src_id === n.id || e.target_id === n.id)
+          .map((e) => {
+            const peerId = e.src_id === n.id ? e.target_id : e.src_id;
+            const peer = state.graph.nodes.find((x) => x.id === peerId);
+            return {
+              rel_type: e.rel_type,
+              peer_id: peerId,
+              peer_title: (peer && peer.title) || peerId,
+              peer_kind: (peer && peer.kind) || 'episode',
+              direction: e.src_id === n.id ? 'outgoing' : 'incoming',
+            };
+          });
+    if (edges.length) {
+      const linkBox = el('div', 'node-links-block');
+      const lt = el('div', 'node-links-title');
+      lt.append(el('span', '', 'CONNECTED LINKS'), el('span', 'mono-dim', String(edges.length)));
+      linkBox.appendChild(lt);
+      edges.slice(0, 24).forEach((ed) => {
+        const row = el('button', 'node-link-row');
+        row.type = 'button';
+        const arrow = ed.direction === 'incoming' ? '←' : '→';
+        const relCls = ed.rel_type === 'linked_to' ? ' linked' : '';
+        row.append(
+          el('span', `node-link-rel${relCls}`, `${arrow} ${ed.rel_type}`),
+          el('span', 'node-link-peer', ed.peer_title || ed.peer_id),
+        );
+        row.title = `${ed.rel_type}: ${ed.peer_title || ed.peer_id}`;
+        row.addEventListener('click', () => {
+          const inGraph = state.graph && state.graph.nodes.find((x) => x.id === ed.peer_id);
+          if (inGraph) showGraphNodeDetail(inGraph);
+          else focusGraphNode(ed.peer_id);
+        });
+        linkBox.appendChild(row);
+      });
+      host.appendChild(linkBox);
+    }
+  }
+
   function showGraphNodeDetail(n) {
     state.orbit.selectedId = n.id;
     state.graphDetailNode = n;
-    $('graph-hop-badge').textContent = `${state.graphAllMode ? TIER_NAMES[n.hop] || 'LINKED' : `HOP ${n.hop}`} · ${n.kind.toUpperCase()}`;
-    const host = $('graph-node-detail');
-    clear(host);
-    const topRow = el('div');
-    topRow.style.display = 'flex';
-    topRow.style.alignItems = 'center';
-    topRow.style.gap = '6px';
-    topRow.style.flexWrap = 'wrap';
-    topRow.style.marginBottom = '6px';
-    topRow.appendChild(makeAgentAvatar(n.author_agent, { size: 24, cornerBadge: false }));
-    topRow.append(makeLineageChip(n.author_agent, 24), ...rigorBadges(n));
-    host.append(topRow, el('div', 'ep-title', n.title), appendBreakable(el('div', 'mono-dim'), `${n.date} · ${n.id}`));
-    if (n.evidence_ref || n.reconsider_if || n.rival_refutation) {
-      const box = el('div', 'fact-rigor-detail');
-      if (n.evidence_ref) box.appendChild(el('div', '', `REF: ${n.evidence_ref}`));
-      if (n.reconsider_if) box.appendChild(el('div', '', `RECONSIDER IF: ${n.reconsider_if}`));
-      if (n.rival_refutation) box.appendChild(el('div', '', `RIVAL: ${n.rival_refutation}`));
-      host.appendChild(box);
-    }
-    const p = el('p', '', n.snippet);
-    p.style.color = 'var(--text-dim)';
-    p.style.marginTop = '8px';
-    host.appendChild(p);
-    if (state.graph && (n.id !== state.graph.center_id || state.graphAllMode)) {
-      const btn = el('button', 'mini-btn', 'FOCUS ON THIS NODE');
-      btn.addEventListener('click', () => loadGraph(n.id, true));
-      host.appendChild(btn);
-    }
+    $('graph-hop-badge').textContent = `${state.graphAllMode ? TIER_NAMES[n.hop] || 'LINKED' : `HOP ${n.hop}`} · ${(n.kind || 'episode').toUpperCase()}`;
+    const cacheKey = `${n.kind || 'episode'}:${n.id}`;
+    const cached = state.nodeDetailCache.get(cacheKey);
+    renderGraphNodeDetailBody(n, cached || null);
+    if (cached) return;
+    const seq = ++nodeDetailSeq;
+    invoke('get_graph_node', { kind: n.kind || null, id: n.id })
+      .then((detail) => {
+        if (!detail) return;
+        state.nodeDetailCache.set(cacheKey, detail);
+        if (state.nodeDetailCache.size > 60) {
+          const oldest = state.nodeDetailCache.keys().next().value;
+          if (oldest !== undefined) state.nodeDetailCache.delete(oldest);
+        }
+        if (seq === nodeDetailSeq && state.graphDetailNode && state.graphDetailNode.id === n.id) {
+          renderGraphNodeDetailBody(n, detail);
+        }
+      })
+      .catch(() => {});
   }
 
   // Trim to a pixel width; character counts misjudge capitals and wide glyphs.
@@ -3589,41 +3953,43 @@
     gData.nodes.forEach((n) => {
       const p = pos.get(n.id);
       if (!p) return;
+      const isSel = state.orbit.selectedId === n.id;
+      const isProminent = isSel || n.hop === 0;
       const rLabel = state.evidenceOverlay ? nodeRigorLabel(n) : '';
-      const w = n.hop === 0 ? 210 : 168;
-      const h = rLabel ? (n.hop === 0 ? 74 : 62) : (n.hop === 0 ? 60 : 50);
+      const w = isSel ? 230 : (n.hop === 0 ? 214 : 176);
+      const h = rLabel ? (isProminent ? 78 : 64) : (isProminent ? 66 : 54);
       const accent = colorFor(n.author_agent);
       const g = svgEl('g', { transform: `translate(${p.x - w / 2} ${p.y - h / 2})`, class: 'graph-node' });
       g.appendChild(svgEl('rect', {
         width: w, height: h,
-        fill: n.hop === 0 ? pal.nodeCenterBg : pal.nodeBg,
-        stroke: n.hop === 0 ? accent : pal.nodeStroke,
-        'stroke-width': n.hop === 0 ? 2 : 1.2,
-        filter: (n.hop === 0 && pal.bloom) ? 'url(#glow-cyan)' : 'none',
+        fill: isSel ? (pal.light ? '#ffffff' : '#101829') : (n.hop === 0 ? pal.nodeCenterBg : pal.nodeBg),
+        stroke: isProminent ? accent : pal.nodeStroke,
+        'stroke-width': isSel ? 2.6 : (n.hop === 0 ? 1.8 : 1.2),
+        filter: (isProminent && pal.bloom) ? 'url(#glow-cyan)' : 'none',
       }));
-      g.appendChild(svgEl('rect', { width: 4, height: h, fill: accent }));
-      const topText = svgEl('text', { x: 11, y: 16, fill: accent, 'font-family': '"Kiroku Mono", ui-monospace, Consolas, monospace', 'font-size': 10, 'font-weight': 800 });
+      g.appendChild(svgEl('rect', { width: isSel ? 5 : 4, height: h, fill: accent }));
+      const topText = svgEl('text', { x: 12, y: 17, fill: accent, 'font-family': '"Kiroku Mono", ui-monospace, Consolas, monospace', 'font-size': isSel ? 10.5 : 10, 'font-weight': 800 });
       topText.textContent = `${n.author_agent.toUpperCase().slice(0, 14)} · HOP ${n.hop}`;
       g.appendChild(topText);
-      const titleText = svgEl('text', { x: 11, y: 33, fill: pal.nodeTitle, 'font-family': '"Kiroku Sans", -apple-system, "Segoe UI", system-ui, sans-serif', 'font-size': 11.5, 'font-weight': 700 });
-      titleText.textContent = fitText(n.title, '700 11.5px "Kiroku Sans", -apple-system, "Segoe UI", system-ui, sans-serif', w - 20);
+      const titleText = svgEl('text', { x: 12, y: 35, fill: isSel ? (pal.light ? '#0c1815' : '#ffffff') : pal.nodeTitle, 'font-family': '"Kiroku Sans", -apple-system, "Segoe UI", system-ui, sans-serif', 'font-size': isSel ? 12.5 : 11.5, 'font-weight': isSel ? 750 : 700 });
+      titleText.textContent = fitText(n.title, `${isSel ? 750 : 700} ${isSel ? 12.5 : 11.5}px "Kiroku Sans", -apple-system, "Segoe UI", system-ui, sans-serif`, w - 22);
       const tip = svgEl('title');
       tip.textContent = n.title;
       g.appendChild(tip);
       g.appendChild(titleText);
       if (rLabel) {
         const rCol = epistemicColor(n.epistemic_status || n.investigation_status);
-        g.appendChild(svgEl('rect', { x: 11, y: 41, width: w - 20, height: 15, fill: pal.light ? 'rgba(0,0,0,0.04)' : 'rgba(255,255,255,0.05)', stroke: rCol, 'stroke-width': 0.9 }));
-        const rt = svgEl('text', { x: 16, y: 52, fill: rCol, 'font-family': '"Kiroku Mono", ui-monospace, Consolas, monospace', 'font-size': 9, 'font-weight': 800 });
+        g.appendChild(svgEl('rect', { x: 12, y: 43, width: w - 22, height: 15, fill: pal.light ? 'rgba(0,0,0,0.04)' : 'rgba(255,255,255,0.05)', stroke: rCol, 'stroke-width': 0.9 }));
+        const rt = svgEl('text', { x: 17, y: 54, fill: rCol, 'font-family': '"Kiroku Mono", ui-monospace, Consolas, monospace', 'font-size': 9, 'font-weight': 800 });
         rt.textContent = rLabel;
         g.appendChild(rt);
       } else if (n.date) {
-        const dtText = svgEl('text', { x: 11, y: h - 7, fill: pal.nodeDate, 'font-family': '"Kiroku Mono", ui-monospace, Consolas, monospace', 'font-size': 9 });
+        const dtText = svgEl('text', { x: 12, y: h - 8, fill: pal.nodeDate, 'font-family': '"Kiroku Mono", ui-monospace, Consolas, monospace', 'font-size': 9.5 });
         dtText.textContent = n.date;
         g.appendChild(dtText);
       }
-      g.addEventListener('click', (ev) => { ev.stopPropagation(); showGraphNodeDetail(n); });
-      g.addEventListener('dblclick', (ev) => { ev.stopPropagation(); loadGraph(n.id, true); });
+      g.addEventListener('click', (ev) => { ev.stopPropagation(); showGraphNodeDetail(n); if (!state.graph3dMode && !state.graphAllMode) renderCausalGraph2D(); });
+      g.addEventListener('dblclick', (ev) => { ev.stopPropagation(); focusGraphNode(n.id); });
       vp.appendChild(g);
     });
     svg.appendChild(vp);
@@ -3638,9 +4004,17 @@
       const rect = c3d.getBoundingClientRect();
       const mx = clientX - rect.left;
       const my = clientY - rect.top;
+      // 1. Floating callout cards (top-most first) behave identically to nodes + pause orbit on hover!
+      for (let i = state.projectedLabels3d.length - 1; i >= 0; i--) {
+        const lb = state.projectedLabels3d[i];
+        if (mx >= lb.bx && mx <= lb.bx + lb.bw && my >= lb.by && my <= lb.by + lb.bh) {
+          return lb.node;
+        }
+      }
+      // 2. Node diamond/square markers
       for (let i = state.projected3d.length - 1; i >= 0; i--) {
         const it = state.projected3d[i];
-        const hitR = (it.node.hop === 0 ? 22 : 16) * Math.max(0.75, it.scale);
+        const hitR = (it.node.hop === 0 || it.node.id === state.orbit.selectedId ? 24 : 17) * Math.max(0.75, it.scale);
         if (Math.hypot(mx - it.sx, my - it.sy) <= hitR) return it.node;
       }
       return null;
@@ -3678,7 +4052,10 @@
     });
     c3d.addEventListener('dblclick', (e) => {
       const hit = hitTest3D(e.clientX, e.clientY);
-      if (hit) loadGraph(hit.id, true);
+      if (hit) focusGraphNode(hit.id);
+    });
+    c3d.addEventListener('mouseleave', () => {
+      if (!state.orbit.dragging) state.orbit.hoverId = null;
     });
     c3d.addEventListener('wheel', (e) => {
       e.preventDefault();
@@ -3746,11 +4123,74 @@
       syncEvidenceUi();
       if (!state.graph3dMode && !state.graphAllMode) renderCausalGraph2D();
     });
+
+    // Graph traversal Back button & searchable left rail
+    const backBtn = $('btn-graph-back');
+    if (backBtn) {
+      backBtn.addEventListener('click', () => {
+        const prev = state.graphHistory.pop();
+        updateGraphBackBtn();
+        if (prev) loadGraph(prev, true);
+      });
+    }
+    const gSearch = $('graph-search-input');
+    const gClear = $('btn-graph-search-clear');
+    const runGraphSearch = (raw) => {
+      const q = String(raw || '').trim();
+      state.graphSearchQuery = q;
+      if (gClear) gClear.classList.toggle('hidden', !q);
+      clearTimeout(graphSearchTimer);
+      if (!q) {
+        state.graphSearchResults = null;
+        state.graphSearchLoading = false;
+        renderHubList({ force: true });
+        return;
+      }
+      state.graphSearchLoading = true;
+      renderHubList({ force: true });
+      const seq = ++graphSearchSeq;
+      graphSearchTimer = setTimeout(async () => {
+        try {
+          const res = await invoke('spotlight_search', { query: q, kind: null, limit: 30 });
+          if (seq !== graphSearchSeq) return;
+          const hits = ((res && res.hits) || []).filter((h) => h.kind === 'episode' || h.kind === 'chapter');
+          state.graphSearchResults = hits;
+        } catch {
+          if (seq !== graphSearchSeq) return;
+          state.graphSearchResults = [];
+        } finally {
+          if (seq === graphSearchSeq) {
+            state.graphSearchLoading = false;
+            renderHubList({ force: true });
+          }
+        }
+      }, 170);
+    };
+    if (gSearch) {
+      gSearch.addEventListener('input', (e) => runGraphSearch(e.target.value));
+      gSearch.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && gSearch.value) {
+          e.stopPropagation();
+          gSearch.value = '';
+          runGraphSearch('');
+        }
+      });
+    }
+    if (gClear) {
+      gClear.addEventListener('click', () => {
+        if (gSearch) { gSearch.value = ''; gSearch.focus(); }
+        runGraphSearch('');
+      });
+    }
   }
 
   // ---- MEMORY & CORE ----
   async function loadMemoryAndFacts({ live = false, animate = live } = {}) {
     state.coreSections = await invoke('list_core_sections');
+    if (live) {
+      state.coreHistoryCache.clear();
+      state.coreHistoryOpen.clear();
+    }
     const scopes = coreScopes();
     if (!scopes.includes(state.selectedScope)) {
       const preferred = state.configOriginal && state.configOriginal.default_agent_id;
@@ -3799,24 +4239,156 @@
     $('core-sections').scrollTop = 0;
   }
 
+  async function toggleCoreHistory(scope, section) {
+    const key = `${scope}:${section}`;
+    const existing = state.coreHistoryOpen.get(key);
+    if (existing) {
+      state.coreHistoryOpen.delete(key);
+      renderCoreSections({ force: true });
+      return;
+    }
+    const cached = state.coreHistoryCache.get(key);
+    if (cached) {
+      state.coreHistoryOpen.set(key, { idx: 0, loading: false, error: null, revisions: cached });
+      renderCoreSections({ force: true });
+      return;
+    }
+    state.coreHistoryOpen.set(key, { idx: 0, loading: true, error: null, revisions: [] });
+    renderCoreSections({ force: true });
+    try {
+      const revs = await invoke('get_core_history', { scope, section });
+      const list = Array.isArray(revs) ? revs : [];
+      state.coreHistoryCache.set(key, list);
+      if (state.coreHistoryOpen.has(key)) {
+        state.coreHistoryOpen.set(key, { idx: 0, loading: false, error: null, revisions: list });
+        renderCoreSections({ force: true });
+      }
+    } catch (err) {
+      if (state.coreHistoryOpen.has(key)) {
+        state.coreHistoryOpen.set(key, { idx: 0, loading: false, error: errText(err), revisions: [] });
+        renderCoreSections({ force: true });
+      }
+    }
+  }
+
+  function makeCoreEditorChip(agentId) {
+    const aid = String(agentId || '').trim();
+    if (!aid) return null;
+    const chip = el('span', 'core-editor-chip');
+    chip.appendChild(makeAgentAvatar(aid, { size: 15, cornerBadge: false }));
+    const nm = el('span', '', aid);
+    nm.style.color = colorFor(aid);
+    chip.appendChild(nm);
+    chip.title = `Edited by ${displayNameFor(aid)}`;
+    return chip;
+  }
+
   function renderCoreSections({ force = false } = {}) {
     const host = $('core-sections');
     const items = state.coreSections.filter((s) => s.scope === state.selectedScope);
-    const sig = `${state.selectedScope || ''}|${state.theme}|${items.map((s) => `${s.section}:${s.version}:${s.updated_at}:${fnv1a(s.content)}`).join('|')}`;
+    const revSig = items.map((s) => {
+      const st = state.coreHistoryOpen.get(`${s.scope}:${s.section}`);
+      return st ? `${st.idx}:${st.loading ? 1 : 0}:${st.revisions.length}:${st.error ? 1 : 0}` : '-';
+    }).join(',');
+    const sig = `${state.selectedScope || ''}|${state.theme}|${revSig}|${items.map((s) => `${s.section}:${s.version}:${s.updated_by || ''}:${s.history_count || 0}:${s.updated_at}:${fnv1a(s.content)}`).join('|')}`;
     if (!force && sig === lastCoreSectionsSig && host.childElementCount > 0) return;
     lastCoreSectionsSig = sig;
     const keepScroll = host.scrollTop;
     clear(host);
     if (!state.coreSections.length) { host.appendChild(el('div', 'empty-state', 'No core memory sections yet.')); return; }
     items.forEach((s) => {
+      const key = `${s.scope}:${s.section}`;
+      const revState = state.coreHistoryOpen.get(key);
+      const activeRev = (revState && !revState.loading && revState.revisions.length)
+        ? (revState.revisions[revState.idx] || revState.revisions[0])
+        : null;
+      const shownVersion = activeRev ? activeRev.version : s.version;
+      const shownContent = activeRev ? activeRev.content : s.content;
+      const shownUpdatedAt = activeRev ? activeRev.updated_at : s.updated_at;
+      const shownEditor = activeRev
+        ? (activeRev.author_agent || s.updated_by || (s.scope !== 'group' && s.scope !== 'user' ? s.scope : null))
+        : (s.updated_by || (s.scope !== 'group' && s.scope !== 'user' ? s.scope : null));
+
       const card = el('div', 'core-card');
       card.dataset.section = s.section;
       card.style.borderLeft = `4px solid ${colorFor(s.scope)}`;
       const head = el('div', 'core-card-head');
-      head.append(el('span', 'mono-strong', `${s.section} · v${s.version}`), stampEl(s.updated_at));
+      const hl = el('div', 'core-card-hl');
+      hl.appendChild(el('span', 'mono-strong', s.section));
+
+      const verBtn = el('button', 'core-ver-btn' + (revState ? ' open' : ''), `v${shownVersion}${revState ? ' ▴' : ' ▾'}`);
+      verBtn.type = 'button';
+      verBtn.title = revState ? 'Close revision history' : `Inspect revision history (${s.history_count || s.version} rev)`;
+      verBtn.addEventListener('click', () => toggleCoreHistory(s.scope, s.section));
+      hl.appendChild(verBtn);
+
+      if (s.scope === 'group' || s.scope === 'user' || (shownEditor && shownEditor !== s.scope)) {
+        const editorChip = makeCoreEditorChip(shownEditor);
+        if (editorChip) hl.appendChild(editorChip);
+      }
+
+      const hr = el('div', 'core-card-hr');
+      hr.appendChild(stampEl(shownUpdatedAt));
+      head.append(hl, hr);
+      card.appendChild(head);
+
+      if (revState) {
+        const bar = el('div', 'core-rev-bar');
+        if (revState.loading) {
+          bar.appendChild(el('span', 'mono-dim', 'Loading revision history…'));
+        } else if (revState.error) {
+          bar.appendChild(el('span', 'mono-dim', `History unavailable: ${revState.error}`));
+        } else if (revState.revisions.length) {
+          const total = revState.revisions.length;
+          const idx = Math.max(0, Math.min(total - 1, revState.idx));
+          const nav = el('div', 'core-rev-nav');
+          // revisions[] is newest-first: ‹ steps older (idx + 1), › steps newer (idx - 1)
+          const prevBtn = el('button', 'core-rev-step', '‹');
+          prevBtn.type = 'button';
+          prevBtn.title = 'Older revision';
+          prevBtn.disabled = idx >= total - 1;
+          prevBtn.addEventListener('click', () => {
+            revState.idx = Math.min(total - 1, idx + 1);
+            renderCoreSections({ force: true });
+          });
+          const nextBtn = el('button', 'core-rev-step', '›');
+          nextBtn.type = 'button';
+          nextBtn.title = 'Newer revision';
+          nextBtn.disabled = idx <= 0;
+          nextBtn.addEventListener('click', () => {
+            revState.idx = Math.max(0, idx - 1);
+            renderCoreSections({ force: true });
+          });
+          nav.append(
+            prevBtn,
+            el('span', 'mono-bright', `v${activeRev.version} · ${total - idx}/${total}`),
+            nextBtn,
+          );
+          const meta = el('div', 'core-rev-meta');
+          if (idx > 0) {
+            const latestBtn = el('button', 'mini-btn', 'LATEST');
+            latestBtn.type = 'button';
+            latestBtn.addEventListener('click', () => {
+              revState.idx = 0;
+              renderCoreSections({ force: true });
+            });
+            meta.appendChild(latestBtn);
+          } else {
+            meta.appendChild(el('span', 'mono-dim', 'CURRENT'));
+          }
+          bar.append(nav, meta);
+          if (activeRev && activeRev.reason) {
+            bar.appendChild(el('div', 'core-rev-reason', `REASON: ${activeRev.reason}`));
+          }
+        } else {
+          bar.appendChild(el('span', 'mono-dim', 'Single revision (v1)'));
+        }
+        card.appendChild(bar);
+      }
+
       const bodyEl = el('div', 'core-card-body');
-      bodyEl.appendChild(renderSafeMarkdown(s.content));
-      card.append(head, bodyEl);
+      bodyEl.appendChild(renderSafeMarkdown(shownContent));
+      card.appendChild(bodyEl);
       host.appendChild(card);
     });
     host.scrollTop = keepScroll;
@@ -3866,6 +4438,29 @@
     $('toggle-retired-facts').appendChild(t);
   }
 
+  function makeFactScopePill(scope) {
+    const sc = String(scope || 'group').toLowerCase();
+    const cls = sc === 'group' ? ' group' : sc === 'user' ? ' user' : '';
+    const pill = el('span', `fact-scope-pill${cls}`, sc.toUpperCase());
+    if (sc !== 'group' && sc !== 'user') {
+      pill.style.borderColor = colorFor(sc);
+      pill.style.color = colorFor(sc);
+    }
+    pill.title = `Memory scope: ${sc}`;
+    return pill;
+  }
+
+  function makeFactAuthorPill(authorAgent) {
+    const aid = String(authorAgent || 'default').toLowerCase();
+    const pill = el('span', 'fact-author-pill');
+    pill.appendChild(makeAgentAvatar(aid, { size: 15, cornerBadge: false }));
+    const nm = el('span', '', aid);
+    nm.style.color = colorFor(aid);
+    pill.appendChild(nm);
+    pill.title = `Recorded by ${displayNameFor(aid)}`;
+    return pill;
+  }
+
   // list_facts returns one page, so a search hit past it is shown from the hit itself.
   function makeFactHitCard(hit) {
     const card = el('div', 'fact-card' + (/ retired$/.test(hit.meta || '') ? ' retired' : ''));
@@ -3873,8 +4468,12 @@
     card.style.borderLeft = `4px solid ${colorFor(hit.author_agent)}`;
     const spo = el('div', 'fact-spo');
     spo.appendChild(el('span', 'fact-subj', hit.title));
-    const meta = el('div', 'ep-meta');
-    meta.append(el('span', 'link-pill', 'SEARCH'), el('span', '', `by:${hit.author_agent}`), stampEl(hit.occurred_at || hit.date, 'date', ''));
+    const meta = el('div', 'fact-meta-row');
+    const ml = el('div', 'fact-meta-l');
+    ml.append(el('span', 'link-pill', 'SEARCH'), makeFactAuthorPill(hit.author_agent));
+    const mr = el('div', 'fact-meta-r');
+    mr.appendChild(stampEl(hit.occurred_at || hit.date, 'date', ''));
+    meta.append(ml, mr);
     card.append(spo, el('div', 'fact-hit-body', hit.excerpt), meta);
     return card;
   }
@@ -3885,11 +4484,15 @@
     card.style.borderLeft = `4px solid ${f.is_active ? colorFor(f.author_agent) : 'var(--border-bright)'}`;
     const spo = el('div', 'fact-spo');
     spo.append(el('span', 'fact-subj', f.subject), el('span', 'fact-pred', f.predicate), el('span', 'fact-obj', `= ${f.object}`));
-    const meta = el('div', 'ep-meta');
-    if (!f.is_active) meta.appendChild(el('span', 'epi-pill', f.superseded_by ? 'SUPERSEDED' : 'EXPIRED'));
-    meta.append(el('span', '', `scope:${f.scope}`), el('span', '', `by:${f.author_agent}`), stampEl(f.valid_from, 'date', ''));
-    if (f.valid_to) meta.append(el('span', '', '→'), stampEl(f.valid_to, 'date', ''));
-    if (f.confidence < 1) meta.appendChild(el('span', '', `conf:${Math.round(f.confidence * 100)}%`));
+    const meta = el('div', 'fact-meta-row');
+    const ml = el('div', 'fact-meta-l');
+    if (!f.is_active) ml.appendChild(el('span', 'epi-pill', f.superseded_by ? 'SUPERSEDED' : 'EXPIRED'));
+    ml.append(makeFactScopePill(f.scope), makeFactAuthorPill(f.author_agent));
+    if (f.confidence < 1) ml.appendChild(el('span', 'fact-conf-pill', `${Math.round(f.confidence * 100)}%`));
+    const mr = el('div', 'fact-meta-r');
+    mr.appendChild(stampEl(f.valid_from, 'date', ''));
+    if (f.valid_to) mr.append(el('span', '', '→'), stampEl(f.valid_to, 'date', ''));
+    meta.append(ml, mr);
     card.append(spo, meta);
     if (rigorBadges(f).length || f.evidence_basis) {
       const rrow = el('div', 'fact-rigor-row');
@@ -4095,9 +4698,12 @@
     return out;
   }
 
+  // Disabled for v1.5.0; deferred redesign tracked in GBMilady/kiroku#46.
+  const ENABLE_HERO_INTEGRITY_CARD = false;
   let lastHeroChainSig = '';
   let lastHeroBadgeSig = '';
   function renderHeroChainHealth() {
+    if (!ENABLE_HERO_INTEGRITY_CARD) return;
     const ov = state.overview;
     const track = $('hero-chain-track');
     const okEl = $('hero-chain-ok');
@@ -4171,6 +4777,7 @@
   }
 
   function syncHeroChainBadge() {
+    if (!ENABLE_HERO_INTEGRITY_CARD) return;
     const ov = state.overview;
     const badge = $('chain-badge');
     const txt = $('chain-badge-text');
@@ -4956,9 +5563,27 @@
   // ---- FIRST-TIME SETUP & HISTORICAL BACKPROPAGATION WIZARD ----
   const setupOpen = () => !$('setup-backdrop').classList.contains('hidden');
 
+  function stopSplashAgentWatcher() {
+    if (bootSplash.agentWatchTimer) {
+      clearInterval(bootSplash.agentWatchTimer);
+      bootSplash.agentWatchTimer = null;
+    }
+  }
+
   function closeSetupWizard() {
     closeActiveDropdown();
-    $('setup-backdrop').classList.add('hidden');
+    stopSplashAgentWatcher();
+    const bd = $('setup-backdrop');
+    bd.classList.add('hidden');
+    bd.classList.remove('in-splash');
+    if (bootSplash.inSplashOnboarding) {
+      bootSplash.inSplashOnboarding = false;
+      const splashEl = $('boot-splash');
+      if (splashEl) splashEl.classList.remove('onboarding-active');
+      if (typeof state._resumeBootAfterOnboarding === 'function') {
+        state._resumeBootAfterOnboarding();
+      }
+    }
   }
 
   function buildAutonomousBootstrapPrompt(st) {
@@ -6890,12 +7515,13 @@
       card.append(top, subRow);
       actionable(card, () => {
         state.selectedHarnessSlug = h.slug;
-        syncWizardBudgetFromContext();
+        mountWizardAgentSelect();
         renderHarnessWizard({ force: true });
       }, `Generate config for ${h.name}`);
       hgrid.appendChild(card);
       if (hadFocus && state.selectedHarnessSlug === h.slug) card.focus();
     });
+    mountWizardAgentSelect();
     updateWizardPreview();
   }
 
@@ -6928,19 +7554,48 @@
     return { value: defVal, source: `REC ${recK}K · MAX ${maxK}K`, live: false, defVal, maxVal };
   }
 
+  const WIZARD_BUDGET_PRESETS = [8192, 16384, 24576, 32768, 49152];
+  function renderWizardBudgetPresets(ctx) {
+    const host = $('wiz-budget-presets');
+    if (!host) return;
+    clear(host);
+    const maxVal = (ctx && ctx.maxVal) || 49152;
+    WIZARD_BUDGET_PRESETS.forEach((bytes) => {
+      const k = Math.round(bytes / 1024);
+      const btn = el('button', 'wiz-preset-btn' + (state.wizardBudget === bytes ? ' active' : ''), `${k}K`);
+      btn.type = 'button';
+      if (bytes > maxVal) {
+        btn.disabled = true;
+        btn.title = `Exceeds harness ${Math.round(maxVal / 1024)} KiB ceiling`;
+      } else {
+        btn.title = `Set brief budget to ${bytes} B (${k} KiB)`;
+      }
+      btn.addEventListener('click', () => {
+        state.wizardBudget = bytes;
+        renderWizardBudgetStepper(ctx);
+        updateWizardPreview();
+      });
+      host.appendChild(btn);
+    });
+  }
+
   function renderWizardBudgetStepper(ctx) {
     const budgetMount = $('wiz-budget');
     if (!budgetMount) return;
+    const h = selectedHarness();
+    const resolved = ctx || resolveWizardBudgetContext(h, state.wizardAgent);
+    renderWizardBudgetPresets(resolved);
     clear(budgetMount);
     budgetMount.appendChild(labelControl(
       makeStepper(state.wizardBudget, { min: 2048, max: 49152, step: 1024, unit: 'B' }, (v) => {
         state.wizardBudget = v;
+        renderWizardBudgetPresets(resolved);
         updateWizardBudgetMeta();
         updateWizardPreview();
       }),
       'Boot brief budget in bytes'
     ));
-    updateWizardBudgetMeta(ctx);
+    updateWizardBudgetMeta(resolved);
   }
 
   function updateWizardBudgetMeta(ctxOverride) {
@@ -6952,15 +7607,15 @@
     const recK = Math.round(ctx.defVal / 1024);
     const maxK = Math.round(ctx.maxVal / 1024);
     if (overCliff) {
-      metaEl.textContent = `Exceeds ${maxK} KiB cliff · Default ${recK} KiB`;
+      metaEl.textContent = `OVER ${maxK}K CLIFF`;
       metaEl.className = 'wiz-budget-meta warn';
       metaEl.title = `${h ? h.name : 'Harness'} safe ceiling is ${ctx.maxVal} B (default ${ctx.defVal} B).`;
     } else if (ctx.live && state.wizardBudget === ctx.value) {
-      metaEl.textContent = `Wired on disk: ${Math.round(ctx.value / 1024)} KiB · Safe ${recK}–${maxK} KiB`;
+      metaEl.textContent = `WIRED · ${Math.round(ctx.value / 1024)} KiB`;
       metaEl.className = 'wiz-budget-meta live';
-      metaEl.title = `Live configured value on disk (${ctx.value} B; default ${ctx.defVal} B, ceiling ${ctx.maxVal} B).`;
+      metaEl.title = `Live configured value on disk (${ctx.value} B; safe ${recK}–${maxK} KiB).`;
     } else {
-      metaEl.textContent = `Default ${recK} KiB · Max ${maxK} KiB`;
+      metaEl.textContent = `REC ${recK}K · MAX ${maxK}K`;
       metaEl.className = 'wiz-budget-meta';
       metaEl.title = `${h ? h.name : 'Harness'} documented default ${ctx.defVal} B, ceiling ${ctx.maxVal} B.`;
     }
@@ -7486,32 +8141,40 @@
       });
     };
     const cfg = state.configOriginal;
-    if (!state.wizardAgent) {
-      state.wizardAgent = ((cfg && cfg.default_agent_id) || 'default').toLowerCase();
-    }
     if (!state.selectedHarnessSlug && state.ops && Array.isArray(state.ops.harnesses)) {
       const firstDet = state.ops.harnesses.find((h) => h.detected) || state.ops.harnesses[0];
       if (firstDet) state.selectedHarnessSlug = firstDet.slug;
     }
-    pushAgent(state.wizardAgent);
-    if (state.overview && Array.isArray(state.overview.lineages)) {
-      state.overview.lineages.forEach((l) => pushAgent(l.agent_id));
+    const curHarness = selectedHarness();
+    const probed = (curHarness && Array.isArray(curHarness.available_lineages) && curHarness.available_lineages.length)
+      ? curHarness.available_lineages
+      : null;
+
+    if (probed) {
+      // Strictly clamp selectable lineages to those probed/available for this harness!
+      probed.forEach(pushAgent);
+      const allowedSet = new Set(opts.map((o) => o.value));
+      if (!state.wizardAgent || !allowedSet.has(state.wizardAgent)) {
+        const wired = curHarness && curHarness.wired_agent_id ? curHarness.wired_agent_id.toLowerCase() : '';
+        state.wizardAgent = (wired && allowedSet.has(wired)) ? wired : (opts[0] ? opts[0].value : 'default');
+      }
+    } else {
+      if (!state.wizardAgent) {
+        state.wizardAgent = ((cfg && cfg.default_agent_id) || 'default').toLowerCase();
+      }
+      pushAgent(state.wizardAgent);
+      if (state.overview && Array.isArray(state.overview.lineages)) {
+        state.overview.lineages.forEach((l) => pushAgent(l.agent_id));
+      }
+      Object.keys(state.agentIdentities).forEach(pushAgent);
+      pushAgent('default');
     }
-    Object.keys(state.agentIdentities).forEach(pushAgent);
-    pushAgent('default');
+
     mount.appendChild(makeSelect(opts, state.wizardAgent, (nextVal) => {
       state.wizardAgent = nextVal;
-      const ident = agentIdentityFor(nextVal);
-      if (ident && ident.harness && state.ops && Array.isArray(state.ops.harnesses)) {
-        const matchH = state.ops.harnesses.find((x) => x.slug === ident.harness && x.detected);
-        if (matchH && matchH.agent_budgets && (matchH.agent_budgets[nextVal] || (ident.profile && matchH.agent_budgets[ident.profile]))) {
-          state.selectedHarnessSlug = matchH.slug;
-        }
-      }
       syncWizardBudgetFromContext();
-      if (state.view === 'ops') renderHarnessWizard();
-      else updateWizardPreview();
-    }));
+      updateWizardPreview();
+    }, { searchable: opts.length > 8 }));
     syncWizardBudgetFromContext();
   }
 
@@ -13270,6 +13933,12 @@
         renderSettingsPanel();
       }
     }).catch(() => {});
+
+    tauriEv.listen('boot_progress', ({ payload }) => {
+      if (payload && typeof state._onBootProgress === 'function') {
+        state._onBootProgress(payload);
+      }
+    }).catch(() => {});
   }
 
   (async function boot() {
@@ -13318,15 +13987,40 @@
     renderSpotKinds();
     wireTauriEvents();
 
-    const setBootSeq = ({ title, badge, badgeCls = 'cyan', pct = null, steps = [], actions = [], hold = false }) => {
+    const setBootBar = ({ visible = true, pct = 0, active = false, done = false } = {}) => {
+      const track = document.querySelector('.boot-track');
+      const bar = $('boot-bar');
+      if (track) track.classList.toggle('hidden', !visible);
+      if (bar) {
+        const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+        bootSplash.realPct = clamped;
+        bar.style.width = `${clamped}%`;
+        bar.classList.toggle('shimmer', Boolean(active && !done));
+        bar.classList.toggle('done', Boolean(done));
+      }
+    };
+
+    const setBootSeq = ({
+      showBox = true,
+      title = '',
+      badge = '',
+      badgeCls = 'cyan',
+      bar = null,
+      steps = [],
+      errorDetail = '',
+      actions = [],
+      hold = false,
+    }) => {
       bootSplash.holdInteractive = hold;
       const splashEl = $('boot-splash');
       const centerEl = splashEl && splashEl.querySelector('.boot-center');
       const seqEl = $('boot-seq');
       if (splashEl) splashEl.classList.toggle('holding', hold);
       if (centerEl) centerEl.classList.toggle('interactive', hold);
-      if (seqEl) seqEl.classList.remove('hidden');
-      if (pct !== null && $('boot-bar')) $('boot-bar').style.width = `${Math.max(4, Math.min(100, pct))}%`;
+      if (bar !== null) setBootBar(bar);
+      if (seqEl) seqEl.classList.toggle('hidden', !showBox);
+      if (!showBox) return;
+
       if ($('boot-seq-hd-left')) $('boot-seq-hd-left').textContent = title;
       const bEl = $('boot-seq-badge');
       if (bEl) {
@@ -13345,6 +14039,9 @@
           );
           host.appendChild(row);
         });
+        if (errorDetail) {
+          host.appendChild(el('div', 'boot-seq-err', errorDetail));
+        }
       }
       const foot = $('boot-seq-foot');
       if (foot) {
@@ -13363,207 +14060,272 @@
       }
     };
 
+    const retryBootFlow = async () => {
+      const res = await runNetworkBootSequence();
+      if (res === 'hydrated') finishSplashToApp();
+    };
+    state._resumeBootAfterOnboarding = retryBootFlow;
+
+    const enterSplashOnboarding = (step) => {
+      bootSplash.holdInteractive = true;
+      bootSplash.inSplashOnboarding = true;
+      const splashEl = $('boot-splash');
+      const bd = $('setup-backdrop');
+      if (splashEl) splashEl.classList.add('onboarding-active');
+      if (bd) bd.classList.add('in-splash');
+      openSetupWizard(step).then(() => {
+        if (step === 'autonomous' && bootSplash.inSplashOnboarding) {
+          const stEl = $('setup-foot-status');
+          if (stEl) stEl.textContent = '◌ Listening for agent init & daemon…';
+          stopSplashAgentWatcher();
+          bootSplash.agentWatchTimer = setInterval(async () => {
+            if (!bootSplash.inSplashOnboarding) { stopSplashAgentWatcher(); return; }
+            const probe = await invoke('boot_preflight').catch(() => null);
+            if (probe && probe.store_exists && probe.daemon_online && probe.daemon_protocol >= 3) {
+              stopSplashAgentWatcher();
+              closeSetupWizard();
+            }
+          }, 2500);
+        }
+      });
+    };
+
+    const runUpgradeSyncFlow = async (pf, ignoreEnvOverride = false) => {
+      const liveSteps = [
+        ['01', 'Drain legacy daemon', 'PENDING', 'dim'],
+        ['02', 'Verify store & schema migrations', 'PENDING', 'dim'],
+        ['03', 'Sync CLI binary & AI harnesses', 'PENDING', 'dim'],
+        ['04', 'Launch Kiroku daemon (proto v3)', 'PENDING', 'dim'],
+      ];
+      const paintSync = (completedCount, active) => {
+        const pct = Math.round((completedCount / 4) * 100);
+        setBootSeq({
+          showBox: true,
+          title: 'SYNCHRONIZING INSTALLATION',
+          badge: active ? 'SYNCING' : 'PROTO v3 · READY',
+          badgeCls: active ? 'cyan' : 'ok',
+          bar: { visible: true, pct, active, done: !active && completedCount >= 4 },
+          hold: true,
+          steps: liveSteps,
+        });
+      };
+      state._onBootProgress = (ev) => {
+        const total = Math.max(1, Number(ev.total || ev.total_steps) || 4);
+        const stepNum = Number(ev.step || ev.step_index) || 1;
+        const idx = Math.max(0, Math.min(liveSteps.length - 1, stepNum - 1));
+        const st = ev.status || 'run';
+        const val = ev.detail || (st === 'ok' ? 'OK' : st === 'run' ? 'RUNNING…' : st.toUpperCase());
+        liveSteps[idx] = [String(idx + 1).padStart(2, '0'), ev.label || liveSteps[idx][1], val, st];
+        const doneCount = liveSteps.filter((r) => r[3] === 'ok' || r[3] === 'warn').length;
+        paintSync(Math.round((doneCount / total) * 4), st === 'run');
+      };
+      paintSync(0, true);
+      const syncRes = await invoke('run_splash_upgrade_sync', { ignoreEnvOverride }).catch((err) => ({
+        ok: false,
+        steps: [],
+        daemon_pid: null,
+        daemon_protocol: 0,
+        error: errText(err),
+      }));
+      state._onBootProgress = null;
+
+      if (!syncRes || !syncRes.ok) {
+        const after = await invoke('boot_preflight').catch(() => pf);
+        const envShadow = Boolean(after && after.env_bin_override && after.sidecar_path && !ignoreEnvOverride);
+        const actions = [];
+        if (envShadow) {
+          actions.push({
+            label: 'USE BUNDLED SERVER',
+            cls: 'mini-btn accent',
+            onClick: async () => {
+              const ok = await runUpgradeSyncFlow(after, true);
+              if (ok === 'hydrated') finishSplashToApp();
+            },
+          });
+        }
+        actions.push({
+          label: 'RETRY',
+          cls: envShadow ? 'mini-btn' : 'mini-btn accent',
+          onClick: retryBootFlow,
+        });
+        actions.push({
+          label: 'OPEN LOGS',
+          cls: 'mini-btn',
+          onClick: () => invoke('open_local_path', { target: 'logs' }).catch(() => {}),
+        });
+        setBootSeq({
+          showBox: true,
+          title: envShadow ? 'KIROKU_BIN OVERRIDE MISMATCH' : 'UPGRADE SYNC BLOCKED',
+          badge: 'ACTION REQUIRED',
+          badgeCls: envShadow ? 'warn' : 'err',
+          bar: { visible: false },
+          hold: true,
+          steps: envShadow
+            ? [
+                ['01', 'KIROKU_BIN env override', after.env_bin_override, 'warn'],
+                ['02', 'Bundled sidecar available', after.sidecar_path, 'ok'],
+              ]
+            : liveSteps,
+          errorDetail: (syncRes && syncRes.error) || 'Upgrade sync did not complete.',
+          actions,
+        });
+        return 'held';
+      }
+
+      setBootBar({ visible: true, pct: 90, active: true });
+      await refreshAll();
+      setBootBar({ visible: true, pct: 100, active: false, done: true });
+      return 'hydrated';
+    };
+
     const runNetworkBootSequence = async () => {
+      setBootBar({ visible: true, pct: 15, active: true });
       const pf = await invoke('boot_preflight').catch(() => null);
       if (!pf) {
+        setBootBar({ visible: true, pct: 50, active: true });
         await refreshAll();
+        setBootBar({ visible: true, pct: 100, active: false, done: true });
         return 'hydrated';
       }
 
-      // 1. First-start fresh install flow (no store or config yet)
-      if (pf.needs_onboarding) {
+      // 1. Corrupt config.toml — fail closed immediately with surgical fix action (no fake progress bar)
+      if (pf.config_error) {
         setBootSeq({
-          title: 'FIRST-TIME ENVIRONMENT CHECK',
-          badge: 'NEW STORE',
-          badgeCls: 'cyan',
-          pct: 36,
+          showBox: true,
+          title: 'CONFIGURATION ERROR',
+          badge: 'SYNTAX ERROR',
+          badgeCls: 'err',
+          bar: { visible: false },
           hold: true,
           steps: [
-            ['01', 'Local chronicle store', pf.store_exists ? 'FOUND' : 'NOT INITIALIZED', pf.store_exists ? 'ok' : 'warn'],
+            ['01', 'Config file', pf.config_path || 'config.toml', 'err'],
+          ],
+          errorDetail: pf.config_error,
+          actions: [
+            {
+              label: 'OPEN CONFIG',
+              cls: 'mini-btn accent',
+              onClick: () => invoke('open_local_path', { target: 'config' }).catch(() => {}),
+            },
+            { label: 'RETRY', cls: 'mini-btn', onClick: retryBootFlow },
+          ],
+        });
+        return 'held';
+      }
+
+      // 2. First-start fresh install — keep onboarding INSIDE the 3D splash frame (zero empty main UI!)
+      if (pf.needs_onboarding) {
+        setBootSeq({
+          showBox: true,
+          title: 'FIRST-TIME SETUP',
+          badge: 'NEW STORE',
+          badgeCls: 'cyan',
+          bar: { visible: false },
+          hold: true,
+          steps: [
+            ['01', 'Chronicle store', pf.store_exists ? 'FOUND' : 'NOT INITIALIZED', pf.store_exists ? 'ok' : 'warn'],
             ['02', 'Kiroku server binary', pf.binary_version ? `v${pf.binary_version} · READY` : (pf.binary_path ? 'READY' : 'NOT FOUND'), pf.binary_path ? 'ok' : 'warn'],
-            ['03', 'Detected AI harnesses on host', `${pf.detected_harnesses_count} FOUND`, pf.detected_harnesses_count ? 'ok' : 'dim'],
+            ['03', 'Detected AI harnesses', `${pf.detected_harnesses_count} FOUND`, pf.detected_harnesses_count ? 'ok' : 'dim'],
           ],
           actions: [
             {
               label: 'AGENT HANDOFF',
               cls: 'mini-btn accent',
-              onClick: () => {
-                bootSplash.holdInteractive = false;
-                dismissBootSplash(true);
-                openSetupWizard('autonomous');
-              },
+              onClick: () => enterSplashOnboarding('autonomous'),
             },
             {
               label: 'GUIDED SETUP →',
               cls: 'mini-btn',
-              onClick: () => {
-                bootSplash.holdInteractive = false;
-                dismissBootSplash(true);
-                openSetupWizard('init');
-              },
+              onClick: () => enterSplashOnboarding('init'),
             },
           ],
         });
         return 'held';
       }
 
-      // 2. Legacy daemon running (protocol < 3) — handle upgrade cleanly on splash
-      if (pf.daemon_online && pf.daemon_protocol < 3) {
-        const legacyPid = pf.daemon_pid ? `PID ${pf.daemon_pid}` : 'LEGACY';
-        setBootSeq({
-          title: 'DAEMON HANDOFF',
-          badge: 'UPGRADING DAEMON',
-          badgeCls: 'cyan',
-          pct: 48,
-          hold: true,
-          steps: [
-            ['01', 'Detected legacy daemon', `${legacyPid} · PROTO v${pf.daemon_protocol}`, 'warn'],
-            ['02', 'Restarting onto current server', 'RESTARTING…', 'run'],
-            ['03', 'Verify Chronicle RPC (v3)', 'PENDING', 'dim'],
-          ],
-        });
-        await invoke('daemon_control', { action: 'restart' }).catch(() => null);
-        const after = await invoke('boot_preflight').catch(() => pf);
-        if (!after.daemon_online || after.daemon_protocol < 3) {
-          setBootSeq({
-            title: 'SERVER BINARY MISMATCH',
-            badge: 'ACTION REQUIRED',
-            badgeCls: 'warn',
-            pct: 55,
-            hold: true,
-            steps: [
-              ['01', 'Active daemon socket', after.daemon_online ? `PROTO v${after.daemon_protocol}` : 'OFFLINE', 'warn'],
-              ['02', 'Server binary on disk', after.binary_version ? `v${after.binary_version} (NEED PROTO v3)` : 'NOT FOUND', 'err'],
-              ['03', 'Chronicle RPC handshake', 'BLOCKED', 'dim'],
-            ],
-            actions: [
-              {
-                label: 'VIEW RELEASES',
-                cls: 'mini-btn accent',
-                onClick: () => invoke('open_github_release_url', { url: 'https://github.com/GBMilady/kiroku/releases' }).catch(() => {}),
-              },
-              {
-                label: 'RETRY',
-                cls: 'mini-btn',
-                onClick: async () => {
-                  const res = await runNetworkBootSequence();
-                  if (res === 'hydrated') finishSplashToApp();
-                },
-              },
-            ],
-          });
-          return 'held';
-        }
-        setBootSeq({
-          title: 'DAEMON HANDOFF',
-          badge: 'PROTO v3 · READY',
-          badgeCls: 'ok',
-          pct: 84,
-          hold: false,
-          steps: [
-            ['01', 'Drained legacy daemon', 'OK', 'ok'],
-            ['02', 'Kiroku server online', after.daemon_pid ? `PID ${after.daemon_pid}` : 'ONLINE', 'ok'],
-            ['03', 'Chronicle RPC handshake', `PROTO v${after.daemon_protocol}`, 'ok'],
-            ['04', 'Hydrating chronicle archive', 'LOADING…', 'run'],
-          ],
-        });
-        await refreshAll();
-        return 'hydrated';
+      // 3. Legacy daemon (proto < 3) OR CLI/harness version skew — full UPGRADING.md 4-step sync
+      if (pf.needs_upgrade_sync || (pf.daemon_online && pf.daemon_protocol < 3)) {
+        return runUpgradeSyncFlow(pf, false);
       }
 
-      // 3. Cold boot (daemon offline, store exists) — auto-start cleanly on splash
+      // 4. Cold boot (store exists, daemon offline) — 3 real discrete steps
       if (!pf.daemon_online) {
         setBootSeq({
+          showBox: true,
           title: 'DAEMON STARTUP',
           badge: 'STARTING',
           badgeCls: 'cyan',
-          pct: 40,
+          bar: { visible: true, pct: 33, active: true },
           hold: true,
           steps: [
-            ['01', 'Daemon socket', 'OFFLINE', 'warn'],
-            ['02', 'Launching shared daemon', 'STARTING…', 'run'],
-            ['03', 'Hydrating chronicle archive', 'PENDING', 'dim'],
+            ['01', 'Chronicle store', 'READY', 'ok'],
+            ['02', 'Launching Kiroku daemon', 'STARTING…', 'run'],
+            ['03', 'Hydrating chronicle', 'PENDING', 'dim'],
           ],
         });
-        await invoke('daemon_control', { action: 'start' }).catch(() => null);
+        const startRes = await invoke('daemon_control', { action: 'start' }).catch((err) => ({ ok: false, detail: errText(err) }));
         const after = await invoke('boot_preflight').catch(() => pf);
         if (!after.daemon_online || after.daemon_protocol < 3) {
+          const envShadow = Boolean(after.env_bin_override && after.sidecar_path);
+          const actions = [];
+          if (envShadow) {
+            actions.push({
+              label: 'USE BUNDLED SERVER',
+              cls: 'mini-btn accent',
+              onClick: async () => {
+                const ok = await runUpgradeSyncFlow(after, true);
+                if (ok === 'hydrated') finishSplashToApp();
+              },
+            });
+          }
+          actions.push({ label: 'RETRY', cls: envShadow ? 'mini-btn' : 'mini-btn accent', onClick: retryBootFlow });
+          actions.push({
+            label: 'OPEN LOGS',
+            cls: 'mini-btn',
+            onClick: () => invoke('open_local_path', { target: 'logs' }).catch(() => {}),
+          });
           setBootSeq({
-            title: 'DAEMON UNREACHABLE',
+            showBox: true,
+            title: 'DAEMON STARTUP FAILED',
             badge: 'OFFLINE',
             badgeCls: 'err',
-            pct: 42,
+            bar: { visible: false },
             hold: true,
             steps: [
               ['01', 'Daemon socket', 'UNREACHABLE', 'err'],
               ['02', 'Server binary', after.binary_path ? (after.binary_version ? `v${after.binary_version}` : 'FOUND') : 'NOT FOUND', after.binary_path ? 'ok' : 'err'],
             ],
-            actions: [
-              {
-                label: 'RETRY',
-                cls: 'mini-btn accent',
-                onClick: async () => {
-                  const res = await runNetworkBootSequence();
-                  if (res === 'hydrated') finishSplashToApp();
-                },
-              },
-              {
-                label: 'FIRST-TIME SETUP →',
-                cls: 'mini-btn',
-                onClick: () => {
-                  bootSplash.holdInteractive = false;
-                  dismissBootSplash(true);
-                  openSetupWizard('choose');
-                },
-              },
-            ],
+            errorDetail: (startRes && startRes.detail) || 'Daemon failed to become ready.',
+            actions,
           });
           return 'held';
         }
         setBootSeq({
-          title: 'DAEMON PREFLIGHT',
+          showBox: true,
+          title: 'DAEMON STARTUP',
           badge: `PROTO v${after.daemon_protocol} · READY`,
           badgeCls: 'ok',
-          pct: 84,
+          bar: { visible: true, pct: 67, active: true },
           hold: false,
           steps: [
-            ['01', 'Daemon socket (peer UID)', after.daemon_pid ? `ONLINE · PID ${after.daemon_pid}` : 'ONLINE', 'ok'],
-            ['02', 'Chronicle RPC capability', `PROTO v${after.daemon_protocol}`, 'ok'],
-            ['03', 'Hydrating chronicle archive', 'LOADING…', 'run'],
+            ['01', 'Chronicle store', 'READY', 'ok'],
+            ['02', 'Kiroku daemon online', after.daemon_pid ? `PID ${after.daemon_pid}` : 'ONLINE', 'ok'],
+            ['03', 'Hydrating chronicle', 'LOADING…', 'run'],
           ],
         });
         await refreshAll();
+        setBootBar({ visible: true, pct: 100, active: false, done: true });
         return 'hydrated';
       }
 
-      // 4. Fast boot (daemon already online & proto >= 3)
+      // 5. Warm fast boot (daemon online @ proto v3, no sync needed) — zero box flash, real 2-step bar!
       setBootSeq({
-        title: 'DAEMON PREFLIGHT',
-        badge: `PROTO v${pf.daemon_protocol} · READY`,
-        badgeCls: 'ok',
-        pct: 76,
+        showBox: false,
+        bar: { visible: true, pct: 50, active: true },
         hold: false,
-        steps: [
-          ['01', 'Daemon socket (peer UID)', pf.daemon_pid ? `ONLINE · PID ${pf.daemon_pid}` : 'ONLINE', 'ok'],
-          ['02', 'Chronicle RPC capability', `PROTO v${pf.daemon_protocol}`, 'ok'],
-          ['03', 'Hydrating chronicle archive', 'LOADING…', 'run'],
-        ],
       });
       await refreshAll();
-      if (state.overview) {
-        setBootSeq({
-          title: 'DAEMON PREFLIGHT',
-          badge: `PROTO v${pf.daemon_protocol} · READY`,
-          badgeCls: 'ok',
-          pct: 100,
-          hold: false,
-          steps: [
-            ['01', 'Daemon socket (peer UID)', pf.daemon_pid ? `ONLINE · PID ${pf.daemon_pid}` : 'ONLINE', 'ok'],
-            ['02', 'Chronicle RPC capability', `PROTO v${pf.daemon_protocol}`, 'ok'],
-            ['03', 'Hydrating chronicle archive', `${fmtNum(state.overview.episodes)} EPISODES · LIVE`, 'ok'],
-          ],
-        });
-      }
+      setBootBar({ visible: true, pct: 100, active: false, done: true });
       return 'hydrated';
     };
 

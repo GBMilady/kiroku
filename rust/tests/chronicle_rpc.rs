@@ -875,3 +875,274 @@ fn test_unix_daemon_chronicle_rpc_roundtrip_and_frame_cap() {
 
     daemon_thread.join().unwrap().unwrap();
 }
+
+#[test]
+fn test_core_history_and_updated_by_provenance() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_cfg(&tmp);
+    let db_path = cfg.db_path();
+    let store = ChronicleStore::open(cfg).unwrap();
+
+    let ep = store
+        .record_episode(
+            "Core Provenance Anchor",
+            "Episode grounding a shared core section update.",
+            RecordEpisodeOpts {
+                author_agent: Some("opus"),
+                visibility: "group",
+                category: "engineering",
+                embed: false,
+                ..RecordEpisodeOpts::default()
+            },
+        )
+        .unwrap();
+
+    // v1 of group.identity authored by neon
+    store
+        .core_update_with_provenance(
+            "identity",
+            "Group identity revision one.",
+            "initial seed",
+            Some("group"),
+            Some("neon"),
+            None,
+        )
+        .unwrap();
+
+    // v2 of group.identity authored by opus referencing ep.id
+    store
+        .core_update_with_provenance(
+            "identity",
+            "Group identity revision one. Extended with revision two.",
+            "opus refinement",
+            Some("group"),
+            Some("opus"),
+            Some(&ep.id),
+        )
+        .unwrap();
+
+    // Self-core section for neon (single revision)
+    store
+        .core_update(
+            "voice",
+            "Neon self voice section.",
+            "seed self",
+            Some("neon"),
+        )
+        .unwrap();
+
+    // Legacy v1 section with NO core_memory_history row (simulating pre-history migration)
+    {
+        let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+        raw_conn
+            .execute(
+                "INSERT INTO core_memory(scope, section, content, version, updated_at)
+                 VALUES ('codex', 'legacy_sec', 'Legacy v1 content without history row.', 1, '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+    }
+
+    // 1. chronicle/list_core_sections populates updated_by and history_count
+    let sections = dispatch(&store, "chronicle/list_core_sections", &json!({})).unwrap();
+    let arr = sections.as_array().unwrap();
+
+    let group_id = arr
+        .iter()
+        .find(|s| s["scope"] == "group" && s["section"] == "identity")
+        .expect("group.identity present");
+    assert_eq!(group_id["version"], 2);
+    assert_eq!(group_id["updated_by"], "opus");
+    assert_eq!(group_id["history_count"], 2);
+
+    let neon_voice = arr
+        .iter()
+        .find(|s| s["scope"] == "neon" && s["section"] == "voice")
+        .expect("neon.voice present");
+    assert_eq!(neon_voice["updated_by"], "neon");
+    assert_eq!(neon_voice["history_count"], 1);
+
+    let legacy_sec = arr
+        .iter()
+        .find(|s| s["scope"] == "codex" && s["section"] == "legacy_sec")
+        .expect("codex.legacy_sec present");
+    assert_eq!(legacy_sec["updated_by"], "codex");
+    assert_eq!(legacy_sec["history_count"], 1);
+
+    // 2. chronicle/core_history returns revisions newest-first with provenance
+    let hist = dispatch(
+        &store,
+        "chronicle/core_history",
+        &json!({ "scope": "group", "section": "identity" }),
+    )
+    .unwrap();
+    let h_arr = hist.as_array().unwrap();
+    assert_eq!(h_arr.len(), 2);
+    assert_eq!(h_arr[0]["version"], 2);
+    assert_eq!(h_arr[0]["author_agent"], "opus");
+    assert_eq!(h_arr[0]["reason"], "opus refinement");
+    assert_eq!(h_arr[0]["source_episode_id"], ep.id);
+    assert_eq!(
+        h_arr[0]["content"],
+        "Group identity revision one. Extended with revision two."
+    );
+    assert_eq!(h_arr[1]["version"], 1);
+    assert_eq!(h_arr[1]["author_agent"], "neon");
+    assert_eq!(h_arr[1]["reason"], "initial seed");
+    assert!(h_arr[1]["source_episode_id"].is_null());
+
+    // 3. v1 section with no history table rows still returns 1 synthetic current revision
+    let legacy_hist = dispatch(
+        &store,
+        "chronicle/core_history",
+        &json!({ "scope": "codex", "section": "legacy_sec" }),
+    )
+    .unwrap();
+    let lh_arr = legacy_hist.as_array().unwrap();
+    assert_eq!(lh_arr.len(), 1);
+    assert_eq!(lh_arr[0]["version"], 1);
+    assert_eq!(lh_arr[0]["author_agent"], "codex");
+    assert_eq!(
+        lh_arr[0]["content"],
+        "Legacy v1 content without history row."
+    );
+}
+
+#[test]
+fn test_get_node_untruncated_and_auto_detect_and_top_hubs_limit() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_cfg(&tmp);
+    let store = ChronicleStore::open(cfg).unwrap();
+
+    let long_narrative = format!(
+        "FULL_EPISODE_START {} FULL_EPISODE_END",
+        "untruncated narrative detail segment ".repeat(20)
+    );
+    assert!(long_narrative.chars().count() > 500);
+
+    let ep1 = store
+        .record_episode(
+            "Long Episode Node",
+            &long_narrative,
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                visibility: "group",
+                category: "engineering",
+                significance: "high",
+                mood: Some("focused"),
+                tags: vec!["graph".to_string(), "full".to_string()],
+                people: vec!["kirtaner".to_string()],
+                projects: vec!["kiroku".to_string()],
+                pinned: true,
+                epistemic_status: Some("confirmed"),
+                evidence_basis: Some("observed_directly"),
+                evidence_ref: Some("rust/src/chronicle_rpc.rs"),
+                embed: false,
+                ..RecordEpisodeOpts::default()
+            },
+        )
+        .unwrap();
+
+    let ep2 = store
+        .record_episode(
+            "Linked Child Episode",
+            "Follow-up episode linked to ep1.",
+            RecordEpisodeOpts {
+                author_agent: Some("opus"),
+                visibility: "group",
+                category: "engineering",
+                caused_by: vec![ep1.id.clone()],
+                embed: false,
+                ..RecordEpisodeOpts::default()
+            },
+        )
+        .unwrap();
+
+    let long_summary = format!(
+        "FULL_CHAPTER_START {} FULL_CHAPTER_END",
+        "consolidated chapter architecture narrative ".repeat(20)
+    );
+    assert!(long_summary.chars().count() > 500);
+
+    let ch = store
+        .consolidate_chapter(
+            "era",
+            "2026-12-01",
+            "2026-12-25",
+            "Long Chapter Node",
+            &long_summary,
+            &[ep1.id.clone(), ep2.id.clone()],
+            Some("neon"),
+            Some("neon"),
+            &["constellation".to_string()],
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+
+    // 1. Episode lookup with explicit kind returns FULL untruncated narrative + edges
+    let node_ep = dispatch(
+        &store,
+        "chronicle/get_node",
+        &json!({ "kind": "episode", "id": ep1.id }),
+    )
+    .unwrap();
+    assert_eq!(node_ep["id"], ep1.id);
+    assert_eq!(node_ep["kind"], "episode");
+    assert_eq!(node_ep["narrative"], long_narrative);
+    assert_eq!(node_ep["pinned"], true);
+    assert_eq!(node_ep["mood"], "focused");
+    assert_eq!(node_ep["tags"], json!(["graph", "full"]));
+    assert_eq!(node_ep["projects"], json!(["kiroku"]));
+    assert_eq!(node_ep["people"], json!(["kirtaner"]));
+    assert_eq!(node_ep["epistemic_status"], "confirmed");
+    assert_eq!(node_ep["evidence_ref"], "rust/src/chronicle_rpc.rs");
+    let edges = node_ep["edges"].as_array().unwrap();
+    assert!(
+        edges
+            .iter()
+            .any(|e| e["peer_id"] == ep2.id && e["direction"] == "incoming"),
+        "expected incoming causal edge from ep2"
+    );
+
+    // 2. Omitted kind auto-detects chapter & returns FULL untruncated summary
+    let node_ch_auto = dispatch(&store, "chronicle/get_node", &json!({ "id": ch.id })).unwrap();
+    assert_eq!(node_ch_auto["id"], ch.id);
+    assert_eq!(node_ch_auto["kind"], "chapter");
+    assert_eq!(node_ch_auto["narrative"], long_summary);
+    assert_eq!(node_ch_auto["category"], "era");
+    assert_eq!(node_ch_auto["tags"], json!(["constellation"]));
+
+    // 3. Mismatched kind auto-corrects in both directions
+    let node_ch_mismatch = dispatch(
+        &store,
+        "chronicle/get_node",
+        &json!({ "kind": "episode", "id": ch.id }),
+    )
+    .unwrap();
+    assert_eq!(node_ch_mismatch["kind"], "chapter");
+    assert_eq!(node_ch_mismatch["narrative"], long_summary);
+
+    let node_ep_mismatch = dispatch(
+        &store,
+        "chronicle/get_node",
+        &json!({ "kind": "chapter", "id": ep1.id }),
+    )
+    .unwrap();
+    assert_eq!(node_ep_mismatch["kind"], "episode");
+    assert_eq!(node_ep_mismatch["narrative"], long_narrative);
+
+    // 4. Unknown node id returns null cleanly
+    let missing = dispatch(
+        &store,
+        "chronicle/get_node",
+        &json!({ "id": "does-not-exist-999" }),
+    )
+    .unwrap();
+    assert!(missing.is_null());
+
+    // 5. top_hubs accepts limit up to 200 without error
+    let hubs = dispatch(&store, "chronicle/top_hubs", &json!({ "limit": 200 })).unwrap();
+    assert!(!hubs.as_array().unwrap().is_empty());
+}

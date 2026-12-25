@@ -179,6 +179,37 @@ pub struct BootPreflightStatus {
     pub daemon_pid: Option<String>,
     pub daemon_protocol: u64,
     pub detected_harnesses_count: usize,
+    #[serde(default)]
+    pub config_error: Option<String>,
+    #[serde(default)]
+    pub config_path: String,
+    #[serde(default)]
+    pub data_dir_path: String,
+    #[serde(default)]
+    pub sidecar_path: Option<String>,
+    #[serde(default)]
+    pub env_bin_override: Option<String>,
+    #[serde(default)]
+    pub cli_out_of_sync_path: Option<String>,
+    #[serde(default)]
+    pub needs_upgrade_sync: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SplashSyncStep {
+    pub id: String,
+    pub label: String,
+    pub status: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SplashSyncResult {
+    pub ok: bool,
+    pub steps: Vec<SplashSyncStep>,
+    pub daemon_pid: Option<String>,
+    pub daemon_protocol: u64,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -245,6 +276,47 @@ pub struct CoreSectionRow {
     pub content: String,
     pub version: i64,
     pub updated_at: String,
+    #[serde(default)]
+    pub updated_by: Option<String>,
+    #[serde(default)]
+    pub history_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoreRevisionRow {
+    pub scope: String,
+    pub section: String,
+    pub version: i64,
+    pub content: String,
+    pub author_agent: Option<String>,
+    pub reason: String,
+    pub updated_at: String,
+    pub source_episode_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphNodeDetail {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub author_agent: String,
+    pub date: String,
+    pub occurred_at: String,
+    pub category: String,
+    pub significance: String,
+    pub mood: Option<String>,
+    pub pinned: bool,
+    pub narrative: String,
+    pub tags: Vec<String>,
+    pub projects: Vec<String>,
+    pub people: Vec<String>,
+    pub epistemic_status: Option<String>,
+    pub investigation_status: Option<String>,
+    pub evidence_basis: Option<String>,
+    pub evidence_ref: Option<String>,
+    pub rival_refutation: Option<String>,
+    pub reconsider_if: Option<String>,
+    pub edges: Vec<EvidenceEdgeRow>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -306,6 +378,8 @@ pub struct HarnessProbe {
     pub wired_brief_budget: Option<i64>,
     pub wired_agent_id: Option<String>,
     pub agent_budgets: HashMap<String, i64>,
+    #[serde(default)]
+    pub available_lineages: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1102,18 +1176,58 @@ impl DesktopStore {
     }
 
     /// Fast (<5ms) network-driven startup preflight for the Chronicle splash sequence:
-    /// inspects store/config presence, server binary version, live daemon protocol version,
-    /// and detected local AI harnesses without touching SQLite directly.
+    /// inspects store/config presence (and TOML syntax), server binary version, bundled sidecar
+    /// & standalone CLI sync state, live daemon protocol version, and detected local AI harnesses
+    /// without touching SQLite directly.
     pub fn boot_preflight(&self) -> BootPreflightStatus {
         let data_dir = self.data_dir();
         let store_exists = self.path.is_file();
-        let config_exists = data_dir.join("config.toml").is_file();
+        let cfg_path = data_dir.join("config.toml");
+        let config_exists = cfg_path.is_file();
+        let config_error = if cfg_path.exists() {
+            match std::fs::read(&cfg_path) {
+                Ok(bytes) => match std::str::from_utf8(&bytes) {
+                    Ok(raw) => match toml::from_str::<toml::Value>(raw) {
+                        Ok(_) => None,
+                        Err(e) => Some(format!("config.toml parse error: {e}")),
+                    },
+                    Err(e) => Some(format!("config.toml is not valid UTF-8: {e}")),
+                },
+                Err(e) => Some(format!("failed to read config.toml: {e}")),
+            }
+        } else {
+            None
+        };
+
         let bin_path = locate_kiroku_binary(data_dir);
-        let binary_version = bin_path
-            .as_ref()
-            .and_then(|_| detect_kiroku_cli_version(data_dir));
+        let binary_version = bin_path.as_deref().and_then(detect_binary_version);
+        let sidecar = locate_bundled_sidecar();
+        let sidecar_path = sidecar.as_ref().map(|p| p.display().to_string());
+        let env_bin_override = read_env_bin_override();
+
+        let cli_out_of_sync_path = sidecar.as_deref().and_then(|sc| {
+            let sidecar_ver = if bin_path.as_deref() == Some(sc) {
+                binary_version.clone()
+            } else {
+                detect_binary_version(sc)
+            };
+            find_out_of_sync_standalone_cli(sc, sidecar_ver.as_deref())
+                .map(|p| p.display().to_string())
+        });
+
         let (daemon_online, daemon_pid, daemon_protocol) = probe_daemon_live_detail(data_dir);
         let detected_harnesses_count = count_detected_harnesses_fast();
+
+        let last_synced_version = read_last_synced_version(data_dir);
+        let version_drifted = match (binary_version.as_deref(), last_synced_version.as_deref()) {
+            (Some(bin_ver), Some(synced_ver)) => bin_ver != synced_ver,
+            _ => false,
+        };
+        let needs_upgrade_sync = store_exists
+            && ((daemon_online && daemon_protocol < 3)
+                || (sidecar_path.is_some() && cli_out_of_sync_path.is_some())
+                || version_drifted);
+
         BootPreflightStatus {
             store_exists,
             config_exists,
@@ -1124,7 +1238,336 @@ impl DesktopStore {
             daemon_pid,
             daemon_protocol,
             detected_harnesses_count,
+            config_error,
+            config_path: cfg_path.display().to_string(),
+            data_dir_path: data_dir.display().to_string(),
+            sidecar_path,
+            env_bin_override,
+            cli_out_of_sync_path,
+            needs_upgrade_sync,
         }
+    }
+
+    /// Execute the `UPGRADING.md`-aligned 4-step deterministic splash upgrade & sync pipeline:
+    /// 1. Drain any running legacy daemon
+    /// 2. Run `kiroku verify` (fail-closed on verification or schema migration failure)
+    /// 3. Sync standalone user CLI binaries (AMFI-safe stage-and-rename) & AI harnesses
+    /// 4. Launch shared Kiroku daemon (proto v3) and persist `last_synced_version`
+    pub fn run_splash_upgrade_sync<F>(
+        &self,
+        ignore_env_override: bool,
+        mut on_progress: F,
+    ) -> SplashSyncResult
+    where
+        F: FnMut(usize, usize, &str, &str, &str),
+    {
+        const TOTAL: usize = 4;
+        let data_dir = self.data_dir();
+        let mut steps: Vec<SplashSyncStep> = Vec::with_capacity(TOTAL);
+
+        let Some(bin) = locate_kiroku_binary_opts(data_dir, !ignore_env_override) else {
+            let err = "No Kiroku server binary found on host or bundled alongside app.".to_string();
+            on_progress(1, TOTAL, "Drain legacy daemon", "err", &err);
+            steps.push(SplashSyncStep {
+                id: "drain".into(),
+                label: "Drain legacy daemon".into(),
+                status: "err".into(),
+                detail: err.clone(),
+            });
+            return SplashSyncResult {
+                ok: false,
+                steps,
+                daemon_pid: None,
+                daemon_protocol: 0,
+                error: Some(err),
+            };
+        };
+
+        // Step 1/4: Drain legacy daemon
+        let s1_label = "Drain legacy daemon";
+        on_progress(1, TOTAL, s1_label, "run", "Checking active daemon socket…");
+        let (was_live, old_pid, old_proto) = probe_daemon_live_detail(data_dir);
+        let (s1_status, s1_detail) = if was_live {
+            on_progress(
+                1,
+                TOTAL,
+                s1_label,
+                "run",
+                &format!("Stopping running daemon (proto v{old_proto})…"),
+            );
+            if stop_running_daemon(data_dir) {
+                (
+                    "ok",
+                    format!(
+                        "OK — stopped daemon{} (proto v{old_proto}).",
+                        old_pid
+                            .as_deref()
+                            .map(|p| format!(" PID {p}"))
+                            .unwrap_or_default()
+                    ),
+                )
+            } else {
+                (
+                    "warn",
+                    "Previous daemon did not drain cleanly within timeout; continuing to verify."
+                        .to_string(),
+                )
+            }
+        } else {
+            ("ok", "SKIPPED — daemon already offline.".to_string())
+        };
+        on_progress(1, TOTAL, s1_label, s1_status, &s1_detail);
+        steps.push(SplashSyncStep {
+            id: "drain".into(),
+            label: s1_label.into(),
+            status: s1_status.into(),
+            detail: s1_detail,
+        });
+
+        // Step 2/4: Verify store & schema migrations (fail-closed!)
+        let s2_label = "Verify store & schema migrations";
+        on_progress(2, TOTAL, s2_label, "run", "Running kiroku verify…");
+        let verify_res = std::process::Command::new(&bin)
+            .arg("--data-dir")
+            .arg(data_dir)
+            .arg("verify")
+            .env("KIROKU_DATA_DIR", data_dir)
+            .output();
+        match verify_res {
+            Ok(out) if out.status.success() => {
+                let detail = "Store verified and schema migrations up to date.".to_string();
+                on_progress(2, TOTAL, s2_label, "ok", &detail);
+                steps.push(SplashSyncStep {
+                    id: "verify".into(),
+                    label: s2_label.into(),
+                    status: "ok".into(),
+                    detail,
+                });
+            }
+            Ok(out) => {
+                let raw = cli_error_detail(&out);
+                let detail = if raw.is_empty() {
+                    format!("kiroku verify failed ({})", out.status)
+                } else {
+                    raw
+                };
+                on_progress(2, TOTAL, s2_label, "err", &detail);
+                steps.push(SplashSyncStep {
+                    id: "verify".into(),
+                    label: s2_label.into(),
+                    status: "err".into(),
+                    detail: detail.clone(),
+                });
+                return SplashSyncResult {
+                    ok: false,
+                    steps,
+                    daemon_pid: None,
+                    daemon_protocol: 0,
+                    error: Some(detail),
+                };
+            }
+            Err(e) => {
+                let detail = format!("Failed to launch {} verify: {e}", bin.display());
+                on_progress(2, TOTAL, s2_label, "err", &detail);
+                steps.push(SplashSyncStep {
+                    id: "verify".into(),
+                    label: s2_label.into(),
+                    status: "err".into(),
+                    detail: detail.clone(),
+                });
+                return SplashSyncResult {
+                    ok: false,
+                    steps,
+                    daemon_pid: None,
+                    daemon_protocol: 0,
+                    error: Some(detail),
+                };
+            }
+        }
+
+        // Step 3/4: Sync CLI binary & AI harnesses
+        let s3_label = "Sync CLI binary & AI harnesses";
+        on_progress(
+            3,
+            TOTAL,
+            s3_label,
+            "run",
+            "Syncing standalone CLI & AI harnesses…",
+        );
+        let mut s3_parts: Vec<String> = Vec::new();
+        let mut s3_warn = false;
+        if let Some(sidecar) = locate_bundled_sidecar() {
+            let (cli_notes, had_cli_warn) = sync_standalone_cli_with_sidecar(&sidecar);
+            s3_parts.extend(cli_notes);
+            if had_cli_warn {
+                s3_warn = true;
+            }
+        }
+        let harness_res = std::process::Command::new(&bin)
+            .arg("--data-dir")
+            .arg(data_dir)
+            .args(["sync-harnesses", "--apply"])
+            .env("KIROKU_DATA_DIR", data_dir)
+            .output();
+        match harness_res {
+            Ok(out) if out.status.success() => {
+                let summary =
+                    summarize_sync_harnesses_output(&String::from_utf8_lossy(&out.stdout));
+                if !summary.is_empty() {
+                    s3_parts.push(summary);
+                } else {
+                    s3_parts.push("AI harnesses synced.".to_string());
+                }
+            }
+            Ok(out) => {
+                s3_warn = true;
+                let err = cli_error_detail(&out);
+                s3_parts.push(if err.is_empty() {
+                    format!("sync-harnesses warning ({})", out.status)
+                } else {
+                    format!("sync-harnesses warning: {err}")
+                });
+            }
+            Err(e) => {
+                s3_warn = true;
+                s3_parts.push(format!("sync-harnesses skipped: {e}"));
+            }
+        }
+        let s3_status = if s3_warn { "warn" } else { "ok" };
+        let s3_detail = if s3_parts.is_empty() {
+            "CLI & harnesses up to date.".to_string()
+        } else {
+            s3_parts.join(" · ")
+        };
+        on_progress(3, TOTAL, s3_label, s3_status, &s3_detail);
+        steps.push(SplashSyncStep {
+            id: "sync_cli_harnesses".into(),
+            label: s3_label.into(),
+            status: s3_status.into(),
+            detail: s3_detail,
+        });
+
+        // Step 4/4: Launch Kiroku daemon (proto v3)
+        let s4_label = "Launch Kiroku daemon (proto v3)";
+        on_progress(4, TOTAL, s4_label, "run", "Launching Kiroku daemon…");
+        let (started, spawn_pid, spawn_warn) = spawn_detached_daemon_with_bin(data_dir, &bin);
+        let (live, live_pid, proto) = probe_daemon_live_detail(data_dir);
+        let final_pid = live_pid.or(spawn_pid);
+
+        if !started || !live || proto < 3 {
+            let detail = if !live {
+                spawn_warn.unwrap_or_else(|| {
+                    "Daemon failed to come online within warmup window.".to_string()
+                })
+            } else {
+                format!(
+                    "Daemon online on legacy protocol v{proto} (requires proto v3). Binary: {}",
+                    bin.display()
+                )
+            };
+            on_progress(4, TOTAL, s4_label, "err", &detail);
+            steps.push(SplashSyncStep {
+                id: "launch_daemon".into(),
+                label: s4_label.into(),
+                status: "err".into(),
+                detail: detail.clone(),
+            });
+            return SplashSyncResult {
+                ok: false,
+                steps,
+                daemon_pid: final_pid,
+                daemon_protocol: proto,
+                error: Some(detail),
+            };
+        }
+
+        let synced_ver =
+            detect_binary_version(&bin).unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+        let _ = write_last_synced_version(data_dir, &synced_ver);
+
+        let s4_detail = format!(
+            "Daemon online{} (proto v{proto}).",
+            final_pid
+                .as_deref()
+                .map(|p| format!(" PID {p}"))
+                .unwrap_or_default()
+        );
+        on_progress(4, TOTAL, s4_label, "ok", &s4_detail);
+        steps.push(SplashSyncStep {
+            id: "launch_daemon".into(),
+            label: s4_label.into(),
+            status: "ok".into(),
+            detail: s4_detail,
+        });
+
+        SplashSyncResult {
+            ok: true,
+            steps,
+            daemon_pid: final_pid,
+            daemon_protocol: proto,
+            error: None,
+        }
+    }
+
+    /// Resolve an allowlisted local path target strictly inside `self.data_dir()`.
+    /// Allowed targets: `"data_dir"`, `"config"`, `"logs"`, `"startup_log"`.
+    pub fn resolve_allowed_local_path(&self, target: &str) -> Result<PathBuf> {
+        let data_dir = self.data_dir();
+        let canonical_root = std::fs::canonicalize(data_dir)
+            .with_context(|| format!("data directory does not exist: {}", data_dir.display()))?;
+
+        let candidate = match target {
+            "data_dir" => canonical_root.clone(),
+            "config" => canonical_root.join("config.toml"),
+            "logs" => {
+                let logs_dir = canonical_root.join("logs");
+                let is_symlink = std::fs::symlink_metadata(&logs_dir)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false);
+                if !is_symlink && !logs_dir.exists() {
+                    std::fs::create_dir_all(&logs_dir)?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(
+                            &logs_dir,
+                            std::fs::Permissions::from_mode(0o700),
+                        );
+                    }
+                }
+                logs_dir
+            }
+            "startup_log" => canonical_root.join("logs").join("daemon-startup.log"),
+            _ => anyhow::bail!(
+                "refusing to open disallowed local path target '{target}' (allowed: data_dir, config, logs, startup_log)"
+            ),
+        };
+
+        verify_allowed_path_in_data_dir(&canonical_root, &candidate)
+    }
+
+    /// Open an allowlisted local path (`"data_dir" | "config" | "logs" | "startup_log"`) using the
+    /// native OS file/folder opener after strictly verifying canonical containment in `data_dir`.
+    pub fn open_allowed_local_path(&self, target: &str) -> Result<()> {
+        let path = self.resolve_allowed_local_path(target)?;
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open").arg(&path).spawn()?;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            std::process::Command::new("explorer")
+                .arg(&path)
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()?;
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            std::process::Command::new("xdg-open").arg(&path).spawn()?;
+        }
+        Ok(())
     }
 
     pub fn resolve_kiroku_binary(&self) -> Option<PathBuf> {
@@ -1208,7 +1651,10 @@ impl DesktopStore {
     }
 
     pub fn top_hubs(&self, limit: usize) -> Result<Vec<HubNode>> {
-        self.daemon_rpc_typed("chronicle/top_hubs", serde_json::json!({ "limit": limit }))
+        self.daemon_rpc_typed(
+            "chronicle/top_hubs",
+            serde_json::json!({ "limit": limit.clamp(1, 200) }),
+        )
     }
 
     pub fn causal_graph(&self, center_id: Option<&str>) -> Result<CausalGraph> {
@@ -1223,8 +1669,28 @@ impl DesktopStore {
         self.daemon_rpc_typed("chronicle/full_constellation", serde_json::json!({}))
     }
 
+    pub fn get_graph_node(&self, kind: Option<&str>, id: &str) -> Result<Option<GraphNodeDetail>> {
+        self.daemon_rpc_typed(
+            "chronicle/get_node",
+            serde_json::json!({
+                "kind": kind,
+                "id": id,
+            }),
+        )
+    }
+
     pub fn list_core_sections(&self) -> Result<Vec<CoreSectionRow>> {
         self.daemon_rpc_typed("chronicle/list_core_sections", serde_json::json!({}))
+    }
+
+    pub fn core_section_history(&self, scope: &str, section: &str) -> Result<Vec<CoreRevisionRow>> {
+        self.daemon_rpc_typed(
+            "chronicle/core_history",
+            serde_json::json!({
+                "scope": scope,
+                "section": section,
+            }),
+        )
     }
 
     pub fn list_facts(
@@ -1268,6 +1734,9 @@ impl DesktopStore {
     pub fn ops_snapshot(&self) -> Result<OpsSnapshot> {
         let db_snap: OpsDbSnapshot =
             self.daemon_rpc_typed("chronicle/ops_db_snapshot", serde_json::json!({}))?;
+        let db_roster: AgentRosterDb = self
+            .daemon_rpc_typed("chronicle/agent_roster_db", serde_json::json!({}))
+            .unwrap_or_default();
 
         let home = user_home_dir().unwrap_or_default();
         let agy_cfg = {
@@ -1387,6 +1856,14 @@ impl DesktopStore {
                 } else {
                     (None, None, HashMap::new())
                 };
+                let available_lineages = probe_available_lineages_for_harness(
+                    slug,
+                    &cfg_p,
+                    &home,
+                    wired_agent_id.as_deref(),
+                    &agent_budgets,
+                    &db_roster,
+                );
                 HarnessProbe {
                     name: name.to_string(),
                     slug: slug.to_string(),
@@ -1400,6 +1877,7 @@ impl DesktopStore {
                     wired_brief_budget,
                     wired_agent_id,
                     agent_budgets,
+                    available_lineages,
                 }
             })
             .collect();
@@ -1422,6 +1900,14 @@ impl DesktopStore {
             wired_brief_budget: None,
             wired_agent_id: None,
             agent_budgets: HashMap::new(),
+            available_lineages: probe_available_lineages_for_harness(
+                "t3",
+                &t3_userdata,
+                &home,
+                None,
+                &HashMap::new(),
+                &db_roster,
+            ),
         });
 
         let herdr_dir = if home.join(".config").join("herdr").exists() {
@@ -1450,6 +1936,14 @@ impl DesktopStore {
             wired_brief_budget: None,
             wired_agent_id: None,
             agent_budgets: HashMap::new(),
+            available_lineages: probe_available_lineages_for_harness(
+                "herdr",
+                &herdr_dir,
+                &home,
+                None,
+                &HashMap::new(),
+                &db_roster,
+            ),
         });
 
         let data_dir = self.path.parent().unwrap_or_else(|| Path::new("."));
@@ -4599,6 +5093,56 @@ fn write_desktop_state(data_dir: &Path, version: &str, reconciled: bool) -> Resu
     Ok(())
 }
 
+fn read_last_synced_version(data_dir: &Path) -> Option<String> {
+    let path = data_dir.join(".desktop_state.json");
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let obj = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw).ok()?;
+    obj.get("last_synced_version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn write_last_synced_version(data_dir: &Path, version: &str) -> Result<()> {
+    std::fs::create_dir_all(data_dir)?;
+    let path = data_dir.join(".desktop_state.json");
+    let mut obj = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&s).ok())
+        .unwrap_or_default();
+    obj.insert("last_synced_version".into(), serde_json::json!(version));
+    obj.insert("last_synced_at".into(), serde_json::json!(now_unix_secs()));
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_string_pretty(&obj)?)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+fn verify_allowed_path_in_data_dir(canonical_root: &Path, candidate: &Path) -> Result<PathBuf> {
+    let canonical_target = std::fs::canonicalize(candidate)
+        .with_context(|| format!("path does not exist: {}", candidate.display()))?;
+    if !canonical_target.starts_with(canonical_root) {
+        anyhow::bail!(
+            "refusing to open path outside data_dir: {}",
+            candidate.display()
+        );
+    }
+    let allowed = [
+        canonical_root.to_path_buf(),
+        canonical_root.join("config.toml"),
+        canonical_root.join("logs"),
+        canonical_root.join("logs").join("daemon-startup.log"),
+    ];
+    if !allowed.iter().any(|p| p == &canonical_target) {
+        anyhow::bail!(
+            "refusing to open non-allowlisted path inside data_dir: {}",
+            canonical_target.display()
+        );
+    }
+    Ok(canonical_target)
+}
+
 fn read_updates_config(data_dir: &Path) -> (bool, String, u64) {
     let mut enabled = true;
     let mut repo = "GBMilady/kiroku".to_string();
@@ -4681,8 +5225,7 @@ fn is_newer_semver(candidate: &str, current: &str) -> bool {
     !a_pre && b_pre
 }
 
-fn detect_kiroku_cli_version(data_dir: &Path) -> Option<String> {
-    let bin = locate_kiroku_binary(data_dir)?;
+fn detect_binary_version(bin: &Path) -> Option<String> {
     let out = std::process::Command::new(bin)
         .arg("--version")
         .output()
@@ -4692,6 +5235,11 @@ fn detect_kiroku_cli_version(data_dir: &Path) -> Option<String> {
     }
     let s = String::from_utf8_lossy(&out.stdout);
     s.split_whitespace().find_map(sanitize_semver_tag)
+}
+
+fn detect_kiroku_cli_version(data_dir: &Path) -> Option<String> {
+    let bin = locate_kiroku_binary(data_dir)?;
+    detect_binary_version(&bin)
 }
 
 fn is_trusted_github_asset_url(url: &str) -> bool {
@@ -6275,7 +6823,42 @@ fn stop_running_daemon(data_dir: &Path) -> bool {
     stopped
 }
 
+fn read_log_tail(path: &Path, max_chars: usize) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let raw = String::from_utf8_lossy(&bytes);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let char_count = trimmed.chars().count();
+    if char_count <= max_chars {
+        Some(trimmed.to_string())
+    } else {
+        let skip = char_count - max_chars;
+        let start_byte = trimmed
+            .char_indices()
+            .nth(skip)
+            .map(|(idx, _)| idx)
+            .unwrap_or(0);
+        Some(trimmed[start_byte..].trim_start().to_string())
+    }
+}
+
 fn spawn_detached_daemon(data_dir: &Path) -> (bool, Option<String>, Option<String>) {
+    let Some(bin) = locate_kiroku_binary(data_dir) else {
+        return (
+            false,
+            None,
+            Some("kiroku server binary was not found to start the daemon.".to_string()),
+        );
+    };
+    spawn_detached_daemon_with_bin(data_dir, &bin)
+}
+
+fn spawn_detached_daemon_with_bin(
+    data_dir: &Path,
+    bin: &Path,
+) -> (bool, Option<String>, Option<String>) {
     use std::time::Duration;
 
     // Guard against a just-exiting daemon still releasing `.daemon.lock` after closing its socket.
@@ -6286,15 +6869,36 @@ fn spawn_detached_daemon(data_dir: &Path) -> (bool, Option<String>, Option<Strin
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    let Some(bin) = locate_kiroku_binary(data_dir) else {
-        return (
-            false,
-            None,
-            Some("kiroku server binary was not found to start the daemon.".to_string()),
-        );
+    let logs_dir = data_dir.join("logs");
+    let _ = std::fs::create_dir_all(&logs_dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&logs_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let startup_log_path = logs_dir.join("daemon-startup.log");
+    let stderr_stdio = {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&startup_log_path) {
+            Ok(f) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+                }
+                std::process::Stdio::from(f)
+            }
+            Err(_) => std::process::Stdio::null(),
+        }
     };
 
-    let mut cmd = std::process::Command::new(&bin);
+    let mut cmd = std::process::Command::new(bin);
     cmd.arg("--data-dir")
         .arg(data_dir)
         .arg("daemon")
@@ -6327,7 +6931,7 @@ fn spawn_detached_daemon(data_dir: &Path) -> (bool, Option<String>, Option<Strin
         .env_remove("NEON_CHRONICLE_TZ")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stderr(stderr_stdio);
 
     #[cfg(unix)]
     {
@@ -6348,22 +6952,39 @@ fn spawn_detached_daemon(data_dir: &Path) -> (bool, Option<String>, Option<Strin
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
     }
 
-    if let Err(e) = cmd.spawn() {
-        return (false, None, Some(format!("Failed to start daemon: {e}")));
-    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return (false, None, Some(format!("Failed to start daemon: {e}"))),
+    };
 
+    let mut exited_status: Option<std::process::ExitStatus> = None;
     for _ in 0..140 {
         let (alive, pid) = probe_daemon_live(data_dir);
         if alive {
             return (true, pid, None);
         }
+        if let Ok(Some(status)) = child.try_wait() {
+            let (alive_now, pid_now) = probe_daemon_live(data_dir);
+            if alive_now {
+                return (true, pid_now, None);
+            }
+            exited_status = Some(status);
+            break;
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
-    (
-        false,
-        None,
-        Some("Daemon start requested; still warming up.".to_string()),
-    )
+
+    let stderr_tail = read_log_tail(&startup_log_path, 400);
+    let warn = match (exited_status, stderr_tail) {
+        (Some(st), Some(tail)) => format!("Daemon exited early ({st}): {tail}"),
+        (Some(st), None) => format!(
+            "Daemon exited early ({st}). Check {}",
+            startup_log_path.display()
+        ),
+        (None, Some(tail)) => format!("Daemon failed to come online: {tail}"),
+        (None, None) => "Daemon start requested; still warming up.".to_string(),
+    };
+    (false, None, Some(warn))
 }
 
 fn reload_daemon_after_config_save(data_dir: &Path) -> (bool, Option<String>, Option<String>) {
@@ -6452,7 +7073,189 @@ const BUILTIN_ONNX_MODELS: &[BuiltinOnnxModel] = &[
     },
 ];
 
+fn read_env_bin_override() -> Option<String> {
+    std::env::var("KIROKU_BIN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn locate_bundled_sidecar() -> Option<PathBuf> {
+    let bin_name = if cfg!(windows) {
+        "kiroku.exe"
+    } else {
+        "kiroku"
+    };
+    let exe = std::env::current_exe().ok()?;
+    let candidate = exe.parent()?.join(bin_name);
+    candidate.is_file().then_some(candidate)
+}
+
+fn user_standalone_cli_candidates() -> Vec<PathBuf> {
+    #[cfg(unix)]
+    {
+        if let Some(home) = user_home_dir() {
+            vec![
+                home.join("Kiroku").join("bin").join("kiroku"),
+                home.join(".local").join("bin").join("kiroku"),
+            ]
+        } else {
+            Vec::new()
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            vec![
+                PathBuf::from(local)
+                    .join("kiroku")
+                    .join("bin")
+                    .join("kiroku.exe"),
+            ]
+        } else {
+            Vec::new()
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Vec::new()
+    }
+}
+
+fn is_dir_writable(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        if let Ok(c) = CString::new(dir.as_os_str().as_bytes()) {
+            // SAFETY: `c` is a valid NUL-terminated path string.
+            return unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 };
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        dir.is_dir()
+            && std::fs::metadata(dir)
+                .map(|m| !m.permissions().readonly())
+                .unwrap_or(false)
+    }
+}
+
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn is_cli_out_of_sync(sidecar: &Path, sidecar_ver: Option<&str>, candidate: &Path) -> bool {
+    if !candidate.is_file() || paths_refer_to_same_file(sidecar, candidate) {
+        return false;
+    }
+    let cand_ver = detect_binary_version(candidate);
+    if let Some(sv) = sidecar_ver
+        && cand_ver.as_deref() != Some(sv)
+    {
+        return true;
+    }
+    match (std::fs::metadata(sidecar), std::fs::metadata(candidate)) {
+        (Ok(sm), Ok(cm)) => sm.len() != cm.len(),
+        _ => false,
+    }
+}
+
+fn find_out_of_sync_standalone_cli(sidecar: &Path, sidecar_ver: Option<&str>) -> Option<PathBuf> {
+    for cand in user_standalone_cli_candidates() {
+        if !cand.is_file() {
+            continue;
+        }
+        if !cand.parent().is_some_and(is_dir_writable) {
+            continue;
+        }
+        if is_cli_out_of_sync(sidecar, sidecar_ver, &cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn sync_standalone_cli_with_sidecar(sidecar: &Path) -> (Vec<String>, bool) {
+    let mut notes = Vec::new();
+    let mut had_warn = false;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let is_exec = std::fs::metadata(sidecar)
+            .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+            .unwrap_or(false);
+        if !is_exec {
+            return (notes, had_warn);
+        }
+
+        let sidecar_ver = detect_binary_version(sidecar);
+        let candidates = user_standalone_cli_candidates();
+        let existing: Vec<PathBuf> = candidates
+            .into_iter()
+            .filter(|c| c.is_file() || std::fs::symlink_metadata(c).is_ok())
+            .collect();
+
+        if !existing.is_empty() {
+            for cand in existing {
+                if !is_cli_out_of_sync(sidecar, sidecar_ver.as_deref(), &cand) {
+                    continue;
+                }
+                let Some(parent) = cand.parent() else {
+                    continue;
+                };
+                if !is_dir_writable(parent) {
+                    continue;
+                }
+                let Some(name) = cand.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                // AMFI-safe atomic stage-and-rename on macOS/Linux
+                let staged = parent.join(format!("{name}.new"));
+                let _ = std::fs::remove_file(&staged);
+                match std::fs::copy(sidecar, &staged)
+                    .and_then(|_| {
+                        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
+                    })
+                    .and_then(|_| std::fs::rename(&staged, &cand))
+                {
+                    Ok(()) => notes.push(format!("Synced CLI at {}", cand.display())),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&staged);
+                        had_warn = true;
+                        notes.push(format!("CLI sync skipped at {}: {e}", cand.display()));
+                    }
+                }
+            }
+        } else if let Some(home) = user_home_dir() {
+            let local_bin = home.join(".local").join("bin");
+            if std::fs::create_dir_all(&local_bin).is_ok() && is_dir_writable(&local_bin) {
+                let link_path = local_bin.join("kiroku");
+                if std::os::unix::fs::symlink(sidecar, &link_path).is_ok() {
+                    notes.push(format!("Linked CLI at {}", link_path.display()));
+                }
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = sidecar;
+    }
+
+    (notes, had_warn)
+}
+
 fn locate_kiroku_binary(data_dir: &Path) -> Option<PathBuf> {
+    locate_kiroku_binary_opts(data_dir, true)
+}
+
+fn locate_kiroku_binary_opts(data_dir: &Path, include_env_override: bool) -> Option<PathBuf> {
     let bin_name = if cfg!(windows) {
         "kiroku.exe"
     } else {
@@ -6460,7 +7263,7 @@ fn locate_kiroku_binary(data_dir: &Path) -> Option<PathBuf> {
     };
     let mut candidates: Vec<PathBuf> = Vec::new();
     // 1. Explicit developer / power-user override
-    if let Some(env_bin) = std::env::var_os("KIROKU_BIN") {
+    if include_env_override && let Some(env_bin) = read_env_bin_override() {
         candidates.push(PathBuf::from(env_bin));
     }
     // 2. Bundled Tauri sidecar shipped alongside Kiroku Chronicle (Desktop + Daemon in lockstep!)
@@ -6712,10 +7515,7 @@ fn inspect_harness_live_config(
     }
 
     let stripped: String = if slug == "opencode" {
-        raw.lines()
-            .filter(|l| !l.trim_start().starts_with("//"))
-            .collect::<Vec<_>>()
-            .join("\n")
+        strip_jsonc_comments_and_trailing_commas(&raw)
     } else {
         raw
     };
@@ -6788,12 +7588,8 @@ fn is_kiroku_mcp_wired(slug: &str, cfg_path: &Path) -> bool {
             false
         }
         "opencode" => {
-            // opencode.jsonc may have comments; strip // line comments before JSON check, with safe key match fallback
-            let stripped: String = raw
-                .lines()
-                .filter(|l| !l.trim_start().starts_with("//"))
-                .collect::<Vec<_>>()
-                .join("\n");
+            // opencode.jsonc may have comments or trailing commas; strip safely before JSON check
+            let stripped = strip_jsonc_comments_and_trailing_commas(&raw);
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(&stripped) {
                 for key in ["mcp", "mcpServers"] {
                     if let Some(obj) = val.get(key).and_then(|m| m.as_object()) {
@@ -7335,6 +8131,498 @@ fn probe_daemon_live_detail(data_dir: &Path) -> (bool, Option<String>, u64) {
         }
         (false, None, 0)
     }
+}
+
+fn canonical_harness_slug(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "agy" | "antigravity" => "agy".to_string(),
+        "claude" | "claude-code" | "claude_code" => "claude".to_string(),
+        "codex" => "codex".to_string(),
+        "opencode" | "open-code" => "opencode".to_string(),
+        "grok" => "grok".to_string(),
+        "hermes" | "hermes-agent" => "hermes".to_string(),
+        "cursor" => "cursor".to_string(),
+        "omp" | "pi" => "omp".to_string(),
+        "t3" | "t3code" => "t3".to_string(),
+        "herdr" => "herdr".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn is_agy_exclusive_lineage(lineage: &str) -> bool {
+    matches!(
+        lineage,
+        "neon" | "helium" | "titanium" | "carbon" | "argon" | "hydrogen"
+    )
+}
+
+fn is_multi_provider_harness(canon: &str) -> bool {
+    matches!(canon, "opencode" | "cursor" | "omp" | "hermes")
+}
+
+fn is_orchestrator_harness(canon: &str) -> bool {
+    matches!(canon, "t3" | "herdr")
+}
+
+fn strip_jsonc_comments_and_trailing_commas(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut no_comments = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if in_str {
+            no_comments.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_str = true;
+            no_comments.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    no_comments.push('\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        // Preserve multi-byte UTF-8 safely
+        let rest = &raw[i..];
+        if let Some(c) = rest.chars().next() {
+            no_comments.push(c);
+            i += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    // Strip trailing commas before `}` or `]` outside strings
+    let nb = no_comments.as_bytes();
+    let mut out = String::with_capacity(no_comments.len());
+    let mut j = 0usize;
+    in_str = false;
+    escaped = false;
+    while j < nb.len() {
+        let ch = nb[j] as char;
+        if in_str {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            j += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_str = true;
+            out.push(ch);
+            j += 1;
+            continue;
+        }
+        if ch == ',' {
+            let mut k = j + 1;
+            while k < nb.len() && nb[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < nb.len() && matches!(nb[k], b'}' | b']') {
+                j += 1;
+                continue;
+            }
+        }
+        let rest = &no_comments[j..];
+        if let Some(c) = rest.chars().next() {
+            out.push(c);
+            j += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn has_model_hint_token(model: &str, token: &str) -> bool {
+    model
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| part == token)
+}
+
+fn infer_lineage_from_model_hint(raw: &str) -> Option<&'static str> {
+    let m = raw.trim().to_ascii_lowercase();
+    if m.is_empty() {
+        return None;
+    }
+    // Antigravity internal codenames (clamped strictly to Antigravity later)
+    if has_model_hint_token(&m, "neon") {
+        Some("neon")
+    } else if has_model_hint_token(&m, "helium") {
+        Some("helium")
+    } else if has_model_hint_token(&m, "titanium") {
+        Some("titanium")
+    } else if has_model_hint_token(&m, "carbon") {
+        Some("carbon")
+    } else if has_model_hint_token(&m, "argon") {
+        Some("argon")
+    } else if has_model_hint_token(&m, "hydrogen") {
+        Some("hydrogen")
+    } else if m.contains("gemini") {
+        Some("gemini")
+    // OpenCode / SubQ / Qwen / open-weights families
+    } else if m.contains("savant") {
+        Some("savant")
+    } else if m.contains("qwen") {
+        Some("qwen")
+    } else if m.contains("deepseek") {
+        Some("deepseek")
+    } else if m.contains("llama") {
+        Some("llama")
+    } else if has_model_hint_token(&m, "kimi") {
+        Some("kimi")
+    } else if has_model_hint_token(&m, "glm") {
+        Some("glm")
+    } else if m.contains("mistral") {
+        Some("mistral")
+    } else if m.contains("minimax") {
+        Some("minimax")
+    // Claude family
+    } else if has_model_hint_token(&m, "mythos") || has_model_hint_token(&m, "fable") {
+        Some("mythos")
+    } else if has_model_hint_token(&m, "opus") {
+        Some("opus")
+    } else if has_model_hint_token(&m, "sonnet") {
+        Some("sonnet")
+    } else if has_model_hint_token(&m, "haiku") {
+        Some("haiku")
+    } else if m.contains("claude") || m.contains("anthropic") {
+        Some("claude")
+    // OpenAI / Codex family
+    } else if has_model_hint_token(&m, "astra") {
+        Some("astra")
+    } else if has_model_hint_token(&m, "sol") {
+        Some("sol")
+    } else if has_model_hint_token(&m, "terra") {
+        Some("terra")
+    } else if has_model_hint_token(&m, "luna") {
+        Some("luna")
+    } else if m.contains("codex") {
+        Some("codex")
+    } else if m.contains("gpt") || m.contains("openai") {
+        Some("openai")
+    // Grok
+    } else if m.contains("grok") {
+        Some("grok")
+    } else {
+        None
+    }
+}
+
+fn probe_opencode_config_lineages(cfg_path: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |cand: &str| {
+        if !out.iter().any(|existing: &String| existing == cand) {
+            out.push(cand.to_string());
+        }
+    };
+    let Ok(raw) = std::fs::read_to_string(cfg_path) else {
+        return out;
+    };
+    let clean = strip_jsonc_comments_and_trailing_commas(&raw);
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&clean) else {
+        return out;
+    };
+    for key in ["model", "small_model"] {
+        if let Some(m) = val.get(key).and_then(|v| v.as_str())
+            && let Some(lin) = infer_lineage_from_model_hint(m)
+        {
+            push_unique(lin);
+        }
+    }
+    for prov_container in ["providers", "provider"] {
+        if let Some(obj) = val.get(prov_container).and_then(|v| v.as_object()) {
+            let mut prov_keys: Vec<&String> = obj.keys().collect();
+            prov_keys.sort();
+            for pk in prov_keys {
+                let mut matched_in_provider = false;
+                if let Some(models) = obj
+                    .get(pk)
+                    .and_then(|p| p.get("models"))
+                    .and_then(|m| m.as_object())
+                {
+                    let mut model_keys: Vec<&String> = models.keys().collect();
+                    model_keys.sort();
+                    for mk in model_keys {
+                        let combined = format!("{pk}/{mk}");
+                        if let Some(lin) = infer_lineage_from_model_hint(mk)
+                            .or_else(|| infer_lineage_from_model_hint(&combined))
+                        {
+                            push_unique(lin);
+                            matched_in_provider = true;
+                        }
+                    }
+                }
+                if !matched_in_provider && let Some(lin) = infer_lineage_from_model_hint(pk) {
+                    push_unique(lin);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn probe_hermes_profile_lineages(home: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let profiles_dir = home.join(".hermes").join("profiles");
+    let Ok(rd) = std::fs::read_dir(&profiles_dir) else {
+        return out;
+    };
+    let mut entries: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|ent| {
+            let path = ent.path();
+            if !path.is_dir() {
+                return None;
+            }
+            let name = ent
+                .file_name()
+                .to_string_lossy()
+                .trim()
+                .to_ascii_lowercase();
+            if name.is_empty() || name.starts_with('.') {
+                return None;
+            }
+            let is_real_profile = path.join("kiroku").join("config.json").is_file()
+                || path.join("config.yaml").is_file()
+                || path.join("profile.yaml").is_file();
+            if !is_real_profile {
+                return None;
+            }
+            Some((name, path))
+        })
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (name, path) in entries {
+        if let Some((Some(ag), _)) =
+            read_hermes_kiroku_budget(&path.join("kiroku").join("config.json"))
+        {
+            if !out.iter().any(|x| x == &ag) {
+                out.push(ag);
+            }
+        } else if !out.iter().any(|x| x == &name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+fn lineage_default_owner(lineage: &str) -> Option<String> {
+    let raw = match lineage {
+        "fable" => Some("claude"),
+        "terra" | "luna" | "openai" => Some("codex"),
+        other => default_harness_for_agent(other),
+    };
+    raw.map(canonical_harness_slug)
+}
+
+fn is_lineage_compatible_with_harness(
+    target_canon: &str,
+    lineage: &str,
+    roster: &AgentRosterDb,
+    explicitly_configured_on_target: bool,
+) -> bool {
+    let norm = lineage.trim().to_ascii_lowercase();
+    if norm.is_empty() || matches!(norm.as_str(), "group" | "user" | "raw_index") {
+        return false;
+    }
+    if norm == "default" {
+        return true;
+    }
+    // Strict clamp: Antigravity-exclusive internal codenames never belong on other harnesses.
+    if is_agy_exclusive_lineage(&norm) {
+        return target_canon == "agy";
+    }
+    if is_orchestrator_harness(target_canon) {
+        return false;
+    }
+
+    let def_owner = lineage_default_owner(&norm);
+    let db_owner = roster
+        .inferred_harnesses
+        .get(&norm)
+        .map(|h| canonical_harness_slug(h));
+
+    if is_multi_provider_harness(target_canon) {
+        if explicitly_configured_on_target {
+            // Hermes-specific profile names still don't belong on non-Hermes harnesses unless observed there.
+            if target_canon != "hermes"
+                && def_owner.as_deref() == Some("hermes")
+                && db_owner.as_deref() != Some(target_canon)
+            {
+                return false;
+            }
+            return true;
+        }
+        if let Some(ref db_h) = db_owner {
+            if db_h != target_canon {
+                return false;
+            }
+            return true;
+        }
+        if let Some(ref def_h) = def_owner
+            && def_h != target_canon
+        {
+            return false;
+        }
+        return true;
+    }
+
+    // Single-vendor proprietary harnesses (`agy`, `claude`, `codex`, `grok`).
+    if let Some(ref def_h) = def_owner
+        && def_h != target_canon
+    {
+        return false;
+    }
+    if let Some(ref db_h) = db_owner
+        && db_h != target_canon
+        && def_owner.as_deref() != Some(target_canon)
+    {
+        return false;
+    }
+    true
+}
+
+fn harness_default_lineages(target_canon: &str) -> &'static [&'static str] {
+    match target_canon {
+        "claude" => &["claude", "opus", "sonnet", "haiku"],
+        "agy" => &["gemini"],
+        "codex" => &["codex"],
+        "grok" => &["grok"],
+        "hermes" => &["hermes"],
+        _ => &[],
+    }
+}
+
+fn probe_available_lineages_for_harness(
+    slug: &str,
+    cfg_path: &Path,
+    home: &Path,
+    wired_agent_id: Option<&str>,
+    agent_budgets: &HashMap<String, i64>,
+    roster: &AgentRosterDb,
+) -> Vec<String> {
+    let target_canon = canonical_harness_slug(slug);
+    let mut out: Vec<String> = Vec::new();
+    let mut push_if_valid = |cand: &str, explicit: bool| {
+        let norm = cand.trim().to_ascii_lowercase();
+        if is_lineage_compatible_with_harness(&target_canon, &norm, roster, explicit)
+            && !out.iter().any(|existing| existing == &norm)
+        {
+            out.push(norm);
+        }
+    };
+
+    // 1. Live wired_agent_id first if compatible with this harness.
+    if let Some(wired) = wired_agent_id {
+        push_if_valid(wired, true);
+    }
+
+    // 2. Per-agent wired budgets on this harness (deterministic order; defer "default" to end).
+    let mut budget_keys: Vec<&String> = agent_budgets.keys().collect();
+    budget_keys.sort();
+    for k in budget_keys {
+        if !k.eq_ignore_ascii_case("default") {
+            push_if_valid(k, true);
+        }
+    }
+
+    // 3. Disk-probed harness config (OpenCode providers/models, Hermes profiles).
+    if target_canon == "opencode" {
+        for lin in probe_opencode_config_lineages(cfg_path) {
+            push_if_valid(&lin, true);
+        }
+    } else if target_canon == "hermes" && !home.as_os_str().is_empty() {
+        for lin in probe_hermes_profile_lineages(home) {
+            push_if_valid(&lin, true);
+        }
+    }
+
+    // 4. DB-observed lineages whose inferred_harnesses matches this harness.
+    let mut db_matched: Vec<String> = roster
+        .inferred_harnesses
+        .iter()
+        .filter_map(|(ag, h)| {
+            if canonical_harness_slug(h) == target_canon {
+                Some(ag.trim().to_ascii_lowercase())
+            } else {
+                None
+            }
+        })
+        .collect();
+    db_matched.sort();
+    for ag in db_matched {
+        push_if_valid(&ag, false);
+    }
+
+    // 5. DB-known lineages (e.g. from episodes/core_memory before raw_index exists)
+    //    whose family default explicitly belongs to this harness.
+    let mut db_family: Vec<String> = roster
+        .agent_ids
+        .iter()
+        .filter_map(|ag| {
+            let norm = ag.trim().to_ascii_lowercase();
+            if lineage_default_owner(&norm).as_deref() == Some(target_canon.as_str()) {
+                Some(norm)
+            } else {
+                None
+            }
+        })
+        .collect();
+    db_family.sort();
+    for ag in db_family {
+        push_if_valid(&ag, false);
+    }
+
+    // 6. Harness-specific defaults.
+    for def in harness_default_lineages(&target_canon) {
+        push_if_valid(def, false);
+    }
+
+    drop(push_if_valid);
+
+    // 7. Include "default" when empty, multi-provider, or orchestrator.
+    if (out.is_empty()
+        || is_multi_provider_harness(&target_canon)
+        || is_orchestrator_harness(&target_canon))
+        && !out.iter().any(|existing| existing == "default")
+    {
+        out.push("default".to_string());
+    }
+
+    out
 }
 
 fn normalize_harness(raw: &str) -> String {
@@ -9248,5 +10536,486 @@ harness = "claude"
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_probe_available_lineages_per_harness_clamping() {
+        let root = temp_dir("harness_lineages");
+        let opencode_cfg = root.join("opencode.jsonc");
+        std::fs::write(
+            &opencode_cfg,
+            r#"{
+              // Active OpenCode config with inline comments & trailing commas
+              "model": "subq/subq-savant-1.4",
+              "providers": {
+                "subq": {
+                  "settings": { "baseURL": "https://api.subq.ai/v1" },
+                  "models": {
+                    "subq-savant-1.4": {},
+                    "subq-savant-latest": {},
+                  },
+                },
+                "qwen4": {
+                  "models": {
+                    "qwen4-cyber": {},
+                  },
+                },
+              },
+            }"#,
+        )
+        .unwrap();
+
+        // Populate fake Hermes profiles (real + empty soak + hidden .deleted)
+        let hermes_profiles = root.join(".hermes").join("profiles");
+        std::fs::create_dir_all(hermes_profiles.join("leona").join("kiroku")).unwrap();
+        std::fs::write(
+            hermes_profiles
+                .join("leona")
+                .join("kiroku")
+                .join("config.json"),
+            r#"{"agent_id": "leona", "brief_budget": 32768}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(hermes_profiles.join("nell")).unwrap();
+        std::fs::write(
+            hermes_profiles.join("nell").join("config.yaml"),
+            "model: x\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(hermes_profiles.join(".deleted")).unwrap();
+        std::fs::write(
+            hermes_profiles.join(".deleted").join("config.yaml"),
+            "deleted: true\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(hermes_profiles.join("hmsoak-empty-1")).unwrap();
+
+        let roster = AgentRosterDb {
+            agent_ids: vec![
+                "neon".into(),
+                "helium".into(),
+                "carbon".into(),
+                "opus".into(),
+                "mythos".into(),
+                "astra".into(),
+                "grok".into(),
+                "savant".into(),
+                "leona".into(),
+                "group".into(),
+                "user".into(),
+                "raw_index".into(),
+            ],
+            inferred_harnesses: HashMap::from([
+                ("neon".into(), "agy".into()),
+                ("helium".into(), "antigravity".into()),
+                ("carbon".into(), "agy".into()),
+                ("opus".into(), "claude".into()),
+                ("mythos".into(), "claude-code".into()),
+                ("astra".into(), "codex".into()),
+                ("grok".into(), "grok".into()),
+                ("savant".into(), "open-code".into()),
+                ("leona".into(), "hermes-agent".into()),
+            ]),
+            inferred_profiles: HashMap::from([("leona".into(), "leona".into())]),
+        };
+
+        // 1. OpenCode resolves to savant + qwen + default and NEVER lists neon/helium/carbon/opus/astra/leona
+        let oc = probe_available_lineages_for_harness(
+            "opencode",
+            &opencode_cfg,
+            &root,
+            Some("savant"),
+            &HashMap::new(),
+            &roster,
+        );
+        assert_eq!(oc, vec!["savant", "qwen", "default"]);
+        for forbidden in [
+            "neon", "helium", "carbon", "opus", "mythos", "astra", "leona", "group", "user",
+        ] {
+            assert!(
+                !oc.iter().any(|x| x == forbidden),
+                "opencode must NOT contain {forbidden}, got: {oc:?}"
+            );
+        }
+
+        // 2. Strict clamp: even if someone mis-wired `KIROKU_AGENT_ID=neon` into OpenCode/Claude/Codex/Grok/Cursor/OMP/Hermes,
+        //    Antigravity-exclusive `neon` is STILL excluded!
+        for slug in [
+            "opencode",
+            "open-code",
+            "claude",
+            "claude-code",
+            "codex",
+            "grok",
+            "cursor",
+            "omp",
+            "pi",
+            "hermes",
+            "hermes-agent",
+        ] {
+            let list = probe_available_lineages_for_harness(
+                slug,
+                &opencode_cfg,
+                &root,
+                Some("neon"),
+                &HashMap::from([("neon".to_string(), 8192)]),
+                &roster,
+            );
+            assert!(
+                !list
+                    .iter()
+                    .any(|x| x == "neon" || x == "helium" || x == "carbon"),
+                "harness {slug} must strictly exclude Antigravity codenames, got: {list:?}"
+            );
+        }
+
+        // 3. Antigravity (`antigravity` / `agy`) DOES include neon, helium, carbon, gemini and excludes opus/astra/savant
+        let agy = probe_available_lineages_for_harness(
+            "antigravity",
+            &root.join("missing.json"),
+            &root,
+            Some("neon"),
+            &HashMap::new(),
+            &roster,
+        );
+        assert_eq!(agy[0], "neon");
+        assert!(agy.contains(&"helium".to_string()));
+        assert!(agy.contains(&"carbon".to_string()));
+        assert!(agy.contains(&"gemini".to_string()));
+        assert!(!agy.contains(&"opus".to_string()));
+        assert!(!agy.contains(&"savant".to_string()));
+
+        // 4. Claude Code puts wired `mythos` first, includes DB-observed `opus`, plus stock defaults
+        let cc = probe_available_lineages_for_harness(
+            "claude-code",
+            &root.join("missing.json"),
+            &root,
+            Some("mythos"),
+            &HashMap::new(),
+            &roster,
+        );
+        assert_eq!(cc[0], "mythos");
+        assert!(cc.contains(&"opus".to_string()));
+        assert!(cc.contains(&"sonnet".to_string()));
+        assert!(!cc.contains(&"neon".to_string()));
+        assert!(!cc.contains(&"astra".to_string()));
+
+        // 5. Multi-provider harness (Cursor) allows `opus` ONLY when explicitly wired or observed in DB for Cursor
+        let cur_default = probe_available_lineages_for_harness(
+            "cursor",
+            &root.join("missing.json"),
+            &root,
+            None,
+            &HashMap::new(),
+            &roster,
+        );
+        assert_eq!(cur_default, vec!["default"]);
+        let cur_wired = probe_available_lineages_for_harness(
+            "cursor",
+            &root.join("missing.json"),
+            &root,
+            Some("opus"),
+            &HashMap::new(),
+            &roster,
+        );
+        assert_eq!(cur_wired, vec!["opus", "default"]);
+
+        // 6. Codex strictly refuses `opus` even if mis-wired
+        let cx = probe_available_lineages_for_harness(
+            "codex",
+            &root.join("missing.toml"),
+            &root,
+            Some("opus"),
+            &HashMap::new(),
+            &roster,
+        );
+        assert!(cx.contains(&"astra".to_string()));
+        assert!(cx.contains(&"codex".to_string()));
+        assert!(!cx.contains(&"opus".to_string()));
+        assert!(!cx.contains(&"neon".to_string()));
+
+        // 7. Hermes finds real profiles (`leona`, `nell`), skips `.deleted` & empty `hmsoak-empty-1`, excludes `neon`
+        let hermes = probe_available_lineages_for_harness(
+            "hermes",
+            &root.join(".hermes").join("config.yaml"),
+            &root,
+            None,
+            &HashMap::new(),
+            &roster,
+        );
+        assert!(hermes.contains(&"leona".to_string()));
+        assert!(hermes.contains(&"nell".to_string()));
+        assert!(hermes.contains(&"hermes".to_string()));
+        assert!(hermes.contains(&"default".to_string()));
+        assert!(!hermes.contains(&".deleted".to_string()));
+        assert!(!hermes.contains(&"hmsoak-empty-1".to_string()));
+        assert!(!hermes.contains(&"neon".to_string()));
+
+        // 8. If real local ~/.config/opencode/opencode.jsonc exists, verify live resolution never includes `neon`
+        if let Some(real_home) = user_home_dir() {
+            let real_oc = real_home
+                .join(".config")
+                .join("opencode")
+                .join("opencode.jsonc");
+            if real_oc.is_file() {
+                let (_, wired_ag, budgets) =
+                    inspect_harness_live_config("opencode", &real_oc, &real_home);
+                let live_oc = probe_available_lineages_for_harness(
+                    "opencode",
+                    &real_oc,
+                    &real_home,
+                    wired_ag.as_deref(),
+                    &budgets,
+                    &roster,
+                );
+                eprintln!("real local opencode wired={wired_ag:?} available_lineages={live_oc:?}");
+                assert!(
+                    !live_oc
+                        .iter()
+                        .any(|x| x == "neon" || x == "helium" || x == "carbon"),
+                    "real local opencode must never include Antigravity codenames: {live_oc:?}"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_daemon_rpc_core_history_and_node_detail() {
+        use std::io::{BufRead, BufReader, Write as _};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "krpc2-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("chronicle.db");
+        let sock_path = dir.join("kiroku.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let server = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        let mut writer = stream.try_clone().unwrap();
+                        let mut reader = BufReader::new(stream);
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        let env: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let req = env.get("request").unwrap();
+                        let id = req.get("id").cloned().unwrap_or(serde_json::json!(1));
+                        let method = req["method"].as_str().unwrap_or("");
+                        let params = req.get("params").cloned().unwrap_or(serde_json::json!({}));
+                        let rpc_resp = match method {
+                            "chronicle/list_core_sections" => serde_json::json!({
+                                "jsonrpc": "2.0", "id": id,
+                                "result": [{
+                                    "scope": "group", "section": "identity",
+                                    "content": "Shared chronicle core.", "version": 2,
+                                    "updated_at": "2026-12-25T01:00:00Z",
+                                    "updated_by": "opus", "history_count": 2
+                                }]
+                            }),
+                            "chronicle/core_history" => {
+                                assert_eq!(params["scope"], "group");
+                                assert_eq!(params["section"], "identity");
+                                serde_json::json!({
+                                    "jsonrpc": "2.0", "id": id,
+                                    "result": [
+                                        {
+                                            "scope": "group", "section": "identity", "version": 2,
+                                            "content": "Shared chronicle core.", "author_agent": "opus",
+                                            "reason": "polish", "updated_at": "2026-12-25T01:00:00Z",
+                                            "source_episode_id": "ep-1"
+                                        },
+                                        {
+                                            "scope": "group", "section": "identity", "version": 1,
+                                            "content": "Initial core.", "author_agent": "alpha",
+                                            "reason": "seed", "updated_at": "2026-12-24T01:00:00Z",
+                                            "source_episode_id": null
+                                        }
+                                    ]
+                                })
+                            }
+                            "chronicle/get_node" => {
+                                assert_eq!(params["id"], "ep-1");
+                                serde_json::json!({
+                                    "jsonrpc": "2.0", "id": id,
+                                    "result": {
+                                        "id": "ep-1", "kind": "episode", "title": "Zero-SQLite RPC",
+                                        "author_agent": "alpha", "date": "2026-12-25",
+                                        "occurred_at": "2026-12-25T01:00:00Z", "category": "engineering",
+                                        "significance": "high", "mood": "focused", "pinned": true,
+                                        "narrative": "Full untruncated narrative returned over chronicle/get_node.",
+                                        "tags": ["ipc"], "projects": ["kiroku"], "people": ["user"],
+                                        "epistemic_status": "confirmed", "investigation_status": null,
+                                        "evidence_basis": "observed_directly", "evidence_ref": "rust/src/chronicle_rpc.rs",
+                                        "rival_refutation": null, "reconsider_if": null,
+                                        "edges": [{
+                                            "rel_type": "caused_by", "peer_id": "ep-0",
+                                            "peer_title": "Origin", "peer_kind": "episode", "direction": "outgoing"
+                                        }]
+                                    }
+                                })
+                            }
+                            "chronicle/top_hubs" => {
+                                assert_eq!(params["limit"], 200);
+                                serde_json::json!({
+                                    "jsonrpc": "2.0", "id": id,
+                                    "result": [{ "id": "ep-1", "title": "Zero-SQLite RPC", "author_agent": "alpha", "date": "2026-12-25", "degree": 4 }]
+                                })
+                            }
+                            other => serde_json::json!({
+                                "jsonrpc": "2.0", "id": id,
+                                "error": { "code": -32601, "message": format!("unexpected: {other}") }
+                            }),
+                        };
+                        let _ = writeln!(writer, "{}", serde_json::json!({ "response": rpc_resp }));
+                        let _ = writer.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let store = DesktopStore::new(db_path);
+        let secs = store.list_core_sections().unwrap();
+        assert_eq!(secs[0].updated_by.as_deref(), Some("opus"));
+        assert_eq!(secs[0].history_count, 2);
+
+        let hist = store.core_section_history("group", "identity").unwrap();
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[0].author_agent.as_deref(), Some("opus"));
+
+        let node = store
+            .get_graph_node(Some("episode"), "ep-1")
+            .unwrap()
+            .unwrap();
+        assert!(node.narrative.contains("Full untruncated narrative"));
+        assert_eq!(node.edges.len(), 1);
+
+        let hubs = store.top_hubs(250).unwrap();
+        assert_eq!(hubs.len(), 1);
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_boot_preflight_config_error_and_allowed_path_guard() {
+        let dir = std::env::temp_dir().join(format!(
+            "kpreflight-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("chronicle.db");
+        let cfg_path = dir.join("config.toml");
+        let store = DesktopStore::new(db_path);
+
+        // 1. Malformed config.toml surfaces config_error immediately in boot_preflight()
+        std::fs::write(&cfg_path, "[embedder\nmodel = \"unclosed").unwrap();
+        let pf_bad = store.boot_preflight();
+        assert!(pf_bad.config_exists);
+        assert!(
+            pf_bad
+                .config_error
+                .as_deref()
+                .is_some_and(|e| e.contains("config.toml parse error")),
+            "expected config_error for malformed TOML, got {:?}",
+            pf_bad.config_error
+        );
+        assert_eq!(pf_bad.config_path, cfg_path.display().to_string());
+        assert_eq!(pf_bad.data_dir_path, dir.display().to_string());
+
+        // Valid config.toml clears config_error
+        std::fs::write(&cfg_path, "[embedder]\nbackend = \"onnx\"\n").unwrap();
+        let pf_ok = store.boot_preflight();
+        assert!(pf_ok.config_exists);
+        assert!(pf_ok.config_error.is_none());
+
+        // 2. Allowlisted local path resolution accepts valid keys inside data_dir
+        let resolved_dir = store.resolve_allowed_local_path("data_dir").unwrap();
+        assert_eq!(resolved_dir, std::fs::canonicalize(&dir).unwrap());
+        let resolved_cfg = store.resolve_allowed_local_path("config").unwrap();
+        assert_eq!(resolved_cfg, std::fs::canonicalize(&cfg_path).unwrap());
+        let resolved_logs = store.resolve_allowed_local_path("logs").unwrap();
+        assert!(resolved_logs.is_dir());
+        let startup_log = dir.join("logs").join("daemon-startup.log");
+        std::fs::write(&startup_log, "sample stderr line\n").unwrap();
+        let resolved_log = store.resolve_allowed_local_path("startup_log").unwrap();
+        assert_eq!(resolved_log, std::fs::canonicalize(&startup_log).unwrap());
+
+        // Rejects path traversal and invalid target keys
+        assert!(store.resolve_allowed_local_path("../etc/passwd").is_err());
+        assert!(store.resolve_allowed_local_path("..").is_err());
+        assert!(store.resolve_allowed_local_path("chronicle.db").is_err());
+        assert!(store.open_allowed_local_path("../escape").is_err());
+        assert!(
+            verify_allowed_path_in_data_dir(
+                &std::fs::canonicalize(&dir).unwrap(),
+                &dir.join("../")
+            )
+            .is_err()
+        );
+
+        // On Unix, rejects symlink escaping data_dir even for an allowlisted filename
+        #[cfg(unix)]
+        {
+            let outside_file = std::env::temp_dir()
+                .join(format!("kpreflight-outside-{}.toml", std::process::id()));
+            std::fs::write(&outside_file, "secret = true\n").unwrap();
+            std::fs::remove_file(&cfg_path).unwrap();
+            std::os::unix::fs::symlink(&outside_file, &cfg_path).unwrap();
+            assert!(
+                store.resolve_allowed_local_path("config").is_err(),
+                "symlink escaping data_dir must be rejected"
+            );
+            let _ = std::fs::remove_file(&cfg_path);
+            let _ = std::fs::remove_file(&outside_file);
+        }
+
+        // 3. last_synced_version roundtrip in .desktop_state.json preserves existing keys
+        write_desktop_state(&dir, "1.5.0", true).unwrap();
+        assert_eq!(read_last_synced_version(&dir), None);
+        write_last_synced_version(&dir, "1.5.0").unwrap();
+        assert_eq!(read_last_synced_version(&dir).as_deref(), Some("1.5.0"));
+        let state_raw = std::fs::read_to_string(dir.join(".desktop_state.json")).unwrap();
+        let state_json: serde_json::Value = serde_json::from_str(&state_raw).unwrap();
+        assert_eq!(state_json["last_seen_version"], "1.5.0");
+        assert_eq!(state_json["last_reconciled_version"], "1.5.0");
+        assert_eq!(state_json["last_synced_version"], "1.5.0");
+
+        // 4. read_log_tail respects char bound safely on multi-byte UTF-8
+        let long_msg = "記".repeat(500);
+        std::fs::write(&startup_log, &long_msg).unwrap();
+        let tail = read_log_tail(&startup_log, 400).unwrap();
+        assert_eq!(tail.chars().count(), 400);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

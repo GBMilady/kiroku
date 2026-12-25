@@ -125,8 +125,8 @@
         <div class="spark-bars" id="spark-bars" role="img" aria-label="Episodes recorded per day, last 30 days"></div>
       </div>
 
-      <!-- Seal Telemetry Card (Fixed-Geometry O(1) Integrity Health Instrument) -->
-      <div class="hero-card hud-frame" id="btn-hero-chain" role="button" tabindex="0" title="Open 05 OPS &amp; MCP — Cryptographic Seal Chain">
+      <!-- Seal Telemetry Card (hidden for v1.5.0; deferred redesign tracked in GBMilady/kiroku#46) -->
+      <div class="hero-card hud-frame hidden" id="btn-hero-chain" role="button" tabindex="0" title="Open 05 OPS &amp; MCP — Cryptographic Seal Chain">
         <div class="hud-corner tl"></div><div class="hud-corner tr"></div>
         <div class="hud-corner bl"></div><div class="hud-corner br"></div>
         <div class="hero-card-row">
@@ -248,7 +248,15 @@
         <div class="graph-layout">
           <aside class="graph-sidebar">
             <div class="pane-head">
-              <span class="pane-title">TOP CAUSAL HUBS</span>
+              <span class="pane-title" id="graph-rail-title">CAUSAL HUBS</span>
+              <div class="reader-actions">
+                <button class="mini-btn hidden" id="btn-graph-back" type="button" title="Previous focused node">← BACK</button>
+              </div>
+            </div>
+            <div class="graph-search-wrap">
+              <span class="search-icon" aria-hidden="true">⌕</span>
+              <input id="graph-search-input" type="text" placeholder="Search hubs &amp; nodes…" aria-label="Search causal graph nodes" autocomplete="off" spellcheck="false" />
+              <button class="graph-search-clear hidden" id="btn-graph-search-clear" type="button" aria-label="Clear graph search">×</button>
             </div>
             <div class="hub-list" id="hub-list"></div>
           </aside>
@@ -295,7 +303,6 @@
           <div class="pane pane-left">
             <div class="pane-head">
               <span class="pane-title">TIER 1 CORE MEMORY</span>
-              <span class="mono-dim">VOICE-ISOLATED</span>
             </div>
             <div class="scope-filter hidden" id="scope-filter">
               <span class="search-icon">⌕</span>
@@ -436,14 +443,22 @@
                 </div>
               </div>
               <div class="wizard-bar" id="wiz-controls">
-                <div class="wizard-ctrl">
-                  <span class="meta-k">DEFAULT LINEAGE <span class="wiz-env-key">KIROKU_AGENT_ID</span></span>
+                <div class="wizard-ctrl wizard-ctrl-lineage">
+                  <div class="wiz-ctrl-hd">
+                    <span class="meta-k">DEFAULT LINEAGE</span>
+                    <span class="wiz-env-key">KIROKU_AGENT_ID</span>
+                  </div>
                   <div id="wiz-agent" class="cselect-mount"></div>
                 </div>
-                <div class="wizard-ctrl wizard-ctrl-fit">
-                  <span class="meta-k">BRIEF BUDGET <span class="wiz-env-key">KIROKU_BRIEF_BUDGET</span></span>
-                  <div id="wiz-budget"></div>
-                  <div class="wiz-budget-meta" id="wiz-budget-meta"></div>
+                <div class="wizard-ctrl wizard-ctrl-budget">
+                  <div class="wiz-ctrl-hd">
+                    <span class="meta-k">BRIEF BUDGET</span>
+                    <span class="wiz-budget-meta" id="wiz-budget-meta"></span>
+                  </div>
+                  <div class="wiz-budget-row">
+                    <div class="wiz-budget-presets" id="wiz-budget-presets" role="group" aria-label="Brief budget presets"></div>
+                    <div id="wiz-budget"></div>
+                  </div>
                 </div>
               </div>
               <pre class="code-preview" id="wiz-code-preview"></pre>
