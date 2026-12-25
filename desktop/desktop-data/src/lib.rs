@@ -11553,7 +11553,10 @@ old-alias = "neon"
         std::fs::create_dir_all(git_dir.join(".git")).unwrap();
         std::fs::write(
             data_dir.join("config.toml"),
-            format!("[backup]\ndest = [\"{}\"]\n", backup_dir.display()),
+            format!(
+                "[backup]\ndest = [{}]\n",
+                toml_edit::Value::from(backup_dir.display().to_string().as_str())
+            ),
         )
         .unwrap();
 
