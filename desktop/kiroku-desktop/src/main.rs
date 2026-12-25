@@ -9,9 +9,9 @@ use kiroku_desktop_data::{
     GraphNodeDetail, HmacProvisionRequest, HmacProvisionResult, HttpTokenCopyResult, HubNode,
     IndexProgressSnapshot, InitRequest, InitResult, ItemEvidenceDetails, OpsSnapshot,
     OverviewStats, PickedAvatarImage, PostUpdateReconcileResult, PostUpdateState, RawTurnRow,
-    RedactedConfigSnapshot, RigorSnapshot, SetupStatusSnapshot, SplashSyncResult,
-    SpotlightResponse, TailscaleStatus, open_verified_github_url, read_avatar_source_image,
-    run_live_event_loop,
+    RedactedConfigSnapshot, RigorSnapshot, SetupStatusSnapshot, SleepStateSnapshot,
+    SplashSyncResult, SpotlightResponse, TailscaleStatus, open_verified_github_url,
+    read_avatar_source_image, run_live_event_loop,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -999,6 +999,7 @@ fn get_index_progress(state: State<'_, AppState>) -> Result<IndexProgressSnapsho
     state.store.get_index_progress().map_err(|e| e.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command(async)]
 fn list_episodes(
     state: State<'_, AppState>,
@@ -1006,20 +1007,27 @@ fn list_episodes(
     author: Option<String>,
     category: Option<String>,
     epistemic_status: Option<String>,
+    dream_only: Option<bool>,
     limit: Option<usize>,
     offset: Option<usize>,
 ) -> Result<Vec<EpisodeRow>, String> {
     state
         .store
-        .list_episodes(
+        .list_episodes_filtered(
             query.as_deref(),
             author.as_deref(),
             category.as_deref(),
             epistemic_status.as_deref(),
+            dream_only.unwrap_or(false),
             limit.unwrap_or(120),
             offset.unwrap_or(0),
         )
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn get_sleep_state(state: State<'_, AppState>) -> Result<SleepStateSnapshot, String> {
+    state.store.read_sleep_state().map_err(|e| e.to_string())
 }
 
 #[tauri::command(async)]
@@ -1841,6 +1849,7 @@ fn main() {
             get_chapter_detail,
             get_config_redacted,
             get_rigor_snapshot,
+            get_sleep_state,
             get_item_evidence,
             get_agent_identities,
             pick_avatar_image_file,

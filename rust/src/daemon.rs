@@ -1458,7 +1458,7 @@ mod platform {
         super::configure_spawned_daemon_embedder_env(&mut cmd, config);
         crate::setup::sanitize_child_tmpdir(
             &mut cmd,
-            Some(&config.data_dir.join(".sleep_sandbox")),
+            Some(&config.sleep.resolve_sandbox_root(&config.data_dir)),
         );
 
         // Detach into new session so daemon survives when a single harness tab closes
@@ -2090,7 +2090,7 @@ mod platform {
         super::configure_spawned_daemon_embedder_env(&mut cmd, config);
         crate::setup::sanitize_child_tmpdir(
             &mut cmd,
-            Some(&config.data_dir.join(".sleep_sandbox")),
+            Some(&config.sleep.resolve_sandbox_root(&config.data_dir)),
         );
         if config.http.enabled {
             cmd.env("KIROKU_HTTP_ENABLED", "1")

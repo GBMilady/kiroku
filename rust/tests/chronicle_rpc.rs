@@ -1146,3 +1146,144 @@ fn test_get_node_untruncated_and_auto_detect_and_top_hubs_limit() {
     let hubs = dispatch(&store, "chronicle/top_hubs", &json!({ "limit": 200 })).unwrap();
     assert!(!hubs.as_array().unwrap().is_empty());
 }
+
+#[test]
+fn test_chronicle_list_episodes_dream_only_filter() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_cfg(&tmp);
+    let store = ChronicleStore::open(cfg).unwrap();
+
+    let ep_normal = store
+        .record_episode(
+            "Routine Build Fix",
+            "Fixed a compiler warning in the parser.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                category: "engineering",
+                tags: vec!["rust".into(), "build".into()],
+                embed: false,
+                ..RecordEpisodeOpts::default()
+            },
+        )
+        .unwrap();
+
+    let ep_tag_dream = store
+        .record_episode(
+            "Overnight Architecture Note",
+            "Verified invariant while dreaming.",
+            RecordEpisodeOpts {
+                author_agent: Some("opus"),
+                category: "research",
+                tags: vec!["Dream-Time".into(), "architecture".into()],
+                embed: false,
+                ..RecordEpisodeOpts::default()
+            },
+        )
+        .unwrap();
+
+    let ep_tag_consolidation = store
+        .record_episode(
+            "Session Wrap-Up",
+            "Consolidated recent work into clean notes.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                category: "engineering",
+                tags: vec!["sleep-consolidation".into()],
+                embed: false,
+                ..RecordEpisodeOpts::default()
+            },
+        )
+        .unwrap();
+
+    let ep_title_morning = store
+        .record_episode(
+            "Morning Episode: Sandbox Audit",
+            "Checked stale directories and workspace locks.",
+            RecordEpisodeOpts {
+                author_agent: Some("opus"),
+                category: "engineering",
+                tags: vec!["audit".into()],
+                embed: false,
+                ..RecordEpisodeOpts::default()
+            },
+        )
+        .unwrap();
+
+    let ep_title_sleep_pass = store
+        .record_episode(
+            "Nightly Sleep Pass Summary",
+            "Reviewed open threads cleanly.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                category: "self_model",
+                tags: vec![],
+                embed: false,
+                ..RecordEpisodeOpts::default()
+            },
+        )
+        .unwrap();
+
+    let ep_non_match_substr = store
+        .record_episode(
+            "Dayjob Status",
+            "Updated status board.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                category: "engineering",
+                tags: vec!["sleepy".into(), "not-a-dream".into()],
+                embed: false,
+                ..RecordEpisodeOpts::default()
+            },
+        )
+        .unwrap();
+
+    // Default (`dream_only` omitted or false) returns all 6 episodes
+    let all_default = dispatch(&store, "chronicle/list_episodes", &json!({})).unwrap();
+    assert_eq!(all_default.as_array().unwrap().len(), 6);
+
+    let all_false = dispatch(
+        &store,
+        "chronicle/list_episodes",
+        &json!({ "dream_only": false }),
+    )
+    .unwrap();
+    assert_eq!(all_false.as_array().unwrap().len(), 6);
+
+    // `dream_only: true` returns ONLY the 4 dream/sleep/consolidation/morning episodes
+    let dreams = dispatch(
+        &store,
+        "chronicle/list_episodes",
+        &json!({ "dream_only": true }),
+    )
+    .unwrap();
+    let dream_ids: Vec<&str> = dreams
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(dream_ids.len(), 4, "got dream_ids={dream_ids:?}");
+    assert!(dream_ids.contains(&ep_tag_dream.id.as_str()));
+    assert!(dream_ids.contains(&ep_tag_consolidation.id.as_str()));
+    assert!(dream_ids.contains(&ep_title_morning.id.as_str()));
+    assert!(dream_ids.contains(&ep_title_sleep_pass.id.as_str()));
+    assert!(!dream_ids.contains(&ep_normal.id.as_str()));
+    assert!(!dream_ids.contains(&ep_non_match_substr.id.as_str()));
+
+    // Combines cleanly with `author` filter
+    let opus_dreams = dispatch(
+        &store,
+        "chronicle/list_episodes",
+        &json!({ "dream_only": true, "author": "opus" }),
+    )
+    .unwrap();
+    let opus_ids: Vec<&str> = opus_dreams
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(opus_ids.len(), 2);
+    assert!(opus_ids.contains(&ep_tag_dream.id.as_str()));
+    assert!(opus_ids.contains(&ep_title_morning.id.as_str()));
+}

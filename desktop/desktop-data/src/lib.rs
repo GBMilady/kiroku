@@ -835,6 +835,73 @@ pub struct ConfigSaveResult {
     pub warning: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SleepPassStatus {
+    pub status: String,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub log_file: Option<String>,
+    #[serde(default)]
+    pub error_excerpt: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SleepAgentRunStatus {
+    pub agent_id: String,
+    #[serde(default)]
+    pub harness: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub execution_mode: Option<String>,
+    #[serde(default)]
+    pub tool_policy: Option<String>,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub error_excerpt: Option<String>,
+    #[serde(default)]
+    pub log_file: Option<String>,
+    #[serde(default)]
+    pub log_filename: Option<String>,
+    #[serde(default)]
+    pub started_at: Option<String>,
+    #[serde(default)]
+    pub finished_at: Option<String>,
+    #[serde(default)]
+    pub duration_secs: Option<u64>,
+    #[serde(default)]
+    pub pending_sessions: Option<u64>,
+    #[serde(default)]
+    pub unconsolidated_episodes: Option<u64>,
+    #[serde(default)]
+    pub workdir: Option<String>,
+    #[serde(default)]
+    pub shared_workspace: Option<bool>,
+    #[serde(default)]
+    pub pass1: Option<SleepPassStatus>,
+    #[serde(default)]
+    pub pass2: Option<SleepPassStatus>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SleepStateSnapshot {
+    pub exists: bool,
+    pub status: String,
+    #[serde(default)]
+    pub last_run_at: Option<String>,
+    #[serde(default)]
+    pub interval_hours: Option<u64>,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub results: Vec<SleepAgentRunStatus>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RedactedConfigSnapshot {
     pub config_path: String,
@@ -875,6 +942,12 @@ pub struct RedactedConfigSnapshot {
     pub sleep_interval_hours: i64,
     pub sleep_idle_mins: i64,
     pub sleep_timeout_secs: i64,
+    #[serde(default)]
+    pub sleep_sandbox_dir: Option<String>,
+    #[serde(default)]
+    pub sleep_shared_workspace: bool,
+    #[serde(default)]
+    pub default_sleep_sandbox_display: String,
     pub sleep_agents: Vec<SleepAgentPreview>,
     pub markdown_enabled: bool,
     pub markdown_include_private_episodes: bool,
@@ -1538,8 +1611,15 @@ impl DesktopStore {
                 logs_dir
             }
             "startup_log" => canonical_root.join("logs").join("daemon-startup.log"),
+            other if other.starts_with("sleep_log:") => {
+                let fname = &other["sleep_log:".len()..];
+                if !is_safe_sleep_log_filename(fname) {
+                    anyhow::bail!("refusing to open invalid sleep log filename '{fname}'");
+                }
+                canonical_root.join("logs").join(fname)
+            }
             _ => anyhow::bail!(
-                "refusing to open disallowed local path target '{target}' (allowed: data_dir, config, logs, startup_log)"
+                "refusing to open disallowed local path target '{target}' (allowed: data_dir, config, logs, startup_log, sleep_log:<name>)"
             ),
         };
 
@@ -1598,6 +1678,28 @@ impl DesktopStore {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<EpisodeRow>> {
+        self.list_episodes_filtered(
+            query,
+            author,
+            category,
+            epistemic_status,
+            false,
+            limit,
+            offset,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_episodes_filtered(
+        &self,
+        query: Option<&str>,
+        author: Option<&str>,
+        category: Option<&str>,
+        epistemic_status: Option<&str>,
+        dream_only: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<EpisodeRow>> {
         self.daemon_rpc_typed(
             "chronicle/list_episodes",
             serde_json::json!({
@@ -1605,10 +1707,167 @@ impl DesktopStore {
                 "category": category,
                 "epistemic_status": epistemic_status,
                 "query": query,
+                "dream_only": dream_only,
                 "limit": limit,
                 "offset": offset,
             }),
         )
+    }
+
+    /// Read `<data_dir>/.sleep_state.json` and return normalized per-agent sleep cycle telemetry.
+    pub fn read_sleep_state(&self) -> Result<SleepStateSnapshot> {
+        let data_dir = self.data_dir();
+        let state_path = data_dir.join(".sleep_state.json");
+        if !state_path.is_file() {
+            return Ok(SleepStateSnapshot {
+                exists: false,
+                status: "never_run".to_string(),
+                last_run_at: None,
+                interval_hours: None,
+                dry_run: false,
+                results: Vec::new(),
+            });
+        }
+        let raw = std::fs::read_to_string(&state_path)
+            .with_context(|| format!("failed to read {}", state_path.display()))?;
+        let val: serde_json::Value = serde_json::from_str(&raw)
+            .with_context(|| format!("invalid JSON in {}", state_path.display()))?;
+
+        let mut status = val
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        if status == "running"
+            && let Some(pid) = val.get("pid").and_then(|v| v.as_u64())
+            && !sleep_pid_is_alive(pid)
+        {
+            status = "stale_running".to_string();
+        }
+        let last_run_at = val
+            .get("last_run_at")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let interval_hours = val.get("interval_hours").and_then(|v| v.as_u64());
+        let dry_run = val
+            .get("dry_run")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let logs_dir = data_dir.join("logs");
+        let mut results = Vec::new();
+        if let Some(arr) = val.get("results").and_then(|v| v.as_array()) {
+            for item in arr {
+                let Some(agent_id) = item.get("agent_id").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let parse_pass = |k: &str| -> Option<SleepPassStatus> {
+                    let obj = item.get(k)?.as_object()?;
+                    Some(SleepPassStatus {
+                        status: obj
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown")
+                            .to_string(),
+                        exit_code: obj
+                            .get("exit_code")
+                            .and_then(|v| v.as_i64())
+                            .and_then(|n| i32::try_from(n).ok()),
+                        log_file: obj
+                            .get("log_file")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                        error_excerpt: obj
+                            .get("error_excerpt")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                    })
+                };
+                let pass1 = parse_pass("pass1");
+                let pass2 = parse_pass("pass2");
+                let log_file = item
+                    .get("log_file")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .or_else(|| pass2.as_ref().and_then(|p| p.log_file.clone()))
+                    .or_else(|| pass1.as_ref().and_then(|p| p.log_file.clone()));
+                let log_filename = log_file.as_deref().and_then(|lf| {
+                    let base = Path::new(lf).file_name()?.to_str()?;
+                    if is_safe_sleep_log_filename(base) && logs_dir.join(base).is_file() {
+                        Some(base.to_string())
+                    } else {
+                        None
+                    }
+                });
+                results.push(SleepAgentRunStatus {
+                    agent_id: agent_id.to_string(),
+                    harness: item
+                        .get("harness")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    model: item
+                        .get("model")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    status: item
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown")
+                        .to_string(),
+                    execution_mode: item
+                        .get("execution_mode")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    tool_policy: item
+                        .get("tool_policy")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    exit_code: item
+                        .get("exit_code")
+                        .and_then(|v| v.as_i64())
+                        .and_then(|n| i32::try_from(n).ok()),
+                    error: item
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    error_excerpt: item
+                        .get("error_excerpt")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    log_file,
+                    log_filename,
+                    started_at: item
+                        .get("started_at")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    finished_at: item
+                        .get("finished_at")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    duration_secs: item.get("duration_secs").and_then(|v| v.as_u64()),
+                    pending_sessions: item.get("pending_sessions").and_then(|v| v.as_u64()),
+                    unconsolidated_episodes: item
+                        .get("unconsolidated_episodes")
+                        .and_then(|v| v.as_u64()),
+                    workdir: item
+                        .get("workdir")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    shared_workspace: item.get("shared_workspace").and_then(|v| v.as_bool()),
+                    pass1,
+                    pass2,
+                });
+            }
+        }
+
+        Ok(SleepStateSnapshot {
+            exists: true,
+            status,
+            last_run_at,
+            interval_hours,
+            dry_run,
+            results,
+        })
     }
 
     pub fn list_chapters(
@@ -2298,6 +2557,13 @@ impl DesktopStore {
             sleep_interval_hours: get_i64("sleep", "interval_hours", 12),
             sleep_idle_mins: get_i64("sleep", "idle_mins", 15),
             sleep_timeout_secs: get_i64("sleep", "timeout_secs", 300),
+            sleep_sandbox_dir: get_opt_str("sleep", "sandbox_dir")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            sleep_shared_workspace: get_bool("sleep", "shared_workspace", false),
+            default_sleep_sandbox_display: format_config_path_display(
+                &data_dir.join(".sleep_sandbox"),
+            ),
             sleep_agents,
             markdown_enabled: get_bool("markdown", "enabled", true),
             markdown_include_private_episodes: get_bool(
@@ -5150,6 +5416,43 @@ fn write_last_synced_version(data_dir: &Path, version: &str) -> Result<()> {
     Ok(())
 }
 
+fn is_safe_sleep_log_filename(name: &str) -> bool {
+    name.starts_with("sleep-")
+        && name.ends_with(".log")
+        && name.len() <= 160
+        && !name.contains("..")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn sleep_pid_is_alive(pid: u64) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let Ok(p) = i32::try_from(pid) else {
+            return false;
+        };
+        let rc = unsafe { libc::kill(p, 0) };
+        if rc == 0 {
+            return true;
+        }
+        matches!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM)
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
 fn verify_allowed_path_in_data_dir(canonical_root: &Path, candidate: &Path) -> Result<PathBuf> {
     let canonical_target = std::fs::canonicalize(candidate)
         .with_context(|| format!("path does not exist: {}", candidate.display()))?;
@@ -5159,13 +5462,19 @@ fn verify_allowed_path_in_data_dir(canonical_root: &Path, candidate: &Path) -> R
             candidate.display()
         );
     }
+    let logs_dir = canonical_root.join("logs");
     let allowed = [
         canonical_root.to_path_buf(),
         canonical_root.join("config.toml"),
-        canonical_root.join("logs"),
-        canonical_root.join("logs").join("daemon-startup.log"),
+        logs_dir.clone(),
+        logs_dir.join("daemon-startup.log"),
     ];
-    if !allowed.iter().any(|p| p == &canonical_target) {
+    let is_allowed_sleep_log = canonical_target.parent() == Some(logs_dir.as_path())
+        && canonical_target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_safe_sleep_log_filename);
+    if !is_allowed_sleep_log && !allowed.iter().any(|p| p == &canonical_target) {
         anyhow::bail!(
             "refusing to open non-allowlisted path inside data_dir: {}",
             canonical_target.display()
@@ -6344,6 +6653,7 @@ fn apply_validated_config_change(
                     | "ort_sha256"
             ) | ("reranker", "url" | "model")
                 | ("backup", "vault_dir")
+                | ("sleep", "sandbox_dir")
                 | (
                     "paths",
                     "t3_userdata_dir"
@@ -6504,7 +6814,17 @@ fn apply_validated_config_change(
             }
             toml_edit::value(n)
         }
-        ("sleep", "enabled") => toml_edit::value(json_as_bool(val, &field)?),
+        ("sleep", "enabled" | "shared_workspace") => toml_edit::value(json_as_bool(val, &field)?),
+        ("sleep", "sandbox_dir") => {
+            let s = json_as_str(val, &field)?.trim();
+            if s.is_empty() {
+                if let Some(tbl) = doc.get_mut(sec).and_then(|v| v.as_table_mut()) {
+                    tbl.remove(key);
+                }
+                return Ok(());
+            }
+            toml_edit::value(s)
+        }
         ("sleep", "interval_hours") => {
             let n = json_as_i64(val, &field)?;
             if !(1..=720).contains(&n) {
@@ -11212,6 +11532,147 @@ harness = "claude"
         std::fs::write(&startup_log, &long_msg).unwrap();
         let tail = read_log_tail(&startup_log, 400).unwrap();
         assert_eq!(tail.chars().count(), 400);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sleep_state_config_sandbox_and_log_allowlist() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kiroku-sleep-ui-test-{}-{nanos}",
+            std::process::id(),
+        ));
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        let cfg_path = dir.join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "[defaults]\nagent_id = \"neon\"\n\n[sleep]\nenabled = true\ninterval_hours = 12\n",
+        )
+        .unwrap();
+        let store = DesktopStore::new(dir.join("chronicle.db"));
+
+        // 1. Default config snapshot exposes real default_sleep_sandbox_display & defaults
+        let snap = store.read_config_redacted().unwrap();
+        assert_eq!(snap.sleep_sandbox_dir, None);
+        assert!(!snap.sleep_shared_workspace);
+        assert!(
+            snap.default_sleep_sandbox_display
+                .ends_with(".sleep_sandbox")
+        );
+
+        // 2. Patch sleep.sandbox_dir and sleep.shared_workspace, then clear sandbox_dir
+        let res = store
+            .save_config_patch(&ConfigSaveRequest {
+                expected_sha256: snap.config_sha256.clone(),
+                changes: vec![
+                    ConfigChange {
+                        section: "sleep".into(),
+                        key: "sandbox_dir".into(),
+                        value: Some(serde_json::json!("~/Dreams/kiroku-sandbox")),
+                    },
+                    ConfigChange {
+                        section: "sleep".into(),
+                        key: "shared_workspace".into(),
+                        value: Some(serde_json::json!(true)),
+                    },
+                ],
+                sleep_agents: None,
+                reload_daemon: false,
+            })
+            .unwrap();
+        let snap2 = store.read_config_redacted().unwrap();
+        assert_eq!(
+            snap2.sleep_sandbox_dir.as_deref(),
+            Some("~/Dreams/kiroku-sandbox")
+        );
+        assert!(snap2.sleep_shared_workspace);
+
+        store
+            .save_config_patch(&ConfigSaveRequest {
+                expected_sha256: res.new_sha256,
+                changes: vec![ConfigChange {
+                    section: "sleep".into(),
+                    key: "sandbox_dir".into(),
+                    value: None,
+                }],
+                sleep_agents: None,
+                reload_daemon: false,
+            })
+            .unwrap();
+        let snap3 = store.read_config_redacted().unwrap();
+        assert_eq!(snap3.sleep_sandbox_dir, None);
+
+        // 3. Sleep state parsing + allowlisted sleep_log:<name> validation
+        let empty_state = store.read_sleep_state().unwrap();
+        assert!(!empty_state.exists);
+        assert_eq!(empty_state.status, "never_run");
+
+        let log_name = "sleep-neon-20261225T000000Z.log";
+        let log_path = dir.join("logs").join(log_name);
+        std::fs::write(&log_path, "pass ok\n").unwrap();
+        let state_json = serde_json::json!({
+            "status": "completed",
+            "last_run_at": "2026-12-25T00:05:00Z",
+            "interval_hours": 12,
+            "dry_run": false,
+            "results": [
+                {
+                    "agent_id": "neon",
+                    "harness": "agy",
+                    "status": "ok",
+                    "duration_secs": 42,
+                    "started_at": "2026-12-25T00:04:18Z",
+                    "finished_at": "2026-12-25T00:05:00Z",
+                    "log_file": log_path.display().to_string(),
+                    "shared_workspace": true
+                },
+                {
+                    "agent_id": "opus",
+                    "harness": "claude",
+                    "status": "auth_error",
+                    "error_excerpt": "OAuth token expired",
+                    "log_file": "/etc/passwd"
+                }
+            ]
+        });
+        std::fs::write(
+            dir.join(".sleep_state.json"),
+            serde_json::to_string_pretty(&state_json).unwrap(),
+        )
+        .unwrap();
+
+        let parsed = store.read_sleep_state().unwrap();
+        assert!(parsed.exists);
+        assert_eq!(parsed.status, "completed");
+        assert_eq!(parsed.results.len(), 2);
+        assert_eq!(parsed.results[0].duration_secs, Some(42));
+        assert_eq!(parsed.results[0].log_filename.as_deref(), Some(log_name));
+        assert_eq!(parsed.results[0].shared_workspace, Some(true));
+        // Disallowed log path outside <data_dir>/logs/sleep-*.log is stripped
+        assert_eq!(parsed.results[1].log_filename, None);
+        assert_eq!(
+            parsed.results[1].error_excerpt.as_deref(),
+            Some("OAuth token expired")
+        );
+
+        let resolved_log = store
+            .resolve_allowed_local_path(&format!("sleep_log:{log_name}"))
+            .unwrap();
+        assert_eq!(resolved_log, std::fs::canonicalize(&log_path).unwrap());
+        assert!(
+            store
+                .resolve_allowed_local_path("sleep_log:../config.toml")
+                .is_err()
+        );
+        assert!(
+            store
+                .resolve_allowed_local_path("sleep_log:daemon-startup.log")
+                .is_err()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

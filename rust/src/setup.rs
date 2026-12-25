@@ -1189,6 +1189,8 @@ enabled = false
 interval_hours = 12
 idle_mins = 15
 timeout_secs = 300
+# sandbox_dir = ""             # optional root sleep sandbox directory (supports `~`; defaults to <data_dir>/.sleep_sandbox)
+# shared_workspace = false     # experimental: agents without explicit `workdir` sequentially share <sandbox_root>/shared for Pass 2
 # Opt in per lineage so you control which models run unattended.
 # Per-agent `tool_policy`: "kiroku_only" (default) | "read_only" (epistemic verification) | "autonomous" (dream-lab).
 # On `claude`, `hermes`, `grok`, `opencode`, `pi`, and `agy`, "read_only" and "autonomous" run two-pass by default (Pass 1 strictly kiroku_only,
@@ -7292,23 +7294,20 @@ pub fn sanitize_child_tmpdir(cmd: &mut std::process::Command, fallback_dir: Opti
     }
 }
 
-/// Create a `0700` hermetic sleep-sandbox temporary directory that never fails when `$TMPDIR`
-/// points at a deleted or ephemeral harness directory.
+/// Create a `0700` hermetic sleep-sandbox temporary directory inside `parent_dir` (when provided)
+/// that never fails when `$TMPDIR` points at a deleted or ephemeral harness directory.
 /// - When `prefer_short_socket_path` is `true` (Grok's `leader.sock`, bounded by macOS's 104-byte
 ///   `AF_UNIX` `sun_path` limit), tries a short verified temp dir (`/tmp` or short non-ephemeral
-///   `std::env::temp_dir()`) first and falls back to `<data_dir>/.sleep_sandbox`.
-/// - Otherwise, whenever `data_dir` is an existing directory, creates the tempdir directly inside
-///   persistent `<data_dir>/.sleep_sandbox` (`0700`), falling back to a verified system temp dir.
-fn create_sleep_sandbox_tempdir(
-    data_dir: &str,
+///   `std::env::temp_dir()`) first and falls back to `parent_dir`.
+/// - Otherwise, when `parent_dir` is `Some`, creates the tempdir directly inside `parent_dir`
+///   (`0700` on Unix), falling back to a verified system temp dir.
+fn create_sleep_sandbox_tempdir_in(
+    parent_dir: Option<&Path>,
     prefix: &str,
     prefer_short_socket_path: bool,
 ) -> Result<tempfile::TempDir> {
-    let persistent_parent = (!data_dir.trim().is_empty() && Path::new(data_dir).is_dir())
-        .then(|| Path::new(data_dir).join(".sleep_sandbox"));
-
     let try_persistent = || -> Option<tempfile::TempDir> {
-        let parent = persistent_parent.as_ref()?;
+        let parent = parent_dir?;
         fs::create_dir_all(parent).ok()?;
         #[cfg(unix)]
         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
@@ -7350,7 +7349,7 @@ fn create_sleep_sandbox_tempdir(
     match td {
         Some(d) => Ok(d),
         None => {
-            let fallback = resolve_verified_temp_dir(persistent_parent.as_deref());
+            let fallback = resolve_verified_temp_dir(parent_dir);
             tempfile::Builder::new()
                 .prefix(prefix)
                 .tempdir_in(&fallback)
@@ -7364,6 +7363,22 @@ fn create_sleep_sandbox_tempdir(
     }
 }
 
+/// Backward-compatible wrapper that places persistent sleep-sandbox tempdirs inside
+/// `<data_dir>/.sleep_sandbox` when `data_dir` is an existing directory.
+fn create_sleep_sandbox_tempdir(
+    data_dir: &str,
+    prefix: &str,
+    prefer_short_socket_path: bool,
+) -> Result<tempfile::TempDir> {
+    let persistent_parent = (!data_dir.trim().is_empty() && Path::new(data_dir).is_dir())
+        .then(|| Path::new(data_dir).join(".sleep_sandbox"));
+    create_sleep_sandbox_tempdir_in(
+        persistent_parent.as_deref(),
+        prefix,
+        prefer_short_socket_path,
+    )
+}
+
 /// Create an ephemeral `0700` hermetic sandbox for `grok` `KirokuOnly` sleep consolidation:
 /// empty `HOME` (blocking `~/.claude/plugins`, `~/.claude/settings.json`, `~/.grok/AGENTS.md`),
 /// isolated `GROK_HOME` with `0600` Kiroku-only `config.toml` + symlinked `auth.json`,
@@ -7374,7 +7389,20 @@ pub fn prepare_grok_sleep_sandbox(
     data_dir: &str,
     agent_id: &str,
 ) -> Result<HermeticSleepSandbox> {
-    let td = create_sleep_sandbox_tempdir(data_dir, "kiroku-grok-sleep-", true)?;
+    prepare_grok_sleep_sandbox_in(real_home, kiroku_bin, data_dir, agent_id, None)
+}
+
+fn prepare_grok_sleep_sandbox_in(
+    real_home: &Path,
+    kiroku_bin: &str,
+    data_dir: &str,
+    agent_id: &str,
+    sandbox_parent: Option<&Path>,
+) -> Result<HermeticSleepSandbox> {
+    let td = match sandbox_parent {
+        Some(parent) => create_sleep_sandbox_tempdir_in(Some(parent), "kiroku-grok-sleep-", true)?,
+        None => create_sleep_sandbox_tempdir(data_dir, "kiroku-grok-sleep-", true)?,
+    };
     #[cfg(unix)]
     let _ = fs::set_permissions(td.path(), fs::Permissions::from_mode(0o700));
 
@@ -7442,7 +7470,22 @@ pub fn prepare_opencode_sleep_sandbox(
     data_dir: &str,
     agent_id: &str,
 ) -> Result<HermeticSleepSandbox> {
-    let td = create_sleep_sandbox_tempdir(data_dir, "kiroku-opencode-sleep-", false)?;
+    prepare_opencode_sleep_sandbox_in(real_home, kiroku_bin, data_dir, agent_id, None)
+}
+
+fn prepare_opencode_sleep_sandbox_in(
+    real_home: &Path,
+    kiroku_bin: &str,
+    data_dir: &str,
+    agent_id: &str,
+    sandbox_parent: Option<&Path>,
+) -> Result<HermeticSleepSandbox> {
+    let td = match sandbox_parent {
+        Some(parent) => {
+            create_sleep_sandbox_tempdir_in(Some(parent), "kiroku-opencode-sleep-", false)?
+        }
+        None => create_sleep_sandbox_tempdir(data_dir, "kiroku-opencode-sleep-", false)?,
+    };
     #[cfg(unix)]
     let _ = fs::set_permissions(td.path(), fs::Permissions::from_mode(0o700));
 
@@ -7575,7 +7618,20 @@ pub fn prepare_pi_sleep_sandbox(
     data_dir: &str,
     agent_id: &str,
 ) -> Result<HermeticSleepSandbox> {
-    let td = create_sleep_sandbox_tempdir(data_dir, "kiroku-pi-sleep-", false)?;
+    prepare_pi_sleep_sandbox_in(real_home, kiroku_bin, data_dir, agent_id, None)
+}
+
+fn prepare_pi_sleep_sandbox_in(
+    real_home: &Path,
+    kiroku_bin: &str,
+    data_dir: &str,
+    agent_id: &str,
+    sandbox_parent: Option<&Path>,
+) -> Result<HermeticSleepSandbox> {
+    let td = match sandbox_parent {
+        Some(parent) => create_sleep_sandbox_tempdir_in(Some(parent), "kiroku-pi-sleep-", false)?,
+        None => create_sleep_sandbox_tempdir(data_dir, "kiroku-pi-sleep-", false)?,
+    };
     #[cfg(unix)]
     let _ = fs::set_permissions(td.path(), fs::Permissions::from_mode(0o700));
 
@@ -7693,7 +7749,19 @@ pub fn prepare_agy_sleep_sandbox(
     data_dir: &str,
     agent_id: &str,
 ) -> Result<HermeticSleepSandbox> {
-    let td = create_sleep_sandbox_tempdir(data_dir, "kiroku-agy-sleep-", false)?;
+    prepare_agy_sleep_sandbox_in(kiroku_bin, data_dir, agent_id, None)
+}
+
+fn prepare_agy_sleep_sandbox_in(
+    kiroku_bin: &str,
+    data_dir: &str,
+    agent_id: &str,
+    sandbox_parent: Option<&Path>,
+) -> Result<HermeticSleepSandbox> {
+    let td = match sandbox_parent {
+        Some(parent) => create_sleep_sandbox_tempdir_in(Some(parent), "kiroku-agy-sleep-", false)?,
+        None => create_sleep_sandbox_tempdir(data_dir, "kiroku-agy-sleep-", false)?,
+    };
     #[cfg(unix)]
     let _ = fs::set_permissions(td.path(), fs::Permissions::from_mode(0o700));
 
@@ -7721,29 +7789,45 @@ pub fn prepare_agy_sleep_sandbox(
     })
 }
 
-fn prepare_hermetic_sleep_sandbox(
+fn prepare_hermetic_sleep_sandbox_in(
     harness: &str,
     policy: SleepToolPolicy,
     kiroku_bin: &str,
     data_dir: &str,
     agent_id: &str,
+    sandbox_parent: &Path,
 ) -> Result<Option<HermeticSleepSandbox>> {
     if policy != SleepToolPolicy::KirokuOnly {
         return Ok(None);
     }
     let real_home = home_dir();
     match harness.trim().to_lowercase().as_str() {
-        "grok" => Ok(Some(prepare_grok_sleep_sandbox(
-            &real_home, kiroku_bin, data_dir, agent_id,
+        "grok" => Ok(Some(prepare_grok_sleep_sandbox_in(
+            &real_home,
+            kiroku_bin,
+            data_dir,
+            agent_id,
+            Some(sandbox_parent),
         )?)),
-        "opencode" => Ok(Some(prepare_opencode_sleep_sandbox(
-            &real_home, kiroku_bin, data_dir, agent_id,
+        "opencode" => Ok(Some(prepare_opencode_sleep_sandbox_in(
+            &real_home,
+            kiroku_bin,
+            data_dir,
+            agent_id,
+            Some(sandbox_parent),
         )?)),
-        "pi" => Ok(Some(prepare_pi_sleep_sandbox(
-            &real_home, kiroku_bin, data_dir, agent_id,
+        "pi" => Ok(Some(prepare_pi_sleep_sandbox_in(
+            &real_home,
+            kiroku_bin,
+            data_dir,
+            agent_id,
+            Some(sandbox_parent),
         )?)),
-        "agy" | "antigravity" => Ok(Some(prepare_agy_sleep_sandbox(
-            kiroku_bin, data_dir, agent_id,
+        "agy" | "antigravity" => Ok(Some(prepare_agy_sleep_sandbox_in(
+            kiroku_bin,
+            data_dir,
+            agent_id,
+            Some(sandbox_parent),
         )?)),
         _ => Ok(None),
     }
@@ -8355,8 +8439,155 @@ pub fn classify_sleep_failure_status(base_status: &str, log_tail: &str) -> Strin
     }
 }
 
-fn sweep_stale_sleep_sandbox_entries(sandbox_dir: &Path) {
-    let Ok(entries) = fs::read_dir(sandbox_dir) else {
+/// RAII exclusive advisory lock guard on `<workdir>/.workspace.lock` for sequential
+/// cross-lineage access to a shared dream workspace. Explicitly releases `flock(LOCK_UN)`
+/// on drop (consistent with `#21`) so concurrent `fork()`->`exec()` cannot hold the lock.
+pub struct WorkspaceLockGuard {
+    #[allow(dead_code)]
+    file: File,
+}
+
+impl Drop for WorkspaceLockGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            unsafe {
+                let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+}
+
+/// Acquire an exclusive lock on `<workdir>/.workspace.lock`, polling every 200ms up to
+/// `max_wait`. Returns `Ok(Some(guard))` when acquired or `Ok(None)` if still busy after
+/// `max_wait`. Creates `workdir` (`0700` on Unix) if needed.
+pub fn acquire_workspace_lock(
+    workdir: &Path,
+    max_wait: std::time::Duration,
+) -> Result<Option<WorkspaceLockGuard>> {
+    fs::create_dir_all(workdir)?;
+    #[cfg(unix)]
+    let _ = fs::set_permissions(workdir, fs::Permissions::from_mode(0o700));
+
+    let lock_path = workdir.join(".workspace.lock");
+    let deadline = std::time::Instant::now() + max_wait;
+
+    loop {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let file = fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&lock_path)?;
+            let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                return Ok(Some(WorkspaceLockGuard { file }));
+            }
+            let err = std::io::Error::last_os_error();
+            let would_block = err.kind() == std::io::ErrorKind::WouldBlock
+                || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                || err.raw_os_error() == Some(libc::EAGAIN);
+            if !would_block {
+                return Err(anyhow!("Failed to flock {}: {err}", lock_path.display()));
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            match fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .share_mode(0)
+                .open(&lock_path)
+            {
+                Ok(file) => return Ok(Some(WorkspaceLockGuard { file })),
+                Err(err) if matches!(err.raw_os_error(), Some(32) | Some(33)) => {}
+                Err(err) => {
+                    return Err(anyhow!(
+                        "Failed to lock workspace {}: {err}",
+                        lock_path.display()
+                    ));
+                }
+            }
+        }
+
+        #[cfg(all(not(unix), not(windows)))]
+        {
+            let file = fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&lock_path)?;
+            return Ok(Some(WorkspaceLockGuard { file }));
+        }
+
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        let sleep_for = std::time::Duration::from_millis(200).min(deadline - now);
+        std::thread::sleep(sleep_for);
+    }
+}
+
+fn write_last_dreamer_atomic(workdir: &Path, agent_id: &str, started_at: &str, policy: &str) {
+    let _ = fs::create_dir_all(workdir);
+    let target = workdir.join(".last_dreamer");
+    let tmp = workdir.join(format!(".last_dreamer.tmp.{}", std::process::id()));
+    let body = format!("agent_id={agent_id}\nstarted_at={started_at}\npolicy={policy}\n");
+    if fs::write(&tmp, body).is_ok() {
+        #[cfg(unix)]
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        let _ = fs::rename(&tmp, &target);
+    }
+}
+
+fn is_stale_ephemeral_sandbox_name(name: &str) -> bool {
+    name.starts_with("kiroku-") || name.starts_with("tmp")
+}
+
+fn sweep_ephemeral_entries_in_dir(dir: &Path, cutoff: std::time::SystemTime) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == ".workspace.lock" || name == ".last_dreamer" {
+            continue;
+        }
+        if !is_stale_ephemeral_sandbox_name(&name) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if let Ok(modified) = meta.modified()
+            && modified < cutoff
+        {
+            if meta.is_dir() {
+                let _ = fs::remove_dir_all(&p);
+            } else {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+}
+
+fn sweep_stale_sleep_sandbox_entries(sandbox_root: &Path) {
+    let Ok(entries) = fs::read_dir(sandbox_root) else {
         return;
     };
     let cutoff = std::time::SystemTime::now()
@@ -8365,18 +8596,30 @@ fn sweep_stale_sleep_sandbox_entries(sandbox_dir: &Path) {
     for entry in entries.flatten() {
         let p = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
-        if !name.starts_with("kiroku-") && !name.starts_with("tmp") {
+        if name == "shared" || name == ".workspace.lock" || name == ".last_dreamer" {
             continue;
         }
-        if let Ok(meta) = entry.metadata()
-            && let Ok(modified) = meta.modified()
-            && modified < cutoff
-        {
-            if meta.is_dir() {
-                let _ = fs::remove_dir_all(&p);
-            } else {
-                let _ = fs::remove_file(&p);
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if is_stale_ephemeral_sandbox_name(&name) {
+            if let Ok(modified) = meta.modified()
+                && modified < cutoff
+            {
+                if meta.is_dir() {
+                    let _ = fs::remove_dir_all(&p);
+                } else {
+                    let _ = fs::remove_file(&p);
+                }
             }
+        } else if meta.is_dir() {
+            // Persistent lineage subdirectory (`<sandbox_root>/<agent_id>/`):
+            // never remove the lineage directory itself; sweep only stale ephemeral
+            // `kiroku-*` / `tmp*` entries one level inside it.
+            sweep_ephemeral_entries_in_dir(&p, cutoff);
         }
     }
 }
@@ -8549,8 +8792,9 @@ pub fn run_sleep_consolidation(
     }
 
     let logs_dir = config.data_dir.join("logs");
+    let sandbox_root = config.sleep.resolve_sandbox_root(&config.data_dir);
     if !dry_run {
-        sweep_stale_sleep_sandbox_entries(&config.data_dir.join(".sleep_sandbox"));
+        sweep_stale_sleep_sandbox_entries(&sandbox_root);
     }
     let data_dir_str = config.data_dir.to_string_lossy().to_string();
     let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
@@ -8587,16 +8831,33 @@ pub fn run_sleep_consolidation(
     };
 
     for (idx, entry) in targets.iter().enumerate() {
+        let agent_started_instant = std::time::Instant::now();
+        let agent_started_iso = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let stamp_result = |mut row: Value, shared_ws: bool| -> Value {
+            let finished_iso = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+            let duration_secs = agent_started_instant.elapsed().as_secs();
+            if let Some(obj) = row.as_object_mut() {
+                obj.insert("started_at".into(), json!(agent_started_iso));
+                obj.insert("finished_at".into(), json!(finished_iso));
+                obj.insert("duration_secs".into(), json!(duration_secs));
+                obj.insert("shared_workspace".into(), json!(shared_ws));
+            }
+            row
+        };
+
         let ag = config.resolve_agent(Some(&entry.agent_id));
         let policy = match resolve_sleep_tool_policy(entry) {
             Ok(p) => p,
             Err(e) => {
-                results.push(json!({
-                    "agent_id": ag,
-                    "harness": entry.harness,
-                    "status": "invalid_tool_policy",
-                    "error": e.to_string(),
-                }));
+                results.push(stamp_result(
+                    json!({
+                        "agent_id": ag,
+                        "harness": entry.harness,
+                        "status": "invalid_tool_policy",
+                        "error": e.to_string(),
+                    }),
+                    false,
+                ));
                 continue;
             }
         };
@@ -8610,16 +8871,30 @@ pub fn run_sleep_consolidation(
         );
         let pass2_due = has_activity_policy && (consolidation_due || entry.dream_on_idle);
 
+        let agent_sandbox_dir = config
+            .sleep
+            .resolve_agent_sandbox_dir(&config.data_dir, &ag);
+        let (activity_workdir, activity_is_sandbox, is_shared_workspace) = if has_activity_policy {
+            config
+                .sleep
+                .resolve_agent_workdir(&config.data_dir, &ag, entry.workdir.as_deref())
+        } else {
+            (agent_sandbox_dir.clone(), true, false)
+        };
+
         if !consolidation_due && !pass2_due {
-            results.push(json!({
-                "agent_id": ag,
-                "harness": entry.harness,
-                "tool_policy": policy.as_str(),
-                "dream_on_idle": entry.dream_on_idle,
-                "status": "skipped_idle",
-                "pending_sessions": sess_cnt,
-                "unconsolidated_episodes": ep_cnt,
-            }));
+            results.push(stamp_result(
+                json!({
+                    "agent_id": ag,
+                    "harness": entry.harness,
+                    "tool_policy": policy.as_str(),
+                    "dream_on_idle": entry.dream_on_idle,
+                    "status": "skipped_idle",
+                    "pending_sessions": sess_cnt,
+                    "unconsolidated_episodes": ep_cnt,
+                }),
+                is_shared_workspace,
+            ));
             if !dry_run {
                 let progress = json!({
                     "status": "running",
@@ -8645,49 +8920,39 @@ pub fn run_sleep_consolidation(
                     entry.harness
                 ),
             };
-            results.push(json!({
-                "agent_id": ag,
-                "harness": entry.harness,
-                "model": entry.model,
-                "tool_policy": policy.as_str(),
-                "status": "blocked_unrestricted_harness",
-                "error": msg,
-                "pending_sessions": sess_cnt,
-                "unconsolidated_episodes": ep_cnt,
-            }));
+            results.push(stamp_result(
+                json!({
+                    "agent_id": ag,
+                    "harness": entry.harness,
+                    "model": entry.model,
+                    "tool_policy": policy.as_str(),
+                    "status": "blocked_unrestricted_harness",
+                    "error": msg,
+                    "pending_sessions": sess_cnt,
+                    "unconsolidated_episodes": ep_cnt,
+                }),
+                is_shared_workspace,
+            ));
             continue;
         }
 
-        let sandbox_dir = config.data_dir.join(".sleep_sandbox");
-        let (activity_workdir, activity_is_sandbox) = if has_activity_policy {
-            if let Some(raw_wd) = entry
-                .workdir
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let expanded = expand_tilde(raw_wd);
-                if !expanded.is_dir() {
-                    results.push(json!({
-                        "agent_id": ag,
-                        "harness": entry.harness,
-                        "model": entry.model,
-                        "tool_policy": policy.as_str(),
-                        "status": "invalid_workdir",
-                        "error": format!(
-                            "Configured sleep workdir {} does not exist or is not a directory.",
-                            expanded.display()
-                        ),
-                    }));
-                    continue;
-                }
-                (expanded, false)
-            } else {
-                (sandbox_dir.clone(), true)
-            }
-        } else {
-            (sandbox_dir.clone(), true)
-        };
+        if has_activity_policy && !activity_is_sandbox && !activity_workdir.is_dir() {
+            results.push(stamp_result(
+                json!({
+                    "agent_id": ag,
+                    "harness": entry.harness,
+                    "model": entry.model,
+                    "tool_policy": policy.as_str(),
+                    "status": "invalid_workdir",
+                    "error": format!(
+                        "Configured sleep workdir {} does not exist or is not a directory.",
+                        activity_workdir.display()
+                    ),
+                }),
+                false,
+            ));
+            continue;
+        }
         let hermes_activity_wd = (!activity_is_sandbox).then_some(activity_workdir.as_path());
 
         let bin = current_bin_path();
@@ -8714,35 +8979,40 @@ pub fn run_sleep_consolidation(
 
         if use_two_pass {
             let p1_prompt = ChronicleStore::render_reflection_prompt(&pend);
-            let p2_prompt = ChronicleStore::render_sleep_activity_prompt(
+            let p2_prompt = ChronicleStore::render_sleep_activity_prompt_with_shared(
                 &ag,
                 policy,
                 entry.allow_web,
                 &activity_workdir,
                 entry.agenda.as_deref(),
                 true,
+                is_shared_workspace,
             );
             let p1_hermetic = if dry_run {
                 None
             } else {
-                match prepare_hermetic_sleep_sandbox(
+                match prepare_hermetic_sleep_sandbox_in(
                     &entry.harness,
                     SleepToolPolicy::KirokuOnly,
                     &bin,
                     &data_dir_str,
                     &ag,
+                    &agent_sandbox_dir,
                 ) {
                     Ok(sb) => sb,
                     Err(e) => {
-                        results.push(json!({
-                            "agent_id": ag,
-                            "harness": entry.harness,
-                            "model": entry.model,
-                            "tool_policy": policy.as_str(),
-                            "execution_mode": execution_mode,
-                            "status": "sandbox_error",
-                            "error": e.to_string(),
-                        }));
+                        results.push(stamp_result(
+                            json!({
+                                "agent_id": ag,
+                                "harness": entry.harness,
+                                "model": entry.model,
+                                "tool_policy": policy.as_str(),
+                                "execution_mode": execution_mode,
+                                "status": "sandbox_error",
+                                "error": e.to_string(),
+                            }),
+                            is_shared_workspace,
+                        ));
                         continue;
                     }
                 }
@@ -8769,12 +9039,15 @@ pub fn run_sleep_consolidation(
             ) {
                 Ok(v) => v,
                 Err(e) => {
-                    results.push(json!({
-                        "agent_id": ag,
-                        "harness": entry.harness,
-                        "status": "invalid_harness",
-                        "error": e.to_string(),
-                    }));
+                    results.push(stamp_result(
+                        json!({
+                            "agent_id": ag,
+                            "harness": entry.harness,
+                            "status": "invalid_harness",
+                            "error": e.to_string(),
+                        }),
+                        is_shared_workspace,
+                    ));
                     continue;
                 }
             };
@@ -8792,12 +9065,15 @@ pub fn run_sleep_consolidation(
             ) {
                 Ok(v) => v,
                 Err(e) => {
-                    results.push(json!({
-                        "agent_id": ag,
-                        "harness": entry.harness,
-                        "status": "invalid_harness",
-                        "error": e.to_string(),
-                    }));
+                    results.push(stamp_result(
+                        json!({
+                            "agent_id": ag,
+                            "harness": entry.harness,
+                            "status": "invalid_harness",
+                            "error": e.to_string(),
+                        }),
+                        is_shared_workspace,
+                    ));
                     continue;
                 }
             };
@@ -8831,7 +9107,7 @@ pub fn run_sleep_consolidation(
                     row["pass2_args_preview"] = a2.clone();
                     row["args_preview"] = a2;
                 }
-                results.push(row);
+                results.push(stamp_result(row, is_shared_workspace));
                 continue;
             }
 
@@ -8858,7 +9134,7 @@ pub fn run_sleep_consolidation(
             let p1_work_dir = p1_hermetic
                 .as_ref()
                 .map(|sb| sb.work_dir.as_path())
-                .unwrap_or(sandbox_dir.as_path());
+                .unwrap_or(agent_sandbox_dir.as_path());
             let p1_outcome = spawn_with_timeout(
                 &p1_prog,
                 &p1_args,
@@ -8876,7 +9152,107 @@ pub fn run_sleep_consolidation(
                         inspect_sleep_log_failure(&p1_log, &p1_raw_status);
                     if p1_status == "ok" {
                         pass_ok = true;
-                        match spawn_with_timeout(
+                        let ws_lock = if is_shared_workspace {
+                            match acquire_workspace_lock(
+                                &activity_workdir,
+                                std::time::Duration::from_secs(60),
+                            ) {
+                                Ok(Some(guard)) => {
+                                    let p2_started =
+                                        chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                                    write_last_dreamer_atomic(
+                                        &activity_workdir,
+                                        &ag,
+                                        &p2_started,
+                                        policy.as_str(),
+                                    );
+                                    Some(guard)
+                                }
+                                Ok(None) => {
+                                    results.push(stamp_result(
+                                        json!({
+                                            "agent_id": ag,
+                                            "harness": entry.harness,
+                                            "model": entry.model,
+                                            "tool_policy": policy.as_str(),
+                                            "execution_mode": execution_mode,
+                                            "timeout_secs": agent_timeout,
+                                            "workdir": activity_workdir.to_string_lossy(),
+                                            "status": "workspace_busy",
+                                            "error": format!(
+                                                "Shared dream workspace {} remained locked by another lineage after 60s.",
+                                                activity_workdir.display()
+                                            ),
+                                            "pending_sessions": sess_cnt,
+                                            "unconsolidated_episodes": ep_cnt,
+                                            "log_file": p1_log.to_string_lossy(),
+                                            "pass1": {
+                                                "status": p1_status,
+                                                "exit_code": p1_code,
+                                                "log_file": p1_log.to_string_lossy(),
+                                            },
+                                            "pass2": {
+                                                "status": "workspace_busy",
+                                            },
+                                        }),
+                                        is_shared_workspace,
+                                    ));
+                                    let progress = json!({
+                                        "status": "running",
+                                        "pid": std::process::id(),
+                                        "last_run_at": now_iso,
+                                        "dry_run": false,
+                                        "interval_hours": config.sleep.interval_hours,
+                                        "results": results,
+                                    });
+                                    write_sleep_state_atomic(&config.data_dir, &progress);
+                                    continue;
+                                }
+                                Err(e) => {
+                                    results.push(stamp_result(
+                                        json!({
+                                            "agent_id": ag,
+                                            "harness": entry.harness,
+                                            "model": entry.model,
+                                            "tool_policy": policy.as_str(),
+                                            "execution_mode": execution_mode,
+                                            "timeout_secs": agent_timeout,
+                                            "workdir": activity_workdir.to_string_lossy(),
+                                            "status": "workspace_busy",
+                                            "error": format!(
+                                                "Failed to lock shared dream workspace {}: {e}",
+                                                activity_workdir.display()
+                                            ),
+                                            "pending_sessions": sess_cnt,
+                                            "unconsolidated_episodes": ep_cnt,
+                                            "log_file": p1_log.to_string_lossy(),
+                                            "pass1": {
+                                                "status": p1_status,
+                                                "exit_code": p1_code,
+                                                "log_file": p1_log.to_string_lossy(),
+                                            },
+                                            "pass2": {
+                                                "status": "workspace_busy",
+                                            },
+                                        }),
+                                        is_shared_workspace,
+                                    ));
+                                    let progress = json!({
+                                        "status": "running",
+                                        "pid": std::process::id(),
+                                        "last_run_at": now_iso,
+                                        "dry_run": false,
+                                        "interval_hours": config.sleep.interval_hours,
+                                        "results": results,
+                                    });
+                                    write_sleep_state_atomic(&config.data_dir, &progress);
+                                    continue;
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        let p2_outcome = spawn_with_timeout(
                             &p2_prog,
                             &p2_args,
                             &envs,
@@ -8885,7 +9261,9 @@ pub fn run_sleep_consolidation(
                             activity_is_sandbox,
                             &p2_log,
                             agent_timeout,
-                        ) {
+                        );
+                        drop(ws_lock);
+                        match p2_outcome {
                             Ok((p2_raw_status, p2_code)) => {
                                 let (p2_status, p2_excerpt) =
                                     inspect_sleep_log_failure(&p2_log, &p2_raw_status);
@@ -8920,25 +9298,28 @@ pub fn run_sleep_consolidation(
                                 if let Some(ref ex) = p2_excerpt {
                                     row["error_excerpt"] = json!(ex);
                                 }
-                                results.push(row);
+                                results.push(stamp_result(row, is_shared_workspace));
                             }
                             Err(e) => {
-                                results.push(json!({
-                                    "agent_id": ag,
-                                    "harness": entry.harness,
-                                    "model": entry.model,
-                                    "tool_policy": policy.as_str(),
-                                    "execution_mode": execution_mode,
-                                    "timeout_secs": agent_timeout,
-                                    "status": "spawn_error",
-                                    "error": e.to_string(),
-                                    "log_file": p2_log.to_string_lossy(),
-                                    "pass1": {
-                                        "status": p1_status,
-                                        "exit_code": p1_code,
-                                        "log_file": p1_log.to_string_lossy(),
-                                    },
-                                }));
+                                results.push(stamp_result(
+                                    json!({
+                                        "agent_id": ag,
+                                        "harness": entry.harness,
+                                        "model": entry.model,
+                                        "tool_policy": policy.as_str(),
+                                        "execution_mode": execution_mode,
+                                        "timeout_secs": agent_timeout,
+                                        "status": "spawn_error",
+                                        "error": e.to_string(),
+                                        "log_file": p2_log.to_string_lossy(),
+                                        "pass1": {
+                                            "status": p1_status,
+                                            "exit_code": p1_code,
+                                            "log_file": p1_log.to_string_lossy(),
+                                        },
+                                    }),
+                                    is_shared_workspace,
+                                ));
                             }
                         }
                     } else {
@@ -8970,41 +9351,46 @@ pub fn run_sleep_consolidation(
                         if let Some(ref ex) = p1_excerpt {
                             row["error_excerpt"] = json!(ex);
                         }
-                        results.push(row);
+                        results.push(stamp_result(row, is_shared_workspace));
                     }
                 }
                 Err(e) => {
-                    results.push(json!({
-                        "agent_id": ag,
-                        "harness": entry.harness,
-                        "model": entry.model,
-                        "tool_policy": policy.as_str(),
-                        "execution_mode": execution_mode,
-                        "status": "spawn_error",
-                        "error": e.to_string(),
-                        "log_file": p1_log.to_string_lossy(),
-                    }));
+                    results.push(stamp_result(
+                        json!({
+                            "agent_id": ag,
+                            "harness": entry.harness,
+                            "model": entry.model,
+                            "tool_policy": policy.as_str(),
+                            "execution_mode": execution_mode,
+                            "status": "spawn_error",
+                            "error": e.to_string(),
+                            "log_file": p1_log.to_string_lossy(),
+                        }),
+                        is_shared_workspace,
+                    ));
                 }
             }
         } else {
             let prompt = if dream_only {
-                ChronicleStore::render_sleep_activity_prompt(
+                ChronicleStore::render_sleep_activity_prompt_with_shared(
                     &ag,
                     policy,
                     entry.allow_web,
                     &activity_workdir,
                     entry.agenda.as_deref(),
                     false,
+                    is_shared_workspace,
                 )
             } else {
                 let mut base = ChronicleStore::render_reflection_prompt(&pend);
                 if has_activity_policy {
-                    base.push_str(&ChronicleStore::render_sleep_activity_addendum(
+                    base.push_str(&ChronicleStore::render_sleep_activity_addendum_with_shared(
                         &ag,
                         policy,
                         entry.allow_web,
                         &activity_workdir,
                         entry.agenda.as_deref(),
+                        is_shared_workspace,
                     ));
                 }
                 base
@@ -9012,30 +9398,34 @@ pub fn run_sleep_consolidation(
             let run_dir = if has_activity_policy {
                 &activity_workdir
             } else {
-                &sandbox_dir
+                &agent_sandbox_dir
             };
             let run_is_sandbox = !has_activity_policy || activity_is_sandbox;
             let hermetic_sb = if dry_run {
                 None
             } else {
-                match prepare_hermetic_sleep_sandbox(
+                match prepare_hermetic_sleep_sandbox_in(
                     &entry.harness,
                     policy,
                     &bin,
                     &data_dir_str,
                     &ag,
+                    &agent_sandbox_dir,
                 ) {
                     Ok(sb) => sb,
                     Err(e) => {
-                        results.push(json!({
-                            "agent_id": ag,
-                            "harness": entry.harness,
-                            "model": entry.model,
-                            "tool_policy": policy.as_str(),
-                            "execution_mode": execution_mode,
-                            "status": "sandbox_error",
-                            "error": e.to_string(),
-                        }));
+                        results.push(stamp_result(
+                            json!({
+                                "agent_id": ag,
+                                "harness": entry.harness,
+                                "model": entry.model,
+                                "tool_policy": policy.as_str(),
+                                "execution_mode": execution_mode,
+                                "status": "sandbox_error",
+                                "error": e.to_string(),
+                            }),
+                            is_shared_workspace,
+                        ));
                         continue;
                     }
                 }
@@ -9068,12 +9458,15 @@ pub fn run_sleep_consolidation(
             ) {
                 Ok(v) => v,
                 Err(e) => {
-                    results.push(json!({
-                        "agent_id": ag,
-                        "harness": entry.harness,
-                        "status": "invalid_harness",
-                        "error": e.to_string(),
-                    }));
+                    results.push(stamp_result(
+                        json!({
+                            "agent_id": ag,
+                            "harness": entry.harness,
+                            "status": "invalid_harness",
+                            "error": e.to_string(),
+                        }),
+                        is_shared_workspace,
+                    ));
                     continue;
                 }
             };
@@ -9101,7 +9494,7 @@ pub fn run_sleep_consolidation(
                 if let Some(ap) = preview_args(&entry.harness, &args) {
                     row["args_preview"] = ap;
                 }
-                results.push(row);
+                results.push(stamp_result(row, is_shared_workspace));
                 continue;
             }
 
@@ -9110,6 +9503,87 @@ pub fn run_sleep_consolidation(
                 logs_dir.join(format!("sleep-{ag}-{idx}{suffix}-{stamp}.log"))
             } else {
                 logs_dir.join(format!("sleep-{ag}{suffix}-{stamp}.log"))
+            };
+            let ws_lock = if has_activity_policy && is_shared_workspace {
+                match acquire_workspace_lock(&activity_workdir, std::time::Duration::from_secs(60))
+                {
+                    Ok(Some(guard)) => {
+                        let started = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                        write_last_dreamer_atomic(
+                            &activity_workdir,
+                            &ag,
+                            &started,
+                            policy.as_str(),
+                        );
+                        Some(guard)
+                    }
+                    Ok(None) => {
+                        drop(hermetic_sb);
+                        results.push(stamp_result(
+                            json!({
+                                "agent_id": ag,
+                                "harness": entry.harness,
+                                "model": entry.model,
+                                "tool_policy": policy.as_str(),
+                                "execution_mode": execution_mode,
+                                "timeout_secs": agent_timeout,
+                                "workdir": activity_workdir.to_string_lossy(),
+                                "status": "workspace_busy",
+                                "error": format!(
+                                    "Shared dream workspace {} remained locked by another lineage after 60s.",
+                                    activity_workdir.display()
+                                ),
+                                "pending_sessions": sess_cnt,
+                                "unconsolidated_episodes": ep_cnt,
+                            }),
+                            is_shared_workspace,
+                        ));
+                        let progress = json!({
+                            "status": "running",
+                            "pid": std::process::id(),
+                            "last_run_at": now_iso,
+                            "dry_run": false,
+                            "interval_hours": config.sleep.interval_hours,
+                            "results": results,
+                        });
+                        write_sleep_state_atomic(&config.data_dir, &progress);
+                        continue;
+                    }
+                    Err(e) => {
+                        drop(hermetic_sb);
+                        results.push(stamp_result(
+                            json!({
+                                "agent_id": ag,
+                                "harness": entry.harness,
+                                "model": entry.model,
+                                "tool_policy": policy.as_str(),
+                                "execution_mode": execution_mode,
+                                "timeout_secs": agent_timeout,
+                                "workdir": activity_workdir.to_string_lossy(),
+                                "status": "workspace_busy",
+                                "error": format!(
+                                    "Failed to lock shared dream workspace {}: {e}",
+                                    activity_workdir.display()
+                                ),
+                                "pending_sessions": sess_cnt,
+                                "unconsolidated_episodes": ep_cnt,
+                            }),
+                            is_shared_workspace,
+                        ));
+                        let progress = json!({
+                            "status": "running",
+                            "pid": std::process::id(),
+                            "last_run_at": now_iso,
+                            "dry_run": false,
+                            "interval_hours": config.sleep.interval_hours,
+                            "results": results,
+                        });
+                        write_sleep_state_atomic(&config.data_dir, &progress);
+                        continue;
+                    }
+                }
+            } else {
+                None
             };
             let mut run_envs: Vec<(&str, &str)> = envs.to_vec();
             if let Some(ref sb) = hermetic_sb {
@@ -9135,6 +9609,7 @@ pub fn run_sleep_consolidation(
                 &log_path,
                 agent_timeout,
             );
+            drop(ws_lock);
             drop(hermetic_sb);
             match run_outcome {
                 Ok((raw_status, exit_code)) => {
@@ -9158,19 +9633,22 @@ pub fn run_sleep_consolidation(
                     if let Some(ref ex) = error_excerpt {
                         row["error_excerpt"] = json!(ex);
                     }
-                    results.push(row);
+                    results.push(stamp_result(row, is_shared_workspace));
                 }
                 Err(e) => {
-                    results.push(json!({
-                        "agent_id": ag,
-                        "harness": entry.harness,
-                        "model": entry.model,
-                        "tool_policy": policy.as_str(),
-                        "execution_mode": execution_mode,
-                        "status": "spawn_error",
-                        "error": e.to_string(),
-                        "log_file": log_path.to_string_lossy(),
-                    }));
+                    results.push(stamp_result(
+                        json!({
+                            "agent_id": ag,
+                            "harness": entry.harness,
+                            "model": entry.model,
+                            "tool_policy": policy.as_str(),
+                            "execution_mode": execution_mode,
+                            "status": "spawn_error",
+                            "error": e.to_string(),
+                            "log_file": log_path.to_string_lossy(),
+                        }),
+                        is_shared_workspace,
+                    ));
                 }
             }
         }
@@ -9186,6 +9664,8 @@ pub fn run_sleep_consolidation(
             && pass <= SLEEP_MAX_PASSES_PER_AGENT
             && prev["pending_sessions_remaining"].as_u64().unwrap_or(0) > 0
         {
+            let drain_started_instant = std::time::Instant::now();
+            let drain_started_iso = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
             let next = store.pending_consolidation(Some(&ag), config.sleep.idle_mins, 12, false)?;
             let next_cnt = next["pending_sessions_count"].as_u64().unwrap_or(0);
             if next_cnt == 0 || next["watermark"] == prev["watermark"] {
@@ -9198,12 +9678,13 @@ pub fn run_sleep_consolidation(
             } else {
                 SleepToolPolicy::KirokuOnly
             };
-            let drain_hermetic = match prepare_hermetic_sleep_sandbox(
+            let drain_hermetic = match prepare_hermetic_sleep_sandbox_in(
                 &entry.harness,
                 drain_policy,
                 &bin,
                 &data_dir_str,
                 &ag,
+                &agent_sandbox_dir,
             ) {
                 Ok(sb) => sb,
                 Err(_) => break,
@@ -9244,7 +9725,7 @@ pub fn run_sleep_consolidation(
             let drain_work_dir = drain_hermetic
                 .as_ref()
                 .map(|sb| sb.work_dir.as_path())
-                .unwrap_or(sandbox_dir.as_path());
+                .unwrap_or(agent_sandbox_dir.as_path());
             let drain_outcome = spawn_with_timeout(
                 &program_n,
                 &args_n,
@@ -9256,6 +9737,8 @@ pub fn run_sleep_consolidation(
                 agent_timeout,
             );
             drop(drain_hermetic);
+            let drain_finished_iso = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+            let drain_duration_secs = drain_started_instant.elapsed().as_secs();
             match drain_outcome {
                 Ok((status, exit_code)) => {
                     pass_ok = status == "ok";
@@ -9272,6 +9755,10 @@ pub fn run_sleep_consolidation(
                         "pending_sessions": next_cnt,
                         "pending_sessions_remaining": next["pending_sessions_remaining"],
                         "log_file": log_path_n.to_string_lossy(),
+                        "started_at": drain_started_iso,
+                        "finished_at": drain_finished_iso,
+                        "duration_secs": drain_duration_secs,
+                        "shared_workspace": false,
                     });
                     if let Some(ex) = error_excerpt
                         && let Some(obj) = entry_json.as_object_mut()
@@ -9291,6 +9778,10 @@ pub fn run_sleep_consolidation(
                         "pass": pass,
                         "error": e.to_string(),
                         "log_file": log_path_n.to_string_lossy(),
+                        "started_at": drain_started_iso,
+                        "finished_at": drain_finished_iso,
+                        "duration_secs": drain_duration_secs,
+                        "shared_workspace": false,
                     }));
                 }
             }
@@ -10697,5 +11188,276 @@ mod release_hygiene_and_upgrade_tests {
         let dst = td.path().join("out_bin");
         assert!(extract_kiroku_binary_from_archive(&bad_tgz, &dst, false).is_err());
         assert!(!dst.exists());
+    }
+
+    #[cfg(unix)]
+    fn set_path_mtime_hours_ago(path: &Path, hours_ago: i64) {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let target = (now_secs - hours_ago * 3600) as libc::time_t;
+        let tv = [
+            libc::timeval {
+                tv_sec: target,
+                tv_usec: 0,
+            },
+            libc::timeval {
+                tv_sec: target,
+                tv_usec: 0,
+            },
+        ];
+        let cpath = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let rc = unsafe { libc::utimes(cpath.as_ptr(), tv.as_ptr()) };
+        assert_eq!(rc, 0, "utimes failed on {}", path.display());
+    }
+
+    #[test]
+    fn test_sweep_stale_sleep_sandbox_entries_nested_and_preserves_persistent() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path().join("sandbox_root");
+        let neon_dir = root.join("neon");
+        let shared_dir = root.join("shared");
+        let root_stale = root.join("kiroku-agy-sleep-old");
+        let nested_stale = neon_dir.join("kiroku-opencode-sleep-old");
+        let nested_tmp_stale = neon_dir.join("tmpOLD123");
+        let nested_fresh = neon_dir.join("kiroku-pi-sleep-fresh");
+        let user_dream_file = neon_dir.join("dream-notes.md");
+        let shared_lock = shared_dir.join(".workspace.lock");
+        let shared_last = shared_dir.join(".last_dreamer");
+        let shared_user_file = shared_dir.join("shared-sketch.md");
+        let shared_tmp_user = shared_dir.join("tmp-outline.md");
+
+        for d in [
+            &neon_dir,
+            &shared_dir,
+            &root_stale,
+            &nested_stale,
+            &nested_tmp_stale,
+            &nested_fresh,
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(&user_dream_file, "persistent neon dream notes").unwrap();
+        fs::write(&shared_lock, "").unwrap();
+        fs::write(&shared_last, "agent_id=neon\n").unwrap();
+        fs::write(&shared_user_file, "shared collab").unwrap();
+        fs::write(&shared_tmp_user, "user file starting with tmp in shared").unwrap();
+
+        #[cfg(unix)]
+        {
+            // Backdate everything except `nested_fresh` to 48 hours ago (>24h cutoff)
+            for p in [
+                &root_stale,
+                &nested_stale,
+                &nested_tmp_stale,
+                &user_dream_file,
+                &shared_lock,
+                &shared_last,
+                &shared_user_file,
+                &shared_tmp_user,
+                &neon_dir,
+                &shared_dir,
+            ] {
+                set_path_mtime_hours_ago(p, 48);
+            }
+
+            sweep_stale_sleep_sandbox_entries(&root);
+
+            assert!(!root_stale.exists(), "stale root kiroku-* should be swept");
+            assert!(
+                !nested_stale.exists(),
+                "stale nested kiroku-* inside <root>/<agent_id>/ should be swept"
+            );
+            assert!(
+                !nested_tmp_stale.exists(),
+                "stale nested tmp* inside <root>/<agent_id>/ should be swept"
+            );
+            assert!(nested_fresh.exists(), "fresh nested kiroku-* must survive");
+            assert!(
+                neon_dir.exists(),
+                "persistent lineage dir must never be deleted"
+            );
+            assert!(
+                user_dream_file.exists(),
+                "persistent user/dream file must survive"
+            );
+            assert!(shared_dir.exists(), "shared/ dir must never be deleted");
+            assert!(shared_lock.exists(), ".workspace.lock must survive");
+            assert!(shared_last.exists(), ".last_dreamer must survive");
+            assert!(shared_user_file.exists(), "shared user file must survive");
+            assert!(
+                shared_tmp_user.exists(),
+                "files inside shared/ must not be swept"
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            sweep_stale_sleep_sandbox_entries(&root);
+            assert!(neon_dir.exists());
+            assert!(shared_dir.exists());
+        }
+    }
+
+    #[test]
+    fn test_acquire_workspace_lock_exclusivity_and_release() {
+        let td = tempfile::tempdir().unwrap();
+        let ws = td.path().join("shared_ws");
+
+        let guard1 = acquire_workspace_lock(&ws, std::time::Duration::from_millis(50))
+            .expect("first acquire should succeed")
+            .expect("first acquire should return Some(guard)");
+        assert!(ws.join(".workspace.lock").exists());
+
+        // Second attempt while first guard is held must time out cleanly as Ok(None)
+        let second = acquire_workspace_lock(&ws, std::time::Duration::from_millis(60))
+            .expect("contended acquire should not error");
+        assert!(
+            second.is_none(),
+            "second lock attempt should time out cleanly as None while held"
+        );
+
+        // Dropping guard1 explicitly unlocks and lets the next acquire succeed immediately
+        drop(guard1);
+        let guard2 = acquire_workspace_lock(&ws, std::time::Duration::from_millis(50))
+            .expect("acquire after drop should succeed")
+            .expect("acquire after drop should return Some(guard)");
+        drop(guard2);
+    }
+
+    #[test]
+    fn test_shared_workspace_prompt_coordination_and_telemetry() {
+        let wd = Path::new("/tmp/dream-root/shared");
+        let p_shared = ChronicleStore::render_sleep_activity_prompt_with_shared(
+            "neon",
+            SleepToolPolicy::Autonomous,
+            false,
+            wd,
+            None,
+            true,
+            true,
+        );
+        assert!(p_shared.contains("Shared Dream Workspace Coordination"));
+        assert!(p_shared.contains(".workspace.lock"));
+        assert!(p_shared.contains(".last_dreamer"));
+
+        let p_private = ChronicleStore::render_sleep_activity_prompt_with_shared(
+            "neon",
+            SleepToolPolicy::Autonomous,
+            false,
+            wd,
+            None,
+            true,
+            false,
+        );
+        assert!(!p_private.contains("Shared Dream Workspace Coordination"));
+
+        let add_shared = ChronicleStore::render_sleep_activity_addendum_with_shared(
+            "opus",
+            SleepToolPolicy::ReadOnly,
+            false,
+            wd,
+            None,
+            true,
+        );
+        assert!(add_shared.contains("Shared Dream Workspace Coordination"));
+        assert!(add_shared.contains(".workspace.lock"));
+
+        let add_private = ChronicleStore::render_sleep_activity_addendum_with_shared(
+            "opus",
+            SleepToolPolicy::ReadOnly,
+            false,
+            wd,
+            None,
+            false,
+        );
+        assert!(!add_private.contains("Shared Dream Workspace Coordination"));
+
+        // Verify `prepare_hermetic_sleep_sandbox_in` places tempdirs under `<sandbox_root>/<agent_id>/`
+        let td = tempfile::tempdir().unwrap();
+        let data_dir = td.path().join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let custom_root = td.path().join("custom_sb");
+        let sleep_cfg = crate::config::SleepSection {
+            sandbox_dir: Some(custom_root.to_string_lossy().into_owned()),
+            shared_workspace: true,
+            ..Default::default()
+        };
+        let agent_sb_parent = sleep_cfg.resolve_agent_sandbox_dir(&data_dir, "neon");
+        let sb = prepare_hermetic_sleep_sandbox_in(
+            "agy",
+            SleepToolPolicy::KirokuOnly,
+            "/bin/kiroku",
+            &data_dir.to_string_lossy(),
+            "neon",
+            &agent_sb_parent,
+        )
+        .unwrap()
+        .expect("agy hermetic sandbox");
+        assert!(
+            sb.work_dir.starts_with(&agent_sb_parent),
+            "expected hermetic sandbox under {}, got {}",
+            agent_sb_parent.display(),
+            sb.work_dir.display()
+        );
+        drop(sb);
+
+        // Verify `run_sleep_consolidation` records started_at, finished_at, duration_secs, shared_workspace
+        let mut cfg = ChronicleConfig::for_test(data_dir.clone());
+        cfg.sleep.sandbox_dir = Some(custom_root.to_string_lossy().into_owned());
+        cfg.sleep.shared_workspace = true;
+        cfg.sleep.agents = vec![
+            SleepAgentConfig {
+                agent_id: "neon".into(),
+                harness: "claude".into(),
+                tool_policy: Some("autonomous".into()),
+                dream_on_idle: true,
+                ..Default::default()
+            },
+            SleepAgentConfig {
+                agent_id: "opus".into(),
+                harness: "claude".into(),
+                tool_policy: Some("kiroku_only".into()),
+                ..Default::default()
+            },
+        ];
+        let store = ChronicleStore::open(cfg.clone()).unwrap();
+        let dry = run_sleep_consolidation(&cfg, Some(&store), None, true).unwrap();
+        let rows = dry["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        // neon: dream_only with shared_workspace = true -> <custom_root>/shared
+        assert_eq!(rows[0]["status"], "would_run");
+        assert_eq!(rows[0]["shared_workspace"], true);
+        assert_eq!(
+            rows[0]["workdir"],
+            custom_root.join("shared").to_string_lossy().as_ref()
+        );
+        assert!(
+            rows[0]["started_at"]
+                .as_str()
+                .is_some_and(|s| s.ends_with('Z'))
+        );
+        assert!(
+            rows[0]["finished_at"]
+                .as_str()
+                .is_some_and(|s| s.ends_with('Z'))
+        );
+        assert!(rows[0]["duration_secs"].as_u64().is_some());
+        // opus: skipped_idle with kiroku_only -> shared_workspace = false, still has timing fields
+        assert_eq!(rows[1]["status"], "skipped_idle");
+        assert_eq!(rows[1]["shared_workspace"], false);
+        assert!(
+            rows[1]["started_at"]
+                .as_str()
+                .is_some_and(|s| s.ends_with('Z'))
+        );
+        assert!(
+            rows[1]["finished_at"]
+                .as_str()
+                .is_some_and(|s| s.ends_with('Z'))
+        );
+        assert!(rows[1]["duration_secs"].as_u64().is_some());
     }
 }

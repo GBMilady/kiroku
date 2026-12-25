@@ -162,6 +162,8 @@
     selectedChapter: null,
     selectedRaw: null,
     selectedAuthor: null,
+    dreamOnlyFilter: false,
+    sleepState: null,
     rawViewMode: 'formatted',
     rawContentCache: new Map(),
     autoStartDaemonTried: false,
@@ -2217,8 +2219,8 @@
   // ---- OVERVIEW + 30-DAY SPARKLINE ----
   async function loadOverview() {
     const settle = (cmd) => invoke(cmd).then((v) => ({ v }), (err) => ({ err }));
-    const [ovR, opsR, buildR, cfgR, rigorR, idR, idxR] = await Promise.all([
-      'get_overview', 'get_ops_snapshot', 'get_build_label', 'get_config_redacted', 'get_rigor_snapshot', 'get_agent_identities', 'get_index_progress',
+    const [ovR, opsR, buildR, cfgR, rigorR, sleepR, idR, idxR] = await Promise.all([
+      'get_overview', 'get_ops_snapshot', 'get_build_label', 'get_config_redacted', 'get_rigor_snapshot', 'get_sleep_state', 'get_agent_identities', 'get_index_progress',
     ].map(settle));
 
     if (buildR.v) {
@@ -2249,6 +2251,7 @@
     state.overview = ov;
     if (opsR.v) state.ops = opsR.v;
     if (rigorR.v) state.rigorSnap = rigorR.v;
+    if (sleepR.v) state.sleepState = sleepR.v;
     if (idR.v) {
       state.agentIdentities = {};
       idR.v.forEach((it) => { state.agentIdentities[(it.agent_id || '').toLowerCase()] = it; });
@@ -2855,6 +2858,7 @@
           author: state.selectedAuthor,
           category: null,
           epistemicStatus: state.selectedEpistemicStatus !== 'all' ? state.selectedEpistemicStatus : null,
+          dreamOnly: Boolean(state.dreamOnlyFilter),
           limit: reqLimit,
           offset,
         });
@@ -2917,16 +2921,28 @@
     const hasMore = Boolean(state.feedHasMore[mode]);
     const noun = raw ? 'turns' : isChapters ? 'chapters' : 'episodes';
     $('ep-status-filter').classList.toggle('hidden', raw || isChapters || !(state.overview && state.overview.rigor_tagged_count > 0));
+    const dreamPill = $('dream-filter-pill');
+    if (dreamPill) {
+      const showDream = !raw && !isChapters && Boolean(state.dreamOnlyFilter);
+      dreamPill.classList.toggle('hidden', !showDream);
+      if (showDream) {
+        dreamPill.textContent = state.selectedAuthor
+          ? `DREAM LOGS · ${state.selectedAuthor.toUpperCase()} ×`
+          : 'DREAM LOGS ×';
+      }
+    }
 
     const list = $('episode-list');
-    const ctxKey = `${mode}|${state.selectedAuthor || ''}|${state.selectedEpistemicStatus || 'all'}`;
+    const ctxKey = `${mode}|${state.selectedAuthor || ''}|${state.selectedEpistemicStatus || 'all'}|${state.dreamOnlyFilter ? '1' : '0'}`;
     const sameContext = !forceRebuild && ctxKey === feedRenderContextKey;
     feedRenderContextKey = ctxKey;
 
     if (!rows.length) {
       clear(list);
-      const filtered = state.selectedAuthor || (!raw && !isChapters && state.selectedEpistemicStatus !== 'all');
-      const msg = filtered ? `No ${noun} match the current filters.` : `No ${noun} recorded yet.`;
+      const filtered = state.selectedAuthor || (!raw && !isChapters && (state.selectedEpistemicStatus !== 'all' || state.dreamOnlyFilter));
+      const msg = state.dreamOnlyFilter && !raw && !isChapters
+        ? `No dream or sleep consolidation episodes recorded${state.selectedAuthor ? ` for ${state.selectedAuthor.toUpperCase()}` : ''} yet.`
+        : filtered ? `No ${noun} match the current filters.` : `No ${noun} recorded yet.`;
       list.appendChild(el('div', 'empty-state', msg));
       showReaderEmpty();
       return;
@@ -7142,10 +7158,174 @@
   function computeDreamRigorSig() {
     return JSON.stringify({
       r: state.rigorSnap || null,
+      sl: state.sleepState || null,
       sha: state.configOriginal && state.configOriginal.config_sha256,
       ps: state.ops && state.ops.pending_sessions_hint,
       ue: state.ops && state.ops.unconsolidated_episodes_hint,
     });
+  }
+
+  function sanitizeSandboxSegment(agentId) {
+    const clean = String(agentId || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+    return clean || 'default';
+  }
+
+  function resolveDreamWorkdirPlaceholder(draft, agentId) {
+    const rawRoot = (draft && draft.sleep_sandbox_dir ? String(draft.sleep_sandbox_dir).trim() : '')
+      || (draft && draft.default_sleep_sandbox_display)
+      || '~/.local/share/kiroku/.sleep_sandbox';
+    const root = rawRoot.replace(/[\\/]+$/, '');
+    const sep = root.includes('\\') && !root.includes('/') ? '\\' : '/';
+    return draft && draft.sleep_shared_workspace
+      ? `${root}${sep}shared`
+      : `${root}${sep}${sanitizeSandboxSegment(agentId)}`;
+  }
+
+  function effectiveSleepPermissions(sa) {
+    const h = String((sa && sa.harness) || '').trim().toLowerCase();
+    const mechScoped = ['claude', 'hermes', 'hermes-agent', 'grok', 'opencode', 'pi', 'agy', 'antigravity'].includes(h);
+    const mechReadOnly = ['claude', 'hermes', 'hermes-agent', 'codex'].includes(h);
+    const webWired = ['claude', 'hermes', 'hermes-agent'].includes(h);
+    const legacyAuto = (!sa.tool_policy || sa.tool_policy === '') && Boolean(sa.allow_unrestricted_tools)
+      && ['claude', 'hermes', 'hermes-agent'].includes(h);
+    const policy = legacyAuto ? 'autonomous' : (sa.tool_policy || 'kiroku_only');
+
+    const dreamIdle = policy === 'kiroku_only'
+      ? { on: false, locked: true, title: 'Disabled in KIROKU_ONLY (Pass 2 requires READ_ONLY or AUTONOMOUS)' }
+      : { on: Boolean(sa.dream_on_idle), locked: false, title: 'Run Pass 2 dream-time even when no new sessions need consolidation' };
+
+    let allowWeb;
+    if (policy === 'autonomous') {
+      allowWeb = { on: true, locked: true, title: 'Forced ON by AUTONOMOUS policy' };
+    } else if (policy === 'read_only') {
+      allowWeb = webWired
+        ? { on: Boolean(sa.allow_web), locked: false, title: 'Allow read-only web lookup during epistemic verification' }
+        : { on: false, locked: true, title: 'Read-only web scoping is only wired for Claude and Hermes' };
+    } else {
+      allowWeb = { on: false, locked: true, title: 'Disabled in KIROKU_ONLY' };
+    }
+
+    let unscoped;
+    if (policy === 'autonomous') {
+      unscoped = { on: true, locked: true, needsWaiver: false, title: 'Forced ON by AUTONOMOUS policy' };
+    } else if (policy === 'read_only') {
+      unscoped = mechReadOnly
+        ? { on: false, locked: true, needsWaiver: false, title: `Harness "${h || 'unknown'}" mechanically enforces READ_ONLY` }
+        : {
+          on: Boolean(sa.allow_unrestricted_tools),
+          locked: false,
+          needsWaiver: !sa.allow_unrestricted_tools,
+          title: 'Harness cannot mechanically enforce READ_ONLY — enable to waive or switch to Claude/Hermes/Codex',
+        };
+    } else {
+      unscoped = mechScoped
+        ? { on: false, locked: true, needsWaiver: false, title: `Harness "${h || 'unknown'}" mechanically enforces KIROKU_ONLY` }
+        : {
+          on: Boolean(sa.allow_unrestricted_tools),
+          locked: false,
+          needsWaiver: !sa.allow_unrestricted_tools,
+          title: 'Harness cannot mechanically enforce KIROKU_ONLY — enable to waive or switch to a scoped harness',
+        };
+    }
+
+    let singlePass;
+    if (policy === 'kiroku_only') {
+      singlePass = { on: true, locked: true, title: 'Forced ON in KIROKU_ONLY (always single-pass memory consolidation)' };
+    } else if (!mechScoped) {
+      singlePass = { on: true, locked: true, title: 'Forced ON — harness lacks a mechanically scoped Pass 1 sandbox' };
+    } else {
+      singlePass = { on: Boolean(sa.single_pass), locked: false, title: 'Combine consolidation and dream-time into a single pass instead of isolated Pass 1 + Pass 2' };
+    }
+
+    const pass2Locked = policy === 'kiroku_only';
+    return { policy, dreamIdle, allowWeb, unscoped, singlePass, pass2Locked, needsWaiver: Boolean(unscoped.needsWaiver) };
+  }
+
+  function latestSleepRunFor(agentId) {
+    const st = state.sleepState;
+    if (!st || !st.exists || !Array.isArray(st.results)) return null;
+    for (let i = st.results.length - 1; i >= 0; i -= 1) {
+      if (sameAgent(st.results[i].agent_id, agentId)) return st.results[i];
+    }
+    return null;
+  }
+
+  function formatSleepRelTime(iso) {
+    if (!iso) return '';
+    const t = Date.parse(iso);
+    if (!Number.isFinite(t)) return '';
+    const diff = Math.max(0, Math.round((Date.now() - t) / 1000));
+    if (diff < 60) return 'just now';
+    if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+    return `${Math.floor(diff / 86400)}d ago`;
+  }
+
+  async function openAgentLastDream(agentId, btn) {
+    if (btn) btn.disabled = true;
+    try {
+      const rows = await invoke('list_episodes', {
+        query: null,
+        author: agentId,
+        category: null,
+        epistemicStatus: null,
+        dreamOnly: true,
+        limit: 1,
+        offset: 0,
+      });
+      if (!rows || !rows.length) {
+        showToast(`No dream or sleep consolidation episodes recorded for ${String(agentId).toUpperCase()} yet.`);
+        return;
+      }
+      const ep = rows[0];
+      state.dreamOnlyFilter = false;
+      state.selectedAuthor = agentId;
+      state.selectedEpistemicStatus = 'all';
+      mountStatusFilterSelect();
+      switchView('chronicle');
+      state.feedMode = 'episodes';
+      [['subtab-episodes', 'episodes'], ['subtab-chapters', 'chapters'], ['subtab-raw', 'raw']].forEach(([id, m]) => {
+        $(id).classList.toggle('active', m === 'episodes');
+        $(id).setAttribute('aria-pressed', String(m === 'episodes'));
+      });
+      state.pinnedItem = { mode: 'episodes', item: ep };
+      state.selectedEpisode = ep;
+      if (state.overview && state.overview.lineages) {
+        renderLineageBars(state.overview.lineages);
+        renderHatchBar(state.overview.lineages);
+      }
+      await loadFeed();
+      const row = [...$('episode-list').children].find((n) => n.dataset.id === ep.id);
+      if (row) { row.scrollIntoView({ block: 'nearest' }); row.focus({ preventScroll: true }); }
+    } catch (err) {
+      reportFault('OPEN LAST DREAM FAILED')(err);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function openAgentAllDreams(agentId) {
+    state.selectedAuthor = agentId;
+    state.dreamOnlyFilter = true;
+    state.selectedEpistemicStatus = 'all';
+    state.pinnedItem = null;
+    mountStatusFilterSelect();
+    switchView('chronicle');
+    state.feedMode = 'episodes';
+    [['subtab-episodes', 'episodes'], ['subtab-chapters', 'chapters'], ['subtab-raw', 'raw']].forEach(([id, m]) => {
+      $(id).classList.toggle('active', m === 'episodes');
+      $(id).setAttribute('aria-pressed', String(m === 'episodes'));
+    });
+    if (state.overview && state.overview.lineages) {
+      renderLineageBars(state.overview.lineages);
+      renderHatchBar(state.overview.lineages);
+    }
+    $('episode-list').scrollTop = 0;
+    await loadFeed();
   }
 
   function renderDreaming() {
@@ -7193,6 +7373,42 @@
       'Hard wall-clock cap per headless sleep pass (min 30s).',
       makeStepper(d.sleep_timeout_secs || 300, { min: 30, max: 3600, step: 30, unit: 's' }, (v) => { d.sleep_timeout_secs = v; })
     ));
+
+    const sandboxInp = el('input', 'tact-input');
+    sandboxInp.type = 'text';
+    sandboxInp.value = d.sleep_sandbox_dir || '';
+    sandboxInp.placeholder = d.default_sleep_sandbox_display || '~/.local/share/kiroku/.sleep_sandbox';
+    sandboxInp.autocomplete = 'off';
+    sandboxInp.spellcheck = false;
+    sandboxInp.setAttribute('aria-label', 'Root sleep sandbox directory');
+    const syncAgentWorkdirPlaceholders = () => {
+      document.querySelectorAll('.dream-workdir-input').forEach((inp) => {
+        inp.placeholder = resolveDreamWorkdirPlaceholder(d, inp.dataset.agent || '');
+      });
+      document.querySelectorAll('.dream-shared-tag').forEach((tag) => {
+        const agentId = tag.dataset.agent || '';
+        const sa = (d.sleep_agents || []).find((x) => sameAgent(x.agent_id, agentId));
+        tag.classList.toggle('hidden', !(d.sleep_shared_workspace && sa && !sa.workdir));
+      });
+    };
+    sandboxInp.addEventListener('input', () => {
+      d.sleep_sandbox_dir = sandboxInp.value.trim() || null;
+      syncAgentWorkdirPlaceholders();
+      renderSettingsDiff();
+    });
+    gCadence.appendChild(makeRow(
+      'Root Sleep Sandbox (`sleep.sandbox_dir`)',
+      'Parent folder for per-lineage `<root>/<agent>/` sandboxes and default Pass 2 workspaces.',
+      sandboxInp
+    ));
+    gCadence.appendChild(makeRow(
+      'Shared Dream Workspace (`sleep.shared_workspace`)',
+      'Experimental: default Pass 2 to `<root>/shared` across lineages (serialized with `.workspace.lock`; Pass 1 stays isolated).',
+      makeToggle(Boolean(d.sleep_shared_workspace), (v) => {
+        d.sleep_shared_workspace = v;
+        syncAgentWorkdirPlaceholders();
+      })
+    ));
     if (state.ops) {
       const qRow = el('div', 'hero-card-row');
       qRow.append(
@@ -7222,6 +7438,7 @@
       gAgents.appendChild(el('div', 'mono-dim', 'No [[sleep.agents]] entries in config.toml. Unlisted lineages spend no quota.'));
     } else {
       d.sleep_agents.forEach((sa) => {
+        const eff = effectiveSleepPermissions(sa);
         const card = el('div', 'dream-agent-card');
         card.dataset.agent = (sa.agent_id || '').toLowerCase();
         card.style.borderLeft = `4px solid ${colorFor(sa.agent_id)}`;
@@ -7248,10 +7465,10 @@
             { value: 'read_only', label: 'READ_ONLY', sub: 'Epistemic inspect', color: token('cyan') },
             { value: 'autonomous', label: 'AUTONOMOUS', sub: 'Full dream-lab', color: token('amber') },
           ],
-          sa.tool_policy || 'kiroku_only',
+          eff.policy,
           (nextVal) => {
             sa.tool_policy = nextVal;
-            renderSettingsDiff();
+            renderDreaming();
           }
         );
         labelControl(polSel, `Tool policy for ${sa.agent_id}`);
@@ -7267,6 +7484,82 @@
         const headActions = el('div', 'dream-agent-actions');
         headActions.append(polSel, btnRun, btnRemove);
         head.append(idBox, headActions);
+
+        // Live dream cycle telemetry + direct log / chronicle navigation
+        const run = latestSleepRunFor(sa.agent_id);
+        const statusStrip = el('div', 'dream-status-strip');
+        const statusLeft = el('div', 'dream-status-left');
+        const runPill = el('span', 'dream-run-pill');
+        if (run) {
+          const stCode = String(run.status || 'unknown').toLowerCase();
+          const whenIso = run.finished_at || run.started_at || (state.sleepState && state.sleepState.last_run_at) || '';
+          const rel = formatSleepRelTime(whenIso);
+          const dur = Number.isFinite(run.duration_secs) ? fmtDurShort(run.duration_secs) : '';
+          let tone = 'idle';
+          let glyph = '○';
+          let label = stCode.replace(/_/g, ' ').toUpperCase();
+          if (stCode === 'ok') {
+            tone = 'ok'; glyph = '✓'; label = 'OK';
+          } else if (stCode === 'skipped_idle') {
+            tone = 'idle'; glyph = '○'; label = 'IDLE';
+          } else if (stCode === 'running') {
+            tone = 'running'; glyph = '●'; label = 'RUNNING';
+          } else if (stCode === 'would_run') {
+            tone = 'idle'; glyph = '◎'; label = 'DRY RUN';
+          } else if (stCode === 'auth_error') {
+            tone = 'err'; glyph = '⚠'; label = 'AUTH ERROR';
+          } else if (stCode === 'blocked_unrestricted_harness' || stCode === 'workspace_busy') {
+            tone = 'warn'; glyph = '⚠';
+          } else {
+            tone = 'err'; glyph = '⚠';
+          }
+          runPill.classList.add(tone);
+          runPill.textContent = [ `${glyph} ${label}`, rel, dur ].filter(Boolean).join(' · ');
+          const metaParts = [];
+          if (whenIso) metaParts.push(`Last run: ${whenIso}`);
+          if (run.execution_mode) metaParts.push(`Mode: ${run.execution_mode}`);
+          if (Number.isFinite(run.pending_sessions)) metaParts.push(`Pending sessions: ${run.pending_sessions}`);
+          if (run.exit_code != null) metaParts.push(`Exit code: ${run.exit_code}`);
+          runPill.title = metaParts.join(' · ');
+        } else if (state.sleepState && state.sleepState.status === 'running') {
+          runPill.classList.add('running');
+          runPill.textContent = '● CYCLE IN PROGRESS';
+        } else {
+          runPill.classList.add('idle');
+          runPill.textContent = '○ NO RUN RECORDED';
+        }
+        statusLeft.appendChild(runPill);
+        if (eff.needsWaiver) {
+          const wPill = el('span', 'dream-waiver-pill', 'PAUSED · WAIVER REQUIRED');
+          wPill.title = eff.unscoped.title;
+          statusLeft.appendChild(wPill);
+        }
+
+        const statusActions = el('div', 'dream-status-actions');
+        if (run && run.log_filename) {
+          const btnLog = el('button', 'dream-link-btn', 'LOG');
+          btnLog.type = 'button';
+          btnLog.title = `Open ${run.log_filename}`;
+          btnLog.addEventListener('click', () => {
+            invoke('open_local_path', { target: `sleep_log:${run.log_filename}` })
+              .catch(reportFault('OPEN SLEEP LOG FAILED'));
+          });
+          statusActions.appendChild(btnLog);
+        }
+        const btnLastDream = el('button', 'dream-link-btn', 'LAST DREAM →');
+        btnLastDream.type = 'button';
+        btnLastDream.title = `Open ${sa.agent_id}'s most recent dream or sleep consolidation episode`;
+        btnLastDream.addEventListener('click', () => openAgentLastDream(sa.agent_id, btnLastDream));
+        const btnAllDreams = el('button', 'dream-link-btn', 'ALL DREAMS');
+        btnAllDreams.type = 'button';
+        btnAllDreams.title = `Filter 01 CHRONICLE to ${sa.agent_id}'s dream and sleep consolidation episodes`;
+        btnAllDreams.addEventListener('click', () => openAgentAllDreams(sa.agent_id));
+        statusActions.append(btnLastDream, btnAllDreams);
+        statusStrip.append(statusLeft, statusActions);
+
+        const errExcerptText = run && (run.error_excerpt || run.error) ? String(run.error_excerpt || run.error).trim() : '';
+        const errBox = errExcerptText ? el('div', 'dream-error-excerpt', errExcerptText) : null;
+        if (errBox) errBox.title = errExcerptText;
 
         let hermesRow = null;
         if (isHermes) {
@@ -7285,46 +7578,73 @@
         }
 
         const perms = el('div', 'dream-perm-grid');
-        const addPerm = (label, field, warn) => {
+        const addPerm = (label, field, spec, warn) => {
           const btn = el('button', 'perm-chip-btn' + (warn ? ' warn' : ''));
           btn.type = 'button';
           const flag = el('span');
           btn.append(el('span', '', label), flag);
-          const sync = () => {
-            btn.classList.toggle('on', !!sa[field]);
-            btn.setAttribute('aria-pressed', String(!!sa[field]));
-            flag.textContent = sa[field] ? 'ON' : 'OFF';
-          };
-          btn.addEventListener('click', () => { sa[field] = !sa[field]; sync(); renderSettingsDiff(); });
-          sync();
+          btn.classList.toggle('on', Boolean(spec.on));
+          btn.classList.toggle('locked', Boolean(spec.locked));
+          btn.classList.toggle('needs-waiver', Boolean(spec.needsWaiver));
+          btn.disabled = Boolean(spec.locked);
+          btn.title = spec.title || '';
+          btn.setAttribute('aria-pressed', String(Boolean(spec.on)));
+          flag.textContent = spec.on ? 'ON' : 'OFF';
+          if (!spec.locked) {
+            btn.addEventListener('click', () => {
+              sa[field] = !sa[field];
+              renderDreaming();
+            });
+          }
           perms.appendChild(btn);
         };
-        addPerm('DREAM IDLE', 'dream_on_idle');
-        addPerm('ALLOW WEB', 'allow_web');
-        addPerm('UNRESTRICTED', 'allow_unrestricted_tools', true);
-        addPerm('SINGLE PASS', 'single_pass');
+        addPerm('DREAM IDLE', 'dream_on_idle', eff.dreamIdle, false);
+        addPerm('ALLOW WEB', 'allow_web', eff.allowWeb, false);
+        addPerm('UNSCOPED CLI', 'allow_unrestricted_tools', eff.unscoped, true);
+        addPerm('SINGLE PASS', 'single_pass', eff.singlePass, false);
 
         const fields = el('div', 'dream-field-grid');
-        const wdWrap = el('div', 'dream-field');
-        wdWrap.appendChild(el('span', 'meta-k', 'PASS 2 WORKDIR'));
-        const wdInp = el('input', 'tact-input');
+        const wdWrap = el('div', 'dream-field' + (eff.pass2Locked ? ' locked' : ''));
+        const wdHead = el('div', 'dream-field-head');
+        wdHead.appendChild(el('span', 'meta-k', 'PASS 2 WORKDIR'));
+        const sharedTag = el('span', 'dream-shared-tag' + (d.sleep_shared_workspace && !sa.workdir ? '' : ' hidden'), 'SHARED');
+        sharedTag.dataset.agent = sa.agent_id;
+        wdHead.appendChild(sharedTag);
+        wdWrap.appendChild(wdHead);
+        const wdInp = el('input', 'tact-input dream-workdir-input');
+        wdInp.dataset.agent = sa.agent_id;
         wdInp.setAttribute('aria-label', `Pass 2 workdir for ${sa.agent_id}`);
         wdInp.value = sa.workdir || '';
-        wdInp.placeholder = '~/.local/share/kiroku/.sleep_sandbox';
-        wdInp.addEventListener('input', (e) => { sa.workdir = e.target.value.trim() || null; renderSettingsDiff(); });
+        wdInp.placeholder = resolveDreamWorkdirPlaceholder(d, sa.agent_id);
+        wdInp.disabled = eff.pass2Locked;
+        if (eff.pass2Locked) wdInp.title = 'Pass 2 workdir is only used in READ_ONLY or AUTONOMOUS mode';
+        wdInp.addEventListener('input', (e) => {
+          sa.workdir = e.target.value.trim() || null;
+          sharedTag.classList.toggle('hidden', !(d.sleep_shared_workspace && !sa.workdir));
+          renderSettingsDiff();
+        });
         wdWrap.appendChild(wdInp);
 
-        const agWrap = el('div', 'dream-field');
+        const agWrap = el('div', 'dream-field' + (eff.pass2Locked ? ' locked' : ''));
         agWrap.appendChild(el('span', 'meta-k', 'DREAM AGENDA'));
         const agInp = el('input', 'tact-input');
         agInp.setAttribute('aria-label', `Dream agenda for ${sa.agent_id}`);
         agInp.value = sa.agenda || '';
         agInp.placeholder = 'Optional Pass 2 focus / curiosity prompt';
+        agInp.disabled = eff.pass2Locked;
+        if (eff.pass2Locked) agInp.title = 'Dream agenda is only used in READ_ONLY or AUTONOMOUS mode';
         agInp.addEventListener('input', (e) => { sa.agenda = e.target.value.trim() || null; renderSettingsDiff(); });
         agWrap.appendChild(agInp);
 
         fields.append(wdWrap, agWrap);
-        card.append(head, ...(hermesRow ? [hermesRow] : []), perms, fields);
+        card.append(
+          head,
+          statusStrip,
+          ...(errBox ? [errBox] : []),
+          ...(hermesRow ? [hermesRow] : []),
+          perms,
+          fields
+        );
         gAgents.appendChild(card);
       });
     }
@@ -9866,6 +10186,8 @@
       ['[sleep] interval_hours', orig.sleep_interval_hours, d.sleep_interval_hours],
       ['[sleep] idle_mins', orig.sleep_idle_mins, d.sleep_idle_mins],
       ['[sleep] timeout_secs', orig.sleep_timeout_secs, d.sleep_timeout_secs],
+      ['[sleep] sandbox_dir', orig.sleep_sandbox_dir || null, d.sleep_sandbox_dir || null],
+      ['[sleep] shared_workspace', Boolean(orig.sleep_shared_workspace), Boolean(d.sleep_shared_workspace)],
       ['[markdown] enabled', orig.markdown_enabled, d.markdown_enabled],
       ['[markdown] include_private_episodes', orig.markdown_include_private_episodes, d.markdown_include_private_episodes],
       ['[markdown] include_self_core', orig.markdown_include_self_core, d.markdown_include_self_core],
@@ -9989,6 +10311,8 @@
       ['sleep', 'interval_hours', orig.sleep_interval_hours, d.sleep_interval_hours],
       ['sleep', 'idle_mins', orig.sleep_idle_mins, d.sleep_idle_mins],
       ['sleep', 'timeout_secs', orig.sleep_timeout_secs, d.sleep_timeout_secs],
+      ['sleep', 'sandbox_dir', orig.sleep_sandbox_dir || null, d.sleep_sandbox_dir || null],
+      ['sleep', 'shared_workspace', Boolean(orig.sleep_shared_workspace), Boolean(d.sleep_shared_workspace)],
       ['markdown', 'enabled', orig.markdown_enabled, d.markdown_enabled],
       ['markdown', 'include_private_episodes', orig.markdown_include_private_episodes, d.markdown_include_private_episodes],
       ['markdown', 'include_self_core', orig.markdown_include_self_core, d.markdown_include_self_core],
@@ -10119,16 +10443,18 @@
     const prevCfg = state.configOriginal ? JSON.parse(JSON.stringify(state.configOriginal)) : null;
     try {
       const res = await invoke('save_config_patch', { req });
-      const [cfg, ops, rig, ids] = await Promise.all([
+      const [cfg, ops, rig, slp, ids] = await Promise.all([
         invoke('get_config_redacted'),
         invoke('get_ops_snapshot'),
         invoke('get_rigor_snapshot'),
+        invoke('get_sleep_state'),
         invoke('get_agent_identities'),
       ]);
       state.configOriginal = cfg;
       state.configDraft = JSON.parse(JSON.stringify(cfg));
       state.ops = ops;
       state.rigorSnap = rig;
+      state.sleepState = slp;
       state.agentIdentities = {};
       ids.forEach((it) => { state.agentIdentities[(it.agent_id || '').toLowerCase()] = it; });
       renderConfigPath(cfg);
@@ -11251,7 +11577,7 @@
         sub: '04 Dreaming · [sleep] & [[sleep.agents]]',
         val: d ? (d.sleep_enabled ? `ON · ${d.sleep_interval_hours}h` : 'OFF') : '',
         valTone: d ? onTone(d.sleep_enabled) : '',
-        keywords: 'sleep dreaming consolidation tool_policy kiroku_only read_only autonomous sandbox two pass agenda workdir',
+        keywords: 'sleep dreaming consolidation tool_policy kiroku_only read_only autonomous sandbox sandbox_dir shared_workspace two pass agenda workdir dream logs',
         hint: 'DREAM',
         run: () => jumpToDreaming('sleep'),
       },
@@ -12553,6 +12879,7 @@
     switchView('chronicle');
     if (state.selectedAuthor && state.selectedAuthor !== item.author_agent) setAuthorFilter(null);
     if (state.selectedEpistemicStatus !== 'all') { state.selectedEpistemicStatus = 'all'; mountStatusFilterSelect(); }
+    if (state.dreamOnlyFilter) state.dreamOnlyFilter = false;
     const mode = hit.kind === 'raw' ? 'raw' : hit.kind === 'chapter' ? 'chapters' : 'episodes';
     if (state.feedMode !== mode) setFeedMode(mode);
     state.pinnedItem = { mode, item };
@@ -12836,12 +13163,22 @@
   function setFeedMode(mode) {
     state.feedMode = mode;
     state.pinnedItem = null;
+    if (mode !== 'episodes' && state.dreamOnlyFilter) state.dreamOnlyFilter = false;
     [['subtab-episodes', 'episodes'], ['subtab-chapters', 'chapters'], ['subtab-raw', 'raw']].forEach(([id, m]) => {
       $(id).classList.toggle('active', mode === m);
       $(id).setAttribute('aria-pressed', String(mode === m));
     });
     $('episode-list').scrollTop = 0;
     return loadFeed();
+  }
+
+  const dreamFilterPillBtn = $('dream-filter-pill');
+  if (dreamFilterPillBtn) {
+    dreamFilterPillBtn.addEventListener('click', () => {
+      state.dreamOnlyFilter = false;
+      state.pinnedItem = null;
+      loadFeed();
+    });
   }
 
   // ---- WIRE EVENTS ----

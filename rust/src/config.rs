@@ -637,6 +637,13 @@ pub struct SleepSection {
     /// Per-lineage subprocess timeout in seconds (default 300s).
     #[serde(default = "default_sleep_timeout_secs")]
     pub timeout_secs: u64,
+    /// Configurable root sleep sandbox directory (supports `~`; defaults to `<data_dir>/.sleep_sandbox`).
+    #[serde(default)]
+    pub sandbox_dir: Option<String>,
+    /// Experimental flag (default `false`): when `true`, agents without an explicit `agent.workdir`
+    /// sequentially share `<sandbox_root>/shared` for Pass 2 under `.workspace.lock`.
+    #[serde(default)]
+    pub shared_workspace: bool,
     /// Explicit list of lineages to consolidate automatically (zero quota spent on unlisted lineages).
     #[serde(default)]
     pub agents: Vec<SleepAgentConfig>,
@@ -659,7 +666,98 @@ impl Default for SleepSection {
             interval_hours: default_sleep_interval_hours(),
             idle_mins: default_sleep_idle_mins(),
             timeout_secs: default_sleep_timeout_secs(),
+            sandbox_dir: None,
+            shared_workspace: false,
             agents: Vec::new(),
+        }
+    }
+}
+
+impl SleepSection {
+    /// Sanitize an agent/lineage ID into a single safe ASCII path segment (`[a-z0-9_-]`),
+    /// stripping/collapsing everything else and falling back to `"default"` if empty.
+    /// Never returns `.`, `..`, or any path separator.
+    pub fn sanitize_sandbox_segment(agent_id: &str) -> String {
+        let lower = agent_id.trim().to_ascii_lowercase();
+        let mut out = String::with_capacity(lower.len());
+        let mut prev_sep = false;
+        for ch in lower.chars() {
+            if ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' || ch == '-' {
+                out.push(ch);
+                prev_sep = false;
+            } else if !out.is_empty() && !prev_sep {
+                out.push('-');
+                prev_sep = true;
+            }
+        }
+        let trimmed = out.trim_matches('-');
+        if trimmed.is_empty()
+            || trimmed == "."
+            || trimmed == ".."
+            || trimmed.chars().all(|c| c == '-' || c == '_')
+        {
+            return DEFAULT_AGENT_ID.to_string();
+        }
+        let bounded = if trimmed.len() > 64 {
+            trimmed[..64].trim_end_matches('-')
+        } else {
+            trimmed
+        };
+        if bounded.is_empty() || bounded.chars().all(|c| c == '-' || c == '_') {
+            DEFAULT_AGENT_ID.to_string()
+        } else {
+            bounded.to_string()
+        }
+    }
+
+    /// Resolve the root sleep sandbox directory: uses `sandbox_dir` (expanding `~`, joining relative
+    /// paths onto `data_dir`) when configured and non-empty, else `<data_dir>/.sleep_sandbox`.
+    pub fn resolve_sandbox_root(&self, data_dir: &Path) -> PathBuf {
+        if let Some(raw) = self
+            .sandbox_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let expanded = expand_tilde(raw);
+            if expanded.is_relative() {
+                data_dir.join(expanded)
+            } else {
+                expanded
+            }
+        } else {
+            data_dir.join(".sleep_sandbox")
+        }
+    }
+
+    /// Resolve the per-lineage sleep sandbox subdirectory `<sandbox_root>/<sanitized_agent_id>`.
+    pub fn resolve_agent_sandbox_dir(&self, data_dir: &Path, agent_id: &str) -> PathBuf {
+        self.resolve_sandbox_root(data_dir)
+            .join(Self::sanitize_sandbox_segment(agent_id))
+    }
+
+    /// Resolve an agent's Pass 2 working directory:
+    /// returns `(path, is_managed_sandbox, is_shared_workspace)`.
+    pub fn resolve_agent_workdir(
+        &self,
+        data_dir: &Path,
+        agent_id: &str,
+        explicit_workdir: Option<&str>,
+    ) -> (PathBuf, bool, bool) {
+        if let Some(raw) = explicit_workdir.map(str::trim).filter(|s| !s.is_empty()) {
+            (expand_tilde(raw), false, false)
+        } else if self.shared_workspace {
+            (
+                self.resolve_sandbox_root(data_dir).join("shared"),
+                true,
+                true,
+            )
+        } else {
+            (
+                self.resolve_agent_sandbox_dir(data_dir, agent_id),
+                true,
+                false,
+            )
         }
     }
 }
@@ -2661,4 +2759,108 @@ pub fn embedder_runtime_config_hash(cfg: &ChronicleConfig) -> String {
     });
     let digest = Sha256::digest(full.to_string().as_bytes());
     hex::encode(&digest[..8])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sleep_section_sandbox_resolution_and_sanitization() {
+        let data_dir = PathBuf::from("/tmp/kiroku-test-data");
+
+        // 1. Default sandbox_root -> <data_dir>/.sleep_sandbox
+        let def = SleepSection::default();
+        assert_eq!(def.sandbox_dir, None);
+        assert!(!def.shared_workspace);
+        assert_eq!(
+            def.resolve_sandbox_root(&data_dir),
+            data_dir.join(".sleep_sandbox")
+        );
+
+        // 2. Custom absolute, relative, and tilde sandbox_dir
+        let custom_abs = SleepSection {
+            sandbox_dir: Some("/var/tmp/custom-dream-box".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            custom_abs.resolve_sandbox_root(&data_dir),
+            PathBuf::from("/var/tmp/custom-dream-box")
+        );
+
+        let custom_rel = SleepSection {
+            sandbox_dir: Some("dreams/sandbox".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            custom_rel.resolve_sandbox_root(&data_dir),
+            data_dir.join("dreams/sandbox")
+        );
+
+        let custom_tilde = SleepSection {
+            sandbox_dir: Some("~/kiroku-dreams".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            custom_tilde.resolve_sandbox_root(&data_dir),
+            home_dir().join("kiroku-dreams")
+        );
+
+        // Blank whitespace sandbox_dir falls back to default
+        let blank_sd = SleepSection {
+            sandbox_dir: Some("   ".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            blank_sd.resolve_sandbox_root(&data_dir),
+            data_dir.join(".sleep_sandbox")
+        );
+
+        // 3. Per-lineage subfolder vs shared workspace vs explicit workdir override
+        let (wd_iso, is_sb, is_shared) = def.resolve_agent_workdir(&data_dir, "Neon", None);
+        assert_eq!(wd_iso, data_dir.join(".sleep_sandbox").join("neon"));
+        assert!(is_sb);
+        assert!(!is_shared);
+
+        let shared_cfg = SleepSection {
+            sandbox_dir: Some("/var/tmp/dream-root".to_string()),
+            shared_workspace: true,
+            ..Default::default()
+        };
+        let (wd_shared, is_sb2, is_shared2) =
+            shared_cfg.resolve_agent_workdir(&data_dir, "opus", None);
+        assert_eq!(wd_shared, PathBuf::from("/var/tmp/dream-root/shared"));
+        assert!(is_sb2);
+        assert!(is_shared2);
+
+        // Explicit agent.workdir overrides both per-lineage and shared_workspace
+        let (wd_explicit, is_sb3, is_shared3) =
+            shared_cfg.resolve_agent_workdir(&data_dir, "opus", Some("~/Projects/lab"));
+        assert_eq!(wd_explicit, home_dir().join("Projects/lab"));
+        assert!(!is_sb3);
+        assert!(!is_shared3);
+
+        // 4. Malicious agent_id path traversal sanitization
+        for bad in ["..", ".", "/", "\\", "../../../", "   ", "---", "___"] {
+            assert_eq!(
+                SleepSection::sanitize_sandbox_segment(bad),
+                "default",
+                "expected fallback default for {bad:?}"
+            );
+        }
+        let trav = SleepSection::sanitize_sandbox_segment("../../etc/passwd");
+        assert!(!trav.contains('/'));
+        assert!(!trav.contains('\\'));
+        assert!(!trav.contains(".."));
+        assert_eq!(trav, "etc-passwd");
+        let trav_dir = def.resolve_agent_sandbox_dir(&data_dir, "../../etc/passwd");
+        assert_eq!(
+            trav_dir.parent(),
+            Some(data_dir.join(".sleep_sandbox").as_path())
+        );
+        assert_eq!(
+            SleepSection::sanitize_sandbox_segment("Opus 4.5 / Dreamer_1"),
+            "opus-4-5-dreamer_1"
+        );
+    }
 }

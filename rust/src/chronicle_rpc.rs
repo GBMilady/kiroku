@@ -492,6 +492,10 @@ fn dispatch_typed(
             let author = opt_str(params, "author");
             let category = opt_str(params, "category");
             let epistemic_status = opt_str(params, "epistemic_status");
+            let dream_only = params
+                .get("dream_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let limit = parse_limit(params, 100, MAX_RPC_LIMIT);
             let offset = parse_offset(params);
             serde_json::to_value(rpc_list_episodes(
@@ -500,6 +504,7 @@ fn dispatch_typed(
                 author.as_deref(),
                 category.as_deref(),
                 epistemic_status.as_deref(),
+                dream_only,
                 limit,
                 offset,
             )?)
@@ -945,12 +950,14 @@ fn rpc_index_progress(store: &ChronicleStore) -> Result<IndexProgressSnapshot> {
 // 3. chronicle/list_episodes
 // ============================================================================
 
+#[allow(clippy::too_many_arguments)]
 fn rpc_list_episodes(
     store: &ChronicleStore,
     query: Option<&str>,
     author: Option<&str>,
     category: Option<&str>,
     epistemic_status: Option<&str>,
+    dream_only: bool,
     limit: usize,
     offset: usize,
 ) -> Result<Vec<EpisodeRow>> {
@@ -983,6 +990,25 @@ fn rpc_list_episodes(
         } else {
             ""
         };
+        let dream_clause = if dream_only {
+            "AND (
+                lower(tags_json) LIKE '%\"dream\"%'
+                OR lower(tags_json) LIKE '%\"dream-time\"%'
+                OR lower(tags_json) LIKE '%\"dreaming\"%'
+                OR lower(tags_json) LIKE '%\"sleep\"%'
+                OR lower(tags_json) LIKE '%\"sleep-consolidation\"%'
+                OR lower(tags_json) LIKE '%\"memory-consolidation\"%'
+                OR lower(tags_json) LIKE '%\"consolidation\"%'
+                OR lower(tags_json) LIKE '%\"reflection\"%'
+                OR lower(tags_json) LIKE '%\"morning-note\"%'
+                OR lower(title) LIKE '%dream%'
+                OR lower(title) LIKE '%sleep consolidation%'
+                OR lower(title) LIKE '%sleep pass%'
+                OR lower(title) LIKE '%morning episode%'
+            )"
+        } else {
+            ""
+        };
 
         let mut args = SqlArgs::default();
         args.bind(author.map(str::to_string));
@@ -1009,6 +1035,7 @@ fn rpc_list_episodes(
                AND (?1 IS NULL OR author_agent = ?1)
                AND (?2 IS NULL OR category = ?2)
                {status_clause}
+               {dream_clause}
                {match_clause}
              ORDER BY {rank} occurred_at DESC, id
              LIMIT ?4 OFFSET ?5"
