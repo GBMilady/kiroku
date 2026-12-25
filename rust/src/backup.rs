@@ -1877,7 +1877,286 @@ pub fn run_scheduled_backup(config: &ChronicleConfig) -> Result<Value> {
         );
     }
     let _ = save_sync_state(config, &state);
+    if !had_error {
+        // Delayed post-migration backup cleanup & dead temp-file sweep (Issue #38):
+        // strictly gated on grace window >= pre_migration_retention_days + clean verify + newer regular backup.
+        if let Ok(gc_res) = run_stale_artifact_gc(config, true, false) {
+            out.insert("delayed_gc".into(), gc_res);
+        }
+    }
     out.insert("scheduler_status".into(), json!(status));
     out.insert("ran_at".into(), json!(ran_at));
     Ok(Value::Object(out))
+}
+
+fn dir_or_file_size(p: &Path) -> u64 {
+    if p.is_symlink() {
+        return 0;
+    }
+    if p.is_file() {
+        return fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    }
+    let mut total = 0u64;
+    if let Ok(rd) = fs::read_dir(p) {
+        for e in rd.flatten() {
+            total += dir_or_file_size(&e.path());
+        }
+    }
+    total
+}
+
+fn entry_timestamp_utc(p: &Path) -> Option<chrono::DateTime<Utc>> {
+    if p.is_dir() {
+        let mpath = p.join("manifest.json");
+        if let Ok(raw) = fs::read_to_string(&mpath)
+            && let Ok(v) = serde_json::from_str::<Value>(&raw)
+            && let Some(ts) = v["created_at"].as_str()
+            && let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts)
+        {
+            return Some(dt.with_timezone(&Utc));
+        }
+    }
+    fs::metadata(p)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .map(chrono::DateTime::<Utc>::from)
+}
+
+fn latest_regular_backup_timestamp(config: &ChronicleConfig) -> Option<chrono::DateTime<Utc>> {
+    let mut newest: Option<chrono::DateTime<Utc>> = None;
+    let mut roots = vec![config.data_dir.join("backups").join("chronicle")];
+    for d in configured_backup_dests(config) {
+        let c = d.join("chronicle");
+        if !roots.contains(&c) {
+            roots.push(c);
+        }
+    }
+    for root in roots {
+        let Ok(rd) = fs::read_dir(&root) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir()
+                && p.join("manifest.json").is_file()
+                && let Some(dt) = entry_timestamp_utc(&p)
+                && newest.is_none_or(|cur| dt > cur)
+            {
+                newest = Some(dt);
+            }
+        }
+    }
+    newest
+}
+
+fn is_stale_temp_artifact(name: &str) -> bool {
+    name.starts_with(".kiroku-backup-stage-")
+        || name.starts_with(".kiroku-restore-")
+        || name.starts_with(".staging-")
+        || name.starts_with(".maintenance_cache.") && name.ends_with(".tmp")
+        || name.starts_with(".latest.json.tmp.")
+        || name.starts_with(".sync_state.json.tmp.")
+        || name.starts_with("draft-") && name.ends_with(".db")
+}
+
+/// Inspect stale artifacts under `<data_dir>` (`backups/pre-migration/`, dead `>1h` temp files,
+/// and scratch `extracted/` directory) without deleting anything (Issue #38).
+pub fn inspect_stale_artifacts(config: &ChronicleConfig) -> Value {
+    run_stale_artifact_gc(config, false, false).unwrap_or_else(|e| {
+        json!({
+            "error": e.to_string(),
+        })
+    })
+}
+
+/// Inspect or safely prune stale artifacts under `<data_dir>` (Issue #38).
+///
+/// **Three Ironclad Safety Gates** for `backups/pre-migration/` auto-pruning:
+/// 1. `config.backup.pre_migration_retention_days > 0` AND snapshot age >= retention days,
+/// 2. Live `verify_integrity_for_agent(..., include_raw=true)` passes with `anomaly_count == 0`,
+/// 3. At least one verified regular backup snapshot exists that is strictly newer than the pre-migration snapshot.
+///
+/// Never touches `models/`, active DB files, or regular retained snapshots.
+/// `extracted/` is ONLY removed when `apply && include_extracted` are both explicitly true.
+pub fn run_stale_artifact_gc(
+    config: &ChronicleConfig,
+    apply: bool,
+    include_extracted: bool,
+) -> Result<Value> {
+    let now = Utc::now();
+    let retention_days = config.backup.pre_migration_retention_days;
+    let latest_regular = latest_regular_backup_timestamp(config);
+
+    // Check DB integrity read-only (zero mutation!) before ever considering pre-migration pruning
+    let db_verified_clean = if config.db_path().is_file() {
+        Connection::open_with_flags(
+            config.db_path(),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()
+        .and_then(|conn| {
+            crate::integrity::verify_integrity_for_agent(
+                &conn,
+                &config.data_dir,
+                config.integrity_key.as_deref(),
+                None,
+                true,
+                None,
+            )
+            .ok()
+        })
+        .is_some_and(|v| v["ok"].as_bool() == Some(true) && v["anomaly_count"].as_u64() == Some(0))
+    } else {
+        false
+    };
+
+    let mut pre_mig_total_bytes = 0u64;
+    let mut pre_mig_eligible = Vec::new();
+    let mut pre_mig_preserved = Vec::new();
+    let mut pre_mig_pruned = Vec::new();
+    let mut freed_bytes = 0u64;
+
+    let pre_root = config.data_dir.join("backups").join("pre-migration");
+    if pre_root.is_dir()
+        && let Ok(rd) = fs::read_dir(&pre_root)
+    {
+        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for p in entries {
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let sz = dir_or_file_size(&p);
+            pre_mig_total_bytes += sz;
+            let age_dt = entry_timestamp_utc(&p);
+            let age_days = age_dt
+                .map(|dt| (now - dt).num_seconds().max(0) as u64 / 86_400)
+                .unwrap_or(0);
+            let has_newer_regular = age_dt.is_some_and(|dt| latest_regular.is_some_and(|r| r > dt));
+
+            let reason_blocked: Option<&str> = if retention_days == 0 {
+                Some("retention_disabled")
+            } else if !db_verified_clean {
+                Some("integrity_not_verified_clean")
+            } else if age_days < retention_days {
+                Some("within_grace_window")
+            } else if !has_newer_regular {
+                Some("no_newer_regular_backup")
+            } else {
+                None
+            };
+
+            if let Some(reason) = reason_blocked {
+                pre_mig_preserved.push(json!({
+                    "name": name,
+                    "size_bytes": sz,
+                    "age_days": age_days,
+                    "reason": reason,
+                }));
+            } else {
+                pre_mig_eligible.push(json!({
+                    "name": name,
+                    "size_bytes": sz,
+                    "age_days": age_days,
+                }));
+                if apply {
+                    let removed = if p.is_dir() {
+                        fs::remove_dir_all(&p).is_ok()
+                    } else {
+                        fs::remove_file(&p).is_ok()
+                    };
+                    if removed {
+                        freed_bytes += sz;
+                        pre_mig_pruned.push(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // Dead temporary files / abandoned staging dirs older than 1 hour
+    let mut temp_candidates = Vec::new();
+    let mut temp_total_bytes = 0u64;
+    let mut temp_pruned = Vec::new();
+    let temp_cutoff = now - chrono::Duration::hours(1);
+    for scan_dir in [
+        config.data_dir.clone(),
+        config.data_dir.join("backups"),
+        config.data_dir.join("backups").join("chronicle"),
+    ] {
+        let Ok(rd) = fs::read_dir(&scan_dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !is_stale_temp_artifact(name) {
+                continue;
+            }
+            if let Some(dt) = entry_timestamp_utc(&p)
+                && dt < temp_cutoff
+            {
+                let sz = dir_or_file_size(&p);
+                temp_total_bytes += sz;
+                temp_candidates.push(json!({
+                    "path": p.to_string_lossy(),
+                    "size_bytes": sz,
+                }));
+                if apply {
+                    let removed = if p.is_dir() {
+                        fs::remove_dir_all(&p).is_ok()
+                    } else {
+                        fs::remove_file(&p).is_ok()
+                    };
+                    if removed {
+                        freed_bytes += sz;
+                        temp_pruned.push(p.to_string_lossy().to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // Scratch `extracted/` directory (reported always; deleted ONLY on explicit `--apply --include-extracted`)
+    let extracted_dir = config.extracted_dir();
+    let extracted_bytes = if extracted_dir.is_dir() {
+        dir_or_file_size(&extracted_dir)
+    } else {
+        0
+    };
+    let mut extracted_pruned = false;
+    if apply
+        && include_extracted
+        && extracted_dir.is_dir()
+        && fs::remove_dir_all(&extracted_dir).is_ok()
+    {
+        freed_bytes += extracted_bytes;
+        extracted_pruned = true;
+    }
+
+    Ok(json!({
+        "applied": apply,
+        "retention_days": retention_days,
+        "db_verified_clean": db_verified_clean,
+        "has_regular_backup": latest_regular.is_some(),
+        "pre_migration": {
+            "total_bytes": pre_mig_total_bytes,
+            "eligible": pre_mig_eligible,
+            "preserved": pre_mig_preserved,
+            "pruned": pre_mig_pruned,
+        },
+        "stale_temp": {
+            "total_bytes": temp_total_bytes,
+            "candidates": temp_candidates,
+            "pruned": temp_pruned,
+        },
+        "extracted_scratch": {
+            "exists": extracted_dir.is_dir(),
+            "size_bytes": extracted_bytes,
+            "pruned": extracted_pruned,
+        },
+        "freed_bytes": freed_bytes,
+    }))
 }

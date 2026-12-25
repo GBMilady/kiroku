@@ -2479,6 +2479,7 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
             "auto_int8_threshold": crate::config::AUTO_INT8_VECTOR_THRESHOLD,
         },
         "backups": backup_status_report(config),
+        "storage_hygiene": crate::backup::inspect_stale_artifacts(config),
         "transcript_sources": {
             "antigravity": {
                 "dirs": config.antigravity_dirs.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>(),

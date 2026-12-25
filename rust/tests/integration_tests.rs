@@ -20204,3 +20204,347 @@ fn test_issue_37_tiered_full_vs_slim_zstd_backups_and_restore() {
     assert!(!slim_snap.join("chronicle.db.zst").exists());
     assert!(slim_snap.join("chronicle-slim.db.zst").is_file());
 }
+
+#[test]
+fn test_issue_38_delayed_post_migration_cleanup_and_gc_safety_gates() {
+    let td = tempfile::tempdir().unwrap();
+    let cfg = ChronicleConfig::for_test(td.path().join("data"));
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+    let ep = store
+        .record_episode(
+            "Migration GC Safety Test",
+            "Verify 3-day grace window, clean verify gate, and post-migration regular backup gate.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    drop(store);
+
+    // Create a fresh pre-migration backup (< 3 days) AND an aged one (5 days old)
+    let pre_root = cfg.data_dir.join("backups").join("pre-migration");
+    fs::create_dir_all(&pre_root).unwrap();
+    let fresh_snap = pre_root.join("v2-to-v3-fresh");
+    fs::create_dir_all(&fresh_snap).unwrap();
+    fs::write(
+        fresh_snap.join("manifest.json"),
+        json!({ "created_at": chrono::Utc::now().to_rfc3339() }).to_string(),
+    )
+    .unwrap();
+    fs::write(fresh_snap.join("chronicle.db.gz"), b"fresh-bytes").unwrap();
+
+    let aged_snap = pre_root.join("v2-to-v3-aged");
+    fs::create_dir_all(&aged_snap).unwrap();
+    let five_days_ago = (chrono::Utc::now() - chrono::Duration::days(5)).to_rfc3339();
+    fs::write(
+        aged_snap.join("manifest.json"),
+        json!({ "created_at": five_days_ago }).to_string(),
+    )
+    .unwrap();
+    fs::write(aged_snap.join("chronicle.db.gz"), b"aged-bytes-12345").unwrap();
+
+    // Seed scratch extracted/ and models/ to verify neither is touched by default GC
+    let ext_dir = cfg.extracted_dir();
+    fs::create_dir_all(&ext_dir).unwrap();
+    fs::write(ext_dir.join("stats.json"), b"{}").unwrap();
+    let model_dir = cfg.data_dir.join("models").join("user-chosen-model");
+    fs::create_dir_all(&model_dir).unwrap();
+    fs::write(model_dir.join("model.onnx"), b"keep-me").unwrap();
+
+    // Gate 3 check: NO newer regular backup yet -> aged_snap MUST be preserved!
+    let gc_no_bk = kiroku::backup::run_stale_artifact_gc(&cfg, true, false).unwrap();
+    assert_eq!(gc_no_bk["db_verified_clean"], json!(true));
+    assert_eq!(
+        gc_no_bk["pre_migration"]["pruned"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert!(
+        aged_snap.exists(),
+        "must not prune without a newer regular backup"
+    );
+    assert!(fresh_snap.exists());
+
+    // Now take a real regular backup (strictly newer than aged_snap)
+    let bk_dest = cfg.data_dir.join("backups");
+    let _ = kiroku::backup::backup_chronicle(&cfg, &[bk_dest], 7, 2, true).unwrap();
+
+    // Gate 2 check: tamper DB out-of-band -> aged_snap MUST still be preserved!
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE episodes SET narrative = 'tampered out of band' WHERE id = ?1",
+                rusqlite::params![ep.id],
+            )
+            .unwrap();
+    }
+    let gc_tampered = kiroku::backup::run_stale_artifact_gc(&cfg, true, false).unwrap();
+    assert_eq!(gc_tampered["db_verified_clean"], json!(false));
+    assert_eq!(
+        gc_tampered["pre_migration"]["pruned"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert!(
+        aged_snap.exists(),
+        "must NEVER prune pre-migration backup when verify fails"
+    );
+
+    // Restore original narrative so verify passes cleanly again
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE episodes SET narrative = 'Verify 3-day grace window, clean verify gate, and post-migration regular backup gate.' WHERE id = ?1",
+                rusqlite::params![ep.id],
+            )
+            .unwrap();
+    }
+
+    // Dry-run check: reports aged_snap eligible without deleting it
+    let gc_dry = kiroku::backup::run_stale_artifact_gc(&cfg, false, false).unwrap();
+    assert_eq!(gc_dry["applied"], json!(false));
+    assert_eq!(
+        gc_dry["pre_migration"]["eligible"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(aged_snap.exists());
+
+    // Apply check: ALL 3 gates pass -> prunes aged_snap, keeps fresh_snap, keeps extracted/ & models/
+    let gc_apply = kiroku::backup::run_stale_artifact_gc(&cfg, true, false).unwrap();
+    assert_eq!(gc_apply["applied"], json!(true));
+    assert_eq!(
+        gc_apply["pre_migration"]["pruned"],
+        json!(["v2-to-v3-aged"])
+    );
+    assert!(!aged_snap.exists());
+    assert!(
+        fresh_snap.exists(),
+        "fresh pre-migration backup within 3-day grace window must stay"
+    );
+    assert!(
+        ext_dir.exists(),
+        "extracted/ must stay unless --include-extracted is passed"
+    );
+    assert!(model_dir.exists(), "models/ must NEVER be touched by GC");
+
+    // Explicit --include-extracted cleans scratch extracted/ while still leaving models/ untouched
+    let gc_ext = kiroku::backup::run_stale_artifact_gc(&cfg, true, true).unwrap();
+    assert_eq!(gc_ext["extracted_scratch"]["pruned"], json!(true));
+    assert!(!ext_dir.exists());
+    assert!(model_dir.exists());
+}
+
+#[test]
+fn test_storage_pass_legacy_v1410_upgrade_migration_end_to_end() {
+    use kiroku::embedder::{VectorStorageFormat, detect_vector_format, encode_vector};
+
+    let td = tempfile::tempdir().unwrap();
+    let mut cfg = ChronicleConfig::for_test(td.path().join("legacy_data"));
+    cfg.embedding_backend = "hash".into();
+    cfg.embedding_dims = Some(64);
+    cfg.integrity_key = Some(b"legacy-v1410-upgrade-hmac-key".to_vec());
+
+    // 1. Seed a genuine store, then regress its physical layout to exact v1.4.10 on-disk format:
+    //    - content-storing raw_index_fts (with raw_index_fts_content shadow table)
+    //    - plaintext TEXT raw_index.content
+    //    - raw legacy f32 embeddings.vector blobs
+    //    - NO kv_meta table, NO idx_embeddings_type_model_updated index
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+    let ep = store
+        .record_episode(
+            "Pre-upgrade v1.4.10 episode",
+            "Important historical memory from before the v1.4.11 storage pass.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let legacy_raw_body = "Historical transcript turn from v1.4.10 discussing silicon memory pipelines and FTS5 migration safety. ".repeat(5);
+    let raw_turn = RawTurn {
+        id: "leg:c1:0".into(),
+        conversation_id: "leg:c1".into(),
+        step_index: 0,
+        role: "user".into(),
+        occurred_at: "2026-12-20T09:00:00Z".into(),
+        local_date: "2026-12-20".into(),
+        thread_title: "Legacy v1.4.10 Session".into(),
+        workspace: "Kiroku".into(),
+        content: legacy_raw_body.clone(),
+        author_agent: "neon".into(),
+        model_name: "gemini-4-neon".into(),
+        thread_kind: "direct".into(),
+        is_subagent: false,
+        char_count: legacy_raw_body.chars().count(),
+    };
+    store.index_raw_turns(&[raw_turn], true).unwrap();
+    drop(store);
+
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        // Rewrite embeddings to raw legacy f32 blobs
+        let mut stmt = raw_conn
+            .prepare("SELECT item_type, item_id, chunk_ix, dims, vector FROM embeddings")
+            .unwrap();
+        let rows: Vec<(String, String, i64, i64, Vec<u8>)> = stmt
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        drop(stmt);
+        for (it, id, ix, d, blob) in rows {
+            let mut f32_v = Vec::new();
+            assert!(kiroku::embedder::decode_vector_into(
+                &blob, d as usize, &mut f32_v
+            ));
+            raw_conn
+                .execute(
+                    "UPDATE embeddings SET vector = ?1 WHERE item_type=?2 AND item_id=?3 AND chunk_ix=?4",
+                    rusqlite::params![encode_vector(&f32_v), it, id, ix],
+                )
+                .unwrap();
+        }
+        // Rewrite raw_index.content to legacy plaintext TEXT
+        raw_conn
+            .execute(
+                "UPDATE raw_index SET content = ?1 WHERE id = 'leg:c1:0'",
+                rusqlite::params![&legacy_raw_body],
+            )
+            .unwrap();
+        // Recreate legacy content-storing raw_index_fts & drop kv_meta + new index
+        raw_conn
+            .execute_batch(
+                r#"
+                DROP TABLE IF EXISTS kv_meta;
+                DROP INDEX IF EXISTS idx_embeddings_type_model_updated;
+                DROP TABLE IF EXISTS raw_index_fts;
+                CREATE VIRTUAL TABLE raw_index_fts USING fts5(
+                    id UNINDEXED, thread_title, content, local_date, role,
+                    tokenize='porter unicode61'
+                );
+                INSERT INTO raw_index_fts(id, thread_title, content, local_date, role)
+                    SELECT id, thread_title, content, local_date, role FROM raw_index;
+                "#,
+            )
+            .unwrap();
+        let legacy_shadow: i64 = raw_conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name='raw_index_fts_content'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            legacy_shadow, 1,
+            "simulated v1.4.10 DB must start with raw_index_fts_content"
+        );
+    }
+
+    // 2. Open with upgraded binary -> seamless migration, ZERO integrity anomalies, ZERO false drift!
+    let upgraded = ChronicleStore::open(cfg.clone()).unwrap();
+    let ver1 = upgraded.verify_integrity(Some("neon"), true).unwrap();
+    assert_eq!(ver1["ok"], json!(true));
+    assert_eq!(ver1["anomaly_count"], json!(0));
+
+    let doc1 = kiroku::setup::run_doctor(&cfg).unwrap();
+    assert_eq!(
+        doc1["embedder"]["vector_drift"]["rechunk_required"],
+        json!(false),
+        "upgrading from v1.4.10 must seed kv_meta fingerprint with zero false-positive drift alarm"
+    );
+
+    // Verify FTS upgraded cleanly to contentless_delete=1 (raw_index_fts_content gone) & FTS search still works!
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        let shadow_after: i64 = raw_conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name='raw_index_fts_content'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(shadow_after, 0);
+    }
+    let fts_hits = upgraded
+        .search(
+            "silicon memory pipelines FTS5 migration",
+            SearchOpts {
+                caller_agent: Some("neon"),
+                mode: "fts",
+                scopes: Some(vec!["raw_index".into()]),
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(fts_hits.iter().any(|h| h.item_id == "leg:c1:0"));
+
+    // 3. Compact in place (#35 vector repack + #36 zstd raw_index + FTS5 optimize + VACUUM)
+    let rep = upgraded
+        .repack_embeddings(kiroku::storage::VALID_SCOPES, false)
+        .unwrap();
+    assert_eq!(rep["repacked"], json!(2));
+    let comp = upgraded.compact_raw_storage(true, true).unwrap();
+    assert_eq!(comp["compressed_rows"], json!(1));
+
+    // Verify HMAC integrity STILL 100% ok, on-disk formats upgraded, and hybrid search finds BOTH items!
+    let ver2 = upgraded.verify_integrity(Some("neon"), true).unwrap();
+    assert_eq!(ver2["ok"], json!(true));
+    assert_eq!(ver2["anomaly_count"], json!(0));
+    let sem_ep = upgraded
+        .search(
+            "historical memory storage pass",
+            SearchOpts {
+                caller_agent: Some("neon"),
+                mode: "hybrid",
+                scopes: Some(vec!["episodes".into()]),
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(sem_ep.iter().any(|h| h.item_id == ep.id));
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        let rb: Vec<u8> = raw_conn
+            .query_row(
+                "SELECT vector FROM embeddings WHERE item_type='raw_index' AND item_id='leg:c1:0'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            detect_vector_format(&rb, 64),
+            Some(VectorStorageFormat::Int8)
+        );
+    }
+
+    // 4. Tiered Zstd backup + slim restore round-trip on upgraded keyed HMAC DB!
+    drop(upgraded);
+    let mut bk_cfg = cfg.clone();
+    bk_cfg.backup.compression = "zstd".into();
+    bk_cfg.backup.keep_full_snapshots = 0; // slim-only restore stress test
+    let bk_dest = td.path().join("bk");
+    let bk = kiroku::backup::backup_chronicle(&bk_cfg, &[bk_dest], 7, 2, true).unwrap();
+    let snap = PathBuf::from(bk["destinations"][0]["destination"].as_str().unwrap());
+
+    let mut rest_cfg = ChronicleConfig::for_test(td.path().join("restored_data"));
+    rest_cfg.integrity_key = cfg.integrity_key.clone();
+    let rest = kiroku::backup::restore_chronicle(&rest_cfg, &snap, true, false).unwrap();
+    assert_eq!(rest["episodes"], json!(1));
+    assert_eq!(rest["epistemic_integrity"]["ok"], json!(true));
+}

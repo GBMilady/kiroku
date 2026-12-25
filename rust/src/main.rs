@@ -483,6 +483,16 @@ enum Commands {
         no_vacuum: bool,
     },
 
+    /// Inspect or safely prune expired pre-migration backups (after 3-day verified grace window) and dead temp files (dry-run by default)
+    Gc {
+        /// Actually remove eligible expired pre-migration backups and dead temp files (default is dry-run)
+        #[arg(long)]
+        apply: bool,
+        /// Also remove the scratch `<data_dir>/extracted/` directory when `--apply` is passed
+        #[arg(long)]
+        include_extracted: bool,
+    },
+
     /// Check settled unreviewed sessions for first-person sleep consolidation (per-lineage or all lineages)
     Pending {
         /// Lineage agent_id to inspect (omit to summarize all lineages)
@@ -1276,6 +1286,13 @@ fn run_cli() -> Result<()> {
                     "raw_index": raw_res,
                 }))?
             );
+        }
+        Commands::Gc {
+            apply,
+            include_extracted,
+        } => {
+            let res = kiroku::backup::run_stale_artifact_gc(&cfg, apply, include_extracted)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
         }
         Commands::Pending {
             agent,
