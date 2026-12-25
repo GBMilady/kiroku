@@ -212,6 +212,7 @@
     factExpandAll: false,
     factCollapsedOverrides: new Map(),
     factExpandedId: null,
+    factRevIdx: new Map(),
     factHistoryCache: new Map(),
     configOriginal: null,
     configDraft: null,
@@ -4441,7 +4442,10 @@
     const reqLimit = append
       ? FACT_LIMIT
       : (live && state.facts.length > FACT_LIMIT ? Math.min(LIVE_MAX_KEEP, state.facts.length) : FACT_LIMIT);
-    if (live && !append) state.factHistoryCache.clear();
+    if (live && !append) {
+      state.factHistoryCache.clear();
+      state.factRevIdx.clear();
+    }
     if (append) {
       if (state.factsLoadingMore) return;
       state.factsLoadingMore = true;
@@ -4709,118 +4713,228 @@
     const dr = el('div', 'fact-drawer');
     dr.dataset.drawerFor = f.id;
 
-    const valEl = el('div', 'fact-drawer-val');
-    valEl.appendChild(renderFactValueRich(f.object));
-    dr.appendChild(valEl);
-
-    if (f.notes) {
-      dr.appendChild(el('div', 'fact-drawer-notes', f.notes));
-    }
-
-    if (rigorBadges(f).length || f.evidence_basis) {
-      const rrow = el('div', 'fact-rigor-row');
-      rrow.append(...rigorBadges(f));
-      if (f.evidence_basis) rrow.appendChild(el('span', 'tag-chip', `basis:${f.evidence_basis}`));
-      dr.appendChild(rrow);
-    }
-    if (f.evidence_ref || f.rival_refutation || f.reconsider_if) {
-      const rdet = el('div', 'fact-rigor-detail');
-      if (f.evidence_ref) rdet.appendChild(el('div', '', `REF: ${f.evidence_ref}`));
-      if (f.rival_refutation) rdet.appendChild(el('div', '', `RIVAL: ${f.rival_refutation}`));
-      if (f.reconsider_if) rdet.appendChild(el('div', '', `RECONSIDER IF: ${f.reconsider_if}`));
-      dr.appendChild(rdet);
-    }
-
-    const bar = el('div', 'fact-drawer-bar');
-    const meta = el('div', 'fact-drawer-meta');
-    meta.append(makeFactScopePill(f.scope), makeFactAuthorPill(f.author_agent));
-    if (f.confidence < 1) meta.appendChild(el('span', 'fact-conf-pill', `${Math.round(f.confidence * 100)}%`));
-    const dateSpan = el('span', '');
-    dateSpan.append(document.createTextNode('valid '), stampEl(f.valid_from, 'date', ''));
-    if (f.valid_to) dateSpan.append(document.createTextNode(' → '), stampEl(f.valid_to, 'date', ''));
-    meta.appendChild(dateSpan);
-
-    const acts = el('div', 'fact-drawer-acts');
-    const copyBtn = el('button', 'fact-act-btn', 'COPY');
-    copyBtn.type = 'button';
-    copyBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      copyText(`${f.subject}.${f.predicate} = ${f.object}`, 'Fact copied');
-    });
-    acts.appendChild(copyBtn);
-    if (f.source_episode_id) {
-      const srcBtn = el('button', 'fact-act-btn', 'SOURCE EPISODE →');
-      srcBtn.type = 'button';
-      srcBtn.title = `Open grounding episode ${f.source_episode_id}`;
-      srcBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        openFactSourceEpisode(f.source_episode_id, srcBtn);
-      });
-      acts.appendChild(srcBtn);
-    }
-    bar.append(meta, acts);
-    dr.appendChild(bar);
-
     const histCount = Number(f.history_count || 1);
-    if (histCount > 1) {
-      const hBox = el('div', 'fact-hist-box');
-      const hHd = el('div', 'fact-hist-hd');
-      hHd.appendChild(el('span', '', `BI-TEMPORAL HISTORY (${histCount} REVISIONS)`));
-      const hSeg = el('div', 'fact-hist-seg');
-      [
-        [false, 'PLAIN'],
-        [true, 'DIFF'],
-      ].forEach(([isDiff, lbl]) => {
-        const b = el('button', state.factDiffMode === isDiff ? 'active' : '', lbl);
-        b.type = 'button';
-        b.setAttribute('aria-pressed', String(state.factDiffMode === isDiff));
-        b.addEventListener('click', (e) => {
-          e.stopPropagation();
-          if (state.factDiffMode === isDiff) return;
-          state.factDiffMode = isDiff;
-          renderFacts({ force: true });
-        });
-        hSeg.appendChild(b);
-      });
-      hHd.appendChild(hSeg);
-      hBox.appendChild(hHd);
+    const cache = histCount > 1 ? state.factHistoryCache.get(factHistoryKey(f)) : null;
+    const rows = cache && Array.isArray(cache.rows) && cache.rows.length ? cache.rows : null;
+    const total = rows ? rows.length : histCount;
 
-      const cache = state.factHistoryCache.get(factHistoryKey(f));
-      if (!cache || cache.loading) {
-        hBox.appendChild(el('div', 'mono-dim', 'Loading revision history…'));
-      } else if (cache.error) {
-        hBox.appendChild(el('div', 'mono-dim', `History unavailable: ${cache.error}`));
-      } else if (cache.rows && cache.rows.length) {
-        const tl = el('div', 'fact-tl');
-        const total = cache.rows.length;
-        cache.rows.forEach((rev, i) => {
-          const verNum = total - i;
-          const isCur = rev.is_active && i === 0;
-          const item = el('div', 'fact-tl-item' + (isCur ? ' cur' : ''));
-          item.appendChild(el('span', 'fact-tl-dot'));
-          const tMeta = el('div', 'fact-tl-meta');
-          tMeta.appendChild(el('span', 'fact-tl-ver', `v${verNum}`));
-          const spanLabel = isCur
-            ? `${fmtFactShortDate(rev.valid_from)} · CURRENT`
-            : `${fmtFactShortDate(rev.valid_from)}${rev.valid_to ? ` → ${fmtFactShortDate(rev.valid_to)}` : ''}${rev.superseded_by ? ' · SUPERSEDED' : ' · RETIRED'}`;
-          tMeta.appendChild(el('span', '', spanLabel));
-          tMeta.appendChild(makeAgentAvatar(rev.author_agent, { size: 14, cornerBadge: false }));
-          tMeta.appendChild(el('span', '', rev.author_agent));
-          const body = el('div', 'fact-tl-body');
-          const prior = cache.rows[i + 1];
-          if (state.factDiffMode && prior) {
-            body.appendChild(renderWordDiffFragment(prior.object, rev.object));
-          } else {
-            body.appendChild(document.createTextNode(rev.object));
-          }
-          item.append(tMeta, body);
-          tl.appendChild(item);
-        });
-        hBox.appendChild(tl);
+    let btnOlder = null;
+    let btnNewer = null;
+    let btnLatest = null;
+    let verLbl = null;
+    let statusEl = null;
+    let plainBtn = null;
+    let diffBtn = null;
+    let range = null;
+
+    if (histCount > 1) {
+      const sBox = el('div', 'fact-scrub-box');
+      const sTop = el('div', 'fact-scrub-top');
+      const nav = el('div', 'fact-scrub-nav');
+
+      btnOlder = el('button', 'core-rev-step', '‹');
+      btnOlder.type = 'button';
+      btnOlder.title = 'Older revision';
+      verLbl = el('span', 'fact-scrub-ver', '');
+      btnNewer = el('button', 'core-rev-step', '›');
+      btnNewer.type = 'button';
+      btnNewer.title = 'Newer revision';
+      btnLatest = el('button', 'fact-act-btn hidden', 'LATEST');
+      btnLatest.type = 'button';
+      btnLatest.title = 'Jump back to latest revision';
+      nav.append(btnOlder, verLbl, btnNewer, btnLatest);
+
+      const sMeta = el('div', 'fact-scrub-meta');
+      statusEl = el('span', '', '');
+      sMeta.appendChild(statusEl);
+
+      const hSeg = el('div', 'fact-hist-seg');
+      plainBtn = el('button', '', 'PLAIN');
+      plainBtn.type = 'button';
+      plainBtn.title = 'Show clean revision text';
+      diffBtn = el('button', '', 'DIFF');
+      diffBtn.type = 'button';
+      hSeg.append(plainBtn, diffBtn);
+
+      sTop.append(nav, sMeta, hSeg);
+      sBox.appendChild(sTop);
+
+      if (rows && rows.length > 2) {
+        const rail = el('div', 'fact-scrub-rail');
+        const oldest = rows[rows.length - 1];
+        const newest = rows[0];
+        range = el('input', 'fact-scrub-range');
+        range.type = 'range';
+        range.min = '1';
+        range.max = String(rows.length);
+        range.step = '1';
+        range.setAttribute('aria-label', `Scrub revision history for ${f.subject}.${f.predicate}`);
+        range.addEventListener('click', (e) => e.stopPropagation());
+        rail.append(
+          el('span', '', `v1 ${fmtFactShortDate(oldest.valid_from)}`),
+          range,
+          el('span', '', `v${rows.length} ${fmtFactShortDate(newest.valid_from)}`)
+        );
+        sBox.appendChild(rail);
       }
-      dr.appendChild(hBox);
+      dr.appendChild(sBox);
     }
 
+    const valEl = el('div', 'fact-drawer-val');
+    const extrasHost = el('div', '');
+    extrasHost.style.display = 'contents';
+    const bar = el('div', 'fact-drawer-bar');
+    dr.append(valEl, extrasHost, bar);
+
+    const syncRevView = () => {
+      const rawIdx = state.factRevIdx.get(f.id) || 0;
+      const revIdx = rows ? Math.max(0, Math.min(rawIdx, rows.length - 1)) : 0;
+      const shown = rows ? rows[revIdx] : f;
+      const prior = rows && revIdx + 1 < rows.length ? rows[revIdx + 1] : null;
+      const verNum = total - revIdx;
+      const isLatest = revIdx === 0;
+
+      if (verLbl) {
+        verLbl.textContent = `v${verNum} / ${total}`;
+        verLbl.classList.toggle('hist', !isLatest);
+      }
+      if (btnOlder) btnOlder.disabled = !rows || revIdx >= rows.length - 1;
+      if (btnNewer) btnNewer.disabled = !rows || revIdx <= 0;
+      if (btnLatest) btnLatest.classList.toggle('hidden', isLatest || !rows);
+      if (range) {
+        range.value = String(verNum);
+        range.classList.toggle('hist', !isLatest);
+      }
+      if (statusEl) {
+        if (!cache || cache.loading) {
+          statusEl.className = 'mono-dim';
+          statusEl.textContent = `Loading ${histCount} revisions…`;
+        } else if (cache.error) {
+          statusEl.className = 'mono-dim';
+          statusEl.textContent = `History error: ${cache.error}`;
+        } else {
+          statusEl.className = '';
+          statusEl.textContent = shown.is_active && isLatest
+            ? `${fmtFactShortDate(shown.valid_from)} · CURRENT`
+            : `${fmtFactShortDate(shown.valid_from)}${shown.valid_to ? ` → ${fmtFactShortDate(shown.valid_to)}` : ''}${shown.superseded_by ? ' · SUPERSEDED' : ' · RETIRED'}`;
+        }
+      }
+      if (plainBtn && diffBtn) {
+        const diffAllowed = Boolean(rows && prior);
+        const effDiff = Boolean(state.factDiffMode && diffAllowed);
+        plainBtn.classList.toggle('active', !effDiff);
+        plainBtn.setAttribute('aria-pressed', String(!effDiff));
+        diffBtn.classList.toggle('active', effDiff);
+        diffBtn.setAttribute('aria-pressed', String(effDiff));
+        diffBtn.disabled = !diffAllowed;
+        diffBtn.setAttribute('data-tip', diffAllowed ? `Diff v${verNum} against v${verNum - 1}` : 'No earlier revision to diff against');
+      }
+
+      clear(valEl);
+      if (state.factDiffMode && prior) {
+        valEl.appendChild(renderWordDiffFragment(prior.object, shown.object));
+      } else {
+        valEl.appendChild(renderFactValueRich(shown.object));
+      }
+
+      clear(extrasHost);
+      if (shown.notes) {
+        extrasHost.appendChild(el('div', 'fact-drawer-notes', shown.notes));
+      }
+      if (rigorBadges(shown).length || shown.evidence_basis) {
+        const rrow = el('div', 'fact-rigor-row');
+        rrow.append(...rigorBadges(shown));
+        if (shown.evidence_basis) rrow.appendChild(el('span', 'tag-chip', `basis:${shown.evidence_basis}`));
+        extrasHost.appendChild(rrow);
+      }
+      if (shown.evidence_ref || shown.rival_refutation || shown.reconsider_if) {
+        const rdet = el('div', 'fact-rigor-detail');
+        if (shown.evidence_ref) rdet.appendChild(el('div', '', `REF: ${shown.evidence_ref}`));
+        if (shown.rival_refutation) rdet.appendChild(el('div', '', `RIVAL: ${shown.rival_refutation}`));
+        if (shown.reconsider_if) rdet.appendChild(el('div', '', `RECONSIDER IF: ${shown.reconsider_if}`));
+        extrasHost.appendChild(rdet);
+      }
+
+      clear(bar);
+      const meta = el('div', 'fact-drawer-meta');
+      meta.append(makeFactScopePill(shown.scope), makeFactAuthorPill(shown.author_agent));
+      if (shown.confidence < 1) meta.appendChild(el('span', 'fact-conf-pill', `${Math.round(shown.confidence * 100)}%`));
+      const dateSpan = el('span', '');
+      dateSpan.append(document.createTextNode('valid '), stampEl(shown.valid_from, 'date', ''));
+      if (shown.valid_to) dateSpan.append(document.createTextNode(' → '), stampEl(shown.valid_to, 'date', ''));
+      meta.appendChild(dateSpan);
+
+      const acts = el('div', 'fact-drawer-acts');
+      const copyBtn = el('button', 'fact-act-btn', 'COPY');
+      copyBtn.type = 'button';
+      copyBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        copyText(`${shown.subject}.${shown.predicate} = ${shown.object}`, 'Fact copied');
+      });
+      acts.appendChild(copyBtn);
+      if (shown.source_episode_id) {
+        const srcBtn = el('button', 'fact-act-btn', 'SOURCE EPISODE →');
+        srcBtn.type = 'button';
+        srcBtn.title = `Open grounding episode ${shown.source_episode_id}`;
+        srcBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          openFactSourceEpisode(shown.source_episode_id, srcBtn);
+        });
+        acts.appendChild(srcBtn);
+      }
+      bar.append(meta, acts);
+    };
+
+    if (btnOlder) {
+      btnOlder.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (!rows) return;
+        const cur = state.factRevIdx.get(f.id) || 0;
+        if (cur < rows.length - 1) { state.factRevIdx.set(f.id, cur + 1); syncRevView(); }
+      });
+    }
+    if (btnNewer) {
+      btnNewer.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (!rows) return;
+        const cur = state.factRevIdx.get(f.id) || 0;
+        if (cur > 0) { state.factRevIdx.set(f.id, cur - 1); syncRevView(); }
+      });
+    }
+    if (btnLatest) {
+      btnLatest.addEventListener('click', (e) => {
+        e.stopPropagation();
+        state.factRevIdx.set(f.id, 0);
+        syncRevView();
+      });
+    }
+    if (plainBtn) {
+      plainBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (!state.factDiffMode) return;
+        state.factDiffMode = false;
+        syncRevView();
+      });
+    }
+    if (diffBtn) {
+      diffBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (state.factDiffMode || diffBtn.disabled) return;
+        state.factDiffMode = true;
+        syncRevView();
+      });
+    }
+    if (range) {
+      range.addEventListener('input', (e) => {
+        e.stopPropagation();
+        const chosenVer = Number(range.value);
+        const nextIdx = Math.max(0, Math.min(rows.length - 1, rows.length - chosenVer));
+        state.factRevIdx.set(f.id, nextIdx);
+        syncRevView();
+      });
+    }
+
+    syncRevView();
     return dr;
   }
 
