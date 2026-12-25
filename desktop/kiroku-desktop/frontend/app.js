@@ -183,7 +183,7 @@
     graphHistory: [],
     graph: null,
     graphAllMode: true,
-    graph3dMode: true,
+    graph3dMode: false,
     graphMaxHops: 2,
     graphTransform: { x: 0, y: 0, scale: 1 },
     _labelEase: new Map(),
@@ -4089,43 +4089,197 @@
     if (vp) vp.setAttribute('transform', graphViewportTransform());
   }
 
-  // Focus node in the middle, neighbours in columns either side, nearest hop innermost.
-  // Cards never overlap; `fit` shrinks the whole sheet when it outgrows the stage.
+  // Organic 360-degree radial + force-relaxed 2D layout:
+  // Hop 0 sits at the heart, connected branches radiate naturally across the full width AND height
+  // of the canvas with deterministic AABB non-overlap relaxation (zero rigid spreadsheet rows!).
   function layoutGraph2D(gData, stageW, stageH, cardH) {
-    const COL_W = 206, ROW_H = cardH + 12, FIRST = 265;
-    const cx = stageW / 2, cy = stageH / 2;
+    const cx = stageW / 2;
+    const cy = stageH / 2;
     const pos = new Map();
-    const perCol = Math.max(3, Math.floor((stageH - 24) / ROW_H));
-    const parentSide = new Map();
-    const sides = { '-1': [], 1: [] };
+    if (!gData.nodes.length) {
+      state._svgFrame = { cx, cy, fit: 1 };
+      return pos;
+    }
+
+    const adj = new Map();
+    gData.nodes.forEach((n) => adj.set(n.id, []));
+    gData.edges.forEach((e) => {
+      if (adj.has(e.src_id) && adj.has(e.target_id)) {
+        adj.get(e.src_id).push(e.target_id);
+        adj.get(e.target_id).push(e.src_id);
+      }
+    });
+
+    const aspect = Math.max(1.18, Math.min(1.85, (stageW || 900) / Math.max(360, stageH || 540)));
+    const ringRy = [0, 170, 325, 480, 635];
+    const ringRx = ringRy.map((ry) => Math.round(ry * Math.min(1.52, aspect * 0.96)));
+
+    const byHop = new Map();
     gData.nodes.forEach((n) => {
-      if (n.hop === 0) { pos.set(n.id, { x: cx, y: cy }); return; }
-      let side = sides['-1'].length <= sides[1].length ? -1 : 1;
-      if (n.hop >= 2) {
-        const link = gData.edges.find((e) => (e.src_id === n.id && parentSide.has(e.target_id)) || (e.target_id === n.id && parentSide.has(e.src_id)));
-        const want = link && parentSide.get(link.src_id === n.id ? link.target_id : link.src_id);
-        if (want && sides[want].length < sides[-want].length + perCol) side = want;
-      }
-      parentSide.set(n.id, side);
-      sides[side].push(n);
+      const h = Math.max(0, Math.min(4, Number(n.hop) || 0));
+      if (!byHop.has(h)) byHop.set(h, []);
+      byHop.get(h).push(n);
     });
-    let cols = 0;
-    [-1, 1].forEach((side) => {
-      const list = sides[side]; // nodes arrive sorted by hop
-      let col = 0;
-      for (let i = 0; i < list.length; col++) {
-        const hop = list[i].hop;
-        let run = list.slice(i, i + perCol);
-        const split = run.findIndex((n) => n.hop !== hop);
-        if (split > 0) run = run.slice(0, split); // start each hop on its own column
-        const gap = Math.min(ROW_H * 1.6, (stageH - 24) / run.length);
-        run.forEach((n, r) => pos.set(n.id, { x: cx + side * (FIRST + col * COL_W), y: cy + (r - (run.length - 1) / 2) * gap }));
-        i += run.length;
-      }
-      cols = Math.max(cols, col);
+
+    const sim = new Map();
+    const angles = new Map();
+    const makeNodeSim = (n, x, y) => {
+      const isSel = state.orbit.selectedId === n.id;
+      const isProm = isSel || n.hop === 0;
+      const rLabel = state.evidenceOverlay ? nodeRigorLabel(n) : '';
+      const w = isSel ? 232 : (n.hop === 0 ? 218 : 186);
+      const h = rLabel ? (isProm ? 78 : 66) : (isProm ? 66 : 56);
+      const entry = { n, x, y, w, h, hop: Math.max(0, Math.min(4, Number(n.hop) || 0)) };
+      sim.set(n.id, entry);
+      return entry;
+    };
+
+    (byHop.get(0) || []).forEach((n) => {
+      makeNodeSim(n, 0, 0);
+      angles.set(n.id, 0);
     });
-    const needW = 2 * (FIRST + Math.max(0, cols - 1) * COL_W + 96);
-    state._svgFrame = { cx, cy, fit: Math.min(1, stageW / needW) };
+
+    // Place hop 1 evenly around 360 deg; outer hops fan cleanly from their parent's sector angle
+    for (let h = 1; h <= 4; h++) {
+      const list = byHop.get(h) || [];
+      if (!list.length) continue;
+      const rx = ringRx[h];
+      const ry = ringRy[h];
+
+      if (h === 1) {
+        const startA = -Math.PI * 0.5 + 0.32;
+        list.forEach((n, i) => {
+          const a = startA + (i / list.length) * Math.PI * 2;
+          angles.set(n.id, a);
+          makeNodeSim(n, Math.cos(a) * rx, Math.sin(a) * ry);
+        });
+      } else {
+        // Compute desired angle from already-placed lower-hop neighbors so causal chains flow outward smoothly
+        const scored = list.map((n, idx) => {
+          const parents = (adj.get(n.id) || [])
+            .map((pid) => sim.get(pid))
+            .filter((p) => p && p.hop < h);
+          let targetA;
+          if (parents.length) {
+            let sx = 0, sy = 0;
+            parents.forEach((p) => {
+              const pa = Math.atan2(p.y / Math.max(1, ry), p.x / Math.max(1, rx));
+              sx += Math.cos(pa);
+              sy += Math.sin(pa);
+            });
+            targetA = Math.atan2(sy, sx);
+          } else {
+            targetA = (idx / Math.max(1, list.length)) * Math.PI * 2;
+          }
+          return { n, targetA };
+        });
+        scored.sort((a, b) => a.targetA - b.targetA);
+
+        // Enforce gentle angular spacing around the ring so siblings fan out without piling up
+        const minGap = Math.min(0.46, (Math.PI * 2) / Math.max(list.length, 5) * 0.86);
+        const placedA = scored.map((s) => s.targetA);
+        for (let pass = 0; pass < 8; pass++) {
+          for (let i = 0; i < placedA.length; i++) {
+            const j = (i + 1) % placedA.length;
+            let diff = placedA[j] - placedA[i];
+            if (j === 0) diff += Math.PI * 2;
+            if (diff < minGap) {
+              const push = (minGap - diff) * 0.5;
+              placedA[i] -= push;
+              placedA[j] += push;
+            }
+          }
+        }
+
+        scored.forEach(({ n }, i) => {
+          const a = placedA[i];
+          // Subtle radial stagger on dense outer rings creates organic constellation breathing room
+          const stagger = list.length >= 6 ? ((i % 2 === 0 ? -1 : 1) * 24) : 0;
+          angles.set(n.id, a);
+          makeNodeSim(n, Math.cos(a) * (rx + stagger), Math.sin(a) * (ry + stagger * 0.72));
+        });
+      }
+    }
+
+    // Deterministic box-aware force relaxation: causal edge spring + soft ring pull + zero card overlap
+    const nodesArr = [...sim.values()];
+    const PAD_X = 28;
+    const PAD_Y = 24;
+    for (let iter = 0; iter < 72; iter++) {
+      // 1. Causal edge spring attraction (pulls linked chains into natural clusters)
+      gData.edges.forEach((e) => {
+        const a = sim.get(e.src_id);
+        const b = sim.get(e.target_id);
+        if (!a || !b) return;
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const dist = Math.hypot(dx, dy) || 1;
+        const ideal = (a.w + b.w) * 0.5 + 78;
+        const delta = (dist - ideal) * 0.042;
+        const fx = (dx / dist) * delta;
+        const fy = (dy / dist) * delta;
+        if (a.hop > 0) { a.x += fx; a.y += fy; }
+        if (b.hop > 0) { b.x -= fx; b.y -= fy; }
+      });
+
+      // 2. Soft elliptical shell gravity so hops remain legible & balanced in 360 deg
+      for (let i = 0; i < nodesArr.length; i++) {
+        const u = nodesArr[i];
+        if (u.hop === 0) { u.x = 0; u.y = 0; continue; }
+        const rx = ringRx[u.hop];
+        const ry = ringRy[u.hop];
+        const a = Math.atan2(u.y / ry, u.x / rx);
+        const tx = Math.cos(a) * rx;
+        const ty = Math.sin(a) * ry;
+        u.x += (tx - u.x) * 0.032;
+        u.y += (ty - u.y) * 0.032;
+      }
+
+      // 3. Hard AABB card-to-card non-overlap repulsion
+      for (let i = 0; i < nodesArr.length; i++) {
+        const a = nodesArr[i];
+        for (let j = i + 1; j < nodesArr.length; j++) {
+          const b = nodesArr[j];
+          const dx = b.x - a.x;
+          const dy = b.y - a.y;
+          const minX = (a.w + b.w) * 0.5 + PAD_X;
+          const minY = (a.h + b.h) * 0.5 + PAD_Y;
+          const ox = minX - Math.abs(dx);
+          const oy = minY - Math.abs(dy);
+          if (ox > 0 && oy > 0) {
+            const wa = a.hop === 0 ? 0 : (b.hop === 0 ? 1 : 0.5);
+            const wb = 1 - wa;
+            // Favor vertical spreading slightly when overlapping so graphs use stage height gracefully
+            if (ox * 0.78 < oy) {
+              const s = dx >= 0 ? 1 : -1;
+              a.x -= s * ox * wa;
+              b.x += s * ox * wb;
+            } else {
+              const s = dy >= 0 ? 1 : -1;
+              a.y -= s * oy * wa;
+              b.y += s * oy * wb;
+            }
+          }
+        }
+      }
+    }
+
+    // Center relaxed bounding box cleanly on the stage and auto-fit with breathing room
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    nodesArr.forEach((u) => {
+      minX = Math.min(minX, u.x - u.w * 0.5);
+      maxX = Math.max(maxX, u.x + u.w * 0.5);
+      minY = Math.min(minY, u.y - u.h * 0.5);
+      maxY = Math.max(maxY, u.y + u.h * 0.5);
+    });
+    const midX = (minX + maxX) * 0.5;
+    const midY = (minY + maxY) * 0.5;
+    const boxW = Math.max(1, (maxX - minX) + 56);
+    const boxH = Math.max(1, (maxY - minY) + 56);
+    nodesArr.forEach((u) => {
+      pos.set(u.n.id, { x: cx + (u.x - midX), y: cy + (u.y - midY), w: u.w, h: u.h });
+    });
+    state._svgFrame = { cx, cy, fit: Math.min(1.04, stageW / boxW, stageH / boxH) };
     return pos;
   }
 
@@ -4136,7 +4290,7 @@
     if (!gData || !gData.nodes.length) return;
     const rect = svg.getBoundingClientRect();
     if (!rect.width) return;
-    const cardH = state.evidenceOverlay && gData.nodes.some(nodeRigorLabel) ? 62 : 50;
+    const cardH = state.evidenceOverlay && gData.nodes.some(nodeRigorLabel) ? 66 : 56;
     const pos = layoutGraph2D(gData, rect.width, rect.height, cardH);
 
     const NS = 'http://www.w3.org/2000/svg';
@@ -4162,34 +4316,95 @@
     svg.appendChild(defs);
 
     const vp = svgEl('g', { id: 'graph-vp', transform: graphViewportTransform() });
-    const halfW = (id) => (id === gData.center_id ? 105 : 84);
+    const centerPos = pos.get(gData.center_id);
+    if (centerPos) {
+      const aspect = Math.max(1.18, Math.min(1.85, rect.width / Math.max(360, rect.height)));
+      const guideRy = [170, 325, 480, 635];
+      const maxH = Math.max(1, Math.min(4, state.graphMaxHops || 2));
+      for (let h = 0; h < maxH; h++) {
+        const ry = guideRy[h];
+        const rx = Math.round(ry * Math.min(1.52, aspect * 0.96));
+        vp.appendChild(svgEl('ellipse', {
+          cx: centerPos.x,
+          cy: centerPos.y,
+          rx,
+          ry,
+          fill: 'none',
+          stroke: h === 0 ? pal.ring1 : pal.ring2,
+          'stroke-width': 1,
+          'stroke-dasharray': h === 0 ? 'none' : '4 6',
+        }));
+      }
+    }
+
+    const edgeEls = [];
+    const nodeEls = new Map();
+    const edgeAdj = new Map();
+    gData.nodes.forEach((n) => edgeAdj.set(n.id, new Set([n.id])));
 
     gData.edges.forEach((e) => {
       const p1 = pos.get(e.src_id), p2 = pos.get(e.target_id);
       if (!p1 || !p2) return;
+      if (edgeAdj.has(e.src_id)) edgeAdj.get(e.src_id).add(e.target_id);
+      if (edgeAdj.has(e.target_id)) edgeAdj.get(e.target_id).add(e.src_id);
+
       const isEvidence = EVIDENCE_REL_TYPES.has(e.rel_type);
       const isCaused = e.rel_type === 'caused_by';
       const stroke = (state.evidenceOverlay && isEvidence)
         ? evidenceEdgeColor(e.rel_type)
         : (isCaused ? pal.caused : pal.linked);
-      // Leave and enter through the card edges that face each other
-      const dir = p2.x === p1.x ? 0 : Math.sign(p2.x - p1.x);
-      const x1 = p1.x + (dir || 1) * halfW(e.src_id);
-      const x2 = p2.x - (dir || -1) * halfW(e.target_id);
-      const bend = dir ? Math.max(18, Math.abs(x2 - x1) * 0.45) : 24;
-      const mx = (x1 + x2) / 2, my = (p1.y + p2.y) / 2;
-      const d = `M ${x1} ${p1.y} C ${x1 + (dir || 1) * bend} ${p1.y} ${x2 - (dir || -1) * bend} ${p2.y} ${x2} ${p2.y}`;
-      vp.appendChild(svgEl('path', {
+
+      // Route cleanly from facing side (left/right OR top/bottom) so 360-degree connections stay organic
+      const dx = p2.x - p1.x;
+      const dy = p2.y - p1.y;
+      const horizDom = Math.abs(dx) / Math.max(1, (p1.w + p2.w) * 0.5) >= Math.abs(dy) / Math.max(1, (p1.h + p2.h) * 0.5);
+      let x1, y1, x2, y2, d;
+      if (horizDom) {
+        const dir = dx >= 0 ? 1 : -1;
+        x1 = p1.x + dir * (p1.w * 0.5);
+        y1 = p1.y;
+        x2 = p2.x - dir * (p2.w * 0.5);
+        y2 = p2.y;
+        const bend = Math.max(28, Math.abs(x2 - x1) * 0.44);
+        d = `M ${x1} ${y1} C ${x1 + dir * bend} ${y1} ${x2 - dir * bend} ${y2} ${x2} ${y2}`;
+      } else {
+        const dir = dy >= 0 ? 1 : -1;
+        x1 = p1.x;
+        y1 = p1.y + dir * (p1.h * 0.5);
+        x2 = p2.x;
+        y2 = p2.y - dir * (p2.h * 0.5);
+        const bend = Math.max(26, Math.abs(y2 - y1) * 0.46);
+        d = `M ${x1} ${y1} C ${x1} ${y1 + dir * bend} ${x2} ${y2 - dir * bend} ${x2} ${y2}`;
+      }
+
+      const mainPath = svgEl('path', {
         d, fill: 'none', stroke,
+        class: 'graph-edge-path',
         'stroke-width': isCaused || isEvidence ? 1.85 : 1.3,
-        'stroke-opacity': pal.light ? 0.78 : 0.55,
+        'stroke-opacity': pal.light ? 0.78 : 0.58,
         'stroke-dasharray': isCaused || (isEvidence && e.rel_type !== 'contradicts' && e.rel_type !== 'supersedes') ? 'none' : '5 4',
         'marker-end': isCaused ? 'url(#arrow-caused)' : 'url(#arrow-linked)',
-      }));
+      });
+      vp.appendChild(mainPath);
+      edgeEls.push({ el: mainPath, src: e.src_id, dst: e.target_id });
       if ((isCaused || isEvidence) && pal.bloom) {
-        vp.appendChild(svgEl('path', { d, fill: 'none', stroke, 'stroke-width': 2, 'stroke-opacity': 0.88, filter: 'url(#glow-cyan)', class: 'edge-pulse' }));
+        const glowPath = svgEl('path', { d, fill: 'none', stroke, 'stroke-width': 2, 'stroke-opacity': 0.72, filter: 'url(#glow-cyan)', class: 'edge-pulse graph-edge-path' });
+        vp.appendChild(glowPath);
+        edgeEls.push({ el: glowPath, src: e.src_id, dst: e.target_id });
       }
     });
+
+    const setHover2D = (hid) => {
+      const nbrs = hid ? (edgeAdj.get(hid) || new Set([hid])) : null;
+      nodeEls.forEach((nodeEl, nid) => {
+        nodeEl.classList.toggle('dimmed', Boolean(nbrs && !nbrs.has(nid)));
+      });
+      edgeEls.forEach(({ el: pEl, src, dst }) => {
+        const isHot = Boolean(hid && (src === hid || dst === hid));
+        pEl.classList.toggle('hot', isHot);
+        pEl.classList.toggle('dimmed', Boolean(hid && !isHot));
+      });
+    };
 
     gData.nodes.forEach((n) => {
       const p = pos.get(n.id);
@@ -4197,8 +4412,8 @@
       const isSel = state.orbit.selectedId === n.id;
       const isProminent = isSel || n.hop === 0;
       const rLabel = state.evidenceOverlay ? nodeRigorLabel(n) : '';
-      const w = isSel ? 230 : (n.hop === 0 ? 214 : 176);
-      const h = rLabel ? (isProminent ? 78 : 64) : (isProminent ? 66 : 54);
+      const w = p.w;
+      const h = p.h;
       const accent = colorFor(n.author_agent);
       const g = svgEl('g', { transform: `translate(${p.x - w / 2} ${p.y - h / 2})`, class: 'graph-node' });
       g.appendChild(svgEl('rect', {
@@ -4229,8 +4444,11 @@
         dtText.textContent = n.date;
         g.appendChild(dtText);
       }
+      g.addEventListener('mouseenter', () => setHover2D(n.id));
+      g.addEventListener('mouseleave', () => setHover2D(null));
       g.addEventListener('click', (ev) => { ev.stopPropagation(); showGraphNodeDetail(n); if (!state.graph3dMode && !state.graphAllMode) renderCausalGraph2D(); });
       g.addEventListener('dblclick', (ev) => { ev.stopPropagation(); focusGraphNode(n.id); });
+      nodeEls.set(n.id, g);
       vp.appendChild(g);
     });
     svg.appendChild(vp);
@@ -6151,6 +6369,8 @@
       state.verifyingChain = false;
       if (!quietReverify && btn) { btn.disabled = false; btn.textContent = 'RE-VERIFY'; }
       syncHeroChainBadge();
+      const trayPop = $('tray-popover');
+      if (trayPop && !trayPop.classList.contains('hidden')) renderTrayPopover();
       syncSystemBadge();
       if (state.view === 'ops') renderOps({ live: true });
     }
@@ -11709,18 +11929,6 @@
     const online = Boolean(state.ops.daemon_socket_present);
     const pop = $('tray-popover');
     if (pop) pop.classList.toggle('offline', !online);
-    const dot = $('tray-dot');
-    if (dot) dot.classList.toggle('offline', !online);
-    const titleEl = $('tray-title');
-    if (titleEl) titleEl.textContent = online ? 'DAEMON ONLINE' : 'DAEMON OFFLINE';
-    const metaEl = $('tray-meta');
-    if (metaEl) {
-      const parts = [];
-      if (online && state.ops.daemon_pid) parts.push(`PID ${state.ops.daemon_pid}`);
-      else if (!online) parts.push('STOPPED');
-      if (state.overview && state.overview.db_size_mb != null) parts.push(`${state.overview.db_size_mb} MB`);
-      metaEl.textContent = parts.join(' · ') || '—';
-    }
     const btnStart = $('tray-act-start');
     const btnRestart = $('tray-act-restart');
     const btnStop = $('tray-act-stop');
@@ -11756,25 +11964,26 @@
       ? (backupOn ? `${cfg.backup_interval_hours}h · ${mountedCount}/${totalDests} mounted` : 'OFF')
       : '—';
 
-    const cv = state.chainVerify;
-    const algo = (state.ops.chain_heads || []).some((h) => String(h.algorithm || '').toLowerCase().includes('hmac'))
+    const cv = state.verifyResult;
+    const heads = state.ops.integrity_heads || [];
+    const algo = heads.some((h) => String(h.algorithm || '').toLowerCase().includes('hmac'))
       ? 'HMAC-256'
       : 'SHA-256';
-    let chainDot = '';
-    let chainVal = 'UNVERIFIED';
-    let chainTone = 'muted';
-    if (state.verifyingChain) {
-      chainDot = 'cyan';
-      chainVal = 'VERIFYING…';
-      chainTone = '';
-    } else if (cv && cv.ok) {
+    let chainDot = 'cyan';
+    let chainVal = 'VERIFYING…';
+    let chainTone = '';
+    if (cv && cv.ok) {
       chainDot = 'ok';
       chainVal = `VERIFIED · ${algo}`;
       chainTone = '';
     } else if (cv && !cv.ok) {
       chainDot = 'fault';
-      chainVal = 'TAMPER ALERT';
+      chainVal = `TAMPER (${cv.anomaly_count || 1})`;
       chainTone = 'fault';
+    } else if (!state.verifyingChain && (!state.overview || state.overview.chain_scopes <= 0)) {
+      chainDot = '';
+      chainVal = 'NO SEALS';
+      chainTone = 'muted';
     }
 
     const items = [
