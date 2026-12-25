@@ -7817,9 +7817,12 @@
   function makeSelect(options, currentVal, onChange, opts = {}) {
     let val = currentVal;
     const filterable = opts.searchable !== undefined ? opts.searchable : options.length > SELECT_FILTER_MIN;
-    const wrap = el('div', 'cselect');
+    const isDisabled = Boolean(opts.disabled);
+    const wrap = el('div', 'cselect' + (isDisabled ? ' disabled' : ''));
     const trigger = el('button', 'cselect-trigger');
     trigger.type = 'button';
+    trigger.disabled = isDisabled;
+    if (opts.title) trigger.title = opts.title;
     trigger.setAttribute('aria-haspopup', 'listbox');
     trigger.setAttribute('aria-expanded', 'false');
 
@@ -8199,11 +8202,19 @@
       Object.keys(state.agentIdentities).forEach(pushAgent);
     }
 
+    const noLineages = opts.length === 0 || (opts.length === 1 && opts[0].value === 'default');
+    const singleChoice = opts.length <= 1;
     mount.appendChild(makeSelect(opts, state.wizardAgent, (nextVal) => {
       state.wizardAgent = nextVal;
       syncWizardBudgetFromContext();
       updateWizardPreview();
-    }, { searchable: opts.length > 8 }));
+    }, {
+      searchable: opts.length > 8,
+      disabled: singleChoice,
+      title: noLineages
+        ? 'No lineages configured for this harness yet'
+        : (singleChoice ? 'Only one lineage available for this harness' : ''),
+    }));
     syncWizardBudgetFromContext();
   }
 
