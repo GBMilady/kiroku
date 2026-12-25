@@ -6591,7 +6591,7 @@ fn default_hmac_key_path_display() -> String {
                 .display()
                 .to_string();
         }
-        return "%APPDATA%\\kiroku\\hmac.key".to_string();
+        "%APPDATA%\\kiroku\\hmac.key".to_string()
     }
     #[cfg(not(windows))]
     {
@@ -6755,6 +6755,7 @@ fn copy_secret_to_os_clipboard(secret: &str) -> Result<()> {
 }
 
 fn clear_os_clipboard_if_matches(expected: &str) {
+    #[cfg(unix)]
     use std::process::Command;
 
     #[cfg(target_os = "macos")]
