@@ -794,6 +794,8 @@ pub struct RedactedConfigSnapshot {
     pub http_allowed_origins: Vec<String>,
     pub integrity_hmac_configured: bool,
     pub integrity_key_file: Option<String>,
+    pub core_shared_writers: Vec<String>,
+    pub core_confirm_major_rewrites: bool,
     pub reranker_enabled: bool,
     pub reranker_url: Option<String>,
     pub reranker_model: Option<String>,
@@ -2863,6 +2865,11 @@ impl DesktopStore {
             http_allowed_origins: get_str_vec("http", "allowed_origins"),
             integrity_hmac_configured,
             integrity_key_file,
+            core_shared_writers: normalize_core_shared_writers(get_str_vec(
+                "core",
+                "shared_writers",
+            )),
+            core_confirm_major_rewrites: get_bool("core", "confirm_major_rewrites", true),
             reranker_enabled: get_bool("reranker", "enabled", false),
             reranker_url: get_opt_str("reranker", "url").map(|u| sanitize_url_credentials(&u)),
             reranker_model: get_opt_str("reranker", "model"),
@@ -6300,6 +6307,21 @@ fn ensure_table<'a>(
         .expect("section table ensured above")
 }
 
+fn normalize_core_shared_writers(entries: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for raw in entries {
+        let norm = raw.trim().to_ascii_lowercase();
+        if norm.is_empty() || norm == "group" || norm == "user" {
+            continue;
+        }
+        if seen.insert(norm.clone()) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
 fn json_to_str_array(val: &serde_json::Value, field: &str) -> Result<toml_edit::Array> {
     let arr = val
         .as_array()
@@ -6667,6 +6689,24 @@ fn apply_validated_config_change(
             toml_edit::value(n)
         }
         ("integrity", "key_file") => toml_edit::value(json_as_str(val, &field)?),
+        ("core", "shared_writers") => {
+            let arr = val
+                .as_array()
+                .ok_or_else(|| anyhow::anyhow!("{field} must be a list of strings"))?;
+            let mut raw = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("{field} entries must be strings"))?;
+                raw.push(s.to_string());
+            }
+            let mut out = toml_edit::Array::new();
+            for item in normalize_core_shared_writers(raw) {
+                out.push(item);
+            }
+            toml_edit::value(out)
+        }
+        ("core", "confirm_major_rewrites") => toml_edit::value(json_as_bool(val, &field)?),
         ("http", "enabled") => toml_edit::value(json_as_bool(val, &field)?),
         ("http", "bind" | "token_file") => {
             let s = json_as_str(val, &field)?.trim();
@@ -9954,6 +9994,10 @@ auto_sync_harnesses = false
 [integrity]
 key_file = "~/.kiroku.key"
 
+[core]
+shared_writers = [" Neon ", "group", "opus", "neon", "user", ""]
+confirm_major_rewrites = false
+
 [http]
 enabled = true
 bind = "100.64.0.1:47717"
@@ -10000,6 +10044,11 @@ allowed_origins = ["http://localhost:3000"]
         assert_eq!(cfg.backup_compression, "zstd");
         assert_eq!(cfg.backup_pre_migration_retention_days, 7);
         assert_eq!(cfg.backup_vault_keep_commits, 5);
+        assert_eq!(
+            cfg.core_shared_writers,
+            vec!["neon".to_string(), "opus".to_string()]
+        );
+        assert!(!cfg.core_confirm_major_rewrites);
         assert!(!cfg.updates_check_enabled);
         assert_eq!(cfg.updates_check_interval_hours, 48);
         assert!(!cfg.updates_auto_sync_harnesses);
@@ -10151,6 +10200,18 @@ old-alias = "neon"
                         key: "storage_quant".into(),
                         value: Some(serde_json::json!("f16")),
                     },
+                    ConfigChange {
+                        section: "core".into(),
+                        key: "shared_writers".into(),
+                        value: Some(serde_json::json!([
+                            " Neon ", "group", "opus", "neon", "user"
+                        ])),
+                    },
+                    ConfigChange {
+                        section: "core".into(),
+                        key: "confirm_major_rewrites".into(),
+                        value: Some(serde_json::json!(false)),
+                    },
                 ],
                 sleep_agents: Some(vec![SleepAgentPreview {
                     agent_id: "neon".into(),
@@ -10168,7 +10229,7 @@ old-alias = "neon"
                 reload_daemon: false,
             })
             .unwrap();
-        assert_eq!(res.applied_changes, 15);
+        assert_eq!(res.applied_changes, 17);
         assert!(res.backup_path.is_some());
         assert!(dir.join("config.toml.bak").is_file());
 
@@ -10201,6 +10262,11 @@ old-alias = "neon"
         assert_eq!(after.backup_pre_migration_retention_days, 14);
         assert_eq!(after.backup_vault_keep_commits, 5);
         assert_eq!(after.embedder_storage_quant, "f16");
+        assert_eq!(
+            after.core_shared_writers,
+            vec!["neon".to_string(), "opus".to_string()]
+        );
+        assert!(!after.core_confirm_major_rewrites);
         assert_eq!(after.sleep_agents.len(), 1);
         assert_eq!(after.sleep_agents[0].tool_policy, "read_only");
         assert!(after.sleep_agents[0].dream_on_idle);

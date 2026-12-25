@@ -8882,6 +8882,39 @@
       g1.appendChild(makeRow('HMAC-SHA256 Status', 'Secret key material is never read or exposed to the UI.', el('span', d.integrity_hmac_configured ? 'wired-pill' : 'tag-chip', d.integrity_hmac_configured ? 'HMAC-SHA256 ACTIVE' : 'UNKEYED SHA-256')));
       g1.appendChild(makeRow('External HMAC Key File (`integrity.key_file`)', 'Store outside `<data_dir>` (e.g. `~/.config/kiroku/hmac.key`).', makeTextInput(d.integrity_key_file, 'unset (unkeyed SHA-256)', (v) => { d.integrity_key_file = v; }, { optional: true })));
 
+      const gCore = el('div', 'cfg-group');
+      gCore.appendChild(makeGroupTitle('SHARED CORE PROTECTION (`[core]`)'));
+      const rosterSuggestions = uniqueValues([
+        ...((state.overview && state.overview.lineages) || []).map((l) => l.agent),
+        ...Object.keys(state.agentIdentities || {}),
+        ...((d.aliases || []).map(([, target]) => target)),
+      ])
+        .map((id) => String(id || '').trim().toLowerCase())
+        .filter((id) => id && !NON_AGENTS.has(id));
+      const normCoreWriters = (list) => {
+        const out = [];
+        const seen = new Set();
+        (list || []).forEach((raw) => {
+          const v = String(raw || '').trim().toLowerCase();
+          if (!v || v === 'group' || v === 'user' || seen.has(v)) return;
+          seen.add(v);
+          out.push(v);
+        });
+        return out;
+      };
+      gCore.appendChild(makeRow(
+        'Shared Core Stewards (`core.shared_writers`)',
+        'Lineages allowed to edit `group` & `user` cores directly. Empty allows any lineage; `self_core` stays open.',
+        makeTagAutocomplete(d.core_shared_writers || [], rosterSuggestions, 'All lineages…', (next) => {
+          d.core_shared_writers = normCoreWriters(next);
+        })
+      ));
+      gCore.appendChild(makeRow(
+        'Confirm Major Core Rewrites (`core.confirm_major_rewrites`)',
+        'Pause-and-confirm when an update shrinks an existing section >50% or retains <35% of tokens.',
+        makeToggle(d.core_confirm_major_rewrites !== false, (v) => { d.core_confirm_major_rewrites = v; })
+      ));
+
       const g2 = el('div', 'cfg-group');
       g2.appendChild(makeGroupTitle('STREAMABLE HTTP MCP LISTENER (`[http]`)'));
       g2.appendChild(makeRow('Enable HTTP Listener (`http.enabled`)', 'Opt-in Streamable HTTP transport for Tailscale/remote & Windows shared daemon.', makeToggle(d.http_enabled, (v) => { d.http_enabled = v; })));
@@ -8892,7 +8925,7 @@
         'Empty rejects all browser `Origin` headers (CSRF / DNS-rebinding protection).',
         makeTagAutocomplete(d.http_allowed_origins || [], [], 'Add allowed Origin URL…', (next) => { d.http_allowed_origins = next; })
       ));
-      host.append(g1, g2);
+      host.append(g1, gCore, g2);
     }
   }
 
@@ -9009,6 +9042,8 @@
       ['[updates] check_interval_hours', orig.updates_check_interval_hours, d.updates_check_interval_hours],
       ['[updates] auto_sync_harnesses', orig.updates_auto_sync_harnesses, d.updates_auto_sync_harnesses],
       ['[integrity] key_file', orig.integrity_key_file || null, d.integrity_key_file || null],
+      ['[core] shared_writers', orig.core_shared_writers || [], d.core_shared_writers || []],
+      ['[core] confirm_major_rewrites', orig.core_confirm_major_rewrites !== false, d.core_confirm_major_rewrites !== false],
       ['[http] enabled', orig.http_enabled, d.http_enabled],
       ['[http] bind', orig.http_bind, d.http_bind],
       ['[http] token_file', orig.http_token_file || null, d.http_token_file || null],
@@ -9130,6 +9165,8 @@
       ['updates', 'check_interval_hours', orig.updates_check_interval_hours, d.updates_check_interval_hours],
       ['updates', 'auto_sync_harnesses', orig.updates_auto_sync_harnesses, d.updates_auto_sync_harnesses],
       ['integrity', 'key_file', orig.integrity_key_file || null, d.integrity_key_file || null],
+      ['core', 'shared_writers', orig.core_shared_writers || [], d.core_shared_writers || []],
+      ['core', 'confirm_major_rewrites', orig.core_confirm_major_rewrites !== false, d.core_confirm_major_rewrites !== false],
       ['http', 'enabled', orig.http_enabled, d.http_enabled],
       ['http', 'bind', orig.http_bind, d.http_bind],
       ['http', 'token_file', orig.http_token_file || null, d.http_token_file || null],
@@ -10153,6 +10190,16 @@
         keywords: 'hmac integrity key seal cryptographic tamper security sha256',
         hint: 'DIAL',
         run: () => jumpToSetting('security', 'integrity.key_file'),
+      },
+      {
+        group: 'SETTINGS',
+        label: 'Shared Core Stewards & Rewrite Guard',
+        sub: 'Security / Network · core.shared_writers / confirm_major_rewrites',
+        val: d ? ((d.core_shared_writers || []).length ? `${d.core_shared_writers.length} STEWARDS` : 'ALL LINEAGES') : '',
+        valTone: d && (d.core_shared_writers || []).length ? 'accent' : '',
+        keywords: 'core shared_writers stewards group user confirm_major_rewrites overwrite rewrite guard protection',
+        hint: 'DIAL',
+        run: () => jumpToSetting('security', 'core.shared_writers'),
       },
       {
         group: 'SETTINGS',
