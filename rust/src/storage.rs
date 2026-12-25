@@ -1765,6 +1765,8 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
 
     /// Stream `raw_index` in bounded 1,000-row batches into the contentless `raw_index_fts` table
     /// (avoiding materializing the entire transcript table's plaintext in RAM at once).
+    /// Tolerates individual corrupted Zstd blobs by logging and skipping that row so one tampered
+    /// turn can never brick migration or post-VACUUM FTS resynchronization.
     fn repopulate_raw_index_fts_conn(conn: &Connection, wipe_first: bool) -> Result<usize> {
         if wipe_first {
             conn.execute(
@@ -1781,25 +1783,36 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             "INSERT INTO raw_index_fts(rowid, id, thread_title, content, local_date, role) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
         loop {
-            let batch: Vec<(i64, String, String, String, String, String)> = sel
-                .query_map(params![last_rowid], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        crate::integrity::get_raw_content_col(r, 3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, String>(5)?,
-                    ))
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut batch: Vec<(i64, String, String, Option<String>, String, String)> =
+                Vec::with_capacity(1000);
+            let mut rows = sel.query(params![last_rowid])?;
+            while let Some(r) = rows.next()? {
+                let rowid: i64 = r.get(0)?;
+                let id: String = r.get(1)?;
+                let title: String = r.get(2)?;
+                let content = match crate::integrity::get_raw_content_col(r, 3) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        eprintln!(
+                            "[kiroku] WARNING: skipping undecodable raw_index row `{id}` during FTS rebuild ({e})"
+                        );
+                        None
+                    }
+                };
+                let date: String = r.get(4)?;
+                let role: String = r.get(5)?;
+                batch.push((rowid, id, title, content, date, role));
+            }
+            drop(rows);
             if batch.is_empty() {
                 break;
             }
-            for (rowid, id, title, content, date, role) in &batch {
-                ins.execute(params![rowid, id, title, content, date, role])?;
+            for (rowid, id, title, content_opt, date, role) in &batch {
                 last_rowid = *rowid;
-                count += 1;
+                if let Some(content) = content_opt {
+                    ins.execute(params![rowid, id, title, content, date, role])?;
+                    count += 1;
+                }
             }
         }
         if count > 0 {
@@ -1846,6 +1859,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                         rusqlite::types::ValueRef::Text(b) => {
                             let orig_len = b.len() as u64;
                             if b.len() >= 128
+                                && b.len() <= crate::integrity::MAX_RAW_CONTENT_DECODED_BYTES
                                 && let Ok(z) = zstd::bulk::compress(b, 3)
                                 && z.len() < b.len()
                             {
@@ -1908,9 +1922,20 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             // CRITICAL: `raw_index` has `id TEXT PRIMARY KEY` (implicit SQLite rowid).
             // Rebuild `raw_index_fts` immediately after `VACUUM` so any rowid renumbering
             // across prior DELETE gaps can never desync `raw_index.rowid = raw_index_fts.rowid`!
-            let tx = conn.transaction()?;
-            Self::repopulate_raw_index_fts_conn(&tx, true)?;
-            tx.commit()?;
+            let rebuild_res: Result<()> = (|| {
+                let tx = conn.transaction()?;
+                Self::repopulate_raw_index_fts_conn(&tx, true)?;
+                tx.commit()?;
+                Ok(())
+            })();
+            if let Err(e) = rebuild_res {
+                // Never leave stale pre-VACUUM rowid mappings behind on rebuild failure.
+                let _ = conn.execute(
+                    "INSERT INTO raw_index_fts(raw_index_fts) VALUES('delete-all')",
+                    [],
+                );
+                return Err(e);
+            }
             fts_resynced = true;
             drop(conn);
             for &sc in VALID_SCOPES {
@@ -5829,9 +5854,19 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             vacuumed = true;
             // Rebuild contentless `raw_index_fts` after VACUUM so implicit `raw_index.rowid`
             // renumbering across deleted-row gaps can never desync FTS5 joins!
-            let tx = conn.transaction()?;
-            Self::repopulate_raw_index_fts_conn(&tx, true)?;
-            tx.commit()?;
+            let rebuild_res: Result<()> = (|| {
+                let tx = conn.transaction()?;
+                Self::repopulate_raw_index_fts_conn(&tx, true)?;
+                tx.commit()?;
+                Ok(())
+            })();
+            if let Err(e) = rebuild_res {
+                let _ = conn.execute(
+                    "INSERT INTO raw_index_fts(raw_index_fts) VALUES('delete-all')",
+                    [],
+                );
+                return Err(e);
+            }
             drop(conn);
             for &sc in VALID_SCOPES {
                 self.invalidate_vec_cache(sc);
@@ -7547,7 +7582,6 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     };
                     if let Some(delta_rows) = delta_opt {
                         let mut all_ok = true;
-                        let start_ids = slab.ids.len();
                         for (id, blob, meta) in delta_rows {
                             if !slab.vectors.decode_push(&blob, dims) {
                                 all_ok = false;
@@ -7563,9 +7597,8 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                             slab.incremental_appends += 1;
                             needs_reload = false;
                         } else {
-                            // Never leave ids/meta/vectors out of sync — force clean full reload!
-                            slab.ids.truncate(start_ids);
-                            slab.meta.truncate(start_ids);
+                            // Evict skewed slab immediately (don't leave SlabVectors shifted if reload errors!)
+                            cache.remove(scope);
                         }
                     }
                 }

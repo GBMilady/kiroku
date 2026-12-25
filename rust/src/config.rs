@@ -1566,36 +1566,7 @@ impl ChronicleConfig {
         let raw_model = env_kiroku("EMBED_MODEL")
             .or(file_cfg.embedder.model.clone())
             .filter(|s| !s.trim().is_empty());
-        let model = match raw_model {
-            Some(m) => {
-                // Only expand ONNX shorthand presets ("balanced", "fast", "multilingual", "heavy")
-                // when using the ONNX backend; preserve verbatim HTTP/Ollama names like "bge-m3".
-                if backend.eq_ignore_ascii_case("onnx") {
-                    crate::embedder::lookup_onnx_model(&m)
-                        .map(|spec| spec.model_id.to_string())
-                        .unwrap_or(m)
-                } else {
-                    m
-                }
-            }
-            None => {
-                // Seamless upgrade guard: if an existing store already has the legacy v1.3
-                // bge-small model on disk (and not bge-base), keep using bge-small automatically.
-                let legacy_onnx = resolved_data
-                    .join("models")
-                    .join("bge-small-en-v1.5-onnx-Q")
-                    .join("model_optimized.onnx");
-                let balanced_onnx = resolved_data
-                    .join("models")
-                    .join("bge-base-en-v1.5-onnx-int8")
-                    .join("model_int8.onnx");
-                if legacy_onnx.is_file() && !balanced_onnx.is_file() {
-                    LEGACY_DEFAULT_EMBEDDING_MODEL.to_string()
-                } else {
-                    DEFAULT_EMBEDDING_MODEL.to_string()
-                }
-            }
-        };
+        let model = Self::resolve_embedding_model_id(&resolved_data, &backend, raw_model);
         let http_url = env_kiroku("EMBED_HTTP_URL").or(file_cfg.embedder.http_url.clone());
         let http_api_key = env_kiroku("EMBED_HTTP_KEY").or(file_cfg.embedder.http_api_key.clone());
         let embedding_dims = env_kiroku("EMBED_DIMS")
@@ -2180,6 +2151,41 @@ impl ChronicleConfig {
         self.antigravity_dir.join("brain")
     }
 
+    /// Expand ONNX preset shorthands ("balanced", "fast", "multilingual", "heavy") and honor the
+    /// legacy `bge-small-en-v1.5-onnx-Q` fallback identically across `from_env` and disk reloads.
+    fn resolve_embedding_model_id(
+        data_dir: &Path,
+        backend: &str,
+        raw_model: Option<String>,
+    ) -> String {
+        match raw_model.filter(|s| !s.trim().is_empty()) {
+            Some(m) => {
+                if backend.eq_ignore_ascii_case("onnx") {
+                    crate::embedder::lookup_onnx_model(&m)
+                        .map(|spec| spec.model_id.to_string())
+                        .unwrap_or(m)
+                } else {
+                    m
+                }
+            }
+            None => {
+                let legacy_onnx = data_dir
+                    .join("models")
+                    .join("bge-small-en-v1.5-onnx-Q")
+                    .join("model_optimized.onnx");
+                let balanced_onnx = data_dir
+                    .join("models")
+                    .join("bge-base-en-v1.5-onnx-int8")
+                    .join("model_int8.onnx");
+                if legacy_onnx.is_file() && !balanced_onnx.is_file() {
+                    LEGACY_DEFAULT_EMBEDDING_MODEL.to_string()
+                } else {
+                    DEFAULT_EMBEDDING_MODEL.to_string()
+                }
+            }
+        }
+    }
+
     /// Return a clone with `[embedder]` fields loaded strictly from on-disk `<data_dir>/config.toml`
     /// (ignoring per-process `KIROKU_EMBED*` env overrides) whenever `config.toml` exists.
     /// Prevents multi-harness env-var daemon kill ping-pong and lets a live daemon detect
@@ -2198,10 +2204,8 @@ impl ChronicleConfig {
             .backend
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "onnx".to_string());
-        out.embedding_model = e
-            .model
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_EMBEDDING_MODEL.to_string());
+        out.embedding_model =
+            Self::resolve_embedding_model_id(&self.data_dir, &out.embedding_backend, e.model);
         out.embedding_http_url = e.http_url.filter(|s| !s.trim().is_empty());
         out.embedding_http_api_key = e.http_api_key.filter(|s| !s.trim().is_empty());
         out.embedding_dims = e.dims;

@@ -1319,16 +1319,27 @@ fn sync_dir_clean(src: &Path, dst: &Path) -> Result<usize> {
     Ok(count)
 }
 
+fn vault_git_cmd(vault: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.args(args)
+        .current_dir(vault)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE");
+    cmd
+}
+
 /// Compact a Git vault's branch history down to the newest `keep_commits` commits using
-/// conflict-free `git commit-tree` plumbing + CAS `git update-ref` + `git reflog expire` +
-/// `git gc --prune=now` so old unreachable binary DB/replay packfiles are reclaimed (Issue #39).
+/// conflict-free `git commit-tree` plumbing + CAS `git update-ref` (Issue #39).
+/// Note: `git reflog expire` + `git gc --prune=now` run AFTER `git push` in `sync_offsite_vault`
+/// so `refs/remotes/<remote>/<branch>` no longer pins the pruned generation in local packs!
 /// Returns `Ok(true)` if history was compacted, `Ok(false)` if already within `keep_commits`.
 fn compact_vault_git_history(vault: &Path, keep_commits: usize) -> Result<bool> {
     if keep_commits == 0 {
         return Ok(false);
     }
     let git = |args: &[&str]| -> Result<std::process::Output> {
-        Ok(Command::new("git").args(args).current_dir(vault).output()?)
+        Ok(vault_git_cmd(vault, args).output()?)
     };
     let cnt_out = git(&["rev-list", "--count", "HEAD"])?;
     if !cnt_out.status.success() {
@@ -1392,7 +1403,10 @@ fn compact_vault_git_history(vault: &Path, keep_commits: usize) -> Result<bool> 
             anyhow::bail!("git log metadata failed for {csha}");
         }
         let meta_str = String::from_utf8_lossy(&meta_out.stdout);
-        let parts: Vec<&str> = meta_str.trim_end_matches('\n').split('\0').collect();
+        let parts: Vec<&str> = meta_str
+            .trim_end_matches(['\r', '\n'])
+            .split('\0')
+            .collect();
         let (an, ae, ad, cn, ce, cd) = if parts.len() >= 6 {
             (parts[0], parts[1], parts[2], parts[3], parts[4], parts[5])
         } else {
@@ -1404,8 +1418,7 @@ fn compact_vault_git_history(vault: &Path, keep_commits: usize) -> Result<bool> 
             anyhow::bail!("git log message failed for {csha}");
         }
 
-        let mut cmd = Command::new("git");
-        cmd.arg("commit-tree").arg(&tree).current_dir(vault);
+        let mut cmd = vault_git_cmd(vault, &["commit-tree", &tree]);
         if let Some(ref p) = parent_sha {
             cmd.arg("-p").arg(p);
         }
@@ -1447,8 +1460,6 @@ fn compact_vault_git_history(vault: &Path, keep_commits: usize) -> Result<bool> 
             String::from_utf8_lossy(&upd.stderr)
         );
     }
-    let _ = git(&["reflog", "expire", "--expire=now", "--all"]);
-    let _ = git(&["gc", "--prune=now", "--quiet"]);
     Ok(true)
 }
 
@@ -1465,6 +1476,9 @@ pub fn sync_offsite_vault(
             vault.display()
         ));
     }
+    // Serialize concurrent daemon & manual `kiroku vault-sync` runs on the same vault repo!
+    let _vault_lock =
+        crate::daemon::FileLock::acquire_exclusive(&vault.join(".git").join(".kiroku-vault.lock"))?;
     let created_at = now_utc_iso();
     let stamp = utc_stamp();
     let use_zstd =
@@ -1490,7 +1504,12 @@ pub fn sync_offsite_vault(
     let slim_uncomp = make_slim_db(&full_db, &slim_db)?;
     let slim_rel = format!("snapshots/chronicle-slim.db.{ext}");
     let slim_arc = snap_dir.join(format!("chronicle-slim.db.{ext}"));
-    let slim_sz = compress_db_file(&slim_db, &slim_arc, use_zstd)?;
+    let slim_tmp = snap_dir.join(format!(
+        ".chronicle-slim.db.{ext}.tmp.{}",
+        std::process::id()
+    ));
+    let slim_sz = compress_db_file(&slim_db, &slim_tmp, use_zstd)?;
+    fs::rename(&slim_tmp, &slim_arc)?;
     let _ = fs::remove_file(snap_dir.join(format!("chronicle-slim.db.{other_ext}")));
 
     let mut artifacts = Map::new();
@@ -1503,14 +1522,19 @@ pub fn sync_offsite_vault(
         }),
     );
 
+    let replays_dir = vault.join("transcript-replays");
+    let mut stage_replays = false;
     if include_replays {
         let multi = extract_all_harnesses(config, false, None, None);
-        let replays_dir = vault.join("transcript-replays");
         fs::create_dir_all(&replays_dir)?;
         let replay_rel = format!("transcript-replays/extracted-all-harnesses.jsonl.{ext}");
         let replay_arc = replays_dir.join(format!("extracted-all-harnesses.jsonl.{ext}"));
+        let replay_tmp = replays_dir.join(format!(
+            ".extracted-all-harnesses.jsonl.{ext}.tmp.{}",
+            std::process::id()
+        ));
         if use_zstd {
-            let f = File::create(&replay_arc)?;
+            let f = File::create(&replay_tmp)?;
             let mut enc = zstd::stream::Encoder::new(f, 3)?;
             for turn in &multi.turns {
                 let line = serde_json::to_string(turn)?;
@@ -1519,7 +1543,7 @@ pub fn sync_offsite_vault(
             }
             enc.finish()?;
         } else {
-            let f = File::create(&replay_arc)?;
+            let f = File::create(&replay_tmp)?;
             let mut enc = GzEncoder::new(f, Compression::default());
             for turn in &multi.turns {
                 let line = serde_json::to_string(turn)?;
@@ -1528,6 +1552,7 @@ pub fn sync_offsite_vault(
             }
             enc.finish()?;
         }
+        fs::rename(&replay_tmp, &replay_arc)?;
         let _ =
             fs::remove_file(replays_dir.join(format!("extracted-all-harnesses.jsonl.{other_ext}")));
         artifacts.insert(
@@ -1538,6 +1563,11 @@ pub fn sync_offsite_vault(
                 "turn_counts": multi.counts,
             }),
         );
+        stage_replays = true;
+    } else if replays_dir.exists() {
+        // When replays are toggled off, remove stale replay archives and stage the deletion!
+        let _ = fs::remove_dir_all(&replays_dir);
+        stage_replays = true;
     }
 
     let manifest = json!({
@@ -1551,11 +1581,7 @@ pub fn sync_offsite_vault(
     atomic_write_json(&vault.join("MANIFEST.json"), &manifest)?;
 
     let git = |args: &[&str]| -> Result<std::process::Output> {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(&vault)
-            .output()?;
-        Ok(out)
+        Ok(vault_git_cmd(&vault, args).output()?)
     };
 
     let mut stage_paths = vec!["MANIFEST.json", "markdown", "snapshots"];
@@ -1565,15 +1591,19 @@ pub fn sync_offsite_vault(
     if vault.join("chronicle-slim.db.gz").exists() {
         stage_paths.push("chronicle-slim.db.gz");
     }
-    if vault.join("transcript-replays").exists() {
+    if stage_replays {
         stage_paths.push("transcript-replays");
     }
     let mut add_args = vec!["add", "-A", "--"];
     add_args.extend(stage_paths);
     let _ = git(&add_args)?;
-    let st_out = git(&["status", "--porcelain"])?;
+    // Branch on staged diff only (not global `git status --porcelain`) so unrelated dirty files
+    // in the vault repo never cause `git commit` to fail with "nothing added to commit".
+    let staged_clean = git(&["diff", "--cached", "--quiet"])
+        .map(|o| o.status.success())
+        .unwrap_or(false);
     let mut committed = false;
-    if !String::from_utf8_lossy(&st_out.stdout).trim().is_empty() {
+    if !staged_clean {
         let msg = format!(
             "backup({stamp}): {} ep, {} facts, {} raw turns",
             snap_info["counts"]["episodes"].as_i64().unwrap_or(0),
@@ -1590,9 +1620,46 @@ pub fn sync_offsite_vault(
         committed = true;
     }
 
+    let mut state = load_sync_state(config);
+    let vault_key = vault.to_string_lossy().to_string();
+    let mut prev = state["offsite_vault"]
+        .get(&vault_key)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
     let keep_commits = config.backup.vault_keep_commits;
+    let will_compact = keep_commits > 0
+        && git(&["rev-list", "--count", "HEAD"])
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+            })
+            .is_some_and(|c| c > keep_commits);
+    if will_compact {
+        // Persist pending force-with-lease flag BEFORE `update-ref` so a crash mid-compaction
+        // never leaves the vault wedged on non-fast-forward plain pushes!
+        prev.insert("history_rewritten_pending_push".into(), json!(true));
+        if let Some(ov) = state["offsite_vault"].as_object_mut() {
+            ov.insert(vault_key.clone(), Value::Object(prev.clone()));
+        }
+        let _ = save_sync_state(config, &state);
+    }
+
+    let mut compact_error: Option<String> = None;
     let history_compacted = if keep_commits > 0 {
-        compact_vault_git_history(&vault, keep_commits).unwrap_or(false)
+        match compact_vault_git_history(&vault, keep_commits) {
+            Ok(v) => v,
+            Err(e) => {
+                compact_error = Some(e.to_string());
+                eprintln!("[kiroku] WARNING: vault history compaction failed: {e:#}");
+                false
+            }
+        }
     } else {
         false
     };
@@ -1602,13 +1669,6 @@ pub fn sync_offsite_vault(
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
 
-    let mut state = load_sync_state(config);
-    let vault_key = vault.to_string_lossy().to_string();
-    let mut prev = state["offsite_vault"]
-        .get(&vault_key)
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
     let force_lease_needed = history_compacted
         || prev
             .get("history_rewritten_pending_push")
@@ -1626,7 +1686,10 @@ pub fn sync_offsite_vault(
             .map(str::to_string)
             .collect();
         if let Some(first) = remotes.first() {
-            let p_out = if force_lease_needed && keep_commits > 0 {
+            // Note: DO NOT gate on `keep_commits > 0` here — if a prior offline run compacted
+            // history and the user later set `vault_keep_commits = 0`, we still need one
+            // `--force-with-lease` push to reconcile the already-rewritten local branch!
+            let p_out = if force_lease_needed {
                 git(&["push", "--force-with-lease", "-u", first, "HEAD"])?
             } else {
                 git(&["push", "-u", first, "HEAD"])?
@@ -1637,6 +1700,13 @@ pub fn sync_offsite_vault(
                 push_error = Some(String::from_utf8_lossy(&p_out.stderr).trim().to_string());
             }
         }
+    }
+
+    // Run reflog expire + gc AFTER `git push` so `refs/remotes/<remote>/<branch>` has already
+    // advanced and no longer pins the pruned binary snapshot generation in local packs!
+    if history_compacted || (force_lease_needed && pushed) {
+        let _ = git(&["reflog", "expire", "--expire=now", "--all"]);
+        let _ = git(&["gc", "--prune=now", "--quiet"]);
     }
 
     prev.insert("last_attempt_at".into(), json!(created_at));
@@ -1668,6 +1738,7 @@ pub fn sync_offsite_vault(
         "artifacts": artifacts,
         "committed": committed,
         "history_compacted": history_compacted,
+        "compact_error": compact_error,
         "vault_keep_commits": keep_commits,
         "commit": commit_sha,
         "pushed": pushed,
@@ -1685,8 +1756,100 @@ pub fn restore_chronicle(
     let src = fs::canonicalize(snapshot_path)
         .with_context(|| format!("Snapshot path not found: {}", snapshot_path.display()))?;
     let mut expected_sha: Option<String> = None;
+
+    // Resolve artifact + manifest cleanly across:
+    //   1. Regular snapshot dir (`<snap>/manifest.json` + `chronicle[-slim].db.{zst,gz}`),
+    //   2. Vault root dir (`<vault>/MANIFEST.json` + `snapshots/chronicle-slim.db.{zst,gz}`),
+    //   3. Vault `snapshots/` dir (`../MANIFEST.json`), and
+    //   4. Direct archive file path (verifying sibling `manifest.json` or parent `MANIFEST.json` when present).
     let db_artifact = if src.is_dir() {
-        let cand = if src.join("chronicle.db.zst").exists() {
+        // NOTE: Check a single unified manifest path (handles both regular `manifest.json` and
+        // vault `MANIFEST.json` cleanly even on case-insensitive macOS APFS / Windows NTFS!).
+        let local_mpath = if src.join("manifest.json").is_file() {
+            Some(src.join("manifest.json"))
+        } else if src.join("MANIFEST.json").is_file() {
+            Some(src.join("MANIFEST.json"))
+        } else {
+            None
+        };
+        let parent_vault_mpath = src
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|&n| n == "snapshots")
+            .and_then(|_| src.parent().map(|p| p.join("MANIFEST.json")))
+            .filter(|p| p.is_file());
+
+        if let Some(mpath) = local_mpath {
+            let txt = fs::read_to_string(&mpath).with_context(|| {
+                format!("Failed to read manifest in snapshot {}", src.display())
+            })?;
+            let m: Value = serde_json::from_str(&txt).with_context(|| {
+                format!(
+                    "Corrupt or unparseable manifest in snapshot {}",
+                    src.display()
+                )
+            })?;
+            let mut chosen: Option<(PathBuf, String)> = None;
+            for rel in [
+                "chronicle.db.zst",
+                "chronicle.db.gz",
+                "chronicle-slim.db.zst",
+                "chronicle-slim.db.gz",
+                "chronicle.db",
+                "snapshots/chronicle-slim.db.zst",
+                "snapshots/chronicle-slim.db.gz",
+            ] {
+                let p = src.join(rel);
+                if p.is_file()
+                    && let Some(sha) = m["artifacts"][rel]["sha256"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    chosen = Some((p, sha.to_string()));
+                    break;
+                }
+            }
+            let (cand, sha) = chosen.ok_or_else(|| {
+                anyhow!(
+                    "manifest in {} has no matching verified chronicle archive (refusing unverified restore)",
+                    src.display()
+                )
+            })?;
+            expected_sha = Some(sha);
+            cand
+        } else if let Some(pmpath) = parent_vault_mpath {
+            let txt = fs::read_to_string(&pmpath)
+                .with_context(|| format!("Failed to read MANIFEST.json at {}", pmpath.display()))?;
+            let m: Value = serde_json::from_str(&txt).with_context(|| {
+                format!(
+                    "Corrupt or unparseable MANIFEST.json at {}",
+                    pmpath.display()
+                )
+            })?;
+            let mut chosen: Option<(PathBuf, String)> = None;
+            for fname in ["chronicle-slim.db.zst", "chronicle-slim.db.gz"] {
+                let p = src.join(fname);
+                let key = format!("snapshots/{fname}");
+                if p.is_file()
+                    && let Some(sha) = m["artifacts"][&key]["sha256"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    chosen = Some((p, sha.to_string()));
+                    break;
+                }
+            }
+            let (cand, sha) = chosen.ok_or_else(|| {
+                anyhow!(
+                    "MANIFEST.json at {} has no matching verified snapshot archive",
+                    pmpath.display()
+                )
+            })?;
+            expected_sha = Some(sha);
+            cand
+        } else if src.join("chronicle.db.zst").exists() {
             src.join("chronicle.db.zst")
         } else if src.join("chronicle.db.gz").exists() {
             src.join("chronicle.db.gz")
@@ -1701,36 +1864,42 @@ pub fn restore_chronicle(
                 "No chronicle.db(.zst|.gz) found in {}",
                 src.display()
             ));
-        };
-        let mpath = src.join("manifest.json");
-        if mpath.exists() {
-            let txt = fs::read_to_string(&mpath).with_context(|| {
-                format!("Failed to read manifest.json in snapshot {}", src.display())
-            })?;
-            let m: Value = serde_json::from_str(&txt).with_context(|| {
-                format!(
-                    "Corrupt or unparseable manifest.json in snapshot {}",
-                    src.display()
-                )
-            })?;
-            let fname = cand
+        }
+    } else {
+        // Direct file path: still verify sibling `manifest.json` or parent vault `MANIFEST.json` if present!
+        if let Some(fname) = src.file_name().and_then(|s| s.to_str())
+            && let Some(parent) = src.parent()
+        {
+            let sib_manifest = parent.join("manifest.json");
+            let parent_vault_manifest = parent
                 .file_name()
                 .and_then(|s| s.to_str())
-                .ok_or_else(|| anyhow!("Invalid backup artifact filename"))?;
-            let sha = m["artifacts"][fname]["sha256"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    anyhow!(
-                        "manifest.json in {} is missing expected SHA-256 for '{fname}' (refusing unverified restore)",
-                        src.display()
-                    )
-                })?;
-            expected_sha = Some(sha.to_string());
+                .filter(|&n| n == "snapshots")
+                .and_then(|_| parent.parent().map(|p| p.join("MANIFEST.json")))
+                .filter(|p| p.is_file());
+            if sib_manifest.is_file() {
+                let txt = fs::read_to_string(&sib_manifest)?;
+                let m: Value = serde_json::from_str(&txt)?;
+                if let Some(sha) = m["artifacts"][fname]["sha256"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    expected_sha = Some(sha.to_string());
+                }
+            } else if let Some(vm) = parent_vault_manifest {
+                let txt = fs::read_to_string(&vm)?;
+                let m: Value = serde_json::from_str(&txt)?;
+                let key = format!("snapshots/{fname}");
+                if let Some(sha) = m["artifacts"][&key]["sha256"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    expected_sha = Some(sha.to_string());
+                }
+            }
         }
-        cand
-    } else {
         src
     };
 

@@ -1063,6 +1063,8 @@ fn run_cli() -> Result<()> {
             index,
             embed,
         } => {
+            let _backup_lock =
+                kiroku::daemon::FileLock::acquire_exclusive(&cfg.data_dir.join(".backup.lock"))?;
             let mut out = serde_json::Map::new();
             let existing_known = if all_harnesses && index && cfg.db_path().is_file() {
                 ChronicleStore::open(cfg.clone())
@@ -1216,6 +1218,8 @@ fn run_cli() -> Result<()> {
                 .or_else(|| env_kiroku("VAULT_DIR"))
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| anyhow::anyhow!("Provide --vault-dir or set KIROKU_VAULT_DIR"))?;
+            let _backup_lock =
+                kiroku::daemon::FileLock::acquire_exclusive(&cfg.data_dir.join(".backup.lock"))?;
             let res = sync_offsite_vault(&cfg, &expand_tilde(&vd), !no_push, !no_replays)?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }

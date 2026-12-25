@@ -97,7 +97,8 @@ fn write_daemon_embedder_sig(config: &ChronicleConfig) {
     let tmp = config
         .data_dir
         .join(format!(".daemon_embedder_sig.tmp.{}", std::process::id()));
-    let val = crate::config::embedder_runtime_config_hash(config);
+    let effective = config.embedder_from_disk_file_or_self();
+    let val = crate::config::embedder_runtime_config_hash(&effective);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -129,6 +130,44 @@ fn write_daemon_embedder_sig(config: &ChronicleConfig) {
 
 fn remove_daemon_embedder_sig(data_dir: &std::path::Path) {
     let _ = std::fs::remove_file(daemon_embedder_sig_path(data_dir));
+}
+
+/// Configure `[embedder]` env vars on a spawned daemon child consistently across Unix & Windows.
+/// When `<data_dir>/config.toml` exists on disk, scrubs ALL inherited `KIROKU_EMBED*` /
+/// `NEON_CHRONICLE_EMBED*` / `*_ORT_SHA256` overrides so the daemon follows `config.toml` cleanly
+/// without env shadowing or multi-harness ping-pong restarts (Issue #34).
+fn configure_spawned_daemon_embedder_env(
+    cmd: &mut std::process::Command,
+    config: &ChronicleConfig,
+) {
+    if config.data_dir.join("config.toml").is_file() {
+        for suffix in [
+            "EMBEDDER",
+            "EMBED_MODEL",
+            "EMBED_HTTP_URL",
+            "EMBED_HTTP_KEY",
+            "EMBED_DIMS",
+            "EMBED_QUERY_PREFIX",
+            "EMBED_DOC_PREFIX",
+            "EMBED_CHUNK_CHARS",
+            "EMBED_CHUNK_OVERLAP_CHARS",
+            "EMBED_MODEL_SHA256",
+            "ORT_SHA256",
+            "EMBED_MIN_SIMILARITY",
+            "EMBED_EP",
+            "EMBED_DEVICE",
+            "EMBED_DEVICE_ID",
+            "EMBED_STORAGE_QUANT",
+        ] {
+            cmd.env_remove(format!("KIROKU_{suffix}"))
+                .env_remove(format!("NEON_CHRONICLE_{suffix}"));
+        }
+    } else {
+        cmd.env("KIROKU_EMBEDDER", &config.embedding_backend)
+            .env("KIROKU_EMBED_MODEL", &config.embedding_model)
+            .env("NEON_CHRONICLE_EMBEDDER", &config.embedding_backend)
+            .env("NEON_CHRONICLE_EMBED_MODEL", &config.embedding_model);
+    }
 }
 
 /// Hot-reload `<data_dir>/config.toml` for background daemon loops (sleep / backup),
@@ -1166,17 +1205,7 @@ mod platform {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        if config.data_dir.join("config.toml").is_file() {
-            cmd.env_remove("KIROKU_EMBEDDER")
-                .env_remove("KIROKU_EMBED_MODEL")
-                .env_remove("NEON_CHRONICLE_EMBEDDER")
-                .env_remove("NEON_CHRONICLE_EMBED_MODEL");
-        } else {
-            cmd.env("KIROKU_EMBEDDER", &config.embedding_backend)
-                .env("KIROKU_EMBED_MODEL", &config.embedding_model)
-                .env("NEON_CHRONICLE_EMBEDDER", &config.embedding_backend)
-                .env("NEON_CHRONICLE_EMBED_MODEL", &config.embedding_model);
-        }
+        super::configure_spawned_daemon_embedder_env(&mut cmd, config);
         crate::setup::sanitize_child_tmpdir(
             &mut cmd,
             Some(&config.data_dir.join(".sleep_sandbox")),
@@ -1758,6 +1787,7 @@ mod platform {
             if lock_free && !hb_path.exists() {
                 let _ = fs::remove_file(&stop_path);
                 let _ = fs::remove_file(&pid_path);
+                super::remove_daemon_embedder_sig(data_dir);
                 return Ok(true);
             }
             thread::sleep(Duration::from_millis(25));
@@ -1775,7 +1805,7 @@ mod platform {
             );
         }
         let _ = fs::remove_file(&pid_path);
-        super::remove_daemon_embedder_sig(&cfg_for_bg.data_dir);
+        super::remove_daemon_embedder_sig(data_dir);
         let _ = fs::remove_file(&hb_path);
         Ok(true)
     }
@@ -1789,13 +1819,12 @@ mod platform {
         cmd.arg("--data-dir")
             .arg(&config.data_dir)
             .arg("daemon")
-            .env("KIROKU_EMBEDDER", &config.embedding_backend)
-            .env("KIROKU_EMBED_MODEL", &config.embedding_model)
             .env("KIROKU_TZ", &config.timezone_name)
             .env("KIROKU_SOCKET", &config.socket_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        super::configure_spawned_daemon_embedder_env(&mut cmd, config);
         crate::setup::sanitize_child_tmpdir(
             &mut cmd,
             Some(&config.data_dir.join(".sleep_sandbox")),

@@ -2022,7 +2022,11 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
     let mut epistemic_integrity_err: Option<String> = None;
 
     if db_exists {
-        let conn = Connection::open(&db_path)?;
+        let conn = Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
         integrity = conn
             .query_row("PRAGMA integrity_check", [], |r| r.get(0))
             .unwrap_or_else(|e| format!("error: {e}"));

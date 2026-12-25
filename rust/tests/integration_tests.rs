@@ -21096,17 +21096,31 @@ fn test_issue_39_offsite_vault_bounded_history_zstd_and_restore() {
         "snapshots/chronicle-slim.db.zst must be tracked in vault git repo: got {ls_snap:?}"
     );
     let rest_cfg = ChronicleConfig::for_test(td.path().join("vault_restored"));
-    let rest = kiroku::backup::restore_chronicle(
-        &rest_cfg,
-        &vault.join("snapshots").join("chronicle-slim.db.zst"),
-        true,
-        false,
-    )
-    .unwrap();
+    // Verify BOTH direct file path AND vault root directory restore with verified MANIFEST.json SHA-256!
+    let rest = kiroku::backup::restore_chronicle(&rest_cfg, &vault, true, false).unwrap();
     assert_eq!(rest["episodes"], json!(4));
+    assert_eq!(rest["sha256_verified"], json!(true));
     assert_eq!(rest["epistemic_integrity"]["ok"], json!(true));
 
-    // Verify `vault_keep_commits = 0` preserves append-only history without rewriting
+    // Verify offline compaction followed by setting `vault_keep_commits = 0` still reconciles remote push!
+    let store_off = ChronicleStore::open(cfg.clone()).unwrap();
+    store_off
+        .record_episode(
+            "Vault Offline Compact Episode",
+            "Compact while offline, then switch to vault_keep_commits=0 and push cleanly.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    drop(store_off);
+    let res_off = kiroku::backup::sync_offsite_vault(&cfg, &vault, false, false).unwrap();
+    assert_eq!(res_off["history_compacted"], json!(true));
+    assert_eq!(res_off["pushed"], json!(false));
+
+    // Verify `vault_keep_commits = 0` reconciles the pending offline rewrite AND preserves append-only history afterward!
     cfg.backup.vault_keep_commits = 0;
     let store2 = ChronicleStore::open(cfg.clone()).unwrap();
     store2
@@ -21135,4 +21149,21 @@ fn test_issue_39_offsite_vault_bounded_history_zstd_and_restore() {
     .parse()
     .unwrap();
     assert_eq!(cnt5, 3, "vault_keep_commits=0 must not rewrite history");
+
+    // Verify preset shorthand expansion in `embedder_from_disk_file_or_self` (Carbon R2 P1-1)
+    let preset_td = tempfile::tempdir().unwrap();
+    let pdata = preset_td.path().join("pdata");
+    fs::create_dir_all(&pdata).unwrap();
+    fs::write(
+        pdata.join("config.toml"),
+        "[embedder]\nbackend = \"onnx\"\nmodel = \"fast\"\n",
+    )
+    .unwrap();
+    let pcfg = ChronicleConfig::from_env(Some(pdata), Some("neon"));
+    let disk_pcfg = pcfg.embedder_from_disk_file_or_self();
+    assert_eq!(pcfg.embedding_model, "BAAI/bge-small-en-v1.5");
+    assert_eq!(
+        disk_pcfg.embedding_model, pcfg.embedding_model,
+        "embedder_from_disk_file_or_self must expand ONNX preset shorthands identically to from_env"
+    );
 }

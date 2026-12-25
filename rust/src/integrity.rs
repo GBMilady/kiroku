@@ -1425,12 +1425,14 @@ pub const RAW_CONTENT_ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 const RAW_CONTENT_COMPRESS_MIN_BYTES: usize = 128;
 /// Hard output cap when decompressing a single `raw_index.content` Zstd frame (32 MiB) so a
 /// crafted/corrupted Zstd bomb can never OOM-kill the daemon or CLI.
-const MAX_RAW_CONTENT_DECODED_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_RAW_CONTENT_DECODED_BYTES: usize = 32 * 1024 * 1024;
 
-/// Compress `raw_index.content` with Zstd level 3 when it saves bytes (>= 128 B); otherwise store plaintext `TEXT`.
-/// Existing integrity digests ALWAYS hash the decompressed canonical UTF-8 so chains verify identically.
+/// Compress `raw_index.content` with Zstd level 3 when it saves bytes (>= 128 B and <= 32 MiB);
+/// otherwise store plaintext `TEXT` (so an oversized >32 MiB turn can never compress itself past
+/// `MAX_RAW_CONTENT_DECODED_BYTES`). Existing integrity digests ALWAYS hash the decompressed
+/// canonical UTF-8 so chains verify identically.
 pub fn encode_raw_content(text: &str) -> rusqlite::types::Value {
-    if text.len() < RAW_CONTENT_COMPRESS_MIN_BYTES {
+    if text.len() < RAW_CONTENT_COMPRESS_MIN_BYTES || text.len() > MAX_RAW_CONTENT_DECODED_BYTES {
         return rusqlite::types::Value::Text(text.to_string());
     }
     if let Ok(compressed) = zstd::bulk::compress(text.as_bytes(), 3)
