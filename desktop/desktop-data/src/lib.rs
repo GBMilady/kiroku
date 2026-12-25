@@ -8665,12 +8665,8 @@ fn probe_available_lineages_for_harness(
         }
     }
 
-    // 8. Include "default" when empty, multi-provider, or orchestrator.
-    if (out.is_empty()
-        || is_multi_provider_harness(&target_canon)
-        || is_orchestrator_harness(&target_canon))
-        && !out.iter().any(|existing| existing == "default")
-    {
+    // 8. Always include "default" (Kiroku config.toml fallback) consistently across all harnesses.
+    if !out.iter().any(|existing| existing == "default") {
         out.push("default".to_string());
     }
 
@@ -10754,7 +10750,7 @@ harness = "claude"
         assert!(!agy.contains(&"opus".to_string()));
         assert!(!agy.contains(&"savant".to_string()));
 
-        // 4. Claude Code puts wired `mythos` first, includes DB/sleep `opus`, and omits unmapped phantom `haiku`/`claude`
+        // 4. Claude Code puts wired `mythos` first, includes DB/sleep `opus`, ends with `default`, and omits phantom `haiku`/`claude`
         let cc = probe_available_lineages_for_harness(
             "claude-code",
             &root.join("missing.json"),
@@ -10765,7 +10761,7 @@ harness = "claude"
             &aliases,
             &sleep_agents,
         );
-        assert_eq!(cc, vec!["mythos", "opus"]);
+        assert_eq!(cc, vec!["mythos", "opus", "default"]);
 
         // 5. Multi-provider harness (Cursor) allows `opus` ONLY when explicitly wired or observed in DB for Cursor
         let cur_default = probe_available_lineages_for_harness(
@@ -10802,7 +10798,7 @@ harness = "claude"
             &aliases,
             &sleep_agents,
         );
-        assert_eq!(cx, vec!["astra"]);
+        assert_eq!(cx, vec!["astra", "default"]);
 
         // 7. Hermes finds real profiles (`leona`, `nell`), skips `.deleted` & empty `hmsoak-empty-1`, excludes `neon`
         let hermes = probe_available_lineages_for_harness(

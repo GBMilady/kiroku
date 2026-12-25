@@ -7516,6 +7516,7 @@
       card.append(top, subRow);
       actionable(card, () => {
         state.selectedHarnessSlug = h.slug;
+        state.wizardAgent = null;
         renderHarnessWizard({ force: true });
       }, `Generate config for ${h.name}`);
       hgrid.appendChild(card);
@@ -8106,46 +8107,87 @@
     const mount = $('wiz-agent');
     if (!mount) return;
     clear(mount);
-    const knownSubs = {
+    const knownNames = {
       neon: 'Neon-chan',
       opus: 'Opus',
       mythos: 'Mythos-chan',
+      sonnet: 'Sonnet',
       grok: 'Grok',
       savant: 'SubQ Savant',
       astra: 'Sol / Astra',
-      qwen: 'Qwen',
+      qwen: 'Qwen4-Cyber',
       leona: 'Leona',
-      default: 'Fallback',
+      carbon: 'Carbon',
+      helium: 'Helium-chan',
     };
+    const cfg = state.configOriginal;
+    const overviewLineages = (state.overview && Array.isArray(state.overview.lineages)) ? state.overview.lineages : [];
+    const sleepAgents = (cfg && Array.isArray(cfg.sleep_agents)) ? cfg.sleep_agents : [];
+    const lineageNameFor = (id) => {
+      const k = String(id || '').toLowerCase();
+      const ov = overviewLineages.find((l) => String(l.agent_id || '').toLowerCase() === k);
+      if (ov && ov.display_name) return ov.display_name;
+      const ident = agentIdentityFor(k);
+      if (ident && ident.display_name) return ident.display_name;
+      return knownNames[k] || k;
+    };
+    const mappedModelFor = (id, harnessSlug) => {
+      const k = String(id || '').toLowerCase();
+      const sa = sleepAgents.find((a) => String(a.agent_id || '').toLowerCase() === k
+        && (!harnessSlug || !a.harness || a.harness.toLowerCase() === harnessSlug.toLowerCase()
+          || (harnessSlug === 'antigravity' && a.harness.toLowerCase() === 'agy')));
+      const m = sa && sa.model && sa.model !== 'default' ? sa.model : '';
+      return m;
+    };
+
+    if (!state.selectedHarnessSlug && state.ops && Array.isArray(state.ops.harnesses)) {
+      const firstDet = state.ops.harnesses.find((h) => h.detected) || state.ops.harnesses[0];
+      if (firstDet) state.selectedHarnessSlug = firstDet.slug;
+    }
+    const curHarness = selectedHarness();
+    const curSlug = curHarness ? curHarness.slug : '';
+    const fallbackAgentId = ((cfg && cfg.default_agent_id) || 'default').toLowerCase();
+
     const seen = new Set();
     const opts = [];
     const pushAgent = (id) => {
       const k = (id || '').toLowerCase();
       if (!k || k === 'group' || k === 'user' || k === 'raw_index' || seen.has(k)) return;
       seen.add(k);
-      const ident = agentIdentityFor(k);
-      const name = (ident && ident.display_name) || knownSubs[k] || '';
+      if (k === 'default') {
+        const targetLabel = fallbackAgentId && fallbackAgentId !== 'default'
+          ? `→ ${lineageNameFor(fallbackAgentId)} (${fallbackAgentId})`
+          : 'config fallback';
+        opts.push({
+          value: 'default',
+          label: 'Default',
+          sub: targetLabel,
+          color: fallbackAgentId && fallbackAgentId !== 'default' ? colorFor(fallbackAgentId) : token('text-muted'),
+          agentId: fallbackAgentId && fallbackAgentId !== 'default' ? fallbackAgentId : null,
+        });
+        return;
+      }
+      // Lineage mapping FIRST, raw agent_id / mapped model SECOND!
+      const displayName = lineageNameFor(k);
+      const model = mappedModelFor(k, curSlug);
+      const rawSub = model && model.toLowerCase() !== k ? `${k} · ${model}` : (displayName.toLowerCase() === k ? '' : k);
       opts.push({
         value: k,
-        label: k,
-        sub: name.toLowerCase() === k ? '' : name,
-        color: k === 'default' ? token('text-muted') : colorFor(k),
-        agentId: k === 'default' ? null : k,
+        label: displayName,
+        sub: rawSub,
+        color: colorFor(k),
+        agentId: k,
       });
     };
-    const cfg = state.configOriginal;
-    if (!state.selectedHarnessSlug && state.ops && Array.isArray(state.ops.harnesses)) {
-      const firstDet = state.ops.harnesses.find((h) => h.detected) || state.ops.harnesses[0];
-      if (firstDet) state.selectedHarnessSlug = firstDet.slug;
-    }
-    const curHarness = selectedHarness();
+
     const probed = (curHarness && Array.isArray(curHarness.available_lineages) && curHarness.available_lineages.length)
       ? curHarness.available_lineages
       : null;
 
     if (probed) {
-      // Strictly clamp selectable lineages to those probed/available for this harness!
+      // Strictly clamp selectable lineages to those probed/available for this harness (always includes `default`!)
       probed.forEach(pushAgent);
+      pushAgent('default');
       const allowedSet = new Set(opts.map((o) => o.value));
       if (!state.wizardAgent || !allowedSet.has(state.wizardAgent)) {
         const wired = curHarness && curHarness.wired_agent_id ? curHarness.wired_agent_id.toLowerCase() : '';
@@ -8153,12 +8195,10 @@
       }
     } else {
       if (!state.wizardAgent) {
-        state.wizardAgent = ((cfg && cfg.default_agent_id) || 'default').toLowerCase();
+        state.wizardAgent = fallbackAgentId || 'default';
       }
       pushAgent(state.wizardAgent);
-      if (state.overview && Array.isArray(state.overview.lineages)) {
-        state.overview.lineages.forEach((l) => pushAgent(l.agent_id));
-      }
+      overviewLineages.forEach((l) => pushAgent(l.agent_id));
       Object.keys(state.agentIdentities).forEach(pushAgent);
       pushAgent('default');
     }
