@@ -91,7 +91,7 @@ ael.Invariant("tamper_evident_chain_and_anchor") {
 
 ael.Invariant("v2_digest_preservation_on_v4") {
     title = "Conditional v2+rigor1 sealing preserves v2 and v1.4.3 privacy digests"
-    statement = "Migrating from Schema v3 to v4 preserves existing v2 and v1.4.3 discreet privacy chain digests byte-for-byte; rigor fields enter the canonical hash only when non-empty and compose unambiguously with v1.4.3 privacy suffixes."
+    statement = "Migrating from Schema v4 to v5 preserves existing v2 and v1.4.3 discreet privacy chain digests byte-for-byte; rigor fields enter the canonical hash only when non-empty and compose unambiguously with v1.4.3 privacy suffixes."
     category = "consistency"
     scope = [ref.component("integrity"), ref.component("storage"), ref.component("rigor")]
 }
@@ -155,8 +155,8 @@ ael.Decision("external_monotonic_anchor") {
 
 ael.Decision("conditional_v2_rigor1_sealing") {
     title = "Conditionally append rigor fields only when populated"
-    statement = "Schema v4 keeps canonical v2 and v1.4.3 discreet digests unchanged for rows with empty rigor fields and extends the digest payload with episode:v2+rigor1 only when rigor metadata is present."
-    rationale = "Upgrading existing v1.3.x/v1.4.x databases to Schema v4 must not invalidate historical integrity chains or require a destructive reseal."
+    statement = "Schema v5 keeps canonical v2 and v1.4.3 discreet digests unchanged for rows with empty rigor fields and extends the digest payload with episode:v2+rigor1 only when rigor metadata is present."
+    rationale = "Upgrading existing v1.3.x/v1.4.x databases to Schema v5 must not invalidate historical integrity chains or require a destructive reseal."
     governs = [ref.component("integrity"), ref.component("rigor"), ref.component("storage")]
     rejected_alternatives = {
         mandatory_v4_reseal = "Breaks continuity of historical seals and looks indistinguishable from mass tampering."
@@ -341,7 +341,7 @@ ael.Component("extractor") {
 
 ael.Component("storage") {
     title = "Chronicle SQLite Storage Engine"
-    statement = "Owns ChronicleStore, SQLite WAL connections, versioned v1..v4 migrations, FTS5 + f32/int8 vector + rerank search, bi-temporal facts, chapter consolidation, rigor wiring, and RAM-cached Two-Stage Boot slabs."
+    statement = "Owns ChronicleStore, SQLite WAL connections, versioned v1..v5 migrations, FTS5 + f32/int8 vector + rerank search, bi-temporal facts, chapter consolidation, rigor wiring, and RAM-cached Two-Stage Boot slabs."
     uses = [
         ael.Use(ref.component("config")) {purpose = "Reads DB paths, scopes, and runtime configuration"}
         ael.Use(ref.component("embedder")) {purpose = "Embeds chunks and runs optional privacy-filtered reranking"}
@@ -461,7 +461,7 @@ ael.Component("desktop_prototype") {
 
 ael.State(ref.component("storage"), "chronicle_db") {
     title = "Chronicle SQLite WAL database"
-    statement = "Primary durable store (chronicle.db) holding core memory, episodes, chapters, facts, raw_index, embeddings_v3, integrity_ledger, and v4 rigor tables."
+    statement = "Primary durable store (kiroku.db / legacy chronicle.db) holding core memory, episodes, chapters, facts, raw_index, embeddings_v3, integrity_ledger, and v5 rigor tables."
     form = "store"
     persistence = "disk"
     access = "owner_only"
