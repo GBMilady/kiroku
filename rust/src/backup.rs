@@ -931,6 +931,9 @@ pub fn backup_chronicle(
                 fs::remove_dir_all(&snap_dir)?;
             }
             fs::rename(&stage_dir, &snap_dir)?;
+            if config.backup.restrict_permissions {
+                restrict_tree_permissions(&snap_dir);
+            }
 
             let caught_up =
                 catchup_chronicle_snapshots(&local_chron_root, &chron_root, &stamp, keep_daily)?;
@@ -941,7 +944,11 @@ pub fn backup_chronicle(
                     &json!({ "latest_stamp": stamp, "created_at": created_at }),
                 )?,
             )?;
-            fs::rename(&latest_tmp, chron_root.join("latest.json"))?;
+            let latest_path = chron_root.join("latest.json");
+            fs::rename(&latest_tmp, &latest_path)?;
+            if config.backup.restrict_permissions {
+                restrict_tree_permissions(&chron_root);
+            }
             let pruned = prune_snapshots(&chron_root, keep_daily, keep_weekly);
             let demoted = demote_older_full_snapshots(&chron_root, keep_full, use_zstd);
             // Mirror ONNX model + ORT dylib incrementally onto external volumes for zero-Python DR
@@ -1616,9 +1623,22 @@ pub fn sync_offsite_vault(
             }
             enc.finish()?;
         }
+        let replay_fname = format!("extracted-all-harnesses.jsonl.{ext}");
         fs::rename(&replay_tmp, &replay_arc)?;
-        let _ =
-            fs::remove_file(replays_dir.join(format!("extracted-all-harnesses.jsonl.{other_ext}")));
+        // Prune any stale files inside `transcript-replays/` (e.g. legacy extension or leftover archives).
+        if let Ok(entries) = fs::read_dir(&replays_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_str() != Some(replay_fname.as_str()) {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        let _ = fs::remove_dir_all(&p);
+                    } else {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+            }
+        }
         artifacts.insert(
             replay_rel,
             json!({
@@ -1629,9 +1649,8 @@ pub fn sync_offsite_vault(
         );
         stage_replays = true;
     } else if replays_dir.exists() {
-        // When replays are toggled off, remove stale replay archives and stage the deletion!
+        // When replays are toggled off, remove stale replay archives from disk.
         let _ = fs::remove_dir_all(&replays_dir);
-        stage_replays = true;
     }
 
     let manifest = json!({
@@ -1676,14 +1695,35 @@ pub fn sync_offsite_vault(
     if vault.join("chronicle-slim.db.gz").exists() {
         stage_paths.push("chronicle-slim.db.gz");
     }
-    if stage_replays {
+    if stage_replays && replays_dir.exists() {
         stage_paths.push("transcript-replays");
     }
     let mut add_args = vec!["add", "-A", "--"];
     add_args.extend(stage_paths);
-    let _ = git(&add_args)?;
+    let add_out = git(&add_args)?;
+    if !add_out.status.success() {
+        return Err(anyhow!(
+            "git add failed: {}",
+            String::from_utf8_lossy(&add_out.stderr).trim()
+        ));
+    }
     if !include_md {
-        let _ = git(&["rm", "-rf", "--ignore-unmatch", "--", "markdown"]);
+        let rm_out = git(&["rm", "-rf", "--ignore-unmatch", "--", "markdown"])?;
+        if !rm_out.status.success() {
+            return Err(anyhow!(
+                "git rm markdown failed: {}",
+                String::from_utf8_lossy(&rm_out.stderr).trim()
+            ));
+        }
+    }
+    if !include_replays {
+        let rm_out = git(&["rm", "-rf", "--ignore-unmatch", "--", "transcript-replays"])?;
+        if !rm_out.status.success() {
+            return Err(anyhow!(
+                "git rm transcript-replays failed: {}",
+                String::from_utf8_lossy(&rm_out.stderr).trim()
+            ));
+        }
     }
     // Branch on staged diff only (not global `git status --porcelain`) so unrelated dirty files
     // in the vault repo never cause `git commit` to fail with "nothing added to commit".

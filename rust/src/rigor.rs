@@ -1019,14 +1019,14 @@ pub fn load_epistemic_transitions_for_caller(
                 .ok()
                 .flatten();
             let keep = match tr_seq {
-                Some(seq) => seq >= promoted_seq,
-                None => tr.transitioned_at.as_str() >= promoted_at.as_str(),
+                Some(seq) => seq > promoted_seq,
+                None => tr.transitioned_at.as_str() > promoted_at.as_str(),
             };
             if !keep {
                 continue;
             }
         } else if let Some(ref pat) = promo_amend_at
-            && tr.transitioned_at.as_str() < pat.as_str()
+            && tr.transitioned_at.as_str() <= pat.as_str()
         {
             continue;
         }

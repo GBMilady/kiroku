@@ -921,6 +921,7 @@ pub fn extract_opencode_transcripts(
     let Ok(conn) = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
         return Vec::new();
     };
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
     let mut parts_by_msg: HashMap<String, Vec<String>> = HashMap::new();
     if let Ok(mut stmt) = conn.prepare(
         "SELECT message_id, data FROM session_part WHERE type = 'text' ORDER BY message_id ASC, ordinal ASC",
@@ -2076,7 +2077,6 @@ pub fn extract_codex_transcripts(
             let fallback_model = first_ctx_model
                 .or(meta_model)
                 .unwrap_or_else(|| "codex".to_string());
-            let author = config.resolve_agent(Some("codex"));
 
             let mut out = Vec::new();
             for (s_idx, role, cleaned, utc_iso, model_name) in raw_records {
@@ -2091,6 +2091,16 @@ pub fn extract_codex_transcripts(
                 {
                     continue;
                 }
+                let eff_model = model_name.unwrap_or_else(|| fallback_model.clone());
+                let author = resolve_extracted_agent(
+                    if eff_model.is_empty() {
+                        None
+                    } else {
+                        Some(&eff_model)
+                    },
+                    "codex",
+                    config,
+                );
                 let char_count = cleaned.chars().count();
                 out.push(RawTurn {
                     id: format!("{cid}:{s_idx}"),
@@ -2102,8 +2112,8 @@ pub fn extract_codex_transcripts(
                     thread_title: title.clone(),
                     workspace: workspace.clone(),
                     content: cleaned,
-                    author_agent: author.clone(),
-                    model_name: model_name.unwrap_or_else(|| fallback_model.clone()),
+                    author_agent: author,
+                    model_name: eff_model,
                     thread_kind: thread_kind.to_string(),
                     is_subagent: is_sub,
                     char_count,
@@ -2577,11 +2587,41 @@ pub fn extract_pi_omp_transcripts(
             if raw_records.is_empty() || !has_assistant {
                 return Vec::new();
             }
+            // Pick the dominant (most frequent) model across assistant turns (falling back to all
+            // turns, then last-seen `model_name`) so a trailing summarizer/sub-model does not
+            // hijack the session's default lineage.
+            let dominant_model = {
+                let mut counts: HashMap<&str, (usize, usize)> = HashMap::new();
+                for (ix, (_, role, _, _, m)) in raw_records.iter().enumerate() {
+                    if *role == "assistant" && !m.is_empty() {
+                        let e = counts.entry(m.as_str()).or_insert((0, ix));
+                        e.0 += 1;
+                    }
+                }
+                if counts.is_empty() {
+                    for (ix, (_, _, _, _, m)) in raw_records.iter().enumerate() {
+                        if !m.is_empty() {
+                            let e = counts.entry(m.as_str()).or_insert((0, ix));
+                            e.0 += 1;
+                        }
+                    }
+                }
+                counts
+                    .into_iter()
+                    .max_by(|(m_a, (cnt_a, first_a)), (m_b, (cnt_b, first_b))| {
+                        cnt_a
+                            .cmp(cnt_b)
+                            .then_with(|| first_b.cmp(first_a))
+                            .then_with(|| m_b.cmp(m_a))
+                    })
+                    .map(|(m, _)| m.to_string())
+                    .unwrap_or_else(|| model_name.clone())
+            };
             let session_agent = resolve_extracted_agent(
-                if model_name.is_empty() {
+                if dominant_model.is_empty() {
                     None
                 } else {
-                    Some(&model_name)
+                    Some(&dominant_model)
                 },
                 prefix,
                 config,
@@ -2611,7 +2651,11 @@ pub fn extract_pi_omp_transcripts(
                 {
                     continue;
                 }
-                let m_eff = if m.is_empty() { model_name.clone() } else { m };
+                let m_eff = if m.is_empty() {
+                    dominant_model.clone()
+                } else {
+                    m
+                };
                 let author = resolve_extracted_agent(
                     if m_eff.is_empty() { None } else { Some(&m_eff) },
                     &session_agent,
@@ -2938,38 +2982,94 @@ pub fn extract_t3_statev2_transcripts(
             .map(|d| format!("{}T00:00:00Z", d.format("%Y-%m-%d")))
     });
 
-    let mut by_thread: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
-    let msg_query_res: rusqlite::Result<()> = (|| {
-        let mut stmt = if sql_since.is_some() {
-            conn.prepare(
-                "SELECT thread_id, role, created_at, COALESCE(json_extract(payload_json, '$.text'), search_text, '') \
-                 FROM orchestration_v2_projection_messages \
-                 WHERE streaming = 0 AND role IN ('user', 'assistant') AND created_at >= ?1 \
-                 ORDER BY created_at ASC",
-            )?
+    // Detect stable deterministic tie-breaker column for full-thread ROW_NUMBER() ordinals so
+    // incremental `date_from` slices NEVER reset `step_idx` to 0 and overwrite earlier days' turns!
+    let msg_tie_col: &str = {
+        let mut has_message_id = false;
+        let mut has_id = false;
+        if let Ok(mut stmt) =
+            conn.prepare("PRAGMA table_info(orchestration_v2_projection_messages)")
+            && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1))
+        {
+            for col in rows.flatten() {
+                if col == "message_id" {
+                    has_message_id = true;
+                } else if col == "id" {
+                    has_id = true;
+                }
+            }
+        }
+        if has_message_id {
+            "message_id"
+        } else if has_id {
+            "id"
         } else {
-            conn.prepare(
-                "SELECT thread_id, role, created_at, COALESCE(json_extract(payload_json, '$.text'), search_text, '') \
+            "rowid"
+        }
+    };
+
+    struct T3MsgRow {
+        ord: i64,
+        role: String,
+        created_at: String,
+        text: String,
+        thread_has_assistant: bool,
+    }
+    let mut by_thread: HashMap<String, Vec<T3MsgRow>> = HashMap::new();
+    let msg_query_res: rusqlite::Result<()> = (|| {
+        let sql = if sql_since.is_some() {
+            format!(
+                "SELECT thread_id, ord, role, created_at, content, thread_has_assistant FROM ( \
+                    SELECT thread_id, \
+                           ROW_NUMBER() OVER (PARTITION BY thread_id ORDER BY created_at ASC, {msg_tie_col} ASC) - 1 AS ord, \
+                           role, \
+                           created_at, \
+                           COALESCE(json_extract(payload_json, '$.text'), search_text, '') AS content, \
+                           MAX(CASE WHEN role = 'assistant' THEN 1 ELSE 0 END) OVER (PARTITION BY thread_id) AS thread_has_assistant \
+                    FROM orchestration_v2_projection_messages \
+                    WHERE streaming = 0 AND role IN ('user', 'assistant') \
+                      AND thread_id IN ( \
+                          SELECT DISTINCT thread_id \
+                          FROM orchestration_v2_projection_messages \
+                          WHERE streaming = 0 AND role IN ('user', 'assistant') AND created_at >= ?1 \
+                      ) \
+                ) \
+                WHERE created_at >= ?1 \
+                ORDER BY created_at ASC, ord ASC"
+            )
+        } else {
+            format!(
+                "SELECT thread_id, \
+                        ROW_NUMBER() OVER (PARTITION BY thread_id ORDER BY created_at ASC, {msg_tie_col} ASC) - 1 AS ord, \
+                        role, \
+                        created_at, \
+                        COALESCE(json_extract(payload_json, '$.text'), search_text, '') AS content, \
+                        MAX(CASE WHEN role = 'assistant' THEN 1 ELSE 0 END) OVER (PARTITION BY thread_id) AS thread_has_assistant \
                  FROM orchestration_v2_projection_messages \
                  WHERE streaming = 0 AND role IN ('user', 'assistant') \
-                 ORDER BY created_at ASC",
-            )?
+                 ORDER BY created_at ASC, ord ASC"
+            )
         };
+        let mut stmt = conn.prepare(&sql)?;
         let map_row = |r: &rusqlite::Row<'_>| {
             Ok((
                 r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
+                T3MsgRow {
+                    ord: r.get::<_, i64>(1)?,
+                    role: r.get::<_, String>(2)?,
+                    created_at: r.get::<_, String>(3)?,
+                    text: r.get::<_, String>(4)?,
+                    thread_has_assistant: r.get::<_, i64>(5).unwrap_or(0) != 0,
+                },
             ))
         };
         if let Some(ref since) = sql_since {
-            for r in stmt.query_map(rusqlite::params![since], map_row)?.flatten() {
-                by_thread.entry(r.0).or_default().push((r.1, r.2, r.3));
+            for (tid, row) in stmt.query_map(rusqlite::params![since], map_row)?.flatten() {
+                by_thread.entry(tid).or_default().push(row);
             }
         } else {
-            for r in stmt.query_map([], map_row)?.flatten() {
-                by_thread.entry(r.0).or_default().push((r.1, r.2, r.3));
+            for (tid, row) in stmt.query_map([], map_row)?.flatten() {
+                by_thread.entry(tid).or_default().push(row);
             }
         }
         Ok(())
@@ -3004,13 +3104,22 @@ pub fn extract_t3_statev2_transcripts(
             config,
         );
         let cid = format!("t3:{tid}");
-        let mut step_idx: i64 = 0;
         let mut first_u_raw: Option<String> = None;
         let mut first_assistant_fp: Option<(String, String, String)> = None;
         let mut has_assistant = false;
         let mut recs = Vec::new();
 
-        for (role, created_at, text) in msgs {
+        for T3MsgRow {
+            ord,
+            role,
+            created_at,
+            text,
+            thread_has_assistant,
+        } in msgs
+        {
+            if thread_has_assistant {
+                has_assistant = true;
+            }
             let utc_iso = normalize_iso(Some(&created_at)).unwrap_or(created_at);
             let cleaned = if role == "user" {
                 let c = clean_user_content(&text, 6000);
@@ -3021,7 +3130,7 @@ pub fn extract_t3_statev2_transcripts(
             } else {
                 let c = clean_assistant_content(&text);
                 if !c.is_empty() {
-                    if !has_assistant {
+                    if first_assistant_fp.is_none() {
                         let ld = to_local_date(&utc_iso, &config.timezone_name);
                         let fp = assistant_fingerprint(&author, &ld, &c);
                         if fp.2.len() >= 24 {
@@ -3035,8 +3144,7 @@ pub fn extract_t3_statev2_transcripts(
             if cleaned.is_empty() {
                 continue;
             }
-            recs.push((step_idx, role, cleaned, utc_iso));
-            step_idx += 1;
+            recs.push((ord, role, cleaned, utc_iso));
         }
         if !has_assistant {
             continue;

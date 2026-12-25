@@ -36,7 +36,7 @@ use kiroku::storage::{ChronicleStore, SearchOpts, VALID_SCOPES};
     about = "Kiroku (記録) — Local-first, multi-lineage 3-tier autobiographical memory engine, shared daemon & MCP server"
 )]
 struct Cli {
-    /// Override data directory (default: KIROKU_DATA_DIR or ~/.local/share/kiroku)
+    /// Override data directory (default: KIROKU_DATA_DIR, $XDG_DATA_HOME/kiroku, %LOCALAPPDATA%\kiroku, or ~/.local/share/kiroku)
     #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
 
@@ -189,7 +189,7 @@ enum Commands {
         /// Dry-run only: resolve target release, schema hops & cumulative advisories without modifying disk
         #[arg(long)]
         check: bool,
-        /// Target a specific release tag (e.g. v1.4.12); defaults to the latest stable GitHub Release
+        /// Target a specific release tag (e.g. v1.5.0); defaults to the latest stable GitHub Release
         #[arg(long)]
         version: Option<String>,
         /// Download the offline -full bundle instead of the default Light archive
@@ -407,6 +407,13 @@ enum Commands {
         as_of: Option<String>,
         #[arg(long)]
         include_superseded: bool,
+        /// Filter by Research Rigor epistemic status (`confirmed | inferred | speculation | refuted`)
+        #[arg(long)]
+        epistemic_status: Option<String>,
+        /// Filter by Research Rigor investigation status (`active | parked | closed | reopened`)
+        #[arg(long)]
+        investigation_status: Option<String>,
+        /// Search mode (`hybrid | fts | semantic | vector`)
         #[arg(long, default_value = "hybrid")]
         mode: String,
         #[arg(long, default_value_t = 10)]
@@ -1077,6 +1084,8 @@ fn run_cli() -> Result<()> {
             date_to,
             as_of,
             include_superseded,
+            epistemic_status,
+            investigation_status,
             mode,
             limit,
         } => {
@@ -1093,6 +1102,8 @@ fn run_cli() -> Result<()> {
                     date_to: date_to.as_deref(),
                     as_of: as_of.as_deref(),
                     include_superseded,
+                    epistemic_status: epistemic_status.as_deref(),
+                    investigation_status: investigation_status.as_deref(),
                     mode: &mode,
                     limit,
                     ..SearchOpts::default()
@@ -1339,7 +1350,13 @@ fn run_cli() -> Result<()> {
             no_repack_embeddings,
             no_vacuum,
         } => {
-            let store = ChronicleStore::open(cfg)?;
+            std::fs::create_dir_all(&cfg.data_dir)?;
+            let _restore_lock = kiroku::daemon::FileLock::acquire_exclusive(
+                &kiroku::daemon::restore_lock_path(&cfg.data_dir),
+            )?;
+            let daemon_stopped =
+                kiroku::daemon::stop_daemon_if_running(&cfg.socket_path, &cfg.data_dir)?;
+            let store = ChronicleStore::open_for_daemon(cfg)?;
             let emb_res = if no_repack_embeddings {
                 serde_json::Value::Null
             } else {
@@ -1349,6 +1366,7 @@ fn run_cli() -> Result<()> {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
+                    "daemon_stopped": daemon_stopped,
                     "embeddings": emb_res,
                     "raw_index": raw_res,
                 }))?

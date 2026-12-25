@@ -305,7 +305,6 @@ CREATE TABLE IF NOT EXISTS episodes (
 );
 CREATE INDEX IF NOT EXISTS idx_episodes_occurred_at ON episodes(occurred_at);
 CREATE INDEX IF NOT EXISTS idx_episodes_local_date ON episodes(local_date);
-CREATE INDEX IF NOT EXISTS idx_episodes_author_created ON episodes(author_agent, created_at);
 
 CREATE TABLE IF NOT EXISTS chapters (
     id TEXT PRIMARY KEY,
@@ -1119,6 +1118,8 @@ pub struct ChronicleStore {
     pub config: ChronicleConfig,
     conn: Mutex<Connection>,
     read_pool: Mutex<Vec<Connection>>,
+    compaction_lock: std::sync::RwLock<()>,
+    last_idle_maintenance: Mutex<std::time::Instant>,
     embedder: Option<Box<dyn Embedder>>,
     vec_cache: Mutex<HashMap<String, CachedScopeSlab>>,
     stage2_cache: Mutex<HashMap<(String, usize), CachedBootStage2>>,
@@ -1135,6 +1136,8 @@ impl ChronicleStore {
     pub fn is_healthy(&self) -> bool {
         !self.conn.is_poisoned()
             && !self.read_pool.is_poisoned()
+            && !self.compaction_lock.is_poisoned()
+            && !self.last_idle_maintenance.is_poisoned()
             && !self.vec_cache.is_poisoned()
             && !self.stage2_cache.is_poisoned()
             && !self.integrity_boot_cache.is_poisoned()
@@ -1155,6 +1158,12 @@ impl ChronicleStore {
     /// `chronicle/*` RPCs never stall behind long-running write locks on `self.conn`.
     /// Falls back cleanly to `with_conn` when `db_path` is not a backing file (e.g. `:memory:` tests).
     pub(crate) fn with_read_conn<T, F: FnOnce(&Connection) -> Result<T>>(&self, f: F) -> Result<T> {
+        // Hold shared compaction_lock across pooled WAL reads so readers never observe
+        // torn implicit `raw_index` rowids between `VACUUM` and `repopulate_raw_index_fts_conn`.
+        let _compact_read = self
+            .compaction_lock
+            .read()
+            .map_err(|_| anyhow!("compaction lock poisoned"))?;
         let db_path = self.config.db_path();
         if !db_path.is_file() {
             return self.with_conn(f);
@@ -1182,7 +1191,7 @@ impl ChronicleStore {
                         db_path.display()
                     )
                 })?;
-                let _ = c.busy_timeout(Duration::from_millis(2000));
+                let _ = c.busy_timeout(Duration::from_secs(15));
                 // Explicit 4 MiB page-cache ceiling per pooled read-only connection so idle
                 // pooled connections never retain unbounded SQLite page caches (Issue #47).
                 c.execute_batch("PRAGMA query_only = ON; PRAGMA cache_size = -4000;")?;
@@ -1221,12 +1230,22 @@ impl ChronicleStore {
         crate::integrity::decode_raw_content_ref(val)
     }
 
+    fn embed_payload_digest(item_type: &str, header: &str, body: &str) -> [u8; 32] {
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        h.update(item_type.as_bytes());
+        h.update(b"\0");
+        h.update(header.as_bytes());
+        h.update(b"\0");
+        h.update(body.as_bytes());
+        h.finalize().into()
+    }
+
     fn load_live_embed_payload(
         conn: &Connection,
         item_type: &str,
         item_id: &str,
     ) -> Option<(String, String, [u8; 32])> {
-        use sha2::Digest;
         let (header, body) = match item_type {
             "episodes" => {
                 let row = conn
@@ -1280,13 +1299,8 @@ impl ChronicleStore {
             }
             _ => return None,
         };
-        let mut h = sha2::Sha256::new();
-        h.update(item_type.as_bytes());
-        h.update(b"\0");
-        h.update(header.as_bytes());
-        h.update(b"\0");
-        h.update(body.as_bytes());
-        Some((header, body, h.finalize().into()))
+        let digest = Self::embed_payload_digest(item_type, &header, &body);
+        Some((header, body, digest))
     }
 
     /// Attach a dedicated non-blocking background worker so live daemon writes (`kiroku_record`,
@@ -1411,13 +1425,35 @@ impl ChronicleStore {
     }
 
     fn embed_and_store_sync(&self, item_type: &str, item_id: &str, header: &str, body: &str) {
-        if let Some((model, vecs)) = self.embed_item_live(item_type, header, body)
-            && let Ok(conn) = self.conn.lock()
-            && let Ok(tx) = conn.unchecked_transaction()
-            && Self::replace_embeddings_conn(&tx, item_type, item_id, &model, &vecs, &self.config)
-                .is_ok()
-        {
-            let _ = tx.commit();
+        let before_digest = Self::embed_payload_digest(item_type, header, body);
+        if let Some((model, vecs)) = self.embed_item_live(item_type, header, body) {
+            let committed = if let Ok(conn) = self.conn.lock() {
+                // Mirror the async worker's live row digest CAS inside the write transaction so
+                // a slower sync fallback from an older amend can never overwrite a newer amend's vectors.
+                let still_current = Self::load_live_embed_payload(&conn, item_type, item_id)
+                    .is_some_and(|(_, _, after_digest)| after_digest == before_digest);
+                if still_current
+                    && let Ok(tx) = conn.unchecked_transaction()
+                    && Self::replace_embeddings_conn(
+                        &tx,
+                        item_type,
+                        item_id,
+                        &model,
+                        &vecs,
+                        &self.config,
+                    )
+                    .is_ok()
+                {
+                    tx.commit().is_ok()
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if committed {
+                self.mark_vec_cache_dirty(item_type);
+            }
         }
     }
 
@@ -1565,29 +1601,58 @@ impl ChronicleStore {
             released_any = true;
         }
 
-        // Trim idle pooled read connections down to at most 1 warm handle and shrink spare pages.
-        let dropped_conns: Vec<Connection> = if let Ok(mut pool) = self.read_pool.try_lock() {
-            let mut dropped = Vec::new();
-            while pool.len() > 1 {
-                if let Some(c) = pool.pop() {
-                    dropped.push(c);
+        // Trim excess idle pooled read connections down to at most 1 warm handle outside the lock.
+        let (dropped_conns, warm_conn): (Vec<Connection>, Option<Connection>) =
+            if let Ok(mut pool) = self.read_pool.try_lock() {
+                let mut dropped = Vec::new();
+                while pool.len() > 1 {
+                    if let Some(c) = pool.pop() {
+                        dropped.push(c);
+                    }
                 }
-            }
-            for c in pool.iter() {
-                let _ = c.execute_batch("PRAGMA shrink_memory;");
-            }
-            dropped
-        } else {
-            Vec::new()
-        };
+                let warm = pool.pop();
+                (dropped, warm)
+            } else {
+                (Vec::new(), None)
+            };
         if !dropped_conns.is_empty() {
             drop(dropped_conns);
             released_any = true;
         }
 
-        // Non-blocking shrink on primary write connection when idle (never stalls active writes).
-        if let Ok(conn) = self.conn.try_lock() {
-            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        let interval_due = self
+            .last_idle_maintenance
+            .try_lock()
+            .map(|t| t.elapsed() >= Duration::from_secs(60))
+            .unwrap_or(false);
+        // Avoid `PRAGMA shrink_memory` storms when keep-resident mode (`idle_unload_secs == 0`)
+        // is active and nothing was unloaded/trimmed; otherwise run shrink + passive WAL checkpoint
+        // when resources were released or >= 60s elapsed since the last maintenance pass.
+        let run_maintenance =
+            released_any || (idle_unload_secs > 0 && interval_due) || interval_due;
+        let run_shrink = released_any || (idle_unload_secs > 0 && interval_due);
+
+        // Shrink the warm pooled read handle OUTSIDE `read_pool` mutex, then return it cleanly.
+        if let Some(c) = warm_conn {
+            if run_shrink {
+                let _ = c.execute_batch("PRAGMA shrink_memory;");
+            }
+            if let Ok(mut pool) = self.read_pool.lock()
+                && pool.len() < MAX_READ_POOL_CONNS
+            {
+                pool.push(c);
+            }
+        }
+
+        // Non-blocking shrink & passive WAL checkpoint on primary write connection when due.
+        if run_maintenance && let Ok(conn) = self.conn.try_lock() {
+            if run_shrink {
+                let _ = conn.execute_batch("PRAGMA shrink_memory;");
+            }
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+            if let Ok(mut last) = self.last_idle_maintenance.try_lock() {
+                *last = std::time::Instant::now();
+            }
         }
 
         if released_any {
@@ -1740,6 +1805,10 @@ impl ChronicleStore {
                 _mig_lock = Some(crate::daemon::FileLock::acquire_exclusive(
                     &crate::daemon::restore_lock_path(&config.data_dir),
                 )?);
+                // Reopen the connection after acquiring `.restore.lock` (EX) in case a peer
+                // process or `kiroku restore` replaced the DB file inode while we waited.
+                drop(conn);
+                conn = Self::open_connection(&db_path)?;
                 // Re-read version & table count after acquiring migration lock in case a peer just finished!
                 db_ver = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
                 existing_tables = conn.query_row(
@@ -1757,6 +1826,42 @@ impl ChronicleStore {
                 }
             }
             if db_ver < CURRENT_SCHEMA_VERSION {
+                // Fail closed BEFORE committing any irreversible schema migration if existing
+                // HMAC-SHA256 records exist in the database while no integrity key is configured.
+                if existing_tables > 0
+                    && config.integrity_key.as_deref().is_none_or(|k| k.is_empty())
+                {
+                    let has_hmac_ledger = Self::table_columns(&conn, "integrity_ledger")
+                        .ok()
+                        .is_some_and(|cols| cols.contains("algo"))
+                        && conn
+                            .query_row(
+                                "SELECT 1 FROM integrity_ledger WHERE algo = 'hmac-sha256' LIMIT 1",
+                                [],
+                                |_| Ok(true),
+                            )
+                            .optional()
+                            .unwrap_or(None)
+                            .unwrap_or(false);
+                    let has_hmac_raw = Self::table_columns(&conn, "raw_index")
+                        .ok()
+                        .is_some_and(|cols| cols.contains("content_sha256"))
+                        && conn
+                            .query_row(
+                                "SELECT 1 FROM raw_index WHERE content_sha256 LIKE 'hmac:%' LIMIT 1",
+                                [],
+                                |_| Ok(true),
+                            )
+                            .optional()
+                            .unwrap_or(None)
+                            .unwrap_or(false);
+                    if has_hmac_ledger || has_hmac_raw {
+                        return Err(anyhow!(
+                            "Refusing to migrate DB from schema v{db_ver} to v{CURRENT_SCHEMA_VERSION}: existing HMAC-SHA256 integrity rows were found, \
+                             but no integrity key is configured. Configure KIROKU_INTEGRITY_KEY or [integrity] key_file before migrating to avoid committing an irreversible schema upgrade without the HMAC key."
+                        ));
+                    }
+                }
                 if db_ver < 2 {
                     crate::integrity::check_genesis_seal_preconditions(
                         &conn,
@@ -1825,6 +1930,8 @@ impl ChronicleStore {
             config,
             conn: Mutex::new(conn),
             read_pool: Mutex::new(Vec::new()),
+            compaction_lock: std::sync::RwLock::new(()),
+            last_idle_maintenance: Mutex::new(std::time::Instant::now()),
             embedder,
             vec_cache: Mutex::new(HashMap::new()),
             stage2_cache: Mutex::new(HashMap::new()),
@@ -2090,6 +2197,11 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             tx.commit()?;
         }
 
+        // Always verify contentless `raw_index_fts` health on open (fast read-only check when clean;
+        // automatically rebuilds if a prior `VACUUM` crashed before clearing `raw_fts_rebuild_pending`
+        // or if any `raw_index.rowid` is missing from `raw_index_fts`).
+        Self::ensure_raw_index_fts_contentless_conn(conn)?;
+
         Ok(())
     }
 
@@ -2255,6 +2367,10 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
     }
 
     fn ensure_raw_index_fts_contentless_conn(conn: &Connection) -> Result<()> {
+        let rebuild_sentinel = Self::kv_meta_get_conn(conn, "raw_fts_rebuild_pending")
+            .ok()
+            .flatten()
+            .is_some_and(|v| v.trim() == "1");
         let fts_sql: Option<String> = conn
             .query_row(
                 "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'raw_index_fts'",
@@ -2265,7 +2381,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         let already_contentless = fts_sql
             .as_deref()
             .is_some_and(|s| s.to_ascii_lowercase().contains("contentless_delete=1"));
-        if already_contentless {
+        if already_contentless && !rebuild_sentinel {
             let raw_cnt: i64 = conn
                 .query_row("SELECT COUNT(*) FROM raw_index", [], |r| r.get(0))
                 .unwrap_or(0);
@@ -2274,7 +2390,17 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     r.get(0)
                 })
                 .unwrap_or(-1);
-            if raw_cnt == 0 || fts_cnt == raw_cnt {
+            let missing_rowids: i64 = if raw_cnt == 0 {
+                0
+            } else {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM raw_index WHERE rowid NOT IN (SELECT rowid FROM raw_index_fts)",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(1)
+            };
+            if (raw_cnt == 0 && fts_cnt <= 0) || (fts_cnt == raw_cnt && missing_rowids == 0) {
                 return Ok(());
             }
         }
@@ -2295,6 +2421,10 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             "#,
         )?;
         Self::repopulate_raw_index_fts_conn(&tx, false)?;
+        let _ = tx.execute(
+            "DELETE FROM kv_meta WHERE key = 'raw_fts_rebuild_pending'",
+            [],
+        );
         tx.commit()?;
         Ok(())
     }
@@ -2452,7 +2582,20 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         let mut vacuumed = false;
         let mut fts_resynced = false;
         if vacuum {
+            // Acquire exclusive `compaction_lock` BEFORE `self.conn` (matching lock order with
+            // `with_read_conn`) so no pooled WAL reader can observe torn `raw_index` rowids
+            // between `VACUUM` and `repopulate_raw_index_fts_conn`.
+            let _compact_write = self
+                .compaction_lock
+                .write()
+                .map_err(|_| anyhow!("compaction lock poisoned"))?;
+            if let Ok(mut pool) = self.read_pool.lock() {
+                pool.clear();
+            }
             let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+            // Persist crash-recovery sentinel BEFORE `VACUUM` so an abrupt kill between `VACUUM`
+            // and FTS resync automatically triggers a full FTS rebuild on next DB open.
+            Self::kv_meta_set_conn(&conn, "raw_fts_rebuild_pending", "1")?;
             conn.execute_batch("VACUUM;")?;
             vacuumed = true;
             // CRITICAL: `raw_index` has `id TEXT PRIMARY KEY` (implicit SQLite rowid).
@@ -2461,11 +2604,16 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             let rebuild_res: Result<()> = (|| {
                 let tx = conn.transaction()?;
                 Self::repopulate_raw_index_fts_conn(&tx, true)?;
+                tx.execute(
+                    "DELETE FROM kv_meta WHERE key = 'raw_fts_rebuild_pending'",
+                    [],
+                )?;
                 tx.commit()?;
                 Ok(())
             })();
             if let Err(e) = rebuild_res {
-                // Never leave stale pre-VACUUM rowid mappings behind on rebuild failure.
+                // Never leave stale pre-VACUUM rowid mappings behind on rebuild failure;
+                // `raw_fts_rebuild_pending = '1'` remains set so next open repairs cleanly.
                 let _ = conn.execute(
                     "INSERT INTO raw_index_fts(raw_index_fts) VALUES('delete-all')",
                     [],
@@ -2701,24 +2849,23 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             ("discreet_challenge_reason", "TEXT"),
             ("promoted_from_private_amend_id", "INTEGER"),
         ];
-        if needed.iter().all(|(col, _)| ep_cols.contains(*col)) {
-            return Ok(());
-        }
-        // Serialize concurrent first-open schema additions via IMMEDIATE transaction (closes P3 upgrade race).
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let fresh_cols = Self::table_columns(&tx, "episodes")?;
-        for (col, ddl) in needed {
-            if !fresh_cols.contains(*col) {
-                match tx.execute(&format!("ALTER TABLE episodes ADD COLUMN {col} {ddl}"), []) {
-                    Ok(_) => {}
-                    Err(e) if e.to_string().contains("duplicate column name") => {}
-                    Err(e) => return Err(e.into()),
+        if !needed.iter().all(|(col, _)| ep_cols.contains(*col)) {
+            // Serialize concurrent first-open schema additions via IMMEDIATE transaction (closes P3 upgrade race).
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let fresh_cols = Self::table_columns(&tx, "episodes")?;
+            for (col, ddl) in needed {
+                if !fresh_cols.contains(*col) {
+                    match tx.execute(&format!("ALTER TABLE episodes ADD COLUMN {col} {ddl}"), []) {
+                        Ok(_) => {}
+                        Err(e) if e.to_string().contains("duplicate column name") => {}
+                        Err(e) => return Err(e.into()),
+                    }
                 }
             }
+            tx.commit()?;
         }
-        tx.commit()?;
-        // Ensure additive Schema v4 columns (`rigor_cues.created_by`, `epistemic_transitions.visibility`)
-        // exist idempotently on any already-v4 store without acquiring a write lock unless needed.
+        // Ensure additive Schema v5 columns (`rigor_cues.created_by`, `epistemic_transitions.visibility`)
+        // exist idempotently on any already-v5 store without acquiring a write lock unless needed.
         let rc_cols = Self::table_columns(conn, "rigor_cues")?;
         if !rc_cols.is_empty() && !rc_cols.contains("created_by") {
             let tx2 = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -3862,6 +4009,27 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 "archived": arch != 0,
             })));
         }
+        let fact: Option<(String, String, String, String, String, String)> = conn
+            .query_row(
+                "SELECT id, subject, predicate, scope, author_agent, valid_from FROM facts WHERE id = ?1",
+                params![item_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()?;
+        if let Some((id, subject, predicate, scope, author, valid_from)) = fact {
+            if !scope.eq_ignore_ascii_case(GROUP_SCOPE) && !scope.eq_ignore_ascii_case(caller) {
+                return Ok(None);
+            }
+            return Ok(Some(json!({
+                "item_type": "fact",
+                "id": id,
+                "date": date_prefix(&valid_from),
+                "scope": scope,
+                "author_agent": author,
+                "perspective": perspective_for(&author, caller),
+                "title": format!("{subject}.{predicate}"),
+            })));
+        }
         Ok(Some(json!({ "item_type": "external", "id": item_id })))
     }
 
@@ -4341,7 +4509,8 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             .is_some_and(|s| !s.is_empty());
         let has_explicit_id = opts.episode_id.is_some();
 
-        let rigor_in_scope = self.config.rigor_applies_to_episode(&cat, &projects);
+        let rigor_in_scope =
+            vis != "private" && self.config.rigor_applies_to_episode(&cat, &projects);
         let mut rigor_hints = crate::rigor::validate_rigor_write(
             &self.config,
             rigor_in_scope,
@@ -6030,7 +6199,13 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 Vec::new()
             };
 
-            let active = Self::list_facts_conn(&tx, None, None, None, None, false, 500)?;
+            let mut active = Self::list_facts_conn(&tx, None, None, None, None, false, 500)?;
+            Self::hydrate_facts_for_markdown_conn(
+                &tx,
+                &mut active,
+                self.config.markdown.include_private_episodes,
+                self.config.markdown.include_private_facts,
+            )?;
             tx.commit()?;
             let _ = crate::integrity::sync_anchor_file(
                 &conn,
@@ -6182,7 +6357,13 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 stored_vt = Some(clamped_vt.to_string());
                 ids.push(ex.id.clone());
             }
-            let active = Self::list_facts_conn(&tx, None, None, None, None, false, 500)?;
+            let mut active = Self::list_facts_conn(&tx, None, None, None, None, false, 500)?;
+            Self::hydrate_facts_for_markdown_conn(
+                &tx,
+                &mut active,
+                self.config.markdown.include_private_episodes,
+                self.config.markdown.include_private_facts,
+            )?;
             tx.commit()?;
             if !ids.is_empty() {
                 let _ = crate::integrity::sync_anchor_file(
@@ -6260,6 +6441,95 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         Ok(rows)
     }
 
+    fn is_link_target_allowed_in_markdown(
+        conn: &Connection,
+        target_id: &str,
+        include_private_episodes: bool,
+        include_private_facts: bool,
+    ) -> bool {
+        if !include_private_episodes
+            && let Ok(Some(vis)) = conn
+                .query_row(
+                    "SELECT visibility FROM episodes WHERE id = ?1",
+                    params![target_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+            && vis.eq_ignore_ascii_case("private")
+        {
+            return false;
+        }
+        if !include_private_facts
+            && let Ok(Some(scope)) = conn
+                .query_row(
+                    "SELECT scope FROM facts WHERE id = ?1",
+                    params![target_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+            && !scope.eq_ignore_ascii_case(GROUP_SCOPE)
+            && !scope.eq_ignore_ascii_case(USER_SCOPE)
+        {
+            return false;
+        }
+        true
+    }
+
+    fn hydrate_facts_for_markdown_conn(
+        conn: &Connection,
+        facts: &mut [Fact],
+        include_private_episodes: bool,
+        include_private_facts: bool,
+    ) -> Result<()> {
+        for f in facts.iter_mut() {
+            let mut links = crate::rigor::load_evidence_links(conn, "fact", &f.id)?;
+            links.retain(|l| {
+                Self::is_link_target_allowed_in_markdown(
+                    conn,
+                    &l.target_id,
+                    include_private_episodes,
+                    include_private_facts,
+                )
+            });
+            f.evidence_links = links;
+        }
+        Ok(())
+    }
+
+    fn format_fact_rigor_markdown_cell(f: &Fact) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(ref es) = f.epistemic_status {
+            parts.push(format!("epistemic={es}"));
+        }
+        if let Some(ref is) = f.investigation_status {
+            parts.push(format!("investigation={is}"));
+        }
+        if let Some(ref eb) = f.evidence_basis {
+            parts.push(format!("basis={eb}"));
+        }
+        if let Some(ref er) = f.evidence_ref {
+            parts.push(format!("ref={er}"));
+        }
+        if let Some(ref rr) = f.rival_refutation {
+            parts.push(format!("rival={rr}"));
+        }
+        if let Some(ref rc) = f.reconsider_if {
+            parts.push(format!("reconsider={rc}"));
+        }
+        if !f.evidence_links.is_empty() {
+            let links_str: Vec<String> = f
+                .evidence_links
+                .iter()
+                .map(|l| format!("{}:{}", l.rel, l.target_id))
+                .collect();
+            parts.push(format!("links={}", links_str.join(",")));
+        }
+        parts
+            .join("; ")
+            .replace('|', "\\|")
+            .replace(['\r', '\n'], " ")
+    }
+
     fn write_facts_markdown(&self, active: &[Fact]) -> Result<PathBuf> {
         if !self.config.markdown.enabled {
             return Ok(PathBuf::new());
@@ -6284,18 +6554,20 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 filtered.len()
             ),
             String::new(),
-            "| Scope | Author | Subject | Predicate | Value | Valid From | Notes |".to_string(),
-            "|---|---|---|---|---|---|---|".to_string(),
+            "| Scope | Author | Subject | Predicate | Value | Valid From | Rigor | Notes |"
+                .to_string(),
+            "|---|---|---|---|---|---|---|---|".to_string(),
         ];
         for f in filtered {
             lines.push(format!(
-                "| `{}` | `{}` | {} | `{}` | {} | `{}` | {} |",
+                "| `{}` | `{}` | {} | `{}` | {} | `{}` | {} | {} |",
                 f.scope,
                 f.author_agent,
                 f.subject.replace('|', "\\|"),
                 f.predicate,
                 f.object.replace('|', "\\|"),
                 date_prefix(&f.valid_from),
+                Self::format_fact_rigor_markdown_cell(f),
                 f.notes.replace('|', "\\|"),
             ));
         }
@@ -11285,9 +11557,11 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     Some(s) => crate::rigor::normalize_opt_text(Some(s)),
                     None => ep.reconsider_if.clone(),
                 };
-                let rigor_in_scope = self
-                    .config
-                    .rigor_applies_to_episode(&ep.category, &ep.projects);
+                let effective_vis = normalized_vis.as_deref().unwrap_or(ep.visibility.as_str());
+                let rigor_in_scope = effective_vis != "private"
+                    && self
+                        .config
+                        .rigor_applies_to_episode(&ep.category, &ep.projects);
                 let amend_rigor_hints = crate::rigor::validate_rigor_amend_transition(
                     &self.config,
                     rigor_in_scope,
@@ -11461,11 +11735,19 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     &now,
                 )?;
                 let trans_id = if status_changed {
+                    // When an episode is promoted from `private -> group` in the same amend call
+                    // that transitions epistemic/investigation status, stamp the transition itself
+                    // as `private` so pre-promotion status & reason never leak to siblings.
+                    let transition_vis = if promoted_from_private {
+                        "private"
+                    } else {
+                        ep.visibility.as_str()
+                    };
                     Some(crate::rigor::record_epistemic_transition(
                         &tx,
                         self.integrity_key(),
                         &ep.author_agent,
-                        &ep.visibility,
+                        transition_vis,
                         "episode",
                         &ep.id,
                         &caller,
@@ -11777,12 +12059,40 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 scopes_data.push((sc, secs, authors));
             }
             let mut e_stmt = conn.prepare("SELECT * FROM episodes")?;
-            let eps: Vec<Episode> = e_stmt
+            let mut eps: Vec<Episode> = e_stmt
                 .query_map([], |r| {
                     Self::row_to_episode(r, Some(&conn))
                         .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
+            for ep in &mut eps {
+                if ep.visibility != "private" {
+                    ep.caused_by.retain(|id| {
+                        Self::is_link_target_allowed_in_markdown(
+                            &conn,
+                            id,
+                            self.config.markdown.include_private_episodes,
+                            self.config.markdown.include_private_facts,
+                        )
+                    });
+                    ep.linked_to.retain(|id| {
+                        Self::is_link_target_allowed_in_markdown(
+                            &conn,
+                            id,
+                            self.config.markdown.include_private_episodes,
+                            self.config.markdown.include_private_facts,
+                        )
+                    });
+                    ep.evidence_links.retain(|l| {
+                        Self::is_link_target_allowed_in_markdown(
+                            &conn,
+                            &l.target_id,
+                            self.config.markdown.include_private_episodes,
+                            self.config.markdown.include_private_facts,
+                        )
+                    });
+                }
+            }
             let mut c_stmt = conn.prepare("SELECT * FROM chapters")?;
             let chs: Vec<Chapter> = c_stmt
                 .query_map([], |r| {
@@ -11790,7 +12100,14 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                         .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            let active_facts = Self::list_facts_conn(&conn, None, None, None, None, false, 10_000)?;
+            let mut active_facts =
+                Self::list_facts_conn(&conn, None, None, None, None, false, 10_000)?;
+            Self::hydrate_facts_for_markdown_conn(
+                &conn,
+                &mut active_facts,
+                self.config.markdown.include_private_episodes,
+                self.config.markdown.include_private_facts,
+            )?;
             (scopes_data, eps, chs, active_facts)
         };
         let mut written: HashSet<PathBuf> = HashSet::new();
@@ -12060,8 +12377,8 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         include_trivial: bool,
     ) -> Result<Value> {
         let agent_id = self.resolve_agent(caller_agent);
-        let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
-        let watermark = Self::effective_watermark_conn(&conn, &agent_id)?;
+        self.with_read_conn(|conn| {
+        let watermark = Self::effective_watermark_conn(conn, &agent_id)?;
         let settled_cutoff = (Utc::now() - chrono::Duration::minutes(idle_mins.max(0)))
             .format("%Y-%m-%dT%H:%M:%SZ")
             .to_string();
@@ -12342,7 +12659,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
 
         let rigor_payload: Option<(Value, bool)> = if self.config.rigor.is_enabled() {
             let drift = if self.config.rigor.sleep_drift_audit {
-                crate::rigor::compute_drift_audit(&conn, &self.config, &agent_id)?
+                crate::rigor::compute_drift_audit(conn, &self.config, &agent_id)?
             } else {
                 json!({
                     "unverified_pinned_episodes": [],
@@ -12350,16 +12667,16 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     "circular_corroboration": [],
                 })
             };
-            let entropy = crate::rigor::compute_tag_entropy(&conn, &self.config, Some(&agent_id))?;
+            let entropy = crate::rigor::compute_tag_entropy(conn, &self.config, Some(&agent_id))?;
             let emb_model = self.embedder.as_ref().map(|e| e.model_name());
             let eureka = crate::rigor::compute_eureka_candidates(
-                &conn,
+                conn,
                 &self.config,
                 &agent_id,
                 &watermark,
                 emb_model,
             )?;
-            let open_cues = crate::rigor::open_rigor_cue_summary(&conn, &agent_id)?;
+            let open_cues = crate::rigor::open_rigor_cue_summary(conn, &agent_id)?;
             let eureka_wake = self.config.rigor.eureka_wake_sleep
                 && eureka["has_fresh_match"].as_bool().unwrap_or(false);
             Some((
@@ -12406,6 +12723,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             obj.insert("rigor".into(), rp);
         }
         Ok(out)
+        })
     }
 
     /// Inspect Research Rigor diagnostics, open cues (`morning_eureka`, `drift_review`),
@@ -12417,37 +12735,37 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         limit: usize,
     ) -> Result<Value> {
         let agent_id = self.resolve_agent(caller_agent);
-        let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
-        let watermark = Self::effective_watermark_conn(&conn, &agent_id)?;
-        let cues = crate::rigor::list_rigor_cues(&conn, &agent_id, cue_status, limit)?;
-        let open_summary = crate::rigor::open_rigor_cue_summary(&conn, &agent_id)?;
-        let drift = crate::rigor::compute_drift_audit(&conn, &self.config, &agent_id)?;
-        let entropy = crate::rigor::compute_tag_entropy(&conn, &self.config, Some(&agent_id))?;
-        let emb_model = self.embedder.as_ref().map(|e| e.model_name());
-        let eureka = crate::rigor::compute_eureka_candidates(
-            &conn,
-            &self.config,
-            &agent_id,
-            &watermark,
-            emb_model,
-        )?;
-        Ok(json!({
-            "agent_id": agent_id,
-            "mode": self.config.rigor.normalized_mode(),
-            "categories": self.config.rigor.categories,
-            "projects": self.config.rigor.projects,
-            "fact_scope": self.config.rigor.fact_scope,
-            "open_cues": open_summary,
-            "cues": cues,
-            "drift_audit": drift,
-            "tag_entropy": entropy,
-            "eureka_candidates": eureka,
-        }))
+        self.with_read_conn(|conn| {
+            let watermark = Self::effective_watermark_conn(conn, &agent_id)?;
+            let cues = crate::rigor::list_rigor_cues(conn, &agent_id, cue_status, limit)?;
+            let open_summary = crate::rigor::open_rigor_cue_summary(conn, &agent_id)?;
+            let drift = crate::rigor::compute_drift_audit(conn, &self.config, &agent_id)?;
+            let entropy = crate::rigor::compute_tag_entropy(conn, &self.config, Some(&agent_id))?;
+            let emb_model = self.embedder.as_ref().map(|e| e.model_name());
+            let eureka = crate::rigor::compute_eureka_candidates(
+                conn,
+                &self.config,
+                &agent_id,
+                &watermark,
+                emb_model,
+            )?;
+            Ok(json!({
+                "agent_id": agent_id,
+                "mode": self.config.rigor.normalized_mode(),
+                "categories": self.config.rigor.categories,
+                "projects": self.config.rigor.projects,
+                "fact_scope": self.config.rigor.fact_scope,
+                "open_cues": open_summary,
+                "cues": cues,
+                "drift_audit": drift,
+                "tag_entropy": entropy,
+                "eureka_candidates": eureka,
+            }))
+        })
     }
 
     pub fn tag_entropy_report(&self) -> Result<Value> {
-        let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
-        crate::rigor::compute_tag_entropy(&conn, &self.config, None)
+        self.with_read_conn(|conn| crate::rigor::compute_tag_entropy(conn, &self.config, None))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -12509,20 +12827,20 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         idle_mins: i64,
         include_trivial: bool,
     ) -> Result<Value> {
-        let mut agents: BTreeSet<String> = BTreeSet::new();
-        {
-            let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+        let agents: BTreeSet<String> = self.with_read_conn(|conn| {
+            let mut set = BTreeSet::new();
             let mut s1 = conn.prepare("SELECT agent_id FROM agents WHERE agent_id != 'group'")?;
             for r in s1.query_map([], |r| r.get::<_, String>(0))? {
-                agents.insert(r?);
+                set.insert(r?);
             }
             let mut s2 = conn.prepare(
                 "SELECT DISTINCT author_agent FROM raw_index WHERE author_agent != 'group'",
             )?;
             for r in s2.query_map([], |r| r.get::<_, String>(0))? {
-                agents.insert(r?);
+                set.insert(r?);
             }
-        }
+            Ok(set)
+        })?;
         let mut per_agent = Vec::new();
         let mut any_due = false;
         for ag in agents {

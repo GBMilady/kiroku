@@ -1922,7 +1922,16 @@ pub fn decode_raw_content_ref(val: rusqlite::types::ValueRef<'_>) -> rusqlite::R
         rusqlite::types::ValueRef::Text(bytes) => Ok(String::from_utf8_lossy(bytes).into_owned()),
         rusqlite::types::ValueRef::Blob(bytes) => {
             if bytes.len() >= 4 && bytes[0..4] == RAW_CONTENT_ZSTD_MAGIC {
-                let decoder = zstd::stream::Decoder::new(bytes).map_err(|e| {
+                let mut decoder = zstd::stream::Decoder::new(bytes).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Blob,
+                        Box::new(e),
+                    )
+                })?;
+                // Cap Zstd decoder window at 2^25 (32 MiB, matching MAX_RAW_CONTENT_DECODED_BYTES)
+                // so a malicious/corrupt frame header cannot force a 128 MiB window allocation.
+                decoder.window_log_max(25).map_err(|e| {
                     rusqlite::Error::FromSqlConversionFailure(
                         0,
                         rusqlite::types::Type::Blob,

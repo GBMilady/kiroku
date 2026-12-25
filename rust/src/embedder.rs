@@ -1803,13 +1803,49 @@ pub fn verify_onnx_checksums(config: &ChronicleConfig) -> Result<()> {
         None
     };
 
-    let model_expected = explicit_model_pin.or(default_model_pin);
-    let ort_expected = config
+    let env_ort_sha256 = std::env::var("KIROKU_ORT_SHA256")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let explicit_ort_pin: Option<&str> = config
         .ort_sha256
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or(default_ort_pin);
+        .or(env_ort_sha256.as_deref());
+
+    let custom_ort_dylib = std::env::var("ORT_DYLIB_PATH")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty());
+    let norm_ep = normalize_execution_provider(&config.embedding_execution_provider);
+    let is_hw_ep = matches!(
+        norm_ep.as_str(),
+        "directml"
+            | "cuda"
+            | "openvino"
+            | "coreml"
+            | "tensorrt"
+            | "rocm"
+            | "migraphx"
+            | "npu"
+            | "qnn"
+    );
+
+    // When a user explicitly sets ORT_DYLIB_PATH for a hardware EP (`directml`, `cuda`, `openvino`,
+    // `coreml`, etc.) and supplies `[embedder] ort_sha256` or `KIROKU_ORT_SHA256`, always honor
+    // that user pin instead of rejecting against the CPU-only `default_ort_lib_sha256`. If no pin
+    // is supplied yet and `allow_unverified_onnx` is false, fail closed with an actionable pin hint.
+    if custom_ort_dylib && is_hw_ep && explicit_ort_pin.is_none() && !config.allow_unverified_onnx {
+        let dylib_path = config.ort_dylib_path();
+        let actual = sha256_file(&dylib_path)?;
+        return Err(anyhow!(
+            "[embedder] custom hardware EP (`{norm_ep}`) ORT_DYLIB_PATH {} requires an explicit SHA-256 pin (cannot verify against CPU-only default_ort_lib_sha256): set [embedder] ort_sha256 = \"{actual}\" or KIROKU_ORT_SHA256={actual} (or KIROKU_ALLOW_UNVERIFIED_ONNX=1)",
+            dylib_path.display()
+        ));
+    }
+
+    let model_expected = explicit_model_pin.or(default_model_pin);
+    let ort_expected = explicit_ort_pin.or(default_ort_pin);
 
     let model_path = resolve_onnx_model_path(&model_dir, matched_spec);
     let checks = [
