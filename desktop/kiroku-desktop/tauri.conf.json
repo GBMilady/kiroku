@@ -22,6 +22,7 @@
       }
     ],
     "security": {
+      "freezePrototype": true,
       "csp": "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'"
     }
   },
@@ -39,7 +40,8 @@
     ],
     "macOS": {
       "minimumSystemVersion": "11.0",
-      "hardenedRuntime": true
+      "hardenedRuntime": true,
+      "entitlements": "Entitlements.plist"
     },
     "windows": {
       "webviewInstallMode": {

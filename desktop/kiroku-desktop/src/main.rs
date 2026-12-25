@@ -2,16 +2,17 @@
 
 use kiroku_desktop_data::{
     AgentIdentity, AppUpdateInfo, AppUpdateInstallResult, AvatarSaveResult,
-    BackfillDiscoverSnapshot, BackfillRunRequest, BackfillRunResult, BootPreflightStatus,
-    CausalGraph, ChainVerifyResult, ChapterDetail, CliActionResult, ConfigSaveRequest,
-    ConfigSaveResult, CoreRevisionRow, CoreSectionRow, CustomMcpApplyRequest, DaemonControlResult,
-    DesktopStore, EmbedderCatalogSnapshot, EmbedderDownloadResult, EpisodeRow, FactRow,
-    GraphNodeDetail, HmacProvisionRequest, HmacProvisionResult, HttpTokenCopyResult, HubNode,
-    IndexProgressSnapshot, InitRequest, InitResult, ItemEvidenceDetails, OpsSnapshot,
-    OverviewStats, PickedAvatarImage, PostUpdateReconcileResult, PostUpdateState, RawTurnRow,
-    RedactedConfigSnapshot, RigorSnapshot, SetupStatusSnapshot, SleepStateSnapshot,
-    SplashSyncResult, SpotlightResponse, TailscaleStatus, open_verified_github_url,
-    read_avatar_source_image, run_live_event_loop,
+    BackfillDiscoverSnapshot, BackfillRunRequest, BackfillRunResult, BackupRunResult,
+    BootPreflightStatus, CausalGraph, ChainVerifyResult, ChapterDetail, CliActionResult,
+    ConfigSaveRequest, ConfigSaveResult, CoreRevisionRow, CoreSectionRow, CustomMcpApplyRequest,
+    DaemonControlResult, DesktopStore, EmbedderCatalogSnapshot, EmbedderDownloadResult, EpisodeRow,
+    FactRow, GraphNodeDetail, HmacProvisionRequest, HmacProvisionResult, HttpTokenCopyResult,
+    HubNode, IndexProgressSnapshot, InitRequest, InitResult, ItemEvidenceDetails,
+    LocateStoreResult, OpsSnapshot, OverviewStats, PickedAvatarImage, PostUpdateReconcileResult,
+    PostUpdateState, RawTurnRow, RedactedConfigSnapshot, RigorSnapshot, SetupStatusSnapshot,
+    SleepStateSnapshot, SplashSyncResult, SpotlightResponse, TailscaleStatus,
+    clear_ephemeral_clipboard_on_exit, open_verified_github_url, read_avatar_source_image,
+    run_live_event_loop_for_store,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -152,6 +153,31 @@ fn save_desktop_prefs(data_dir: &std::path::Path, prefs: &DesktopPrefs) {
     }
 }
 
+/// Spawn a host utility command cleanly across platforms:
+/// - Windows: applies `CREATE_NO_WINDOW` (`0x08000000`) so background probes never flash a console.
+/// - Linux: scrubs AppImage `LD_LIBRARY_PATH` / GIO / GTK overrides so system utilities run cleanly.
+fn host_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut cmd = std::process::Command::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        cmd.env_remove("LD_LIBRARY_PATH")
+            .env_remove("GIO_MODULE_DIR")
+            .env_remove("GSETTINGS_SCHEMA_DIR")
+            .env_remove("GTK_PATH")
+            .env_remove("GTK_EXE_PREFIX")
+            .env_remove("GDK_PIXBUF_MODULE_FILE")
+            .env_remove("GDK_PIXBUF_MODULEDIR");
+    }
+    cmd
+}
+
 /// Cross-OS system appearance detector.
 /// On Windows, `for_tray == true` reads `SystemUsesLightTheme` (taskbar/tray) while
 /// `for_tray == false` reads `AppsUseLightTheme` (application surfaces).
@@ -159,7 +185,7 @@ fn detect_os_theme_dark(for_tray: bool) -> bool {
     #[cfg(target_os = "macos")]
     {
         let _ = for_tray;
-        let out = std::process::Command::new("defaults")
+        let out = host_command("defaults")
             .args(["read", "-g", "AppleInterfaceStyle"])
             .output();
         matches!(
@@ -171,21 +197,18 @@ fn detect_os_theme_dark(for_tray: bool) -> bool {
 
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let key = if for_tray {
             "SystemUsesLightTheme"
         } else {
             "AppsUseLightTheme"
         };
-        let out = std::process::Command::new("reg")
+        let out = host_command("reg")
             .args([
                 "query",
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
                 "/v",
                 key,
             ])
-            .creation_flags(CREATE_NO_WINDOW)
             .output();
         if let Ok(o) = out
             && o.status.success()
@@ -204,7 +227,7 @@ fn detect_os_theme_dark(for_tray: bool) -> bool {
     #[cfg(target_os = "linux")]
     {
         let _ = for_tray;
-        if let Ok(o) = std::process::Command::new("gsettings")
+        if let Ok(o) = host_command("gsettings")
             .args(["get", "org.gnome.desktop.interface", "color-scheme"])
             .output()
             && o.status.success()
@@ -217,7 +240,7 @@ fn detect_os_theme_dark(for_tray: bool) -> bool {
                 return false;
             }
         }
-        if let Ok(o) = std::process::Command::new("gsettings")
+        if let Ok(o) = host_command("gsettings")
             .args(["get", "org.gnome.desktop.interface", "gtk-theme"])
             .output()
             && o.status.success()
@@ -507,7 +530,7 @@ fn set_appearance_prefs(
         }
         guard.clone()
     };
-    save_desktop_prefs(state.store.data_dir(), &updated);
+    save_desktop_prefs(&state.store.data_dir(), &updated);
     apply_native_window_theme(&window, &updated.ui_theme);
     let badge = state.badge.lock().map(|g| g.clone()).unwrap_or_default();
     apply_tray_and_dock_visuals(&app, &updated, &badge);
@@ -535,6 +558,14 @@ fn xml_escape(s: &str) -> String {
 }
 
 fn current_app_executable() -> Result<std::path::PathBuf, String> {
+    #[cfg(target_os = "linux")]
+    if let Some(appimage) = std::env::var_os("APPIMAGE")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_file() && !p.to_string_lossy().starts_with("/tmp/.mount_"))
+    {
+        return Ok(appimage);
+    }
     std::env::current_exe().map_err(|e| format!("unable to resolve app executable: {e}"))
 }
 
@@ -660,7 +691,7 @@ fn probe_autostart_status(store: &DesktopStore) -> AutostartStatus {
         let app_entry = cfg.join("autostart/dev.kiroku.chronicle.desktop");
         let sysd_unit = cfg.join("systemd/user/kiroku-daemon.service");
         let daemon_xdg = cfg.join("autostart/kiroku-daemon.desktop");
-        let sysd_enabled = std::process::Command::new("systemctl")
+        let sysd_enabled = host_command("systemctl")
             .args(["--user", "is-enabled", "kiroku-daemon.service"])
             .output()
             .map(|o| o.status.success())
@@ -898,10 +929,14 @@ fn apply_autostart_toggle(
                 let unit = sysd_dir.join("kiroku-daemon.service");
                 let xdg_dir = cfg.join("autostart");
                 let xdg_entry = xdg_dir.join("kiroku-daemon.desktop");
-                let has_sysd = std::process::Command::new("systemctl")
-                    .args(["--user", "status"])
+                let has_sysd = host_command("systemctl")
+                    .args(["--user", "is-active", "default.target"])
                     .output()
-                    .is_ok();
+                    .is_ok_and(|o| o.status.success())
+                    || host_command("systemctl")
+                        .args(["--user", "show-environment"])
+                        .output()
+                        .is_ok_and(|o| o.status.success());
                 if enabled {
                     let kiroku_bin = store.resolve_kiroku_binary().ok_or_else(|| {
                         "kiroku server binary not found on PATH or alongside app".to_string()
@@ -916,10 +951,10 @@ fn apply_autostart_toggle(
                         );
                         std::fs::write(&unit, body)
                             .map_err(|e| format!("failed to write {}: {e}", unit.display()))?;
-                        let _ = std::process::Command::new("systemctl")
+                        let _ = host_command("systemctl")
                             .args(["--user", "daemon-reload"])
                             .output();
-                        let _ = std::process::Command::new("systemctl")
+                        let _ = host_command("systemctl")
                             .args(["--user", "enable", "kiroku-daemon.service"])
                             .output();
                     } else {
@@ -935,11 +970,11 @@ fn apply_autostart_toggle(
                     }
                 } else {
                     if unit.exists() {
-                        let _ = std::process::Command::new("systemctl")
+                        let _ = host_command("systemctl")
                             .args(["--user", "disable", "kiroku-daemon.service"])
                             .output();
                         let _ = std::fs::remove_file(&unit);
-                        let _ = std::process::Command::new("systemctl")
+                        let _ = host_command("systemctl")
                             .args(["--user", "daemon-reload"])
                             .output();
                     }
@@ -1319,10 +1354,9 @@ async fn run_splash_upgrade_sync(
     state: State<'_, AppState>,
     ignore_env_override: Option<bool>,
 ) -> Result<SplashSyncResult, String> {
-    let db_path = state.store.db_path().to_path_buf();
+    let store = state.store.clone();
     let ignore_env = ignore_env_override.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
-        let store = DesktopStore::new(db_path);
         store.run_splash_upgrade_sync(ignore_env, |step, total, label, status, detail| {
             let _ = app.emit(
                 "boot_progress",
@@ -1340,6 +1374,72 @@ async fn run_splash_upgrade_sync(
     .map_err(|e| format!("splash upgrade sync task failed: {e}"))
 }
 
+#[tauri::command(async)]
+fn locate_existing_store(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    path: Option<String>,
+) -> LocateStoreResult {
+    let target_path = match path {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return LocateStoreResult {
+                    ok: false,
+                    cancelled: false,
+                    data_dir: None,
+                    db_path: None,
+                    error: Some("Store directory path cannot be empty.".to_string()),
+                };
+            }
+            std::path::PathBuf::from(trimmed)
+        }
+        None => {
+            let picked = rfd::FileDialog::new()
+                .set_title("Locate Existing Kiroku Store")
+                .pick_folder();
+            let Some(folder) = picked else {
+                return LocateStoreResult {
+                    ok: false,
+                    cancelled: true,
+                    data_dir: None,
+                    db_path: None,
+                    error: None,
+                };
+            };
+            folder
+        }
+    };
+
+    let res = state.store.locate_and_repoint_store(&target_path);
+    if res.ok {
+        let new_data_dir = state.store.data_dir();
+        let new_prefs = load_desktop_prefs(&new_data_dir);
+        let daemon_live = state.store.probe_daemon_status();
+        let new_badge = if daemon_live.0 {
+            StatusBadgeState {
+                kind: "none".to_string(),
+                tooltip: None,
+            }
+        } else {
+            StatusBadgeState {
+                kind: "alert".to_string(),
+                tooltip: Some("Kiroku Chronicle — Daemon Offline".to_string()),
+            }
+        };
+        {
+            let mut guard = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = new_prefs.clone();
+        }
+        {
+            let mut bguard = state.badge.lock().unwrap_or_else(|e| e.into_inner());
+            *bguard = new_badge.clone();
+        }
+        apply_tray_and_dock_visuals(&app, &new_prefs, &new_badge);
+    }
+    res
+}
+
 #[tauri::command]
 fn open_local_path(state: State<'_, AppState>, target: String) -> Result<(), String> {
     state
@@ -1349,8 +1449,17 @@ fn open_local_path(state: State<'_, AppState>, target: String) -> Result<(), Str
 }
 
 #[tauri::command(async)]
-fn run_kiroku_init(state: State<'_, AppState>, req: InitRequest) -> Result<InitResult, String> {
-    state.store.run_kiroku_init(&req).map_err(|e| e.to_string())
+fn run_kiroku_init(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    req: InitRequest,
+) -> Result<InitResult, String> {
+    state
+        .store
+        .run_kiroku_init_with_progress(&req, move |prog| {
+            let _ = app.emit("kiroku-model-download-progress", &prog);
+        })
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command(async)]
@@ -1416,7 +1525,7 @@ fn run_chain_verify(
 }
 
 #[tauri::command(async)]
-fn run_backup_now(state: State<'_, AppState>) -> Result<CliActionResult, String> {
+fn run_backup_now(state: State<'_, AppState>) -> Result<BackupRunResult, String> {
     state.store.run_backup_now().map_err(|e| e.to_string())
 }
 
@@ -1611,9 +1720,8 @@ fn main() {
     configure_linux_webkit_env();
 
     let store = DesktopStore::open_default();
-    let live_data_dir = store.data_dir().to_path_buf();
-    let live_db_path = store.db_path().to_path_buf();
-    let initial_prefs = load_desktop_prefs(&live_data_dir);
+    let initial_data_dir = store.data_dir();
+    let initial_prefs = load_desktop_prefs(&initial_data_dir);
     let initial_daemon = store.probe_daemon_status();
     let initial_badge = if initial_daemon.0 {
         StatusBadgeState {
@@ -1628,8 +1736,10 @@ fn main() {
     };
     let live_stop = Arc::new(AtomicBool::new(false));
     let live_stop_for_tray = Arc::clone(&live_stop);
+    let live_stop_for_exit = Arc::clone(&live_stop);
+    let live_store = store.clone();
 
-    tauri::Builder::default()
+    let app_instance = tauri::Builder::default()
         .manage(AppState {
             store,
             prefs: Mutex::new(initial_prefs.clone()),
@@ -1690,7 +1800,9 @@ fn main() {
                 });
             }
 
-            // Native OS Menu-Bar / System Tray (macOS menu bar, Windows taskbar, Linux AppIndicator)
+            // Native OS Menu-Bar / System Tray (macOS menu bar, Windows taskbar, Linux AppIndicator).
+            // Best-effort on Linux: stock GNOME, Sway, Hyprland, and WSLg without StatusNotifierWatcher
+            // or libayatana-appindicator log a warning and continue cleanly without crashing startup!
             let initial_status_label = if initial_daemon.0 {
                 format!(
                     "Daemon: Online{}",
@@ -1703,137 +1815,179 @@ fn main() {
             } else {
                 "Daemon: Offline".to_string()
             };
-            let item_toggle = MenuItem::with_id(
-                app,
-                "toggle",
-                "Show / Hide Kiroku Chronicle",
-                true,
-                None::<&str>,
-            )?;
-            let sep1 = PredefinedMenuItem::separator(app)?;
-            let item_status =
-                MenuItem::with_id(app, "status", initial_status_label, false, None::<&str>)?;
-            let item_restart =
-                MenuItem::with_id(app, "restart_daemon", "Restart Daemon", true, None::<&str>)?;
-            let item_verify = MenuItem::with_id(
-                app,
-                "verify_chain",
-                "Verify Integrity Chain",
-                true,
-                None::<&str>,
-            )?;
-            let item_backup =
-                MenuItem::with_id(app, "run_backup", "Run Backup Now", true, None::<&str>)?;
-            let item_reload =
-                MenuItem::with_id(app, "reload_window", "Reload Window", true, None::<&str>)?;
-            let sep2 = PredefinedMenuItem::separator(app)?;
-            let item_quit =
-                MenuItem::with_id(app, "quit", "Quit Kiroku Chronicle", true, None::<&str>)?;
-            let tray_menu = Menu::with_items(
-                app,
-                &[
-                    &item_toggle,
-                    &sep1,
-                    &item_status,
-                    &item_restart,
-                    &item_verify,
-                    &item_backup,
-                    &item_reload,
-                    &sep2,
-                    &item_quit,
-                ],
-            )?;
+            let tray_setup_res = (|| -> tauri::Result<MenuItem<tauri::Wry>> {
+                let item_toggle = MenuItem::with_id(
+                    app,
+                    "toggle",
+                    "Show / Hide Kiroku Chronicle",
+                    true,
+                    None::<&str>,
+                )?;
+                let sep1 = PredefinedMenuItem::separator(app)?;
+                let item_status = MenuItem::with_id(
+                    app,
+                    "status",
+                    initial_status_label,
+                    false,
+                    None::<&str>,
+                )?;
+                let item_restart = MenuItem::with_id(
+                    app,
+                    "restart_daemon",
+                    "Restart Daemon",
+                    true,
+                    None::<&str>,
+                )?;
+                let item_verify = MenuItem::with_id(
+                    app,
+                    "verify_chain",
+                    "Verify Integrity Chain",
+                    true,
+                    None::<&str>,
+                )?;
+                let item_backup =
+                    MenuItem::with_id(app, "run_backup", "Run Backup Now", true, None::<&str>)?;
+                let item_reload = MenuItem::with_id(
+                    app,
+                    "reload_window",
+                    "Reload Window",
+                    true,
+                    None::<&str>,
+                )?;
+                let sep2 = PredefinedMenuItem::separator(app)?;
+                let item_quit = MenuItem::with_id(
+                    app,
+                    "quit",
+                    "Quit Kiroku Chronicle",
+                    true,
+                    None::<&str>,
+                )?;
+                let tray_menu = Menu::with_items(
+                    app,
+                    &[
+                        &item_toggle,
+                        &sep1,
+                        &item_status,
+                        &item_restart,
+                        &item_verify,
+                        &item_backup,
+                        &item_reload,
+                        &sep2,
+                        &item_quit,
+                    ],
+                )?;
 
-            let mut tray_builder = TrayIconBuilder::with_id("kiroku-tray")
-                .tooltip("Kiroku Chronicle")
-                .menu(&tray_menu)
-                .show_menu_on_left_click(false)
-                .on_menu_event(move |app, event| match event.id.as_ref() {
-                    "toggle" => {
-                        if let Some(w) = app.get_webview_window("main") {
-                            if w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false) {
-                                let _ = w.hide();
-                            } else {
+                let stop_on_quit = Arc::clone(&live_stop_for_tray);
+                let mut tray_builder = TrayIconBuilder::with_id("kiroku-tray")
+                    .tooltip("Kiroku Chronicle")
+                    .menu(&tray_menu)
+                    .show_menu_on_left_click(false)
+                    .on_menu_event(move |app, event| match event.id.as_ref() {
+                        "toggle" => {
+                            if let Some(w) = app.get_webview_window("main") {
+                                if w.is_visible().unwrap_or(false)
+                                    && w.is_focused().unwrap_or(false)
+                                {
+                                    let _ = w.hide();
+                                } else {
+                                    let _ = w.unminimize();
+                                    let _ = w.show();
+                                    let _ = w.set_focus();
+                                }
+                            }
+                        }
+                        "restart_daemon" | "verify_chain" | "run_backup" => {
+                            if let Some(w) = app.get_webview_window("main") {
                                 let _ = w.unminimize();
                                 let _ = w.show();
                                 let _ = w.set_focus();
                             }
+                            let _ = app.emit("kiroku-tray-action", event.id.as_ref());
                         }
-                    }
-                    "restart_daemon" | "verify_chain" | "run_backup" => {
-                        if let Some(w) = app.get_webview_window("main") {
+                        "reload_window" => {
+                            if let Some(w) = app.get_webview_window("main") {
+                                let _ = w.unminimize();
+                                let _ = w.show();
+                                let _ = w.set_focus();
+                                let _ = w.reload();
+                            }
+                        }
+                        "quit" => {
+                            stop_on_quit.store(true, Ordering::SeqCst);
+                            clear_ephemeral_clipboard_on_exit();
+                            app.exit(0);
+                        }
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                            && let Some(w) = tray.app_handle().get_webview_window("main")
+                        {
                             let _ = w.unminimize();
                             let _ = w.show();
                             let _ = w.set_focus();
                         }
-                        let _ = app.emit("kiroku-tray-action", event.id.as_ref());
-                    }
-                    "reload_window" => {
-                        if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.unminimize();
-                            let _ = w.show();
-                            let _ = w.set_focus();
-                            let _ = w.reload();
-                        }
-                    }
-                    "quit" => {
-                        live_stop_for_tray.store(true, Ordering::SeqCst);
-                        app.exit(0);
-                    }
-                    _ => {}
-                })
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                        && let Some(w) = tray.app_handle().get_webview_window("main")
-                    {
-                        let _ = w.unminimize();
-                        let _ = w.show();
-                        let _ = w.set_focus();
-                    }
-                });
-            if let Ok((img, is_template)) = build_tray_image(&initial_prefs, &initial_badge.kind) {
-                #[cfg(target_os = "macos")]
+                    });
+                if let Ok((img, is_template)) =
+                    build_tray_image(&initial_prefs, &initial_badge.kind)
                 {
-                    if is_template {
-                        tray_builder = tray_builder.icon_templated(img);
-                    } else {
+                    #[cfg(target_os = "macos")]
+                    {
+                        if is_template {
+                            tray_builder = tray_builder.icon_templated(img);
+                        } else {
+                            tray_builder = tray_builder.icon(img);
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let _ = is_template;
                         tray_builder = tray_builder.icon(img);
                     }
+                } else if let Some(icon) = app.default_window_icon().cloned() {
+                    tray_builder = tray_builder.icon(icon);
                 }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    let _ = is_template;
-                    tray_builder = tray_builder.icon(img);
-                }
-            } else if let Some(icon) = app.default_window_icon().cloned() {
-                tray_builder = tray_builder.icon(icon);
-            }
-            let _tray = tray_builder.build(app)?;
-            apply_tray_and_dock_visuals(app.handle(), &initial_prefs, &initial_badge);
+                let _tray = tray_builder.build(app)?;
+                Ok(item_status)
+            })();
 
-            // Live backend socket subscriber (`daemon/subscribe`) -> pushes instant UI updates &
-            // keeps the native tray daemon status line synchronized.
+            let status_item = match tray_setup_res {
+                Ok(item) => {
+                    apply_tray_and_dock_visuals(app.handle(), &initial_prefs, &initial_badge);
+                    Some(item)
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[kiroku-chronicle] Warning: system tray unavailable ({e}); continuing without tray icon."
+                    );
+                    None
+                }
+            };
+
+            // Live backend socket / HTTP SSE subscriber -> pushes instant UI updates &
+            // keeps the native tray daemon status line synchronized (and follows `locate_existing_store` repoints!).
             let app_handle = app.handle().clone();
-            let status_item = item_status.clone();
             let stop_flag = Arc::clone(&live_stop);
             std::thread::spawn(move || {
-                run_live_event_loop(live_data_dir, live_db_path, stop_flag, move |ev| {
-                    let label = if ev.daemon_online {
-                        format!(
-                            "Daemon: Online{}",
-                            ev.daemon_pid
-                                .as_deref()
-                                .map(|p| format!(" (PID {p})"))
-                                .unwrap_or_default()
-                        )
-                    } else {
-                        "Daemon: Offline".to_string()
-                    };
-                    let _ = status_item.set_text(label);
+                run_live_event_loop_for_store(live_store, stop_flag, move |ev| {
+                    if let Some(ref si) = status_item {
+                        let label = if ev.daemon_online {
+                            format!(
+                                "Daemon: Online{}",
+                                ev.daemon_pid
+                                    .as_deref()
+                                    .map(|p| format!(" (PID {p})"))
+                                    .unwrap_or_default()
+                            )
+                        } else {
+                            "Daemon: Offline".to_string()
+                        };
+                        let _ = si.set_text(label);
+                    }
                     let _ = app_handle.emit("kiroku-live-event", &ev);
                 });
             });
@@ -1879,6 +2033,7 @@ fn main() {
             save_config_patch,
             boot_preflight,
             run_splash_upgrade_sync,
+            locate_existing_store,
             open_local_path,
             get_setup_status,
             run_kiroku_init,
@@ -1906,6 +2061,13 @@ fn main() {
             open_github_release_url,
             get_build_label,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Kiroku Desktop");
+        .build(tauri::generate_context!())
+        .expect("error while building Kiroku Desktop");
+
+    app_instance.run(move |_app, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            live_stop_for_exit.store(true, Ordering::SeqCst);
+            clear_ephemeral_clipboard_on_exit();
+        }
+    });
 }

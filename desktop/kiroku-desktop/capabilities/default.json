@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Read-only Kiroku Bake-Off capability",
+  "description": "Default capability for Kiroku Chronicle main window",
   "windows": ["main"],
   "permissions": [
     "core:default"
