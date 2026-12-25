@@ -9,7 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
-use rusqlite::types::Value;
+use rusqlite::functions::FunctionFlags;
+use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Connection, OpenFlags, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -970,6 +971,7 @@ impl DesktopStore {
             )
         })?;
         let _ = conn.busy_timeout(std::time::Duration::from_millis(1500));
+        register_raw_content_scalar(&conn)?;
         Ok(conn)
     }
 
@@ -2458,7 +2460,7 @@ impl DesktopStore {
         let sql = format!(
             "SELECT id, conversation_id, step_index, role, local_date, occurred_at,
                     thread_title, workspace, author_agent, model_name, thread_kind,
-                    content, char_count
+                    kiroku_raw_text(content), char_count
              FROM raw_index
              {match_clause}
              ORDER BY occurred_at DESC, rowid DESC"
@@ -2516,7 +2518,7 @@ impl DesktopStore {
     pub fn raw_turn_content(&self, id: &str) -> Result<String> {
         let conn = self.conn()?;
         let content: String = conn.query_row(
-            "SELECT content FROM raw_index WHERE id = ?1",
+            "SELECT kiroku_raw_text(content) FROM raw_index WHERE id = ?1",
             params![id],
             |r| r.get(0),
         )?;
@@ -7205,13 +7207,13 @@ const CORE_SOURCE: SearchSource = SearchSource {
 const RAW_SOURCE: SearchSource = SearchSource {
     kind: "raw",
     tier_boost: 0,
-    dedup_group: Some("conversation_id, occurred_at, role, content"),
+    dedup_group: Some("conversation_id, occurred_at, role, kiroku_raw_text(content)"),
     table: "raw_index",
     filter: "1",
     fts: Some("raw_index_fts"),
     id: "id",
     title: "thread_title",
-    body: "content",
+    body: "kiroku_raw_text(content)",
     extra: "workspace || ' ' || author_agent || ' ' || model_name",
     author: "author_agent",
     date: "local_date",
@@ -7300,8 +7302,13 @@ impl SearchSource {
         if !phrase.chars().all(|c| c.is_alphanumeric() || c == ' ') || !has_table(conn, fts) {
             return Vec::new();
         }
+        let join_clause = if is_contentless_fts(conn, fts) {
+            "t.rowid = f.rowid"
+        } else {
+            "t.id = f.id"
+        };
         let sql = format!(
-            "SELECT t.rowid FROM {fts} f JOIN {} t ON t.id = f.id
+            "SELECT t.rowid FROM {fts} f JOIN {} t ON {join_clause}
              WHERE {fts} MATCH ?1 ORDER BY f.rank LIMIT ?2",
             self.table
         );
@@ -8254,6 +8261,79 @@ fn has_table(conn: &Connection, table: &str) -> bool {
         |_| Ok(true),
     )
     .unwrap_or(false)
+}
+
+fn is_contentless_fts(conn: &Connection, table: &str) -> bool {
+    let sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name = ?1 LIMIT 1",
+            params![table],
+            |r| r.get(0),
+        )
+        .ok();
+    let Some(ddl) = sql else {
+        return false;
+    };
+    let lower = ddl.to_ascii_lowercase();
+    lower.contains("content=''") || lower.contains("content=\"\"") || lower.contains("content = ''")
+}
+
+const RAW_CONTENT_ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+const MAX_RAW_CONTENT_DECODED_BYTES: usize = 32 * 1024 * 1024;
+
+fn decode_raw_content_ref(val: ValueRef<'_>) -> rusqlite::Result<String> {
+    match val {
+        ValueRef::Null => Ok(String::new()),
+        ValueRef::Text(bytes) => Ok(String::from_utf8_lossy(bytes).into_owned()),
+        ValueRef::Blob(bytes) => {
+            if bytes.len() >= 4 && bytes[0..4] == RAW_CONTENT_ZSTD_MAGIC {
+                use std::io::Read;
+                let decoder = zstd::stream::Decoder::new(bytes).map_err(|e| {
+                    rusqlite::Error::UserFunctionError(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("zstd decoder init failed: {e}"),
+                    )))
+                })?;
+                let mut decoded = Vec::new();
+                decoder
+                    .take((MAX_RAW_CONTENT_DECODED_BYTES + 1) as u64)
+                    .read_to_end(&mut decoded)
+                    .map_err(|e| {
+                        rusqlite::Error::UserFunctionError(Box::new(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("zstd decode failed: {e}"),
+                        )))
+                    })?;
+                if decoded.len() > MAX_RAW_CONTENT_DECODED_BYTES {
+                    return Err(rusqlite::Error::UserFunctionError(Box::new(
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "raw_index.content zstd frame exceeded {MAX_RAW_CONTENT_DECODED_BYTES} byte safety cap"
+                            ),
+                        ),
+                    )));
+                }
+                String::from_utf8(decoded)
+                    .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))
+            } else {
+                Ok(String::from_utf8_lossy(bytes).into_owned())
+            }
+        }
+        ValueRef::Integer(i) => Ok(i.to_string()),
+        ValueRef::Real(f) => Ok(f.to_string()),
+    }
+}
+
+fn register_raw_content_scalar(conn: &Connection) -> Result<()> {
+    conn.create_scalar_function(
+        "kiroku_raw_text",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| decode_raw_content_ref(ctx.get_raw(0)),
+    )
+    .context("failed to register kiroku_raw_text scalar function")?;
+    Ok(())
 }
 
 fn read_embedder_progress_config(data_dir: &Path) -> (String, String, i64) {
@@ -10603,6 +10683,84 @@ old-alias = "neon"
             ),
             r"C:\Users\alice\Kiroku\data\config.toml"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raw_index_zstd_and_contentless_fts_roundtrip() {
+        let dir = temp_dir("zstd-raw");
+        let db_path = dir.join("chronicle.db");
+        init_base_v3(&db_path);
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS raw_index_fts;
+            CREATE VIRTUAL TABLE raw_index_fts USING fts5(
+                thread_title, content, local_date, role,
+                content='', contentless_delete=1, tokenize='porter unicode61'
+            );",
+        )
+        .unwrap();
+
+        let long_text = format!(
+            "zstd raw storage needle alpha {} tail",
+            "compressed payload segment ".repeat(24)
+        );
+        let zstd_blob = zstd::stream::encode_all(long_text.as_bytes(), 3).unwrap();
+        assert_eq!(&zstd_blob[0..4], &RAW_CONTENT_ZSTD_MAGIC);
+
+        // Insert a Zstd-compressed raw_index row + its contentless FTS5 shadow entry
+        conn.execute(
+            "INSERT INTO raw_index VALUES (?1,'conv-z',0,'assistant','2026-12-24','2026-12-24T12:00:00Z',
+             'Zstd Storage Thread','Kiroku','neon','gemini-4-neon','direct',?2,?3)",
+            params!["raw-zstd-1", zstd_blob, long_text.chars().count() as i64],
+        )
+        .unwrap();
+        let rowid1: i64 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO raw_index_fts(rowid, thread_title, content, local_date, role)
+             VALUES (?1, 'Zstd Storage Thread', ?2, '2026-12-24', 'assistant')",
+            params![rowid1, long_text],
+        )
+        .unwrap();
+
+        // Insert a duplicate plaintext row with same (conv, occurred_at, role, decoded content)
+        // to prove dedup collapses mixed Zstd + TEXT twins cleanly.
+        conn.execute(
+            "INSERT INTO raw_index VALUES (?1,'conv-z',0,'assistant','2026-12-24','2026-12-24T12:00:00Z',
+             'Zstd Storage Thread','Kiroku','neon','gemini-4-neon','direct',?2,?3)",
+            params!["raw-plain-dup", long_text, long_text.chars().count() as i64],
+        )
+        .unwrap();
+
+        // Also insert a plain short row
+        conn.execute(
+            "INSERT INTO raw_index VALUES ('raw-short','conv-s',0,'user','2026-12-24','2026-12-24T11:00:00Z',
+             'Plain Thread','Kiroku','neon','gemini-4-neon','direct','short plain text',16)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = DesktopStore::new(db_path);
+        assert_eq!(store.raw_turn_content("raw-zstd-1").unwrap(), long_text);
+        let listed = store.list_raw_turns(Some("needle alpha"), 10, 0).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].snippet.contains("zstd raw storage needle alpha"));
+
+        let hits = store
+            .spotlight_search("needle alpha", Some("raw"), 10)
+            .unwrap();
+        assert_eq!(hits.total, 1);
+        assert_eq!(hits.hits[0].kind, "raw");
+        assert!(hits.hits[0].excerpt.contains("needle alpha"));
+
+        // Exercise contentless FTS5 rowid join directly
+        let ro = store.conn().unwrap();
+        assert!(is_contentless_fts(&ro, "raw_index_fts"));
+        let sq = SearchQuery::parse("needle alpha").unwrap();
+        let fts_ids = RAW_SOURCE.fts_rowids(&ro, &sq);
+        assert_eq!(fts_ids, vec![rowid1]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

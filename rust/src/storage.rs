@@ -18,8 +18,9 @@ use uuid::Uuid;
 use crate::config::{ChronicleConfig, GROUP_SCOPE, USER_SCOPE, normalize_agent_id};
 use crate::embedder::{
     EmbedErrorKind, Embedder, MIN_CHUNK_CHARS, chunk_params, chunk_text, create_embedder,
-    decode_vector_into, decode_vector_into_i8, embed_documents_isolated, embed_error_kind,
-    embed_item_chunks, encode_vector, min_similarity, quantize_f32_to_i8,
+    decode_vector_into, decode_vector_into_i8, detect_vector_format, embed_documents_isolated,
+    embed_error_kind, embed_item_chunks, encode_vector_with_format, min_similarity,
+    quantize_f32_to_i8, resolve_storage_vector_format,
 };
 use crate::models::{
     AgentProfile, Chapter, CoreSection, EPISODE_CATEGORIES, Episode, EvidenceLink, Fact,
@@ -28,7 +29,7 @@ use crate::models::{
 
 /// Monotonic SQLite schema version (`PRAGMA user_version`).
 /// Increment ONLY when adding a new ordered, non-destructive entry to `apply_versioned_migrations`.
-pub const CURRENT_SCHEMA_VERSION: i64 = 4;
+pub const CURRENT_SCHEMA_VERSION: i64 = 5;
 
 pub const VALID_SCOPES: &[&str] = &["episodes", "chapters", "facts", "raw_index"];
 /// Advisory-only soft working-memory slot recommendation for active unarchived pinned episodes
@@ -462,6 +463,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_rigor_cues_open_unique
     ON rigor_cues(agent_id, cue_kind, COALESCE(item_id, ''), COALESCE(trigger_item_id, ''))
     WHERE status = 'open';
 
+CREATE TABLE IF NOT EXISTS kv_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS embeddings (
     item_type TEXT NOT NULL,
     item_id TEXT NOT NULL,
@@ -473,6 +480,7 @@ CREATE TABLE IF NOT EXISTS embeddings (
     PRIMARY KEY (item_type, item_id, chunk_ix)
 );
 CREATE INDEX IF NOT EXISTS idx_embeddings_type_model ON embeddings(item_type, model);
+CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_type, model, updated_at);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(
     id UNINDEXED,
@@ -510,6 +518,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS raw_index_fts USING fts5(
     content,
     local_date,
     role,
+    content='',
+    contentless_delete=1,
     tokenize='porter unicode61'
 );
 "#;
@@ -767,6 +777,7 @@ struct CacheSig {
     model: String,
     count: i64,
     max_updated: String,
+    max_rowid: i64,
     state_extra: i64,
 }
 
@@ -845,7 +856,7 @@ const MAINTENANCE_CACHE_TTL_SECS: i64 = 900;
 static MAINTENANCE_REFRESH_IN_FLIGHT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// In-RAM vector storage for a cached scope slab (SQLite `embeddings.vector` always stays exact `f32`).
+/// In-RAM vector storage for a cached scope slab (decodes on-disk `f32`, `f16`, or `i8` blobs).
 enum SlabVectors {
     /// Lossless contiguous `N * dims` f32 buffer.
     F32(Vec<f32>),
@@ -892,9 +903,13 @@ struct CachedScopeSlab {
     sig: CacheSig,
     dims: usize,
     ids: Vec<String>,
+    /// Distinct parent `item_id`s currently represented in this slab (guards exact incremental appends).
+    item_ids: HashSet<String>,
     /// Flat contiguous N * dims buffer (`f32` or 4×-compact `int8`) for cache-friendly SIMD dot products.
     vectors: SlabVectors,
     meta: Vec<ScopeMeta>,
+    /// Telemetry counter: number of O(delta) incremental appends applied without full slab reload.
+    incremental_appends: u64,
 }
 
 #[derive(Debug, Default)]
@@ -1131,6 +1146,7 @@ impl ChronicleStore {
                                         &job.item_id,
                                         &model,
                                         &vecs,
+                                        &worker_store.config,
                                     )
                                     .is_ok()
                                 {
@@ -1142,7 +1158,7 @@ impl ChronicleStore {
                                 false
                             };
                             if committed {
-                                worker_store.invalidate_vec_cache(job.item_type);
+                                worker_store.mark_vec_cache_dirty(job.item_type);
                             }
                         }
                         worker_store
@@ -1207,7 +1223,8 @@ impl ChronicleStore {
         if let Some((model, vecs)) = self.embed_item_live(item_type, header, body)
             && let Ok(conn) = self.conn.lock()
             && let Ok(tx) = conn.unchecked_transaction()
-            && Self::replace_embeddings_conn(&tx, item_type, item_id, &model, &vecs).is_ok()
+            && Self::replace_embeddings_conn(&tx, item_type, item_id, &model, &vecs, &self.config)
+                .is_ok()
         {
             let _ = tx.commit();
         }
@@ -1268,10 +1285,10 @@ impl ChronicleStore {
                     return;
                 };
                 let db_stamp = (dv, conn.total_changes());
-                let Ok((cnt, mx)) = conn.query_row(
-                    "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM embeddings WHERE item_type = ?1 AND model = ?2",
+                let Ok((cnt, mx, max_rid)) = conn.query_row(
+                    "SELECT COUNT(*), COALESCE(MAX(updated_at), ''), COALESCE(MAX(rowid), 0) FROM embeddings WHERE item_type = ?1 AND model = ?2",
                     params![scope, &model_name],
-                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
                 ) else {
                     continue;
                 };
@@ -1302,10 +1319,13 @@ impl ChronicleStore {
                     model: model_name.clone(),
                     count: cnt,
                     max_updated: mx,
+                    max_rowid: max_rid,
                     state_extra,
                 };
-                let use_int8 = crate::config::resolve_vector_cache_int8(
+                let use_int8 = crate::config::resolve_scope_cache_int8(
                     &self.config.vector_cache_quant,
+                    &self.config.embedding_storage_quant,
+                    scope,
                     cnt.max(0) as usize,
                 );
                 match Self::load_scope_slab(
@@ -1532,6 +1552,20 @@ impl ChronicleStore {
             config.integrity_key.as_deref(),
             allow_keyed_genesis,
         )?;
+        // Seed `embedder_vector_fingerprint` once on upgrade ONLY if embeddings already exist AND
+        // every stored `(model, dims)` matches the active config (never launder real model/dims drift
+        // or stamp when backend == "none"!).
+        if !config.embedding_backend.eq_ignore_ascii_case("none")
+            && !config.embedding_backend.eq_ignore_ascii_case("disabled")
+            && Self::kv_meta_get_conn(&conn, "embedder_vector_fingerprint")?.is_none()
+        {
+            let emb_cnt: i64 = conn
+                .query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0))
+                .unwrap_or(0);
+            if emb_cnt > 0 && Self::stored_embeddings_match_config_conn(&conn, &config).is_empty() {
+                Self::stamp_embedder_vector_fingerprint_conn(&conn, &config)?;
+            }
+        }
 
         if crate::integrity::has_legacy_user_lineage(&conn) {
             eprintln!(
@@ -1659,6 +1693,7 @@ impl ChronicleStore {
                         SELECT item_type, item_id, 0, model, dims, vector, updated_at FROM embeddings_v2_single;
                     DROP TABLE embeddings_v2_single;
                     CREATE INDEX IF NOT EXISTS idx_embeddings_type_model ON embeddings(item_type, model);
+CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_type, model, updated_at);
                     "#,
                 )?;
             }
@@ -1670,10 +1705,54 @@ impl ChronicleStore {
             tx.commit()?;
         }
 
+        // Backward-compatible additive provenance columns on core_memory_history (v1.2.0):
+        // nullable columns with zero impact on Schema v2 `digest_core_memory` or `user_version`.
+        let cmh_cols = Self::table_columns(conn, "core_memory_history")?;
+        if !cmh_cols.contains("author_agent") {
+            conn.execute(
+                "ALTER TABLE core_memory_history ADD COLUMN author_agent TEXT",
+                [],
+            )?;
+        }
+        if !cmh_cols.contains("source_episode_id") {
+            conn.execute(
+                "ALTER TABLE core_memory_history ADD COLUMN source_episode_id TEXT",
+                [],
+            )?;
+        }
+
+        // Additive key-value metadata table for persisted embedder vector fingerprint & maintenance state (Issue #34).
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS kv_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)",
+            [],
+        )?;
+
         if from_ver < 4 {
-            // v4: Opt-in Research Rigor Layer, Evidence Genealogy & First-Class Status Transitions.
-            // Purely additive nullable columns (DEFAULT NULL) + new tables: zero impact on existing
-            // `kiroku-chain-v2` hashes (legacy NULL rows retain bit-exact `v2` digests).
+            // v4 (shipped in v1.4.11): Compact storage & contentless-delete `raw_index_fts` (Issues #34/#35/#36).
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_type, model, updated_at)",
+                [],
+            )?;
+            Self::ensure_raw_index_fts_contentless_conn(conn)?;
+            let now = now_utc_iso();
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations(version, name, applied_at, kiroku_version, pre_migration_backup) VALUES (4, 'v4_compact_storage_and_contentless_raw_fts', ?1, ?2, ?3)",
+                params![now, env!("CARGO_PKG_VERSION"), pre_backup_path],
+            )?;
+            tx.pragma_update(None, "user_version", 4i64)?;
+            tx.commit()?;
+        }
+
+        if from_ver < 5 {
+            // v5 (v1.5.0): Opt-in Research Rigor Layer, Evidence Genealogy & First-Class Status Transitions.
+            // Also idempotently ensures v4 compact-storage index & contentless FTS5 for any pre-v1.4.11
+            // `dev` DB that already had `user_version = 4` from earlier unreleased rigor testing!
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_type, model, updated_at)",
+                [],
+            )?;
+            Self::ensure_raw_index_fts_contentless_conn(conn)?;
             let now = now_utc_iso();
             let tx = conn.transaction()?;
             let ep_cols = Self::table_columns(&tx, "episodes")?;
@@ -1752,30 +1831,408 @@ impl ChronicleStore {
                 "#,
             )?;
             tx.execute(
-                "INSERT OR IGNORE INTO schema_migrations(version, name, applied_at, kiroku_version, pre_migration_backup) VALUES (4, 'v4_research_rigor_and_genealogy', ?1, ?2, ?3)",
+                "INSERT OR IGNORE INTO schema_migrations(version, name, applied_at, kiroku_version, pre_migration_backup) VALUES (5, 'v5_research_rigor_and_genealogy', ?1, ?2, ?3)",
                 params![now, env!("CARGO_PKG_VERSION"), pre_backup_path],
             )?;
-            tx.pragma_update(None, "user_version", 4i64)?;
+            tx.pragma_update(None, "user_version", 5i64)?;
             tx.commit()?;
         }
 
-        // Backward-compatible additive provenance columns on core_memory_history (v1.2.0):
-        // nullable columns with zero impact on Schema v2 `digest_core_memory` or `user_version`.
-        let cmh_cols = Self::table_columns(conn, "core_memory_history")?;
-        if !cmh_cols.contains("author_agent") {
+        Ok(())
+    }
+
+    pub fn kv_meta_get_conn(conn: &Connection, key: &str) -> Result<Option<String>> {
+        let val: Option<String> = conn
+            .query_row(
+                "SELECT value FROM kv_meta WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn kv_meta_set_conn(conn: &Connection, key: &str, value: &str) -> Result<()> {
+        conn.execute(
+            "INSERT INTO kv_meta(key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![key, value, now_utc_iso()],
+        )?;
+        Ok(())
+    }
+
+    /// Persist the active 8-field stored-vector fingerprint into `kv_meta` (Issue #34).
+    pub fn stamp_embedder_vector_fingerprint_conn(
+        conn: &Connection,
+        cfg: &ChronicleConfig,
+    ) -> Result<()> {
+        let fp = crate::config::embedder_vector_fingerprint(cfg);
+        Self::kv_meta_set_conn(conn, "embedder_vector_fingerprint", &fp.to_string())
+    }
+
+    /// Expected `(model, dims)` in the `embeddings` table for `cfg` so unseeded legacy DBs can
+    /// distinguish clean upgrades from genuine pre-upgrade `[embedder]` drift without laundering.
+    fn expected_embedding_model_and_dims(cfg: &ChronicleConfig) -> (String, Option<usize>) {
+        match cfg.embedding_backend.trim().to_ascii_lowercase().as_str() {
+            "hash" => {
+                let d = cfg.embedding_dims.unwrap_or(128);
+                (format!("hash-{d}"), Some(d))
+            }
+            "http" | "openai" => (cfg.embedding_model.clone(), cfg.embedding_dims),
+            _ => {
+                let fp = crate::config::embedder_vector_fingerprint(cfg);
+                let dims = fp["dims"].as_u64().map(|d| d as usize);
+                let model =
+                    if let Some(spec) = crate::embedder::lookup_onnx_model(&cfg.embedding_model) {
+                        let mdir = cfg.models_dir();
+                        if mdir
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|n| n.eq_ignore_ascii_case(spec.dir_slug))
+                        {
+                            spec.model_id.to_string()
+                        } else {
+                            let legacy = crate::embedder::legacy_fast_onnx_spec();
+                            if mdir
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|n| n.eq_ignore_ascii_case(legacy.dir_slug))
+                            {
+                                legacy.model_id.to_string()
+                            } else {
+                                cfg.embedding_model.clone()
+                            }
+                        }
+                    } else {
+                        cfg.embedding_model.clone()
+                    };
+                (model, dims)
+            }
+        }
+    }
+
+    /// Check `SELECT DISTINCT model, dims FROM embeddings` against `cfg`, returning any drifted
+    /// field names (`"model"`, `"dims"`). Empty means all stored embeddings match `cfg`.
+    fn stored_embeddings_match_config_conn(
+        conn: &Connection,
+        cfg: &ChronicleConfig,
+    ) -> Vec<&'static str> {
+        let (exp_model, exp_dims) = Self::expected_embedding_model_and_dims(cfg);
+        let mut model_mismatch = false;
+        let mut dims_mismatch = false;
+        if let Ok(mut stmt) = conn.prepare("SELECT DISTINCT model, dims FROM embeddings")
+            && let Ok(rows) =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+        {
+            for r in rows.flatten() {
+                let (m, d) = r;
+                if m != exp_model {
+                    model_mismatch = true;
+                }
+                if let Some(ed) = exp_dims
+                    && d.max(0) as usize != ed
+                {
+                    dims_mismatch = true;
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if model_mismatch {
+            out.push("model");
+        }
+        if dims_mismatch {
+            out.push("dims");
+        }
+        out
+    }
+
+    /// Compare the persisted 8-field stored-vector fingerprint in SQLite against `cfg` (Issue #34).
+    /// Returns `{ rechunk_required, changed_fields, stored, configured, remediation }`.
+    pub fn embedder_vector_drift_conn(conn: &Connection, cfg: &ChronicleConfig) -> Value {
+        let configured = crate::config::embedder_vector_fingerprint(cfg);
+        let stored_raw = Self::kv_meta_get_conn(conn, "embedder_vector_fingerprint")
+            .ok()
+            .flatten();
+        let stored_val: Option<Value> = stored_raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok());
+        let emb_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0))
+            .unwrap_or(0);
+        if emb_cnt == 0
+            || cfg.embedding_backend.eq_ignore_ascii_case("none")
+            || cfg.embedding_backend.eq_ignore_ascii_case("disabled")
+        {
+            return json!({
+                "rechunk_required": false,
+                "changed_fields": [],
+                "stored": stored_val,
+                "configured": configured,
+                "remediation": null,
+            });
+        }
+        let mut changed_fields: Vec<&'static str> = Vec::new();
+        if let Some(ref st) = stored_val {
+            for field in [
+                "backend",
+                "model",
+                "http_url",
+                "dims",
+                "chunk_chars",
+                "chunk_overlap_chars",
+                "doc_prefix",
+                "model_sha256",
+            ] {
+                if st.get(field) != configured.get(field) {
+                    changed_fields.push(field);
+                }
+            }
+        } else {
+            // Unseeded legacy DB: compare actual `embeddings.(model, dims)` against active config
+            // so real pre-upgrade model/dims drift is never silently hidden!
+            changed_fields = Self::stored_embeddings_match_config_conn(conn, cfg);
+        }
+        let rechunk_required = !changed_fields.is_empty();
+        json!({
+            "rechunk_required": rechunk_required,
+            "changed_fields": changed_fields,
+            "stored": stored_val,
+            "configured": configured,
+            "remediation": if rechunk_required { Some("kiroku embed-missing --rechunk") } else { None },
+        })
+    }
+
+    fn ensure_raw_index_fts_contentless_conn(conn: &Connection) -> Result<()> {
+        let fts_sql: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'raw_index_fts'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let already_contentless = fts_sql
+            .as_deref()
+            .is_some_and(|s| s.contains("contentless_delete=1"));
+        if already_contentless {
+            return Ok(());
+        }
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
+            r#"
+            DROP TABLE IF EXISTS raw_index_fts;
+            CREATE VIRTUAL TABLE raw_index_fts USING fts5(
+                id UNINDEXED,
+                thread_title,
+                content,
+                local_date,
+                role,
+                content='',
+                contentless_delete=1,
+                tokenize='porter unicode61'
+            );
+            "#,
+        )?;
+        Self::repopulate_raw_index_fts_conn(&tx, false)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Stream `raw_index` in bounded 1,000-row batches into the contentless `raw_index_fts` table
+    /// (avoiding materializing the entire transcript table's plaintext in RAM at once).
+    /// Tolerates individual corrupted Zstd blobs by logging and skipping that row so one tampered
+    /// turn can never brick migration or post-VACUUM FTS resynchronization.
+    fn repopulate_raw_index_fts_conn(conn: &Connection, wipe_first: bool) -> Result<usize> {
+        if wipe_first {
             conn.execute(
-                "ALTER TABLE core_memory_history ADD COLUMN author_agent TEXT",
+                "INSERT INTO raw_index_fts(raw_index_fts) VALUES('delete-all')",
                 [],
             )?;
         }
-        if !cmh_cols.contains("source_episode_id") {
+        let mut count = 0usize;
+        let mut last_rowid = 0i64;
+        let mut sel = conn.prepare(
+            "SELECT rowid, id, thread_title, content, local_date, role FROM raw_index WHERE rowid > ?1 ORDER BY rowid ASC LIMIT 1000",
+        )?;
+        let mut ins = conn.prepare(
+            "INSERT INTO raw_index_fts(rowid, id, thread_title, content, local_date, role) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        loop {
+            let mut batch: Vec<(i64, String, String, Option<String>, String, String)> =
+                Vec::with_capacity(1000);
+            let mut rows = sel.query(params![last_rowid])?;
+            while let Some(r) = rows.next()? {
+                let rowid: i64 = r.get(0)?;
+                let id: String = r.get(1)?;
+                let title: String = r.get(2)?;
+                let content = match crate::integrity::get_raw_content_col(r, 3) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        eprintln!(
+                            "[kiroku] WARNING: skipping undecodable raw_index row `{id}` during FTS rebuild ({e})"
+                        );
+                        None
+                    }
+                };
+                let date: String = r.get(4)?;
+                let role: String = r.get(5)?;
+                batch.push((rowid, id, title, content, date, role));
+            }
+            drop(rows);
+            if batch.is_empty() {
+                break;
+            }
+            for (rowid, id, title, content_opt, date, role) in &batch {
+                last_rowid = *rowid;
+                if let Some(content) = content_opt {
+                    ins.execute(params![rowid, id, title, content, date, role])?;
+                    count += 1;
+                }
+            }
+        }
+        if count > 0 {
             conn.execute(
-                "ALTER TABLE core_memory_history ADD COLUMN source_episode_id TEXT",
+                "INSERT INTO raw_index_fts(raw_index_fts) VALUES('optimize')",
                 [],
             )?;
+        }
+        Ok(count)
+    }
+
+    /// Compress legacy plaintext `raw_index.content` rows in place with Zstd (preserving exact
+    /// UTF-8 integrity hashes) using bounded streaming pages + CAS guards on `content_sha256`
+    /// so concurrent streaming writes are never clobbered. Runs FTS5 `optimize`, and when
+    /// `vacuum = true`, immediately resynchronizes `raw_index_fts` after `VACUUM` so implicit
+    /// `raw_index.rowid` renumbering after prior deletions can never desync FTS5 (Issue #36).
+    pub fn compact_raw_storage(&self, optimize_fts: bool, vacuum: bool) -> Result<Value> {
+        let mut compressed_rows = 0usize;
+        let mut skipped_rows = 0usize;
+        let mut bytes_before = 0u64;
+        let mut bytes_after = 0u64;
+        let mut last_rowid = 0i64;
+
+        loop {
+            let (page_updates, next_rowid, page_count): (
+                Vec<(i64, String, Vec<u8>, u64, u64)>,
+                i64,
+                usize,
+            ) = {
+                let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+                let mut stmt = conn.prepare_cached(
+                    "SELECT rowid, content_sha256, content FROM raw_index WHERE rowid > ?1 ORDER BY rowid ASC LIMIT 1000",
+                )?;
+                let mut updates = Vec::new();
+                let mut rows = stmt.query(params![last_rowid])?;
+                let mut max_rid = last_rowid;
+                let mut seen = 0usize;
+                while let Some(r) = rows.next()? {
+                    seen += 1;
+                    let rowid: i64 = r.get(0)?;
+                    max_rid = rowid;
+                    let sha: String = r.get(1)?;
+                    match r.get_ref(2)? {
+                        rusqlite::types::ValueRef::Text(b) => {
+                            let orig_len = b.len() as u64;
+                            if b.len() >= 128
+                                && b.len() <= crate::integrity::MAX_RAW_CONTENT_DECODED_BYTES
+                                && let Ok(z) = zstd::bulk::compress(b, 3)
+                                && z.len() < b.len()
+                            {
+                                let z_len = z.len() as u64;
+                                updates.push((rowid, sha, z, orig_len, z_len));
+                            } else {
+                                bytes_before += orig_len;
+                                bytes_after += orig_len;
+                                skipped_rows += 1;
+                            }
+                        }
+                        rusqlite::types::ValueRef::Blob(b) => {
+                            let len = b.len() as u64;
+                            bytes_before += len;
+                            bytes_after += len;
+                            skipped_rows += 1;
+                        }
+                        _ => {
+                            skipped_rows += 1;
+                        }
+                    }
+                }
+                (updates, max_rid, seen)
+            };
+
+            if page_count == 0 {
+                break;
+            }
+            last_rowid = next_rowid;
+
+            if !page_updates.is_empty() {
+                let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+                let tx = conn.transaction()?;
+                {
+                    let mut upd = tx.prepare_cached(
+                        "UPDATE raw_index SET content = ?1 WHERE rowid = ?2 AND content_sha256 = ?3 AND typeof(content) = 'text'",
+                    )?;
+                    for (rowid, sha, blob, orig_len, z_len) in page_updates {
+                        let changed = upd.execute(params![blob, rowid, sha])?;
+                        if changed == 1 {
+                            bytes_before += orig_len;
+                            bytes_after += z_len;
+                            compressed_rows += 1;
+                        } else {
+                            // Row mutated concurrently between scan and write — preserve the newer turn!
+                            skipped_rows += 1;
+                        }
+                    }
+                }
+                tx.commit()?;
+            }
         }
 
-        Ok(())
+        let mut vacuumed = false;
+        let mut fts_resynced = false;
+        if vacuum {
+            let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+            conn.execute_batch("VACUUM;")?;
+            vacuumed = true;
+            // CRITICAL: `raw_index` has `id TEXT PRIMARY KEY` (implicit SQLite rowid).
+            // Rebuild `raw_index_fts` immediately after `VACUUM` so any rowid renumbering
+            // across prior DELETE gaps can never desync `raw_index.rowid = raw_index_fts.rowid`!
+            let rebuild_res: Result<()> = (|| {
+                let tx = conn.transaction()?;
+                Self::repopulate_raw_index_fts_conn(&tx, true)?;
+                tx.commit()?;
+                Ok(())
+            })();
+            if let Err(e) = rebuild_res {
+                // Never leave stale pre-VACUUM rowid mappings behind on rebuild failure.
+                let _ = conn.execute(
+                    "INSERT INTO raw_index_fts(raw_index_fts) VALUES('delete-all')",
+                    [],
+                );
+                return Err(e);
+            }
+            fts_resynced = true;
+            drop(conn);
+            for &sc in VALID_SCOPES {
+                self.invalidate_vec_cache(sc);
+            }
+        } else if optimize_fts {
+            let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+            let _ = conn.execute(
+                "INSERT INTO raw_index_fts(raw_index_fts) VALUES('optimize')",
+                [],
+            );
+        }
+
+        Ok(json!({
+            "compressed_rows": compressed_rows,
+            "skipped_rows": skipped_rows,
+            "bytes_before": bytes_before,
+            "bytes_after": bytes_after,
+            "bytes_saved": bytes_before.saturating_sub(bytes_after),
+            "fts_optimized": optimize_fts || fts_resynced,
+            "fts_resynced_after_vacuum": fts_resynced,
+            "vacuumed": vacuumed,
+        }))
     }
 
     fn integrity_key(&self) -> Option<&[u8]> {
@@ -3867,7 +4324,14 @@ impl ChronicleStore {
                 ],
             )?;
             if let Some((model, vecs)) = embed_vec {
-                Self::replace_embeddings_conn(&tx, "episodes", &ep.id, &model, &vecs)?;
+                Self::replace_embeddings_conn(
+                    &tx,
+                    "episodes",
+                    &ep.id,
+                    &model,
+                    &vecs,
+                    &self.config,
+                )?;
             }
             crate::integrity::seal_episode_by_id(
                 &tx,
@@ -3925,7 +4389,7 @@ impl ChronicleStore {
         {
             self.embed_and_store_sync("episodes", &ep.id, &header, &ep.narrative);
         }
-        self.invalidate_vec_cache("episodes");
+        self.mark_vec_cache_dirty("episodes");
         self.write_episode_markdown(&ep)?;
         let prior_art = if rigor_in_scope {
             let mut excl = HashSet::new();
@@ -4275,7 +4739,14 @@ impl ChronicleStore {
                 params![ch.id, ch.title, ch.summary, ch.tags.join(" "), ch.start_date, ch.end_date],
             )?;
             if let Some((model, vecs)) = embed_vec {
-                Self::replace_embeddings_conn(&tx, "chapters", &ch.id, &model, &vecs)?;
+                Self::replace_embeddings_conn(
+                    &tx,
+                    "chapters",
+                    &ch.id,
+                    &model,
+                    &vecs,
+                    &self.config,
+                )?;
             }
             if ch.author_agent != GROUP_SCOPE {
                 tx.execute(
@@ -4310,7 +4781,7 @@ impl ChronicleStore {
         {
             self.embed_and_store_sync("chapters", &ch.id, &header, &ch.summary);
         }
-        self.invalidate_vec_cache("chapters");
+        self.mark_vec_cache_dirty("chapters");
         self.write_chapter_markdown(&ch)?;
         Ok(ch)
     }
@@ -4981,7 +5452,7 @@ impl ChronicleStore {
                 params![fact.id, fact.subject, fact.predicate, fact.object, fact.notes],
             )?;
             if let Some((ref model, ref vecs)) = embed_vec {
-                Self::replace_embeddings_conn(&tx, "facts", &fact.id, model, vecs)?;
+                Self::replace_embeddings_conn(&tx, "facts", &fact.id, model, vecs, &self.config)?;
             }
 
             // Advisory 1: Sibling-predicate echo when inserting a brand-new active predicate on an
@@ -5377,19 +5848,24 @@ impl ChronicleStore {
     // ------------------------------------------------------------------
     // Raw Index & Embeddings
     // ------------------------------------------------------------------
-    /// Replace every stored chunk vector of one item with `vecs` (chunks `0..n`) under `model`.
+    /// Replace every stored chunk vector of one item with `vecs` (chunks `0..n`) under `model`,
+    /// encoded using the configured on-disk `storage_quant` format (`i8`/`f16`/`f32`, Issue #35),
+    /// and auto-stamp `kv_meta.embedder_vector_fingerprint` on fresh installs if no conflicting
+    /// vectors exist (Issue #34).
     fn replace_embeddings_conn(
         conn: &Connection,
         item_type: &str,
         item_id: &str,
         model: &str,
         vecs: &[Vec<f32>],
+        cfg: &ChronicleConfig,
     ) -> Result<()> {
         conn.execute(
             "DELETE FROM embeddings WHERE item_type = ?1 AND item_id = ?2",
             params![item_type, item_id],
         )?;
         let now = now_utc_iso();
+        let fmt = resolve_storage_vector_format(&cfg.embedding_storage_quant, item_type);
         let mut stmt = conn.prepare_cached(
             "INSERT INTO embeddings(item_type, item_id, chunk_ix, model, dims, vector, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )?;
@@ -5400,9 +5876,17 @@ impl ChronicleStore {
                 ix as i64,
                 model,
                 vec.len() as i64,
-                encode_vector(vec),
+                encode_vector_with_format(vec, fmt),
                 now
             ])?;
+        }
+        if !vecs.is_empty()
+            && !cfg.embedding_backend.eq_ignore_ascii_case("none")
+            && !cfg.embedding_backend.eq_ignore_ascii_case("disabled")
+            && Self::kv_meta_get_conn(conn, "embedder_vector_fingerprint")?.is_none()
+            && Self::stored_embeddings_match_config_conn(conn, cfg).is_empty()
+        {
+            Self::stamp_embedder_vector_fingerprint_conn(conn, cfg)?;
         }
         Ok(())
     }
@@ -5504,15 +5988,14 @@ impl ChronicleStore {
                        AND r.step_index = (
                            SELECT MIN(r2.step_index) FROM raw_index r2
                            WHERE r2.conversation_id = r.conversation_id AND r2.role = 'user'
-                       )
-                       AND (
-                           r.content LIKE '%# Kiroku First-Person Sleep Consolidation%'
-                           OR r.content LIKE '%# Kiroku Epistemic Sleep%'
-                           OR r.content LIKE '%# Kiroku Independent Dream-Time%'
                        )",
                 )?;
-                let rows =
-                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        crate::integrity::get_raw_content_col(r, 1)?,
+                    ))
+                })?;
                 for r in rows.flatten() {
                     let (cid, content) = r;
                     if crate::extractor::is_sleep_consolidation_prompt(&content)
@@ -5531,14 +6014,12 @@ impl ChronicleStore {
                 let mut xor_delta = [0u8; 32];
                 {
                     let mut list_rows = tx.prepare(
-                        "SELECT id, content_sha256 FROM raw_index WHERE conversation_id = ?1",
+                        "SELECT rowid, id, content_sha256 FROM raw_index WHERE conversation_id = ?1",
                     )?;
                     let mut del_emb = tx.prepare(
                         "DELETE FROM embeddings WHERE item_type = 'raw_index' AND item_id IN (SELECT id FROM raw_index WHERE conversation_id = ?1)",
                     )?;
-                    let mut del_fts = tx.prepare(
-                        "DELETE FROM raw_index_fts WHERE id IN (SELECT id FROM raw_index WHERE conversation_id = ?1)",
-                    )?;
+                    let mut del_fts = tx.prepare("DELETE FROM raw_index_fts WHERE rowid = ?1")?;
                     let mut del_raw =
                         tx.prepare("DELETE FROM raw_index WHERE conversation_id = ?1")?;
                     for (cid, witnesses) in &to_delete {
@@ -5567,17 +6048,21 @@ impl ChronicleStore {
                                 continue;
                             }
                         }
-                        let pairs: Vec<(String, String)> = list_rows
+                        let triples: Vec<(i64, String, String)> = list_rows
                             .query_map(params![cid], |r| {
-                                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                                Ok((
+                                    r.get::<_, i64>(0)?,
+                                    r.get::<_, String>(1)?,
+                                    r.get::<_, String>(2)?,
+                                ))
                             })?
                             .collect::<std::result::Result<Vec<_>, _>>()?;
-                        for (rid, rsha) in &pairs {
+                        for (rowid, rid, rsha) in &triples {
                             let elem = crate::integrity::raw_index_set_element_hash(rid, rsha);
                             crate::integrity::xor_bytes_in_place(&mut xor_delta, &elem);
+                            del_fts.execute(params![rowid])?;
                         }
                         del_emb.execute(params![cid])?;
-                        del_fts.execute(params![cid])?;
                         let n = del_raw.execute(params![cid])?;
                         if n > 0 {
                             total_rows += n;
@@ -5618,6 +6103,7 @@ impl ChronicleStore {
 
     pub fn index_raw_turns(&self, turns: &[RawTurn], embed: bool) -> Result<Value> {
         let changed: usize;
+        let updated_existing_turn: bool;
         {
             let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
             // Refuse unkeyed raw_index writes onto an HMAC-protected store!
@@ -5677,7 +6163,7 @@ impl ChronicleStore {
                                 r.get::<_, String>(8)?,
                                 r.get::<_, String>(9)?,
                                 r.get::<_, i64>(10)?,
-                                r.get::<_, String>(11)?,
+                                crate::integrity::get_raw_content_col(r, 11)?,
                                 r.get::<_, String>(12)?,
                             ))
                         })
@@ -5725,6 +6211,9 @@ impl ChronicleStore {
                 }
             }
             changed = changed_turns.len();
+            updated_existing_turn = changed_turns
+                .iter()
+                .any(|(_, _, _, old_sha)| old_sha.is_some());
             if changed > 0 {
                 let bulk_fts = changed > 256;
                 let mut raw_count_delta = 0i64;
@@ -5757,9 +6246,10 @@ impl ChronicleStore {
                     let mut del_emb = tx.prepare(
                         "DELETE FROM embeddings WHERE item_type = 'raw_index' AND item_id = ?1",
                     )?;
-                    let mut del_fts = tx.prepare("DELETE FROM raw_index_fts WHERE id = ?1")?;
+                    let mut get_rowid = tx.prepare("SELECT rowid FROM raw_index WHERE id = ?1")?;
+                    let mut del_fts = tx.prepare("DELETE FROM raw_index_fts WHERE rowid = ?1")?;
                     let mut ins_fts = tx.prepare(
-                        "INSERT INTO raw_index_fts(id, thread_title, content, local_date, role) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        "INSERT INTO raw_index_fts(rowid, id, thread_title, content, local_date, role) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     )?;
                     for (t, author, tk, old_sha) in &changed_turns {
                         let raw_sha = crate::integrity::digest_raw_turn(
@@ -5785,6 +6275,7 @@ impl ChronicleStore {
                         let new_elem =
                             crate::integrity::raw_index_set_element_hash(&t.id, &raw_sha);
                         crate::integrity::xor_bytes_in_place(&mut raw_xor_delta, &new_elem);
+                        let encoded_content = crate::integrity::encode_raw_content(&t.content);
                         ins.execute(params![
                             t.id,
                             t.conversation_id,
@@ -5798,15 +6289,19 @@ impl ChronicleStore {
                             t.model_name,
                             *tk,
                             if t.is_subagent { 1i64 } else { 0i64 },
-                            t.content,
+                            encoded_content,
                             t.char_count as i64,
                             raw_sha,
                         ])?;
                         // Invalidate any stale partial-stream embedding so embed_missing refreshes it cleanly
                         del_emb.execute(params![t.id])?;
                         if !bulk_fts {
-                            del_fts.execute(params![t.id])?;
+                            let rowid: i64 = get_rowid.query_row(params![t.id], |r| r.get(0))?;
+                            if old_sha.is_some() {
+                                del_fts.execute(params![rowid])?;
+                            }
                             ins_fts.execute(params![
+                                rowid,
                                 t.id,
                                 t.thread_title,
                                 t.content,
@@ -5817,10 +6312,8 @@ impl ChronicleStore {
                     }
                 }
                 if bulk_fts {
-                    // O(N) single-pass FTS rebuild instead of quadratic per-row DELETE on UNINDEXED id
-                    tx.execute_batch(
-                        "DELETE FROM raw_index_fts; INSERT INTO raw_index_fts(id, thread_title, content, local_date, role) SELECT id, thread_title, content, local_date, role FROM raw_index;",
-                    )?;
+                    // O(N) single-pass contentless FTS5 rebuild + optimize
+                    Self::repopulate_raw_index_fts_conn(&tx, true)?;
                 }
                 crate::integrity::seal_raw_index_delta(
                     &tx,
@@ -5840,7 +6333,11 @@ impl ChronicleStore {
             }
         }
         if changed > 0 {
-            self.invalidate_vec_cache("raw_index");
+            if updated_existing_turn {
+                self.invalidate_vec_cache("raw_index");
+            } else {
+                self.mark_vec_cache_dirty("raw_index");
+            }
         }
         let embedded = if embed {
             self.embed_missing(&["raw_index"], 64)?
@@ -5929,13 +6426,30 @@ impl ChronicleStore {
         let model_name = emb.model_name().to_string();
         let expected_dims = emb.dims() as i64;
         let (chunk_chars, overlap_chars) = chunk_params(&self.config);
+        let drift_rechunk = {
+            let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+            Self::embedder_vector_drift_conn(&conn, &self.config)["rechunk_required"]
+                .as_bool()
+                .unwrap_or(false)
+        };
+        // Never silently blend vectors from a drifted `[embedder]` config during bounded watcher catch-up;
+        // wait for an explicit `--rechunk` pass so all vectors share one consistent fingerprint (Issue #34).
+        if !rechunk && drift_rechunk && max_items_per_scope.is_some() {
+            self.refresh_maintenance_cache_readonly_now();
+            return Ok(report);
+        }
+        let full_drift_rebuild = rechunk && drift_rechunk;
 
         for &itype in item_types {
             // (id, header, body): header is repeated in every chunk of the body.
             let mut missing: Vec<(String, String, String)> = {
                 let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
                 let filter_clause = |alias: &str| -> String {
-                    if rechunk {
+                    if full_drift_rebuild {
+                        format!(
+                            "LEFT JOIN embeddings em ON em.item_type='{itype}' AND em.item_id={alias}.id AND em.model=?1 AND em.chunk_ix=0 AND (?2 = 0 OR em.dims = ?2)"
+                        )
+                    } else if rechunk {
                         format!(
                             "LEFT JOIN embeddings em ON em.item_type='{itype}' AND em.item_id={alias}.id AND em.model=?1 AND em.chunk_ix=0 AND (?2 = 0 OR em.dims = ?2) \
                              WHERE em.item_id IS NULL OR NOT EXISTS (SELECT 1 FROM embeddings em2 WHERE em2.item_type='{itype}' AND em2.item_id={alias}.id AND em2.model=?1 AND (?2 = 0 OR em2.dims = ?2) AND em2.chunk_ix > 0)"
@@ -5949,7 +6463,9 @@ impl ChronicleStore {
                     }
                 };
                 let keep_row = |has_emb: bool, header: &str, body: &str| -> bool {
-                    !has_emb || chunk_text(header, body, chunk_chars, overlap_chars).len() > 1
+                    full_drift_rebuild
+                        || !has_emb
+                        || chunk_text(header, body, chunk_chars, overlap_chars).len() > 1
                 };
                 match itype {
                     "episodes" => {
@@ -6084,7 +6600,7 @@ impl ChronicleStore {
                                 Ok((
                                     r.get::<_, String>(0)?,
                                     r.get::<_, String>(1)?,
-                                    r.get::<_, String>(2)?,
+                                    crate::integrity::get_raw_content_col(r, 2)?,
                                     r.get::<_, i64>(3)? != 0,
                                 ))
                             })?
@@ -6149,13 +6665,17 @@ impl ChronicleStore {
                 let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
                 let tx = conn.transaction()?;
                 for (id, vecs) in &ready {
-                    Self::replace_embeddings_conn(&tx, itype, id, &model_name, vecs)?;
+                    Self::replace_embeddings_conn(&tx, itype, id, &model_name, vecs, &self.config)?;
                     report.chunks += vecs.len();
                 }
                 tx.commit()?;
                 report.embedded += ready.len();
             }
-            self.invalidate_vec_cache(itype);
+            if rechunk {
+                self.invalidate_vec_cache(itype);
+            } else {
+                self.mark_vec_cache_dirty(itype);
+            }
         }
         // Prune any orphaned embedding rows whose parent item was deleted (Issue #31).
         let pruned_orphans = {
@@ -6165,6 +6685,25 @@ impl ChronicleStore {
         if pruned_orphans > 0 {
             for &sc in VALID_SCOPES {
                 self.invalidate_vec_cache(sc);
+            }
+        }
+        // Stamp the active 8-field embedder vector fingerprint once embeddings are cleanly rechunked
+        // or initialized without any mismatched legacy vectors (Issue #34).
+        if report.failed == 0 && max_items_per_scope.is_none() {
+            let all_scopes_covered = VALID_SCOPES.iter().all(|s| item_types.contains(s));
+            if let Ok(conn) = self.conn.lock() {
+                let missing_fp = Self::kv_meta_get_conn(&conn, "embedder_vector_fingerprint")
+                    .ok()
+                    .flatten()
+                    .is_none();
+                let clean_match =
+                    Self::stored_embeddings_match_config_conn(&conn, &self.config).is_empty();
+                if (full_drift_rebuild && all_scopes_covered)
+                    || (rechunk && all_scopes_covered)
+                    || (missing_fp && report.embedded > 0 && clean_match)
+                {
+                    let _ = Self::stamp_embedder_vector_fingerprint_conn(&conn, &self.config);
+                }
             }
         }
         // Keep `.maintenance_cache.json` fresh off the boot hot path (separate read-only WAL handle).
@@ -6268,9 +6807,203 @@ impl ChronicleStore {
         }))
     }
 
+    /// Repack existing `embeddings.vector` BLOBs in place to the configured `[embedder] storage_quant`
+    /// format (`i8` / `f16` / `f32`) without re-running ONNX inference (Issue #35).
+    /// Optionally runs `VACUUM` afterward to reclaim freed SQLite pages on disk.
+    pub fn repack_embeddings(&self, scopes: &[&str], vacuum: bool) -> Result<Value> {
+        let mut total_repacked = 0usize;
+        let mut total_skipped = 0usize;
+        let mut bytes_before = 0u64;
+        let mut bytes_after = 0u64;
+        let mut by_scope = serde_json::Map::new();
+
+        for &scope in scopes {
+            if !VALID_SCOPES.contains(&scope) {
+                continue;
+            }
+            let target_fmt =
+                resolve_storage_vector_format(&self.config.embedding_storage_quant, scope);
+            let mut scope_repacked = 0usize;
+            let mut scope_skipped = 0usize;
+            let mut scope_before = 0u64;
+            let mut scope_after = 0u64;
+
+            let mut last_rowid = 0i64;
+            let mut f32_buf: Vec<f32> = Vec::new();
+            loop {
+                let (updates, next_rowid, page_count): (
+                    Vec<(String, i64, String, i64, String, Vec<u8>, Vec<u8>, u64, u64)>,
+                    i64,
+                    usize,
+                ) = {
+                    let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT rowid, item_id, chunk_ix, model, dims, updated_at, vector
+                         FROM embeddings
+                         WHERE item_type = ?1 AND rowid > ?2
+                         ORDER BY rowid ASC
+                         LIMIT 1000",
+                    )?;
+                    let mut page_updates = Vec::new();
+                    let mut rows = stmt.query(params![scope, last_rowid])?;
+                    let mut max_rid = last_rowid;
+                    let mut seen = 0usize;
+                    while let Some(r) = rows.next()? {
+                        seen += 1;
+                        let rowid: i64 = r.get(0)?;
+                        max_rid = rowid;
+                        let item_id: String = r.get(1)?;
+                        let chunk_ix: i64 = r.get(2)?;
+                        let model: String = r.get(3)?;
+                        let dims_i64: i64 = r.get(4)?;
+                        let updated_at: String = r.get(5)?;
+                        let blob: Vec<u8> = r.get(6)?;
+                        let dims = dims_i64.max(0) as usize;
+                        let cur_len = blob.len() as u64;
+                        let cur_fmt = detect_vector_format(&blob, dims);
+                        if cur_fmt == Some(target_fmt) || dims < 8 {
+                            scope_before += cur_len;
+                            scope_after += cur_len;
+                            scope_skipped += 1;
+                            continue;
+                        }
+                        f32_buf.clear();
+                        if !decode_vector_into(&blob, dims, &mut f32_buf)
+                            || f32_buf.len() != dims
+                            || f32_buf.iter().any(|v| !v.is_finite())
+                        {
+                            scope_before += cur_len;
+                            scope_after += cur_len;
+                            scope_skipped += 1;
+                            continue;
+                        }
+                        let encoded = encode_vector_with_format(&f32_buf, target_fmt);
+                        let new_len = encoded.len() as u64;
+                        page_updates.push((
+                            item_id, chunk_ix, model, dims_i64, updated_at, blob, encoded, cur_len,
+                            new_len,
+                        ));
+                    }
+                    (page_updates, max_rid, seen)
+                };
+
+                if page_count == 0 {
+                    break;
+                }
+                last_rowid = next_rowid;
+
+                if !updates.is_empty() {
+                    let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+                    let tx = conn.transaction()?;
+                    {
+                        let mut stmt = tx.prepare_cached(
+                            "UPDATE embeddings SET vector = ?1
+                             WHERE item_type = ?2 AND item_id = ?3 AND chunk_ix = ?4
+                               AND model = ?5 AND dims = ?6 AND updated_at = ?7 AND vector = ?8",
+                        )?;
+                        for (
+                            item_id,
+                            chunk_ix,
+                            model,
+                            dims_i64,
+                            updated_at,
+                            old_blob,
+                            new_blob,
+                            cur_len,
+                            new_len,
+                        ) in updates
+                        {
+                            let changed = stmt.execute(params![
+                                new_blob, scope, item_id, chunk_ix, model, dims_i64, updated_at,
+                                old_blob
+                            ])?;
+                            if changed == 1 {
+                                scope_before += cur_len;
+                                scope_after += new_len;
+                                scope_repacked += 1;
+                            } else {
+                                // Concurrently re-embedded — preserve the newer vector!
+                                scope_skipped += 1;
+                            }
+                        }
+                    }
+                    tx.commit()?;
+                }
+            }
+
+            if scope_repacked > 0 {
+                self.invalidate_vec_cache(scope);
+            }
+            total_repacked += scope_repacked;
+            total_skipped += scope_skipped;
+            bytes_before += scope_before;
+            bytes_after += scope_after;
+            by_scope.insert(
+                scope.to_string(),
+                json!({
+                    "target_format": target_fmt.as_str(),
+                    "repacked": scope_repacked,
+                    "skipped": scope_skipped,
+                    "bytes_before": scope_before,
+                    "bytes_after": scope_after,
+                    "bytes_saved": scope_before.saturating_sub(scope_after),
+                }),
+            );
+        }
+
+        let mut vacuumed = false;
+        if vacuum && total_repacked > 0 {
+            let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+            conn.execute_batch("VACUUM;")?;
+            vacuumed = true;
+            // Rebuild contentless `raw_index_fts` after VACUUM so implicit `raw_index.rowid`
+            // renumbering across deleted-row gaps can never desync FTS5 joins!
+            let rebuild_res: Result<()> = (|| {
+                let tx = conn.transaction()?;
+                Self::repopulate_raw_index_fts_conn(&tx, true)?;
+                tx.commit()?;
+                Ok(())
+            })();
+            if let Err(e) = rebuild_res {
+                let _ = conn.execute(
+                    "INSERT INTO raw_index_fts(raw_index_fts) VALUES('delete-all')",
+                    [],
+                );
+                return Err(e);
+            }
+            drop(conn);
+            for &sc in VALID_SCOPES {
+                self.invalidate_vec_cache(sc);
+            }
+        }
+
+        Ok(json!({
+            "storage_quant": self.config.embedding_storage_quant,
+            "repacked": total_repacked,
+            "skipped": total_skipped,
+            "bytes_before": bytes_before,
+            "bytes_after": bytes_after,
+            "bytes_saved": bytes_before.saturating_sub(bytes_after),
+            "vacuumed": vacuumed,
+            "by_scope": by_scope,
+        }))
+    }
+
     fn invalidate_vec_cache(&self, scope: &str) {
         if let Ok(mut guard) = self.vec_cache.lock() {
             guard.remove(scope);
+        }
+        self.bump_boot_cache_gen();
+    }
+
+    /// Mark an active scope slab's `db_stamp` stale without evicting it from RAM, allowing
+    /// the next semantic search to hit the O(delta) incremental append path instead of a full
+    /// SQLite table scan (Issue #35).
+    fn mark_vec_cache_dirty(&self, scope: &str) {
+        if let Ok(mut guard) = self.vec_cache.lock()
+            && let Some(slab) = guard.get_mut(scope)
+        {
+            slab.db_stamp = (0, 0);
         }
         self.bump_boot_cache_gen();
     }
@@ -6294,7 +7027,7 @@ impl ChronicleStore {
         ) + q(
             "SELECT COUNT(*) FROM facts t WHERE (LENGTH(t.object) + LENGTH(COALESCE(t.notes, ''))) > ?1 AND EXISTS (SELECT 1 FROM embeddings e WHERE e.item_type='facts' AND e.item_id=t.id AND e.model=?2 AND e.chunk_ix=0) AND NOT EXISTS (SELECT 1 FROM embeddings e2 WHERE e2.item_type='facts' AND e2.item_id=t.id AND e2.model=?2 AND e2.chunk_ix > 0)",
         ) + q(
-            "SELECT COUNT(*) FROM raw_index t WHERE LENGTH(t.content) > ?1 AND EXISTS (SELECT 1 FROM embeddings e WHERE e.item_type='raw_index' AND e.item_id=t.id AND e.model=?2 AND e.chunk_ix=0) AND NOT EXISTS (SELECT 1 FROM embeddings e2 WHERE e2.item_type='raw_index' AND e2.item_id=t.id AND e2.model=?2 AND e2.chunk_ix > 0)",
+            "SELECT COUNT(*) FROM raw_index t WHERE t.char_count > ?1 AND EXISTS (SELECT 1 FROM embeddings e WHERE e.item_type='raw_index' AND e.item_id=t.id AND e.model=?2 AND e.chunk_ix=0) AND NOT EXISTS (SELECT 1 FROM embeddings e2 WHERE e2.item_type='raw_index' AND e2.item_id=t.id AND e2.model=?2 AND e2.chunk_ix > 0)",
         )
     }
 
@@ -6644,6 +7377,39 @@ impl ChronicleStore {
                 "tag": "MAINTENANCE",
                 "command": "kiroku doctor",
                 "message": "ONNX embedder inactive (running FTS-only) · run 'kiroku doctor' to inspect missing assets or checksum pin mismatch",
+            }));
+        }
+
+        // Compare against on-disk `config.toml` (ignoring frozen daemon-startup `self.config`
+        // and process env overrides) so live daemon `kiroku_boot` calls notice `[embedder]` edits
+        // immediately (Issue #34).
+        let live_disk_cfg = self.config.embedder_from_disk_file_or_self();
+        let daemon_stale = crate::daemon::is_daemon_embedder_config_stale(&live_disk_cfg);
+        let vec_drift = Self::embedder_vector_drift_conn(conn, &live_disk_cfg);
+        if daemon_stale {
+            nudges.push(json!({
+                "kind": "embedder_daemon_stale",
+                "tag": "EMBEDDER DRIFT",
+                "command": "kiroku doctor",
+                "message": "Running daemon has a different [embedder] config than config.toml · restart daemon or reconnect MCP client to apply",
+            }));
+        } else if vec_drift["rechunk_required"].as_bool().unwrap_or(false) {
+            let fields = vec_drift["changed_fields"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            nudges.push(json!({
+                "kind": "embedder_vector_drift",
+                "tag": "EMBEDDER DRIFT",
+                "command": "kiroku embed-missing --rechunk",
+                "message": format!(
+                    "[embedder] config changed ({fields}) since vectors were built · run 'kiroku embed-missing --rechunk' for consistent semantic recall"
+                ),
             }));
         }
 
@@ -7674,7 +8440,7 @@ impl ChronicleStore {
                 .query_row(
                     "SELECT content FROM raw_index WHERE id = ?1",
                     params![id],
-                    |r| r.get::<_, String>(0),
+                    |r| crate::integrity::get_raw_content_col(r, 0),
                 )
                 .optional()?
                 .map(|content| (hit.title.clone(), content)),
@@ -7881,7 +8647,7 @@ impl ChronicleStore {
                     let sql = format!(
                         r#"
                         SELECT r.id FROM raw_index_fts
-                        JOIN raw_index r ON r.id = raw_index_fts.id
+                        JOIN raw_index r ON r.rowid = raw_index_fts.rowid
                         WHERE {}
                         ORDER BY (
                             bm25(raw_index_fts, 0.0, 0.08, 2.5, 0.05, 0.0)
@@ -7968,10 +8734,10 @@ impl ChronicleStore {
         if !fast_hit {
             let sig = {
                 let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
-                let (cnt, mx): (i64, String) = conn.query_row(
-                    "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM embeddings WHERE item_type = ?1 AND model = ?2",
+                let (cnt, mx, max_rid): (i64, String, i64) = conn.query_row(
+                    "SELECT COUNT(*), COALESCE(MAX(updated_at), ''), COALESCE(MAX(rowid), 0) FROM embeddings WHERE item_type = ?1 AND model = ?2",
                     params![scope, model_name],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )?;
                 let trans_max: i64 = conn
                     .query_row(
@@ -8022,21 +8788,67 @@ impl ChronicleStore {
                     model: model_name.to_string(),
                     count: cnt,
                     max_updated: mx,
+                    max_rowid: max_rid,
                     state_extra,
                 }
             };
-            let needs_reload = match cache.get_mut(scope) {
-                Some(slab) if slab.sig == sig && slab.dims == dims => {
+            let use_int8 = crate::config::resolve_scope_cache_int8(
+                &self.config.vector_cache_quant,
+                &self.config.embedding_storage_quant,
+                scope,
+                sig.count.max(0) as usize,
+            );
+            let mut needs_reload = true;
+            if let Some(slab) = cache.get_mut(scope)
+                && slab.dims == dims
+                && slab.sig.model == sig.model
+                && matches!(slab.vectors, SlabVectors::Int8 { .. }) == use_int8
+            {
+                if slab.sig == sig {
                     slab.db_stamp = db_stamp;
-                    false
+                    needs_reload = false;
+                } else if slab.sig.state_extra == sig.state_extra
+                    && sig.count > slab.sig.count
+                    && slab.sig.max_rowid > 0
+                    && sig.max_rowid > slab.sig.max_rowid
+                {
+                    let expected_delta = (sig.count - slab.sig.count) as usize;
+                    let delta_opt = {
+                        let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+                        Self::try_fetch_scope_slab_delta(
+                            &conn,
+                            scope,
+                            model_name,
+                            dims,
+                            slab.sig.max_rowid,
+                            &slab.item_ids,
+                            expected_delta,
+                        )?
+                    };
+                    if let Some(delta_rows) = delta_opt {
+                        let mut all_ok = true;
+                        for (id, blob, meta) in delta_rows {
+                            if !slab.vectors.decode_push(&blob, dims) {
+                                all_ok = false;
+                                break;
+                            }
+                            slab.item_ids.insert(id.clone());
+                            slab.ids.push(id);
+                            slab.meta.push(meta);
+                        }
+                        if all_ok {
+                            slab.sig = sig.clone();
+                            slab.db_stamp = db_stamp;
+                            slab.incremental_appends += 1;
+                            needs_reload = false;
+                        } else {
+                            // Evict skewed slab immediately (don't leave SlabVectors shifted if reload errors!)
+                            cache.remove(scope);
+                        }
+                    }
                 }
-                _ => true,
-            };
+            }
             if needs_reload {
-                let use_int8 = crate::config::resolve_vector_cache_int8(
-                    &self.config.vector_cache_quant,
-                    sig.count.max(0) as usize,
-                );
                 let slab = {
                     let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
                     Self::load_scope_slab(&conn, scope, model_name, dims, db_stamp, sig, use_int8)?
@@ -8303,15 +9115,197 @@ impl ChronicleStore {
                         "rows": slab.ids.len(),
                         "dims": slab.dims,
                         "vector_bytes": slab.vectors.vector_bytes(),
+                        "incremental_appends": slab.incremental_appends,
                     }),
                 );
             }
         }
         json!({
             "configured_quant": self.config.vector_cache_quant,
+            "storage_quant": self.config.embedding_storage_quant,
             "auto_int8_threshold": crate::config::AUTO_INT8_VECTOR_THRESHOLD,
             "scopes": scopes,
         })
+    }
+
+    /// Fetch strictly additive delta rows (`em.rowid > after_rowid`) for an existing
+    /// cached scope slab. Keying on monotonic SQLite `rowid` makes incremental append 100% immune
+    /// to 1-second UTC clock collisions and same-second delete+insert races: any overlapping
+    /// `item_id`, non-finite/invalid vector, or row count mismatch returns `Ok(None)` and falls
+    /// back to a clean full reload.
+    fn try_fetch_scope_slab_delta(
+        conn: &Connection,
+        scope: &str,
+        model_name: &str,
+        dims: usize,
+        after_rowid: i64,
+        existing_ids: &HashSet<String>,
+        expected_delta: usize,
+    ) -> Result<Option<Vec<(String, Vec<u8>, ScopeMeta)>>> {
+        let mut out: Vec<(String, Vec<u8>, ScopeMeta)> = Vec::with_capacity(expected_delta);
+        match scope {
+            "episodes" => {
+                let mut stmt = conn.prepare(
+                    "SELECT em.item_id, em.dims, em.vector, e.author_agent, e.visibility, e.category, e.local_date, e.archived, e.epistemic_status, e.investigation_status FROM embeddings em JOIN episodes e ON e.id = em.item_id WHERE em.item_type = 'episodes' AND em.model = ?1 AND em.rowid > ?2 ORDER BY em.item_id, em.chunk_ix",
+                )?;
+                let mut rows = stmt.query(params![model_name, after_rowid])?;
+                while let Some(r) = rows.next()? {
+                    let d: i64 = r.get(1)?;
+                    if d as usize != dims {
+                        return Ok(None);
+                    }
+                    let id: String = r.get(0)?;
+                    if existing_ids.contains(&id) {
+                        return Ok(None);
+                    }
+                    let blob: Vec<u8> = r.get(2)?;
+                    if detect_vector_format(&blob, dims).is_none() {
+                        return Ok(None);
+                    }
+                    out.push((
+                        id,
+                        blob,
+                        ScopeMeta::Episode {
+                            author: r
+                                .get::<_, Option<String>>(3)?
+                                .unwrap_or_else(|| "neon".to_string()),
+                            visibility: r
+                                .get::<_, Option<String>>(4)?
+                                .unwrap_or_else(|| "group".to_string()),
+                            category: r
+                                .get::<_, Option<String>>(5)?
+                                .unwrap_or_else(|| "engineering".to_string()),
+                            local_date: r.get(6)?,
+                            archived: r.get::<_, i64>(7)? != 0,
+                            epistemic_status: r.get(8)?,
+                            investigation_status: r.get(9)?,
+                        },
+                    ));
+                }
+            }
+            "chapters" => {
+                let mut stmt = conn.prepare(
+                    "SELECT em.item_id, em.dims, em.vector, c.author_agent, c.start_date, c.end_date, c.archived FROM embeddings em JOIN chapters c ON c.id = em.item_id WHERE em.item_type = 'chapters' AND em.model = ?1 AND em.rowid > ?2 ORDER BY em.item_id, em.chunk_ix",
+                )?;
+                let mut rows = stmt.query(params![model_name, after_rowid])?;
+                while let Some(r) = rows.next()? {
+                    let d: i64 = r.get(1)?;
+                    if d as usize != dims {
+                        return Ok(None);
+                    }
+                    let id: String = r.get(0)?;
+                    if existing_ids.contains(&id) {
+                        return Ok(None);
+                    }
+                    let blob: Vec<u8> = r.get(2)?;
+                    if detect_vector_format(&blob, dims).is_none() {
+                        return Ok(None);
+                    }
+                    out.push((
+                        id,
+                        blob,
+                        ScopeMeta::Chapter {
+                            author: r
+                                .get::<_, Option<String>>(3)?
+                                .unwrap_or_else(|| "neon".to_string()),
+                            start_date: r.get(4)?,
+                            end_date: r.get(5)?,
+                            archived: r.get::<_, i64>(6)? != 0,
+                        },
+                    ));
+                }
+            }
+            "facts" => {
+                let mut stmt = conn.prepare(
+                    "SELECT em.item_id, em.dims, em.vector, f.scope, f.author_agent, f.valid_from, f.valid_to, f.superseded_by, f.epistemic_status, f.investigation_status FROM embeddings em JOIN facts f ON f.id = em.item_id WHERE em.item_type = 'facts' AND em.model = ?1 AND em.rowid > ?2 ORDER BY em.item_id, em.chunk_ix",
+                )?;
+                let mut rows = stmt.query(params![model_name, after_rowid])?;
+                while let Some(r) = rows.next()? {
+                    let d: i64 = r.get(1)?;
+                    if d as usize != dims {
+                        return Ok(None);
+                    }
+                    let id: String = r.get(0)?;
+                    if existing_ids.contains(&id) {
+                        return Ok(None);
+                    }
+                    let blob: Vec<u8> = r.get(2)?;
+                    if detect_vector_format(&blob, dims).is_none() {
+                        return Ok(None);
+                    }
+                    out.push((
+                        id,
+                        blob,
+                        ScopeMeta::Fact {
+                            scope: r
+                                .get::<_, Option<String>>(3)?
+                                .unwrap_or_else(|| GROUP_SCOPE.to_string()),
+                            author: r
+                                .get::<_, Option<String>>(4)?
+                                .unwrap_or_else(|| "default".to_string()),
+                            valid_from: r.get(5)?,
+                            valid_to: r.get(6)?,
+                            superseded_by: r.get(7)?,
+                            epistemic_status: r.get(8)?,
+                            investigation_status: r.get(9)?,
+                        },
+                    ));
+                }
+            }
+            "raw_index" => {
+                let mut stmt = conn.prepare(
+                    "SELECT em.item_id, em.dims, em.vector, r.author_agent, r.local_date, r.char_count, r.thread_kind FROM embeddings em JOIN raw_index r ON r.id = em.item_id WHERE em.item_type = 'raw_index' AND em.model = ?1 AND em.rowid > ?2 ORDER BY em.item_id, em.chunk_ix",
+                )?;
+                let mut rows = stmt.query(params![model_name, after_rowid])?;
+                while let Some(r) = rows.next()? {
+                    let d: i64 = r.get(1)?;
+                    if d as usize != dims {
+                        return Ok(None);
+                    }
+                    let id: String = r.get(0)?;
+                    if existing_ids.contains(&id) {
+                        return Ok(None);
+                    }
+                    let blob: Vec<u8> = r.get(2)?;
+                    if detect_vector_format(&blob, dims).is_none() {
+                        return Ok(None);
+                    }
+                    let cc: i64 = r.get(5)?;
+                    let mut w: f32 = if cc < 30 {
+                        0.65
+                    } else if cc < 80 {
+                        0.85
+                    } else {
+                        1.0
+                    };
+                    let tk = r
+                        .get::<_, Option<String>>(6)?
+                        .unwrap_or_else(|| "direct".to_string());
+                    if tk == "delegated" {
+                        w *= 0.88;
+                    } else if tk == "subagent" {
+                        w *= 0.80;
+                    }
+                    out.push((
+                        id,
+                        blob,
+                        ScopeMeta::RawIndex {
+                            author: r
+                                .get::<_, Option<String>>(3)?
+                                .unwrap_or_else(|| "neon".to_string()),
+                            local_date: r.get(4)?,
+                            thread_kind: tk,
+                            weight: w,
+                        },
+                    ));
+                }
+            }
+            _ => return Ok(None),
+        }
+        if out.len() != expected_delta {
+            return Ok(None);
+        }
+        Ok(Some(out))
     }
 
     fn load_scope_slab(
@@ -8460,13 +9454,16 @@ impl ChronicleStore {
             _ => {}
         }
 
+        let item_ids: HashSet<String> = ids.iter().cloned().collect();
         Ok(CachedScopeSlab {
             db_stamp,
             sig,
             dims,
             ids,
+            item_ids,
             vectors,
             meta,
+            incremental_appends: 0,
         })
     }
 
@@ -8697,7 +9694,7 @@ impl ChronicleStore {
             local_date: r.get("local_date")?,
             thread_title: r.get("thread_title")?,
             workspace: r.get("workspace")?,
-            content: r.get("content")?,
+            content: crate::integrity::get_raw_content_named(r, "content")?,
             author_agent: r
                 .get::<_, Option<String>>("author_agent")?
                 .unwrap_or_else(|| "neon".to_string()),
@@ -10084,7 +11081,14 @@ impl ChronicleStore {
                 {
                     let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
                     let tx = conn.unchecked_transaction()?;
-                    Self::replace_embeddings_conn(&tx, "episodes", &ep.id, &model, &vecs)?;
+                    Self::replace_embeddings_conn(
+                        &tx,
+                        "episodes",
+                        &ep.id,
+                        &model,
+                        &vecs,
+                        &self.config,
+                    )?;
                     tx.commit()?;
                 } else {
                     let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
@@ -10252,7 +11256,14 @@ impl ChronicleStore {
             {
                 let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
                 let tx = conn.unchecked_transaction()?;
-                Self::replace_embeddings_conn(&tx, "chapters", &ch.id, &model, &vecs)?;
+                Self::replace_embeddings_conn(
+                    &tx,
+                    "chapters",
+                    &ch.id,
+                    &model,
+                    &vecs,
+                    &self.config,
+                )?;
                 tx.commit()?;
             } else {
                 let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
@@ -10451,26 +11462,8 @@ impl ChronicleStore {
             rebuilt.insert("facts".into(), json!(facts.len()));
         }
         if scopes.contains(&"raw_index") {
-            tx.execute("DELETE FROM raw_index_fts", [])?;
-            let raws: Vec<(String, String, String, String, String)> = {
-                let mut stmt = tx
-                    .prepare("SELECT id, thread_title, content, local_date, role FROM raw_index")?;
-                let rows = stmt
-                    .query_map([], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-                    })?
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                rows
-            };
-            {
-                let mut ins = tx.prepare(
-                    "INSERT INTO raw_index_fts(id, thread_title, content, local_date, role) VALUES (?1, ?2, ?3, ?4, ?5)",
-                )?;
-                for (id, title, content, date, role) in &raws {
-                    ins.execute(params![id, title, content, date, role])?;
-                }
-            }
-            rebuilt.insert("raw_index".into(), json!(raws.len()));
+            let n = Self::repopulate_raw_index_fts_conn(&tx, true)?;
+            rebuilt.insert("raw_index".into(), json!(n));
         }
         tx.commit()?;
         Ok(Value::Object(rebuilt))
@@ -10530,34 +11523,9 @@ impl ChronicleStore {
                 SELECT DISTINCT conversation_id
                 FROM raw_index
                 WHERE author_agent = ?1 AND is_subagent = 0 AND thread_kind != 'subagent' AND occurred_at > ?2
-            ),
-            clean_cids AS MATERIALIZED (
-                SELECT rc.conversation_id FROM recent_cids rc
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM raw_index u
-                    WHERE u.conversation_id = rc.conversation_id AND u.role = 'user'
-                      AND u.step_index = (
-                          SELECT MIN(u2.step_index) FROM raw_index u2
-                          WHERE u2.conversation_id = rc.conversation_id AND u2.role = 'user'
-                      )
-                      AND (
-                          ltrim(u.content) LIKE '# Kiroku First-Person Sleep Consolidation%'
-                          OR ltrim(u.content) LIKE '<user_query>%# Kiroku First-Person Sleep Consolidation%'
-                          OR ltrim(u.content) LIKE '<USER_REQUEST>%# Kiroku First-Person Sleep Consolidation%'
-                          OR ltrim(u.content) LIKE '<user_request>%# Kiroku First-Person Sleep Consolidation%'
-                          OR ltrim(u.content) LIKE '# Kiroku Epistemic Sleep%'
-                          OR ltrim(u.content) LIKE '<user_query>%# Kiroku Epistemic Sleep%'
-                          OR ltrim(u.content) LIKE '<USER_REQUEST>%# Kiroku Epistemic Sleep%'
-                          OR ltrim(u.content) LIKE '<user_request>%# Kiroku Epistemic Sleep%'
-                          OR ltrim(u.content) LIKE '# Kiroku Independent Dream-Time%'
-                          OR ltrim(u.content) LIKE '<user_query>%# Kiroku Independent Dream-Time%'
-                          OR ltrim(u.content) LIKE '<USER_REQUEST>%# Kiroku Independent Dream-Time%'
-                          OR ltrim(u.content) LIKE '<user_request>%# Kiroku Independent Dream-Time%'
-                      )
-                )
             )
             SELECT r.conversation_id, MIN(r.occurred_at), MAX(r.occurred_at), COUNT(*), SUM(r.char_count)
-            FROM clean_cids cc
+            FROM recent_cids cc
             CROSS JOIN raw_index r ON r.conversation_id = cc.conversation_id
             WHERE +r.author_agent = ?1 AND r.is_subagent = 0 AND r.thread_kind != 'subagent'
             GROUP BY r.conversation_id
@@ -10567,12 +11535,28 @@ impl ChronicleStore {
             ORDER BY MAX(r.occurred_at) ASC
             "#,
         )?;
+        let mut first_user_stmt = conn.prepare(
+            "SELECT content FROM raw_index WHERE conversation_id = ?1 AND role = 'user' ORDER BY step_index ASC LIMIT 1",
+        )?;
         let mut pending_sessions = 0usize;
         let mut oldest_pending_at: Option<String> = None;
         for row in stmt.query_map(params![agent_id, watermark, settled_cutoff], |r| {
-            Ok((r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
         })? {
-            let (_started, ended) = row?;
+            let (cid, _started, ended) = row?;
+            let is_sleep = first_user_stmt
+                .query_row(params![&cid], |r| {
+                    crate::integrity::get_raw_content_col(r, 0)
+                })
+                .optional()?
+                .is_some_and(|c| crate::extractor::is_sleep_consolidation_prompt(&c));
+            if is_sleep {
+                continue;
+            }
             if oldest_pending_at.is_none() {
                 oldest_pending_at = Some(ended);
             }
@@ -10629,34 +11613,9 @@ impl ChronicleStore {
                 SELECT DISTINCT conversation_id
                 FROM raw_index
                 WHERE author_agent = ?1 AND is_subagent = 0 AND thread_kind != 'subagent' AND occurred_at > ?2
-            ),
-            clean_cids AS MATERIALIZED (
-                SELECT rc.conversation_id FROM recent_cids rc
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM raw_index u
-                    WHERE u.conversation_id = rc.conversation_id AND u.role = 'user'
-                      AND u.step_index = (
-                          SELECT MIN(u2.step_index) FROM raw_index u2
-                          WHERE u2.conversation_id = rc.conversation_id AND u2.role = 'user'
-                      )
-                      AND (
-                          ltrim(u.content) LIKE '# Kiroku First-Person Sleep Consolidation%'
-                          OR ltrim(u.content) LIKE '<user_query>%# Kiroku First-Person Sleep Consolidation%'
-                          OR ltrim(u.content) LIKE '<USER_REQUEST>%# Kiroku First-Person Sleep Consolidation%'
-                          OR ltrim(u.content) LIKE '<user_request>%# Kiroku First-Person Sleep Consolidation%'
-                          OR ltrim(u.content) LIKE '# Kiroku Epistemic Sleep%'
-                          OR ltrim(u.content) LIKE '<user_query>%# Kiroku Epistemic Sleep%'
-                          OR ltrim(u.content) LIKE '<USER_REQUEST>%# Kiroku Epistemic Sleep%'
-                          OR ltrim(u.content) LIKE '<user_request>%# Kiroku Epistemic Sleep%'
-                          OR ltrim(u.content) LIKE '# Kiroku Independent Dream-Time%'
-                          OR ltrim(u.content) LIKE '<user_query>%# Kiroku Independent Dream-Time%'
-                          OR ltrim(u.content) LIKE '<USER_REQUEST>%# Kiroku Independent Dream-Time%'
-                          OR ltrim(u.content) LIKE '<user_request>%# Kiroku Independent Dream-Time%'
-                      )
-                )
             )
             SELECT r.conversation_id, MAX(r.thread_title), MAX(r.workspace), MIN(r.occurred_at), MAX(r.occurred_at), COUNT(*), SUM(r.char_count)
-            FROM clean_cids cc
+            FROM recent_cids cc
             CROSS JOIN raw_index r ON r.conversation_id = cc.conversation_id
             WHERE +r.author_agent = ?1 AND r.is_subagent = 0 AND r.thread_kind != 'subagent'
             GROUP BY r.conversation_id
@@ -10669,34 +11628,9 @@ impl ChronicleStore {
                 SELECT DISTINCT conversation_id
                 FROM raw_index
                 WHERE author_agent = ?1 AND is_subagent = 0 AND thread_kind != 'subagent' AND occurred_at > ?2
-            ),
-            clean_cids AS MATERIALIZED (
-                SELECT rc.conversation_id FROM recent_cids rc
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM raw_index u
-                    WHERE u.conversation_id = rc.conversation_id AND u.role = 'user'
-                      AND u.step_index = (
-                          SELECT MIN(u2.step_index) FROM raw_index u2
-                          WHERE u2.conversation_id = rc.conversation_id AND u2.role = 'user'
-                      )
-                      AND (
-                          ltrim(u.content) LIKE '# Kiroku First-Person Sleep Consolidation%'
-                          OR ltrim(u.content) LIKE '<user_query>%# Kiroku First-Person Sleep Consolidation%'
-                          OR ltrim(u.content) LIKE '<USER_REQUEST>%# Kiroku First-Person Sleep Consolidation%'
-                          OR ltrim(u.content) LIKE '<user_request>%# Kiroku First-Person Sleep Consolidation%'
-                          OR ltrim(u.content) LIKE '# Kiroku Epistemic Sleep%'
-                          OR ltrim(u.content) LIKE '<user_query>%# Kiroku Epistemic Sleep%'
-                          OR ltrim(u.content) LIKE '<USER_REQUEST>%# Kiroku Epistemic Sleep%'
-                          OR ltrim(u.content) LIKE '<user_request>%# Kiroku Epistemic Sleep%'
-                          OR ltrim(u.content) LIKE '# Kiroku Independent Dream-Time%'
-                          OR ltrim(u.content) LIKE '<user_query>%# Kiroku Independent Dream-Time%'
-                          OR ltrim(u.content) LIKE '<USER_REQUEST>%# Kiroku Independent Dream-Time%'
-                          OR ltrim(u.content) LIKE '<user_request>%# Kiroku Independent Dream-Time%'
-                      )
-                )
             )
             SELECT r.conversation_id, MAX(r.thread_title), MAX(r.workspace), MIN(r.occurred_at), MAX(r.occurred_at), COUNT(*), SUM(r.char_count)
-            FROM clean_cids cc
+            FROM recent_cids cc
             CROSS JOIN raw_index r ON r.conversation_id = cc.conversation_id
             WHERE +r.author_agent = ?1 AND r.is_subagent = 0 AND r.thread_kind != 'subagent'
             GROUP BY r.conversation_id
@@ -10708,7 +11642,10 @@ impl ChronicleStore {
         };
 
         let mut stmt = conn.prepare(sql)?;
-        let all_rows: Vec<(String, String, String, String, String, i64, i64)> = stmt
+        let mut first_user_stmt = conn.prepare(
+            "SELECT content FROM raw_index WHERE conversation_id = ?1 AND role = 'user' ORDER BY step_index ASC LIMIT 1",
+        )?;
+        let raw_rows: Vec<(String, String, String, String, String, i64, i64)> = stmt
             .query_map(params![agent_id, watermark, settled_cutoff], |r| {
                 Ok((
                     r.get(0)?,
@@ -10721,6 +11658,18 @@ impl ChronicleStore {
                 ))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut all_rows = Vec::with_capacity(raw_rows.len());
+        for row in raw_rows {
+            let is_sleep = first_user_stmt
+                .query_row(params![&row.0], |r| {
+                    crate::integrity::get_raw_content_col(r, 0)
+                })
+                .optional()?
+                .is_some_and(|c| crate::extractor::is_sleep_consolidation_prompt(&c));
+            if !is_sleep {
+                all_rows.push(row);
+            }
+        }
 
         let total_pending = all_rows.len();
         // Overflow guard: rows are ordered oldest-first by `ended_at`, and callers echo
@@ -10767,7 +11716,7 @@ impl ChronicleStore {
                         "id": r.get::<_, String>(0)?,
                         "role": r.get::<_, String>(1)?,
                         "occurred_at": r.get::<_, String>(2)?,
-                        "snippet": Self::clip_snippet(&r.get::<_, String>(3)?, 220),
+                        "snippet": Self::clip_snippet(&crate::integrity::get_raw_content_col(r, 3)?, 220),
                     }))
                 })
                 .optional()?;
@@ -10777,7 +11726,7 @@ impl ChronicleStore {
                         "id": r.get::<_, String>(0)?,
                         "role": r.get::<_, String>(1)?,
                         "occurred_at": r.get::<_, String>(2)?,
-                        "snippet": Self::clip_snippet(&r.get::<_, String>(3)?, 220),
+                        "snippet": Self::clip_snippet(&crate::integrity::get_raw_content_col(r, 3)?, 220),
                     }))
                 })
                 .optional()?;

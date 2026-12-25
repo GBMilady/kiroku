@@ -703,6 +703,25 @@ pub struct BackupSection {
     /// Enforce owner-only Unix permissions (`0o700` dirs / `0o600` files) on backup snapshots, transcript replays, and vault files (default true).
     #[serde(default = "default_backup_true")]
     pub restrict_permissions: bool,
+    /// Number of newest backup snapshots that retain the full DB with embedding vectors
+    /// (`2` default; `0` = slim-only everywhere; `-1` = keep full DB on every snapshot).
+    /// Older retained snapshots automatically demote to lossless `chronicle-slim` when present (Issue #37).
+    #[serde(default = "default_backup_keep_full_snapshots")]
+    pub keep_full_snapshots: i32,
+    /// Snapshot archive compression codec: `"gzip"` (default for compatibility) or `"zstd"` (faster & smaller).
+    /// `kiroku restore` transparently reads both `.zst` and `.gz` (Issue #37).
+    #[serde(default = "default_backup_compression")]
+    pub compression: String,
+    /// Grace window in days before verified pre-migration rollback backups become eligible for
+    /// delayed scheduled cleanup (default `3`, `0` = never auto-prune; Issue #38).
+    #[serde(default = "default_pre_migration_retention_days")]
+    pub pre_migration_retention_days: u64,
+    /// Maximum number of commits retained in the offsite Git `vault_dir` before compacting older
+    /// un-diffable binary `.db.{zst,gz}` / `.jsonl.{zst,gz}` history via `git commit-tree` +
+    /// `git gc --prune=now` + `--force-with-lease` push (`3` default; `0` = unlimited append-only
+    /// history without history rewrites; Issue #39).
+    #[serde(default = "default_vault_keep_commits")]
+    pub vault_keep_commits: usize,
 }
 
 fn default_backup_true() -> bool {
@@ -716,6 +735,26 @@ fn default_backup_keep_daily() -> usize {
 }
 fn default_backup_keep_weekly() -> usize {
     4
+}
+fn default_backup_keep_full_snapshots() -> i32 {
+    2
+}
+fn default_backup_compression() -> String {
+    "gzip".to_string()
+}
+fn default_pre_migration_retention_days() -> u64 {
+    3
+}
+fn default_vault_keep_commits() -> usize {
+    3
+}
+
+/// Normalize `[backup] compression` (`"zstd"` | `"gzip"`).
+pub fn normalize_backup_compression(raw: &str) -> String {
+    match raw.trim().to_lowercase().as_str() {
+        "zstd" | "zst" => "zstd".to_string(),
+        _ => "gzip".to_string(),
+    }
 }
 
 impl Default for BackupSection {
@@ -734,6 +773,10 @@ impl Default for BackupSection {
             vault_replays: true,
             include_markdown: true,
             restrict_permissions: true,
+            keep_full_snapshots: default_backup_keep_full_snapshots(),
+            compression: default_backup_compression(),
+            pre_migration_retention_days: default_pre_migration_retention_days(),
+            vault_keep_commits: default_vault_keep_commits(),
         }
     }
 }
@@ -853,6 +896,22 @@ pub struct EmbedderSection {
     pub execution_provider: Option<String>,
     /// Optional accelerator device ordinal for multi-GPU hosts (`KIROKU_EMBED_DEVICE_ID`, default `0`).
     pub device_id: Option<i32>,
+    /// On-disk vector storage format in SQLite `embeddings.vector` (`KIROKU_EMBED_STORAGE_QUANT`):
+    /// `"auto"` (default: symmetric `i8` for `raw_index` [3.97× smaller] and IEEE-754 `f16` for
+    /// `episodes`/`chapters`/`facts` [2× smaller, 10/10 recall]), `"i8"`, `"f16"`, or `"f32"`.
+    /// Legacy `f32` rows remain readable transparently in every mode.
+    pub storage_quant: Option<String>,
+}
+
+/// Normalize `[embedder] storage_quant` (`"auto"` | `"i8"` | `"f16"` | `"f32"`).
+pub fn normalize_storage_quant(raw: &str) -> String {
+    match raw.trim().to_lowercase().as_str() {
+        "" | "auto" => "auto".to_string(),
+        "i8" | "int8" | "q8" => "i8".to_string(),
+        "f16" | "fp16" | "half" => "f16".to_string(),
+        "f32" | "fp32" | "float32" | "off" | "none" => "f32".to_string(),
+        _ => "auto".to_string(),
+    }
 }
 
 /// Canonicalize an ONNX Runtime execution provider identifier or friendly alias
@@ -892,6 +951,28 @@ pub fn resolve_vector_cache_int8(mode: &str, chunk_count: usize) -> bool {
         "int8" | "i8" => true,
         "f32" | "float32" | "off" => false,
         _ => chunk_count >= AUTO_INT8_VECTOR_THRESHOLD,
+    }
+}
+
+/// Scope-aware in-RAM slab quantization: under `vector_cache_quant = "auto"`, scopes stored on
+/// disk as `i8` (e.g. `raw_index` under `storage_quant = "auto"`) load straight into
+/// `SlabVectors::Int8` via zero-conversion memcpy instead of expanding 4× back to `f32`.
+pub fn resolve_scope_cache_int8(
+    cache_mode: &str,
+    storage_mode: &str,
+    scope: &str,
+    chunk_count: usize,
+) -> bool {
+    match cache_mode.trim().to_lowercase().as_str() {
+        "int8" | "i8" => true,
+        "f32" | "float32" | "off" => false,
+        _ => {
+            if chunk_count >= AUTO_INT8_VECTOR_THRESHOLD {
+                return true;
+            }
+            let sq = normalize_storage_quant(storage_mode);
+            sq == "i8" || (sq == "auto" && scope == "raw_index")
+        }
     }
 }
 
@@ -1521,6 +1602,8 @@ pub struct ChronicleConfig {
     pub embedding_execution_provider: String,
     /// Optional accelerator device ordinal for multi-GPU/NPU hosts (default `0`).
     pub embedding_device_id: i32,
+    /// On-disk vector storage quantization mode (`"auto"` default, `"i8"`, `"f16"`, `"f32"`).
+    pub embedding_storage_quant: String,
     pub default_agent_id: String,
     pub user_aliases: Vec<String>,
     pub agent_aliases: HashMap<String, String>,
@@ -1654,36 +1737,7 @@ impl ChronicleConfig {
         let raw_model = env_kiroku("EMBED_MODEL")
             .or(file_cfg.embedder.model.clone())
             .filter(|s| !s.trim().is_empty());
-        let model = match raw_model {
-            Some(m) => {
-                // Only expand ONNX shorthand presets ("balanced", "fast", "multilingual", "heavy")
-                // when using the ONNX backend; preserve verbatim HTTP/Ollama names like "bge-m3".
-                if backend.eq_ignore_ascii_case("onnx") {
-                    crate::embedder::lookup_onnx_model(&m)
-                        .map(|spec| spec.model_id.to_string())
-                        .unwrap_or(m)
-                } else {
-                    m
-                }
-            }
-            None => {
-                // Seamless upgrade guard: if an existing store already has the legacy v1.3
-                // bge-small model on disk (and not bge-base), keep using bge-small automatically.
-                let legacy_onnx = resolved_data
-                    .join("models")
-                    .join("bge-small-en-v1.5-onnx-Q")
-                    .join("model_optimized.onnx");
-                let balanced_onnx = resolved_data
-                    .join("models")
-                    .join("bge-base-en-v1.5-onnx-int8")
-                    .join("model_int8.onnx");
-                if legacy_onnx.is_file() && !balanced_onnx.is_file() {
-                    LEGACY_DEFAULT_EMBEDDING_MODEL.to_string()
-                } else {
-                    DEFAULT_EMBEDDING_MODEL.to_string()
-                }
-            }
-        };
+        let model = Self::resolve_embedding_model_id(&resolved_data, &backend, raw_model);
         let http_url = env_kiroku("EMBED_HTTP_URL").or(file_cfg.embedder.http_url.clone());
         let http_api_key = env_kiroku("EMBED_HTTP_KEY").or(file_cfg.embedder.http_api_key.clone());
         let embedding_dims = env_kiroku("EMBED_DIMS")
@@ -2037,6 +2091,10 @@ impl ChronicleConfig {
             embedding_min_similarity: min_similarity,
             embedding_execution_provider,
             embedding_device_id,
+            embedding_storage_quant: env_kiroku("EMBED_STORAGE_QUANT")
+                .or(file_cfg.embedder.storage_quant)
+                .map(|s| normalize_storage_quant(&s))
+                .unwrap_or_else(|| "auto".to_string()),
             default_agent_id: resolved_agent,
             user_aliases,
             agent_aliases: aliases,
@@ -2100,6 +2158,7 @@ impl ChronicleConfig {
             embedding_min_similarity: None,
             embedding_execution_provider: "cpu".to_string(),
             embedding_device_id: 0,
+            embedding_storage_quant: "auto".to_string(),
             default_agent_id: DEFAULT_AGENT_ID.to_string(),
             user_aliases: vec![USER_SCOPE.to_string()],
             agent_aliases: HashMap::new(),
@@ -2379,4 +2438,170 @@ impl ChronicleConfig {
     pub fn brain_dir(&self) -> PathBuf {
         self.antigravity_dir.join("brain")
     }
+
+    /// Expand ONNX preset shorthands ("balanced", "fast", "multilingual", "heavy") and honor the
+    /// legacy `bge-small-en-v1.5-onnx-Q` fallback identically across `from_env` and disk reloads.
+    fn resolve_embedding_model_id(
+        data_dir: &Path,
+        backend: &str,
+        raw_model: Option<String>,
+    ) -> String {
+        match raw_model.filter(|s| !s.trim().is_empty()) {
+            Some(m) => {
+                if backend.eq_ignore_ascii_case("onnx") {
+                    crate::embedder::lookup_onnx_model(&m)
+                        .map(|spec| spec.model_id.to_string())
+                        .unwrap_or(m)
+                } else {
+                    m
+                }
+            }
+            None => {
+                let legacy_onnx = data_dir
+                    .join("models")
+                    .join("bge-small-en-v1.5-onnx-Q")
+                    .join("model_optimized.onnx");
+                let balanced_onnx = data_dir
+                    .join("models")
+                    .join("bge-base-en-v1.5-onnx-int8")
+                    .join("model_int8.onnx");
+                if legacy_onnx.is_file() && !balanced_onnx.is_file() {
+                    LEGACY_DEFAULT_EMBEDDING_MODEL.to_string()
+                } else {
+                    DEFAULT_EMBEDDING_MODEL.to_string()
+                }
+            }
+        }
+    }
+
+    /// Return a clone with `[embedder]` fields loaded strictly from on-disk `<data_dir>/config.toml`
+    /// (ignoring per-process `KIROKU_EMBED*` env overrides) whenever `config.toml` exists.
+    /// Prevents multi-harness env-var daemon kill ping-pong and lets a live daemon detect
+    /// `config.toml` edits without env shadowing (Issue #34).
+    pub fn embedder_from_disk_file_or_self(&self) -> Self {
+        let cfg_path = self.data_dir.join("config.toml");
+        let Ok(raw) = fs::read_to_string(&cfg_path) else {
+            return self.clone();
+        };
+        let Ok(fc) = toml::from_str::<FileConfig>(&raw) else {
+            return self.clone();
+        };
+        let mut out = self.clone();
+        let e = fc.embedder;
+        out.embedding_backend = e
+            .backend
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "onnx".to_string());
+        out.embedding_model =
+            Self::resolve_embedding_model_id(&self.data_dir, &out.embedding_backend, e.model);
+        out.embedding_http_url = e.http_url.filter(|s| !s.trim().is_empty());
+        out.embedding_http_api_key = e.http_api_key.filter(|s| !s.trim().is_empty());
+        out.embedding_dims = e.dims;
+        out.embedding_query_prefix = e.query_prefix;
+        out.embedding_doc_prefix = e.doc_prefix;
+        out.embedding_chunk_chars = e.chunk_chars;
+        out.embedding_chunk_overlap_chars = e.chunk_overlap_chars;
+        out.embedding_model_sha256 = e.model_sha256.filter(|s| !s.trim().is_empty());
+        out.ort_sha256 = e.ort_sha256.filter(|s| !s.trim().is_empty());
+        out.embedding_min_similarity = e.min_similarity;
+        out.embedding_execution_provider = e
+            .execution_provider
+            .as_deref()
+            .map(normalize_execution_provider)
+            .unwrap_or_else(|| "cpu".to_string());
+        out.embedding_device_id = e.device_id.unwrap_or(0).max(0);
+        out.embedding_storage_quant = e
+            .storage_quant
+            .as_deref()
+            .map(normalize_storage_quant)
+            .unwrap_or_else(|| "auto".to_string());
+        out
+    }
+}
+
+/// Canonical 8-field stored-vector fingerprint covering ONLY `[embedder]` settings that affect
+/// stored embedding vectors in SQLite (`backend`, `model`, `http_url`, `dims`, `chunk_chars`,
+/// `chunk_overlap_chars`, `doc_prefix`, `model_sha256`) (Issue #34).
+/// Explicitly excludes query-time / accelerator-only knobs (`query_prefix`, `min_similarity`,
+/// `execution_provider`, `device_id`, `ort_sha256`, `storage_quant`).
+pub fn embedder_vector_fingerprint(cfg: &ChronicleConfig) -> serde_json::Value {
+    let (chunk_chars, chunk_overlap_chars) = crate::embedder::chunk_params(cfg);
+    let catalog_spec = crate::embedder::lookup_onnx_model(&cfg.embedding_model);
+    let effective_dims = if cfg.embedding_backend.eq_ignore_ascii_case("onnx") {
+        if let Some(spec) = catalog_spec {
+            Some(spec.resolve_dims(cfg.embedding_dims))
+        } else if cfg.embedding_dims.is_some() {
+            cfg.embedding_dims
+        } else {
+            // Custom BYO ONNX folder: read `hidden_size` from `config.json` when present
+            // instead of blindly defaulting to the stock catalog model's 768 dims.
+            let mdir = cfg.models_dir();
+            fs::read_to_string(mdir.join("config.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|v| v.get("hidden_size").and_then(|h| h.as_u64()))
+                .map(|h| h as usize)
+        }
+    } else {
+        cfg.embedding_dims
+    };
+    let effective_doc_prefix = match cfg.embedding_doc_prefix.as_deref() {
+        Some(p) => p.to_string(),
+        None => crate::embedder::default_doc_prefix(&cfg.embedding_model)
+            .unwrap_or("")
+            .to_string(),
+    };
+    let effective_model_sha = match cfg.embedding_model_sha256.as_deref() {
+        Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+        _ if cfg.embedding_backend.eq_ignore_ascii_case("onnx") && catalog_spec.is_none() => {
+            // Custom BYO ONNX model without explicit pin: fingerprint resolved file name + size + mtime
+            // so in-place `.onnx` swaps inside `<data_dir>/models/<custom>/` trigger drift detection.
+            let onnx_p = crate::embedder::resolve_onnx_model_path(&cfg.models_dir(), None);
+            if let Ok(meta) = fs::metadata(&onnx_p) {
+                let fname = onnx_p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("model.onnx");
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                format!("custom:{fname}:{}:{mtime}", meta.len())
+            } else {
+                String::new()
+            }
+        }
+        _ => String::new(),
+    };
+    serde_json::json!({
+        "backend": cfg.embedding_backend.to_ascii_lowercase(),
+        "model": cfg.embedding_model,
+        "http_url": cfg.embedding_http_url.as_deref().unwrap_or(""),
+        "dims": effective_dims,
+        "chunk_chars": chunk_chars,
+        "chunk_overlap_chars": chunk_overlap_chars,
+        "doc_prefix": effective_doc_prefix,
+        "model_sha256": effective_model_sha,
+    })
+}
+
+/// Short deterministic SHA-256 prefix covering ALL runtime `[embedder]` settings (including
+/// `execution_provider`, `device_id`, `query_prefix`, `min_similarity`, `ort_sha256`,
+/// `storage_quant`) so `kiroku daemon` & `kiroku doctor` detect any `[embedder]` edit (Issue #34).
+pub fn embedder_runtime_config_hash(cfg: &ChronicleConfig) -> String {
+    use sha2::{Digest, Sha256};
+    let vec_fp = embedder_vector_fingerprint(cfg);
+    let full = serde_json::json!({
+        "vector": vec_fp,
+        "query_prefix": cfg.embedding_query_prefix.as_deref(),
+        "min_similarity": cfg.embedding_min_similarity,
+        "execution_provider": cfg.embedding_execution_provider,
+        "device_id": cfg.embedding_device_id,
+        "ort_sha256": cfg.ort_sha256.as_deref().unwrap_or(""),
+        "storage_quant": cfg.embedding_storage_quant,
+    });
+    let digest = Sha256::digest(full.to_string().as_bytes());
+    hex::encode(&digest[..8])
 }

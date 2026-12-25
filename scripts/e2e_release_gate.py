@@ -436,6 +436,24 @@ def run_real_db_staging(bin_path, real_db_path, max_ms):
             if p.is_dir():
                 os.symlink(p, stage / dname)
 
+        # Check if this release bumps SQLite schema version relative to the real DB copy.
+        # If so, measure & verify the one-time pre-migration backup + schema upgrade separately
+        # so steady-state `verify` latency is benchmarked honestly (not conflated with gzipping
+        # a 300+ MiB pre-migration rollback snapshot).
+        con_pre = sqlite3.connect(str(dst_db))
+        ver_before = con_pre.execute("PRAGMA user_version").fetchone()[0]
+        con_pre.close()
+        out_warm, dt_warm = run_cli(bin_path, stage, ["verify"])
+        assert json.loads(out_warm)["ok"] is True, "Initial verify/migration failed"
+        con_post = sqlite3.connect(str(dst_db))
+        ver_after = con_post.execute("PRAGMA user_version").fetchone()[0]
+        con_post.close()
+        if ver_after > ver_before:
+            pre_mig_dir = stage / "backups" / "pre-migration"
+            pre_snaps = sorted(os.listdir(pre_mig_dir)) if pre_mig_dir.is_dir() else []
+            assert pre_snaps, f"Schema upgrade v{ver_before}->v{ver_after} must create a pre-migration backup!"
+            print(f"[STAGE]   one-time migrate v{ver_before}->v{ver_after}    {dt_warm:7.1f} ms (pre-migration backup: {pre_snaps[-1]}) -> OK")
+
         checks = [
             ("verify", ["verify"], max_ms * 2),
             ("doctor", ["doctor"], max_ms * 3),

@@ -9319,7 +9319,7 @@ fn test_embeddings_v3_migration_from_single_vector_table() {
     let store = ChronicleStore::open(cfg.clone()).unwrap();
     let st = store.schema_status().unwrap();
     assert_eq!(st["schema_version"], CURRENT_SCHEMA_VERSION);
-    assert!(CURRENT_SCHEMA_VERSION >= 3);
+    assert!(CURRENT_SCHEMA_VERSION >= 4);
     assert_eq!(st["pre_migration_backups"].as_array().unwrap().len(), 1);
     {
         let conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
@@ -19775,4 +19775,1741 @@ fn test_v1410_issues_32_33_bulk_embed_and_cross_platform_execution_providers() {
     let idx = store.index_raw_turns(&turns, true).unwrap();
     assert_eq!(idx["indexed"], json!(20));
     assert_eq!(idx["embedded"], json!(20));
+}
+
+#[test]
+fn test_issue_35_on_disk_i8_f16_vectors_repack_and_incremental_vec_cache() {
+    use kiroku::embedder::{
+        VectorStorageFormat, decode_vector_into, decode_vector_into_i8, detect_vector_format,
+        encode_vector, encode_vector_with_format,
+    };
+
+    // 1. Round-trip precision & disjoint length/magic detection across f32, f16, and i8
+    let dims = 64usize;
+    let mut unit = vec![0.0f32; dims];
+    for (i, slot) in unit.iter_mut().enumerate() {
+        *slot = ((i as f32 * 0.37).sin() - 0.15 * (i as f32 * 0.13).cos()) / 8.0;
+    }
+    let norm = unit.iter().map(|x| x * x).sum::<f32>().sqrt();
+    for x in &mut unit {
+        *x /= norm;
+    }
+
+    let b_f32 = encode_vector_with_format(&unit, VectorStorageFormat::F32);
+    let b_f16 = encode_vector_with_format(&unit, VectorStorageFormat::F16);
+    let b_i8 = encode_vector_with_format(&unit, VectorStorageFormat::Int8);
+    assert_eq!(b_f32.len(), dims * 4);
+    assert_eq!(b_f16.len(), dims * 2 + 2);
+    assert_eq!(b_i8.len(), dims + 6);
+    assert_eq!(
+        detect_vector_format(&b_f32, dims),
+        Some(VectorStorageFormat::F32)
+    );
+    assert_eq!(
+        detect_vector_format(&b_f16, dims),
+        Some(VectorStorageFormat::F16)
+    );
+    assert_eq!(
+        detect_vector_format(&b_i8, dims),
+        Some(VectorStorageFormat::Int8)
+    );
+
+    let cos = |a: &[f32], b: &[f32]| -> f32 {
+        let d: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+        let na = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let nb = b.iter().map(|x| x * x).sum::<f32>().sqrt();
+        d / (na * nb)
+    };
+    let mut dec_f16 = Vec::new();
+    let mut dec_i8 = Vec::new();
+    assert!(decode_vector_into(&b_f16, dims, &mut dec_f16));
+    assert!(decode_vector_into(&b_i8, dims, &mut dec_i8));
+    assert!(
+        (cos(&unit, &dec_f16) - 1.0).abs() < 0.0005,
+        "f16 cosine drift too high"
+    );
+    assert!(
+        (cos(&unit, &dec_i8) - 1.0).abs() < 0.005,
+        "i8 cosine drift too high"
+    );
+
+    // Fast-path i8 decode directly into SlabVectors::Int8 buffers matches f32->i8 quantization
+    let mut slab_i8_direct = Vec::new();
+    let mut scales_direct = Vec::new();
+    assert!(decode_vector_into_i8(
+        &b_i8,
+        dims,
+        &mut slab_i8_direct,
+        &mut scales_direct
+    ));
+    let mut slab_i8_from_f32 = Vec::new();
+    let mut scales_from_f32 = Vec::new();
+    assert!(decode_vector_into_i8(
+        &b_f32,
+        dims,
+        &mut slab_i8_from_f32,
+        &mut scales_from_f32
+    ));
+    assert_eq!(slab_i8_direct, slab_i8_from_f32);
+    assert!((scales_direct[0] - scales_from_f32[0]).abs() < 1e-6);
+
+    // Toy dims < 8 fall back cleanly to plain f32
+    let tiny = vec![0.5f32, -0.5, 0.25, 0.0];
+    let b_tiny = encode_vector_with_format(&tiny, VectorStorageFormat::Int8);
+    assert_eq!(b_tiny.len(), 16);
+    assert_eq!(
+        detect_vector_format(&b_tiny, 4),
+        Some(VectorStorageFormat::F32)
+    );
+
+    // 2. Default storage_quant="auto": raw_index -> i8, episodes/facts -> f16, mixed legacy f32 + repack
+    let td = tempfile::tempdir().unwrap();
+    let mut cfg = ChronicleConfig::for_test(td.path().to_path_buf());
+    cfg.embedding_backend = "hash".into();
+    cfg.embedding_dims = Some(64);
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+
+    let ep = store
+        .record_episode(
+            "Quantum silicon vector test",
+            "On-disk f16 episode vector precision verification",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let turns_init: Vec<RawTurn> = (0..3)
+        .map(|i| RawTurn {
+            id: format!("q35:c1:{i}"),
+            conversation_id: "q35:c1".into(),
+            step_index: i,
+            role: "user".into(),
+            occurred_at: format!("2026-12-24T10:00:0{i}Z"),
+            local_date: "2026-12-24".into(),
+            thread_title: "Quantization test".into(),
+            workspace: "Kiroku".into(),
+            content: format!(
+                "Raw transcript turn {i} discussing silicon quantization and incremental slabs."
+            ),
+            author_agent: "neon".into(),
+            model_name: "gemini-4-neon".into(),
+            thread_kind: "direct".into(),
+            is_subagent: false,
+            char_count: 80,
+        })
+        .collect();
+    store.index_raw_turns(&turns_init, true).unwrap();
+
+    // Verify on-disk formats under default storage_quant="auto"
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        let ep_blob: Vec<u8> = raw_conn
+            .query_row(
+                "SELECT vector FROM embeddings WHERE item_type='episodes' AND item_id=?1 AND chunk_ix=0",
+                rusqlite::params![ep.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            detect_vector_format(&ep_blob, 64),
+            Some(VectorStorageFormat::F16)
+        );
+        assert_eq!(ep_blob.len(), 64 * 2 + 2);
+
+        let raw_blob: Vec<u8> = raw_conn
+            .query_row(
+                "SELECT vector FROM embeddings WHERE item_type='raw_index' AND item_id='q35:c1:0' AND chunk_ix=0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            detect_vector_format(&raw_blob, 64),
+            Some(VectorStorageFormat::Int8)
+        );
+        assert_eq!(raw_blob.len(), 64 + 6);
+
+        // Overwrite one row with legacy f32 to verify mixed-table read + in-place repack
+        let mut legacy_f32 = Vec::new();
+        assert!(decode_vector_into(&raw_blob, 64, &mut legacy_f32));
+        raw_conn
+            .execute(
+                "UPDATE embeddings SET vector = ?1 WHERE item_type='raw_index' AND item_id='q35:c1:0' AND chunk_ix=0",
+                rusqlite::params![encode_vector(&legacy_f32)],
+            )
+            .unwrap();
+    }
+
+    // Repack converts only the legacy f32 row in place (zero ONNX re-embed) and is idempotent
+    let repack1 = store
+        .repack_embeddings(kiroku::storage::VALID_SCOPES, true)
+        .unwrap();
+    assert_eq!(repack1["repacked"], json!(1));
+    assert_eq!(repack1["vacuumed"], json!(true));
+    assert!(repack1["bytes_saved"].as_u64().unwrap() > 150);
+    let repack2 = store
+        .repack_embeddings(kiroku::storage::VALID_SCOPES, false)
+        .unwrap();
+    assert_eq!(repack2["repacked"], json!(0));
+
+    // 3. Incremental vec_cache slab append (no full reload on additive turns!) + overlap fallback
+    let hits1 = store
+        .search(
+            "silicon quantization incremental slabs",
+            SearchOpts {
+                caller_agent: Some("neon"),
+                mode: "semantic",
+                scopes: Some(vec!["raw_index".into()]),
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(!hits1.is_empty());
+    let stats1 = store.vector_cache_stats();
+    assert_eq!(stats1["scopes"]["raw_index"]["mode"], "int8");
+    assert_eq!(stats1["scopes"]["raw_index"]["rows"], json!(3));
+    assert_eq!(
+        stats1["scopes"]["raw_index"]["incremental_appends"],
+        json!(0)
+    );
+
+    // Backdate existing raw_index embedding updated_at so the newly added turns have strictly greater timestamp
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE embeddings SET updated_at = '2026-12-24T00:00:00Z' WHERE item_type = 'raw_index'",
+                [],
+            )
+            .unwrap();
+    }
+    // Re-warm slab with the backdated max_updated timestamp
+    let _ = store.repack_embeddings(&[], false); // no-op
+    let store2 = ChronicleStore::open(cfg.clone()).unwrap();
+    let _ = store2
+        .search(
+            "silicon quantization",
+            SearchOpts {
+                caller_agent: Some("neon"),
+                mode: "semantic",
+                scopes: Some(vec!["raw_index".into()]),
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store2.vector_cache_stats()["scopes"]["raw_index"]["incremental_appends"],
+        json!(0)
+    );
+
+    // Add 2 brand-new turns -> search MUST hit the O(delta) incremental append path!
+    let new_turns = vec![
+        RawTurn {
+            id: "q35:c1:3".into(),
+            conversation_id: "q35:c1".into(),
+            step_index: 3,
+            role: "assistant".into(),
+            occurred_at: "2026-12-24T11:00:00Z".into(),
+            local_date: "2026-12-24".into(),
+            thread_title: "Quantization test".into(),
+            workspace: "Kiroku".into(),
+            content: "Brand new xylophone telemetry turn appended incrementally to slab.".into(),
+            author_agent: "neon".into(),
+            model_name: "gemini-4-neon".into(),
+            thread_kind: "direct".into(),
+            is_subagent: false,
+            char_count: 66,
+        },
+        RawTurn {
+            id: "q35:c1:4".into(),
+            conversation_id: "q35:c1".into(),
+            step_index: 4,
+            role: "user".into(),
+            occurred_at: "2026-12-24T11:00:05Z".into(),
+            local_date: "2026-12-24".into(),
+            thread_title: "Quantization test".into(),
+            workspace: "Kiroku".into(),
+            content: "Second incrementally appended turn about cobalt resonators.".into(),
+            author_agent: "neon".into(),
+            model_name: "gemini-4-neon".into(),
+            thread_kind: "direct".into(),
+            is_subagent: false,
+            char_count: 58,
+        },
+    ];
+    store2.index_raw_turns(&new_turns, true).unwrap();
+    let hits2 = store2
+        .search(
+            "xylophone telemetry appended incrementally",
+            SearchOpts {
+                caller_agent: Some("neon"),
+                mode: "semantic",
+                scopes: Some(vec!["raw_index".into()]),
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        hits2.iter().any(|h| h.item_id == "q35:c1:3"),
+        "incrementally appended turn must be immediately searchable: {hits2:?}"
+    );
+    let stats2 = store2.vector_cache_stats();
+    assert_eq!(stats2["scopes"]["raw_index"]["rows"], json!(5));
+    assert_eq!(
+        stats2["scopes"]["raw_index"]["incremental_appends"],
+        json!(1)
+    );
+}
+
+#[test]
+fn test_issue_36_contentless_raw_fts_zstd_and_integrity_parity() {
+    let td = tempfile::tempdir().unwrap();
+    let mut cfg = ChronicleConfig::for_test(td.path().to_path_buf());
+    cfg.integrity_key = Some(b"issue-36-hmac-secret-key".to_vec());
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+
+    // 1. Verify raw_index_fts is contentless-delete (no raw_index_fts_content shadow table)
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        let fts_sql: String = raw_conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='raw_index_fts'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(fts_sql.contains("content=''"));
+        assert!(fts_sql.contains("contentless_delete=1"));
+        let has_content_shadow: i64 = raw_conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name='raw_index_fts_content'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            has_content_shadow, 0,
+            "contentless raw_index_fts must not allocate raw_index_fts_content"
+        );
+    }
+
+    // 2. Index compressible (>= 128 B) and short (< 128 B) raw turns + sleep consolidation turn
+    let long_body = "Kiroku Zstd transparent raw_index compression preserves canonical UTF-8 integrity digests byte-for-byte across repeated storage sweeps. ".repeat(6);
+    let turns = vec![
+        RawTurn {
+            id: "z36:c1:0".into(),
+            conversation_id: "z36:c1".into(),
+            step_index: 0,
+            role: "user".into(),
+            occurred_at: "2026-12-24T10:00:00Z".into(),
+            local_date: "2026-12-24".into(),
+            thread_title: "Zstd contentless FTS test".into(),
+            workspace: "Kiroku".into(),
+            content: long_body.clone(),
+            author_agent: "neon".into(),
+            model_name: "gemini-4-neon".into(),
+            thread_kind: "direct".into(),
+            is_subagent: false,
+            char_count: long_body.chars().count(),
+        },
+        RawTurn {
+            id: "z36:c1:1".into(),
+            conversation_id: "z36:c1".into(),
+            step_index: 1,
+            role: "assistant".into(),
+            occurred_at: "2026-12-24T10:00:10Z".into(),
+            local_date: "2026-12-24".into(),
+            thread_title: "Zstd contentless FTS test".into(),
+            workspace: "Kiroku".into(),
+            content: "short ok".into(),
+            author_agent: "neon".into(),
+            model_name: "gemini-4-neon".into(),
+            thread_kind: "direct".into(),
+            is_subagent: false,
+            char_count: 8,
+        },
+        RawTurn {
+            id: "z36:sleep:0".into(),
+            conversation_id: "z36:sleep".into(),
+            step_index: 0,
+            role: "user".into(),
+            occurred_at: "2026-12-24T10:05:00Z".into(),
+            local_date: "2026-12-24".into(),
+            thread_title: "Sleep consolidation run".into(),
+            workspace: "Kiroku".into(),
+            content: format!("# Kiroku First-Person Sleep Consolidation\n\n{long_body}"),
+            author_agent: "neon".into(),
+            model_name: "gemini-4-neon".into(),
+            thread_kind: "direct".into(),
+            is_subagent: false,
+            char_count: long_body.chars().count() + 44,
+        },
+    ];
+    store.index_raw_turns(&turns, false).unwrap();
+
+    // Verify long turn is stored as Zstd BLOB on disk while short turn remains TEXT
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        let long_type: String = raw_conn
+            .query_row(
+                "SELECT typeof(content) FROM raw_index WHERE id='z36:c1:0'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let long_blob: Vec<u8> = raw_conn
+            .query_row(
+                "SELECT content FROM raw_index WHERE id='z36:c1:0'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(long_type, "blob");
+        assert_eq!(&long_blob[0..4], &kiroku::integrity::RAW_CONTENT_ZSTD_MAGIC);
+        assert!(long_blob.len() < long_body.len() / 2);
+
+        let short_type: String = raw_conn
+            .query_row(
+                "SELECT typeof(content) FROM raw_index WHERE id='z36:c1:1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(short_type, "text");
+    }
+
+    // 3. FTS5 search, read_item, pending_consolidation (filtering compressed sleep prompt!), and HMAC verify
+    let fts_hits = store
+        .search(
+            "transparent raw_index compression",
+            SearchOpts {
+                caller_agent: Some("neon"),
+                mode: "fts",
+                scopes: Some(vec!["raw_index".into()]),
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(fts_hits.iter().any(|h| h.item_id == "z36:c1:0"));
+
+    let read_back = store
+        .read_item("raw_index", "z36:c1:0", 1, false, Some("neon"))
+        .unwrap();
+    assert_eq!(read_back["item"]["content"].as_str().unwrap(), long_body);
+
+    let pending = store
+        .pending_consolidation(Some("neon"), 0, 10, true)
+        .unwrap();
+    let pending_cids: Vec<&str> = pending["pending_sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["conversation_id"].as_str())
+        .collect();
+    assert!(pending_cids.contains(&"z36:c1"));
+    assert!(
+        !pending_cids.contains(&"z36:sleep"),
+        "Zstd-compressed sleep prompt conversation must still be filtered from pending_consolidation"
+    );
+
+    let ver = store.verify_integrity(Some("neon"), true).unwrap();
+    assert_eq!(ver["ok"], json!(true));
+    assert_eq!(ver["anomaly_count"], json!(0));
+
+    // 4. Update existing turn (exercises contentless DELETE WHERE rowid + re-INSERT)
+    let mut updated = turns[0].clone();
+    updated.content = "Updated quartz resonator verification payload repeated cleanly. ".repeat(5);
+    updated.char_count = updated.content.chars().count();
+    store.index_raw_turns(&[updated], false).unwrap();
+    let old_hits = store
+        .search(
+            "transparent raw_index compression",
+            SearchOpts {
+                caller_agent: Some("neon"),
+                mode: "fts",
+                scopes: Some(vec!["raw_index".into()]),
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        !old_hits.iter().any(|h| h.item_id == "z36:c1:0"),
+        "stale FTS entry must be deleted on update"
+    );
+    let new_hits = store
+        .search(
+            "quartz resonator verification",
+            SearchOpts {
+                caller_agent: Some("neon"),
+                mode: "fts",
+                scopes: Some(vec!["raw_index".into()]),
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(new_hits.iter().any(|h| h.item_id == "z36:c1:0"));
+
+    // 5. Simulate legacy plaintext row + compact_raw_storage in place -> HMAC integrity remains 100% ok!
+    let legacy_text =
+        "Legacy uncompressed transcript payload that compact_raw_storage should compress cleanly. "
+            .repeat(5);
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        let row_sha = kiroku::integrity::digest_raw_turn(
+            cfg.integrity_key.as_deref(),
+            "z36:c1:0",
+            "z36:c1",
+            0,
+            "user",
+            "2026-12-24T10:00:00Z",
+            "neon",
+            "gemini-4-neon",
+            "Zstd contentless FTS test",
+            "Kiroku",
+            &legacy_text,
+        );
+        // Update via store first so ledger raw_xor stays intact, then overwrite column with plaintext TEXT
+        drop(raw_conn);
+        let mut t_leg = turns[0].clone();
+        t_leg.content = legacy_text.clone();
+        t_leg.char_count = legacy_text.chars().count();
+        store.index_raw_turns(&[t_leg], false).unwrap();
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE raw_index SET content = ?1 WHERE id = 'z36:c1:0'",
+                rusqlite::params![&legacy_text],
+            )
+            .unwrap();
+        let stored_sha: String = raw_conn
+            .query_row(
+                "SELECT content_sha256 FROM raw_index WHERE id='z36:c1:0'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_sha, row_sha);
+    }
+    let comp = store.compact_raw_storage(true, true).unwrap();
+    assert_eq!(comp["compressed_rows"], json!(1));
+    assert!(comp["bytes_saved"].as_u64().unwrap() > 150);
+    let ver_after = store.verify_integrity(Some("neon"), true).unwrap();
+    assert_eq!(ver_after["ok"], json!(true));
+    assert_eq!(ver_after["anomaly_count"], json!(0));
+
+    // 6. rebuild_fts + backup/restore slim DB compatibility with contentless raw_index_fts
+    let rb = store.rebuild_fts(&["raw_index"]).unwrap();
+    assert_eq!(rb["raw_index"], json!(3));
+    let bk_dir = td.path().join("bk");
+    let bk = kiroku::backup::backup_chronicle(&cfg, &[bk_dir], 2, 1, true).unwrap();
+    assert_eq!(
+        bk["destinations"][0]["status"],
+        json!("ok"),
+        "backup must succeed cleanly with contentless raw_index_fts: {bk}"
+    );
+}
+
+#[test]
+fn test_issue_34_embedder_drift_fingerprint_daemon_sig_and_cli_models() {
+    use kiroku::config::{embedder_runtime_config_hash, embedder_vector_fingerprint};
+    use kiroku::setup::{
+        InitOptions, list_embedder_models, run_doctor, run_init_full, uninstall_embedder_model,
+    };
+
+    let td = tempfile::tempdir().unwrap();
+    let mut cfg = ChronicleConfig::for_test(td.path().to_path_buf());
+    cfg.embedding_backend = "hash".into();
+    cfg.embedding_dims = Some(64);
+    cfg.embedding_chunk_chars = Some(800);
+
+    // 1. Seed initial store with 1 episode + verify fingerprint stamped with zero drift
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+    store
+        .record_episode(
+            "Initial vector fingerprint",
+            "Testing 8-field embedder drift detection and rechunk recovery.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store
+        .embed_missing(kiroku::storage::VALID_SCOPES, 32)
+        .unwrap();
+    drop(store);
+
+    // Reopen with identical config -> zero drift
+    let store_same = ChronicleStore::open(cfg.clone()).unwrap();
+    let doc_clean = run_doctor(&cfg).unwrap();
+    assert_eq!(
+        doc_clean["embedder"]["vector_drift"]["rechunk_required"],
+        json!(false)
+    );
+    drop(store_same);
+
+    // 2. Query-time / accelerator-only edits (min_similarity, execution_provider, device_id)
+    //    MUST change runtime hash (daemon rotation) WITHOUT tripping stored-vector rechunk drift!
+    let mut cfg_ep = cfg.clone();
+    cfg_ep.embedding_execution_provider = "coreml".into();
+    cfg_ep.embedding_device_id = 1;
+    cfg_ep.embedding_min_similarity = Some(0.55);
+    assert_eq!(
+        embedder_vector_fingerprint(&cfg),
+        embedder_vector_fingerprint(&cfg_ep),
+        "query-time/EP knobs must NOT change 8-field stored vector fingerprint"
+    );
+    assert_ne!(
+        embedder_runtime_config_hash(&cfg),
+        embedder_runtime_config_hash(&cfg_ep),
+        "runtime config hash MUST change on EP/device_id edit so daemon rotates"
+    );
+    let doc_ep = run_doctor(&cfg_ep).unwrap();
+    assert_eq!(
+        doc_ep["embedder"]["vector_drift"]["rechunk_required"],
+        json!(false)
+    );
+
+    // 3. Stored-vector-affecting edit (chunk_chars + doc_prefix) MUST trigger doctor warning,
+    //    boot advisory footer, and full rebuild on `embed_missing(..., rechunk=true)`!
+    let mut cfg_drifted = cfg.clone();
+    cfg_drifted.embedding_chunk_chars = Some(400);
+    cfg_drifted.embedding_doc_prefix = Some("passage: ".into());
+    let doc_drifted = run_doctor(&cfg_drifted).unwrap();
+    assert_eq!(
+        doc_drifted["embedder"]["vector_drift"]["rechunk_required"],
+        json!(true)
+    );
+    let changed: Vec<&str> = doc_drifted["embedder"]["vector_drift"]["changed_fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(changed.contains(&"chunk_chars"));
+    assert!(changed.contains(&"doc_prefix"));
+
+    let store_drifted = ChronicleStore::open(cfg_drifted.clone()).unwrap();
+    let boot_payload = store_drifted.boot(Some("neon"), 5, 5, 3, 10).unwrap();
+    let nudges = boot_payload["maintenance_nudges"].as_array().unwrap();
+    assert!(
+        nudges.iter().any(|n| n["kind"] == "embedder_vector_drift"),
+        "kiroku_boot must emit cached EMBEDDER DRIFT nudge: {nudges:?}"
+    );
+    // Bounded watcher catch-up (rechunk=false, cap=Some(16)) must NOT silently mix vectors while drifted
+    let bounded = store_drifted
+        .embed_missing_report_bounded(
+            kiroku::storage::VALID_SCOPES,
+            16,
+            false,
+            Some(16),
+            std::time::Duration::ZERO,
+        )
+        .unwrap();
+    assert_eq!(bounded.embedded, 0);
+
+    // Explicit `--rechunk` rebuilds vectors and clears drift cleanly!
+    let rebuilt = store_drifted
+        .embed_missing_report_with_options(kiroku::storage::VALID_SCOPES, 32, true)
+        .unwrap();
+    assert!(rebuilt.embedded >= 1);
+    let doc_fixed = run_doctor(&cfg_drifted).unwrap();
+    assert_eq!(
+        doc_fixed["embedder"]["vector_drift"]["rechunk_required"],
+        json!(false)
+    );
+
+    // 4. Custom <data_dir>/models/<custom>/ discovery + CLI list/uninstall + --download-only
+    let custom_dir = td.path().join("models").join("my-custom-bge");
+    fs::create_dir_all(&custom_dir).unwrap();
+    fs::write(custom_dir.join("tokenizer.json"), b"{}").unwrap();
+    fs::write(custom_dir.join("custom_quant.onnx"), b"fake-onnx").unwrap();
+
+    let mut cfg_custom = ChronicleConfig::for_test(td.path().to_path_buf());
+    cfg_custom.embedding_backend = "onnx".into();
+    cfg_custom.embedding_model = "my-custom-bge".into();
+    assert_eq!(cfg_custom.models_dir(), custom_dir);
+    assert_eq!(
+        kiroku::embedder::resolve_onnx_model_path(&custom_dir, None),
+        custom_dir.join("custom_quant.onnx")
+    );
+
+    let listed = list_embedder_models(&cfg_custom);
+    let custom_arr = listed["custom"].as_array().unwrap();
+    assert_eq!(custom_arr.len(), 1);
+    assert_eq!(custom_arr[0]["slug"], "my-custom-bge");
+    assert_eq!(custom_arr[0]["active"], json!(true));
+    // Refuses to uninstall active model!
+    assert!(uninstall_embedder_model(&cfg_custom, "my-custom-bge").is_err());
+    // Refuses path traversal!
+    assert!(uninstall_embedder_model(&cfg_custom, "../models").is_err());
+
+    // Switching active model allows clean uninstall of the non-active custom model
+    let mut cfg_other = cfg_custom.clone();
+    cfg_other.embedding_model = "BAAI/bge-base-en-v1.5".into();
+    let rm = uninstall_embedder_model(&cfg_other, "my-custom-bge").unwrap();
+    assert_eq!(rm["uninstalled"], json!(true));
+    assert!(!custom_dir.exists());
+
+    // `--download-only` with `--skip-model` must NOT create or overwrite config.toml
+    let dl_dir = tempfile::tempdir().unwrap();
+    let dl_cfg = ChronicleConfig::for_test(dl_dir.path().to_path_buf());
+    let dl_res = run_init_full(
+        &dl_cfg,
+        InitOptions {
+            skip_model: true,
+            download_only: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(dl_res["download_only"], json!(true));
+    assert!(!dl_cfg.config_toml_path().exists());
+}
+
+#[test]
+fn test_issue_37_tiered_full_vs_slim_zstd_backups_and_restore() {
+    let td = tempfile::tempdir().unwrap();
+    let mut cfg = ChronicleConfig::for_test(td.path().join("data"));
+    cfg.embedding_backend = "hash".into();
+    cfg.embedding_dims = Some(64);
+    cfg.backup.compression = "zstd".into();
+    cfg.backup.keep_full_snapshots = 1;
+
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+    store
+        .record_episode(
+            "Tiered Zstd Backup Episode",
+            "Verify full vs slim snapshot demotion and lossless Zstd restore.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    drop(store);
+
+    let dest = td.path().join("bk");
+    let chron = dest.join("chronicle");
+    // Seed an older synthetic snapshot with BOTH full + slim archives so demotion runs deterministically
+    let old_snap = chron.join("20261220T010000Z");
+    fs::create_dir_all(&old_snap).unwrap();
+    let res1 = kiroku::backup::backup_chronicle(&cfg, &[dest.clone()], 7, 2, true).unwrap();
+    let newest_dir = PathBuf::from(res1["destinations"][0]["destination"].as_str().unwrap());
+    assert!(newest_dir.join("chronicle.db.zst").is_file());
+    assert!(newest_dir.join("chronicle-slim.db.zst").is_file());
+
+    // Copy newest artifacts into old_snap so we have 2 snapshots with keep_full_snapshots=1
+    for f in [
+        "chronicle.db.zst",
+        "chronicle-slim.db.zst",
+        "manifest.json",
+        "markdown.tar.gz",
+    ] {
+        fs::copy(newest_dir.join(f), old_snap.join(f)).unwrap();
+    }
+    // Wait 1s so the next backup stamp is strictly newer, OR run backup_chronicle into dest:
+    // keep_full_snapshots=1 must demote old_snap to slim-only while keeping newest full!
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let res2 = kiroku::backup::backup_chronicle(&cfg, &[dest.clone()], 7, 2, true).unwrap();
+    let newest2 = PathBuf::from(res2["destinations"][0]["destination"].as_str().unwrap());
+    assert!(newest2.join("chronicle.db.zst").is_file());
+    assert!(
+        !old_snap.join("chronicle.db.zst").exists(),
+        "older snapshot must have full chronicle.db.zst pruned when slim exists"
+    );
+    assert!(
+        old_snap.join("chronicle-slim.db.zst").is_file(),
+        "older snapshot must retain lossless chronicle-slim.db.zst"
+    );
+
+    // Restore directly from the demoted slim Zstd snapshot -> 100% lossless episodes + clean verify!
+    let restore_cfg = ChronicleConfig::for_test(td.path().join("restored"));
+    let restored = kiroku::backup::restore_chronicle(&restore_cfg, &old_snap, true, false).unwrap();
+    assert_eq!(restored["episodes"], json!(1));
+    assert_eq!(restored["was_slim"], json!(true));
+    assert_eq!(restored["reembed_hint"], json!("kiroku embed-missing"));
+    assert_eq!(restored["epistemic_integrity"]["ok"], json!(true));
+
+    // Also test keep_full_snapshots = 0 (slim-only mode everywhere)
+    let mut slim_cfg = cfg.clone();
+    slim_cfg.backup.keep_full_snapshots = 0;
+    let slim_dest = td.path().join("bk-slim-only");
+    let res_slim = kiroku::backup::backup_chronicle(&slim_cfg, &[slim_dest], 7, 2, false).unwrap();
+    let slim_snap = PathBuf::from(res_slim["destinations"][0]["destination"].as_str().unwrap());
+    assert!(!slim_snap.join("chronicle.db.zst").exists());
+    assert!(slim_snap.join("chronicle-slim.db.zst").is_file());
+}
+
+#[test]
+fn test_issue_38_delayed_post_migration_cleanup_and_gc_safety_gates() {
+    let td = tempfile::tempdir().unwrap();
+    let cfg = ChronicleConfig::for_test(td.path().join("data"));
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+    let ep = store
+        .record_episode(
+            "Migration GC Safety Test",
+            "Verify 3-day grace window, clean verify gate, and post-migration regular backup gate.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    drop(store);
+
+    // Create a fresh pre-migration backup (< 3 days) AND an aged one (5 days old)
+    let pre_root = cfg.data_dir.join("backups").join("pre-migration");
+    fs::create_dir_all(&pre_root).unwrap();
+    let fresh_snap = pre_root.join("v2-to-v3-fresh");
+    fs::create_dir_all(&fresh_snap).unwrap();
+    fs::write(
+        fresh_snap.join("manifest.json"),
+        json!({ "created_at": chrono::Utc::now().to_rfc3339() }).to_string(),
+    )
+    .unwrap();
+    fs::write(fresh_snap.join("chronicle.db.gz"), b"fresh-bytes").unwrap();
+
+    let aged_snap = pre_root.join("v2-to-v3-aged");
+    fs::create_dir_all(&aged_snap).unwrap();
+    let five_days_ago = (chrono::Utc::now() - chrono::Duration::days(5)).to_rfc3339();
+    fs::write(
+        aged_snap.join("manifest.json"),
+        json!({ "created_at": five_days_ago }).to_string(),
+    )
+    .unwrap();
+    fs::write(aged_snap.join("chronicle.db.gz"), b"aged-bytes-12345").unwrap();
+
+    // Seed scratch extracted/ and models/ to verify neither is touched by default GC
+    let ext_dir = cfg.extracted_dir();
+    fs::create_dir_all(&ext_dir).unwrap();
+    fs::write(ext_dir.join("stats.json"), b"{}").unwrap();
+    let model_dir = cfg.data_dir.join("models").join("user-chosen-model");
+    fs::create_dir_all(&model_dir).unwrap();
+    fs::write(model_dir.join("model.onnx"), b"keep-me").unwrap();
+
+    // Gate 3 check: NO newer regular backup yet -> aged_snap MUST be preserved!
+    // Also verifies lazy integrity check: skips expensive O(raw_index) HMAC scan when Gate 3 already blocks.
+    let gc_no_bk = kiroku::backup::run_stale_artifact_gc(&cfg, true, false).unwrap();
+    assert!(
+        gc_no_bk["db_verified_clean"].is_null(),
+        "lazy integrity check must skip O(raw_index) verify when no candidate passes age+backup gates"
+    );
+    assert_eq!(
+        gc_no_bk["pre_migration"]["pruned"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert!(
+        aged_snap.exists(),
+        "must not prune without a newer regular backup"
+    );
+    assert!(fresh_snap.exists());
+
+    // Now take a real regular backup (strictly newer than aged_snap)
+    let bk_dest = cfg.data_dir.join("backups");
+    let _ = kiroku::backup::backup_chronicle(&cfg, &[bk_dest], 7, 2, true).unwrap();
+
+    // Gate 2 check: tamper DB out-of-band -> aged_snap MUST still be preserved!
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE episodes SET narrative = 'tampered out of band' WHERE id = ?1",
+                rusqlite::params![ep.id],
+            )
+            .unwrap();
+    }
+    let gc_tampered = kiroku::backup::run_stale_artifact_gc(&cfg, true, false).unwrap();
+    assert_eq!(gc_tampered["db_verified_clean"], json!(false));
+    assert_eq!(
+        gc_tampered["pre_migration"]["pruned"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert!(
+        aged_snap.exists(),
+        "must NEVER prune pre-migration backup when verify fails"
+    );
+
+    // Restore original narrative so verify passes cleanly again
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE episodes SET narrative = 'Verify 3-day grace window, clean verify gate, and post-migration regular backup gate.' WHERE id = ?1",
+                rusqlite::params![ep.id],
+            )
+            .unwrap();
+    }
+
+    // Dry-run check: reports aged_snap eligible without deleting it
+    let gc_dry = kiroku::backup::run_stale_artifact_gc(&cfg, false, false).unwrap();
+    assert_eq!(gc_dry["applied"], json!(false));
+    assert_eq!(
+        gc_dry["pre_migration"]["eligible"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(aged_snap.exists());
+
+    // Apply check: ALL 3 gates pass -> prunes aged_snap, keeps fresh_snap, keeps extracted/ & models/
+    let gc_apply = kiroku::backup::run_stale_artifact_gc(&cfg, true, false).unwrap();
+    assert_eq!(gc_apply["applied"], json!(true));
+    assert_eq!(
+        gc_apply["pre_migration"]["pruned"],
+        json!(["v2-to-v3-aged"])
+    );
+    assert!(!aged_snap.exists());
+    assert!(
+        fresh_snap.exists(),
+        "fresh pre-migration backup within 3-day grace window must stay"
+    );
+    assert!(
+        ext_dir.exists(),
+        "extracted/ must stay unless --include-extracted is passed"
+    );
+    assert!(model_dir.exists(), "models/ must NEVER be touched by GC");
+
+    // Explicit --include-extracted cleans scratch extracted/ while still leaving models/ untouched
+    let gc_ext = kiroku::backup::run_stale_artifact_gc(&cfg, true, true).unwrap();
+    assert_eq!(gc_ext["extracted_scratch"]["pruned"], json!(true));
+    assert!(!ext_dir.exists());
+    assert!(model_dir.exists());
+}
+
+#[test]
+fn test_storage_pass_legacy_v1410_upgrade_migration_end_to_end() {
+    use kiroku::embedder::{VectorStorageFormat, detect_vector_format, encode_vector};
+
+    let td = tempfile::tempdir().unwrap();
+    let mut cfg = ChronicleConfig::for_test(td.path().join("legacy_data"));
+    cfg.embedding_backend = "hash".into();
+    cfg.embedding_dims = Some(64);
+    cfg.integrity_key = Some(b"legacy-v1410-upgrade-hmac-key".to_vec());
+
+    // 1. Seed a genuine store, then regress its physical layout to exact v1.4.10 on-disk format:
+    //    - content-storing raw_index_fts (with raw_index_fts_content shadow table)
+    //    - plaintext TEXT raw_index.content
+    //    - raw legacy f32 embeddings.vector blobs
+    //    - NO kv_meta table, NO idx_embeddings_type_model_updated index
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+    let ep = store
+        .record_episode(
+            "Pre-upgrade v1.4.10 episode",
+            "Important historical memory from before the v1.4.11 storage pass.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let legacy_raw_body = "Historical transcript turn from v1.4.10 discussing silicon memory pipelines and FTS5 migration safety. ".repeat(5);
+    let raw_turn = RawTurn {
+        id: "leg:c1:0".into(),
+        conversation_id: "leg:c1".into(),
+        step_index: 0,
+        role: "user".into(),
+        occurred_at: "2026-12-20T09:00:00Z".into(),
+        local_date: "2026-12-20".into(),
+        thread_title: "Legacy v1.4.10 Session".into(),
+        workspace: "Kiroku".into(),
+        content: legacy_raw_body.clone(),
+        author_agent: "neon".into(),
+        model_name: "gemini-4-neon".into(),
+        thread_kind: "direct".into(),
+        is_subagent: false,
+        char_count: legacy_raw_body.chars().count(),
+    };
+    store.index_raw_turns(&[raw_turn], true).unwrap();
+    drop(store);
+
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        // Rewrite embeddings to raw legacy f32 blobs
+        let mut stmt = raw_conn
+            .prepare("SELECT item_type, item_id, chunk_ix, dims, vector FROM embeddings")
+            .unwrap();
+        let rows: Vec<(String, String, i64, i64, Vec<u8>)> = stmt
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        drop(stmt);
+        for (it, id, ix, d, blob) in rows {
+            let mut f32_v = Vec::new();
+            assert!(kiroku::embedder::decode_vector_into(
+                &blob, d as usize, &mut f32_v
+            ));
+            raw_conn
+                .execute(
+                    "UPDATE embeddings SET vector = ?1 WHERE item_type=?2 AND item_id=?3 AND chunk_ix=?4",
+                    rusqlite::params![encode_vector(&f32_v), it, id, ix],
+                )
+                .unwrap();
+        }
+        // Rewrite raw_index.content to legacy plaintext TEXT
+        raw_conn
+            .execute(
+                "UPDATE raw_index SET content = ?1 WHERE id = 'leg:c1:0'",
+                rusqlite::params![&legacy_raw_body],
+            )
+            .unwrap();
+        // Recreate legacy v1.4.10 schema v3 state: content-storing raw_index_fts, no kv_meta, no v4 migration
+        raw_conn
+            .execute_batch(
+                r#"
+                DROP TABLE IF EXISTS kv_meta;
+                DROP INDEX IF EXISTS idx_embeddings_type_model_updated;
+                DROP TABLE IF EXISTS raw_index_fts;
+                CREATE VIRTUAL TABLE raw_index_fts USING fts5(
+                    id UNINDEXED, thread_title, content, local_date, role,
+                    tokenize='porter unicode61'
+                );
+                INSERT INTO raw_index_fts(id, thread_title, content, local_date, role)
+                    SELECT id, thread_title, content, local_date, role FROM raw_index;
+                DELETE FROM schema_migrations WHERE version >= 4;
+                PRAGMA user_version = 3;
+                "#,
+            )
+            .unwrap();
+        let legacy_shadow: i64 = raw_conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name='raw_index_fts_content'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            legacy_shadow, 1,
+            "simulated v1.4.10 DB must start with raw_index_fts_content"
+        );
+    }
+
+    // 2. Open with upgraded binary -> seamless v3->v4 migration with pre-migration backup, ZERO anomalies, ZERO false drift!
+    let upgraded = ChronicleStore::open(cfg.clone()).unwrap();
+    let st_v4 = upgraded.schema_status().unwrap();
+    assert_eq!(st_v4["schema_version"], json!(CURRENT_SCHEMA_VERSION));
+    assert_eq!(
+        st_v4["pre_migration_backups"].as_array().unwrap().len(),
+        1,
+        "v3 -> v4 upgrade MUST create a verified pre-migration rollback snapshot"
+    );
+    let ver1 = upgraded.verify_integrity(Some("neon"), true).unwrap();
+    assert_eq!(ver1["ok"], json!(true));
+    assert_eq!(ver1["anomaly_count"], json!(0));
+
+    let doc1 = kiroku::setup::run_doctor(&cfg).unwrap();
+    assert_eq!(
+        doc1["embedder"]["vector_drift"]["rechunk_required"],
+        json!(false),
+        "upgrading from v1.4.10 must seed kv_meta fingerprint with zero false-positive drift alarm"
+    );
+
+    // Verify FTS upgraded cleanly to contentless_delete=1 (raw_index_fts_content gone) & FTS search still works!
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        let shadow_after: i64 = raw_conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name='raw_index_fts_content'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(shadow_after, 0);
+    }
+    let fts_hits = upgraded
+        .search(
+            "silicon memory pipelines FTS5 migration",
+            SearchOpts {
+                caller_agent: Some("neon"),
+                mode: "fts",
+                scopes: Some(vec!["raw_index".into()]),
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(fts_hits.iter().any(|h| h.item_id == "leg:c1:0"));
+
+    // 3. Compact in place (#35 vector repack + #36 zstd raw_index + FTS5 optimize + VACUUM)
+    let rep = upgraded
+        .repack_embeddings(kiroku::storage::VALID_SCOPES, false)
+        .unwrap();
+    assert_eq!(rep["repacked"], json!(2));
+    let comp = upgraded.compact_raw_storage(true, true).unwrap();
+    assert_eq!(comp["compressed_rows"], json!(1));
+
+    // Verify HMAC integrity STILL 100% ok, on-disk formats upgraded, and hybrid search finds BOTH items!
+    let ver2 = upgraded.verify_integrity(Some("neon"), true).unwrap();
+    assert_eq!(ver2["ok"], json!(true));
+    assert_eq!(ver2["anomaly_count"], json!(0));
+    let sem_ep = upgraded
+        .search(
+            "historical memory storage pass",
+            SearchOpts {
+                caller_agent: Some("neon"),
+                mode: "hybrid",
+                scopes: Some(vec!["episodes".into()]),
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(sem_ep.iter().any(|h| h.item_id == ep.id));
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        let rb: Vec<u8> = raw_conn
+            .query_row(
+                "SELECT vector FROM embeddings WHERE item_type='raw_index' AND item_id='leg:c1:0'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            detect_vector_format(&rb, 64),
+            Some(VectorStorageFormat::Int8)
+        );
+    }
+
+    // 4. Tiered Zstd backup + slim restore round-trip on upgraded keyed HMAC DB!
+    drop(upgraded);
+    let mut bk_cfg = cfg.clone();
+    bk_cfg.backup.compression = "zstd".into();
+    bk_cfg.backup.keep_full_snapshots = 0; // slim-only restore stress test
+    let bk_dest = td.path().join("bk");
+    let bk = kiroku::backup::backup_chronicle(&bk_cfg, &[bk_dest], 7, 2, true).unwrap();
+    let snap = PathBuf::from(bk["destinations"][0]["destination"].as_str().unwrap());
+
+    let mut rest_cfg = ChronicleConfig::for_test(td.path().join("restored_data"));
+    rest_cfg.integrity_key = cfg.integrity_key.clone();
+    let rest = kiroku::backup::restore_chronicle(&rest_cfg, &snap, true, false).unwrap();
+    assert_eq!(rest["episodes"], json!(1));
+    assert_eq!(rest["epistemic_integrity"]["ok"], json!(true));
+}
+
+#[test]
+fn test_audit_p0_p1_vacuum_fts_resync_zstd_corrupt_verify_vec_cache_and_gc_gates() {
+    use kiroku::embedder::{
+        VectorStorageFormat, decode_vector_into, detect_vector_format, encode_vector_with_format,
+    };
+
+    let td = tempfile::tempdir().unwrap();
+    let mut cfg = ChronicleConfig::for_test(td.path().join("audit_data"));
+    cfg.embedding_backend = "hash".into();
+    cfg.embedding_dims = Some(64);
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+
+    // 1. P0-1: DELETE creating a rowid gap + VACUUM MUST NOT desync contentless `raw_index_fts`!
+    let mk_turn = |id: &str, step: i64, author: &str, keyword: &str| {
+        let body = format!(
+            "Verbose engineering log for turn {id} discussing unique token {keyword} across storage layers. "
+        )
+        .repeat(4);
+        RawTurn {
+            id: id.into(),
+            conversation_id: "vac:c1".into(),
+            step_index: step,
+            role: "assistant".into(),
+            occurred_at: format!("2026-12-24T10:00:0{step}Z"),
+            local_date: "2026-12-24".into(),
+            thread_title: format!("Turn {id}"),
+            workspace: "Kiroku".into(),
+            char_count: body.chars().count(),
+            content: body,
+            author_agent: author.into(),
+            model_name: "gemini-4-neon".into(),
+            thread_kind: "direct".into(),
+            is_subagent: false,
+        }
+    };
+    store
+        .index_raw_turns(
+            &[
+                mk_turn("vac:c1:1", 1, "neon", "zephyr_alpha_one"),
+                mk_turn("vac:c1:2", 2, "neon", "obsolete_middle_two"),
+                mk_turn("vac:c1:3", 3, "neon", "quasar_third_three"),
+                mk_turn("vac:c1:4", 4, "opus", "nebula_fourth_four"),
+            ],
+            true,
+        )
+        .unwrap();
+
+    // Delete middle row (rowid gap) & delete its FTS docid, then compact + VACUUM!
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        let mid_rowid: i64 = raw_conn
+            .query_row(
+                "SELECT rowid FROM raw_index WHERE id = 'vac:c1:2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        raw_conn
+            .execute("DELETE FROM raw_index WHERE id = 'vac:c1:2'", [])
+            .unwrap();
+        raw_conn
+            .execute(
+                "DELETE FROM raw_index_fts WHERE rowid = ?1",
+                rusqlite::params![mid_rowid],
+            )
+            .unwrap();
+    }
+    let comp = store.compact_raw_storage(true, true).unwrap();
+    assert_eq!(comp["vacuumed"], json!(true));
+    assert_eq!(comp["fts_resynced_after_vacuum"], json!(true));
+
+    // Exact FTS hits on r1, r3, r4; zero hits on deleted r2!
+    for (kw, expected_id) in [
+        ("zephyr_alpha_one", "vac:c1:1"),
+        ("quasar_third_three", "vac:c1:3"),
+        ("nebula_fourth_four", "vac:c1:4"),
+    ] {
+        let hits = store
+            .search(
+                kw,
+                SearchOpts {
+                    caller_agent: Some("neon"),
+                    mode: "fts",
+                    scopes: Some(vec!["raw_index".into()]),
+                    limit: 5,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            hits.iter().map(|h| h.item_id.as_str()).collect::<Vec<_>>(),
+            vec![expected_id],
+            "FTS join must stay exact after DELETE + VACUUM for {kw}"
+        );
+    }
+    let deleted_hits = store
+        .search(
+            "obsolete_middle_two",
+            SearchOpts {
+                caller_agent: Some("neon"),
+                mode: "fts",
+                scopes: Some(vec!["raw_index".into()]),
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(deleted_hits.is_empty());
+
+    // 2. P1-1 & P3: Non-finite K8 scale rejected; non-finite f16/i8 input never laundered to 0;
+    //    subnormal f16 boundary (2^-25, 2^-24) preserved!
+    let mut bad_k8 = Vec::with_capacity(6 + 16);
+    bad_k8.extend_from_slice(b"K8");
+    bad_k8.extend_from_slice(&f32::NAN.to_le_bytes());
+    bad_k8.resize(6 + 16, 0u8);
+    assert_eq!(detect_vector_format(&bad_k8, 16), None);
+
+    let mut non_finite = vec![0.25f32; 16];
+    non_finite[3] = f32::NAN;
+    let enc_nf = encode_vector_with_format(&non_finite, VectorStorageFormat::F16);
+    assert_eq!(
+        detect_vector_format(&enc_nf, 16),
+        Some(VectorStorageFormat::F32),
+        "non-finite vector must not silently launder NaN into 0 inside compact f16"
+    );
+
+    let subnormal_val = 2.0f32.powi(-25) * 1.5; // strictly in (2^-25, 2^-24)
+    let mut sub_vec = vec![0.0f32; 16];
+    sub_vec[0] = subnormal_val;
+    let enc_sub = encode_vector_with_format(&sub_vec, VectorStorageFormat::F16);
+    let mut dec_sub = Vec::new();
+    assert!(decode_vector_into(&enc_sub, 16, &mut dec_sub));
+    assert!(
+        dec_sub[0] > 0.0,
+        "f16 subnormal in (2^-25, 2^-24) must round to smallest subnormal, not 0"
+    );
+
+    // 3. P1-2: Chapter metadata amend (start_date/end_date with embed=false) invalidates vec_cache!
+    let ep = store
+        .record_episode(
+            "Chapter Source Episode",
+            "Detailed silicon design notes for cache metadata invalidation verification.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let ch = store
+        .consolidate_chapter(
+            "week",
+            "2026-12-01",
+            "2026-12-05",
+            "Early December Silicon Chapter",
+            "Summary of silicon design notes for date-filtered semantic search.",
+            &[ep.id.clone()],
+            Some("neon"),
+            Some("neon"),
+            &[],
+            &[],
+            &[],
+            true,
+        )
+        .unwrap();
+    // Warm the chapters vec_cache slab
+    let warm_hits = store
+        .search(
+            "silicon design notes date-filtered",
+            SearchOpts {
+                caller_agent: Some("neon"),
+                mode: "semantic",
+                scopes: Some(vec!["chapters".into()]),
+                date_from: Some("2026-12-01"),
+                date_to: Some("2026-12-05"),
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(warm_hits.iter().any(|h| h.item_id == ch.id));
+    // Amend chapter with embed = false -> MUST evict chapters vec_cache slab (not leave stale slab!)
+    store
+        .amend_item(
+            "chapter",
+            &ch.id,
+            AmendOpts {
+                caller_agent: Some("neon"),
+                title: Some("Amended Silicon Chapter"),
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let stats_after_amend = store.vector_cache_stats();
+    assert!(
+        stats_after_amend["scopes"].get("chapters").is_none(),
+        "chapter amend must evict chapters vec_cache slab cleanly"
+    );
+    // Same-second raw turn content update + re-embed MUST invalidate stale cached vector
+    let warm_raw = store
+        .search(
+            "quasar_third_three",
+            SearchOpts {
+                caller_agent: Some("neon"),
+                mode: "semantic",
+                scopes: Some(vec!["raw_index".into()]),
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(warm_raw.iter().any(|h| h.item_id == "vac:c1:3"));
+    store
+        .index_raw_turns(
+            &[mk_turn("vac:c1:3", 3, "neon", "hypernova_replaced_three")],
+            true,
+        )
+        .unwrap();
+    let post_replace = store
+        .search(
+            "hypernova_replaced_three",
+            SearchOpts {
+                caller_agent: Some("neon"),
+                mode: "semantic",
+                scopes: Some(vec!["raw_index".into()]),
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        post_replace.iter().any(|h| h.item_id == "vac:c1:3"),
+        "same-second raw_index turn replacement must reflect new vector immediately"
+    );
+
+    // 4. P1-3: Corrupted Zstd BLOB in lineage `neon` MUST emit raw_index_tampered (not Err) AND
+    //    MUST NOT brick `verify_integrity` scoped to lineage `opus`!
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        let mut blob: Vec<u8> = raw_conn
+            .query_row(
+                "SELECT content FROM raw_index WHERE id = 'vac:c1:1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(&blob[0..4], &kiroku::integrity::RAW_CONTENT_ZSTD_MAGIC);
+        let last = blob.len() - 1;
+        blob[last] ^= 0xFF;
+        raw_conn
+            .execute(
+                "UPDATE raw_index SET content = ?1 WHERE id = 'vac:c1:1'",
+                rusqlite::params![blob],
+            )
+            .unwrap();
+    }
+    let opus_only_ver = store
+        .verify_integrity(Some("opus"), true)
+        .expect("corrupted neon zstd blob must not abort opus-scoped verify");
+    assert_eq!(
+        opus_only_ver["anomalies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["item_id"] == "vac:c1:1")
+            .count(),
+        0
+    );
+    let all_ver = store
+        .verify_integrity(None, true)
+        .expect("corrupted zstd blob must emit tamper anomaly, not Err");
+    assert_eq!(all_ver["ok"], json!(false));
+    assert!(
+        all_ver["anomalies"].as_array().unwrap().iter().any(|a| {
+            a["kind"] == "raw_index_tampered"
+                && a["item_id"] == "vac:c1:1"
+                && a["detail"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("corrupt_zstd_or_utf8")
+        }),
+        "corrupted zstd blob must report raw_index_tampered with corrupt_zstd_or_utf8"
+    );
+
+    drop(store);
+
+    // 5. P1-5: Unseeded legacy DB with mismatched model/dims MUST NOT launder drift on open!
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        raw_conn
+            .execute(
+                "DELETE FROM kv_meta WHERE key = 'embedder_vector_fingerprint'",
+                [],
+            )
+            .unwrap();
+    }
+    let mut drifted_cfg = cfg.clone();
+    drifted_cfg.embedding_dims = Some(128); // DB has hash-64 vectors!
+    let drifted_store = ChronicleStore::open(drifted_cfg.clone()).unwrap();
+    let doc_drift = kiroku::setup::run_doctor(&drifted_cfg).unwrap();
+    assert_eq!(
+        doc_drift["embedder"]["vector_drift"]["rechunk_required"],
+        json!(true),
+        "reopening an unseeded DB with different dims must report drift, never launder it"
+    );
+    drop(drifted_store);
+
+    // 6. P1-4: Default `keep_full_snapshots = 2` + `include_slim = false` MUST lazily demote older
+    //    full snapshots to verified slim archives & restore a 0-episode facts-only slim DB cleanly!
+    let td2 = tempfile::tempdir().unwrap();
+    let mut bk_cfg = ChronicleConfig::for_test(td2.path().join("bk_data"));
+    bk_cfg.embedding_backend = "hash".into();
+    bk_cfg.embedding_dims = Some(64);
+    bk_cfg.backup.keep_full_snapshots = 1;
+    bk_cfg.backup.include_slim = false;
+    bk_cfg.backup.compression = "zstd".into();
+    let s2 = ChronicleStore::open(bk_cfg.clone()).unwrap();
+    // 0 episodes, only a fact (tests P2-2: 0-episode slim restore!)
+    s2.fact_set(
+        "Kiroku",
+        "slim_restore_scope",
+        "works_with_zero_episodes",
+        "group",
+        Some("neon"),
+        None,
+        None,
+        None,
+        1.0,
+        "",
+        true,
+        true,
+    )
+    .unwrap();
+    drop(s2);
+
+    let bk_dest = td2.path().join("backups");
+    let b1 = kiroku::backup::backup_chronicle(&bk_cfg, &[bk_dest.clone()], 7, 2, false).unwrap();
+    let snap1 = PathBuf::from(b1["destinations"][0]["destination"].as_str().unwrap());
+    assert!(snap1.join("chronicle.db.zst").is_file());
+    assert!(
+        !snap1.join("chronicle-slim.db.zst").is_file(),
+        "newest full snapshot should not double-store slim when include_slim=false"
+    );
+    // Sleep >1s so next stamp is strictly newer and triggers demotion of snap1!
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let b2 = kiroku::backup::backup_chronicle(&bk_cfg, &[bk_dest.clone()], 7, 2, false).unwrap();
+    let demoted = b2["destinations"][0]["demoted_to_slim"].as_array().unwrap();
+    assert_eq!(
+        demoted.len(),
+        1,
+        "older full snapshot must lazily demote to slim"
+    );
+    assert!(!snap1.join("chronicle.db.zst").exists());
+    assert!(snap1.join("chronicle-slim.db.zst").is_file());
+
+    // Restore the demoted 0-episode slim snapshot -> FTS rebuilt & was_slim=true!
+    let rest_cfg = ChronicleConfig::for_test(td2.path().join("restored_facts_only"));
+    let rest = kiroku::backup::restore_chronicle(&rest_cfg, &snap1, true, false).unwrap();
+    assert_eq!(rest["was_slim"], json!(true));
+    assert_eq!(rest["reembed_hint"], json!("kiroku embed-missing"));
+    let rest_store = ChronicleStore::open(rest_cfg).unwrap();
+    let fact_hits = rest_store
+        .search(
+            "works_with_zero_episodes",
+            SearchOpts {
+                caller_agent: Some("neon"),
+                mode: "fts",
+                scopes: Some(vec!["facts".into()]),
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(fact_hits.len(), 1);
+    drop(rest_store);
+
+    // 7. P1-6: Fake manifest-only regular backup MUST NOT satisfy GC Gate #3, and `draft-*.db`
+    //    must NEVER be deleted by GC!
+    let pre_root = bk_cfg.data_dir.join("backups").join("pre-migration");
+    let aged = pre_root.join("v3-to-v4-aged");
+    fs::create_dir_all(&aged).unwrap();
+    let five_days_ago = (chrono::Utc::now() - chrono::Duration::days(5)).to_rfc3339();
+    fs::write(
+        aged.join("manifest.json"),
+        json!({ "created_at": five_days_ago }).to_string(),
+    )
+    .unwrap();
+    fs::write(aged.join("chronicle.db.gz"), b"precious-rollback").unwrap();
+
+    // Fake future backup with NO real archive
+    let fake_snap = bk_cfg
+        .data_dir
+        .join("backups")
+        .join("chronicle")
+        .join("20990101T000000Z");
+    fs::create_dir_all(&fake_snap).unwrap();
+    fs::write(
+        fake_snap.join("manifest.json"),
+        json!({
+            "created_at": "2099-01-01T00:00:00Z",
+            "integrity_check": "ok",
+            "artifacts": {
+                "chronicle.db.zst": { "size_bytes": 100, "sha256": "deadbeef" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Unrelated user file named `draft-notes.db`
+    let draft_file = bk_cfg.data_dir.join("draft-notes.db");
+    fs::write(&draft_file, b"user-data").unwrap();
+    let gc_fake = kiroku::backup::run_stale_artifact_gc(&bk_cfg, true, false).unwrap();
+    assert_eq!(gc_fake["has_regular_backup"], json!(false));
+    assert!(
+        aged.exists(),
+        "fake manifest-only backup must NEVER authorize deleting pre-migration rollback"
+    );
+    assert!(draft_file.exists(), "GC must never touch draft-*.db");
+}
+
+#[test]
+fn test_issue_39_offsite_vault_bounded_history_zstd_and_restore() {
+    use std::process::Command;
+
+    let td = tempfile::tempdir().unwrap();
+    let mut cfg = ChronicleConfig::for_test(td.path().join("vault_data"));
+    cfg.backup.compression = "zstd".into();
+    cfg.backup.vault_keep_commits = 2;
+
+    // Create a bare remote and a local vault repo linked to it
+    let remote = td.path().join("remote.git");
+    let vault = td.path().join("vault");
+    assert!(
+        Command::new("git")
+            .args(["init", "--bare", remote.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["init", vault.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    for args in [
+        vec!["config", "user.name", "Kiroku Test"],
+        vec!["config", "user.email", "kiroku@test.local"],
+        vec!["remote", "add", "origin", remote.to_str().unwrap()],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(&args)
+                .current_dir(&vault)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+    for i in 1..=4 {
+        store
+            .record_episode(
+                &format!("Vault Sync Episode {i}"),
+                &format!("Bounded Git vault history verification narrative #{i}."),
+                RecordEpisodeOpts {
+                    author_agent: Some("neon"),
+                    embed: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let res = kiroku::backup::sync_offsite_vault(&cfg, &vault, true, false).unwrap();
+        assert_eq!(res["committed"], json!(true));
+        assert_eq!(res["pushed"], json!(true));
+        assert_eq!(res["vault_keep_commits"], json!(2));
+        assert_eq!(
+            res["history_compacted"],
+            json!(i > 2),
+            "compaction should trigger once commits exceed vault_keep_commits=2 (iter {i})"
+        );
+    }
+    drop(store);
+
+    // Local AND remote commit counts must both be strictly bounded at 2!
+    let local_cnt: usize = String::from_utf8_lossy(
+        &Command::new("git")
+            .args(["rev-list", "--count", "HEAD"])
+            .current_dir(&vault)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .parse()
+    .unwrap();
+    let remote_cnt: usize = String::from_utf8_lossy(
+        &Command::new("git")
+            .args(["rev-list", "--count", "--all"])
+            .current_dir(&remote)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .parse()
+    .unwrap();
+    assert_eq!(
+        local_cnt, 2,
+        "local vault history must be bounded at 2 commits"
+    );
+    assert_eq!(
+        remote_cnt, 2,
+        "remote vault history must be bounded at 2 commits"
+    );
+
+    // Verify `snapshots/chronicle-slim.db.zst` IS actually tracked in git & restorable!
+    let ls_snap = String::from_utf8_lossy(
+        &Command::new("git")
+            .args(["ls-files", "snapshots"])
+            .current_dir(&vault)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .to_string();
+    assert!(
+        ls_snap.contains("snapshots/chronicle-slim.db.zst"),
+        "snapshots/chronicle-slim.db.zst must be tracked in vault git repo: got {ls_snap:?}"
+    );
+    let rest_cfg = ChronicleConfig::for_test(td.path().join("vault_restored"));
+    // Verify BOTH direct file path AND vault root directory restore with verified MANIFEST.json SHA-256!
+    let rest = kiroku::backup::restore_chronicle(&rest_cfg, &vault, true, false).unwrap();
+    assert_eq!(rest["episodes"], json!(4));
+    assert_eq!(rest["sha256_verified"], json!(true));
+    assert_eq!(rest["epistemic_integrity"]["ok"], json!(true));
+
+    // Verify offline compaction followed by setting `vault_keep_commits = 0` still reconciles remote push!
+    let store_off = ChronicleStore::open(cfg.clone()).unwrap();
+    store_off
+        .record_episode(
+            "Vault Offline Compact Episode",
+            "Compact while offline, then switch to vault_keep_commits=0 and push cleanly.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    drop(store_off);
+    let res_off = kiroku::backup::sync_offsite_vault(&cfg, &vault, false, false).unwrap();
+    assert_eq!(res_off["history_compacted"], json!(true));
+    assert_eq!(res_off["pushed"], json!(false));
+
+    // Verify `vault_keep_commits = 0` reconciles the pending offline rewrite AND preserves append-only history afterward!
+    cfg.backup.vault_keep_commits = 0;
+    let store2 = ChronicleStore::open(cfg.clone()).unwrap();
+    store2
+        .record_episode(
+            "Vault Unlimited Episode 5",
+            "Append-only mode keeps full commit history.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let res5 = kiroku::backup::sync_offsite_vault(&cfg, &vault, true, false).unwrap();
+    assert_eq!(res5["history_compacted"], json!(false));
+    assert_eq!(res5["pushed"], json!(true));
+    let cnt5: usize = String::from_utf8_lossy(
+        &Command::new("git")
+            .args(["rev-list", "--count", "HEAD"])
+            .current_dir(&vault)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .parse()
+    .unwrap();
+    assert_eq!(cnt5, 3, "vault_keep_commits=0 must not rewrite history");
+
+    // Verify preset shorthand expansion in `embedder_from_disk_file_or_self` (Carbon R2 P1-1)
+    let preset_td = tempfile::tempdir().unwrap();
+    let pdata = preset_td.path().join("pdata");
+    fs::create_dir_all(&pdata).unwrap();
+    fs::write(
+        pdata.join("config.toml"),
+        "[embedder]\nbackend = \"onnx\"\nmodel = \"fast\"\n",
+    )
+    .unwrap();
+    let pcfg = ChronicleConfig::from_env(Some(pdata), Some("neon"));
+    let disk_pcfg = pcfg.embedder_from_disk_file_or_self();
+    assert_eq!(pcfg.embedding_model, "BAAI/bge-small-en-v1.5");
+    assert_eq!(
+        disk_pcfg.embedding_model, pcfg.embedding_model,
+        "embedder_from_disk_file_or_self must expand ONNX preset shorthands identically to from_env"
+    );
 }

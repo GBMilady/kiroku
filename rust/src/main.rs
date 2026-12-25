@@ -92,6 +92,17 @@ enum AliasAction {
 }
 
 #[derive(Subcommand)]
+enum ModelsAction {
+    /// List stock ONNX presets (installed/active) and discovered custom models
+    List,
+    /// Safely uninstall a non-active model preset or custom folder slug
+    Uninstall {
+        /// Stock preset (`fast`, `balanced`, `multilingual`, `heavy`) or custom folder slug under `models/`
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum Commands {
     /// Bootstrap Kiroku: create data dir, config.toml (with background watcher enabled & `[user] aliases`), DB, and download local ONNX model + runtime
     #[command(visible_alias = "setup")]
@@ -114,6 +125,9 @@ enum Commands {
         /// Optional accelerator device ordinal for multi-GPU hosts (default 0)
         #[arg(long)]
         embed_device_id: Option<i32>,
+        /// Download the selected ONNX model & runtime assets without modifying config.toml or restarting the daemon
+        #[arg(long)]
+        download_only: bool,
         /// Read-only hardware & local LLM probe: print tailored embedding tier recommendation + catalog without modifying disk
         #[arg(long)]
         recommend: bool,
@@ -129,6 +143,12 @@ enum Commands {
         /// Optional comma-separated `[user] aliases` for Crew-Maintained User Memory (e.g. "user,senpai,kirtaner"; defaults to ["user", <os_username>])
         #[arg(long)]
         user_aliases: Option<String>,
+    },
+
+    /// List or safely uninstall local ONNX embedding models under `<data_dir>/models/`
+    Models {
+        #[command(subcommand)]
+        action: ModelsAction,
     },
 
     /// Run a fast (~50 ms) health diagnostic across DB, ONNX assets, daemon, socket, and backups
@@ -445,6 +465,32 @@ enum Commands {
         /// Also re-embed existing single-vector (chunk_ix = 0 only) items whose text exceeds chunk_chars (useful after upgrading Schema v2 -> v3)
         #[arg(long)]
         rechunk: bool,
+        /// Convert existing on-disk embeddings in place to the configured `[embedder] storage_quant` format (`i8`/`f16`/`f32`) without re-running ONNX inference
+        #[arg(long)]
+        repack: bool,
+        /// Run SQLite `VACUUM` after `--repack` to reclaim freed pages on disk immediately
+        #[arg(long)]
+        vacuum: bool,
+    },
+
+    /// Compact SQLite storage in place: repack embeddings (`i8`/`f16`), Zstd-compress legacy `raw_index.content`, optimize FTS5, and reclaim freed pages
+    Compact {
+        /// Skip repacking embeddings (`i8`/`f16`)
+        #[arg(long)]
+        no_repack_embeddings: bool,
+        /// Skip SQLite `VACUUM` at the end
+        #[arg(long)]
+        no_vacuum: bool,
+    },
+
+    /// Inspect or safely prune expired pre-migration backups (after 3-day verified grace window) and dead temp files (dry-run by default)
+    Gc {
+        /// Actually remove eligible expired pre-migration backups and dead temp files (default is dry-run)
+        #[arg(long)]
+        apply: bool,
+        /// Also remove the scratch `<data_dir>/extracted/` directory when `--apply` is passed
+        #[arg(long)]
+        include_extracted: bool,
     },
 
     /// Check settled unreviewed sessions for first-person sleep consolidation (per-lineage or all lineages)
@@ -529,6 +575,7 @@ fn run_cli() -> Result<()> {
             embed_http_url,
             embed_ep,
             embed_device_id,
+            download_only,
             recommend,
             force_config,
             no_watcher,
@@ -559,8 +606,18 @@ fn run_cli() -> Result<()> {
                     embed_http_url: embed_http_url.as_deref(),
                     embed_ep: embed_ep.as_deref(),
                     embed_device_id,
+                    download_only,
                 },
             )?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::Models { action } => {
+            let res = match action {
+                ModelsAction::List => kiroku::setup::list_embedder_models(&cfg),
+                ModelsAction::Uninstall { name } => {
+                    kiroku::setup::uninstall_embedder_model(&cfg, &name)?
+                }
+            };
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
         Commands::Doctor => {
@@ -1008,6 +1065,8 @@ fn run_cli() -> Result<()> {
             index,
             embed,
         } => {
+            let _backup_lock =
+                kiroku::daemon::FileLock::acquire_exclusive(&cfg.data_dir.join(".backup.lock"))?;
             let mut out = serde_json::Map::new();
             let existing_known = if all_harnesses && index && cfg.db_path().is_file() {
                 ChronicleStore::open(cfg.clone())
@@ -1161,6 +1220,8 @@ fn run_cli() -> Result<()> {
                 .or_else(|| env_kiroku("VAULT_DIR"))
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| anyhow::anyhow!("Provide --vault-dir or set KIROKU_VAULT_DIR"))?;
+            let _backup_lock =
+                kiroku::daemon::FileLock::acquire_exclusive(&cfg.data_dir.join(".backup.lock"))?;
             let res = sync_offsite_vault(&cfg, &expand_tilde(&vd), !no_push, !no_replays)?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
@@ -1180,6 +1241,8 @@ fn run_cli() -> Result<()> {
             scopes,
             batch_size,
             rechunk,
+            repack,
+            vacuum,
         } => {
             let mut bulk_cfg = cfg;
             apply_bulk_embed_tuning(&mut bulk_cfg);
@@ -1188,6 +1251,11 @@ fn run_cli() -> Result<()> {
                 Some(v) => v.iter().map(String::as_str).collect(),
                 None => VALID_SCOPES.to_vec(),
             };
+            if repack {
+                let repack_res = store.repack_embeddings(&sc_refs, vacuum)?;
+                println!("{}", serde_json::to_string_pretty(&repack_res)?);
+                return Ok(());
+            }
             let report = store.embed_missing_report_with_options(&sc_refs, batch_size, rechunk)?;
             if report.skipped_locked {
                 eprintln!(
@@ -1205,6 +1273,32 @@ fn run_cli() -> Result<()> {
                     "scopes": sc_refs,
                 }))?
             );
+        }
+        Commands::Compact {
+            no_repack_embeddings,
+            no_vacuum,
+        } => {
+            let store = ChronicleStore::open(cfg)?;
+            let emb_res = if no_repack_embeddings {
+                serde_json::Value::Null
+            } else {
+                store.repack_embeddings(VALID_SCOPES, false)?
+            };
+            let raw_res = store.compact_raw_storage(true, !no_vacuum)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "embeddings": emb_res,
+                    "raw_index": raw_res,
+                }))?
+            );
+        }
+        Commands::Gc {
+            apply,
+            include_extracted,
+        } => {
+            let res = kiroku::backup::run_stale_artifact_gc(&cfg, apply, include_extracted)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
         }
         Commands::Pending {
             agent,

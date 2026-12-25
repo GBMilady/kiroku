@@ -172,7 +172,7 @@ fn test_v3_to_v4_migration_preserves_v2_digests_and_downgrade_guard() {
     let store = ChronicleStore::open(cfg.clone()).unwrap();
     let st = store.schema_status().unwrap();
     assert_eq!(st["schema_version"], CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 4);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 5);
     assert_eq!(st["pre_migration_backups"].as_array().unwrap().len(), 1);
 
     let v = store.verify_integrity(None, false).unwrap();
@@ -193,7 +193,7 @@ fn test_v3_to_v4_migration_preserves_v2_digests_and_downgrade_guard() {
     drop(store);
     {
         let conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
-        conn.pragma_update(None, "user_version", 5i64).unwrap();
+        conn.pragma_update(None, "user_version", 6i64).unwrap();
     }
     let err = ChronicleStore::open(cfg)
         .err()
@@ -355,7 +355,10 @@ fn test_v3_to_v4_migration_preserves_v2_digests_and_downgrade_guard() {
         .unwrap();
     }
     let store_v1 = ChronicleStore::open(cfg_v1).expect("v1->v4 genesis upgrade must succeed");
-    assert_eq!(store_v1.schema_status().unwrap()["schema_version"], 4);
+    assert_eq!(
+        store_v1.schema_status().unwrap()["schema_version"],
+        CURRENT_SCHEMA_VERSION
+    );
     assert_eq!(store_v1.verify_integrity(None, false).unwrap()["ok"], true);
 }
 

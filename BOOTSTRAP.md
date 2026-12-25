@@ -114,7 +114,7 @@ Confirm `"ok": true`, `"database.integrity_check": "ok"`, `"daemon.watcher_enabl
   - **OpenAI:** `astra`, `sol`, `terra`, `luna`, `codex`, `openai`
   - **Other:** `grok`, `deepseek`, `qwen`, `llama`, `inkling` *(incl. Inkling Mini 2)*
 - **`[workspace_aliases]`**: *(advanced)* route multiple personas sharing one model by workspace (`kiroku alias set --workspace <workspace>:<lineage> <persona>` or `<workspace> <persona>`).
-- **`[embedder]`**: switch `backend = "http"` and set `http_url` if using local Ollama or `llama-server`.
+- **`[embedder]`**: switch `backend = "http"` and set `http_url` if using local Ollama or `llama-server`; tune `execution_provider` (`"cpu"` | `"auto"` | `"coreml"` | `"cuda"` | `"directml"` | ...) + `device_id`, `storage_quant` (`"auto"` default = `i8` for `raw_index` + `f16` for semantic scopes), or install/manage stock & custom `<data_dir>/models/<slug>/` BYO ONNX models via `kiroku init --download-only` and `kiroku models list | uninstall`. Any `[embedder]` config change is detected automatically via `kv_meta` (`[EMBEDDER DRIFT]` in `kiroku_boot` / `kiroku doctor`).
 - **`[boot]`**: `brief_budget_bytes = 8192` (safe universal default under Antigravity & Codex's measured `10 KiB` inline MCP cliff, clamped `2048..49152`; `kiroku install-mcp` emits smart per-harness `KIROKU_BRIEF_BUDGET` defaults — `8192` for Antigravity/Codex, `16384` for Claude Code / OpenCode / Grok Build / Cursor / Pi, and **auto-sized per profile up to `49152` (48 KiB)** for Hermes Agent from each profile's `config.yaml` & `context_length_cache.yaml`; `>= 12288` scales defaults to `6/4/4/16`, `>= 32768` scales to `8/6/6/24`). All default MCP calls (`boot`, `search`, `timeline`, `pending`, `agents`) emit compact responses safely under `10 KiB`.
 - **`[watcher]`**: enabled by default (`enabled = true`, `interval_secs = 120`, `embed_new_turns = true`) — tune `interval_secs` (down to `10s`) or override via `KIROKU_WATCHER_ENABLED`, `KIROKU_WATCHER_INTERVAL_SECS`, `KIROKU_WATCHER_EMBED`.
 - **`[paths]`**: optional overrides or extra transcript roots (`t3_userdata_dir`, `antigravity_dirs`, `claude_projects_dir`, `opencode_db_path`, `hermes_state_db`, `hermes_sources`, `hermes_profiles`, `codex_sessions_dir`, `grok_sessions_dir`, `cursor_dir`, `pi_omp_dirs`, `extra_transcript_dirs`) if any harness stores logs in a non-default location on macOS, Linux, WSL2, Docker, or Windows.
@@ -380,13 +380,17 @@ interval_hours = 6
 dest = ["~/.local/share/kiroku/backups", "/Volumes/MyExternalDrive/kiroku-backups"]
 keep_daily = 14
 keep_weekly = 4
-include_slim = true
-include_markdown = true             # mirror markdown/ into offsite Git vault (false prunes vault/markdown)
-restrict_permissions = true         # enforce 0700 dirs / 0600 files on Unix (use FileVault/LUKS/BitLocker on exFAT/FAT32/NTFS)
-# include_transcripts = true        # RAW, unredacted harness logs/DBs for lossless DR (keep destinations private & encrypted)
+keep_full_snapshots = 2          # older retained snapshots lazily demote to verified slim
+compression = "gzip"             # "gzip" (default) or "zstd" (faster & smaller)
+pre_migration_retention_days = 3 # 3-gate verified delayed cleanup (`0` = never auto-prune)
+include_markdown = true          # mirror markdown/ into offsite Git vault (false prunes vault/markdown)
+restrict_permissions = true      # enforce 0700 dirs / 0600 files on Unix (use FileVault/LUKS/BitLocker on exFAT/FAT32/NTFS)
+# include_slim = false
+# include_transcripts = true     # RAW, unredacted harness logs/DBs for lossless DR (keep destinations private & encrypted)
 # transcript_dest = ["/Volumes/MyExternalDrive/kiroku-backups"]
 # vault_dir = "~/.local/share/kiroku/vault"   # unencrypted Git vault — remote MUST be private; non-loopback http:// refused
-# vault_replays = true              # export secret-redacted JSONL replays into vault/transcript-replays/
+# vault_keep_commits = 3         # bounded offsite Git vault history (`0` = unlimited)
+# vault_replays = true           # export secret-redacted JSONL replays into vault/transcript-replays/
 # vault_push = true
 ```
 
@@ -398,10 +402,11 @@ Or run on demand anytime (uses `[backup]` defaults from `config.toml` when flags
 ```bash
 kiroku backup \
   --dest ~/.local/share/kiroku/backups \
-  --dest /Volumes/MyExternalDrive/kiroku-backups \
-  --include-slim
+  --dest /Volumes/MyExternalDrive/kiroku-backups
 
 kiroku backup-status
+kiroku compact                   # repack legacy f32 vectors + Zstd-compress raw turns + VACUUM
+kiroku gc [--apply]              # inspect or prune 3-gate verified pre-migration rollbacks & stale temp dirs
 ```
 
 External destinations that are unmounted fail forward cleanly and record `pending_catchup: true` in `sync_state.json`—and with native `[backup]` enabled, `kiroku daemon` detects when the drive is reattached and catches it up automatically on the next 5-minute check tick.

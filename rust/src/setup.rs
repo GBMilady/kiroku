@@ -53,6 +53,8 @@ pub struct InitOptions<'a> {
     pub embed_ep: Option<&'a str>,
     /// Optional accelerator device ordinal for multi-GPU hosts (default `0`).
     pub embed_device_id: Option<i32>,
+    /// Download model + ORT assets without modifying `config.toml` or restarting the daemon (Issue #34).
+    pub download_only: bool,
 }
 
 /// Read-only hardware & local inference environment snapshot for model tier selection.
@@ -1424,6 +1426,7 @@ pub fn run_init_with_options(
             embed_http_url: None,
             embed_ep: None,
             embed_device_id: None,
+            download_only: false,
         },
     )
 }
@@ -1769,6 +1772,19 @@ pub fn run_init_full(config: &ChronicleConfig, opts: InitOptions<'_>) -> Result<
         }
     }
 
+    if opts.download_only {
+        return Ok(json!({
+            "download_only": true,
+            "data_dir": config.data_dir.to_string_lossy(),
+            "preset": selected_preset,
+            "backend": effective_backend,
+            "model": effective_model,
+            "downloaded_model_files": downloaded_model_files,
+            "ort_status": ort_status,
+            "ort_warning": ort_warning,
+        }));
+    }
+
     let cfg_created = write_config_toml_full(
         config,
         opts.force_config,
@@ -1890,6 +1906,123 @@ pub const RELEASE_HIGHLIGHTS: &str = "Bulk parallel embedding in backfill-prepar
 
 /// Fast (~50 ms) health check across SQLite integrity, FTS/embedding coverage, ONNX assets,
 /// live daemon state, socket permissions, and backup freshness.
+/// List stock ONNX presets (installed/active state) plus discovered custom BYO models under
+/// `<data_dir>/models/` (Issue #34 CLI model library parity).
+pub fn list_embedder_models(config: &ChronicleConfig) -> Value {
+    let active_dir = config.models_dir();
+    let models_root = config.data_dir.join("models");
+    let stock: Vec<Value> = crate::embedder::ONNX_CATALOG
+        .iter()
+        .map(|spec| {
+            let dir = models_root.join(spec.dir_slug);
+            let model_path = crate::embedder::resolve_onnx_model_path(&dir, Some(spec));
+            let installed = model_path.is_file() && dir.join("tokenizer.json").is_file();
+            let active = config.embedding_backend.eq_ignore_ascii_case("onnx")
+                && (active_dir == dir
+                    || config.embedding_model.eq_ignore_ascii_case(spec.model_id)
+                    || config.embedding_model.eq_ignore_ascii_case(spec.preset));
+            let size_bytes = if installed {
+                fs::metadata(&model_path).map(|m| m.len()).unwrap_or(0)
+            } else {
+                0
+            };
+            json!({
+                "preset": spec.preset,
+                "model_id": spec.model_id,
+                "dir_slug": spec.dir_slug,
+                "native_dims": spec.native_dims,
+                "default_dims": spec.default_dims,
+                "installed": installed,
+                "active": active,
+                "size_bytes": size_bytes,
+                "path": dir.to_string_lossy(),
+            })
+        })
+        .collect();
+    let custom: Vec<Value> = crate::embedder::discover_custom_onnx_models(&config.data_dir)
+        .into_iter()
+        .map(|mut entry| {
+            let slug = entry["slug"].as_str().unwrap_or("");
+            let is_active = config.embedding_backend.eq_ignore_ascii_case("onnx")
+                && (config.embedding_model.eq_ignore_ascii_case(slug)
+                    || active_dir.file_name().and_then(|s| s.to_str()) == Some(slug));
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("active".into(), json!(is_active));
+            }
+            entry
+        })
+        .collect();
+    json!({
+        "active_backend": config.embedding_backend,
+        "active_model": config.embedding_model,
+        "models_root": models_root.to_string_lossy(),
+        "stock": stock,
+        "custom": custom,
+    })
+}
+
+/// Safely uninstall a non-active stock or custom ONNX model folder under `<data_dir>/models/`
+/// (refuses to delete the active model or traverse outside `<data_dir>/models/`, Issue #34).
+pub fn uninstall_embedder_model(config: &ChronicleConfig, preset_or_slug: &str) -> Result<Value> {
+    let raw = preset_or_slug.trim();
+    if raw.is_empty() || raw.contains("..") || raw.contains('/') || raw.contains('\\') {
+        return Err(anyhow!(
+            "Invalid model preset/slug {raw:?}; must be a stock preset name or local models/ folder slug"
+        ));
+    }
+    let slug = crate::embedder::lookup_onnx_model(raw)
+        .map(|s| s.dir_slug.to_string())
+        .unwrap_or_else(|| raw.to_string());
+    let models_root = config.data_dir.join("models");
+    let target_dir = models_root.join(&slug);
+    let smeta = fs::symlink_metadata(&target_dir)
+        .map_err(|_| anyhow!("Model directory not found at {}", target_dir.display()))?;
+    if smeta.file_type().is_symlink() || !smeta.is_dir() {
+        return Err(anyhow!(
+            "Refusing to uninstall non-directory or symlink path {}",
+            target_dir.display()
+        ));
+    }
+    let active_dir = config.models_dir();
+    let is_active = config.embedding_backend.eq_ignore_ascii_case("onnx")
+        && (active_dir == target_dir
+            || active_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(&slug)));
+    if is_active {
+        return Err(anyhow!(
+            "Refusing to uninstall active embedding model '{slug}' — switch to another model first"
+        ));
+    }
+    fn recursive_dir_bytes(p: &Path) -> u64 {
+        let Ok(m) = fs::symlink_metadata(p) else {
+            return 0;
+        };
+        if m.file_type().is_symlink() {
+            return 0;
+        }
+        if m.is_file() {
+            return m.len();
+        }
+        let mut total = 0u64;
+        if let Ok(rd) = fs::read_dir(p) {
+            for e in rd.flatten() {
+                total += recursive_dir_bytes(&e.path());
+            }
+        }
+        total
+    }
+    let freed_bytes = recursive_dir_bytes(&target_dir);
+    fs::remove_dir_all(&target_dir)?;
+    Ok(json!({
+        "uninstalled": true,
+        "slug": slug,
+        "path": target_dir.to_string_lossy(),
+        "freed_bytes": freed_bytes,
+    }))
+}
+
 pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
     let db_path = config.db_path();
     let db_exists = db_path.exists();
@@ -1905,7 +2038,11 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
     let mut epistemic_integrity_err: Option<String> = None;
 
     if db_exists {
-        let conn = Connection::open(&db_path)?;
+        let conn = Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
         integrity = conn
             .query_row("PRAGMA integrity_check", [], |r| r.get(0))
             .unwrap_or_else(|e| format!("error: {e}"));
@@ -2181,7 +2318,7 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
     });
     if config.rigor.is_enabled()
         && db_exists
-        && schema_version >= 4
+        && schema_version >= 5
         && let Ok(conn) =
             Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
     {
@@ -2200,6 +2337,51 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
         {
             obj.insert("open_cues".into(), oc);
         }
+    }
+
+    let daemon_config_stale = crate::daemon::is_daemon_embedder_config_stale(config);
+    let vector_drift = if db_exists {
+        Connection::open_with_flags(
+            config.db_path(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()
+        .map(|c| {
+            let _ = c.busy_timeout(std::time::Duration::from_secs(5));
+            ChronicleStore::embedder_vector_drift_conn(&c, config)
+        })
+    } else {
+        None
+    }
+    .unwrap_or_else(|| {
+        json!({
+            "rechunk_required": false,
+            "changed_fields": [],
+            "stored": null,
+            "configured": crate::config::embedder_vector_fingerprint(config),
+            "remediation": null,
+        })
+    });
+    let custom_models = crate::embedder::discover_custom_onnx_models(&config.data_dir);
+    if daemon_config_stale {
+        warnings.push(
+            "Running daemon loaded an older [embedder] config than config.toml — restart the daemon (or reconnect an MCP client) to apply."
+                .to_string(),
+        );
+    }
+    if vector_drift["rechunk_required"].as_bool().unwrap_or(false) {
+        let fields = vector_drift["changed_fields"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        warnings.push(format!(
+            "Stored vectors were built under a different [embedder] config ({fields}) — run `kiroku embed-missing --rechunk` to rebuild consistently."
+        ));
     }
 
     if orphan_embeddings > 0 {
@@ -2293,6 +2475,9 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
             "execution_provider_configured": config.embedding_execution_provider,
             "device_id": config.embedding_device_id,
             "execution_providers": hardware_report["execution_providers"],
+            "daemon_config_stale": daemon_config_stale,
+            "vector_drift": vector_drift,
+            "custom_models": custom_models,
             "http_url": config.embedding_http_url,
             "min_similarity": ((min_similarity(
                 config,
@@ -2363,9 +2548,11 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
         "harness_sync": harness_sync,
         "search": {
             "vector_cache_quant": config.vector_cache_quant,
+            "storage_quant": config.embedding_storage_quant,
             "auto_int8_threshold": crate::config::AUTO_INT8_VECTOR_THRESHOLD,
         },
         "backups": backup_status_report(config),
+        "storage_hygiene": crate::backup::inspect_stale_artifacts(config),
         "transcript_sources": {
             "antigravity": {
                 "dirs": config.antigravity_dirs.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>(),

@@ -36,7 +36,7 @@ ael.Requirement("two_stage_boot_ceiling") {
 
 ael.Requirement("hybrid_semantic_recall") {
     title = "Hybrid FTS5, vector, and optional reranked search"
-    statement = "Kiroku searches across episodes, chapters, facts, and verbatim transcripts using FTS5 BM25 fused with curated SHA-256-pinned local ONNX (with f32/int8 RAM slab caching) or HTTP OpenAI-compatible embeddings and optional cross-encoder reranking, degrading cleanly to FTS5 when embeddings or rerankers fail."
+    statement = "Kiroku searches across episodes, chapters, facts, and verbatim transcripts using FTS5 BM25 (contentless-delete on raw_index_fts) fused with curated SHA-256-pinned or custom BYO local ONNX (with on-disk i8/f16/f32 vector storage and incremental f32/int8 RAM slab caching) or HTTP OpenAI-compatible embeddings and optional cross-encoder reranking, degrading cleanly to FTS5 when embeddings or rerankers fail."
 }
 
 ael.Requirement("research_rigor_layer") {
@@ -51,7 +51,7 @@ ael.Requirement("multi_harness_and_mcp_access") {
 
 ael.Requirement("three_two_one_backup_restore") {
     title = "3-2-1 online backup and verified restore"
-    statement = "Kiroku performs atomic SQLite online backups, slim snapshots, external mount mirrors, offsite git vault sync, and pre-migration rollback snapshots with verified restore."
+    statement = "Kiroku performs atomic SQLite online backups (gzip or zstd), tiered full-vs-slim snapshot demotion, external mount mirrors, bounded-history offsite git vault sync, and pre-migration rollback snapshots with 3-gate delayed cleanup and verified restore."
 }
 
 ael.Constraint("local_first_single_binary") {
@@ -236,8 +236,8 @@ ael.Interface("daemon_ipc") {
 }
 
 ael.Interface("sqlite_schema") {
-    title = "Kiroku SQLite WAL schema (v1..v4)"
-    statement = "Versioned SQLite database schema covering core_memory, episodes, chapters, facts, raw_index, embeddings_v3, integrity_ledger, and v4 rigor tables."
+    title = "Kiroku SQLite WAL schema (v1..v5)"
+    statement = "Versioned SQLite database schema covering core_memory, episodes, chapters, facts, raw_index (with transparent Zstd content compression and contentless-delete raw_index_fts), chunked compact embeddings (i8/f16/f32), kv_meta, integrity_ledger, and v5 rigor tables."
     mechanism = "format"
     compatibility = "Forward-only versioned migrations with pre-migration backup and downgrade refusal."
     preserves = [ref.invariant("tamper_evident_chain_and_anchor"), ref.invariant("v2_digest_preservation_on_v4")]

@@ -115,7 +115,7 @@
         "rust::tests::rigor_tests::test_v3_to_v4_migration_preserves_v2_digests_and_downgrade_guard": {
           "file": "rust/tests/rigor_tests.rs",
           "signature_hash": "214e7ac0a3e2297eb4500a765782c76da8f777ef35d26ee095b1bd547a63f03c",
-          "body_hash": "1559750cfe15f3fa77f5a3bbe55398e649e6610ca42a5c08d2fa654c061fe807"
+          "body_hash": "1aebfc35b44ba6e76234e861fcd86c2d345edb0e6b3a63c4597ed4f66c473b94"
         }
       }
     },

@@ -77,6 +77,110 @@ pub fn run_watcher_tick(store: &ChronicleStore, config: &ChronicleConfig) -> usi
     count
 }
 
+/// Path to the daemon's active `[embedder]` runtime config hash file (`<data_dir>/.daemon_embedder_sig`).
+pub fn daemon_embedder_sig_path(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join(".daemon_embedder_sig")
+}
+
+/// Read the active `[embedder]` runtime config hash persisted by the running daemon (if any).
+pub fn read_daemon_embedder_sig(data_dir: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(daemon_embedder_sig_path(data_dir))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Returns `true` when a live daemon is running with a different `[embedder]` runtime config
+/// than the current on-disk `config.toml` (Issue #34).
+pub fn is_daemon_embedder_config_stale(config: &ChronicleConfig) -> bool {
+    if !check_daemon_alive(&config.socket_path) {
+        return false;
+    }
+    let Some(live_sig) = read_daemon_embedder_sig(&config.data_dir) else {
+        return false;
+    };
+    let effective = config.embedder_from_disk_file_or_self();
+    live_sig != crate::config::embedder_runtime_config_hash(&effective)
+}
+
+fn write_daemon_embedder_sig(config: &ChronicleConfig) {
+    let p = daemon_embedder_sig_path(&config.data_dir);
+    let tmp = config
+        .data_dir
+        .join(format!(".daemon_embedder_sig.tmp.{}", std::process::id()));
+    let effective = config.embedder_from_disk_file_or_self();
+    let val = crate::config::embedder_runtime_config_hash(&effective);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+        {
+            use std::io::Write;
+            if f.write_all(val.as_bytes()).is_ok() {
+                let _ = f.sync_all();
+                let _ = std::fs::rename(&tmp, &p);
+                return;
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    #[cfg(not(unix))]
+    {
+        if std::fs::write(&tmp, val).is_ok() {
+            let _ = std::fs::rename(&tmp, &p);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+fn remove_daemon_embedder_sig(data_dir: &std::path::Path) {
+    let _ = std::fs::remove_file(daemon_embedder_sig_path(data_dir));
+}
+
+/// Configure `[embedder]` env vars on a spawned daemon child consistently across Unix & Windows.
+/// When `<data_dir>/config.toml` exists on disk, scrubs ALL inherited `KIROKU_EMBED*` /
+/// `NEON_CHRONICLE_EMBED*` / `*_ORT_SHA256` overrides so the daemon follows `config.toml` cleanly
+/// without env shadowing or multi-harness ping-pong restarts (Issue #34).
+fn configure_spawned_daemon_embedder_env(
+    cmd: &mut std::process::Command,
+    config: &ChronicleConfig,
+) {
+    if config.data_dir.join("config.toml").is_file() {
+        for suffix in [
+            "EMBEDDER",
+            "EMBED_MODEL",
+            "EMBED_HTTP_URL",
+            "EMBED_HTTP_KEY",
+            "EMBED_DIMS",
+            "EMBED_QUERY_PREFIX",
+            "EMBED_DOC_PREFIX",
+            "EMBED_CHUNK_CHARS",
+            "EMBED_CHUNK_OVERLAP_CHARS",
+            "EMBED_MODEL_SHA256",
+            "ORT_SHA256",
+            "EMBED_MIN_SIMILARITY",
+            "EMBED_EP",
+            "EMBED_DEVICE",
+            "EMBED_DEVICE_ID",
+            "EMBED_STORAGE_QUANT",
+        ] {
+            cmd.env_remove(format!("KIROKU_{suffix}"))
+                .env_remove(format!("NEON_CHRONICLE_{suffix}"));
+        }
+    } else {
+        cmd.env("KIROKU_EMBEDDER", &config.embedding_backend)
+            .env("KIROKU_EMBED_MODEL", &config.embedding_model)
+            .env("NEON_CHRONICLE_EMBEDDER", &config.embedding_backend)
+            .env("NEON_CHRONICLE_EMBED_MODEL", &config.embedding_model);
+    }
+}
+
 /// Hot-reload `<data_dir>/config.toml` for background daemon loops (sleep / backup),
 /// falling back cleanly with a deduplicated stderr warning to `last_good` if a user is mid-edit.
 pub fn reload_daemon_config_or_keep(last_good: &ChronicleConfig) -> ChronicleConfig {
@@ -390,16 +494,28 @@ mod platform {
             .filter(|b| !b.is_empty())
             .map(|b| crate::integrity::key_fingerprint(Some(&b)))
             .unwrap_or_default();
-        binary_build_signature_with_kfp(&env_kfp)
+        binary_build_signature_with_kfp(&env_kfp, "")
     }
 
     pub fn binary_build_signature_for_key(key: Option<&[u8]>) -> String {
         let kfp = crate::integrity::key_fingerprint(key);
-        binary_build_signature_with_kfp(&kfp)
+        binary_build_signature_with_kfp(&kfp, "")
     }
 
-    fn binary_build_signature_with_kfp(kfp: &str) -> String {
+    pub fn binary_build_signature_for_config(config: &ChronicleConfig) -> String {
+        let kfp = crate::integrity::key_fingerprint(config.integrity_key.as_deref());
+        let effective = config.embedder_from_disk_file_or_self();
+        let emb_hash = crate::config::embedder_runtime_config_hash(&effective);
+        binary_build_signature_with_kfp(&kfp, &emb_hash)
+    }
+
+    fn binary_build_signature_with_kfp(kfp: &str, emb_hash: &str) -> String {
         let ver = env!("CARGO_PKG_VERSION");
+        let suffix = if emb_hash.is_empty() {
+            kfp.to_string()
+        } else {
+            format!("{kfp}:{emb_hash}")
+        };
         if let Ok(exe) = env::current_exe()
             && let Ok(meta) = fs::metadata(&exe)
         {
@@ -410,9 +526,9 @@ mod platform {
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            return format!("{ver}:{sz}:{mt}:{kfp}");
+            return format!("{ver}:{sz}:{mt}:{suffix}");
         }
-        format!("{ver}:{kfp}")
+        format!("{ver}:{suffix}")
     }
 
     #[derive(Debug, Serialize, Deserialize)]
@@ -555,9 +671,8 @@ mod platform {
             None
         };
 
-        let my_sig = Arc::new(binary_build_signature_for_key(
-            store.config.integrity_key.as_deref(),
-        ));
+        super::write_daemon_embedder_sig(&store.config);
+        let my_sig = Arc::new(binary_build_signature_for_config(&store.config));
         let active_clients = Arc::new(AtomicUsize::new(0));
         let db_path_arc = Arc::new(db_path);
 
@@ -612,6 +727,7 @@ mod platform {
         let _ = store.wait_async_embeds_idle(Duration::from_secs(2));
 
         let _ = fs::remove_file(&pid_path);
+        super::remove_daemon_embedder_sig(&cfg_for_bg.data_dir);
         if sock != default_sock {
             let _ = fs::remove_file(&sock_marker);
         }
@@ -1152,7 +1268,7 @@ mod platform {
         let _restore_sh = FileLock::acquire_shared(&restore_lock_path(&config.data_dir))?;
 
         let sock = &config.socket_path;
-        let my_sig = binary_build_signature_for_key(config.integrity_key.as_deref());
+        let my_sig = binary_build_signature_for_config(config);
 
         if let Ok(mut s) = connect_verified_unix_socket(sock) {
             // Verify daemon binary signature + health.
@@ -1205,23 +1321,23 @@ mod platform {
             }
         }
 
-        // Spawn detached daemon process pointing at the exact same data_dir + embedder backend
+        // Spawn detached daemon process pointing at the exact same data_dir.
+        // When `config.toml` exists on disk, let the daemon load `[embedder]` directly from
+        // `config.toml` (and scrub inherited `KIROKU_EMBED*` env overrides) so hot-reloads
+        // never get shadowed and harnesses with per-process env vars don't ping-pong restart!
         let exe = env::current_exe().context("current_exe")?;
         let mut cmd = Command::new(exe);
         cmd.arg("--data-dir")
             .arg(&config.data_dir)
             .arg("daemon")
-            .env("KIROKU_EMBEDDER", &config.embedding_backend)
-            .env("KIROKU_EMBED_MODEL", &config.embedding_model)
             .env("KIROKU_TZ", &config.timezone_name)
             .env("KIROKU_SOCKET", sock)
-            .env("NEON_CHRONICLE_EMBEDDER", &config.embedding_backend)
-            .env("NEON_CHRONICLE_EMBED_MODEL", &config.embedding_model)
             .env("NEON_CHRONICLE_TZ", &config.timezone_name)
             .env("NEON_CHRONICLE_SOCKET", sock)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        super::configure_spawned_daemon_embedder_env(&mut cmd, config);
         crate::setup::sanitize_child_tmpdir(
             &mut cmd,
             Some(&config.data_dir.join(".sleep_sandbox")),
@@ -1367,7 +1483,7 @@ mod platform {
         // Shared daemon path with pre-flight liveness check, safe idempotent-only retry,
         // failure-cooldown circuit breaker, and non-fatal JSON-RPC error reporting so transient
         // socket/reconnect hiccups NEVER kill the `kiroku mcp` stdio bridge process (Issue #24).
-        let my_sig = binary_build_signature_for_key(config.integrity_key.as_deref());
+        let my_sig = binary_build_signature_for_config(&config);
         const CONNECT_COOLDOWN: Duration = Duration::from_secs(10);
         let mut last_connect_fail: Option<Instant> = None;
         let try_connect = |cfg: &ChronicleConfig,
@@ -1730,6 +1846,7 @@ mod platform {
         let pid_str = std::process::id().to_string();
         let _ = fs::write(&pid_path, &pid_str);
         let _ = fs::write(&hb_path, &pid_str);
+        super::write_daemon_embedder_sig(&store.config);
 
         // Release restore_sh now that DB is open; keep _daemon_lock held until exit!
         drop(restore_sh);
@@ -1777,6 +1894,7 @@ mod platform {
         }
         let _ = store.wait_async_embeds_idle(Duration::from_secs(2));
         let _ = fs::remove_file(&pid_path);
+        super::remove_daemon_embedder_sig(&cfg_for_bg.data_dir);
         let _ = fs::remove_file(&hb_path);
         let _ = fs::remove_file(&stop_path);
         drop(store);
@@ -1810,6 +1928,7 @@ mod platform {
             if lock_free && !hb_path.exists() {
                 let _ = fs::remove_file(&stop_path);
                 let _ = fs::remove_file(&pid_path);
+                super::remove_daemon_embedder_sig(data_dir);
                 return Ok(true);
             }
             thread::sleep(Duration::from_millis(25));
@@ -1827,6 +1946,7 @@ mod platform {
             );
         }
         let _ = fs::remove_file(&pid_path);
+        super::remove_daemon_embedder_sig(data_dir);
         let _ = fs::remove_file(&hb_path);
         Ok(true)
     }
@@ -1840,13 +1960,12 @@ mod platform {
         cmd.arg("--data-dir")
             .arg(&config.data_dir)
             .arg("daemon")
-            .env("KIROKU_EMBEDDER", &config.embedding_backend)
-            .env("KIROKU_EMBED_MODEL", &config.embedding_model)
             .env("KIROKU_TZ", &config.timezone_name)
             .env("KIROKU_SOCKET", &config.socket_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        super::configure_spawned_daemon_embedder_env(&mut cmd, config);
         crate::setup::sanitize_child_tmpdir(
             &mut cmd,
             Some(&config.data_dir.join(".sleep_sandbox")),

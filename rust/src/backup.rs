@@ -53,6 +53,31 @@ fn gzip_file(src: &Path, dst: &Path) -> Result<u64> {
     Ok(dst.metadata()?.len())
 }
 
+fn zstd_file(src: &Path, dst: &Path) -> Result<u64> {
+    let mut f_in = File::open(src)?;
+    let f_out = File::create(dst)?;
+    let mut enc = zstd::stream::Encoder::new(f_out, 3)?;
+    io::copy(&mut f_in, &mut enc)?;
+    enc.finish()?;
+    Ok(dst.metadata()?.len())
+}
+
+fn unzstd_file(src: &Path, dst: &Path) -> Result<u64> {
+    let f_in = File::open(src)?;
+    let mut dec = zstd::stream::Decoder::new(f_in)?;
+    let mut f_out = File::create(dst)?;
+    io::copy(&mut dec, &mut f_out)?;
+    Ok(dst.metadata()?.len())
+}
+
+fn compress_db_file(src: &Path, dst: &Path, use_zstd: bool) -> Result<u64> {
+    if use_zstd {
+        zstd_file(src, dst)
+    } else {
+        gzip_file(src, dst)
+    }
+}
+
 fn gunzip_file(src: &Path, dst: &Path) -> Result<u64> {
     let f_in = File::open(src)?;
     let mut dec = GzDecoder::new(f_in);
@@ -378,7 +403,25 @@ fn make_slim_db(full_db: &Path, slim_db: &Path) -> Result<u64> {
         "raw_index_fts",
     ] {
         if tables.contains(tbl) {
-            conn.execute(&format!("DELETE FROM {tbl}"), [])?;
+            if tbl == "raw_index_fts" {
+                let sql: Option<String> = conn
+                    .query_row(
+                        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'raw_index_fts'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                if sql.as_deref().is_some_and(|s| s.contains("content=''")) {
+                    conn.execute(
+                        "INSERT INTO raw_index_fts(raw_index_fts) VALUES('delete-all')",
+                        [],
+                    )?;
+                } else {
+                    conn.execute("DELETE FROM raw_index_fts", [])?;
+                }
+            } else {
+                conn.execute(&format!("DELETE FROM {tbl}"), [])?;
+            }
         }
     }
     conn.execute_batch("VACUUM;")?;
@@ -467,6 +510,179 @@ fn prune_snapshots(chron_root: &Path, keep_daily: usize, keep_weekly: usize) -> 
         }
     }
     pruned
+}
+
+fn atomic_write_json(path: &Path, val: &Value) -> Result<()> {
+    let pretty = serde_json::to_string_pretty(val)?;
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("manifest.json");
+    let tmp = path.with_file_name(format!(".{fname}.tmp.{}", std::process::id()));
+    {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(pretty.as_bytes())?;
+        f.sync_all()?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Demote older kept snapshots beyond the newest `keep_full_snapshots` from full DB (`chronicle.db.*`)
+/// to lossless slim-only (`chronicle-slim.db.*`) (Issue #37).
+///
+/// - If a slim archive already exists in the snapshot dir, verifies its SHA-256 against
+///   `manifest.json` BEFORE removing the full archive (refuses to delete full if slim is corrupt).
+/// - If no slim archive exists yet (e.g. default `include_slim = false` or pre-v1.4.11 snapshots),
+///   lazily converts the full archive into a verified slim archive on the fly, atomically updates
+///   `manifest.json` (`tmp + sync_all + rename`), and ONLY THEN removes `chronicle.db.*`.
+fn demote_older_full_snapshots(
+    chron_root: &Path,
+    keep_full_snapshots: i32,
+    use_zstd: bool,
+) -> Vec<String> {
+    if keep_full_snapshots < 0 {
+        return Vec::new();
+    }
+    let keep_n = keep_full_snapshots as usize;
+    let Ok(entries) = fs::read_dir(chron_root) else {
+        return Vec::new();
+    };
+    let mut snaps: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if name.starts_with('.') {
+                return false;
+            }
+            fs::symlink_metadata(p)
+                .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                .unwrap_or(false)
+                && p.join("manifest.json").is_file()
+        })
+        .collect();
+    snaps.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+
+    let mut demoted = Vec::new();
+    for snap in snaps.into_iter().skip(keep_n) {
+        let full_path = if snap.join("chronicle.db.zst").is_file() {
+            Some(snap.join("chronicle.db.zst"))
+        } else if snap.join("chronicle.db.gz").is_file() {
+            Some(snap.join("chronicle.db.gz"))
+        } else {
+            None
+        };
+        let Some(full_p) = full_path else {
+            continue;
+        };
+
+        let mpath = snap.join("manifest.json");
+        let Ok(raw_manifest) = fs::read_to_string(&mpath) else {
+            continue;
+        };
+        let Ok(mut manifest) = serde_json::from_str::<Value>(&raw_manifest) else {
+            continue;
+        };
+
+        // Case A: A slim archive already exists — verify its SHA-256 against manifest.json!
+        let existing_slim = if snap.join("chronicle-slim.db.zst").is_file() {
+            Some(("chronicle-slim.db.zst", snap.join("chronicle-slim.db.zst")))
+        } else if snap.join("chronicle-slim.db.gz").is_file() {
+            Some(("chronicle-slim.db.gz", snap.join("chronicle-slim.db.gz")))
+        } else {
+            None
+        };
+
+        let slim_verified = if let Some((slim_name, ref slim_p)) = existing_slim {
+            let expected_sha = manifest["artifacts"][slim_name]["sha256"].as_str();
+            let actual_sha = sha256_file(slim_p).ok();
+            match (expected_sha, actual_sha.as_deref()) {
+                (Some(exp), Some(act)) if !exp.is_empty() && exp == act => true,
+                _ => false,
+            }
+        } else {
+            // Case B: Lazy full -> verified slim conversion on the fly!
+            let ext = if use_zstd { "zst" } else { "gz" };
+            let slim_name = format!("chronicle-slim.db.{ext}");
+            let slim_dest = snap.join(&slim_name);
+            let convert_res: Result<(u64, String, u64)> = (|| {
+                let td = tempfile::Builder::new()
+                    .prefix(".kiroku-demote-")
+                    .tempdir_in(chron_root)?;
+                let raw_db = td.path().join("full.db");
+                match full_p.extension().and_then(|s| s.to_str()) {
+                    Some("zst") => unzstd_file(&full_p, &raw_db)?,
+                    Some("gz") => gunzip_file(&full_p, &raw_db)?,
+                    _ => anyhow::bail!("unsupported full archive extension"),
+                };
+                let slim_db = td.path().join("chronicle-slim.db");
+                let slim_uncomp = make_slim_db(&raw_db, &slim_db)?;
+                let slim_tmp = snap.join(format!(".{slim_name}.tmp.{}", std::process::id()));
+                let sz = compress_db_file(&slim_db, &slim_tmp, use_zstd)?;
+                let sha = sha256_file(&slim_tmp)?;
+                fs::rename(&slim_tmp, &slim_dest)?;
+                // Verify post-rename file SHA-256 matches before recording in manifest
+                let post_sha = sha256_file(&slim_dest)?;
+                if post_sha != sha {
+                    let _ = fs::remove_file(&slim_dest);
+                    anyhow::bail!("slim archive SHA-256 mismatch after rename");
+                }
+                Ok((sz, sha, slim_uncomp))
+            })();
+            match convert_res {
+                Ok((sz, sha, slim_uncomp)) => {
+                    if let Some(arts) = manifest.get_mut("artifacts").and_then(Value::as_object_mut)
+                    {
+                        arts.insert(
+                            slim_name,
+                            json!({
+                                "size_bytes": sz,
+                                "sha256": sha,
+                                "uncompressed_bytes": slim_uncomp,
+                            }),
+                        );
+                    }
+                    true
+                }
+                Err(_) => false,
+            }
+        };
+
+        if !slim_verified {
+            continue;
+        }
+
+        // Update manifest.json atomically FIRST, then remove full archive so any mid-flight
+        // crash still leaves a consistent, verified restorable snapshot!
+        if let Some(arts) = manifest.get_mut("artifacts").and_then(Value::as_object_mut) {
+            arts.remove("chronicle.db.zst");
+            arts.remove("chronicle.db.gz");
+        }
+        if let Some(obj) = manifest.as_object_mut() {
+            obj.insert("tiered_to_slim".into(), json!(true));
+        }
+        if atomic_write_json(&mpath, &manifest).is_err() {
+            continue;
+        }
+
+        let mut removed_any = false;
+        for fname in ["chronicle.db.zst", "chronicle.db.gz"] {
+            let p = snap.join(fname);
+            if p.is_file() && fs::remove_file(&p).is_ok() {
+                removed_any = true;
+            }
+        }
+        if removed_any && let Some(name) = snap.file_name().and_then(|s| s.to_str()) {
+            demoted.push(name.to_string());
+        }
+    }
+    demoted
 }
 
 /// Incrementally mirror permanent ONNX model + libonnxruntime.dylib onto external backup volumes
@@ -599,20 +815,34 @@ pub fn backup_chronicle(
     let snap_db = tmp.join("chronicle.db");
     let snap_info = sqlite_online_backup(&config.db_path(), &snap_db)?;
 
-    let db_gz = tmp.join("chronicle.db.gz");
-    let db_gz_size = gzip_file(&snap_db, &db_gz)?;
+    let use_zstd =
+        crate::config::normalize_backup_compression(&config.backup.compression) == "zstd";
+    let ext = if use_zstd { "zst" } else { "gz" };
+    let full_fname = format!("chronicle.db.{ext}");
+    let slim_fname = format!("chronicle-slim.db.{ext}");
+    let keep_full = config.backup.keep_full_snapshots;
+    let write_full = keep_full != 0;
+    let write_slim = include_slim || keep_full == 0;
+
     let md_tgz = tmp.join("markdown.tar.gz");
     let md_tgz_size = tar_markdown(&config.markdown_dir(), &md_tgz)?;
 
     let mut artifacts = Map::new();
-    artifacts.insert(
-        "chronicle.db.gz".into(),
-        json!({
-            "size_bytes": db_gz_size,
-            "sha256": sha256_file(&db_gz)?,
-            "uncompressed_bytes": snap_info["size_bytes"],
-        }),
-    );
+    let full_archive = if write_full {
+        let p = tmp.join(&full_fname);
+        let sz = compress_db_file(&snap_db, &p, use_zstd)?;
+        artifacts.insert(
+            full_fname.clone(),
+            json!({
+                "size_bytes": sz,
+                "sha256": sha256_file(&p)?,
+                "uncompressed_bytes": snap_info["size_bytes"],
+            }),
+        );
+        Some(p)
+    } else {
+        None
+    };
     artifacts.insert(
         "markdown.tar.gz".into(),
         json!({
@@ -621,20 +851,20 @@ pub fn backup_chronicle(
         }),
     );
 
-    let slim_gz = if include_slim {
+    let slim_archive = if write_slim {
         let slim_db = tmp.join("chronicle-slim.db");
         let slim_uncomp = make_slim_db(&snap_db, &slim_db)?;
-        let s_gz = tmp.join("chronicle-slim.db.gz");
-        let s_sz = gzip_file(&slim_db, &s_gz)?;
+        let s_p = tmp.join(&slim_fname);
+        let s_sz = compress_db_file(&slim_db, &s_p, use_zstd)?;
         artifacts.insert(
-            "chronicle-slim.db.gz".into(),
+            slim_fname.clone(),
             json!({
                 "size_bytes": s_sz,
-                "sha256": sha256_file(&s_gz)?,
+                "sha256": sha256_file(&s_p)?,
                 "uncompressed_bytes": slim_uncomp,
             }),
         );
-        Some(s_gz)
+        Some(s_p)
     } else {
         None
     };
@@ -685,14 +915,16 @@ pub fn backup_chronicle(
         let chron_root = dest_p.join("chronicle");
         let snap_dir = chron_root.join(&stamp);
         let stage_dir = chron_root.join(format!(".staging-{stamp}-{}", std::process::id()));
-        let write_res: Result<(Vec<String>, Vec<String>)> = (|| {
+        let write_res: Result<(Vec<String>, Vec<String>, Vec<String>)> = (|| {
             fs::create_dir_all(&chron_root)?;
             let _ = fs::remove_dir_all(&stage_dir);
             fs::create_dir_all(&stage_dir)?;
-            fs::copy(&db_gz, stage_dir.join("chronicle.db.gz"))?;
+            if let Some(ref f_arc) = full_archive {
+                fs::copy(f_arc, stage_dir.join(&full_fname))?;
+            }
             fs::copy(&md_tgz, stage_dir.join("markdown.tar.gz"))?;
-            if let Some(ref s_gz) = slim_gz {
-                fs::copy(s_gz, stage_dir.join("chronicle-slim.db.gz"))?;
+            if let Some(ref s_arc) = slim_archive {
+                fs::copy(s_arc, stage_dir.join(&slim_fname))?;
             }
             fs::copy(&manifest_path, stage_dir.join("manifest.json"))?;
             if snap_dir.exists() {
@@ -711,15 +943,16 @@ pub fn backup_chronicle(
             )?;
             fs::rename(&latest_tmp, chron_root.join("latest.json"))?;
             let pruned = prune_snapshots(&chron_root, keep_daily, keep_weekly);
+            let demoted = demote_older_full_snapshots(&chron_root, keep_full, use_zstd);
             // Mirror ONNX model + ORT dylib incrementally onto external volumes for zero-Python DR
             if is_external_mount_path(dest_p) {
                 let _ = mirror_runtime_assets(config, dest_p);
             }
-            Ok((caught_up, pruned))
+            Ok((caught_up, pruned, demoted))
         })();
 
         match write_res {
-            Ok((caught_up, pruned)) => {
+            Ok((caught_up, pruned, demoted)) => {
                 if let Some(obj) = state.get_mut("chronicle").and_then(Value::as_object_mut) {
                     obj.insert(
                         dest_key.clone(),
@@ -738,6 +971,7 @@ pub fn backup_chronicle(
                     "status": "ok",
                     "caught_up": caught_up,
                     "pruned": pruned,
+                    "demoted_to_slim": demoted,
                 }));
             }
             Err(e) => {
@@ -1140,6 +1374,150 @@ fn sync_dir_clean(src: &Path, dst: &Path) -> Result<usize> {
     Ok(count)
 }
 
+fn vault_git_cmd(vault: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.args(args)
+        .current_dir(vault)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE");
+    cmd
+}
+
+/// Compact a Git vault's branch history down to the newest `keep_commits` commits using
+/// conflict-free `git commit-tree` plumbing + CAS `git update-ref` (Issue #39).
+/// Note: `git reflog expire` + `git gc --prune=now` run AFTER `git push` in `sync_offsite_vault`
+/// so `refs/remotes/<remote>/<branch>` no longer pins the pruned generation in local packs!
+/// Returns `Ok(true)` if history was compacted, `Ok(false)` if already within `keep_commits`.
+fn compact_vault_git_history(vault: &Path, keep_commits: usize) -> Result<bool> {
+    if keep_commits == 0 {
+        return Ok(false);
+    }
+    let git = |args: &[&str]| -> Result<std::process::Output> {
+        Ok(vault_git_cmd(vault, args).output()?)
+    };
+    let cnt_out = git(&["rev-list", "--count", "HEAD"])?;
+    if !cnt_out.status.success() {
+        return Ok(false);
+    }
+    let count: usize = String::from_utf8_lossy(&cnt_out.stdout)
+        .trim()
+        .parse()
+        .unwrap_or(0);
+    if count <= keep_commits {
+        return Ok(false);
+    }
+    let br_out = git(&["symbolic-ref", "--short", "HEAD"])?;
+    if !br_out.status.success() {
+        // Detached HEAD — refuse to rewrite!
+        return Ok(false);
+    }
+    let branch = String::from_utf8_lossy(&br_out.stdout).trim().to_string();
+    if branch.is_empty() {
+        return Ok(false);
+    }
+    let old_head_out = git(&["rev-parse", "HEAD"])?;
+    if !old_head_out.status.success() {
+        return Ok(false);
+    }
+    let old_head = String::from_utf8_lossy(&old_head_out.stdout)
+        .trim()
+        .to_string();
+
+    let n_str = keep_commits.to_string();
+    let list_out = git(&["rev-list", "--reverse", "-n", &n_str, "HEAD"])?;
+    if !list_out.status.success() {
+        return Ok(false);
+    }
+    let commits: Vec<String> = String::from_utf8_lossy(&list_out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if commits.is_empty() {
+        return Ok(false);
+    }
+
+    let mut parent_sha: Option<String> = None;
+    for csha in &commits {
+        let tree_spec = format!("{csha}^{{tree}}");
+        let tree_out = git(&["rev-parse", &tree_spec])?;
+        if !tree_out.status.success() {
+            anyhow::bail!("git rev-parse {tree_spec} failed");
+        }
+        let tree = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+
+        let meta_out = git(&[
+            "log",
+            "-1",
+            "--format=%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI",
+            csha,
+        ])?;
+        if !meta_out.status.success() {
+            anyhow::bail!("git log metadata failed for {csha}");
+        }
+        let meta_str = String::from_utf8_lossy(&meta_out.stdout);
+        let parts: Vec<&str> = meta_str
+            .trim_end_matches(['\r', '\n'])
+            .split('\0')
+            .collect();
+        let (an, ae, ad, cn, ce, cd) = if parts.len() >= 6 {
+            (parts[0], parts[1], parts[2], parts[3], parts[4], parts[5])
+        } else {
+            ("Kiroku", "kiroku@local", "", "Kiroku", "kiroku@local", "")
+        };
+
+        let msg_out = git(&["log", "-1", "--format=%B", csha])?;
+        if !msg_out.status.success() {
+            anyhow::bail!("git log message failed for {csha}");
+        }
+
+        let mut cmd = vault_git_cmd(vault, &["commit-tree", &tree]);
+        if let Some(ref p) = parent_sha {
+            cmd.arg("-p").arg(p);
+        }
+        cmd.env("GIT_AUTHOR_NAME", an)
+            .env("GIT_AUTHOR_EMAIL", ae)
+            .env("GIT_COMMITTER_NAME", cn)
+            .env("GIT_COMMITTER_EMAIL", ce)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if !ad.is_empty() {
+            cmd.env("GIT_AUTHOR_DATE", ad);
+        }
+        if !cd.is_empty() {
+            cmd.env("GIT_COMMITTER_DATE", cd);
+        }
+        let mut child = cmd.spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(&msg_out.stdout)?;
+        }
+        let out = child.wait_with_output()?;
+        if !out.status.success() {
+            anyhow::bail!(
+                "git commit-tree failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        parent_sha = Some(String::from_utf8_lossy(&out.stdout).trim().to_string());
+    }
+
+    let Some(new_head) = parent_sha else {
+        return Ok(false);
+    };
+    let full_ref = format!("refs/heads/{branch}");
+    let upd = git(&["update-ref", &full_ref, &new_head, &old_head])?;
+    if !upd.status.success() {
+        anyhow::bail!(
+            "git update-ref failed: {}",
+            String::from_utf8_lossy(&upd.stderr)
+        );
+    }
+    Ok(true)
+}
+
 pub fn sync_offsite_vault(
     config: &ChronicleConfig,
     vault_dir: &Path,
@@ -1153,8 +1531,15 @@ pub fn sync_offsite_vault(
             vault.display()
         ));
     }
+    // Serialize concurrent daemon & manual `kiroku vault-sync` runs on the same vault repo!
+    let _vault_lock =
+        crate::daemon::FileLock::acquire_exclusive(&vault.join(".git").join(".kiroku-vault.lock"))?;
     let created_at = now_utc_iso();
     let stamp = utc_stamp();
+    let use_zstd =
+        crate::config::normalize_backup_compression(&config.backup.compression) == "zstd";
+    let ext = if use_zstd { "zst" } else { "gz" };
+    let other_ext = if use_zstd { "gz" } else { "zst" };
 
     let include_md = config.markdown.enabled && config.backup.include_markdown;
     let vault_md = vault.join("markdown");
@@ -1181,26 +1566,48 @@ pub fn sync_offsite_vault(
     let snap_info = sqlite_online_backup(&config.db_path(), &full_db)?;
     let slim_db = td.path().join("chronicle-slim.db");
     let slim_uncomp = make_slim_db(&full_db, &slim_db)?;
-    let slim_gz = snap_dir.join("chronicle-slim.db.gz");
-    let slim_sz = gzip_file(&slim_db, &slim_gz)?;
+    let slim_rel = format!("snapshots/chronicle-slim.db.{ext}");
+    let slim_arc = snap_dir.join(format!("chronicle-slim.db.{ext}"));
+    let slim_tmp = snap_dir.join(format!(
+        ".chronicle-slim.db.{ext}.tmp.{}",
+        std::process::id()
+    ));
+    let slim_sz = compress_db_file(&slim_db, &slim_tmp, use_zstd)?;
+    fs::rename(&slim_tmp, &slim_arc)?;
+    let _ = fs::remove_file(snap_dir.join(format!("chronicle-slim.db.{other_ext}")));
 
     let mut artifacts = Map::new();
     artifacts.insert(
-        "snapshots/chronicle-slim.db.gz".into(),
+        slim_rel,
         json!({
             "size_bytes": slim_sz,
-            "sha256": sha256_file(&slim_gz)?,
+            "sha256": sha256_file(&slim_arc)?,
             "uncompressed_bytes": slim_uncomp,
         }),
     );
 
+    let replays_dir = vault.join("transcript-replays");
+    let mut stage_replays = false;
     if include_replays {
         let multi = extract_all_harnesses(config, false, None, None);
-        let replays_dir = vault.join("transcript-replays");
         fs::create_dir_all(&replays_dir)?;
-        let replay_gz = replays_dir.join("extracted-all-harnesses.jsonl.gz");
-        {
-            let f = File::create(&replay_gz)?;
+        let replay_rel = format!("transcript-replays/extracted-all-harnesses.jsonl.{ext}");
+        let replay_arc = replays_dir.join(format!("extracted-all-harnesses.jsonl.{ext}"));
+        let replay_tmp = replays_dir.join(format!(
+            ".extracted-all-harnesses.jsonl.{ext}.tmp.{}",
+            std::process::id()
+        ));
+        if use_zstd {
+            let f = File::create(&replay_tmp)?;
+            let mut enc = zstd::stream::Encoder::new(f, 3)?;
+            for turn in &multi.turns {
+                let line = serde_json::to_string(turn)?;
+                enc.write_all(line.as_bytes())?;
+                enc.write_all(b"\n")?;
+            }
+            enc.finish()?;
+        } else {
+            let f = File::create(&replay_tmp)?;
             let mut enc = GzEncoder::new(f, Compression::default());
             for turn in &multi.turns {
                 let line = serde_json::to_string(turn)?;
@@ -1209,14 +1616,22 @@ pub fn sync_offsite_vault(
             }
             enc.finish()?;
         }
+        fs::rename(&replay_tmp, &replay_arc)?;
+        let _ =
+            fs::remove_file(replays_dir.join(format!("extracted-all-harnesses.jsonl.{other_ext}")));
         artifacts.insert(
-            "transcript-replays/extracted-all-harnesses.jsonl.gz".into(),
+            replay_rel,
             json!({
-                "size_bytes": replay_gz.metadata()?.len(),
-                "sha256": sha256_file(&replay_gz)?,
+                "size_bytes": replay_arc.metadata()?.len(),
+                "sha256": sha256_file(&replay_arc)?,
                 "turn_counts": multi.counts,
             }),
         );
+        stage_replays = true;
+    } else if replays_dir.exists() {
+        // When replays are toggled off, remove stale replay archives and stage the deletion!
+        let _ = fs::remove_dir_all(&replays_dir);
+        stage_replays = true;
     }
 
     let manifest = json!({
@@ -1228,7 +1643,7 @@ pub fn sync_offsite_vault(
         "artifacts": artifacts,
     });
     let manifest_path = vault.join("MANIFEST.json");
-    fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
+    atomic_write_json(&manifest_path, &manifest)?;
 
     if config.backup.restrict_permissions {
         if vault_md.exists() {
@@ -1245,11 +1660,7 @@ pub fn sync_offsite_vault(
     }
 
     let git = |args: &[&str]| -> Result<std::process::Output> {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(&vault)
-            .output()?;
-        Ok(out)
+        Ok(vault_git_cmd(&vault, args).output()?)
     };
 
     let mut stage_paths = vec!["MANIFEST.json"];
@@ -1265,7 +1676,7 @@ pub fn sync_offsite_vault(
     if vault.join("chronicle-slim.db.gz").exists() {
         stage_paths.push("chronicle-slim.db.gz");
     }
-    if vault.join("transcript-replays").exists() {
+    if stage_replays {
         stage_paths.push("transcript-replays");
     }
     let mut add_args = vec!["add", "-A", "--"];
@@ -1274,9 +1685,13 @@ pub fn sync_offsite_vault(
     if !include_md {
         let _ = git(&["rm", "-rf", "--ignore-unmatch", "--", "markdown"]);
     }
-    let st_out = git(&["status", "--porcelain"])?;
+    // Branch on staged diff only (not global `git status --porcelain`) so unrelated dirty files
+    // in the vault repo never cause `git commit` to fail with "nothing added to commit".
+    let staged_clean = git(&["diff", "--cached", "--quiet"])
+        .map(|o| o.status.success())
+        .unwrap_or(false);
     let mut committed = false;
-    if !String::from_utf8_lossy(&st_out.stdout).trim().is_empty() {
+    if !staged_clean {
         let msg = format!(
             "backup({stamp}): {} ep, {} facts, {} raw turns",
             snap_info["counts"]["episodes"].as_i64().unwrap_or(0),
@@ -1292,10 +1707,61 @@ pub fn sync_offsite_vault(
         }
         committed = true;
     }
+
+    let mut state = load_sync_state(config);
+    let vault_key = vault.to_string_lossy().to_string();
+    let mut prev = state["offsite_vault"]
+        .get(&vault_key)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    let keep_commits = config.backup.vault_keep_commits;
+    let will_compact = keep_commits > 0
+        && git(&["rev-list", "--count", "HEAD"])
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+            })
+            .is_some_and(|c| c > keep_commits);
+    if will_compact {
+        // Persist pending force-with-lease flag BEFORE `update-ref` so a crash mid-compaction
+        // never leaves the vault wedged on non-fast-forward plain pushes!
+        prev.insert("history_rewritten_pending_push".into(), json!(true));
+        if let Some(ov) = state["offsite_vault"].as_object_mut() {
+            ov.insert(vault_key.clone(), Value::Object(prev.clone()));
+        }
+        let _ = save_sync_state(config, &state);
+    }
+
+    let mut compact_error: Option<String> = None;
+    let history_compacted = if keep_commits > 0 {
+        match compact_vault_git_history(&vault, keep_commits) {
+            Ok(v) => v,
+            Err(e) => {
+                compact_error = Some(e.to_string());
+                eprintln!("[kiroku] WARNING: vault history compaction failed: {e:#}");
+                false
+            }
+        }
+    } else {
+        false
+    };
+
     let commit_sha = git(&["rev-parse", "--short", "HEAD"])
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+
+    let force_lease_needed = history_compacted
+        || prev
+            .get("history_rewritten_pending_push")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
     let mut pushed = false;
     let mut push_error: Option<String> = None;
@@ -1319,7 +1785,14 @@ pub fn sync_offsite_vault(
                         .to_string(),
                 );
             } else {
-                let p_out = git(&["push", "-u", first, "HEAD"])?;
+                // Note: DO NOT gate on `keep_commits > 0` here — if a prior offline run compacted
+                // history and the user later set `vault_keep_commits = 0`, we still need one
+                // `--force-with-lease` push to reconcile the already-rewritten local branch!
+                let p_out = if force_lease_needed {
+                    git(&["push", "--force-with-lease", "-u", first, "HEAD"])?
+                } else {
+                    git(&["push", "-u", first, "HEAD"])?
+                };
                 if p_out.status.success() {
                     pushed = true;
                 } else {
@@ -1329,15 +1802,19 @@ pub fn sync_offsite_vault(
         }
     }
 
-    let mut state = load_sync_state(config);
-    let vault_key = vault.to_string_lossy().to_string();
-    let mut prev = state["offsite_vault"]
-        .get(&vault_key)
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
+    // Run reflog expire + gc AFTER `git push` so `refs/remotes/<remote>/<branch>` has already
+    // advanced and no longer pins the pruned binary snapshot generation in local packs!
+    if history_compacted || (force_lease_needed && pushed) {
+        let _ = git(&["reflog", "expire", "--expire=now", "--all"]);
+        let _ = git(&["gc", "--prune=now", "--quiet"]);
+    }
+
     prev.insert("last_attempt_at".into(), json!(created_at));
     prev.insert("last_commit".into(), json!(commit_sha));
+    prev.insert(
+        "history_rewritten_pending_push".into(),
+        json!(force_lease_needed && !pushed),
+    );
     if push && push_error.is_some() {
         prev.insert("last_status".into(), json!("push_pending"));
         prev.insert("push_pending".into(), json!(true));
@@ -1360,6 +1837,9 @@ pub fn sync_offsite_vault(
         "markdown_files": md_files,
         "artifacts": artifacts,
         "committed": committed,
+        "history_compacted": history_compacted,
+        "compact_error": compact_error,
+        "vault_keep_commits": keep_commits,
         "commit": commit_sha,
         "pushed": pushed,
         "push_pending": push && push_error.is_some(),
@@ -1376,24 +1856,150 @@ pub fn restore_chronicle(
     let src = fs::canonicalize(snapshot_path)
         .with_context(|| format!("Snapshot path not found: {}", snapshot_path.display()))?;
     let mut expected_sha: Option<String> = None;
+
+    // Resolve artifact + manifest cleanly across:
+    //   1. Regular snapshot dir (`<snap>/manifest.json` + `chronicle[-slim].db.{zst,gz}`),
+    //   2. Vault root dir (`<vault>/MANIFEST.json` + `snapshots/chronicle-slim.db.{zst,gz}`),
+    //   3. Vault `snapshots/` dir (`../MANIFEST.json`), and
+    //   4. Direct archive file path (verifying sibling `manifest.json` or parent `MANIFEST.json` when present).
     let db_artifact = if src.is_dir() {
-        let cand = if src.join("chronicle.db.gz").exists() {
+        // NOTE: Check a single unified manifest path (handles both regular `manifest.json` and
+        // vault `MANIFEST.json` cleanly even on case-insensitive macOS APFS / Windows NTFS!).
+        let local_mpath = if src.join("manifest.json").is_file() {
+            Some(src.join("manifest.json"))
+        } else if src.join("MANIFEST.json").is_file() {
+            Some(src.join("MANIFEST.json"))
+        } else {
+            None
+        };
+        let parent_vault_mpath = src
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|&n| n == "snapshots")
+            .and_then(|_| src.parent().map(|p| p.join("MANIFEST.json")))
+            .filter(|p| p.is_file());
+
+        if let Some(mpath) = local_mpath {
+            let txt = fs::read_to_string(&mpath).with_context(|| {
+                format!("Failed to read manifest in snapshot {}", src.display())
+            })?;
+            let m: Value = serde_json::from_str(&txt).with_context(|| {
+                format!(
+                    "Corrupt or unparseable manifest in snapshot {}",
+                    src.display()
+                )
+            })?;
+            let mut chosen: Option<(PathBuf, String)> = None;
+            for rel in [
+                "chronicle.db.zst",
+                "chronicle.db.gz",
+                "chronicle-slim.db.zst",
+                "chronicle-slim.db.gz",
+                "chronicle.db",
+                "snapshots/chronicle-slim.db.zst",
+                "snapshots/chronicle-slim.db.gz",
+            ] {
+                let p = src.join(rel);
+                if p.is_file()
+                    && let Some(sha) = m["artifacts"][rel]["sha256"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    chosen = Some((p, sha.to_string()));
+                    break;
+                }
+            }
+            let (cand, sha) = chosen.ok_or_else(|| {
+                anyhow!(
+                    "manifest in {} has no matching verified chronicle archive (refusing unverified restore)",
+                    src.display()
+                )
+            })?;
+            expected_sha = Some(sha);
+            cand
+        } else if let Some(pmpath) = parent_vault_mpath {
+            let txt = fs::read_to_string(&pmpath)
+                .with_context(|| format!("Failed to read MANIFEST.json at {}", pmpath.display()))?;
+            let m: Value = serde_json::from_str(&txt).with_context(|| {
+                format!(
+                    "Corrupt or unparseable MANIFEST.json at {}",
+                    pmpath.display()
+                )
+            })?;
+            let mut chosen: Option<(PathBuf, String)> = None;
+            for fname in ["chronicle-slim.db.zst", "chronicle-slim.db.gz"] {
+                let p = src.join(fname);
+                let key = format!("snapshots/{fname}");
+                if p.is_file()
+                    && let Some(sha) = m["artifacts"][&key]["sha256"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    chosen = Some((p, sha.to_string()));
+                    break;
+                }
+            }
+            let (cand, sha) = chosen.ok_or_else(|| {
+                anyhow!(
+                    "MANIFEST.json at {} has no matching verified snapshot archive",
+                    pmpath.display()
+                )
+            })?;
+            expected_sha = Some(sha);
+            cand
+        } else if src.join("chronicle.db.zst").exists() {
+            src.join("chronicle.db.zst")
+        } else if src.join("chronicle.db.gz").exists() {
             src.join("chronicle.db.gz")
+        } else if src.join("chronicle-slim.db.zst").exists() {
+            src.join("chronicle-slim.db.zst")
         } else if src.join("chronicle-slim.db.gz").exists() {
             src.join("chronicle-slim.db.gz")
         } else if src.join("chronicle.db").exists() {
             src.join("chronicle.db")
         } else {
-            return Err(anyhow!("No chronicle.db(.gz) found in {}", src.display()));
-        };
-        if let Ok(txt) = fs::read_to_string(src.join("manifest.json"))
-            && let Ok(m) = serde_json::from_str::<Value>(&txt)
-            && let Some(fname) = cand.file_name().and_then(|s| s.to_str())
-        {
-            expected_sha = m["artifacts"][fname]["sha256"].as_str().map(str::to_string);
+            return Err(anyhow!(
+                "No chronicle.db(.zst|.gz) found in {}",
+                src.display()
+            ));
         }
-        cand
     } else {
+        // Direct file path: still verify sibling `manifest.json` or parent vault `MANIFEST.json` if present!
+        if let Some(fname) = src.file_name().and_then(|s| s.to_str())
+            && let Some(parent) = src.parent()
+        {
+            let sib_manifest = parent.join("manifest.json");
+            let parent_vault_manifest = parent
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|&n| n == "snapshots")
+                .and_then(|_| parent.parent().map(|p| p.join("MANIFEST.json")))
+                .filter(|p| p.is_file());
+            if sib_manifest.is_file() {
+                let txt = fs::read_to_string(&sib_manifest)?;
+                let m: Value = serde_json::from_str(&txt)?;
+                if let Some(sha) = m["artifacts"][fname]["sha256"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    expected_sha = Some(sha.to_string());
+                }
+            } else if let Some(vm) = parent_vault_manifest {
+                let txt = fs::read_to_string(&vm)?;
+                let m: Value = serde_json::from_str(&txt)?;
+                let key = format!("snapshots/{fname}");
+                if let Some(sha) = m["artifacts"][&key]["sha256"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    expected_sha = Some(sha.to_string());
+                }
+            }
+        }
         src
     };
 
@@ -1413,13 +2019,19 @@ pub fn restore_chronicle(
         .prefix(".kiroku-restore-")
         .tempdir_in(&config.data_dir)?;
     let staged = td.path().join("restored.db");
-    if db_artifact.extension().and_then(|s| s.to_str()) == Some("gz") {
-        gunzip_file(&db_artifact, &staged)?;
-    } else {
-        fs::copy(&db_artifact, &staged)?;
+    match db_artifact.extension().and_then(|s| s.to_str()) {
+        Some("zst") => {
+            unzstd_file(&db_artifact, &staged)?;
+        }
+        Some("gz") => {
+            gunzip_file(&db_artifact, &staged)?;
+        }
+        _ => {
+            fs::copy(&db_artifact, &staged)?;
+        }
     }
 
-    let (ep_cnt, emb_cnt, fts_cnt) = {
+    let (ep_cnt, total_items, emb_cnt, total_fts) = {
         let conn = Connection::open(&staged)?;
         let integ: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
         if integ != "ok" {
@@ -1433,9 +2045,38 @@ pub fn restore_chronicle(
             ));
         }
         let ep: i64 = conn.query_row("SELECT COUNT(*) FROM episodes", [], |r| r.get(0))?;
+        let ch: i64 = conn
+            .query_row("SELECT COUNT(*) FROM chapters", [], |r| r.get(0))
+            .unwrap_or(0);
+        let fa: i64 = conn
+            .query_row("SELECT COUNT(*) FROM facts", [], |r| r.get(0))
+            .unwrap_or(0);
+        let rw: i64 = conn
+            .query_row("SELECT COUNT(*) FROM raw_index", [], |r| r.get(0))
+            .unwrap_or(0);
         let emb: i64 = conn.query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0))?;
-        let fts: i64 = conn.query_row("SELECT COUNT(*) FROM episodes_fts", [], |r| r.get(0))?;
-        (ep, emb, fts)
+        let ep_fts: i64 = conn
+            .query_row("SELECT COUNT(*) FROM episodes_fts", [], |r| r.get(0))
+            .unwrap_or(0);
+        let ch_fts: i64 = conn
+            .query_row("SELECT COUNT(*) FROM chapters_fts", [], |r| r.get(0))
+            .unwrap_or(0);
+        let fa_fts: i64 = conn
+            .query_row("SELECT COUNT(*) FROM facts_fts", [], |r| r.get(0))
+            .unwrap_or(0);
+        // Contentless `raw_index_fts` stores document counts in `raw_index_fts_docsize`.
+        let rw_fts: i64 = conn
+            .query_row("SELECT COUNT(*) FROM raw_index_fts_docsize", [], |r| {
+                r.get(0)
+            })
+            .or_else(|_| conn.query_row("SELECT COUNT(*) FROM raw_index_fts", [], |r| r.get(0)))
+            .unwrap_or(0);
+        (
+            ep,
+            ep + ch + fa + rw,
+            emb,
+            ep_fts + ch_fts + fa_fts + rw_fts,
+        )
     };
 
     // CRITICAL: Acquire exclusive .restore.lock and stop the running daemon BEFORE taking the
@@ -1527,12 +2168,12 @@ pub fn restore_chronicle(
         let _ = store.sync_integrity_anchor_reset();
     }
     let epistemic_integrity = store.verify_integrity(None, true).ok();
-    let rebuilt_fts = if rebuild_index && fts_cnt == 0 && ep_cnt > 0 {
+    let rebuilt_fts = if rebuild_index && total_fts == 0 && total_items > 0 {
         store.rebuild_fts(VALID_SCOPES)?
     } else {
         json!({})
     };
-    let embedded = if embed && emb_cnt == 0 && ep_cnt > 0 {
+    let embedded = if embed && emb_cnt == 0 && total_items > 0 {
         store.embed_missing(VALID_SCOPES, 64)?
     } else {
         0
@@ -1540,6 +2181,21 @@ pub fn restore_chronicle(
     let synced_md = store.sync_markdown_all()?;
     drop(store);
     // _restore_lock drops at end of function -> paused MCP clients immediately spawn ONE fresh daemon on restored DB!
+
+    let is_slim_artifact = db_artifact
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.starts_with("chronicle-slim."));
+    let was_slim = is_slim_artifact || (emb_cnt == 0 && total_items > 0);
+    let reembed_hint = if was_slim && embedded == 0 {
+        if !rebuild_index && total_fts == 0 && total_items > 0 {
+            Some("kiroku rebuild-index && kiroku embed-missing")
+        } else {
+            Some("kiroku embed-missing")
+        }
+    } else {
+        None
+    };
 
     Ok(json!({
         "restored": true,
@@ -1551,6 +2207,8 @@ pub fn restore_chronicle(
         "epistemic_integrity": epistemic_integrity,
         "pre_restore_safety_backup": safety_backup,
         "episodes": ep_cnt,
+        "was_slim": was_slim,
+        "reembed_hint": reembed_hint,
         "rebuilt_fts": rebuilt_fts,
         "embedded_missing": embedded,
         "markdown_synced": synced_md,
@@ -1581,6 +2239,11 @@ pub fn backup_status_report(config: &ChronicleConfig) -> Value {
                 "interval_hours": config.backup.interval_hours.max(1),
                 "due_now": config.backup.enabled && backup_schedule_due(config),
                 "dest_count": dests.len(),
+                "keep_daily": config.backup.keep_daily,
+                "keep_weekly": config.backup.keep_weekly,
+                "keep_full_snapshots": config.backup.keep_full_snapshots,
+                "compression": crate::config::normalize_backup_compression(&config.backup.compression),
+                "pre_migration_retention_days": config.backup.pre_migration_retention_days,
                 "include_slim": config.backup.include_slim,
                 "include_transcripts": config.backup.include_transcripts,
                 "vault_configured": config
@@ -1588,6 +2251,7 @@ pub fn backup_status_report(config: &ChronicleConfig) -> Value {
                     .vault_dir
                     .as_deref()
                     .is_some_and(|s| !s.trim().is_empty()),
+                "vault_keep_commits": config.backup.vault_keep_commits,
                 "last_run_at": existing_sched.get("last_run_at").cloned().unwrap_or(Value::Null),
                 "last_status": existing_sched.get("last_status").cloned().unwrap_or(Value::Null),
                 "trigger": existing_sched.get("trigger").cloned().unwrap_or(Value::Null),
@@ -1840,7 +2504,458 @@ pub fn run_scheduled_backup(config: &ChronicleConfig) -> Result<Value> {
         );
     }
     let _ = save_sync_state(config, &state);
+    if !had_error && !had_partial {
+        // Delayed post-migration backup cleanup & dead temp-file sweep (Issue #38):
+        // strictly gated on grace window >= pre_migration_retention_days + clean verify + newer regular backup.
+        if let Ok(gc_res) = run_stale_artifact_gc(config, true, false) {
+            out.insert("delayed_gc".into(), gc_res);
+        }
+    }
     out.insert("scheduler_status".into(), json!(status));
     out.insert("ran_at".into(), json!(ran_at));
     Ok(Value::Object(out))
+}
+
+fn dir_or_file_size(p: &Path) -> u64 {
+    if p.is_symlink() {
+        return 0;
+    }
+    if p.is_file() {
+        return fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    }
+    let mut total = 0u64;
+    if let Ok(rd) = fs::read_dir(p) {
+        for e in rd.flatten() {
+            total += dir_or_file_size(&e.path());
+        }
+    }
+    total
+}
+
+fn entry_timestamp_utc(p: &Path) -> Option<chrono::DateTime<Utc>> {
+    if p.is_dir() {
+        let mpath = p.join("manifest.json");
+        if let Ok(raw) = fs::read_to_string(&mpath)
+            && let Ok(v) = serde_json::from_str::<Value>(&raw)
+            && let Some(ts) = v["created_at"].as_str()
+            && let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts)
+        {
+            return Some(dt.with_timezone(&Utc));
+        }
+    }
+    fs::metadata(p)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .map(chrono::DateTime::<Utc>::from)
+}
+
+fn verified_regular_backup_timestamp(
+    snap_dir: &Path,
+    verify_sha256: bool,
+) -> Option<chrono::DateTime<Utc>> {
+    let name = snap_dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if name.starts_with('.') {
+        return None;
+    }
+    let smeta = fs::symlink_metadata(snap_dir).ok()?;
+    if smeta.file_type().is_symlink() || !smeta.is_dir() {
+        return None;
+    }
+    let mpath = snap_dir.join("manifest.json");
+    let raw = fs::read_to_string(&mpath).ok()?;
+    let manifest: Value = serde_json::from_str(&raw).ok()?;
+    if manifest["integrity_check"].as_str() != Some("ok") {
+        return None;
+    }
+    let ts = manifest["created_at"].as_str()?;
+    let dt = chrono::DateTime::parse_from_rfc3339(ts)
+        .ok()?
+        .with_timezone(&Utc);
+    let arts = manifest["artifacts"].as_object()?;
+    for cand_name in [
+        "chronicle.db.zst",
+        "chronicle.db.gz",
+        "chronicle-slim.db.zst",
+        "chronicle-slim.db.gz",
+        "chronicle.db",
+    ] {
+        let Some(entry) = arts.get(cand_name) else {
+            continue;
+        };
+        let Some(exp_sha) = entry["sha256"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let exp_size = entry["size_bytes"].as_u64().unwrap_or(0);
+        let p = snap_dir.join(cand_name);
+        let Ok(ameta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if ameta.file_type().is_symlink() || !ameta.is_file() || ameta.len() == 0 {
+            continue;
+        }
+        if exp_size > 0 && ameta.len() != exp_size {
+            continue;
+        }
+        if !verify_sha256 || sha256_file(&p).ok().as_deref() == Some(exp_sha) {
+            return Some(dt);
+        }
+    }
+    None
+}
+
+fn latest_regular_backup_timestamp(
+    config: &ChronicleConfig,
+    verify_sha256: bool,
+) -> Option<chrono::DateTime<Utc>> {
+    let mut newest: Option<chrono::DateTime<Utc>> = None;
+    let mut roots = vec![config.data_dir.join("backups").join("chronicle")];
+    for d in configured_backup_dests(config) {
+        let c = d.join("chronicle");
+        if !roots.contains(&c) {
+            roots.push(c);
+        }
+    }
+    for root in roots {
+        let Ok(rd) = fs::read_dir(&root) else {
+            continue;
+        };
+        let mut snaps: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        // Sort newest-first so we verify at most ONE archive per root (and never scan 20+
+        // older snapshots across external HDDs on `kiroku doctor`!).
+        snaps.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+        for p in snaps {
+            if let Some(dt) = verified_regular_backup_timestamp(&p, verify_sha256) {
+                if newest.is_none_or(|cur| dt > cur) {
+                    newest = Some(dt);
+                }
+                break;
+            }
+        }
+        if verify_sha256 && newest.is_some() {
+            // One SHA-256-verified newest snapshot on the primary local root is sufficient
+            // unless we need a newer one from another root; break early to avoid spinning up
+            // cold USB/HDD mirrors unnecessarily.
+            break;
+        }
+    }
+    newest
+}
+
+fn is_stale_temp_artifact(name: &str) -> bool {
+    name.starts_with(".kiroku-backup-stage-")
+        || name.starts_with(".kiroku-demote-")
+        || name.starts_with(".kiroku-restore-")
+        || name.starts_with(".staging-")
+        || name.starts_with(".maintenance_cache.") && name.ends_with(".tmp")
+        || name.starts_with(".latest.json.tmp.")
+        || name.starts_with(".sync_state.json.tmp.")
+        || name.starts_with(".manifest.json.tmp.")
+}
+
+fn trailing_pid_is_alive(name: &str) -> bool {
+    #[cfg(unix)]
+    {
+        let tail = name
+            .rsplit(['-', '.'])
+            .next()
+            .and_then(|s| s.parse::<libc::pid_t>().ok());
+        if let Some(pid) = tail
+            && pid > 1
+        {
+            let rc = unsafe { libc::kill(pid, 0) };
+            if rc == 0 {
+                return true;
+            }
+            if let Some(err) = std::io::Error::last_os_error().raw_os_error()
+                && err == libc::EPERM
+            {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = name;
+        false
+    }
+}
+
+fn safe_remove_non_symlink(p: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(p) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+    if meta.is_dir() {
+        fs::remove_dir_all(p).is_ok()
+    } else {
+        fs::remove_file(p).is_ok()
+    }
+}
+
+/// Inspect stale artifacts under `<data_dir>` (`backups/pre-migration/`, dead `>1h` temp files,
+/// and scratch `extracted/` directory) without deleting anything (Issue #38).
+pub fn inspect_stale_artifacts(config: &ChronicleConfig) -> Value {
+    run_stale_artifact_gc(config, false, false).unwrap_or_else(|e| {
+        json!({
+            "error": e.to_string(),
+        })
+    })
+}
+
+/// Inspect or safely prune stale artifacts under `<data_dir>` (Issue #38).
+///
+/// **Three Ironclad Safety Gates** for `backups/pre-migration/` auto-pruning:
+/// 1. `config.backup.pre_migration_retention_days > 0` AND snapshot age >= retention days,
+/// 2. Live `verify_integrity_for_agent(..., include_raw=true)` passes with `anomaly_count == 0`
+///    (computed lazily ONLY when at least one pre-migration snapshot passes Gates 1 & 3 so
+///    `kiroku doctor` stays fast ~50 ms when nothing is ripe for pruning!),
+/// 3. At least one SHA-256-verified regular backup snapshot exists that is strictly newer than the pre-migration snapshot.
+///
+/// Never touches `models/`, active DB files, symlinks, live-lock staging dirs, or regular retained snapshots.
+/// `extracted/` is ONLY removed when `apply && include_extracted` are both explicitly true.
+pub fn run_stale_artifact_gc(
+    config: &ChronicleConfig,
+    apply: bool,
+    include_extracted: bool,
+) -> Result<Value> {
+    let now = Utc::now();
+    let retention_days = config.backup.pre_migration_retention_days;
+
+    let mut pre_mig_total_bytes = 0u64;
+    let mut pre_mig_eligible = Vec::new();
+    let mut pre_mig_preserved = Vec::new();
+    let mut pre_mig_pruned = Vec::new();
+    let mut freed_bytes = 0u64;
+
+    // Collect pre-migration entries first so we ONLY run SHA-256 backup hashing and O(raw_index)
+    // integrity verification if at least one candidate actually passed Gate 1 (age >= retention_days)!
+    let mut raw_pre_entries: Vec<(PathBuf, String, u64, Option<chrono::DateTime<Utc>>, u64)> =
+        Vec::new();
+    let pre_root = config.data_dir.join("backups").join("pre-migration");
+    if pre_root.is_dir()
+        && let Ok(rd) = fs::read_dir(&pre_root)
+    {
+        let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for p in paths {
+            let Some(name) = p.file_name().and_then(|s| s.to_str()).map(str::to_string) else {
+                continue;
+            };
+            if fs::symlink_metadata(&p)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            let sz = dir_or_file_size(&p);
+            pre_mig_total_bytes += sz;
+            let age_dt = entry_timestamp_utc(&p);
+            let age_days = age_dt
+                .map(|dt| (now - dt).num_seconds().max(0) as u64 / 86_400)
+                .unwrap_or(0);
+            raw_pre_entries.push((p, name, sz, age_dt, age_days));
+        }
+    }
+
+    let has_aged_pre_mig = retention_days > 0
+        && raw_pre_entries
+            .iter()
+            .any(|(_, _, _, _, age_days)| *age_days >= retention_days);
+    // Only pay SHA-256 hashing of the newest regular backup when an aged pre-migration snapshot
+    // is actually eligible for pruning (fast manifest+size check otherwise so `doctor` stays <100ms!).
+    let latest_regular = latest_regular_backup_timestamp(config, has_aged_pre_mig);
+
+    let pre_entries: Vec<(PathBuf, String, u64, u64, bool)> = raw_pre_entries
+        .into_iter()
+        .map(|(p, name, sz, age_dt, age_days)| {
+            let has_newer_regular = age_dt.is_some_and(|dt| latest_regular.is_some_and(|r| r > dt));
+            (p, name, sz, age_days, has_newer_regular)
+        })
+        .collect();
+
+    let needs_integrity_verify = retention_days > 0
+        && pre_entries
+            .iter()
+            .any(|(_, _, _, age_days, has_newer)| *age_days >= retention_days && *has_newer);
+
+    let db_verified_clean: Option<bool> = if needs_integrity_verify {
+        let ok = if config.db_path().is_file() {
+            Connection::open_with_flags(
+                config.db_path(),
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .ok()
+            .and_then(|conn| {
+                let _ = conn.busy_timeout(Duration::from_secs(5));
+                crate::integrity::verify_integrity_for_agent(
+                    &conn,
+                    &config.data_dir,
+                    config.integrity_key.as_deref(),
+                    None,
+                    true,
+                    None,
+                )
+                .ok()
+            })
+            .is_some_and(|v| {
+                v["ok"].as_bool() == Some(true) && v["anomaly_count"].as_u64() == Some(0)
+            })
+        } else {
+            false
+        };
+        Some(ok)
+    } else {
+        None
+    };
+
+    for (p, name, sz, age_days, has_newer_regular) in pre_entries {
+        let reason_blocked: Option<&str> = if retention_days == 0 {
+            Some("retention_disabled")
+        } else if age_days < retention_days {
+            Some("within_grace_window")
+        } else if !has_newer_regular {
+            Some("no_newer_regular_backup")
+        } else if db_verified_clean != Some(true) {
+            Some("integrity_not_verified_clean")
+        } else {
+            None
+        };
+
+        if let Some(reason) = reason_blocked {
+            pre_mig_preserved.push(json!({
+                "name": name,
+                "size_bytes": sz,
+                "age_days": age_days,
+                "reason": reason,
+            }));
+        } else {
+            pre_mig_eligible.push(json!({
+                "name": name,
+                "size_bytes": sz,
+                "age_days": age_days,
+            }));
+            if apply && safe_remove_non_symlink(&p) {
+                freed_bytes += sz;
+                pre_mig_pruned.push(name);
+            }
+        }
+    }
+
+    // Check active restore / backup locks before sweeping staging dirs so a slow live backup or
+    // restore running >1h is NEVER deleted underneath an active process!
+    let backup_lock_active =
+        crate::daemon::FileLock::try_acquire_exclusive(&config.data_dir.join(".backup.lock"))
+            .ok()
+            .flatten()
+            .is_none();
+    let restore_lock_active = crate::daemon::FileLock::try_acquire_exclusive(
+        &crate::daemon::restore_lock_path(&config.data_dir),
+    )
+    .ok()
+    .flatten()
+    .is_none();
+
+    // Dead temporary files / abandoned staging dirs older than 1 hour
+    let mut temp_candidates = Vec::new();
+    let mut temp_total_bytes = 0u64;
+    let mut temp_pruned = Vec::new();
+    let temp_cutoff = now - chrono::Duration::hours(1);
+    for scan_dir in [
+        config.data_dir.clone(),
+        config.data_dir.join("backups"),
+        config.data_dir.join("backups").join("chronicle"),
+    ] {
+        let Ok(rd) = fs::read_dir(&scan_dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !is_stale_temp_artifact(name) {
+                continue;
+            }
+            if fs::symlink_metadata(&p)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            if backup_lock_active
+                && (name.starts_with(".kiroku-backup-stage-")
+                    || name.starts_with(".kiroku-demote-")
+                    || name.starts_with(".staging-"))
+            {
+                continue;
+            }
+            if restore_lock_active && name.starts_with(".kiroku-restore-") {
+                continue;
+            }
+            if trailing_pid_is_alive(name) {
+                continue;
+            }
+            if let Some(dt) = entry_timestamp_utc(&p)
+                && dt < temp_cutoff
+            {
+                let sz = dir_or_file_size(&p);
+                temp_total_bytes += sz;
+                temp_candidates.push(json!({
+                    "path": p.to_string_lossy(),
+                    "size_bytes": sz,
+                }));
+                if apply && safe_remove_non_symlink(&p) {
+                    freed_bytes += sz;
+                    temp_pruned.push(p.to_string_lossy().to_string());
+                }
+            }
+        }
+    }
+
+    // Scratch `extracted/` directory (reported always; deleted ONLY on explicit `--apply --include-extracted`)
+    let extracted_dir = config.extracted_dir();
+    let extracted_is_real_dir = fs::symlink_metadata(&extracted_dir)
+        .map(|m| !m.file_type().is_symlink() && m.is_dir())
+        .unwrap_or(false);
+    let extracted_bytes = if extracted_is_real_dir {
+        dir_or_file_size(&extracted_dir)
+    } else {
+        0
+    };
+    let mut extracted_pruned = false;
+    if apply
+        && include_extracted
+        && extracted_is_real_dir
+        && safe_remove_non_symlink(&extracted_dir)
+    {
+        freed_bytes += extracted_bytes;
+        extracted_pruned = true;
+    }
+
+    Ok(json!({
+        "applied": apply,
+        "retention_days": retention_days,
+        "db_verified_clean": db_verified_clean,
+        "has_regular_backup": latest_regular.is_some(),
+        "pre_migration": {
+            "total_bytes": pre_mig_total_bytes,
+            "eligible": pre_mig_eligible,
+            "preserved": pre_mig_preserved,
+            "pruned": pre_mig_pruned,
+        },
+        "stale_temp": {
+            "total_bytes": temp_total_bytes,
+            "candidates": temp_candidates,
+            "pruned": temp_pruned,
+        },
+        "extracted_scratch": {
+            "exists": extracted_is_real_dir,
+            "size_bytes": extracted_bytes,
+            "pruned": extracted_pruned,
+        },
+        "freed_bytes": freed_bytes,
+    }))
 }
