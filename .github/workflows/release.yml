@@ -708,6 +708,11 @@ jobs:
     name: Publish GitHub Release (${{ needs.plan.outputs.tag }} · ${{ needs.plan.outputs.platform }})
     needs: [plan, build, build-desktop]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
     steps:
       - name: Checkout release tag docs
         uses: actions/checkout@v7
@@ -722,6 +727,7 @@ jobs:
           merge-multiple: true
 
       - name: Publish immutable GitHub Release & SHA256SUMS.txt
+        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -855,3 +861,17 @@ jobs:
             fi
             gh "${CREATE_ARGS[@]}"
           fi
+
+          {
+            echo "subject_paths<<EOF"
+            for f in "${ARCHIVES[@]}"; do
+              echo "$f"
+            done
+            echo "dist/SHA256SUMS.txt"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Attest release archives, installers & SHA256SUMS.txt (Sigstore SLSA provenance)
+        uses: actions/attest@v4
+        with:
+          subject-path: ${{ steps.publish.outputs.subject_paths }}

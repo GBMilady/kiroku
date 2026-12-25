@@ -105,6 +105,10 @@ Download the **Kiroku Chronicle** Light installer for your platform from **GitHu
     ```
   - **Linux (`x86_64`):** `.AppImage` requires `chmod +x Kiroku-Chronicle_*.AppImage` before launching (and `libfuse2` on distros without FUSE 2 installed by default).
   - **Windows:** If SmartScreen warns on the unsigned NSIS installer, click **More info → Run anyway** (or unblock the downloaded `.exe` via file Properties / `Unblock-File`).
+  - **Cryptographic provenance verification (all CLI archives, Desktop installers & `SHA256SUMS.txt`):** Every release artifact is signed with free Sigstore SLSA build provenance attestations (`actions/attest@v4`) — verify any download via:
+    ```bash
+    gh attestation verify <downloaded-file> --repo GBMilady/kiroku
+    ```
 - **Existing CLI users:** Chronicle discovers existing stores automatically and runs a 4-step Splash Upgrade Sync (see [UPGRADING.md](UPGRADING.md#cli--kiroku-chronicle-desktop-migration--rollback) and [desktop/README.md](desktop/README.md)).
 
 ### Agent-Assisted Setup (Fastest for CLI / Harnesses)
