@@ -8298,17 +8298,31 @@
     const rightHost = $('dream-rigor-host');
     clear(rightHost);
 
+    const rigorMode = String(d.rigor_mode || 'off').toLowerCase();
+    const rigorOff = rigorMode === 'off';
+    const lockRow = (row, locked, tip) => {
+      if (!locked) return row;
+      row.classList.add('is-locked');
+      if (tip) row.title = tip;
+      row.querySelectorAll('button, input, select, textarea').forEach((n) => {
+        n.disabled = true;
+        n.setAttribute('aria-disabled', 'true');
+      });
+      return row;
+    };
+
     let statusBanner = null;
     if (rig && rig.has_schema) {
       statusBanner = el('div', 'rigor-status-banner');
       const stats = el('div', 'rigor-stats-strip');
       [
-        ['TAGGED', fmtNum(rig.tagged_episodes + rig.tagged_facts)],
-        ['EV LINKS', fmtNum(rig.evidence_links)],
-        ['TRANSITIONS', fmtNum(rig.transitions_count)],
-        ['OPEN CUES', fmtNum(rig.open_cues_count)],
-      ].forEach(([k, v]) => {
+        ['CLAIMS TAGGED', fmtNum(rig.tagged_episodes + rig.tagged_facts), 'Episodes & facts with confidence tags'],
+        ['EVIDENCE LINKS', fmtNum(rig.evidence_links), 'Citations & corroboration edges'],
+        ['STATUS CHANGES', fmtNum(rig.transitions_count), 'Epistemic reclassifications (e.g. inferred → confirmed)'],
+        ['REVIEW CUES', fmtNum(rig.open_cues_count), 'Open drift audits & morning eureka cues'],
+      ].forEach(([k, v, tip]) => {
         const cell = el('div', 'rigor-stat-cell');
+        cell.title = tip;
         cell.append(el('span', 'meta-k', k), el('span', 'mono-strong', v));
         stats.appendChild(cell);
       });
@@ -8316,13 +8330,22 @@
 
       const ent = rig.entropy;
       if (ent && ent.total_tagged > 0) {
+        const minSamples = Number(d.rigor_entropy_min_samples || 10);
+        const hasEnough = ent.total_tagged >= minSamples;
         const entHead = el('div', 'hero-card-row');
+        const leftLbl = hasEnough
+          ? `CONFIDENCE MIX · H=${ent.normalized_entropy.toFixed(2)}`
+          : 'CONFIDENCE MIX';
+        const leftEl = el('span', 'meta-k', leftLbl);
+        leftEl.title = hasEnough
+          ? `Normalized Shannon entropy across ${ent.total_tagged} tagged claims (0 = single tag, 1 = balanced)`
+          : `Needs ${minSamples}+ tagged claims for balance check (${ent.total_tagged}/${minSamples})`;
         entHead.append(
-          el('span', 'meta-k', `TAG ENTROPY · H=${ent.normalized_entropy.toFixed(2)}`),
+          leftEl,
           el('span', ent.collapsed ? 'pin-pill' : 'mono-dim',
             ent.collapsed
-              ? `COLLAPSE RISK (${(ent.dominant_tag || '').toUpperCase()} ${Math.round(ent.dominant_share * 100)}%)`
-              : `${ent.confirmed} conf · ${ent.inferred} inf · ${ent.speculation} spec · ${ent.refuted} ref`)
+              ? `COLLAPSE RISK · ${(ent.dominant_tag || '').toUpperCase()} ${Math.round(ent.dominant_share * 100)}%`
+              : `${ent.confirmed} confirmed · ${ent.inferred} inferred · ${ent.speculation} speculative · ${ent.refuted} refuted`)
         );
         statusBanner.appendChild(entHead);
         const bar = el('div', 'entropy-bar');
@@ -8336,7 +8359,7 @@
           const seg = el('div', 'entropy-seg');
           seg.style.width = `${(c / ent.total_tagged) * 100}%`;
           seg.style.background = epistemicColor(k);
-          seg.title = `${k}: ${c}`;
+          seg.title = `${k}: ${c} (${Math.round((c / ent.total_tagged) * 100)}%)`;
           bar.appendChild(seg);
         });
         statusBanner.appendChild(bar);
@@ -8363,62 +8386,179 @@
         });
         statusBanner.appendChild(clist);
       } else {
-        statusBanner.appendChild(el('div', 'mono-dim', 'No drift or eureka cues.'));
+        statusBanner.appendChild(el('div', 'mono-dim', 'No open drift or eureka cues.'));
       }
     }
 
+    const rigorOffTip = 'Enable Research Rigor (Advisory or Strict)';
     const gR1 = el('div', 'cfg-group');
     gR1.appendChild(makeGroupTitle('MODE & SCOPE (`[rigor]`)'));
     const selMode = makeSelect(
       [
-        { value: 'off', label: 'OFF', sub: 'Zero-friction default', color: token('text-muted') },
-        { value: 'advisory', label: 'ADVISORY', sub: 'Prior-art + soft nudges', color: token('cyan') },
-        { value: 'strict', label: 'STRICT', sub: 'Evidence-gated claims', color: token('magenta') },
+        {
+          value: 'off',
+          label: 'DISABLED',
+          desc: 'No epistemic checks or write-time nudges (default)',
+          color: token('text-muted'),
+        },
+        {
+          value: 'advisory',
+          label: 'ADVISORY',
+          desc: 'Surface prior art & soft warnings on write — never blocks',
+          color: token('cyan'),
+        },
+        {
+          value: 'strict',
+          label: 'STRICT',
+          desc: 'Require cited evidence before marking empirical claims confirmed',
+          color: token('magenta'),
+        },
       ],
-      d.rigor_mode || 'off',
-      (nextVal) => { d.rigor_mode = nextVal; renderSettingsDiff(); }
+      rigorMode,
+      (nextVal) => {
+        d.rigor_mode = nextVal;
+        renderDreaming();
+      }
     );
-    gR1.appendChild(makeRow('Rigor Mode (`rigor.mode`)', 'Default `off` keeps everyday memory friction-free. `advisory` adds prior-art; `strict` requires evidence on confirmed empirical claims.', selMode));
+    gR1.appendChild(makeRow(
+      'Rigor Mode (`rigor.mode`)',
+      'Controls whether empirical engineering & research writes receive prior-art checks or evidence gates.',
+      selMode
+    ));
 
     const selFactScope = makeSelect(
       [
-        { value: 'non_user_group', label: 'NON_USER_GROUP', sub: 'Empirical facts only' },
-        { value: 'projects_only', label: 'PROJECTS_ONLY', sub: 'Allowlisted projects' },
-        { value: 'off', label: 'OFF', sub: 'Episodes only' },
+        {
+          value: 'non_user_group',
+          label: 'GROUP FACTS',
+          desc: 'Check shared engineering & research facts (personal & user facts always exempt)',
+          color: token('cyan'),
+        },
+        {
+          value: 'projects_only',
+          label: 'PROJECT FACTS ONLY',
+          desc: 'Only check facts belonging to projects in the allowlist below',
+          color: token('emerald'),
+        },
+        {
+          value: 'off',
+          label: 'EPISODES ONLY',
+          desc: 'Skip facts — apply rigor checks to episodes only',
+          color: token('text-muted'),
+        },
       ],
       d.rigor_fact_scope || 'non_user_group',
-      (nextVal) => { d.rigor_fact_scope = nextVal; renderSettingsDiff(); }
+      (nextVal) => { d.rigor_fact_scope = nextVal; renderSettingsDiff(); },
+      { disabled: rigorOff }
     );
-    gR1.appendChild(makeRow('Fact Scope (`rigor.fact_scope`)', 'Soul boundary always exempts personal, relational, creative, self_model, and user facts.', selFactScope));
-
-    gR1.appendChild(makeRow(
-      'Empirical Categories (`rigor.categories`)',
-      'Categories where rigor applies when mode is not `off`.',
-      makeTagAutocomplete(d.rigor_categories || [], categorySuggestions(), 'Add a category…', (v) => { d.rigor_categories = v; })
+    gR1.appendChild(lockRow(
+      makeRow(
+        'Fact Scope (`rigor.fact_scope`)',
+        'Which facts receive rigor checks. Personal, relational, creative, self_model, and user facts are always exempt.',
+        selFactScope
+      ),
+      rigorOff,
+      rigorOffTip
     ));
-    gR1.appendChild(makeRow(
-      'Project Allowlist (`rigor.projects`)',
-      'Limits rigor to these projects. Empty covers every project in the categories above.',
-      makeTagAutocomplete(d.rigor_projects || [], projectSuggestions(), 'All projects', (v) => { d.rigor_projects = v; })
+
+    gR1.appendChild(lockRow(
+      makeRow(
+        'Empirical Categories (`rigor.categories`)',
+        'Episode categories subject to rigor checks.',
+        makeTagAutocomplete(d.rigor_categories || [], categorySuggestions(), 'Add a category…', (v) => { d.rigor_categories = v; })
+      ),
+      rigorOff,
+      rigorOffTip
+    ));
+    gR1.appendChild(lockRow(
+      makeRow(
+        'Project Allowlist (`rigor.projects`)',
+        'Limit checks to specific projects. Empty covers every project in the categories above.',
+        makeTagAutocomplete(d.rigor_projects || [], projectSuggestions(), 'All projects', (v) => { d.rigor_projects = v; })
+      ),
+      rigorOff,
+      rigorOffTip
     ));
 
     const gR2 = el('div', 'cfg-group');
     gR2.appendChild(makeGroupTitle('PRIOR ART, GATES & SLEEP DISCOVERY'));
-    gR2.appendChild(makeRow('Mechanical Prior-Art Lookup on Write', 'Fast local hybrid search on in-scope writes to surface prior art & contradictions.', makeToggle(d.rigor_prior_art_on_write, (v) => { d.rigor_prior_art_on_write = v; })));
-    gR2.appendChild(makeRow(
-      'Prior-Art Top-K (`rigor.prior_art_top_k`)',
-      'Number of prior-art matches returned on in-scope writes (1..10).',
-      makeStepper(d.rigor_prior_art_top_k, { min: 1, max: 10, step: 1 }, (v) => { d.rigor_prior_art_top_k = v; })
+    gR2.appendChild(lockRow(
+      makeRow(
+        'Mechanical Prior-Art Lookup on Write',
+        'Fast local hybrid search on in-scope writes to surface prior art & contradictions.',
+        makeToggle(d.rigor_prior_art_on_write, (v) => {
+          d.rigor_prior_art_on_write = v;
+          renderDreaming();
+        })
+      ),
+      rigorOff,
+      rigorOffTip
     ));
-    gR2.appendChild(makeRow('Gate Pinned Unverified Claims', 'Flags pinned empirical episodes lacking `confirmed` status during drift audits.', makeToggle(d.rigor_gate_pinned_unverified, (v) => { d.rigor_gate_pinned_unverified = v; })));
-    gR2.appendChild(makeRow('Gate Load-Bearing Speculation', 'Flags unverified hypotheses depended upon by downstream episodes or facts.', makeToggle(d.rigor_gate_core_speculation, (v) => { d.rigor_gate_core_speculation = v; })));
-    gR2.appendChild(makeRow('Sleep Drift & Premise Audit', 'Audits unverified load-bearing premises and circular corroboration during sleep.', makeToggle(d.rigor_sleep_drift_audit, (v) => { d.rigor_sleep_drift_audit = v; })));
-    gR2.appendChild(makeRow('Morning Eureka Reopen Sweep', 'Matches fresh breakthroughs against parked `reconsider_if` hypotheses.', makeToggle(d.rigor_sleep_eureka_sweep, (v) => { d.rigor_sleep_eureka_sweep = v; })));
-    gR2.appendChild(makeRow('Wake Idle Sleep on Eureka', 'Keep OFF to hitchhike only on already-due sleep cycles (zero idle tokens).', makeToggle(d.rigor_eureka_wake_sleep, (v) => { d.rigor_eureka_wake_sleep = v; })));
-    gR2.appendChild(makeRow(
-      'Tag-Entropy Minimum Samples',
-      'Minimum tagged empirical items before flagging tag distribution collapse.',
-      makeStepper(d.rigor_entropy_min_samples, { min: 2, max: 200, step: 1 }, (v) => { d.rigor_entropy_min_samples = v; })
+    gR2.appendChild(lockRow(
+      makeRow(
+        'Prior-Art Top-K (`rigor.prior_art_top_k`)',
+        'Number of prior-art matches returned on in-scope writes (1..10).',
+        makeStepper(d.rigor_prior_art_top_k, { min: 1, max: 10, step: 1 }, (v) => { d.rigor_prior_art_top_k = v; })
+      ),
+      rigorOff || !d.rigor_prior_art_on_write,
+      rigorOff ? rigorOffTip : 'Enable Prior-Art Lookup on Write'
+    ));
+    gR2.appendChild(lockRow(
+      makeRow(
+        'Gate Pinned Unverified Claims',
+        'Flags pinned empirical episodes lacking `confirmed` status during drift audits.',
+        makeToggle(d.rigor_gate_pinned_unverified, (v) => { d.rigor_gate_pinned_unverified = v; })
+      ),
+      rigorOff,
+      rigorOffTip
+    ));
+    gR2.appendChild(lockRow(
+      makeRow(
+        'Gate Load-Bearing Speculation',
+        'Flags unverified hypotheses depended upon by downstream episodes or facts.',
+        makeToggle(d.rigor_gate_core_speculation, (v) => { d.rigor_gate_core_speculation = v; })
+      ),
+      rigorOff,
+      rigorOffTip
+    ));
+    gR2.appendChild(lockRow(
+      makeRow(
+        'Sleep Drift & Premise Audit',
+        'Audits unverified load-bearing premises and circular corroboration during sleep.',
+        makeToggle(d.rigor_sleep_drift_audit, (v) => { d.rigor_sleep_drift_audit = v; })
+      ),
+      rigorOff,
+      rigorOffTip
+    ));
+    gR2.appendChild(lockRow(
+      makeRow(
+        'Morning Eureka Reopen Sweep',
+        'Matches fresh breakthroughs against parked `reconsider_if` hypotheses.',
+        makeToggle(d.rigor_sleep_eureka_sweep, (v) => {
+          d.rigor_sleep_eureka_sweep = v;
+          renderDreaming();
+        })
+      ),
+      rigorOff,
+      rigorOffTip
+    ));
+    gR2.appendChild(lockRow(
+      makeRow(
+        'Wake Idle Sleep on Eureka',
+        'Keep OFF to hitchhike only on already-due sleep cycles (zero idle tokens).',
+        makeToggle(d.rigor_eureka_wake_sleep, (v) => { d.rigor_eureka_wake_sleep = v; })
+      ),
+      rigorOff || !d.rigor_sleep_eureka_sweep,
+      rigorOff ? rigorOffTip : 'Enable Morning Eureka Reopen Sweep'
+    ));
+    gR2.appendChild(lockRow(
+      makeRow(
+        'Confidence Balance Min Samples',
+        'Minimum tagged claims before checking for confidence tag collapse.',
+        makeStepper(d.rigor_entropy_min_samples, { min: 2, max: 200, step: 1 }, (v) => { d.rigor_entropy_min_samples = v; })
+      ),
+      rigorOff,
+      rigorOffTip
     ));
 
     if (statusBanner) rightHost.appendChild(statusBanner);

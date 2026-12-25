@@ -7079,8 +7079,8 @@ fn apply_validated_config_change(
         }
         ("rigor", "fact_scope") => {
             let s = json_as_str(val, &field)?.trim().to_ascii_lowercase();
-            if !matches!(s.as_str(), "non_user_group" | "projects_only" | "all") {
-                anyhow::bail!("{field} must be one of non_user_group, projects_only, all");
+            if !matches!(s.as_str(), "non_user_group" | "projects_only" | "off") {
+                anyhow::bail!("{field} must be one of non_user_group, projects_only, off");
             }
             toml_edit::value(s)
         }
