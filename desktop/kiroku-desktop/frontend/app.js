@@ -139,10 +139,10 @@
   }
 
   const VIEW_META = {
-    chronicle: { title: 'CHRONICLE', sub: 'EPISODES, CHAPTERS, AND RAW TRANSCRIPTS ACROSS EVERY LINEAGE' },
-    graph:     { title: 'CAUSAL GRAPH', sub: 'CAUSAL LINKS AND EVIDENCE CHAINS ACROSS RECORDED MEMORY' },
+    chronicle: { title: 'CHRONICLE', sub: 'EPISODES, CHAPTERS, AND RAW TRANSCRIPTS' },
+    graph:     { title: 'CAUSAL GRAPH', sub: 'LINKS AND EVIDENCE CHAINS ACROSS MEMORIES' },
     memory:    { title: 'MEMORY CORE', sub: 'ALWAYS-HOT CORE SECTIONS AND BI-TEMPORAL FACTS' },
-    dreaming:  { title: 'DREAMING', sub: 'SLEEP CONSOLIDATION, PER-AGENT PERMISSIONS, AND RESEARCH RIGOR' },
+    dreaming:  { title: 'DREAMING', sub: 'SLEEP CONSOLIDATION AND RESEARCH RIGOR' },
     ops:       { title: 'OPS & MCP', sub: 'CRYPTOGRAPHIC CHAIN SEALS, DAEMON STATUS, AND HARNESS SETUP' },
     settings:  { title: 'SETTINGS', sub: 'DEFAULTS, WATCHER, BACKUPS, AND TRANSPORT SECURITY' },
   };
@@ -5660,9 +5660,22 @@
 
     const metaEl = $('fact-ledger-meta');
     if (metaEl) {
-      metaEl.textContent = filtered.length
-        ? `${fmtNum(filtered.length)} fact${filtered.length === 1 ? '' : 's'} · ${fmtNum(groups.length)} ${groups.length === 1 ? 'entity' : 'entities'}`
-        : (state.facts.length ? '0 matching' : '');
+      clear(metaEl);
+      if (filtered.length) {
+        metaEl.classList.remove('hidden');
+        metaEl.append(
+          el('span', 'fact-meta-num', fmtNum(filtered.length)),
+          el('span', 'fact-meta-lbl', filtered.length === 1 ? 'FACT' : 'FACTS'),
+          el('span', 'fact-meta-sep', '/'),
+          el('span', 'fact-meta-num', fmtNum(groups.length)),
+          el('span', 'fact-meta-lbl', groups.length === 1 ? 'ENTITY' : 'ENTITIES')
+        );
+      } else if (state.facts.length) {
+        metaEl.classList.remove('hidden');
+        metaEl.append(el('span', 'fact-meta-lbl', '0 MATCHING'));
+      } else {
+        metaEl.classList.add('hidden');
+      }
     }
 
     clear(host);
