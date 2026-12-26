@@ -2842,7 +2842,7 @@
       sw.style.background = colorFor(hovered.agent_id);
       wrap.append(
         sw,
-        el('span', null, hovered.agent_id.toUpperCase()),
+        el('span', null, displayNameFor(hovered.agent_id).toUpperCase()),
         el('span', 'hatch-live-meta', `· ${fmtNum(hovered.episodes)} EP (${hovered.pct}%)`)
       );
       out.appendChild(wrap);
@@ -2860,7 +2860,7 @@
       const sw = el('span', 'hatch-sw');
       sw.style.background = colorFor(state.selectedAuthor);
       const detail = sel ? ` · ${fmtNum(sel.episodes)} EP (${sel.pct}%)` : '';
-      btn.append(sw, el('span', null, `${state.selectedAuthor.toUpperCase()}${detail} ×`));
+      btn.append(sw, el('span', null, `${displayNameFor(state.selectedAuthor).toUpperCase()}${detail} ×`));
       btn.addEventListener('click', () => setAuthorFilter(null));
       out.appendChild(btn);
       return;
@@ -3997,7 +3997,7 @@
       const top = el('div', 'hub-top');
       const authWrap = el('span', 'lbar-ident');
       authWrap.appendChild(makeAgentAvatar(h.author_agent, { size: 19 }));
-      const auth = el('span', 'lbar-name', h.author_agent);
+      const auth = el('span', 'lbar-name', displayNameFor(h.author_agent));
       auth.style.color = colorFor(h.author_agent);
       authWrap.appendChild(auth);
       const rightMeta = el('span', 'hub-meta-r');
@@ -4858,9 +4858,9 @@
     if (!filterable) state.scopeFilter = '';
     if ($('scope-filter-input').value !== state.scopeFilter) $('scope-filter-input').value = state.scopeFilter;
     const q = state.scopeFilter.trim().toLowerCase();
-    const shown = scopes.filter((sc) => sc.toLowerCase().includes(q));
+    const shown = scopes.filter((sc) => sc.toLowerCase().includes(q) || displayNameFor(sc).toLowerCase().includes(q));
     $('scope-filter-count').textContent = q ? `${shown.length} of ${scopes.length}` : `${scopes.length} scopes`;
-    const sig = `${shown.map((sc) => `${sc}:${avatarSigFor(sc)}`).join(',')}|${state.selectedScope || ''}|${state.theme}`;
+    const sig = `${shown.map((sc) => `${sc}:${displayNameFor(sc)}:${avatarSigFor(sc)}`).join(',')}|${state.selectedScope || ''}|${state.theme}`;
     if (!force && sig === lastCoreTabsSig && host.childElementCount > 0) return;
     lastCoreTabsSig = sig;
     clear(host);
@@ -4869,7 +4869,10 @@
       const btn = el('button', 'scope-tab' + (sc === state.selectedScope ? ' active' : ''));
       btn.type = 'button';
       btn.dataset.scope = sc;
-      btn.append(makeAgentAvatar(sc, { size: 17 }), el('span', '', sc));
+      const scLow = sc.toLowerCase();
+      const scLabel = (scLow === 'group' || scLow === 'user') ? sc : displayNameFor(sc);
+      if (scLabel.toLowerCase() !== scLow) btn.title = `${scLabel} (${sc})`;
+      btn.append(makeAgentAvatar(sc, { size: 17 }), el('span', '', scLabel));
       btn.addEventListener('click', () => selectScope(sc));
       host.appendChild(btn);
     });
@@ -4919,10 +4922,11 @@
     if (!aid) return null;
     const chip = el('span', 'core-editor-chip');
     chip.appendChild(makeAgentAvatar(aid, { size: 15, cornerBadge: false }));
-    const nm = el('span', '', aid);
+    const lbl = displayNameFor(aid);
+    const nm = el('span', '', lbl);
     nm.style.color = colorFor(aid);
     chip.appendChild(nm);
-    chip.title = `Edited by ${displayNameFor(aid)}`;
+    chip.title = lbl.toLowerCase() !== aid.toLowerCase() ? `Edited by ${lbl} (${aid})` : `Edited by ${lbl}`;
     return chip;
   }
 
@@ -5291,10 +5295,12 @@
   function makeFactScopePill(scope) {
     const sc = String(scope || 'group').toLowerCase();
     const cls = sc === 'group' ? ' group' : sc === 'user' ? ' user' : '';
-    const pill = el('span', `fact-scope-pill${cls}`, sc.toUpperCase());
+    const label = (sc === 'group' || sc === 'user') ? sc.toUpperCase() : displayNameFor(sc).toUpperCase();
+    const pill = el('span', `fact-scope-pill${cls}`, label);
     if (sc !== 'group' && sc !== 'user') {
       pill.style.borderColor = colorFor(sc);
       pill.style.color = colorFor(sc);
+      if (label.toLowerCase() !== sc) pill.title = `${displayNameFor(sc)} (${sc})`;
     }
     return pill;
   }
@@ -6149,8 +6155,10 @@
             scCell.appendChild(nameEl);
           } else {
             scCell.appendChild(makeAgentAvatar(h.scope, { size: 18 }));
-            const nameEl = el('span', 'seal-scope-name', h.scope.toUpperCase());
+            const scLbl = displayNameFor(h.scope);
+            const nameEl = el('span', 'seal-scope-name', scLbl.toUpperCase());
             nameEl.style.color = colorFor(h.scope);
+            if (scLbl.toLowerCase() !== String(h.scope || '').toLowerCase()) nameEl.title = `${scLbl} (${h.scope})`;
             scCell.appendChild(nameEl);
           }
 
@@ -6378,7 +6386,7 @@
       row.appendChild(el('span', `reconcile-badge ${st}`, badge));
       const right = el('div');
       const head = el('div', 'lbar-ident');
-      const nm = el('span', 'mono-strong', (r.agent_id || 'agent').toUpperCase());
+      const nm = el('span', 'mono-strong', displayNameFor(r.agent_id || 'agent').toUpperCase());
       nm.style.color = colorFor(r.agent_id);
       head.append(makeAgentAvatar(r.agent_id, { size: 18 }), nm, el('span', 'mono-dim', [r.harness, r.model, r.tool_policy].filter(Boolean).join(' · ')));
       right.appendChild(head);
@@ -8596,7 +8604,7 @@
             const c = colorFor(ag);
             const chip = el('span', 'lineage-stat-pill');
             chip.style.borderLeftColor = c;
-            const lbl = el('span', 'lineage-stat-name', ag.toUpperCase());
+            const lbl = el('span', 'lineage-stat-name', displayNameFor(ag).toUpperCase());
             lbl.style.color = c;
             chip.append(makeAgentAvatar(ag, { size: 18 }), lbl, el('span', 'lineage-stat-num', fmtNum(n)));
             lbar.appendChild(chip);
@@ -9146,11 +9154,12 @@
         const usable = SLEEP_HARNESSES.includes(detected);
         const row = el('button', 'agent-picker-row');
         row.type = 'button';
-        const name = el('span', 'mono-strong', id.toUpperCase());
+        const disp = displayNameFor(id);
+        const name = el('span', 'mono-strong', disp.toUpperCase());
         name.style.color = colorFor(id);
         const label = el('span', 'lbar-ident');
         label.append(makeAgentAvatar(id, { size: 22 }), name);
-        if (ident && ident.display_name && !sameAgent(ident.display_name, id)) label.appendChild(el('span', 'mono-dim', ident.display_name));
+        if (!sameAgent(disp, id)) label.appendChild(el('span', 'mono-dim', id));
         row.append(label, el('span', 'mono-dim', usable ? detected : 'pick harness'));
         row.addEventListener('click', (e) => {
           e.stopPropagation();
@@ -9592,7 +9601,9 @@
         const head = el('div', 'dream-agent-head');
         const idBox = el('div', 'dream-agent-id');
         idBox.appendChild(makeAgentAvatar(sa.agent_id, { size: 34, harness: sa.harness, cornerBadge: true }));
-        const agName = el('span', 'mono-strong', sa.agent_id.toUpperCase());
+        const agDisp = displayNameFor(sa.agent_id);
+        const agName = el('span', 'mono-strong', agDisp.toUpperCase());
+        if (!sameAgent(agDisp, sa.agent_id)) agName.title = `${agDisp} (${sa.agent_id})`;
         agName.style.color = colorFor(sa.agent_id);
         const isHermes = ['hermes', 'hermes-agent'].includes((sa.harness || '').trim().toLowerCase());
         const runtime = el('span', 'mono-dim');
@@ -9978,7 +9989,7 @@
           const kindLabel = c.cue_kind.replace(/_/g, ' ').toUpperCase();
           const leftWrap = el('span', 'lbar-ident');
           leftWrap.appendChild(makeAgentAvatar(c.agent_id, { size: 18 }));
-          const left = el('span', 'mono-strong', `${kindLabel} · ${c.agent_id.toUpperCase()}`);
+          const left = el('span', 'mono-strong', `${kindLabel} · ${displayNameFor(c.agent_id).toUpperCase()}`);
           left.style.color = colorFor(c.agent_id);
           leftWrap.appendChild(left);
           const right = el('span', 'lbar-ident');
@@ -10859,10 +10870,11 @@
     grok: 'Grok',
     savant: 'SubQ Savant',
     astra: 'Sol / Astra',
-    qwen: 'Qwen4-Cyber',
+    qwen: 'Nei-chan',
     leona: 'Leona',
-    carbon: 'Carbon',
+    carbon: 'Carbon-chan',
     helium: 'Helium-chan',
+    hydrogen: 'Hydrogen-chan',
   };
 
   function lineageNameFor(id) {
@@ -11065,10 +11077,11 @@
       .filter((id) => id && !NON_AGENTS.has(id.toLowerCase()));
     return ids.map((id) => {
       const ident = agentIdentityFor(id);
-      const sub = ident && ident.display_name && !sameAgent(ident.display_name, id)
-        ? ident.display_name
-        : (ident && ident.harness) || '';
-      return { value: id, label: id.toUpperCase(), sub, agentId: id };
+      const disp = displayNameFor(id);
+      const subParts = [];
+      if (!sameAgent(disp, id)) subParts.push(id);
+      if (ident && ident.harness) subParts.push(ident.harness);
+      return { value: id, label: disp.toUpperCase(), sub: subParts.join(' · '), agentId: id };
     });
   }
 
@@ -11714,9 +11727,13 @@
 
         const top = el('div', 'lineage-reg-head');
         const idWrap = el('div', 'lbar-ident');
-        const name = el('span', 'mono-strong', entry.id.toUpperCase());
+        const entryDisp = displayNameFor(entry.id);
+        const name = el('span', 'mono-strong', entryDisp.toUpperCase());
         name.style.color = colorFor(entry.id);
         idWrap.append(makeAgentAvatar(entry.id, { size: 24 }), name);
+        if (!sameAgent(entryDisp, entry.id)) {
+          idWrap.appendChild(el('span', 'mono-dim', entry.id));
+        }
         if (d.default_agent_id && d.default_agent_id.toLowerCase() === entry.id) {
           idWrap.appendChild(el('span', 'link-pill', 'DEFAULT'));
         }
@@ -14157,14 +14174,17 @@
         hint: 'KEYS',
         run: () => jumpToSetting('keybinds', kb.label),
       })),
-      ...(((state.overview && state.overview.lineages) || []).map((l) => ({
-        group: 'LINEAGES',
-        label: `Lineage & Avatar: ${l.agent_id}`,
-        sub: 'Lineages / Avatars · Aliases & 1:1 Cropper',
-        keywords: `lineage agent avatar pfp alias ${l.agent_id} ${l.display_name || ''}`,
-        hint: 'AGENT',
-        run: () => jumpToSetting('lineages', l.agent_id),
-      }))),
+      ...(((state.overview && state.overview.lineages) || []).map((l) => {
+        const disp = displayNameFor(l.agent_id);
+        return {
+          group: 'LINEAGES',
+          label: `Lineage & Avatar: ${disp}`,
+          sub: 'Lineages / Avatars · Aliases & 1:1 Cropper',
+          keywords: `lineage agent avatar pfp alias ${l.agent_id} ${disp}`,
+          hint: 'AGENT',
+          run: () => jumpToSetting('lineages', l.agent_id),
+        };
+      })),
     ];
 
     const scored = [];
@@ -14373,29 +14393,30 @@
       });
     }
     ((state.overview && state.overview.lineages) || []).forEach((l) => {
-      const name = l.display_name && l.display_name.toLowerCase() !== l.agent_id.toLowerCase() ? ` (${l.display_name})` : '';
+      const disp = displayNameFor(l.agent_id);
+      const idTag = disp.toLowerCase() !== l.agent_id.toLowerCase() ? ` (${l.agent_id})` : '';
       items.push({
         group: 'LINEAGES',
-        label: `Filter Chronicle: ${l.agent_id}${name}`,
+        label: `Filter Chronicle: ${disp}${idTag}`,
         sub: `01 Chronicle · ${fmtNum(l.episodes)} ${l.episodes === 1 ? 'episode' : 'episodes'}`,
         val: `${fmtNum(l.episodes)} EP`,
-        keywords: `filter lineage agent episodes ${l.agent_id} ${l.display_name || ''}`,
+        keywords: `filter lineage agent episodes ${l.agent_id} ${disp}`,
         hint: 'FILTER',
         run: () => { switchView('chronicle'); setAuthorFilter(l.agent_id); },
       });
       items.push({
         group: 'LINEAGES',
-        label: `Core Memory: ${l.agent_id}${name}`,
+        label: `Core Memory: ${disp}${idTag}`,
         sub: '03 Memory & Facts · Tier 1 self_core',
-        keywords: `core memory self_core profile identity ${l.agent_id} ${l.display_name || ''}`,
+        keywords: `core memory self_core profile identity ${l.agent_id} ${disp}`,
         hint: 'CORE',
         run: () => { state.selectedScope = l.agent_id; switchView('memory'); },
       });
       items.push({
         group: 'LINEAGES',
-        label: `Change & Crop Avatar: ${l.agent_id}${name}`,
+        label: `Change & Crop Avatar: ${disp}${idTag}`,
         sub: 'Lineages / Avatars · 1:1 Square Editor',
-        keywords: `avatar pfp icon photo image crop picture ${l.agent_id} ${l.display_name || ''}`,
+        keywords: `avatar pfp icon photo image crop picture ${l.agent_id} ${disp}`,
         hint: 'AVATAR',
         run: () => { jumpToSetting('lineages', l.agent_id); openAvatarPicker(l.agent_id); },
       });
@@ -15397,7 +15418,7 @@
       main.appendChild(appendHighlighted(el('div', 'spot-title'), hit.title || hit.id, re));
       if (hit.excerpt) main.appendChild(appendHighlighted(el('div', 'spot-excerpt'), hit.excerpt, re));
       const foot = el('div', 'ep-meta');
-      const who = el('span', 'spot-agent', hit.author_agent);
+      const who = el('span', 'spot-agent', displayNameFor(hit.author_agent));
       who.style.color = colorFor(hit.author_agent);
       foot.appendChild(who);
       if (hit.occurred_at || hit.date) foot.appendChild(stampEl(hit.occurred_at || hit.date, 'full', ''));
