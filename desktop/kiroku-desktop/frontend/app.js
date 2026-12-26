@@ -139,7 +139,7 @@
   }
 
   const VIEW_META = {
-    chronicle: { title: 'CHRONICLE', sub: 'EPISODES, CHAPTERS, AND RAW TRANSCRIPTS' },
+    chronicle: { title: 'CHRONICLE', sub: 'LIVING MEMORY ARCHIVE' },
     graph:     { title: 'CAUSAL GRAPH', sub: 'LINKS AND EVIDENCE CHAINS ACROSS MEMORIES' },
     memory:    { title: 'MEMORY CORE', sub: 'ALWAYS-HOT CORE SECTIONS AND BI-TEMPORAL FACTS' },
     dreaming:  { title: 'DREAMING', sub: 'SLEEP CONSOLIDATION AND RESEARCH RIGOR' },
