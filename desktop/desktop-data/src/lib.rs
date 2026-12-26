@@ -1303,63 +1303,74 @@ fn select_existing_db_candidate(
     if existing.is_empty() {
         return None;
     }
-    // 0. If the CLI default directory already has a non-empty DB, prefer it over a stray live
-    //    daemon in a secondary path (follow a secondary live daemon only when default_dir has no store).
-    if let Some(def_dir) = default_dir {
-        let same_dir = |a: &Path, b: &Path| -> bool {
-            if a == b {
-                return true;
-            }
-            match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-                (Ok(ca), Ok(cb)) => ca == cb,
-                _ => false,
-            }
-        };
-        let in_default: Vec<PathBuf> = existing
+    let same_dir = |a: &Path, b: &Path| -> bool {
+        if a == b {
+            return true;
+        }
+        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(ca), Ok(cb)) => ca == cb,
+            _ => false,
+        }
+    };
+    let in_default = |p: &Path| -> bool {
+        default_dir.is_some_and(|def_dir| p.parent().is_some_and(|dir| same_dir(dir, def_dir)))
+    };
+    let prefer_chronicle = |mut list: Vec<PathBuf>| -> Option<PathBuf> {
+        if let Some(chronicle) = list
             .iter()
-            .filter(|p| p.parent().is_some_and(|dir| same_dir(dir, def_dir)))
+            .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("chronicle.db"))
+        {
+            return Some(chronicle.clone());
+        }
+        list.drain(..).next()
+    };
+
+    // 0. Live running daemon ALWAYS wins (preferring `default_dir` first if it is also live) so
+    //    Chronicle never ignores an active daemon to spawn a duplicate daemon on an empty/idle dir.
+    let live: Vec<PathBuf> = existing
+        .iter()
+        .filter(|p| p.parent().is_some_and(|dir| probe_daemon_live(dir).0))
+        .cloned()
+        .collect();
+    if !live.is_empty() {
+        let live_in_default: Vec<PathBuf> =
+            live.iter().filter(|p| in_default(p)).cloned().collect();
+        if !live_in_default.is_empty() {
+            return prefer_chronicle(live_in_default);
+        }
+        return prefer_chronicle(live);
+    }
+
+    // 1. Configured stores (`config.toml` present) beat unconfigured stub DBs (e.g. a bare
+    //    `~/.local/share/kiroku/kiroku.db` created before `kiroku init`), preferring `default_dir`.
+    let configured: Vec<PathBuf> = existing
+        .iter()
+        .filter(|p| {
+            p.parent()
+                .is_some_and(|dir| dir.join("config.toml").is_file())
+        })
+        .cloned()
+        .collect();
+    if !configured.is_empty() {
+        let cfg_in_default: Vec<PathBuf> = configured
+            .iter()
+            .filter(|p| in_default(p))
             .cloned()
             .collect();
-        if !in_default.is_empty() {
-            if let Some(chronicle) = in_default
-                .iter()
-                .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("chronicle.db"))
-            {
-                return Some(chronicle.clone());
-            }
-            return in_default.into_iter().next();
+        if !cfg_in_default.is_empty() {
+            return prefer_chronicle(cfg_in_default);
         }
+        return prefer_chronicle(configured);
     }
-    // 1. Live running daemon wins when the CLI default directory has no store.
-    if let Some(live) = existing
-        .iter()
-        .find(|p| p.parent().is_some_and(|dir| probe_daemon_live(dir).0))
-    {
-        return Some(live.clone());
+
+    // 2. If no candidate has a live daemon or `config.toml`, prefer `default_dir` if populated.
+    let def_only: Vec<PathBuf> = existing.iter().filter(|p| in_default(p)).cloned().collect();
+    if !def_only.is_empty() {
+        return prefer_chronicle(def_only);
     }
-    // 2. Configured chronicle (`config.toml` present), preferring canonical `chronicle.db`.
-    if let Some(cfg_chronicle) = existing.iter().find(|p| {
-        p.file_name().and_then(|n| n.to_str()) == Some("chronicle.db")
-            && p.parent()
-                .is_some_and(|dir| dir.join("config.toml").is_file())
-    }) {
-        return Some(cfg_chronicle.clone());
-    }
-    if let Some(cfg_any) = existing.iter().find(|p| {
-        p.parent()
-            .is_some_and(|dir| dir.join("config.toml").is_file())
-    }) {
-        return Some(cfg_any.clone());
-    }
-    // 3. Any canonical `chronicle.db` before `kiroku.db`.
-    if let Some(chronicle) = existing
-        .iter()
-        .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("chronicle.db"))
-    {
-        return Some(chronicle.clone());
-    }
-    // 4. First remaining existing DB.
-    existing.into_iter().next()
+
+    // 3. Otherwise prefer canonical `chronicle.db` before `kiroku.db`.
+    prefer_chronicle(existing)
 }
 
 fn cli_sibling_data_dirs() -> Vec<PathBuf> {
@@ -1483,6 +1494,7 @@ pub fn resolve_db_path() -> PathBuf {
     let cli_default_dir = exe_in_root_bin_data
         .clone()
         .or(path_cli_portable_data)
+        .or_else(|| sibling_dirs.first().cloned())
         .or_else(|| default_target.parent().map(Path::to_path_buf));
 
     // Check existing stores (CLI Rule 1 `<root>/data`, canonical XDG/LocalAppData, portable ~/Kiroku/data, and kiroku.db)
@@ -16185,7 +16197,9 @@ harness = "claude"
         assert!(store.boot_preflight().store_exists);
         assert_eq!(store.db_path(), fresh_dir.join("kiroku.db"));
 
-        // 2. `select_existing_db_candidate`: populated `default_dir` beats secondary path!
+        // 2. `select_existing_db_candidate`:
+        //    (a) An unconfigured stub DB in `default_dir` MUST NOT beat a configured store (`config.toml`)
+        //        or live daemon in a secondary path (e.g. stale `~/.local/share/kiroku/kiroku.db` vs `~/Kiroku/data`).
         let def_dir = root.join("cli_default");
         let sec_dir = root.join("secondary");
         std::fs::create_dir_all(&def_dir).unwrap();
@@ -16195,6 +16209,15 @@ harness = "claude"
         std::fs::write(&def_kiroku, b"SQLite format 3\0def").unwrap();
         std::fs::write(&sec_chronicle, b"SQLite format 3\0sec").unwrap();
         std::fs::write(sec_dir.join("config.toml"), b"[defaults]\n").unwrap();
+        let picked_configured_sec = select_existing_db_candidate(
+            &[sec_chronicle.clone(), def_kiroku.clone()],
+            Some(&def_dir),
+        )
+        .unwrap();
+        assert_eq!(picked_configured_sec, sec_chronicle);
+
+        //    (b) Once `default_dir` itself is configured (`config.toml`), it beats an idle secondary store!
+        std::fs::write(def_dir.join("config.toml"), b"[defaults]\n").unwrap();
         let picked_def = select_existing_db_candidate(
             &[sec_chronicle.clone(), def_kiroku.clone()],
             Some(&def_dir),
