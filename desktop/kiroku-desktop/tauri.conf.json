@@ -17,6 +17,7 @@
         "minHeight": 720,
         "center": true,
         "visible": false,
+        "decorations": false,
         "backgroundColor": "#0e121a",
         "resizable": true
       }

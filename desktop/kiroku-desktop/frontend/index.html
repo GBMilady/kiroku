@@ -8,7 +8,15 @@
 </head>
 <body>
   <!-- FULL-WINDOW CYBER-MIL 3D STARTUP SEQUENCE -->
-  <div class="boot-splash" id="boot-splash" role="status" aria-label="Starting Kiroku Chronicle">
+  <div class="boot-splash" id="boot-splash" role="status" aria-label="Starting Kiroku Chronicle" data-tauri-drag-region>
+    <div class="splash-win-controls" aria-label="Window controls">
+      <button id="splash-win-min" class="win-btn" type="button" title="Minimize" aria-label="Minimize window">
+        <svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="square"><line x1="2" y1="6.5" x2="10" y2="6.5"></line></svg>
+      </button>
+      <button id="splash-win-close" class="win-btn win-close" type="button" title="Close" aria-label="Close window">
+        <svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="square"><line x1="2.5" y1="2.5" x2="9.5" y2="9.5"></line><line x1="9.5" y1="2.5" x2="2.5" y2="9.5"></line></svg>
+      </button>
+    </div>
     <canvas id="boot-canvas" class="boot-canvas" aria-hidden="true"></canvas>
     <div class="boot-frame" aria-hidden="true">
       <div class="boot-corner tl"></div>
@@ -39,9 +47,9 @@
   </div>
 
   <div class="app-shell">
-    <!-- Top Tactical Command Bar -->
-    <header class="topbar">
-      <div class="brand">
+    <!-- Top Tactical Command Bar (frameless window drag region) -->
+    <header class="topbar" data-tauri-drag-region>
+      <div class="brand" data-tauri-drag-region>
         <img class="brand-mark" src="brand-mark.png" width="34" height="34" alt="Kiroku" />
         <div class="brand-stack">
           <span class="brand-name">KIROKU CHRONICLE</span>
@@ -101,6 +109,25 @@
             <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
           </svg>
         </button>
+        <span class="win-sep" aria-hidden="true"></span>
+        <div class="win-controls" aria-label="Window controls">
+          <button id="btn-win-min" class="win-btn" type="button" title="Minimize" aria-label="Minimize window">
+            <svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="square">
+              <line x1="2" y1="6.5" x2="10" y2="6.5"></line>
+            </svg>
+          </button>
+          <button id="btn-win-max" class="win-btn" type="button" title="Maximize" aria-label="Maximize or restore window">
+            <svg id="icon-win-max" viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square">
+              <rect x="2" y="2" width="8" height="8"></rect>
+            </svg>
+          </button>
+          <button id="btn-win-close" class="win-btn win-close" type="button" title="Close" aria-label="Close window">
+            <svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="square">
+              <line x1="2.5" y1="2.5" x2="9.5" y2="9.5"></line>
+              <line x1="9.5" y1="2.5" x2="2.5" y2="9.5"></line>
+            </svg>
+          </button>
+        </div>
       </div>
     </header>
 

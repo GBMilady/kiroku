@@ -16014,6 +16014,69 @@
     if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); switchView('ops'); }
   });
   $('btn-theme').addEventListener('click', toggleTheme);
+
+  // Frameless window controls (minimise / maximize-restore / close + drag + macOS Cmd+W/M)
+  (function initFramelessWindowControls() {
+    const tauriWin = window.__TAURI__ && window.__TAURI__.window && window.__TAURI__.window.getCurrentWindow
+      ? window.__TAURI__.window.getCurrentWindow()
+      : null;
+    const btnMin = $('btn-win-min');
+    const btnMax = $('btn-win-max');
+    const btnClose = $('btn-win-close');
+    const splashMin = $('splash-win-min');
+    const splashClose = $('splash-win-close');
+    const maxIcon = $('icon-win-max');
+
+    if (!tauriWin) {
+      document.querySelectorAll('.win-controls, .win-sep, .splash-win-controls').forEach((n) => n.classList.add('hidden'));
+      return;
+    }
+
+    const syncMaxState = async () => {
+      try {
+        const isMax = await tauriWin.isMaximized();
+        document.body.classList.toggle('win-maximized', Boolean(isMax));
+        if (btnMax) btnMax.title = isMax ? 'Restore' : 'Maximize';
+        if (maxIcon) {
+          clear(maxIcon);
+          if (isMax) {
+            maxIcon.append(
+              svgEl('rect', { x: 1.5, y: 3.5, width: 7, height: 7 }),
+              svgEl('polyline', { points: '3.5,3.5 3.5,1.5 10.5,1.5 10.5,8.5 8.5,8.5' })
+            );
+          } else {
+            maxIcon.append(svgEl('rect', { x: 2, y: 2, width: 8, height: 8 }));
+          }
+        }
+      } catch (_) {}
+    };
+
+    const doMin = () => { tauriWin.minimize().catch(() => {}); };
+    const doMax = () => { tauriWin.toggleMaximize().then(syncMaxState).catch(() => {}); };
+    const doClose = () => { tauriWin.close().catch(() => {}); };
+
+    if (btnMin) btnMin.addEventListener('click', doMin);
+    if (splashMin) splashMin.addEventListener('click', doMin);
+    if (btnMax) btnMax.addEventListener('click', doMax);
+    if (btnClose) btnClose.addEventListener('click', doClose);
+    if (splashClose) splashClose.addEventListener('click', doClose);
+
+    window.addEventListener('resize', () => { syncMaxState(); });
+    syncMaxState();
+
+    // Preserve macOS Cmd+W / Cmd+M shortcuts when OS decorations are disabled
+    document.addEventListener('keydown', (e) => {
+      if (!e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+      const k = (e.key || '').toLowerCase();
+      if (k === 'w') {
+        e.preventDefault();
+        doClose();
+      } else if (k === 'm') {
+        e.preventDefault();
+        doMin();
+      }
+    });
+  })();
   $('search-idx-pill').addEventListener('click', (e) => {
     e.stopPropagation();
     openSpotlight();
