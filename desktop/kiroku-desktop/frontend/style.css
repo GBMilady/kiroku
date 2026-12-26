@@ -1292,7 +1292,7 @@ button:disabled { cursor: not-allowed; }
   max-height: 160px; overflow-y: auto;
 }
 .lbar-row {
-  display: grid; grid-template-columns: 112px minmax(0, 1fr) 46px; align-items: center; gap: 10px;
+  display: grid; grid-template-columns: 130px minmax(0, 1fr) 46px; align-items: center; gap: 10px;
   padding: 3px 5px; cursor: pointer; border: 1px solid transparent;
   font-family: var(--mono); font-size: 12px; transition: all 100ms ease;
 }

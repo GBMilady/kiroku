@@ -1585,8 +1585,8 @@
       const dateTxt = n.date ? n.date.slice(5) : '';
       const hopTxt = isFull ? (n.kind === 'chapter' ? 'CHAPTER' : 'EPISODE') : `HOP ${n.hop}`;
       const tagLeft = rLabel
-        ? `${n.author_agent.toUpperCase()} · ${rLabel}`
-        : `${n.author_agent.toUpperCase()} · ${hopTxt}`;
+        ? `${displayNameFor(n.author_agent).toUpperCase()} · ${rLabel}`
+        : `${displayNameFor(n.author_agent).toUpperCase()} · ${hopTxt}`;
       const tagRight = [degTxt, dateTxt].filter(Boolean).join(' · ');
 
       // Keep typography & layout stable so orbiting & hovering smoothly scale the card instead of re-wrapping lines!
@@ -2878,7 +2878,7 @@
       sw.style.background = colorFor(l.agent_id);
       chip.append(
         sw,
-        el('span', null, l.agent_id.toUpperCase()),
+        el('span', null, displayNameFor(l.agent_id).toUpperCase()),
         el('span', 'hatch-chip-pct', `${Math.round(l.pct)}%`)
       );
       chip.addEventListener('click', () => { switchView('chronicle'); toggleAuthorFilter(l.agent_id); });
@@ -3017,9 +3017,10 @@
         row = el('div', 'lbar-row' + (isSelected ? ' selected' : ''));
         row.dataset.agent = l.agent_id;
         row.dataset.avSig = avSig;
+        const label = displayNameFor(l.agent_id);
         const identWrap = el('span', 'lbar-ident');
         identWrap.appendChild(makeAgentAvatar(l.agent_id, { size: 20 }));
-        const name = el('span', 'lbar-name', l.agent_id);
+        const name = el('span', 'lbar-name', label);
         name.style.color = col;
         identWrap.appendChild(name);
         const track = el('div', 'lbar-track');
@@ -3031,8 +3032,10 @@
         track.appendChild(fill);
         const countEl = el('span', 'lbar-count');
         row.append(identWrap, track, countEl);
-        row.title = `${l.agent_id}: ${l.pct}%`;
-        actionable(row, () => toggleAuthorFilter(l.agent_id), `Filter by ${l.agent_id}, ${l.episodes} episodes`);
+        row.title = label.toLowerCase() !== l.agent_id.toLowerCase()
+          ? `${label} (${l.agent_id}): ${l.pct}%`
+          : `${label}: ${l.pct}%`;
+        actionable(row, () => toggleAuthorFilter(l.agent_id), `Filter by ${label}, ${l.episodes} episodes`);
         row.setAttribute('aria-pressed', String(isSelected));
         const curAtIdx = host.children[idx];
         host.insertBefore(row, curAtIdx || null);
@@ -3049,10 +3052,13 @@
           host.insertBefore(row, curAtIdx || null);
           if (hadFocus) row.focus({ preventScroll: true });
         }
+        const label = displayNameFor(l.agent_id);
         row.classList.toggle('selected', isSelected);
         row.setAttribute('aria-pressed', String(isSelected));
-        row.setAttribute('aria-label', `Filter by ${l.agent_id}, ${l.episodes} episodes`);
-        row.title = `${l.agent_id}: ${l.pct}%`;
+        row.setAttribute('aria-label', `Filter by ${label}, ${l.episodes} episodes`);
+        row.title = label.toLowerCase() !== l.agent_id.toLowerCase()
+          ? `${label} (${l.agent_id}): ${l.pct}%`
+          : `${label}: ${l.pct}%`;
         if (forceAvatar || row.dataset.avSig !== avSig) {
           row.dataset.avSig = avSig;
           const identWrap = row.querySelector('.lbar-ident');
@@ -3061,7 +3067,10 @@
           }
         }
         const nameEl = row.querySelector('.lbar-name');
-        if (nameEl) nameEl.style.color = col;
+        if (nameEl) {
+          if (nameEl.textContent !== label) nameEl.textContent = label;
+          nameEl.style.color = col;
+        }
         const fill = row.querySelector('.lbar-fill');
         if (fill) {
           fill.dataset.targetW = pctWidth;
@@ -3078,7 +3087,7 @@
   function setAuthorFilter(agentId) {
     state.selectedAuthor = agentId;
     const btn = $('filter-status');
-    btn.textContent = agentId ? `FILTER: ${agentId.toUpperCase()} ×` : '';
+    btn.textContent = agentId ? `FILTER: ${displayNameFor(agentId).toUpperCase()} ×` : '';
     btn.classList.toggle('hidden', !agentId);
     state.pinnedItem = null;
     if (state.overview) {
@@ -3496,7 +3505,11 @@
   }
 
   function makeLineageChip(agentId, height = 30) {
-    const chip = el('span', 'lineage-chip', agentId);
+    const label = displayNameFor(agentId);
+    const chip = el('span', 'lineage-chip', label);
+    if (label && label.toLowerCase() !== String(agentId || '').toLowerCase()) {
+      chip.title = `${label} (${agentId})`;
+    }
     chip.style.background = colorFor(agentId);
     chip.style.height = `${height}px`;
     chip.style.fontSize = `${Math.max(10.5, Math.round(height * 0.44))}px`;
@@ -3557,7 +3570,7 @@
     kicker.append(
       makeAgentAvatar(rt.role === 'user' ? 'user' : rt.author_agent, { size: 28, cornerBadge: true }),
       makeLineageChip(rt.role === 'user' ? 'user' : rt.author_agent, 28),
-      ...(rt.role === 'user' ? [el('span', 'mono-dim', `→ ${rt.author_agent.toUpperCase()}`)] : []),
+      ...(rt.role === 'user' ? [el('span', 'mono-dim', `→ ${displayNameFor(rt.author_agent).toUpperCase()}`)] : []),
       el('span', 'dot-sep', '·'), stampEl(rt.occurred_at)
     );
     header.append(kicker, el('h2', 'reader-title', rt.thread_title || 'Untitled Thread'), makeMetaGrid([
@@ -4521,7 +4534,7 @@
       }));
       g.appendChild(svgEl('rect', { width: isSel ? 5 : 4, height: h, fill: accent }));
       const topText = svgEl('text', { x: 12, y: 17, fill: accent, 'font-family': '"Kiroku Mono", ui-monospace, Consolas, monospace', 'font-size': isSel ? 10.5 : 10, 'font-weight': 800 });
-      topText.textContent = `${n.author_agent.toUpperCase().slice(0, 14)} · HOP ${n.hop}`;
+      topText.textContent = `${displayNameFor(n.author_agent).toUpperCase().slice(0, 14)} · HOP ${n.hop}`;
       g.appendChild(topText);
       const titleText = svgEl('text', { x: 12, y: 35, fill: isSel ? (pal.light ? '#0c1815' : '#ffffff') : pal.nodeTitle, 'font-family': '"Kiroku Sans", -apple-system, "Segoe UI", system-ui, sans-serif', 'font-size': isSel ? 12.5 : 11.5, 'font-weight': isSel ? 750 : 700 });
       titleText.textContent = fitText(n.title, `${isSel ? 750 : 700} ${isSel ? 12.5 : 11.5}px "Kiroku Sans", -apple-system, "Segoe UI", system-ui, sans-serif`, w - 22);
@@ -5288,12 +5301,13 @@
 
   function makeFactAuthorPill(authorAgent) {
     const aid = String(authorAgent || 'default').toLowerCase();
+    const label = displayNameFor(aid);
     const pill = el('span', 'fact-author-pill');
     pill.appendChild(makeAgentAvatar(aid, { size: 15, cornerBadge: false }));
-    const nm = el('span', '', aid);
+    const nm = el('span', '', label);
     nm.style.color = colorFor(aid);
     pill.appendChild(nm);
-    pill.title = displayNameFor(aid);
+    pill.title = label.toLowerCase() !== aid ? `${label} (${aid})` : label;
     return pill;
   }
 
