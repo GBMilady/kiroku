@@ -37,15 +37,12 @@ fn main() {
 
     let dirty_mark = if dirty { "*" } else { "" };
     let (title, detail) = match channel {
-        "release" if !dirty => (format!("KIROKU v{ver}"), String::new()),
-        "release" => (format!("KIROKU v{ver}"), format!("{sha}{dirty_mark}")),
-        "beta" => (format!("KIROKU-BETA v{ver}"), format!("{sha}{dirty_mark}")),
-        "nightly" => (
-            format!("KIROKU-NIGHTLY v{ver}"),
-            format!("{sha}{dirty_mark}"),
-        ),
+        "release" if !dirty => (format!("v{ver}"), String::new()),
+        "release" => (format!("v{ver}"), format!("{sha}{dirty_mark}")),
+        "beta" => (format!("BETA v{ver}"), format!("{sha}{dirty_mark}")),
+        "nightly" => (format!("NIGHTLY v{ver}"), format!("{sha}{dirty_mark}")),
         _ => (
-            format!("KIROKU-DEV v{ver}"),
+            format!("DEV v{ver}"),
             format!("{branch} @ {sha}{dirty_mark}"),
         ),
     };

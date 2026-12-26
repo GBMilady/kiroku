@@ -50,16 +50,12 @@
     <!-- Top Tactical Command Bar (frameless window drag region) -->
     <header class="topbar" data-tauri-drag-region>
       <div class="brand" data-tauri-drag-region>
-        <img class="brand-mark" src="brand-mark.png" width="34" height="34" alt="Kiroku" />
-        <div class="brand-stack">
-          <span class="brand-name">KIROKU CHRONICLE</span>
-          <span class="brand-sub">EPISTEMIC AUTOBIOGRAPHICAL MEMORY ENGINE</span>
-        </div>
+        <img class="brand-mark" src="brand-mark.png" width="28" height="28" alt="Kiroku Chronicle" title="Kiroku Chronicle" />
       </div>
 
       <div class="search-wrap" id="search-wrap">
         <span class="search-icon">⌕</span>
-        <input id="search-input" type="text" placeholder="Search all memory…" aria-label="Search all memory" autocomplete="off" spellcheck="false" />
+        <input id="search-input" type="text" placeholder="SEARCH KIROKU CHRONICLE" aria-label="Search Kiroku Chronicle" autocomplete="off" spellcheck="false" />
         <button id="search-idx-pill" class="search-idx-pill hidden" type="button" tabindex="-1" aria-live="polite">
           <span class="idx-dot" aria-hidden="true"></span>
           <span id="search-idx-pct">0%</span>
@@ -103,13 +99,6 @@
             <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line>
           </svg>
         </button>
-        <button id="refresh-btn" class="icon-btn" title="Refresh" aria-label="Refresh">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square">
-            <polyline points="23 4 23 10 17 10"></polyline>
-            <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
-          </svg>
-        </button>
-        <span class="win-sep" aria-hidden="true"></span>
         <div class="win-controls" aria-label="Window controls">
           <button id="btn-win-min" class="win-btn" type="button" title="Minimize" aria-label="Minimize window">
             <svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="square">
@@ -609,7 +598,7 @@
     <footer class="bottombar">
       <div class="bottom-left">
         <span class="pulse-dot offline" id="footer-dot"></span>
-        <span class="mono-strong" id="footer-daemon">DAEMON --</span>
+        <span class="mono-strong" id="footer-daemon">--</span>
         <span class="dot-sep">·</span>
         <span class="mono-dim" id="footer-pid">PID --</span>
       </div>

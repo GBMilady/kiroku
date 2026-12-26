@@ -985,11 +985,23 @@
   const epistemicColor = (status) => token(EPISTEMIC_TOKENS[(status || '').toLowerCase()] || 'text-muted');
   const evidenceEdgeColor = (relType) => token(EVIDENCE_TOKENS[relType] || 'amber');
 
-  function makeEpistemicBadge(status, isInvestigation) {
+  function makeEpistemicBadge(status, isInvestigation, { compact = false, hasEvidenceRef = true, evidenceBasis = null } = {}) {
     if (!status) return null;
     const norm = String(status).toLowerCase();
-    const cls = isInvestigation ? `epi-pill inv-${norm}` : `epi-pill epi-${norm}`;
-    return el('span', cls, norm.toUpperCase());
+    const unbackedConfirmed = !isInvestigation && norm === 'confirmed' && !hasEvidenceRef;
+    const baseCls = isInvestigation
+      ? `epi-pill inv-${norm}`
+      : (unbackedConfirmed ? 'epi-pill epi-unbacked' : `epi-pill epi-${norm}`);
+    const cls = compact ? `${baseCls} compact` : baseCls;
+    const label = unbackedConfirmed
+      ? (compact ? 'CONFIRMED?' : 'CONFIRMED · UNBACKED')
+      : norm.toUpperCase();
+    const badge = el('span', cls, label);
+    const tips = [];
+    if (unbackedConfirmed) tips.push('Tagged confirmed without evidence_ref');
+    if (!isInvestigation && evidenceBasis) tips.push(`basis:${evidenceBasis}`);
+    if (tips.length) badge.title = tips.join(' · ');
+    return badge;
   }
 
   function nodeRigorLabel(n) {
@@ -2548,7 +2560,7 @@
       : (embLoaded === false ? 'Daemon RSS · ONNX embedder unloaded (idle)' : 'Daemon RSS footprint');
 
     const online = !!(state.ops && state.ops.daemon_socket_present);
-    $('footer-daemon').textContent = online ? 'DAEMON ONLINE' : 'DAEMON OFFLINE';
+    $('footer-daemon').textContent = online ? 'ONLINE' : 'OFFLINE';
     $('footer-dot').classList.toggle('offline', !online);
     $('footer-pid').textContent = online && state.ops.daemon_pid ? `PID ${state.ops.daemon_pid}` : 'STANDALONE';
 
@@ -2592,7 +2604,7 @@
       return;
     }
     refreshInFlight = true;
-    if (!background) {
+    if (!background && btn) {
       btn.disabled = true;
       btn.classList.add('busy');
     }
@@ -2725,7 +2737,7 @@
       }
     } finally {
       refreshInFlight = false;
-      if (!background) {
+      if (!background && btn) {
         btn.disabled = false;
         btn.classList.remove('busy');
       }
@@ -3001,12 +3013,20 @@
       ? ranked
       : ranked.filter((l, i) => i < LINEAGE_PREVIEW || l.agent_id === state.selectedAuthor);
 
+    // Interleave left/right columns so CSS 2-col grid reads descending down column 1, then column 2.
+    const half = Math.ceil(shown.length / 2);
+    const ordered = [];
+    for (let i = 0; i < half; i += 1) {
+      ordered.push(shown[i]);
+      if (i + half < shown.length) ordered.push(shown[i + half]);
+    }
+
     const existing = new Map();
     [...host.children].forEach((n) => { if (n.dataset && n.dataset.agent) existing.set(n.dataset.agent, n); });
-    const wanted = new Set(shown.map((l) => l.agent_id));
+    const wanted = new Set(ordered.map((l) => l.agent_id));
     existing.forEach((n, aid) => { if (!wanted.has(aid)) n.remove(); });
 
-    shown.forEach((l, idx) => {
+    ordered.forEach((l, idx) => {
       const col = colorFor(l.agent_id);
       const pctWidth = `${Math.max(3, (l.episodes / maxEp) * 100).toFixed(2)}%`;
       const isSelected = state.selectedAuthor === l.agent_id;
@@ -3028,7 +3048,7 @@
         fill.dataset.targetW = pctWidth;
         fill.style.width = reduceMotion.matches ? pctWidth : '0%';
         fill.style.background = col;
-        fill.style.boxShadow = `0 0 10px ${col}66`;
+        fill.style.boxShadow = `0 0 6px ${col}44`;
         track.appendChild(fill);
         const countEl = el('span', 'lbar-count');
         row.append(identWrap, track, countEl);
@@ -3075,7 +3095,7 @@
         if (fill) {
           fill.dataset.targetW = pctWidth;
           fill.style.background = col;
-          fill.style.boxShadow = `0 0 10px ${col}66`;
+          fill.style.boxShadow = `0 0 6px ${col}44`;
           if (fill.style.width !== pctWidth) fill.style.width = pctWidth;
         }
         const countEl = row.querySelector('.lbar-count');
@@ -3403,18 +3423,26 @@
         stampEl(ep.occurred_at, 'minute', ''),
         el('span', 'ep-cat-tag', ep.category),
         el('span', 'ep-hash', `#${ep.id.slice(-6)}`),
-        ...rigorBadges(ep),
+        ...rigorBadges(ep, { compact: true }),
       ],
       right
     );
   }
 
   // `active` is the default investigation state, so it carries no information as a badge.
-  function rigorBadges(item) {
+  function rigorBadges(item, { compact = false } = {}) {
     const out = [];
-    if (item.epistemic_status) out.push(makeEpistemicBadge(item.epistemic_status, false));
+    if (!item) return out;
+    const hasEvidenceRef = Boolean(item.evidence_ref && String(item.evidence_ref).trim());
+    if (item.epistemic_status) {
+      out.push(makeEpistemicBadge(item.epistemic_status, false, {
+        compact,
+        hasEvidenceRef,
+        evidenceBasis: item.evidence_basis || null,
+      }));
+    }
     if (item.investigation_status && item.investigation_status !== 'active') {
-      out.push(makeEpistemicBadge(item.investigation_status, true));
+      out.push(makeEpistemicBadge(item.investigation_status, true, { compact }));
     }
     return out;
   }
@@ -3700,10 +3728,12 @@
   function renderReaderEvidencePanel(host, ep, details) {
     const evEdges = (details && details.edges || []).filter((e) => EVIDENCE_REL_TYPES.has(e.rel_type));
     const transitions = (details && details.transitions) || [];
-    const hasFields = Boolean(
-      ep.evidence_basis || ep.evidence_ref || ep.rival_refutation || ep.reconsider_if
-    );
-    if (!hasFields && !evEdges.length && !transitions.length) return;
+    const hasFields = Boolean(ep.evidence_ref || ep.rival_refutation || ep.reconsider_if);
+    if (!hasFields && !evEdges.length && !transitions.length) {
+      clear(host);
+      host.classList.add('hidden');
+      return;
+    }
 
     clear(host);
     host.classList.remove('hidden');
@@ -9953,12 +9983,16 @@
           ? `Tag variety across ${ent.total_tagged} tagged claims (H=${ent.normalized_entropy.toFixed(2)}; 0% = all one tag, 100% = even mix).`
           : `Needs ${minSamples}+ tagged claims for variety check (${ent.total_tagged}/${minSamples})`;
         const splitSummary = `${ent.confirmed} confirmed · ${ent.inferred} inferred · ${ent.speculation} speculative · ${ent.refuted} refuted`;
-        const rightEl = el('span', ent.collapsed ? 'pin-pill' : 'mono-dim',
-          ent.collapsed
-            ? `LOW VARIETY · ${Math.round(ent.dominant_share * 100)}% ${(ent.dominant_tag || '').toUpperCase()}`
-            : splitSummary);
+        let rightEl;
         if (ent.collapsed) {
+          rightEl = el('span', 'entropy-skew-note');
+          rightEl.append(
+            el('span', 'entropy-skew-dot'),
+            document.createTextNode(`LOW VARIETY · ${Math.round(ent.dominant_share * 100)}% ${(ent.dominant_tag || '').toUpperCase()}`)
+          );
           rightEl.title = `Calibration telemetry only (not a database error): ${Math.round(ent.dominant_share * 100)}% of tagged claims are "${ent.dominant_tag}" (${splitSummary}). Agents may be overusing one confidence tag.`;
+        } else {
+          rightEl = el('span', 'mono-dim', splitSummary);
         }
         entHead.append(leftEl, rightEl);
         statusBanner.appendChild(entHead);
@@ -12913,7 +12947,7 @@
       renderConfigPath(cfg);
       if (ops) {
         $('footer-dot').className = 'pulse-dot ' + (ops.daemon_socket_present ? 'online' : 'offline');
-        $('footer-daemon').textContent = ops.daemon_socket_present ? 'DAEMON ONLINE' : 'DAEMON OFFLINE';
+        $('footer-daemon').textContent = ops.daemon_socket_present ? 'ONLINE' : 'OFFLINE';
         $('footer-pid').textContent = ops.daemon_pid ? `PID ${ops.daemon_pid}` : 'PID --';
       }
       if (state.view === 'dreaming') renderDreaming();
@@ -16032,6 +16066,12 @@
       return;
     }
 
+    const makeSvgNode = (tag, attrs) => {
+      const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+      Object.entries(attrs).forEach(([k, v]) => node.setAttribute(k, String(v)));
+      return node;
+    };
+
     const syncMaxState = async () => {
       try {
         const isMax = await tauriWin.isMaximized();
@@ -16041,11 +16081,11 @@
           clear(maxIcon);
           if (isMax) {
             maxIcon.append(
-              svgEl('rect', { x: 1.5, y: 3.5, width: 7, height: 7 }),
-              svgEl('polyline', { points: '3.5,3.5 3.5,1.5 10.5,1.5 10.5,8.5 8.5,8.5' })
+              makeSvgNode('rect', { x: 1.5, y: 3.5, width: 7, height: 7 }),
+              makeSvgNode('polyline', { points: '3.5,3.5 3.5,1.5 10.5,1.5 10.5,8.5 8.5,8.5' })
             );
           } else {
-            maxIcon.append(svgEl('rect', { x: 2, y: 2, width: 8, height: 8 }));
+            maxIcon.append(makeSvgNode('rect', { x: 2, y: 2, width: 8, height: 8 }));
           }
         }
       } catch (_) {}
@@ -16901,7 +16941,7 @@
 
   $('btn-open-graph').addEventListener('click', openSelectedInGraph);
   $('btn-copy-id').addEventListener('click', () => { const item = readerItem(); if (item) copyText(item.id, item.id); });
-  $('refresh-btn').addEventListener('click', refreshAll);
+  if ($('refresh-btn')) $('refresh-btn').addEventListener('click', refreshAll);
   $('btn-fault-retry').addEventListener('click', () => refreshAll());
   if ($('btn-fault-start-daemon')) {
     $('btn-fault-start-daemon').addEventListener('click', async () => {
