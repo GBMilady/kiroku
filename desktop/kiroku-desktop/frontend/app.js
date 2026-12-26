@@ -144,7 +144,7 @@
     memory:    { title: 'MEMORY CORE', sub: 'ALWAYS-HOT CORE SECTIONS AND BI-TEMPORAL FACTS' },
     dreaming:  { title: 'DREAMING', sub: 'SLEEP CONSOLIDATION AND RESEARCH RIGOR' },
     ops:       { title: 'OPS & MCP', sub: 'CRYPTOGRAPHIC CHAIN SEALS, DAEMON STATUS, AND HARNESS SETUP' },
-    settings:  { title: 'SETTINGS', sub: 'DEFAULTS, WATCHER, BACKUPS, AND TRANSPORT SECURITY' },
+    settings:  { title: 'SETTINGS', sub: 'EPISTEMIC NERVE CENTER' },
   };
 
   const state = {
