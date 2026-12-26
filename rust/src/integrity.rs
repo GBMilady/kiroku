@@ -3704,7 +3704,21 @@ pub fn sync_anchor_file(
         uuid::Uuid::new_v4().simple()
     ));
     let body = serde_json::to_string_pretty(&doc)?;
-    fs::write(&tmp, body).with_context(|| format!("write {}", tmp.display()))?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&tmp)
+        .with_context(|| format!("create {}", tmp.display()))?;
+    f.write_all(body.as_bytes())
+        .with_context(|| format!("write {}", tmp.display()))?;
+    f.sync_all()
+        .with_context(|| format!("fsync {}", tmp.display()))?;
+    drop(f);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

@@ -36,7 +36,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
   - Added cross-platform `Desktop CI` (`ubuntu-24.04`, `macos-15`, `windows-latest`: JS check, zero native `<select>`, `fmt`, `clippy -D warnings`, `test`) and a `ci.yml` headless GUI-free guard ensuring `rust/` never pulls in `tauri`/`wry`/`tao`/`webkit2gtk`/`gtk`.
 
 ### Security
-- **Daemon, Vault & IPC Boundary Hardening (`daemon.rs`, `http_mcp.rs`, `backup.rs`):**
+- **Daemon, Vault & IPC Boundary Hardening (`daemon.rs`, `http_mcp.rs`, `backup.rs`, `storage.rs`, `integrity.rs`):**
+  - Upgraded `ChronicleStore`'s single SQLite WAL writer connection to `PRAGMA synchronous = FULL; PRAGMA fullfsync = ON` and added `sync_all()` + `O_EXCL`/`0600` creation before atomic rename in `write_anchor_file` so `.integrity_heads.json` can never outlive an un-fsynced WAL frame on sudden power loss or OS crash ([#49](https://github.com/GBMilady/kiroku/issues/49)).
   - Added `4 MiB` bounded NDJSON frame cap (`read_bounded_ndjson_once`), `64`-client accept cap, and per-client `catch_unwind` isolation on the Unix daemon socket.
   - Gated `chronicle/*` and `daemon/status` over HTTP strictly to loopback peers so remote bearer-token holders cannot bypass lineage isolation.
   - Refused offsite Git vault pushes over cleartext non-loopback `http://` remotes (`is_cleartext_non_loopback_http_url`) and enforced recursive `0700`/`0600` permission hardening (`restrict_tree_permissions`, skipping symlinks & `.git`) when `[backup] restrict_permissions = true`.

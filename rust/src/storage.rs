@@ -2881,8 +2881,12 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         // under heavy concurrent cold-start opens (especially on Windows NTFS); retry cleanly!
         let mut last_err = None;
         for attempt in 0..30u32 {
+            // Issue #49: enforce `synchronous = FULL` + `fullfsync = ON` on the single WAL writer
+            // so committed WAL frames reach durable storage before `sync_anchor_file` can advance
+            // `.integrity_heads.json` (eliminates false-positive `anchor_chain_forked` on OS crash
+            // or sudden power loss).
             match conn.execute_batch(
-                "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA cache_size = -16000;",
+                "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL; PRAGMA fullfsync = ON; PRAGMA cache_size = -16000;",
             ) {
                 Ok(()) => {
                     last_err = None;
@@ -13886,5 +13890,31 @@ pub fn format_sleep_time_budget_note(
                  - Wrap up and commit via `kiroku_record` / `kiroku_pending(mark_reviewed)` before {limit_str} elapses.\n"
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod wal_durability_tests {
+    use super::*;
+
+    #[test]
+    fn test_issue_49_writer_connection_enforces_synchronous_full_and_fullfsync() {
+        let td = tempfile::tempdir().unwrap();
+        let db_path = td.path().join("chronicle.db");
+        let conn = ChronicleStore::open_connection(&db_path).unwrap();
+        let sync_mode: i64 = conn
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap();
+        let fullfsync: i64 = conn
+            .pragma_query_value(None, "fullfsync", |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            sync_mode, 2,
+            "WAL writer must use PRAGMA synchronous = FULL (2) so .integrity_heads.json cannot outlive un-fsynced WAL commits"
+        );
+        assert_eq!(
+            fullfsync, 1,
+            "WAL writer must enable PRAGMA fullfsync = ON (1) to match F_FULLFSYNC anchor durability on macOS"
+        );
     }
 }
