@@ -875,3 +875,292 @@ jobs:
         uses: actions/attest@v4
         with:
           subject-path: ${{ steps.publish.outputs.subject_paths }}
+
+  publish-packages:
+    name: Publish Tier-1 Package Managers (${{ needs.plan.outputs.tag }})
+    needs: [plan, publish]
+    if: ${{ needs.plan.outputs.prerelease != 'true' && needs.plan.outputs.platform == 'all' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.tag }}
+
+      - name: Install Linux APT/RPM repository tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev apt-utils createrepo-c rpm gnupg ruby
+          sudo apt-get install -y rpm-sign || true
+
+      - name: Download published release assets & SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          mkdir -p dist
+          gh release download "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" --dir dist \
+            -p "SHA256SUMS.txt" \
+            -p "kiroku-${RELEASE_TAG}-x86_64-unknown-linux-gnu.tar.gz" \
+            -p "kiroku-${RELEASE_TAG}-aarch64-unknown-linux-gnu.tar.gz" \
+            -p "Kiroku-Chronicle_*_amd64.deb" \
+            -p "Kiroku-Chronicle_*_x86_64.rpm"
+
+      - name: Import optional package signing GPG key
+        id: gpg
+        env:
+          PKG_GPG_PRIVATE_KEY: ${{ secrets.PKG_GPG_PRIVATE_KEY }}
+          PKG_GPG_PASSPHRASE: ${{ secrets.PKG_GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if [ -n "${PKG_GPG_PRIVATE_KEY}" ]; then
+            export GNUPGHOME="$(mktemp -d)"
+            chmod 700 "$GNUPGHOME"
+            printf '%s\n' "$PKG_GPG_PRIVATE_KEY" | gpg --batch --import
+            FPR="$(gpg --list-secret-keys --with-colons | awk -F: '$1=="fpr"{print $10; exit}')"
+            test -n "$FPR"
+            echo "gnupghome=$GNUPGHOME" >> "$GITHUB_OUTPUT"
+            echo "fpr=$FPR" >> "$GITHUB_OUTPUT"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "Imported package signing GPG key ($FPR)"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "PKG_GPG_PRIVATE_KEY not configured — APT/RPM repo will publish unsigned"
+          fi
+
+      - name: Generate Homebrew, AUR & Linux repo manifests
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          SIGNED: ${{ steps.gpg.outputs.signed }}
+        run: |
+          set -euo pipefail
+          OWNER_LOWER="$(echo "${GITHUB_REPOSITORY%%/*}" | tr '[:upper:]' '[:lower:]')"
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          PAGES_URL="https://${OWNER_LOWER}.github.io/${REPO_NAME}"
+          ARGS=(--repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --sums dist/SHA256SUMS.txt --out-dir pkg-out --pages-url "$PAGES_URL")
+          if [ "$SIGNED" = "true" ]; then
+            ARGS+=(--signed)
+          fi
+          python3 scripts/generate_packages.py "${ARGS[@]}"
+
+      - name: Upload generated Homebrew & AUR manifests
+        uses: actions/upload-artifact@v7
+        with:
+          name: kiroku-pkg-manifests-${{ needs.plan.outputs.tag }}
+          path: pkg-out/
+
+      - name: Build static APT & RPM repositories (CLI + Chronicle)
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          SIGNED: ${{ steps.gpg.outputs.signed }}
+          GNUPGHOME: ${{ steps.gpg.outputs.gnupghome }}
+          GPG_FPR: ${{ steps.gpg.outputs.fpr }}
+          PKG_GPG_PASSPHRASE: ${{ secrets.PKG_GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          VER="${RELEASE_TAG#v}"
+          VER="${VER%%-*}"
+          SITE="gh-pages-site"
+          mkdir -p "${SITE}/apt" "${SITE}/rpm" /tmp/pkg-work
+
+          # Build CLI .deb (amd64 + arm64) and CLI .rpm (x86_64 + aarch64)
+          for pair in "x86_64-unknown-linux-gnu:amd64:x86_64" "aarch64-unknown-linux-gnu:arm64:aarch64"; do
+            IFS=':' read -r TRIPLE DEB_ARCH RPM_ARCH <<< "$pair"
+            STAGE="kiroku-${RELEASE_TAG}-${TRIPLE}"
+            tar -xzf "dist/${STAGE}.tar.gz" -C /tmp/pkg-work
+
+            # 1. CLI .deb
+            DROOT="/tmp/pkg-work/deb-${DEB_ARCH}"
+            mkdir -p "${DROOT}/DEBIAN" "${DROOT}/usr/bin" "${DROOT}/usr/share/kiroku/skills/kiroku" "${DROOT}/usr/share/doc/kiroku"
+            install -m755 "/tmp/pkg-work/${STAGE}/kiroku" "${DROOT}/usr/bin/kiroku"
+            install -m644 "/tmp/pkg-work/${STAGE}/skills/kiroku/SKILL.md" "${DROOT}/usr/share/kiroku/skills/kiroku/SKILL.md"
+            install -m644 "/tmp/pkg-work/${STAGE}/README.md" "/tmp/pkg-work/${STAGE}/BOOTSTRAP.md" "/tmp/pkg-work/${STAGE}/UPGRADING.md" "/tmp/pkg-work/${STAGE}/LICENSE-MIT" "/tmp/pkg-work/${STAGE}/LICENSE-APACHE" "${DROOT}/usr/share/doc/kiroku/"
+            cat > "${DROOT}/DEBIAN/control" <<EOF
+          Package: kiroku
+          Version: ${VER}
+          Section: devel
+          Priority: optional
+          Architecture: ${DEB_ARCH}
+          Maintainer: GBMilady <https://github.com/GBMilady/kiroku>
+          Description: Local-first multi-lineage 3-tier autobiographical memory engine for AI coding agents
+           Single-binary Rust memory engine, shared local daemon, SQLite WAL + FTS5 + ONNX
+           semantic embeddings, and 11-tool MCP server.
+          EOF
+            dpkg-deb --root-owner-group --build "${DROOT}" "${SITE}/apt/kiroku_${VER}_${DEB_ARCH}.deb"
+
+            # 2. CLI .rpm
+            RPMTOP="/tmp/pkg-work/rpmbuild-${RPM_ARCH}"
+            mkdir -p "${RPMTOP}"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+            cat > "${RPMTOP}/SPECS/kiroku.spec" <<EOF
+          %global debug_package %{nil}
+          %define _build_id_links none
+          Name:           kiroku
+          Version:        ${VER}
+          Release:        1
+          Summary:        Local-first multi-lineage 3-tier autobiographical memory engine for AI coding agents
+          License:        MIT OR Apache-2.0
+          URL:            https://github.com/GBMilady/kiroku
+          AutoReqProv:    no
+
+          %description
+          Single-binary Rust memory engine, shared local daemon, SQLite WAL + FTS5 + ONNX
+          semantic embeddings, and 11-tool MCP server.
+
+          %install
+          install -Dm755 /tmp/pkg-work/${STAGE}/kiroku %{buildroot}/usr/bin/kiroku
+          install -Dm644 /tmp/pkg-work/${STAGE}/skills/kiroku/SKILL.md %{buildroot}/usr/share/kiroku/skills/kiroku/SKILL.md
+          install -Dm644 /tmp/pkg-work/${STAGE}/README.md %{buildroot}/usr/share/doc/kiroku/README.md
+          install -Dm644 /tmp/pkg-work/${STAGE}/BOOTSTRAP.md %{buildroot}/usr/share/doc/kiroku/BOOTSTRAP.md
+          install -Dm644 /tmp/pkg-work/${STAGE}/UPGRADING.md %{buildroot}/usr/share/doc/kiroku/UPGRADING.md
+
+          %files
+          /usr/bin/kiroku
+          /usr/share/kiroku/skills/kiroku/SKILL.md
+          /usr/share/doc/kiroku/README.md
+          /usr/share/doc/kiroku/BOOTSTRAP.md
+          /usr/share/doc/kiroku/UPGRADING.md
+          EOF
+            rpmbuild --define "_topdir ${RPMTOP}" --target "${RPM_ARCH}" -bb "${RPMTOP}/SPECS/kiroku.spec"
+            cp "${RPMTOP}/RPMS/${RPM_ARCH}"/kiroku-*.rpm "${SITE}/rpm/"
+          done
+
+          # Include Kiroku Chronicle GUI .deb and .rpm
+          cp dist/Kiroku-Chronicle_*.deb "${SITE}/apt/"
+          cp dist/Kiroku-Chronicle_*.rpm "${SITE}/rpm/"
+
+          # Copy landing page & .repo file
+          cp pkg-out/linux-repos/index.html "${SITE}/index.html"
+          cp pkg-out/linux-repos/kiroku.repo "${SITE}/kiroku.repo"
+          touch "${SITE}/.nojekyll"
+
+          # Sign RPM packages if GPG key & rpmsign are available; otherwise keep repo_gpgcheck only
+          RPM_PKGS_SIGNED="false"
+          if [ "$SIGNED" = "true" ]; then
+            gpg --armor --export "$GPG_FPR" > "${SITE}/gpg.asc"
+            if command -v rpmsign >/dev/null 2>&1; then
+              RPM_SIGN_ARGS=(--define "_gpg_name ${GPG_FPR}")
+              if [ -n "${PKG_GPG_PASSPHRASE}" ]; then
+                RPM_SIGN_ARGS+=(--define "__gpg_sign_cmd %{__gpg} gpg --batch --yes --pinentry-mode loopback --passphrase-fd 3 --no-armor --no-secmem-warning -u %{_gpg_name} -sbo %{__signature_filename} %{__plaintext_filename}")
+                rpmsign "${RPM_SIGN_ARGS[@]}" --addsign "${SITE}/rpm/"*.rpm 3<<<"${PKG_GPG_PASSPHRASE}"
+              else
+                RPM_SIGN_ARGS+=(--define "__gpg_sign_cmd %{__gpg} gpg --batch --yes --no-armor --no-secmem-warning -u %{_gpg_name} -sbo %{__signature_filename} %{__plaintext_filename}")
+                rpmsign "${RPM_SIGN_ARGS[@]}" --addsign "${SITE}/rpm/"*.rpm
+              fi
+              RPM_PKGS_SIGNED="true"
+            else
+              sed -i 's/^gpgcheck=1$/gpgcheck=0/' "${SITE}/kiroku.repo"
+            fi
+          fi
+
+          # Index APT repository
+          (
+            cd "${SITE}/apt"
+            dpkg-scanpackages --multiversion . > Packages
+            gzip -k -f Packages
+            apt-ftparchive \
+              -o APT::FTPArchive::Release::Origin="Kiroku" \
+              -o APT::FTPArchive::Release::Label="Kiroku Official" \
+              -o APT::FTPArchive::Release::Suite="stable" \
+              -o APT::FTPArchive::Release::Codename="stable" \
+              -o APT::FTPArchive::Release::Architectures="amd64 arm64" \
+              release . > Release
+            if [ "$SIGNED" = "true" ]; then
+              GPG_OPTS=(--batch --yes --default-key "$GPG_FPR" --digest-algo SHA256)
+              if [ -n "${PKG_GPG_PASSPHRASE}" ]; then
+                GPG_OPTS+=(--pinentry-mode loopback --passphrase "$PKG_GPG_PASSPHRASE")
+              fi
+              gpg "${GPG_OPTS[@]}" -abs -o Release.gpg Release
+              gpg "${GPG_OPTS[@]}" --clearsign -o InRelease Release
+            fi
+          )
+
+          # Index RPM repository
+          createrepo_c "${SITE}/rpm"
+          if [ "$SIGNED" = "true" ]; then
+            GPG_OPTS=(--batch --yes --default-key "$GPG_FPR" --digest-algo SHA256)
+            if [ -n "${PKG_GPG_PASSPHRASE}" ]; then
+              GPG_OPTS+=(--pinentry-mode loopback --passphrase "$PKG_GPG_PASSPHRASE")
+            fi
+            gpg "${GPG_OPTS[@]}" --detach-sign --armor -o "${SITE}/rpm/repodata/repomd.xml.asc" "${SITE}/rpm/repodata/repomd.xml"
+          fi
+          echo "Built static APT & RPM repos (signed=${SIGNED}, rpm_pkgs_signed=${RPM_PKGS_SIGNED})"
+
+      - name: Deploy APT & RPM repository to gh-pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cd gh-pages-site
+          git init -b gh-pages
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "chore(packages): publish APT & RPM repositories for ${RELEASE_TAG}"
+          git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" gh-pages:gh-pages
+
+      - name: Publish Homebrew Tap (GBMilady/homebrew-tap)
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          TAP_REPO: GBMilady/homebrew-tap
+        run: |
+          set -euo pipefail
+          if [ -z "${HOMEBREW_TAP_TOKEN}" ]; then
+            echo "HOMEBREW_TAP_TOKEN not configured — skipping automatic Homebrew tap push (manifests uploaded as workflow artifact)"
+            exit 0
+          fi
+          rm -rf /tmp/homebrew-tap
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${TAP_REPO}.git" /tmp/homebrew-tap
+          mkdir -p /tmp/homebrew-tap/Formula /tmp/homebrew-tap/Casks
+          cp pkg-out/homebrew/Formula/kiroku.rb /tmp/homebrew-tap/Formula/kiroku.rb
+          cp pkg-out/homebrew/Casks/kiroku-chronicle.rb /tmp/homebrew-tap/Casks/kiroku-chronicle.rb
+          cd /tmp/homebrew-tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/kiroku.rb Casks/kiroku-chronicle.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "kiroku & kiroku-chronicle ${RELEASE_TAG}"
+            git push origin HEAD
+          else
+            echo "Homebrew tap already up to date for ${RELEASE_TAG}"
+          fi
+
+      - name: Publish Arch AUR packages (kiroku-bin & kiroku-chronicle-bin)
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "${AUR_SSH_PRIVATE_KEY}" ]; then
+            echo "AUR_SSH_PRIVATE_KEY not configured — skipping automatic AUR push (PKGBUILDs uploaded as workflow artifact)"
+            exit 0
+          fi
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/aur_ed25519
+          chmod 600 ~/.ssh/aur_ed25519
+          ssh-keyscan -t ed25519 aur.archlinux.org >> ~/.ssh/known_hosts 2>/dev/null
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/aur_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+
+          for pkg in kiroku-bin kiroku-chronicle-bin; do
+            rm -rf "/tmp/aur-${pkg}"
+            git clone "ssh://aur@aur.archlinux.org/${pkg}.git" "/tmp/aur-${pkg}"
+            cp "pkg-out/aur/${pkg}/PKGBUILD" "/tmp/aur-${pkg}/PKGBUILD"
+            cp "pkg-out/aur/${pkg}/.SRCINFO" "/tmp/aur-${pkg}/.SRCINFO"
+            cd "/tmp/aur-${pkg}"
+            git config user.name "GBMilady Release Bot"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add PKGBUILD .SRCINFO
+            if ! git diff --cached --quiet; then
+              git commit -m "chore(${pkg}): bump to ${RELEASE_TAG}"
+              git push origin master
+            else
+              echo "AUR ${pkg} already up to date for ${RELEASE_TAG}"
+            fi
+          done

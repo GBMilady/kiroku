@@ -851,7 +851,10 @@ impl.Bind(ref.component("hermes_plugin")) {
 }
 
 impl.Bind(ref.component("release_gate")) {
-    owns = [impl.glob("scripts/e2e_release_gate.py", "Black-box cross-platform E2E release verification gate")]
+    owns = [
+        impl.glob("scripts/e2e_release_gate.py", "Black-box cross-platform E2E release verification gate")
+        impl.glob("scripts/generate_packages.py", "Tier-1 package manager manifest generator (Homebrew, AUR, APT/RPM)")
+    ]
 }
 
 impl.Bind(ref.component("desktop_prototype")) {

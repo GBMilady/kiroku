@@ -52,3 +52,11 @@ lto = "thin"
 codegen-units = 1
 strip = true
 panic = "unwind"
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/kiroku-v{ version }-{ target }{ archive-suffix }"
+bin-dir = "kiroku-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"

@@ -127,6 +127,32 @@ Download a prebuilt archive from **GitHub Releases** (macOS Apple Silicon & Inte
 - **Full Bundle (`kiroku-<version>-<target>-full.{tar.gz,zip}`, ~135 MB) — Recommended for first-time offline installs:** Includes the binary, ONNX Runtime, and `BAAI/bge-base-en-v1.5` int8 (`balanced`) weights so `kiroku init` finishes in one step with zero extra downloads. Run `./kiroku-<version>-<target>/kiroku init` **from inside the extracted bundle folder** (or keep `lib/` and `models/` beside the `kiroku` binary when moving it) so offline init finds the bundled assets instead of falling back to network downloads!
 - **Light (`kiroku-<version>-<target>.{tar.gz,zip}`, ~5 MB) — Recommended for upgrades & custom embedders:** Just the binary—ideal when upgrading an existing install (reuses your existing `<data_dir>` weights), selecting `multilingual` / `heavy` / `fast` presets, using Ollama / `llama-server`, or running FTS-only (`--skip-model`). *(Running `kiroku init` on a light binary auto-downloads & SHA-256-verifies your chosen ONNX preset on demand.)*
 
+Or install via your platform package manager (published automatically on every `v1.5.0+` release):
+
+```bash
+# Homebrew (macOS arm64/Intel & Linux x86_64/arm64)
+brew install gbmilady/tap/kiroku
+brew install --cask gbmilady/tap/kiroku-chronicle   # macOS Desktop app
+
+# Debian / Ubuntu (signed APT repo — CLI + Chronicle GUI)
+curl -fsSL https://gbmilady.github.io/kiroku/gpg.asc | sudo gpg --dearmor -o /usr/share/keyrings/kiroku-archive-keyring.gpg
+echo "deb [signed-by=/usr/share/keyrings/kiroku-archive-keyring.gpg] https://gbmilady.github.io/kiroku/apt ./" | sudo tee /etc/apt/sources.list.d/kiroku.list
+sudo apt update && sudo apt install kiroku kiroku-chronicle
+
+# Fedora / RHEL / openSUSE (signed DNF/RPM repo — CLI + Chronicle GUI)
+sudo curl -fsSL https://gbmilady.github.io/kiroku/kiroku.repo -o /etc/yum.repos.d/kiroku.repo
+sudo dnf install kiroku kiroku-chronicle
+
+# Arch Linux (AUR)
+yay -S kiroku-bin kiroku-chronicle-bin
+
+# Nix Flake (Linux & macOS)
+nix profile install github:GBMilady/kiroku
+
+# Rust prebuilt binary via cargo-binstall (or build from source below)
+cargo binstall kiroku
+```
+
 Or build from source with Rust 1.92+:
 
 ```bash
