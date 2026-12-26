@@ -82,10 +82,36 @@ pub fn validate_evidence_rel(rel: &str) -> Result<String> {
     Ok(lc)
 }
 
+/// Hard invariant across ALL modes (`off`, `advisory`, `strict`): on any in-scope empirical item,
+/// stamping `epistemic_status = "confirmed"` MUST include a non-empty `evidence_ref`.
+/// Untagged writes, non-`confirmed` statuses, and Soul Boundary / private / `[user]` items remain
+/// 100% exempt.
+pub fn require_confirmed_evidence_ref(
+    in_scope: bool,
+    item_kind: &str,
+    epistemic_status: Option<&str>,
+    evidence_ref: Option<&str>,
+) -> Result<()> {
+    if !in_scope || epistemic_status != Some("confirmed") {
+        return Ok(());
+    }
+    let has_ev = evidence_ref.map(|s| !s.trim().is_empty()).unwrap_or(false);
+    if !has_ev {
+        return Err(anyhow!(
+            "`epistemic_status=\"confirmed\"` on in-scope {item_kind} requires a non-empty `evidence_ref` (commit SHA, test command+output, log path, URL, or #episode_id). Omit `epistemic_status` for proposals, snapshots, or routine logs, or use `inferred` / `speculation`."
+        ));
+    }
+    Ok(())
+}
+
 /// Validate a write against `[rigor]` rules when `in_scope` is true.
 ///
-/// - `mode == "off"` or `!in_scope`: always returns `Ok(vec![])` (zero friction).
-/// - `mode == "advisory"`: never fails; returns non-blocking advisory hints.
+/// - `!in_scope`: always returns `Ok(vec![])` (Soul Boundary / private / `[user]` stays zero friction).
+/// - Universal invariant (all modes): `epistemic_status == "confirmed"` on an in-scope item ALWAYS
+///   requires a non-empty `evidence_ref`.
+/// - `mode == "off"`: returns `Ok(vec![])` for all other writes.
+/// - `mode == "advisory"`: never fails on untagged writes or missing `rival_refutation`/`reconsider_if`;
+///   returns non-blocking advisory hints.
 /// - `mode == "strict"`: fails closed before DB mutation if `epistemic_status` is missing or
 ///   `epistemic_status == "confirmed"` lacks non-empty `evidence_ref`; returns non-blocking hints
 ///   for missing `rival_refutation` / `reconsider_if` on `refuted` / `parked` / `closed`.
@@ -101,7 +127,11 @@ pub fn validate_rigor_write(
     reconsider_if: Option<&str>,
     confidence: Option<f64>,
 ) -> Result<Vec<String>> {
-    if !in_scope || !config.rigor.is_enabled() {
+    if !in_scope {
+        return Ok(Vec::new());
+    }
+    require_confirmed_evidence_ref(in_scope, item_kind, epistemic_status, evidence_ref)?;
+    if !config.rigor.is_enabled() {
         return Ok(Vec::new());
     }
     let has_ev = evidence_ref.map(|s| !s.trim().is_empty()).unwrap_or(false);
@@ -110,31 +140,20 @@ pub fn validate_rigor_write(
         .unwrap_or(false);
     let has_recon = reconsider_if.map(|s| !s.trim().is_empty()).unwrap_or(false);
 
-    if config.rigor.is_strict() {
-        let Some(ep_st) = epistemic_status else {
-            let extra = if item_kind == "episode" {
-                " (Note: episode `category` defaults to \"engineering\"; pass category=\"relational\"|\"self_model\"|\"creative\"|\"group_event\" for non-research memories.)"
-            } else {
-                ""
-            };
-            return Err(anyhow!(
-                "[rigor.mode=\"strict\"] {item_kind} in configured rigor scope requires `epistemic_status` (one of: {}).{extra}",
-                EPISTEMIC_STATUSES.join(", ")
-            ));
+    if config.rigor.is_strict() && epistemic_status.is_none() {
+        let extra = if item_kind == "episode" {
+            " (Note: episode `category` defaults to \"engineering\"; pass category=\"relational\"|\"self_model\"|\"creative\"|\"group_event\" for non-research memories.)"
+        } else {
+            ""
         };
-        if ep_st == "confirmed" && !has_ev {
-            return Err(anyhow!(
-                "[rigor.mode=\"strict\"] `epistemic_status=\"confirmed\"` on in-scope {item_kind} requires non-empty `evidence_ref` (commit SHA, test command+result, log path, URL, or #episode_id)."
-            ));
-        }
+        return Err(anyhow!(
+            "[rigor.mode=\"strict\"] {item_kind} in configured rigor scope requires `epistemic_status` (one of: {}).{extra}",
+            EPISTEMIC_STATUSES.join(", ")
+        ));
     }
 
     let mut hints = Vec::new();
-    if epistemic_status == Some("confirmed") && !has_ev {
-        hints.push(format!(
-            "Advisory: {item_kind} marked `epistemic_status=\"confirmed\"` without `evidence_ref`; attach a commit SHA, test/benchmark result, or #episode_id for verifiability."
-        ));
-    } else if item_kind == "fact"
+    if item_kind == "fact"
         && confidence.unwrap_or(0.0) >= 0.85
         && !has_ev
         && epistemic_status != Some("refuted")
@@ -158,6 +177,8 @@ pub fn validate_rigor_write(
 }
 
 /// Validate post-amend rigor state on `kiroku_amend` / in-place transitions:
+/// - Universal invariant (all modes when `in_scope`): promoting into `confirmed` without a non-empty
+///   `effective_evidence_ref` is always rejected.
 /// - In `strict` mode:
 ///   - A post-amend `confirmed` item MUST have a non-empty `effective_evidence_ref` (blocks clearing
 ///     `evidence_ref=""` on an already-confirmed item).
@@ -178,7 +199,7 @@ pub fn validate_rigor_amend_transition(
     effective_rival_refutation: Option<&str>,
     effective_reconsider_if: Option<&str>,
 ) -> Result<Vec<String>> {
-    if !in_scope || !config.rigor.is_enabled() {
+    if !in_scope {
         return Ok(Vec::new());
     }
     let has_eff_ev = effective_evidence_ref
@@ -195,6 +216,18 @@ pub fn validate_rigor_amend_transition(
         .unwrap_or(false);
     let promoting_to_confirmed = effective_epistemic_status == Some("confirmed")
         && prev_epistemic_status != Some("confirmed");
+
+    if promoting_to_confirmed && !has_eff_ev {
+        require_confirmed_evidence_ref(
+            in_scope,
+            item_kind,
+            effective_epistemic_status,
+            effective_evidence_ref,
+        )?;
+    }
+    if !config.rigor.is_enabled() {
+        return Ok(Vec::new());
+    }
 
     if config.rigor.is_strict() {
         if effective_epistemic_status == Some("confirmed") && !has_eff_ev {

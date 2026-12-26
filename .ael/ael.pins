@@ -58,7 +58,7 @@
         "rust::tests::rigor_tests::test_rigor_modes_off_advisory_strict_and_soul_boundary": {
           "file": "rust/tests/rigor_tests.rs",
           "signature_hash": "a69aadacdcd1abc5e69d306d463000f1837f6bec1edea825f2d0022bcbb87873",
-          "body_hash": "67da11e9cba7991a65ea871df743df13b18d04fa858e7b4a8f049d66e03cd652"
+          "body_hash": "6d62351c01fd161843d38154fb8851308ddd87ad22b71bfb6619f58016a7bcbe"
         }
       }
     },
@@ -402,7 +402,7 @@
         "rust::tests::rigor_tests::test_evidence_genealogy_circular_corroboration_and_search_filters": {
           "file": "rust/tests/rigor_tests.rs",
           "signature_hash": "9efa8c40301eab99aa33dc0dadb4f50aebeb61a88d37bbe601177baf8467b7eb",
-          "body_hash": "47e19779cc875d627382d0f514e065efdfd9b0edb9e05fe70475725fc573b777"
+          "body_hash": "35893de7d79b8e83bf234c3db6c2ab0fed26b263c6c31f2b591d3f8506297ce9"
         },
         "rust::tests::rigor_tests::test_opus_audit_p1_1_cycle_dag_p1_2_fact_confidence_and_p2_guards": {
           "file": "rust/tests/rigor_tests.rs",
@@ -427,7 +427,7 @@
         "rust::tests::rigor_tests::test_rigor_modes_off_advisory_strict_and_soul_boundary": {
           "file": "rust/tests/rigor_tests.rs",
           "signature_hash": "a69aadacdcd1abc5e69d306d463000f1837f6bec1edea825f2d0022bcbb87873",
-          "body_hash": "67da11e9cba7991a65ea871df743df13b18d04fa858e7b4a8f049d66e03cd652"
+          "body_hash": "6d62351c01fd161843d38154fb8851308ddd87ad22b71bfb6619f58016a7bcbe"
         }
       }
     },

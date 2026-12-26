@@ -1638,11 +1638,14 @@ fn test_rigor_diagnostics_read_conn_and_trim_idle_resources() {
 
 #[test]
 fn test_anti_rubber_stamping_calibration_levers_a_b_c() {
-    use kiroku::mcp::{CallContext, call_tool, list_tools_json};
+    use kiroku::mcp::{
+        CallContext, call_tool, handle_jsonrpc_message, list_tools_json, list_tools_json_with_rigor,
+    };
     use serde_json::json;
 
-    // Lever A: MCP schema puts `inferred` before `confirmed` and documents the rubric,
-    // and embedded SKILL.md carries the explicit anti-rubber-stamping rule.
+    // Lever A + Conditional Schema: `list_tools_json_with_rigor(true)` lists `inferred` first
+    // and states `confirmed` REQUIRES `evidence_ref`; `list_tools_json_with_rigor(false)` hides
+    // the 7 write-side rigor params when `[rigor] mode = "off"`.
     let tools = list_tools_json();
     let arr = tools["tools"].as_array().expect("tools array");
     for name in ["kiroku_record", "kiroku_fact_set", "kiroku_amend"] {
@@ -1660,11 +1663,36 @@ fn test_anti_rubber_stamping_calibration_levers_a_b_c() {
         let desc = ep_prop["description"]
             .as_str()
             .expect("epistemic_status rubric description");
-        assert!(desc.contains("unexecuted audit") && desc.contains("evidence_ref"));
+        assert!(
+            desc.contains("unexecuted audit") && desc.contains("REQUIRES non-empty evidence_ref")
+        );
+    }
+    let off_tools = list_tools_json_with_rigor(false);
+    let off_arr = off_tools["tools"].as_array().expect("off tools array");
+    for name in ["kiroku_record", "kiroku_fact_set", "kiroku_amend"] {
+        let tool = off_arr
+            .iter()
+            .find(|t| t["name"].as_str() == Some(name))
+            .unwrap();
+        let props = tool["inputSchema"]["properties"].as_object().unwrap();
+        for key in [
+            "epistemic_status",
+            "investigation_status",
+            "evidence_basis",
+            "evidence_ref",
+            "rival_refutation",
+            "reconsider_if",
+            "evidence_links",
+        ] {
+            assert!(
+                !props.contains_key(key),
+                "mode=off tools/list must omit {key} on {name}"
+            );
+        }
     }
     assert!(kiroku::setup::EMBEDDED_SKILL_MD.contains("Anti-rubber-stamping rubric"));
 
-    // Lever B + C under default `rigor.mode = "off"`:
+    // Lever B + C + universal `confirmed => evidence_ref` hard gate under `rigor.mode = "off"`:
     let td = TempDir::new().unwrap();
     let cfg = test_cfg(&td); // default mode = "off"
     let store = ChronicleStore::open(cfg).unwrap();
@@ -1673,6 +1701,26 @@ fn test_anti_rubber_stamping_calibration_levers_a_b_c() {
         thread_id: None,
         brief_budget: Some(8192),
     };
+
+    // MCP JSON-RPC `tools/list` honors `store.config().rigor.is_enabled()` (mode="off" omits rigor write params)
+    let rpc_list = handle_jsonrpc_message(
+        &store,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+        &ctx,
+    )
+    .expect("tools/list response");
+    let rpc_record = rpc_list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "kiroku_record")
+        .unwrap();
+    assert!(
+        rpc_record["inputSchema"]["properties"]
+            .get("epistemic_status")
+            .is_none(),
+        "live tools/list must hide epistemic_status when rigor.mode = off"
+    );
 
     let call_json = |tool: &str, args: serde_json::Value, agent: &str| -> serde_json::Value {
         let c = CallContext {
@@ -1696,7 +1744,7 @@ fn test_anti_rubber_stamping_calibration_levers_a_b_c() {
     );
     assert!(routine.get("rigor_hints").is_none());
 
-    // 2. Soul-boundary & private writes NEVER trigger calibration nudges.
+    // 2. Soul-boundary & private writes NEVER trigger hard rejection or calibration nudges.
     let rel = call_json(
         "kiroku_record",
         json!({
@@ -1722,7 +1770,40 @@ fn test_anti_rubber_stamping_calibration_levers_a_b_c() {
     );
     assert!(priv_ep.get("rigor_hints").is_none());
 
-    // 3. Explicit unevidenced `confirmed` + `derived` mismatch fires loud [CALIBRATION] nudge even in mode="off".
+    // 3a. Universal hard gate: unevidenced `confirmed` on in-scope episode OR fact is REJECTED even in mode="off"!
+    let (rej_ep_txt, rej_ep_err) = call_tool(
+        &store,
+        "kiroku_record",
+        &json!({
+            "title": "Unbacked Confirmed Claim",
+            "narrative": "Claimed confirmed without evidence_ref.",
+            "category": "engineering",
+            "epistemic_status": "confirmed"
+        }),
+        &ctx,
+    );
+    assert!(
+        rej_ep_err && rej_ep_txt.contains("evidence_ref"),
+        "unevidenced confirmed episode must be rejected even in mode=off: {rej_ep_txt}"
+    );
+    let (rej_fact_txt, rej_fact_err) = call_tool(
+        &store,
+        "kiroku_fact_set",
+        &json!({
+            "subject": "Kiroku",
+            "predicate": "calibration_probe",
+            "object": "unbacked claim",
+            "scope": "group",
+            "epistemic_status": "confirmed"
+        }),
+        &ctx,
+    );
+    assert!(
+        rej_fact_err && rej_fact_txt.contains("evidence_ref"),
+        "unevidenced confirmed fact must be rejected even in mode=off: {rej_fact_txt}"
+    );
+
+    // 3b. Grounded `confirmed` WITH `evidence_ref` + `evidence_basis="derived"` succeeds AND fires [CALIBRATION] nudge!
     let derived_conf = call_json(
         "kiroku_record",
         json!({
@@ -1730,34 +1811,29 @@ fn test_anti_rubber_stamping_calibration_levers_a_b_c() {
             "narrative": "Read code only; did not execute tests.",
             "category": "engineering",
             "epistemic_status": "confirmed",
-            "evidence_basis": "derived"
+            "evidence_basis": "derived",
+            "evidence_ref": "rust/src/storage.rs:100"
         }),
         "neon",
     );
     let hints = derived_conf["rigor_hints"]
         .as_array()
-        .expect("calibration hints must fire on unevidenced confirmed");
-    assert!(
-        hints
-            .iter()
-            .any(|h| h.as_str().unwrap_or("").contains("[CALIBRATION]")
-                && h.as_str().unwrap_or("").contains("without `evidence_ref`"))
-    );
+        .expect("calibration hints must fire on derived+confirmed mismatch");
     assert!(hints.iter().any(|h| {
         h.as_str()
             .unwrap_or("")
             .contains("evidence_basis=\"derived\"")
     }));
 
-    // 4. Four more unevidenced `confirmed` writes by `neon` hit the 5-item rolling streak threshold.
-    for i in 2..=4 {
+    // 4. Five consecutive `speculation` writes by `neon` hit the rolling streak threshold.
+    for i in 1..=4 {
         call_json(
             "kiroku_record",
             json!({
-                "title": format!("Static Audit #{i}"),
-                "narrative": "Static grep only.",
+                "title": format!("Hypothesis #{i}"),
+                "narrative": "Unverified hunch.",
                 "category": "engineering",
-                "epistemic_status": "confirmed"
+                "epistemic_status": "speculation"
             }),
             "neon",
         );
@@ -1767,15 +1843,15 @@ fn test_anti_rubber_stamping_calibration_levers_a_b_c() {
         json!({
             "subject": "Kiroku",
             "predicate": "calibration_probe",
-            "object": "unbacked claim",
+            "object": "speculative claim",
             "scope": "group",
-            "epistemic_status": "confirmed"
+            "epistemic_status": "speculation"
         }),
         "neon",
     );
     let fifth_hints = fifth["rigor_hints"]
         .as_array()
-        .expect("5th unbacked confirmed write must include streak advisory");
+        .expect("5th consecutive speculation write must include streak advisory");
     assert!(
         fifth_hints
             .iter()
@@ -1788,7 +1864,7 @@ fn test_anti_rubber_stamping_calibration_levers_a_b_c() {
         .pending_consolidation(Some("neon"), 0, 10, false)
         .unwrap();
     assert_eq!(pend_neon["self_calibration"]["skewed"], json!(true));
-    assert_eq!(pend_neon["self_calibration"]["total_tagged"], json!(5));
+    assert_eq!(pend_neon["self_calibration"]["total_tagged"], json!(6));
     let prompt_neon = ChronicleStore::render_reflection_prompt(&pend_neon);
     assert!(prompt_neon.contains("### Self-Calibration Check (neon)"));
     assert!(prompt_neon.contains("[CALIBRATION · neon]"));

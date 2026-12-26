@@ -858,7 +858,8 @@ fn test_rigor_modes_off_advisory_strict_and_soul_boundary() {
         assert!(!brief_off.contains("|conf]"));
     }
 
-    // 2. Mode = "advisory": never rejects, surfaces mechanical prior_art, gives hints on record AND amend
+    // 2. Mode = "advisory": enforces universal `confirmed => evidence_ref`, never rejects untagged/
+    //    other statuses, surfaces mechanical prior_art, and gives hints on record AND amend
     {
         let tmp = TempDir::new().unwrap();
         let mut cfg = test_cfg(&tmp, "advisory");
@@ -867,7 +868,8 @@ fn test_rigor_modes_off_advisory_strict_and_soul_boundary() {
         cfg.reranker.timeout_secs = 1;
         let store = ChronicleStore::open(cfg).unwrap();
 
-        let (r1, e1) = call_mcp_json(
+        // Universal invariant: `confirmed` without `evidence_ref` is rejected even in advisory mode.
+        let (r_bad, e_bad) = call_mcp_json(
             &store,
             "kiroku_record",
             json!({
@@ -878,14 +880,31 @@ fn test_rigor_modes_off_advisory_strict_and_soul_boundary() {
             }),
             "neon",
         );
-        assert!(!e1, "advisory must never reject: {r1}");
         assert!(
-            r1["rigor_hints"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|h| h.as_str().unwrap().contains("evidence_ref"))
+            e_bad,
+            "confirmed without evidence_ref must be rejected in advisory mode too: {r_bad}"
         );
+        assert!(
+            r_bad["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("evidence_ref"),
+            "rejection must point caller to evidence_ref: {r_bad}"
+        );
+
+        let (r1, e1) = call_mcp_json(
+            &store,
+            "kiroku_record",
+            json!({
+                "title": "Transmeta VLIW Morph Cache Alignment",
+                "narrative": "Investigating Transmeta Crusoe VLIW morph cache alignment stalls on x86 traps.",
+                "category": "research",
+                "epistemic_status": "confirmed",
+                "evidence_ref": "morph_align_bench.log"
+            }),
+            "neon",
+        );
+        assert!(!e1, "advisory with evidence_ref must succeed: {r1}");
 
         let (r2, e2) = call_mcp_json(
             &store,
@@ -915,26 +934,59 @@ fn test_rigor_modes_off_advisory_strict_and_soul_boundary() {
                 .any(|h| h.as_str().unwrap().contains("reconsider_if"))
         );
 
-        // P1-3 Advisory amend hint: promoting refuted -> confirmed without evidence_ref emits hint!
-        let (am_adv, am_err) = call_mcp_json(
+        // Universal invariant on amend: promoting refuted -> confirmed without evidence_ref is rejected!
+        let (am_bad, am_bad_err) = call_mcp_json(
             &store,
             "kiroku_amend",
             json!({
                 "item_type": "episode",
                 "item_id": r2["episode_id"],
                 "epistemic_status": "confirmed",
-                "reason": "reversing refutation without citing fresh ref"
+                "reason": "reversing refutation without citing ref"
             }),
             "neon",
         );
-        assert!(!am_err);
+        assert!(
+            am_bad_err,
+            "promoting to confirmed without evidence_ref must be rejected in advisory too: {am_bad}"
+        );
+
+        // P1-3 Advisory amend hint: promoting with a pre-existing stale ref (no fresh ref) emits hint!
+        let (r3, e3) = call_mcp_json(
+            &store,
+            "kiroku_record",
+            json!({
+                "title": "Stale-Ref Refuted Hypothesis",
+                "narrative": "Initial failure trace.",
+                "category": "research",
+                "epistemic_status": "refuted",
+                "evidence_ref": "old_failure.log"
+            }),
+            "neon",
+        );
+        assert!(!e3);
+        let (am_adv, am_err) = call_mcp_json(
+            &store,
+            "kiroku_amend",
+            json!({
+                "item_type": "episode",
+                "item_id": r3["episode_id"],
+                "epistemic_status": "confirmed",
+                "reason": "reversing refutation while coasting on old ref"
+            }),
+            "neon",
+        );
+        assert!(
+            !am_err,
+            "advisory stale-ref promotion must warn, not reject: {am_adv}"
+        );
         assert!(
             am_adv["rigor_hints"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .any(|h| h.as_str().unwrap().contains("evidence_ref")),
-            "advisory amend must emit rigor_hints on unbacked confirmation: {am_adv}"
+            "advisory amend must emit rigor_hints on stale-ref confirmation: {am_adv}"
         );
     }
 
@@ -1261,6 +1313,7 @@ fn test_evidence_genealogy_circular_corroboration_and_search_filters() {
                 category: "research",
                 epistemic_status: Some("confirmed"),
                 evidence_basis: Some("reproduced"),
+                evidence_ref: Some("self_cert_log.txt"),
                 evidence_links: vec![EvidenceLink {
                     rel: "independently_reproduced".into(),
                     target_id: root.id.clone(),
@@ -1279,6 +1332,7 @@ fn test_evidence_genealogy_circular_corroboration_and_search_filters() {
                 author_agent: Some("sonnet"),
                 category: "research",
                 epistemic_status: Some("confirmed"),
+                evidence_ref: Some("derived_echo_log.txt"),
                 evidence_links: vec![
                     EvidenceLink {
                         rel: "derived_from".into(),

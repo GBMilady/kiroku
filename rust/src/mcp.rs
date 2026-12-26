@@ -33,7 +33,7 @@ fn epistemic_status_write_schema() -> Value {
     json!({
         "type": ["string", "null"],
         "enum": ["inferred", "confirmed", "speculation", "refuted", null],
-        "description": "Optional confidence tag for empirical engineering/research claims (omit for routine logs or personal/relational/creative/self_model/group_event entries). 'inferred' = static code read, diff review, unexecuted audit, or logical deduction; 'confirmed' = directly executed, reproduced, or measured with concrete output (pair with evidence_ref + evidence_basis); 'speculation' = hypothesis/unverified idea; 'refuted' = disproven."
+        "description": "Optional confidence tag for empirical engineering/research claims (omit for routine logs, proposals, snapshots, or personal/relational/creative/self_model/group_event entries). 'inferred' = static code read, diff review, unexecuted audit, or logical deduction; 'confirmed' = directly executed, reproduced, or measured with concrete output (REQUIRES non-empty evidence_ref — unbacked confirmed writes are rejected); 'speculation' = hypothesis/unverified idea; 'refuted' = disproven."
     })
 }
 
@@ -48,7 +48,7 @@ fn evidence_basis_schema() -> Value {
 fn evidence_ref_schema() -> Value {
     json!({
         "type": ["string", "null"],
-        "description": "Concrete grounding pointer (commit SHA, test command + pass count, log path, benchmark output, URL, or #episode_id). Expected whenever epistemic_status='confirmed'."
+        "description": "Concrete grounding pointer (commit SHA, test command + pass count, log path, benchmark output, URL, or #episode_id). REQUIRED whenever epistemic_status='confirmed' on an in-scope empirical item."
     })
 }
 
@@ -67,12 +67,29 @@ fn evidence_links_schema() -> Value {
     })
 }
 
+const RIGOR_WRITE_SCHEMA_KEYS: &[&str] = &[
+    "epistemic_status",
+    "investigation_status",
+    "evidence_basis",
+    "evidence_ref",
+    "rival_refutation",
+    "reconsider_if",
+    "evidence_links",
+];
+
 pub fn list_tools_json() -> Value {
+    list_tools_json_with_rigor(true)
+}
+
+/// Build the MCP `tools/list` payload. When `rigor_enabled` is `false` (`[rigor] mode = "off"`),
+/// hides the 7 write-side Rigor parameters from `kiroku_record`, `kiroku_fact_set`, and
+/// `kiroku_amend` so models aren't nudged to stamp epistemic tags when Rigor is turned off.
+pub fn list_tools_json_with_rigor(rigor_enabled: bool) -> Value {
     let ev_links = evidence_links_schema();
     let ep_status_write = epistemic_status_write_schema();
     let ev_basis = evidence_basis_schema();
     let ev_ref = evidence_ref_schema();
-    json!({
+    let mut payload = json!({
         "tools": [
             {
                 "name": "kiroku_boot",
@@ -330,7 +347,22 @@ pub fn list_tools_json() -> Value {
                 }
             }
         ]
-    })
+    });
+    if !rigor_enabled && let Some(tools) = payload.get_mut("tools").and_then(Value::as_array_mut) {
+        for tool in tools.iter_mut() {
+            let name = tool.get("name").and_then(Value::as_str).unwrap_or("");
+            if matches!(name, "kiroku_record" | "kiroku_fact_set" | "kiroku_amend")
+                && let Some(props) = tool
+                    .pointer_mut("/inputSchema/properties")
+                    .and_then(Value::as_object_mut)
+            {
+                for key in RIGOR_WRITE_SCHEMA_KEYS {
+                    props.remove(*key);
+                }
+            }
+        }
+    }
+    payload
 }
 
 fn str_opt<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
@@ -1742,7 +1774,7 @@ pub fn handle_jsonrpc_message_with_locked_agent(
         "tools/list" => Some(json!({
             "jsonrpc": "2.0",
             "id": id,
-            "result": list_tools_json()
+            "result": list_tools_json_with_rigor(store.config.rigor.is_enabled())
         })),
         "tools/call" => {
             let params = req.get("params").cloned().unwrap_or(Value::Null);

@@ -4640,6 +4640,12 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             vis != "private" && self.config.rigor_applies_to_episode(&cat, &projects);
         let calibration_in_scope =
             crate::rigor::is_empirical_episode_scope(&self.config, &vis, &cat, &projects);
+        crate::rigor::require_confirmed_evidence_ref(
+            calibration_in_scope,
+            "episode",
+            epistemic_status.as_deref(),
+            evidence_ref.as_deref(),
+        )?;
         let mut rigor_hints = crate::rigor::validate_rigor_write(
             &self.config,
             rigor_in_scope,
@@ -5913,6 +5919,20 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                                 .reconsider_if
                                 .clone()
                                 .or_else(|| ex.reconsider_if.clone());
+                            let fact_cal_in_scope = crate::rigor::is_empirical_fact_scope(
+                                &self.config,
+                                &fact.scope,
+                                &fact.subject,
+                                &fact.predicate,
+                            );
+                            if fact.epistemic_status.is_some() || fact.evidence_ref.is_some() {
+                                crate::rigor::require_confirmed_evidence_ref(
+                                    fact_cal_in_scope,
+                                    "fact",
+                                    new_ep.as_deref(),
+                                    new_er.as_deref(),
+                                )?;
+                            }
                             let in_place_hints = crate::rigor::validate_rigor_amend_transition(
                                 &self.config,
                                 rigor_in_scope,
@@ -5926,12 +5946,6 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                                 new_rc.as_deref(),
                             )?;
                             rigor_hints.extend(in_place_hints);
-                            let fact_cal_in_scope = crate::rigor::is_empirical_fact_scope(
-                                &self.config,
-                                &fact.scope,
-                                &fact.subject,
-                                &fact.predicate,
-                            );
                             rigor_hints.extend(crate::rigor::calibration_write_hints(
                                 fact_cal_in_scope,
                                 "fact",
@@ -6155,6 +6169,18 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     };
                     sup_pairs.push((ex.id.clone(), clamped_vt));
                 }
+                let fact_cal_in_scope = crate::rigor::is_empirical_fact_scope(
+                    &self.config,
+                    &fact.scope,
+                    &fact.subject,
+                    &fact.predicate,
+                );
+                crate::rigor::require_confirmed_evidence_ref(
+                    fact_cal_in_scope,
+                    "fact",
+                    fact.epistemic_status.as_deref(),
+                    fact.evidence_ref.as_deref(),
+                )?;
                 let write_hints = crate::rigor::validate_rigor_write(
                     &self.config,
                     rigor_in_scope,
@@ -6168,12 +6194,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 )?;
                 rigor_hints.extend(write_hints);
                 rigor_hints.extend(crate::rigor::calibration_write_hints(
-                    crate::rigor::is_empirical_fact_scope(
-                        &self.config,
-                        &fact.scope,
-                        &fact.subject,
-                        &fact.predicate,
-                    ),
+                    fact_cal_in_scope,
                     "fact",
                     fact.epistemic_status.as_deref(),
                     fact.evidence_basis.as_deref(),
@@ -6200,6 +6221,18 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     )?;
                 }
             } else {
+                let fact_cal_in_scope = crate::rigor::is_empirical_fact_scope(
+                    &self.config,
+                    &fact.scope,
+                    &fact.subject,
+                    &fact.predicate,
+                );
+                crate::rigor::require_confirmed_evidence_ref(
+                    fact_cal_in_scope,
+                    "fact",
+                    fact.epistemic_status.as_deref(),
+                    fact.evidence_ref.as_deref(),
+                )?;
                 let write_hints = crate::rigor::validate_rigor_write(
                     &self.config,
                     rigor_in_scope,
@@ -6213,12 +6246,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 )?;
                 rigor_hints.extend(write_hints);
                 rigor_hints.extend(crate::rigor::calibration_write_hints(
-                    crate::rigor::is_empirical_fact_scope(
-                        &self.config,
-                        &fact.scope,
-                        &fact.subject,
-                        &fact.predicate,
-                    ),
+                    fact_cal_in_scope,
                     "fact",
                     fact.epistemic_status.as_deref(),
                     fact.evidence_basis.as_deref(),
@@ -11837,6 +11865,23 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                         None,
                     )?;
                 }
+                let amend_cal_in_scope = crate::rigor::is_empirical_episode_scope(
+                    &self.config,
+                    effective_vis,
+                    &ep.category,
+                    &ep.projects,
+                );
+                if opts.epistemic_status.is_some()
+                    || opts.evidence_ref.is_some()
+                    || promoting_to_group
+                {
+                    crate::rigor::require_confirmed_evidence_ref(
+                        amend_cal_in_scope,
+                        "episode",
+                        post_ep_status.as_deref(),
+                        effective_ev_ref.as_deref(),
+                    )?;
+                }
                 let mut amend_rigor_hints = crate::rigor::validate_rigor_amend_transition(
                     &self.config,
                     rigor_in_scope,
@@ -11849,12 +11894,6 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     effective_rival.as_deref(),
                     effective_recon.as_deref(),
                 )?;
-                let amend_cal_in_scope = crate::rigor::is_empirical_episode_scope(
-                    &self.config,
-                    effective_vis,
-                    &ep.category,
-                    &ep.projects,
-                );
                 let post_ev_basis = new_ev_basis.as_deref().or(ep.evidence_basis.as_deref());
                 if opts.epistemic_status.is_some()
                     || opts.evidence_basis.is_some()
