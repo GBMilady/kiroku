@@ -2994,7 +2994,6 @@
   const LINEAGE_PREVIEW = 8;
   function renderLineageBars(lineages, { forceAvatar = false } = {}) {
     const host = $('lineage-bars');
-    const maxEp = Math.max(1, ...lineages.map((l) => l.episodes));
     const more = $('btn-lineage-more');
     more.classList.toggle('hidden', lineages.length <= LINEAGE_PREVIEW);
     more.textContent = state.lineagesExpanded ? 'COLLAPSE' : `SHOW ALL ${lineages.length}`;
@@ -3028,7 +3027,6 @@
 
     ordered.forEach((l, idx) => {
       const col = colorFor(l.agent_id);
-      const pctWidth = `${Math.max(5, Math.sqrt(l.episodes / maxEp) * 100).toFixed(2)}%`;
       const isSelected = state.selectedAuthor === l.agent_id;
       const avSig = avatarSigFor(l.agent_id);
       let row = existing.get(l.agent_id);
@@ -3040,7 +3038,6 @@
         row.dataset.avSig = avSig;
         row.style.setProperty('--fam-color', col);
         const label = displayNameFor(l.agent_id);
-        const topRow = el('div', 'lbar-top');
         const identWrap = el('span', 'lbar-ident');
         identWrap.appendChild(makeAgentAvatar(l.agent_id, { size: 20 }));
         const name = el('span', 'lbar-name', label);
@@ -3050,14 +3047,7 @@
         const pctEl = el('span', 'lbar-pct', shareStr);
         const countEl = el('span', 'lbar-count');
         nums.append(pctEl, countEl);
-        topRow.append(identWrap, nums);
-        const track = el('div', 'lbar-track');
-        const fill = el('div', 'lbar-fill');
-        fill.dataset.targetW = pctWidth;
-        fill.style.width = reduceMotion.matches ? pctWidth : '0%';
-        fill.style.background = col;
-        track.appendChild(fill);
-        row.append(topRow, track);
+        row.append(identWrap, nums);
         row.title = label.toLowerCase() !== l.agent_id.toLowerCase()
           ? `${label} (${l.agent_id}): ${l.episodes} episodes (${l.pct}%)`
           : `${label}: ${l.episodes} episodes (${l.pct}%)`;
@@ -3066,11 +3056,6 @@
         const curAtIdx = host.children[idx];
         host.insertBefore(row, curAtIdx || null);
         animateCounter(countEl, l.episodes);
-        if (!reduceMotion.matches) {
-          requestAnimationFrame(() => {
-            if (fill.dataset.targetW) fill.style.width = fill.dataset.targetW;
-          });
-        }
       } else {
         const curAtIdx = host.children[idx];
         if (curAtIdx !== row) {
@@ -3100,12 +3085,6 @@
         }
         const pctEl = row.querySelector('.lbar-pct');
         if (pctEl && pctEl.textContent !== shareStr) pctEl.textContent = shareStr;
-        const fill = row.querySelector('.lbar-fill');
-        if (fill) {
-          fill.dataset.targetW = pctWidth;
-          fill.style.background = col;
-          if (fill.style.width !== pctWidth) fill.style.width = pctWidth;
-        }
         const countEl = row.querySelector('.lbar-count');
         if (countEl) animateCounter(countEl, l.episodes);
       }
