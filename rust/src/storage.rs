@@ -634,6 +634,37 @@ pub fn to_local_date(utc_iso: &str, tz_name: &str) -> String {
     dt.with_timezone(&tz).format("%Y-%m-%d").to_string()
 }
 
+fn format_wall_clock_local(now_utc: DateTime<Utc>, tz_name: &str) -> String {
+    let tz: Tz = tz_name.parse().unwrap_or(chrono_tz::UTC);
+    if tz == chrono_tz::UTC {
+        now_utc.format("%Y-%m-%dT%H:%MZ").to_string()
+    } else {
+        now_utc
+            .with_timezone(&tz)
+            .format("%Y-%m-%dT%H:%M%:z")
+            .to_string()
+    }
+}
+
+fn caller_last_episode_recency_conn(
+    conn: &Connection,
+    caller: &str,
+    now_utc: DateTime<Utc>,
+) -> Result<(Option<String>, Option<i64>)> {
+    let last_recorded_at: Option<String> = conn
+        .query_row(
+            "SELECT occurred_at FROM episodes WHERE archived = 0 AND lower(author_agent) = lower(?1) ORDER BY occurred_at DESC, id DESC LIMIT 1",
+            params![caller],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    let last_recorded_ago_min = last_recorded_at
+        .as_deref()
+        .and_then(|ts| parse_timestamp_utc(ts).ok())
+        .map(|dt| (now_utc - dt).num_minutes().max(0));
+    Ok((last_recorded_at, last_recorded_ago_min))
+}
+
 fn slugify(text: &str, max_len: usize) -> String {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| Regex::new(r"[a-z0-9]+").expect("valid regex"));
@@ -8824,8 +8855,18 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             None
         };
 
+        let now_utc = Utc::now();
+        let now_utc_str = now_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let now_local_str = format_wall_clock_local(now_utc, &self.config.timezone_name);
+        let (last_recorded_at, last_recorded_ago_min) =
+            caller_last_episode_recency_conn(&conn, &caller, now_utc)?;
+
         let mut boot_payload = json!({
             "caller_agent": caller,
+            "now_utc": now_utc_str,
+            "now_local": now_local_str,
+            "last_recorded_at": last_recorded_at,
+            "last_recorded_ago_min": last_recorded_ago_min,
             "self_core": self_core,
             "user_core": user_core,
             "group_core": group_core,
@@ -12996,10 +13037,20 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             None
         };
 
+        let now_utc = Utc::now();
+        let now_utc_str = now_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let now_local_str = format_wall_clock_local(now_utc, &self.config.timezone_name);
+        let (last_recorded_at, last_recorded_ago_min) =
+            caller_last_episode_recency_conn(conn, &agent_id, now_utc)?;
+
         let eureka_wake = rigor_payload.as_ref().map(|(_, w)| *w).unwrap_or(false);
         let reflection_due = total_pending > 0 || total_unconsolidated >= 6 || eureka_wake;
         let mut out = json!({
             "agent_id": agent_id,
+            "now_utc": now_utc_str,
+            "now_local": now_local_str,
+            "last_recorded_at": last_recorded_at,
+            "last_recorded_ago_min": last_recorded_ago_min,
             "watermark": if watermark.is_empty() { Value::Null } else { Value::String(watermark) },
             // Safe `mark_reviewed(up_to=...)` bound: covers exactly the sessions listed below.
             "settled_before": review_up_to,

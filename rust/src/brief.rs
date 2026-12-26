@@ -282,6 +282,36 @@ fn format_crew_episode_line(
     )
 }
 
+/// Format an elapsed minute count into a compact relative age string for `# KIROKU BOOT`
+/// (`none`, `<1m ago`, `24m ago`, `3h ago`, `3h12m ago`, `2d ago`, `2d4h ago`).
+pub fn format_relative_age_min(mins: Option<i64>) -> String {
+    let Some(m) = mins else {
+        return "none".to_string();
+    };
+    if m <= 0 {
+        return "<1m ago".to_string();
+    }
+    if m < 60 {
+        return format!("{m}m ago");
+    }
+    if m < 1440 {
+        let h = m / 60;
+        let rem_m = m % 60;
+        return if rem_m == 0 {
+            format!("{h}h ago")
+        } else {
+            format!("{h}h{rem_m}m ago")
+        };
+    }
+    let d = m / 1440;
+    let rem_h = (m % 1440) / 60;
+    if rem_h == 0 {
+        format!("{d}d ago")
+    } else {
+        format!("{d}d{rem_h}h ago")
+    }
+}
+
 pub fn render_boot_two_stage(payload: &Value, soft_budget: usize) -> TwoStageBoot {
     let caller = flat_field(payload["caller_agent"].as_str().unwrap_or("default"), 64);
     let st = &payload["stats"];
@@ -327,6 +357,26 @@ pub fn render_boot_two_stage(payload: &Value, soft_budget: usize) -> TwoStageBoo
 
     let span_start = flat_field(st["episode_date_start"].as_str().unwrap_or("none"), 32);
     let span_end = flat_field(st["episode_date_end"].as_str().unwrap_or("none"), 32);
+    let now_display = payload["now_local"]
+        .as_str()
+        .or_else(|| payload["now_utc"].as_str())
+        .map(|s| flat_field(s, 40))
+        .filter(|s| !s.is_empty());
+    let now_part = now_display
+        .as_deref()
+        .map(|s| format!(" | now={s}"))
+        .unwrap_or_default();
+    let last_ep_part = if payload.get("last_recorded_ago_min").is_some()
+        || payload.get("last_recorded_at").is_some()
+        || now_display.is_some()
+    {
+        format!(
+            " | last_ep={}",
+            format_relative_age_min(payload["last_recorded_ago_min"].as_i64())
+        )
+    } else {
+        String::new()
+    };
 
     let int_obj = &payload["integrity"];
     let int_ok = int_obj["ok"].as_bool().unwrap_or(true);
@@ -388,7 +438,7 @@ pub fn render_boot_two_stage(payload: &Value, soft_budget: usize) -> TwoStageBoo
      -> (String, Stage1Meta) {
         let mut clipped_group_sections: Vec<String> = Vec::new();
         let mut lines: Vec<String> = vec![format!(
-            "# KIROKU BOOT | caller={caller} | span={span_start}..{span_end} | ep={}({by_ag}) ch={} facts={} raw={} | integrity={int_badge}",
+            "# KIROKU BOOT | caller={caller}{now_part}{last_ep_part} | span={span_start}..{span_end} | ep={}({by_ag}) ch={} facts={} raw={} | integrity={int_badge}",
             st["episodes"].as_i64().unwrap_or(0),
             st["chapters"].as_i64().unwrap_or(0),
             st["active_facts"].as_i64().unwrap_or(0),
@@ -937,7 +987,7 @@ pub fn render_boot_two_stage(payload: &Value, soft_budget: usize) -> TwoStageBoo
      -> String {
         let mut lines: Vec<String> = vec![
             format!(
-                "# KIROKU BOOT STAGE 2 (MULTI-HARNESS CONTEXT) | caller={caller} | integrity={int_badge}"
+                "# KIROKU BOOT STAGE 2 (MULTI-HARNESS CONTEXT) | caller={caller}{now_part} | integrity={int_badge}"
             ),
             String::new(),
             format!(
@@ -1367,6 +1417,72 @@ mod tests {
         assert!(
             ultra.contains("## ANCHORS (neon)\n"),
             "expected untrimmed header at ultra budget, got:\n{ultra}"
+        );
+    }
+
+    #[test]
+    fn test_format_relative_age_min_and_boot_header_clock() {
+        assert_eq!(format_relative_age_min(None), "none");
+        assert_eq!(format_relative_age_min(Some(-5)), "<1m ago");
+        assert_eq!(format_relative_age_min(Some(0)), "<1m ago");
+        assert_eq!(format_relative_age_min(Some(24)), "24m ago");
+        assert_eq!(format_relative_age_min(Some(60)), "1h ago");
+        assert_eq!(format_relative_age_min(Some(192)), "3h12m ago");
+        assert_eq!(format_relative_age_min(Some(1440)), "1d ago");
+        assert_eq!(format_relative_age_min(Some(2880)), "2d ago");
+        assert_eq!(format_relative_age_min(Some(3120)), "2d4h ago");
+
+        let payload = json!({
+            "caller_agent": "qwen",
+            "now_local": "2026-12-25T19:50-05:00",
+            "now_utc": "2026-12-26T00:50:00Z",
+            "last_recorded_ago_min": 24,
+            "self_core": [],
+            "group_core": [],
+            "roster": [],
+            "era_chapters": [],
+            "recent_chapters": [],
+            "self_anchors": [],
+            "recent_self_episodes": [],
+            "recent_group_episodes": [],
+            "active_facts": [],
+            "active_sessions_24h": [],
+            "stats": {
+                "episodes": 12,
+                "episodes_by_agent": {"qwen": 12},
+                "chapters": 1,
+                "active_facts": 3,
+                "raw_index_turns": 40,
+                "episode_date_start": "2026-12-20",
+                "episode_date_end": "2026-12-25"
+            }
+        });
+        let rendered = render_boot_two_stage(&payload, 8192);
+        let first_line = rendered.stage1.lines().next().unwrap_or("");
+        assert!(
+            first_line
+                .contains("caller=qwen | now=2026-12-25T19:50-05:00 | last_ep=24m ago | span="),
+            "unexpected header line: {first_line}"
+        );
+        // Must sit strictly outside the `<stored_memory_data_*>` data boundary.
+        let boundary_idx = rendered
+            .stage1
+            .find("<stored_memory_data_")
+            .expect("boundary tag");
+        let now_idx = rendered
+            .stage1
+            .find("now=2026-12-25T19:50-05:00")
+            .expect("now=");
+        assert!(now_idx < boundary_idx);
+
+        // None case renders `last_ep=none`.
+        let mut no_ep = payload.clone();
+        no_ep["last_recorded_ago_min"] = Value::Null;
+        let rendered_none = render_boot_two_stage(&no_ep, 8192);
+        let line_none = rendered_none.stage1.lines().next().unwrap_or("");
+        assert!(
+            line_none.contains("now=2026-12-25T19:50-05:00 | last_ep=none | span="),
+            "expected last_ep=none, got: {line_none}"
         );
     }
 }

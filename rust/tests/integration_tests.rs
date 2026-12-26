@@ -22119,3 +22119,156 @@ fn test_issue_47_daemon_ram_diet_idle_unload_config_threshold_and_pool_trim() {
         "search must remain healthy after trim_idle_resources"
     );
 }
+
+#[test]
+fn test_issue_48_boot_header_wall_clock_and_last_ep_recency() {
+    let td = tempfile::tempdir().unwrap();
+    let mut cfg = ChronicleConfig::for_test(td.path().join("data"));
+    cfg.timezone_name = "America/New_York".to_string();
+    let store = ChronicleStore::open(cfg).unwrap();
+
+    // 1. Fresh caller with zero episodes: `now=` present (America/New_York offset), `last_ep=none`.
+    let boot_empty = store.boot(Some("qwen"), 3, 2, 2, 8).unwrap();
+    assert!(boot_empty["now_utc"].as_str().unwrap().ends_with('Z'));
+    let now_local = boot_empty["now_local"].as_str().unwrap();
+    assert!(
+        now_local.ends_with("-05:00") || now_local.ends_with("-04:00"),
+        "expected America/New_York RFC3339 offset, got: {now_local}"
+    );
+    assert!(boot_empty["last_recorded_at"].is_null());
+    assert!(boot_empty["last_recorded_ago_min"].is_null());
+    let rendered_empty = kiroku::brief::render_boot_two_stage(&boot_empty, 8192);
+    let hdr_empty = rendered_empty.stage1.lines().next().unwrap();
+    assert!(
+        hdr_empty.contains(&format!("| now={now_local} | last_ep=none |")),
+        "header missing now/last_ep=none: {hdr_empty}"
+    );
+    assert!(rendered_empty.stage1.len() <= 8192);
+
+    // 2. Sibling episode does NOT affect `qwen`'s `last_ep=none`, and archived episode does NOT count.
+    store
+        .record_episode(
+            "Neon sibling episode",
+            "Recorded by neon, not qwen.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let archived_ep = store
+        .record_episode(
+            "Archived qwen draft",
+            "Will be archived so it must not count toward last_ep.",
+            RecordEpisodeOpts {
+                author_agent: Some("qwen"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store
+        .amend_item(
+            "episode",
+            &archived_ep.id,
+            AmendOpts {
+                archive: Some(true),
+                caller_agent: Some("qwen"),
+                reason: "archive test".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let boot_still_none = store.boot(Some("qwen"), 3, 2, 2, 8).unwrap();
+    assert!(boot_still_none["last_recorded_ago_min"].is_null());
+
+    // 3. Episode 2 days ago -> `last_ep=2d ago` (or `2d0h` = `2d ago`).
+    let two_days_ago = (chrono::Utc::now() - chrono::Duration::hours(48))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    store
+        .record_episode(
+            "Two-day-old milestone",
+            "Older qwen episode.",
+            RecordEpisodeOpts {
+                author_agent: Some("qwen"),
+                occurred_at: Some(&two_days_ago),
+                reconstructed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let boot_2d = store.boot(Some("qwen"), 3, 2, 2, 8).unwrap();
+    let ago_2d = boot_2d["last_recorded_ago_min"].as_i64().unwrap();
+    assert!((2879..=2882).contains(&ago_2d), "ago_2d={ago_2d}");
+    let hdr_2d = kiroku::brief::render_boot_two_stage(&boot_2d, 8192)
+        .stage1
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(
+        hdr_2d.contains("| last_ep=2d ago |"),
+        "expected 2d ago: {hdr_2d}"
+    );
+
+    // 4. Newer episode 3h12m ago -> `last_ep=3h12m ago` (and pending_consolidation exposes same fields).
+    let three_h_12m_ago = (chrono::Utc::now() - chrono::Duration::minutes(192))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    store
+        .record_episode(
+            "Three-hour milestone",
+            "Mid-recency qwen episode.",
+            RecordEpisodeOpts {
+                author_agent: Some("qwen"),
+                occurred_at: Some(&three_h_12m_ago),
+                reconstructed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let boot_3h = store.boot(Some("qwen"), 3, 2, 2, 8).unwrap();
+    let hdr_3h = kiroku::brief::render_boot_two_stage(&boot_3h, 8192)
+        .stage1
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(
+        hdr_3h.contains("| last_ep=3h12m ago |") || hdr_3h.contains("| last_ep=3h13m ago |"),
+        "expected ~3h12m ago: {hdr_3h}"
+    );
+    let pend = store
+        .pending_consolidation(Some("qwen"), 0, 10, false)
+        .unwrap();
+    assert!(pend["now_utc"].as_str().unwrap().ends_with('Z'));
+    assert!(pend["last_recorded_ago_min"].as_i64().unwrap() >= 192);
+
+    // 5. Newer episode 24m ago -> `last_ep=24m ago`.
+    let twenty_four_m_ago = (chrono::Utc::now() - chrono::Duration::minutes(24))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    store
+        .record_episode(
+            "Recent milestone",
+            "24 minutes ago.",
+            RecordEpisodeOpts {
+                author_agent: Some("qwen"),
+                occurred_at: Some(&twenty_four_m_ago),
+                reconstructed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let boot_24m = store.boot(Some("qwen"), 3, 2, 2, 8).unwrap();
+    let hdr_24m = kiroku::brief::render_boot_two_stage(&boot_24m, 8192)
+        .stage1
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(
+        hdr_24m.contains("| last_ep=24m ago |") || hdr_24m.contains("| last_ep=25m ago |"),
+        "expected ~24m ago: {hdr_24m}"
+    );
+}
