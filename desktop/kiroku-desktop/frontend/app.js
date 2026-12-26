@@ -3028,7 +3028,7 @@
 
     ordered.forEach((l, idx) => {
       const col = colorFor(l.agent_id);
-      const pctWidth = `${Math.max(3, (l.episodes / maxEp) * 100).toFixed(2)}%`;
+      const pctWidth = `${Math.max(5, Math.sqrt(l.episodes / maxEp) * 100).toFixed(2)}%`;
       const isSelected = state.selectedAuthor === l.agent_id;
       const avSig = avatarSigFor(l.agent_id);
       let row = existing.get(l.agent_id);
@@ -3524,9 +3524,20 @@
 
   function makeMetaGrid(cells) {
     const grid = el('div', 'reader-meta-grid');
-    cells.forEach(([k, v]) => {
-      const box = el('div');
-      box.append(el('span', 'meta-k', k), v instanceof Node ? v : appendBreakable(el('span', 'meta-v'), v || '—'));
+    cells.forEach(([k, v, opts]) => {
+      const cellOpts = opts || {};
+      const box = el('div', cellOpts.cls ? `reader-meta-cell ${cellOpts.cls}` : 'reader-meta-cell');
+      let valEl;
+      if (v instanceof Node) {
+        valEl = v;
+      } else if (cellOpts.copyable && v) {
+        valEl = el('span', 'meta-v meta-id-val', v);
+        valEl.title = `${v} — click to copy`;
+        actionable(valEl, () => copyText(v, v), `Copy ${k}`);
+      } else {
+        valEl = appendBreakable(el('span', 'meta-v'), v || '—');
+      }
+      box.append(el('span', 'meta-k', k), valEl);
       grid.appendChild(box);
     });
     return grid;
@@ -3681,11 +3692,14 @@
       sigEl,
       ...rigorBadges(ep)
     );
-    header.append(kicker, el('h2', 'reader-title', ep.title), makeMetaGrid([
-      ['EPISODE ID', ep.id],
-      ['OCCURRED AT', stampEl(ep.occurred_at, 'full', 'meta-v')],
-      ['MOOD', ep.mood],
-    ]));
+    const metaCells = [
+      ['EPISODE ID', ep.id, { cls: 'cell-id', copyable: true }],
+      ['OCCURRED AT', stampEl(ep.occurred_at, 'full', 'meta-v'), { cls: 'cell-tight' }],
+    ];
+    if (ep.mood && String(ep.mood).trim()) {
+      metaCells.push(['MOOD', el('span', 'meta-v meta-mood-val', String(ep.mood).trim()), { cls: 'cell-tight' }]);
+    }
+    header.append(kicker, el('h2', 'reader-title', ep.title), makeMetaGrid(metaCells));
 
     if (ep.tags.length || ep.projects.length || ep.people.length) {
       const chips = el('div', 'chip-row');
@@ -3713,9 +3727,9 @@
       makeLineageChip(ch.author_agent, 30), el('span', 'mono-bright', `${ch.level || ''} chapter`.trim().toUpperCase())
     );
     header.append(kicker, el('h2', 'reader-title', ch.title), makeMetaGrid([
-      ['CHAPTER ID', ch.id],
-      ['SPAN', el('span', 'meta-v', chapterSpan(ch))],
-      ['WRITTEN', stampEl(ch.created_at, 'full', 'meta-v')],
+      ['CHAPTER ID', ch.id, { cls: 'cell-id', copyable: true }],
+      ['SPAN', el('span', 'meta-v', chapterSpan(ch)), { cls: 'cell-tight' }],
+      ['WRITTEN', stampEl(ch.created_at, 'full', 'meta-v'), { cls: 'cell-tight' }],
     ]));
     if (ch.tags.length) {
       const chips = el('div', 'chip-row');
@@ -6615,7 +6629,7 @@
   }
 
   function syncFooterDaemon(online, pid) {
-    $('footer-daemon').textContent = online ? 'DAEMON ONLINE' : 'DAEMON OFFLINE';
+    $('footer-daemon').textContent = online ? 'ONLINE' : 'OFFLINE';
     $('footer-dot').classList.toggle('offline', !online);
     $('footer-pid').textContent = online && pid ? `PID ${pid}` : 'STANDALONE';
   }

@@ -193,7 +193,7 @@ pub fn list_tools_json_with_rigor(rigor_enabled: bool) -> Value {
                         "caused_by": { "type": ["array", "null"], "items": { "type": "string" } },
                         "linked_to": { "type": ["array", "null"], "items": { "type": "string" } },
                         "significance": { "type": "string", "enum": ["low", "medium", "high", "critical"], "default": "medium" },
-                        "mood": { "type": ["string", "null"] },
+                        "mood": { "type": ["string", "null"], "description": "Short 1-3 word emotional/affective tone of the moment (e.g. 'focused', 'triumphant', 'curious', 'relieved', 'playful', 'reflective', 'frustrated'). Populate with your genuine state so Chronicle records carry human texture rather than blank mood fields." },
                         "idempotency_key": { "type": ["string", "null"], "description": "Optional caller-supplied deduplication key (<=128 chars) so retries after a transient timeout resolve cleanly to the existing episode." },
                         "epistemic_status": ep_status_write.clone(),
                         "investigation_status": { "type": ["string", "null"], "enum": ["active", "parked", "closed", "reopened", null] },
