@@ -2963,9 +2963,9 @@
         });
         seg.addEventListener('click', () => {
           if (l.isOther) {
-            state.lineagesExpanded = true;
             switchView('chronicle');
-            if (state.overview) renderLineageBars(state.overview.lineages);
+            const bars = $('lineage-bars');
+            if (bars) bars.scrollTop = bars.scrollHeight;
           } else {
             switchView('chronicle');
             toggleAuthorFilter(l.agent_id);
@@ -2991,13 +2991,8 @@
     renderHatchReadout(lineages, hoveredObj ? { ...hoveredObj, agent_id: hoveredObj.label || hoveredObj.agent_id } : null);
   }
 
-  const LINEAGE_PREVIEW = 8;
   function renderLineageBars(lineages, { forceAvatar = false } = {}) {
     const host = $('lineage-bars');
-    const more = $('btn-lineage-more');
-    more.classList.toggle('hidden', lineages.length <= LINEAGE_PREVIEW);
-    more.textContent = state.lineagesExpanded ? 'COLLAPSE' : `SHOW ALL ${lineages.length}`;
-    more.setAttribute('aria-expanded', String(state.lineagesExpanded));
     if (!lineages.length) {
       clear(host);
       host.appendChild(el('div', 'empty-state', 'No lineages recorded yet.'));
@@ -3007,18 +3002,7 @@
     const emptyEl = host.querySelector('.empty-state');
     if (emptyEl) emptyEl.remove();
 
-    const ranked = [...lineages].sort((a, b) => b.episodes - a.episodes);
-    const shown = state.lineagesExpanded
-      ? ranked
-      : ranked.filter((l, i) => i < LINEAGE_PREVIEW || l.agent_id === state.selectedAuthor);
-
-    // Interleave left/right columns so CSS 2-col grid reads descending down column 1, then column 2.
-    const half = Math.ceil(shown.length / 2);
-    const ordered = [];
-    for (let i = 0; i < half; i += 1) {
-      ordered.push(shown[i]);
-      if (i + half < shown.length) ordered.push(shown[i + half]);
-    }
+    const ordered = [...lineages].sort((a, b) => b.episodes - a.episodes);
 
     const existing = new Map();
     [...host.children].forEach((n) => { if (n.dataset && n.dataset.agent) existing.set(n.dataset.agent, n); });
@@ -3031,7 +3015,6 @@
       const avSig = avatarSigFor(l.agent_id);
       let row = existing.get(l.agent_id);
 
-      const shareStr = `${Number(l.pct || 0).toFixed(l.pct >= 10 ? 0 : 1)}%`;
       if (!row) {
         row = el('div', 'lbar-row' + (isSelected ? ' selected' : ''));
         row.dataset.agent = l.agent_id;
@@ -3039,15 +3022,12 @@
         row.style.setProperty('--fam-color', col);
         const label = displayNameFor(l.agent_id);
         const identWrap = el('span', 'lbar-ident');
-        identWrap.appendChild(makeAgentAvatar(l.agent_id, { size: 20 }));
+        identWrap.appendChild(makeAgentAvatar(l.agent_id, { size: 18 }));
         const name = el('span', 'lbar-name', label);
         name.style.color = col;
         identWrap.appendChild(name);
-        const nums = el('span', 'lbar-nums');
-        const pctEl = el('span', 'lbar-pct', shareStr);
         const countEl = el('span', 'lbar-count');
-        nums.append(pctEl, countEl);
-        row.append(identWrap, nums);
+        row.append(identWrap, countEl);
         row.title = label.toLowerCase() !== l.agent_id.toLowerCase()
           ? `${label} (${l.agent_id}): ${l.episodes} episodes (${l.pct}%)`
           : `${label}: ${l.episodes} episodes (${l.pct}%)`;
@@ -3075,7 +3055,7 @@
           row.dataset.avSig = avSig;
           const identWrap = row.querySelector('.lbar-ident');
           if (identWrap && identWrap.firstElementChild) {
-            identWrap.replaceChild(makeAgentAvatar(l.agent_id, { size: 20 }), identWrap.firstElementChild);
+            identWrap.replaceChild(makeAgentAvatar(l.agent_id, { size: 18 }), identWrap.firstElementChild);
           }
         }
         const nameEl = row.querySelector('.lbar-name');
@@ -3083,8 +3063,6 @@
           if (nameEl.textContent !== label) nameEl.textContent = label;
           nameEl.style.color = col;
         }
-        const pctEl = row.querySelector('.lbar-pct');
-        if (pctEl && pctEl.textContent !== shareStr) pctEl.textContent = shareStr;
         const countEl = row.querySelector('.lbar-count');
         if (countEl) animateCounter(countEl, l.episodes);
       }
@@ -15983,11 +15961,6 @@
   $('btn-spotlight-clear').addEventListener('click', () => { $('spotlight-input').value = ''; onSpotInput(); $('spotlight-input').focus(); });
   $('spotlight-backdrop').addEventListener('click', (e) => { if (e.target === $('spotlight-backdrop')) closeSpotlight(); });
 
-  $('btn-lineage-more').addEventListener('click', () => {
-    state.lineagesExpanded = !state.lineagesExpanded;
-    renderLineageBars(state.overview.lineages);
-    $('lineage-bars').scrollTop = 0;
-  });
   $('scope-filter-input').addEventListener('input', (e) => { state.scopeFilter = e.target.value; renderCoreTabs(); });
   $('scope-filter-input').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
