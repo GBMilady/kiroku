@@ -3033,28 +3033,34 @@
       const avSig = avatarSigFor(l.agent_id);
       let row = existing.get(l.agent_id);
 
+      const shareStr = `${Number(l.pct || 0).toFixed(l.pct >= 10 ? 0 : 1)}%`;
       if (!row) {
         row = el('div', 'lbar-row' + (isSelected ? ' selected' : ''));
         row.dataset.agent = l.agent_id;
         row.dataset.avSig = avSig;
+        row.style.setProperty('--fam-color', col);
         const label = displayNameFor(l.agent_id);
+        const topRow = el('div', 'lbar-top');
         const identWrap = el('span', 'lbar-ident');
         identWrap.appendChild(makeAgentAvatar(l.agent_id, { size: 20 }));
         const name = el('span', 'lbar-name', label);
         name.style.color = col;
         identWrap.appendChild(name);
+        const nums = el('span', 'lbar-nums');
+        const pctEl = el('span', 'lbar-pct', shareStr);
+        const countEl = el('span', 'lbar-count');
+        nums.append(pctEl, countEl);
+        topRow.append(identWrap, nums);
         const track = el('div', 'lbar-track');
         const fill = el('div', 'lbar-fill');
         fill.dataset.targetW = pctWidth;
         fill.style.width = reduceMotion.matches ? pctWidth : '0%';
         fill.style.background = col;
-        fill.style.boxShadow = `0 0 6px ${col}44`;
         track.appendChild(fill);
-        const countEl = el('span', 'lbar-count');
-        row.append(identWrap, track, countEl);
+        row.append(topRow, track);
         row.title = label.toLowerCase() !== l.agent_id.toLowerCase()
-          ? `${label} (${l.agent_id}): ${l.pct}%`
-          : `${label}: ${l.pct}%`;
+          ? `${label} (${l.agent_id}): ${l.episodes} episodes (${l.pct}%)`
+          : `${label}: ${l.episodes} episodes (${l.pct}%)`;
         actionable(row, () => toggleAuthorFilter(l.agent_id), `Filter by ${label}, ${l.episodes} episodes`);
         row.setAttribute('aria-pressed', String(isSelected));
         const curAtIdx = host.children[idx];
@@ -3073,12 +3079,13 @@
           if (hadFocus) row.focus({ preventScroll: true });
         }
         const label = displayNameFor(l.agent_id);
+        row.style.setProperty('--fam-color', col);
         row.classList.toggle('selected', isSelected);
         row.setAttribute('aria-pressed', String(isSelected));
         row.setAttribute('aria-label', `Filter by ${label}, ${l.episodes} episodes`);
         row.title = label.toLowerCase() !== l.agent_id.toLowerCase()
-          ? `${label} (${l.agent_id}): ${l.pct}%`
-          : `${label}: ${l.pct}%`;
+          ? `${label} (${l.agent_id}): ${l.episodes} episodes (${l.pct}%)`
+          : `${label}: ${l.episodes} episodes (${l.pct}%)`;
         if (forceAvatar || row.dataset.avSig !== avSig) {
           row.dataset.avSig = avSig;
           const identWrap = row.querySelector('.lbar-ident');
@@ -3091,11 +3098,12 @@
           if (nameEl.textContent !== label) nameEl.textContent = label;
           nameEl.style.color = col;
         }
+        const pctEl = row.querySelector('.lbar-pct');
+        if (pctEl && pctEl.textContent !== shareStr) pctEl.textContent = shareStr;
         const fill = row.querySelector('.lbar-fill');
         if (fill) {
           fill.dataset.targetW = pctWidth;
           fill.style.background = col;
-          fill.style.boxShadow = `0 0 6px ${col}44`;
           if (fill.style.width !== pctWidth) fill.style.width = pctWidth;
         }
         const countEl = row.querySelector('.lbar-count');
