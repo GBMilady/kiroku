@@ -423,10 +423,12 @@ button:disabled { cursor: not-allowed; }
   width: 88px;
   height: 88px;
   display: block;
+  background: radial-gradient(circle at 50% 48%, #142336 0%, #0b131e 55%, #060a11 100%);
   border: 1px solid rgb(var(--cyan-rgb) / 0.52);
   box-shadow: 0 0 32px rgb(var(--cyan-rgb) / 0.34), 0 8px 24px rgba(0, 0, 0, 0.45);
 }
 [data-theme="light"] .boot-mark {
+  background: radial-gradient(circle at 50% 48%, #f4f1e9 0%, #ebe7dd 65%, #e3dfd4 100%);
   border-color: var(--border-bright);
   box-shadow: 0 8px 24px var(--shade);
 }
