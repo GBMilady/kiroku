@@ -50,8 +50,16 @@
     <!-- Top Tactical Command Bar (frameless window drag region) -->
     <header class="topbar" data-tauri-drag-region>
       <div class="top-left" data-tauri-drag-region>
-        <div class="brand" data-tauri-drag-region>
-          <img class="brand-mark" src="brand-mark.png" width="48" height="48" alt="Kiroku Chronicle" title="Kiroku Chronicle" />
+        <div class="brand" data-tauri-drag-region title="Kiroku Chronicle">
+          <svg class="brand-mark" viewBox="0 0 256 256" aria-label="Kiroku Chronicle" role="img">
+            <g class="bm-reticles" fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="square">
+              <polyline points="2.5,52 2.5,2.5 52,2.5"></polyline>
+              <polyline points="204,2.5 253.5,2.5 253.5,52"></polyline>
+              <polyline points="2.5,204 2.5,253.5 52,253.5"></polyline>
+              <polyline points="204,253.5 253.5,253.5 253.5,204"></polyline>
+            </g>
+            <text class="bm-kanji" x="128" y="130" text-anchor="middle" dominant-baseline="central">記録</text>
+          </svg>
         </div>
         <div class="top-actions">
           <button id="btn-cmdk" class="cmdk-trigger-btn" title="Command Palette · ⌘K" aria-label="Command Palette (⌘K)">
