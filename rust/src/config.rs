@@ -725,6 +725,11 @@ pub struct SleepSection {
     /// `0` = no hard timer cutoff, stall-reap only).
     #[serde(default = "default_sleep_soft_grace_secs")]
     pub soft_grace_secs: u64,
+    /// Early cold-start stall watchdog in seconds (default 300s; `0` disables).
+    /// If a sleep pass emits 0 bytes to its log AND triggers zero Kiroku MCP tool calls for
+    /// that lineage within this window, Kiroku reaps it early as `startup_stall` and retries 1×.
+    #[serde(default = "default_sleep_startup_stall_secs")]
+    pub startup_stall_secs: u64,
     /// Configurable root sleep sandbox directory (supports `~`; defaults to `<data_dir>/.sleep_sandbox`).
     #[serde(default)]
     pub sandbox_dir: Option<String>,
@@ -749,6 +754,9 @@ fn default_sleep_timeout_secs() -> u64 {
 fn default_sleep_soft_grace_secs() -> u64 {
     300
 }
+fn default_sleep_startup_stall_secs() -> u64 {
+    300
+}
 
 impl Default for SleepSection {
     fn default() -> Self {
@@ -761,6 +769,7 @@ impl Default for SleepSection {
             pass2_timeout_secs: None,
             pass2_timeout_mode: None,
             soft_grace_secs: default_sleep_soft_grace_secs(),
+            startup_stall_secs: default_sleep_startup_stall_secs(),
             sandbox_dir: None,
             shared_workspace: false,
             agents: Vec::new(),
@@ -2167,6 +2176,7 @@ impl ChronicleConfig {
         sleep.timeout_secs = sleep.timeout_secs.clamp(30, 86_400);
         sleep.pass2_timeout_secs = sleep.pass2_timeout_secs.map(|v| v.clamp(30, 86_400));
         sleep.soft_grace_secs = sleep.soft_grace_secs.min(86_400);
+        sleep.startup_stall_secs = sleep.startup_stall_secs.min(7_200);
         if let Some(v) = env_kiroku("SLEEP_ENABLED") {
             sleep.enabled =
                 v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes");
@@ -3066,6 +3076,7 @@ mod tests {
         assert_eq!(def.pass2_timeout_secs, None);
         assert_eq!(def.pass2_timeout_mode, None);
         assert_eq!(def.soft_grace_secs, 300);
+        assert_eq!(def.startup_stall_secs, 300);
         assert_eq!(def.effective_pass2_timeout_secs(), 300);
         assert_eq!(def.effective_pass2_timeout_mode(), SleepTimeoutMode::Soft);
 

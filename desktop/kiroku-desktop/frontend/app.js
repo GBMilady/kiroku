@@ -9755,6 +9755,16 @@
     }
     gCadence.appendChild(graceRow);
 
+    const startupStallVal = d.sleep_startup_stall_secs != null ? Number(d.sleep_startup_stall_secs) : 300;
+    gCadence.appendChild(makeRow(
+      'Startup Stall Watchdog (`sleep.startup_stall_secs`)',
+      'Reap & 1× retry if 0 bytes logged and no Kiroku MCP activity during cold start (`0s` disables).',
+      makeStepper(startupStallVal, { min: 0, max: 7200, step: 30, unit: 's' }, (v) => {
+        d.sleep_startup_stall_secs = v;
+        renderSettingsDiff();
+      })
+    ));
+
     const sandboxInp = el('input', 'tact-input');
     sandboxInp.type = 'text';
     sandboxInp.value = d.sleep_sandbox_dir || '';
@@ -9896,6 +9906,8 @@
           const overrun = Number.isFinite(run.soft_overrun_secs) && run.soft_overrun_secs > 0
             ? `(+${fmtDurShort(run.soft_overrun_secs)} grace)`
             : '';
+          const retries = Number(run.startup_retries || 0);
+          const retryNote = retries > 0 ? `${retries}× RETRIED` : '';
           let tone = 'idle';
           let glyph = '○';
           let label = stCode.replace(/_/g, ' ').toUpperCase();
@@ -9909,6 +9921,8 @@
             tone = 'idle'; glyph = '◎'; label = 'DRY RUN';
           } else if (stCode === 'auth_error') {
             tone = 'err'; glyph = '⚠'; label = 'AUTH ERROR';
+          } else if (stCode === 'startup_stall') {
+            tone = 'warn'; glyph = '⚡'; label = 'STARTUP STALL';
           } else if (stCode === 'stalled_timeout') {
             tone = 'err'; glyph = '⚠'; label = 'STALLED';
           } else if (stCode === 'blocked_unrestricted_harness' || stCode === 'workspace_busy') {
@@ -9917,10 +9931,13 @@
             tone = 'err'; glyph = '⚠';
           }
           runPill.classList.add(tone);
-          runPill.textContent = [ `${glyph} ${label}`, rel, dur, overrun ].filter(Boolean).join(' · ');
+          runPill.textContent = [ `${glyph} ${label}`, rel, dur, overrun, retryNote ].filter(Boolean).join(' · ');
           const metaParts = [];
           if (whenIso) metaParts.push(`Last run: ${whenIso}`);
           if (run.execution_mode) metaParts.push(`Mode: ${run.execution_mode}`);
+          if (run.pass1 && run.pass1.status) metaParts.push(`P1: ${run.pass1.status}`);
+          if (run.pass2 && run.pass2.status) metaParts.push(`P2: ${run.pass2.status}`);
+          if (retries > 0) metaParts.push(`Startup retries: ${retries}`);
           if (Number.isFinite(run.pending_sessions)) metaParts.push(`Pending sessions: ${run.pending_sessions}`);
           if (run.exit_code != null) metaParts.push(`Exit code: ${run.exit_code}`);
           runPill.title = metaParts.join(' · ');
@@ -12864,6 +12881,7 @@
       ['[sleep] pass2_timeout_secs', orig.sleep_pass2_timeout_secs ?? null, d.sleep_pass2_timeout_secs ?? null],
       ['[sleep] pass2_timeout_mode', orig.sleep_pass2_timeout_mode || null, d.sleep_pass2_timeout_mode || null],
       ['[sleep] soft_grace_secs', orig.sleep_soft_grace_secs ?? 300, d.sleep_soft_grace_secs ?? 300],
+      ['[sleep] startup_stall_secs', orig.sleep_startup_stall_secs ?? 300, d.sleep_startup_stall_secs ?? 300],
       ['[sleep] sandbox_dir', orig.sleep_sandbox_dir || null, d.sleep_sandbox_dir || null],
       ['[sleep] shared_workspace', Boolean(orig.sleep_shared_workspace), Boolean(d.sleep_shared_workspace)],
       ['[markdown] enabled', orig.markdown_enabled, d.markdown_enabled],
@@ -12994,6 +13012,7 @@
       ['sleep', 'pass2_timeout_secs', orig.sleep_pass2_timeout_secs ?? null, d.sleep_pass2_timeout_secs ?? null],
       ['sleep', 'pass2_timeout_mode', orig.sleep_pass2_timeout_mode || null, d.sleep_pass2_timeout_mode || null],
       ['sleep', 'soft_grace_secs', orig.sleep_soft_grace_secs ?? 300, d.sleep_soft_grace_secs ?? 300],
+      ['sleep', 'startup_stall_secs', orig.sleep_startup_stall_secs ?? 300, d.sleep_startup_stall_secs ?? 300],
       ['sleep', 'sandbox_dir', orig.sleep_sandbox_dir || null, d.sleep_sandbox_dir || null],
       ['sleep', 'shared_workspace', Boolean(orig.sleep_shared_workspace), Boolean(d.sleep_shared_workspace)],
       ['markdown', 'enabled', orig.markdown_enabled, d.markdown_enabled],

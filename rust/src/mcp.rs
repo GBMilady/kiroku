@@ -551,6 +551,20 @@ pub fn call_tool_with_locked_agent(
     let default_ag = resolved_locked
         .as_deref()
         .unwrap_or(ctx.default_agent_id.as_str());
+    // Touch per-lineage MCP tool-call activity heartbeat so the sleep startup-stall watchdog
+    // knows Turn 1 is live even when a harness block-buffers stdout (Issue #52).
+    {
+        let resolved_default = store.resolve_agent(Some(default_ag));
+        crate::setup::record_sleep_mcp_activity(&store.config.data_dir, &resolved_default);
+        if let Some(explicit_ag) =
+            str_opt(args, "agent_id").or_else(|| str_opt(args, "author_agent"))
+        {
+            let resolved_explicit = store.resolve_agent(Some(explicit_ag));
+            if resolved_explicit != resolved_default {
+                crate::setup::record_sleep_mcp_activity(&store.config.data_dir, &resolved_explicit);
+            }
+        }
+    }
     let res: anyhow::Result<String> = match name {
         "kiroku_boot" | "chronicle_boot" => {
             let ag = str_opt(args, "agent_id").unwrap_or(default_ag);

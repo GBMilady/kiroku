@@ -292,6 +292,10 @@ fn default_true_flag() -> bool {
     true
 }
 
+fn default_sleep_startup_stall_secs() -> i64 {
+    300
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HmacProvisionResult {
     pub key_path: String,
@@ -946,6 +950,8 @@ pub struct SleepPassStatus {
     pub log_file: Option<String>,
     #[serde(default)]
     pub error_excerpt: Option<String>,
+    #[serde(default)]
+    pub startup_retries: u32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -978,6 +984,8 @@ pub struct SleepAgentRunStatus {
     pub duration_secs: Option<u64>,
     #[serde(default)]
     pub soft_overrun_secs: Option<u64>,
+    #[serde(default)]
+    pub startup_retries: u32,
     #[serde(default)]
     pub pending_sessions: Option<u64>,
     #[serde(default)]
@@ -1055,6 +1063,8 @@ pub struct RedactedConfigSnapshot {
     pub sleep_pass2_timeout_mode: Option<String>,
     #[serde(default)]
     pub sleep_soft_grace_secs: i64,
+    #[serde(default = "default_sleep_startup_stall_secs")]
+    pub sleep_startup_stall_secs: i64,
     #[serde(default)]
     pub sleep_sandbox_dir: Option<String>,
     #[serde(default)]
@@ -2535,6 +2545,11 @@ impl DesktopStore {
                             .get("error_excerpt")
                             .and_then(|v| v.as_str())
                             .map(str::to_string),
+                        startup_retries: obj
+                            .get("startup_retries")
+                            .and_then(|v| v.as_u64())
+                            .and_then(|n| u32::try_from(n).ok())
+                            .unwrap_or(0),
                     })
                 };
                 let pass1 = parse_pass("pass1");
@@ -2600,6 +2615,14 @@ impl DesktopStore {
                         .map(str::to_string),
                     duration_secs: item.get("duration_secs").and_then(|v| v.as_u64()),
                     soft_overrun_secs: item.get("soft_overrun_secs").and_then(|v| v.as_u64()),
+                    startup_retries: item
+                        .get("startup_retries")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|n| u32::try_from(n).ok())
+                        .unwrap_or_else(|| {
+                            pass1.as_ref().map_or(0, |p| p.startup_retries)
+                                + pass2.as_ref().map_or(0, |p| p.startup_retries)
+                        }),
                     pending_sessions: item.get("pending_sessions").and_then(|v| v.as_u64()),
                     unconsolidated_episodes: item
                         .get("unconsolidated_episodes")
@@ -3430,6 +3453,7 @@ impl DesktopStore {
                 .map(|s| s.trim().to_ascii_lowercase())
                 .filter(|s| matches!(s.as_str(), "soft" | "hard")),
             sleep_soft_grace_secs: get_i64("sleep", "soft_grace_secs", 300).clamp(0, 7200),
+            sleep_startup_stall_secs: get_i64("sleep", "startup_stall_secs", 300).clamp(0, 7200),
             sleep_sandbox_dir: get_opt_str("sleep", "sandbox_dir")
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
@@ -9427,7 +9451,7 @@ fn apply_validated_config_change(
             }
             toml_edit::value(s)
         }
-        ("sleep", "soft_grace_secs") => {
+        ("sleep", "soft_grace_secs" | "startup_stall_secs") => {
             let n = json_as_i64(val, &field)?;
             if !(0..=7200).contains(&n) {
                 anyhow::bail!("{field} must be between 0 and 7200");
@@ -15400,6 +15424,21 @@ harness = "claude"
                     "status": "auth_error",
                     "error_excerpt": "OAuth token expired",
                     "log_file": "/etc/passwd"
+                },
+                {
+                    "agent_id": "grok",
+                    "harness": "grok",
+                    "status": "startup_stall",
+                    "startup_retries": 1,
+                    "error_excerpt": "Cold-start stall: 0 bytes logged and no Kiroku MCP activity for 300s (retried 1x)",
+                    "pass1": {
+                        "status": "ok",
+                        "exit_code": 0
+                    },
+                    "pass2": {
+                        "status": "startup_stall",
+                        "startup_retries": 1
+                    }
                 }
             ]
         });
@@ -15412,7 +15451,7 @@ harness = "claude"
         let parsed = store.read_sleep_state().unwrap();
         assert!(parsed.exists);
         assert_eq!(parsed.status, "completed");
-        assert_eq!(parsed.results.len(), 2);
+        assert_eq!(parsed.results.len(), 3);
         assert_eq!(parsed.results[0].duration_secs, Some(42));
         assert_eq!(parsed.results[0].log_filename.as_deref(), Some(log_name));
         assert_eq!(parsed.results[0].shared_workspace, Some(true));
@@ -15421,6 +15460,34 @@ harness = "claude"
         assert_eq!(
             parsed.results[1].error_excerpt.as_deref(),
             Some("OAuth token expired")
+        );
+        assert_eq!(parsed.results[2].status, "startup_stall");
+        assert_eq!(parsed.results[2].startup_retries, 1);
+        assert_eq!(
+            parsed.results[2].pass2.as_ref().map(|p| p.startup_retries),
+            Some(1)
+        );
+
+        let snap_stall = store.read_config_redacted().unwrap();
+        assert_eq!(snap_stall.sleep_startup_stall_secs, 300);
+        store
+            .save_config_patch(&ConfigSaveRequest {
+                expected_sha256: snap_stall.config_sha256,
+                changes: vec![ConfigChange {
+                    section: "sleep".into(),
+                    key: "startup_stall_secs".into(),
+                    value: Some(serde_json::json!(240)),
+                }],
+                sleep_agents: None,
+                reload_daemon: false,
+            })
+            .unwrap();
+        assert_eq!(
+            store
+                .read_config_redacted()
+                .unwrap()
+                .sleep_startup_stall_secs,
+            240
         );
 
         let resolved_log = store
