@@ -9758,7 +9758,7 @@
     const startupStallVal = d.sleep_startup_stall_secs != null ? Number(d.sleep_startup_stall_secs) : 300;
     gCadence.appendChild(makeRow(
       'Startup Stall Watchdog (`sleep.startup_stall_secs`)',
-      'Reap & 1× retry if 0 bytes logged and no Kiroku MCP activity during cold start (`0s` disables).',
+      'Reap early if 0 bytes logged and no Kiroku MCP activity during cold start (`0s` disables).',
       makeStepper(startupStallVal, { min: 0, max: 7200, step: 30, unit: 's' }, (v) => {
         d.sleep_startup_stall_secs = v;
         renderSettingsDiff();
@@ -9906,8 +9906,6 @@
           const overrun = Number.isFinite(run.soft_overrun_secs) && run.soft_overrun_secs > 0
             ? `(+${fmtDurShort(run.soft_overrun_secs)} grace)`
             : '';
-          const retries = Number(run.startup_retries || 0);
-          const retryNote = retries > 0 ? `${retries}× RETRIED` : '';
           let tone = 'idle';
           let glyph = '○';
           let label = stCode.replace(/_/g, ' ').toUpperCase();
@@ -9931,13 +9929,12 @@
             tone = 'err'; glyph = '⚠';
           }
           runPill.classList.add(tone);
-          runPill.textContent = [ `${glyph} ${label}`, rel, dur, overrun, retryNote ].filter(Boolean).join(' · ');
+          runPill.textContent = [ `${glyph} ${label}`, rel, dur, overrun ].filter(Boolean).join(' · ');
           const metaParts = [];
           if (whenIso) metaParts.push(`Last run: ${whenIso}`);
           if (run.execution_mode) metaParts.push(`Mode: ${run.execution_mode}`);
           if (run.pass1 && run.pass1.status) metaParts.push(`P1: ${run.pass1.status}`);
           if (run.pass2 && run.pass2.status) metaParts.push(`P2: ${run.pass2.status}`);
-          if (retries > 0) metaParts.push(`Startup retries: ${retries}`);
           if (Number.isFinite(run.pending_sessions)) metaParts.push(`Pending sessions: ${run.pending_sessions}`);
           if (run.exit_code != null) metaParts.push(`Exit code: ${run.exit_code}`);
           runPill.title = metaParts.join(' · ');

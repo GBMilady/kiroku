@@ -727,7 +727,7 @@ pub struct SleepSection {
     pub soft_grace_secs: u64,
     /// Early cold-start stall watchdog in seconds (default 300s; `0` disables).
     /// If a sleep pass emits 0 bytes to its log AND triggers zero Kiroku MCP tool calls for
-    /// that lineage within this window, Kiroku reaps it early as `startup_stall` and retries 1×.
+    /// that lineage within this window, Kiroku reaps it early as `startup_stall`.
     #[serde(default = "default_sleep_startup_stall_secs")]
     pub startup_stall_secs: u64,
     /// Configurable root sleep sandbox directory (supports `~`; defaults to `<data_dir>/.sleep_sandbox`).

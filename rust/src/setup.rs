@@ -3185,7 +3185,13 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
             let st = item["status"].as_str().unwrap_or("");
             if matches!(
                 st,
-                "auth_error" | "nonzero_exit" | "timeout" | "spawn_error" | "sandbox_error"
+                "auth_error"
+                    | "nonzero_exit"
+                    | "timeout"
+                    | "stalled_timeout"
+                    | "startup_stall"
+                    | "spawn_error"
+                    | "sandbox_error"
             ) {
                 let ag = item["agent_id"].as_str().unwrap_or("unknown");
                 failed_summary.push(format!("{ag} ({st})"));
@@ -3199,6 +3205,40 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
             ));
         }
     }
+
+    let removable_volumes = collect_configured_removable_volume_roots(config);
+    #[cfg(target_os = "macos")]
+    let macos_tcc_diag = {
+        let exe_path = std::env::current_exe().ok();
+        let (codesign_status, codesign_authority) = exe_path
+            .as_deref()
+            .map(inspect_macos_codesign)
+            .unwrap_or_else(|| ("unknown".to_string(), None));
+        if !removable_volumes.is_empty() && matches!(codesign_status.as_str(), "adhoc" | "unsigned")
+        {
+            let vols_display = removable_volumes
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let exe_display = exe_path
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "kiroku".to_string());
+            warnings.push(format!(
+                "macOS binary ({exe_display}) is {codesign_status}-signed while configured paths reference removable volume(s) ({vols_display}). Rebuilding or upgrading changes the Mach-O CDHash and invalidates macOS Removable Volumes (TCC) permission, which can stall unattended backups and sleep cycles. Create a local \"Kiroku Local Dev\" code-signing certificate in Keychain (or set KIROKU_CODESIGN_IDENTITY) and sign with `codesign --force --sign \"Kiroku Local Dev\" --identifier com.kiroku.cli {exe_display}`."
+            ));
+        }
+        json!({
+            "removable_volumes": removable_volumes.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+            "codesign_status": codesign_status,
+            "codesign_authority": codesign_authority,
+        })
+    };
+    #[cfg(not(target_os = "macos"))]
+    let macos_tcc_diag = json!({
+        "removable_volumes": removable_volumes.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+    });
 
     Ok(json!({
         "ok": warnings.is_empty(),
@@ -3226,6 +3266,7 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
         },
         "epistemic_integrity": epistemic_integrity,
         "rigor": rigor_diag,
+        "macos_tcc": macos_tcc_diag,
         "embedder": {
             "backend": config.embedding_backend,
             "model": config.embedding_model,
@@ -4774,6 +4815,9 @@ pub fn run_upgrade_with_repo(
             .args(["-d", "com.apple.quarantine"])
             .arg(&staged_bin)
             .output();
+        // Preserve stable macOS TCC grants across upgrades when a local code-signing
+        // identity (`KIROKU_CODESIGN_IDENTITY` or `"Kiroku Local Dev"`) is available (Issue #53).
+        let _ = auto_sign_macos_binary_if_available(&staged_bin);
     }
 
     // Smoke-check staged binary BEFORE stopping daemon or swapping!
@@ -8953,19 +8997,16 @@ fn build_harness_sleep_command(
                 args.push("--model".into());
                 args.push(mv.into());
             }
-            // Isolate `--leader-socket` whenever provided (Pass 1 AND Pass 2) so a freshly
-            // spawned Pass 2 never wedges in `session_create` on a stale/ambient Grok leader
-            // socket left behind by Pass 1 or interactive sessions (Issue #52).
-            if let Some(sock) = grok_leader_socket {
-                args.push("--leader-socket".into());
-                args.push(sock.into());
-            }
             match policy {
                 SleepToolPolicy::KirokuOnly => {
                     // Note: Grok Build 1.0.x treats `--tools ""` as an empty/no-op filter!
                     // Explicitly allowlisting ONLY `search_tool,use_tool` (Grok's MCP bridge pair)
                     // strips all 26 other built-in tools (shell, file read/write, x_* search, etc.),
                     // while hermetic `HOME`/`GROK_HOME` + `--leader-socket` isolate MCP/plugins/hooks.
+                    if let Some(sock) = grok_leader_socket {
+                        args.push("--leader-socket".into());
+                        args.push(sock.into());
+                    }
                     args.push("--tools".into());
                     args.push("search_tool,use_tool".into());
                     args.push("--permission-mode".into());
@@ -9694,44 +9735,269 @@ pub fn read_sleep_mcp_activity_ms(data_dir: &Path, agent_id: &str) -> u128 {
         .unwrap_or(0)
 }
 
-/// Create an ephemeral `0700` short-path directory + `leader.sock` path for isolated `grok`
-/// Pass 2 (`read_only` / `autonomous`) invocations so Pass 2 never wedges in `session_create`
-/// on stale/ambient leader sockets (Issue #52).
-fn prepare_ephemeral_grok_leader_socket(
-    sandbox_parent: Option<&Path>,
-    data_dir: &str,
-) -> Result<(tempfile::TempDir, PathBuf)> {
-    let td = match sandbox_parent {
-        Some(parent) => create_sleep_sandbox_tempdir_in(Some(parent), "kiroku-grok-sleep-", true)?,
-        None => create_sleep_sandbox_tempdir(data_dir, "kiroku-grok-sleep-", true)?,
-    };
-    #[cfg(unix)]
-    let _ = fs::set_permissions(td.path(), fs::Permissions::from_mode(0o700));
-    let sock = td.path().join("leader.sock");
-    Ok((td, sock))
+/// Extract `/Volumes/<vol>` when `path` resides under macOS's `/Volumes/<vol>` mount root.
+/// Pure cross-platform helper (unit-testable on Linux/Windows/macOS).
+pub fn extract_macos_volume_root(path: &Path) -> Option<PathBuf> {
+    let raw = path.to_string_lossy();
+    let rest = raw.strip_prefix("/Volumes/")?;
+    let vol = rest.split('/').next()?.trim();
+    if vol.is_empty() || vol == "." || vol == ".." {
+        return None;
+    }
+    Some(PathBuf::from(format!("/Volumes/{vol}")))
 }
 
-#[derive(Debug, Clone)]
+/// Enumerate deduplicated, sorted `/Volumes/<vol>` roots referenced by configured backup
+/// destinations, transcript mirrors, Git vault, sleep sandbox, sleep workdirs, or `data_dir`
+/// (Issue #53).
+pub fn collect_configured_removable_volume_roots(config: &ChronicleConfig) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    candidates.push(config.data_dir.clone());
+    for d in &config.backup.dest {
+        if !d.trim().is_empty() {
+            candidates.push(expand_tilde(d.trim()));
+        }
+    }
+    for d in &config.backup.transcript_dest {
+        if !d.trim().is_empty() {
+            candidates.push(expand_tilde(d.trim()));
+        }
+    }
+    if let Some(ref vd) = config.backup.vault_dir
+        && !vd.trim().is_empty()
+    {
+        candidates.push(expand_tilde(vd.trim()));
+    }
+    candidates.push(config.sleep.resolve_sandbox_root(&config.data_dir));
+    for ag in &config.sleep.agents {
+        if let Some(ref wd) = ag.workdir
+            && !wd.trim().is_empty()
+        {
+            candidates.push(expand_tilde(wd.trim()));
+        }
+    }
+
+    let mut roots: Vec<PathBuf> = candidates
+        .iter()
+        .filter_map(|p| extract_macos_volume_root(p))
+        .collect();
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
+/// Parse `codesign -dvv` diagnostic output into `(status, authority)`:
+/// - `("adhoc", None)` when `Signature=adhoc`
+/// - `("signed", Some(authority))` when an `Authority=...` line is present
+/// - `("unsigned", None)` when `code object is not signed`
+/// - `("unknown", None)` otherwise
+pub fn parse_codesign_display_output(output: &str) -> (String, Option<String>) {
+    let mut authority: Option<String> = None;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.eq_ignore_ascii_case("Signature=adhoc") {
+            return ("adhoc".to_string(), None);
+        }
+        if trimmed.contains("code object is not signed") {
+            return ("unsigned".to_string(), None);
+        }
+        if authority.is_none()
+            && let Some(val) = trimmed.strip_prefix("Authority=")
+        {
+            let v = val.trim();
+            if !v.is_empty() {
+                authority = Some(v.to_string());
+            }
+        }
+    }
+    if let Some(auth) = authority {
+        ("signed".to_string(), Some(auth))
+    } else {
+        ("unknown".to_string(), None)
+    }
+}
+
+/// Select a stable macOS code-signing identity (40-hex SHA-1 hash) matching `preferred_name`
+/// (e.g. `"Kiroku Local Dev"`): prefers a trusted entry from `security find-identity -v -p codesigning`,
+/// and falls back to an unexpired/unrevoked self-signed entry from `security find-identity -p codesigning`
+/// (since local self-signed certs not yet marked Always Trust are omitted by `-v`, Issue #53).
+pub fn parse_macos_codesign_identity(
+    valid_only_out: &str,
+    all_identities_out: &str,
+    preferred_name: &str,
+) -> Option<String> {
+    let extract_from = |raw: &str, allow_untrusted: bool| -> Option<String> {
+        let quoted_target = format!("\"{preferred_name}\"");
+        for line in raw.lines() {
+            if !line.contains(&quoted_target) {
+                continue;
+            }
+            if allow_untrusted
+                && (line.contains("CSSMERR_TP_CERT_EXPIRED")
+                    || line.contains("CSSMERR_TP_CERT_REVOKED"))
+            {
+                continue;
+            }
+            // Format: `  1) 0E05D278D01958E4F36560E09FFBC245537A86F9 "Kiroku Local Dev" (...)`
+            let mut parts = line.split_whitespace();
+            let _idx = parts.next()?;
+            let sha1 = parts.next()?;
+            if sha1.len() == 40 && sha1.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Some(sha1.to_string());
+            }
+        }
+        None
+    };
+
+    extract_from(valid_only_out, false).or_else(|| extract_from(all_identities_out, true))
+}
+
+#[cfg(target_os = "macos")]
+pub fn inspect_macos_codesign(bin_path: &Path) -> (String, Option<String>) {
+    let Ok(out) = std::process::Command::new("codesign")
+        .args(["-dvv"])
+        .arg(bin_path)
+        .output()
+    else {
+        return ("unknown".to_string(), None);
+    };
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    parse_codesign_display_output(&combined)
+}
+
+#[cfg(target_os = "macos")]
+pub fn resolve_macos_local_codesign_identity() -> Option<String> {
+    if let Some(explicit) = env::var("KIROKU_CODESIGN_IDENTITY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(explicit);
+    }
+    let valid_out = std::process::Command::new("security")
+        .args(["find-identity", "-v", "-p", "codesigning"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let all_out = std::process::Command::new("security")
+        .args(["find-identity", "-p", "codesigning"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    parse_macos_codesign_identity(&valid_out, &all_out, "Kiroku Local Dev")
+}
+
+/// Automatically sign `bin_path` with `--identifier com.kiroku.cli` when
+/// `KIROKU_CODESIGN_IDENTITY` or an unexpired `"Kiroku Local Dev"` identity exists in Keychain.
+/// Best-effort: returns `Some(identity)` on success, `None` if unavailable or signing failed.
+#[cfg(target_os = "macos")]
+pub fn auto_sign_macos_binary_if_available(bin_path: &Path) -> Option<String> {
+    let identity = resolve_macos_local_codesign_identity()?;
+    let status = std::process::Command::new("codesign")
+        .args([
+            "--force",
+            "--sign",
+            &identity,
+            "--identifier",
+            "com.kiroku.cli",
+        ])
+        .arg(bin_path)
+        .output()
+        .ok()?;
+    if status.status.success() {
+        Some(identity)
+    } else {
+        let stderr = String::from_utf8_lossy(&status.stderr);
+        eprintln!(
+            "[kiroku] warning: macOS auto-sign with identity {identity} failed (non-fatal): {}",
+            stderr.trim()
+        );
+        None
+    }
+}
+
+/// Non-blocking macOS daemon startup TCC warm-up (Issue #53):
+/// Probes mounted configured `/Volumes/<vol>` roots via read-only `fs::read_dir` on a detached
+/// background thread AFTER daemon IPC/HTTP bind so macOS pops any required Removable Volumes
+/// permission modal immediately while the user is awake instead of silently stalling an
+/// unattended 2 AM backup or 5 AM sleep cycle.
+#[cfg(target_os = "macos")]
+pub fn spawn_macos_tcc_volume_warmup(config: ChronicleConfig) {
+    let roots = collect_configured_removable_volume_roots(&config);
+    if roots.is_empty() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("kiroku-tcc-warmup".to_string())
+        .spawn(move || {
+            for vol_root in roots {
+                // Skip unmounted volumes and root-volume symlinks (e.g. `/Volumes/Macintosh HD` -> `/`)
+                let Ok(meta) = fs::symlink_metadata(&vol_root) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink()
+                    && fs::canonicalize(&vol_root).ok().as_deref() == Some(Path::new("/"))
+                {
+                    continue;
+                }
+                let (tx, rx) = std::sync::mpsc::channel::<std::io::Result<()>>();
+                let probe_path = vol_root.clone();
+                let _ = std::thread::Builder::new()
+                    .name("kiroku-tcc-probe".to_string())
+                    .spawn(move || {
+                        // Opening the directory FD triggers macOS TCC Removable Volumes check
+                        // cleanly without writing or scanning subdirectories.
+                        let res = fs::read_dir(&probe_path).map(|_| ());
+                        let _ = tx.send(res);
+                    });
+
+                match rx.recv_timeout(Duration::from_secs(10)) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        eprintln!(
+                            "[kiroku] macOS TCC warm-up probe for {} failed: {e} — check System Settings → Privacy & Security → Files & Folders → Removable Volumes for kiroku.",
+                            vol_root.display()
+                        );
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        eprintln!(
+                            "[kiroku] macOS TCC warm-up for {} is still pending after 10s — check for a macOS \"kiroku would like to access files on a removable volume\" dialog (or System Settings → Privacy & Security → Files & Folders → Removable Volumes).",
+                            vol_root.display()
+                        );
+                        if let Ok(res) = rx.recv() {
+                            match res {
+                                Ok(()) => {
+                                    eprintln!(
+                                        "[kiroku] macOS TCC warm-up approved for {}.",
+                                        vol_root.display()
+                                    );
+                                }
+                                Err(e) => {
+                                    eprintln!(
+                                        "[kiroku] macOS TCC warm-up denied/failed for {}: {e}",
+                                        vol_root.display()
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+                }
+            }
+        });
+}
+
+#[derive(Debug, Clone, Default)]
 struct SpawnWatchdogOpts<'a> {
     startup_stall_secs: u64,
     mcp_activity_data_dir: Option<&'a Path>,
     mcp_activity_agent_id: Option<&'a str>,
-    retry_backoff: Duration,
-    max_startup_retries: u8,
-    cleanup_socket_on_retry: Option<&'a Path>,
-}
-
-impl Default for SpawnWatchdogOpts<'_> {
-    fn default() -> Self {
-        Self {
-            startup_stall_secs: 0,
-            mcp_activity_data_dir: None,
-            mcp_activity_agent_id: None,
-            retry_backoff: Duration::from_secs(7),
-            max_startup_retries: 0,
-            cleanup_socket_on_retry: None,
-        }
-    }
 }
 
 fn inspect_sleep_log_failure(log_path: &Path, base_status: &str) -> (String, Option<String>) {
@@ -9744,12 +10010,15 @@ fn inspect_sleep_log_failure(log_path: &Path, base_status: &str) -> (String, Opt
     (classified, excerpt)
 }
 
-fn format_startup_stall_excerpt(startup_stall_secs: u64, retries_used: u8) -> String {
-    if retries_used > 0 {
+fn format_startup_stall_excerpt(startup_stall_secs: u64) -> String {
+    #[cfg(target_os = "macos")]
+    {
         format!(
-            "Cold-start stall: 0 bytes logged and no Kiroku MCP activity for {startup_stall_secs}s (retried {retries_used}x)"
+            "Cold-start stall: 0 bytes logged and no Kiroku MCP activity for {startup_stall_secs}s — on macOS, check for a pending Privacy & Security / Removable Volumes permission dialog for kiroku"
         )
-    } else {
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
         format!(
             "Cold-start stall: 0 bytes logged and no Kiroku MCP activity for {startup_stall_secs}s"
         )
@@ -9878,7 +10147,7 @@ fn spawn_with_limit(
     mode: SleepTimeoutMode,
     soft_grace_secs: u64,
 ) -> Result<(String, Option<i32>, Option<u64>)> {
-    let (status, code, overrun, _retries) = spawn_with_limit_watched(
+    spawn_with_limit_watched(
         program,
         args,
         envs,
@@ -9890,8 +10159,7 @@ fn spawn_with_limit(
         mode,
         soft_grace_secs,
         &SpawnWatchdogOpts::default(),
-    )?;
-    Ok((status, code, overrun))
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9907,54 +10175,10 @@ fn spawn_with_limit_watched(
     mode: SleepTimeoutMode,
     soft_grace_secs: u64,
     watchdog: &SpawnWatchdogOpts<'_>,
-) -> Result<(String, Option<i32>, Option<u64>, u8)> {
-    let mut retries_used: u8 = 0;
-    loop {
-        let (status, code, overrun) = spawn_with_limit_once(
-            program,
-            args,
-            envs,
-            env_removes,
-            work_dir,
-            private_sandbox,
-            log_path,
-            limit_secs,
-            mode,
-            soft_grace_secs,
-            watchdog.startup_stall_secs,
-            watchdog.mcp_activity_data_dir,
-            watchdog.mcp_activity_agent_id,
-        )?;
-        if status == "startup_stall" && retries_used < watchdog.max_startup_retries {
-            retries_used = retries_used.saturating_add(1);
-            if let Some(sock) = watchdog.cleanup_socket_on_retry {
-                let _ = fs::remove_file(sock);
-            }
-            if !watchdog.retry_backoff.is_zero() {
-                std::thread::sleep(watchdog.retry_backoff);
-            }
-            continue;
-        }
-        return Ok((status, code, overrun, retries_used));
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_with_limit_once(
-    program: &str,
-    args: &[String],
-    envs: &[(&str, &str)],
-    env_removes: &[String],
-    work_dir: &Path,
-    private_sandbox: bool,
-    log_path: &Path,
-    limit_secs: u64,
-    mode: SleepTimeoutMode,
-    soft_grace_secs: u64,
-    startup_stall_secs: u64,
-    mcp_activity_data_dir: Option<&Path>,
-    mcp_activity_agent_id: Option<&str>,
 ) -> Result<(String, Option<i32>, Option<u64>)> {
+    let startup_stall_secs = watchdog.startup_stall_secs;
+    let mcp_activity_data_dir = watchdog.mcp_activity_data_dir;
+    let mcp_activity_agent_id = watchdog.mcp_activity_agent_id;
     if let Some(p) = log_path.parent() {
         fs::create_dir_all(p)?;
     }
@@ -10361,8 +10585,11 @@ pub fn run_sleep_consolidation(
         let (p2_timeout_secs, p2_timeout_mode) = entry.effective_pass2_limit(&config.sleep);
         let soft_grace_secs = config.sleep.soft_grace_secs;
         let startup_stall_secs = config.sleep.startup_stall_secs;
-        let max_startup_retries: u8 = if startup_stall_secs > 0 { 1 } else { 0 };
-        let is_grok_harness = entry.harness.trim().eq_ignore_ascii_case("grok");
+        let pass_watchdog = SpawnWatchdogOpts {
+            startup_stall_secs,
+            mcp_activity_data_dir: Some(&config.data_dir),
+            mcp_activity_agent_id: Some(&ag),
+        };
         let p1_cmd_timeout =
             harness_command_timeout_secs(p1_timeout_secs, p1_timeout_mode, soft_grace_secs);
         let p2_cmd_timeout =
@@ -10490,14 +10717,13 @@ pub fn run_sleep_consolidation(
                 ));
                 let p2_claude_mcp_cfg =
                     build_claude_sleep_mcp_config(&bin, &["mcp"], Some(&data_dir_str), &ag);
-                let dry_p2_grok_sock = is_grok_harness.then_some("<ephemeral>/leader.sock");
                 let (_p2_prog, p2_args) = match build_harness_sleep_command(
                     &entry.harness,
                     entry.model.as_deref(),
                     entry.profile.as_deref(),
                     p2_cmd_timeout,
                     Some(&p2_claude_mcp_cfg),
-                    dry_p2_grok_sock,
+                    None,
                     policy,
                     entry.allow_web,
                     hermes_activity_wd,
@@ -10577,16 +10803,6 @@ pub fn run_sleep_consolidation(
                 .as_ref()
                 .map(|sb| sb.work_dir.as_path())
                 .unwrap_or(agent_sandbox_dir.as_path());
-            let p1_watchdog = SpawnWatchdogOpts {
-                startup_stall_secs,
-                mcp_activity_data_dir: Some(&config.data_dir),
-                mcp_activity_agent_id: Some(&ag),
-                retry_backoff: Duration::from_secs(7),
-                max_startup_retries,
-                cleanup_socket_on_retry: p1_hermetic
-                    .as_ref()
-                    .and_then(|sb| sb.leader_socket.as_deref()),
-            };
             let p1_outcome = spawn_with_limit_watched(
                 &p1_prog,
                 &p1_args,
@@ -10598,16 +10814,15 @@ pub fn run_sleep_consolidation(
                 p1_timeout_secs,
                 p1_timeout_mode,
                 soft_grace_secs,
-                &p1_watchdog,
+                &pass_watchdog,
             );
             drop(p1_hermetic);
             match p1_outcome {
-                Ok((p1_raw_status, p1_code, p1_overrun, p1_retries)) => {
+                Ok((p1_raw_status, p1_code, p1_overrun)) => {
                     let (p1_status, mut p1_excerpt) =
                         inspect_sleep_log_failure(&p1_log, &p1_raw_status);
                     if p1_status == "startup_stall" && p1_excerpt.is_none() {
-                        p1_excerpt =
-                            Some(format_startup_stall_excerpt(startup_stall_secs, p1_retries));
+                        p1_excerpt = Some(format_startup_stall_excerpt(startup_stall_secs));
                     }
                     let mut p1_obj = json!({
                         "status": p1_status,
@@ -10616,9 +10831,6 @@ pub fn run_sleep_consolidation(
                         "timeout_secs": p1_timeout_secs,
                         "timeout_mode": p1_timeout_mode.as_str(),
                     });
-                    if p1_retries > 0 {
-                        p1_obj["startup_retries"] = json!(p1_retries);
-                    }
                     if let Some(ov) = p1_overrun.filter(|&v| v > 0) {
                         p1_obj["soft_overrun_secs"] = json!(ov);
                     }
@@ -10752,40 +10964,13 @@ pub fn run_sleep_consolidation(
                             &ag,
                             &p2_clock_refs,
                         );
-                        let p2_grok_sock_guard = if is_grok_harness {
-                            match prepare_ephemeral_grok_leader_socket(
-                                Some(&agent_sandbox_dir),
-                                &data_dir_str,
-                            ) {
-                                Ok(pair) => Some(pair),
-                                Err(e) => {
-                                    drop(ws_lock);
-                                    results.push(stamp_result(
-                                        json!({
-                                            "agent_id": ag,
-                                            "harness": entry.harness,
-                                            "status": "sandbox_error",
-                                            "error": e.to_string(),
-                                            "pass1": p1_obj,
-                                        }),
-                                        is_shared_workspace,
-                                    ));
-                                    continue;
-                                }
-                            }
-                        } else {
-                            None
-                        };
-                        let p2_grok_sock_owned = p2_grok_sock_guard
-                            .as_ref()
-                            .map(|(_, p)| p.to_string_lossy().into_owned());
                         let (p2_prog, p2_args) = match build_harness_sleep_command(
                             &entry.harness,
                             entry.model.as_deref(),
                             entry.profile.as_deref(),
                             p2_cmd_timeout,
                             Some(&p2_claude_mcp_cfg),
-                            p2_grok_sock_owned.as_deref(),
+                            None,
                             policy,
                             entry.allow_web,
                             hermes_activity_wd,
@@ -10793,7 +10978,6 @@ pub fn run_sleep_consolidation(
                         ) {
                             Ok(v) => v,
                             Err(e) => {
-                                drop(p2_grok_sock_guard);
                                 drop(ws_lock);
                                 results.push(stamp_result(
                                     json!({
@@ -10821,16 +11005,6 @@ pub fn run_sleep_consolidation(
                         }
                         let mut p2_envs: Vec<(&str, &str)> = envs.to_vec();
                         p2_envs.extend_from_slice(&p2_clock_refs);
-                        let p2_watchdog = SpawnWatchdogOpts {
-                            startup_stall_secs,
-                            mcp_activity_data_dir: Some(&config.data_dir),
-                            mcp_activity_agent_id: Some(&ag),
-                            retry_backoff: Duration::from_secs(7),
-                            max_startup_retries,
-                            cleanup_socket_on_retry: p2_grok_sock_guard
-                                .as_ref()
-                                .map(|(_, p)| p.as_path()),
-                        };
                         let p2_outcome = spawn_with_limit_watched(
                             &p2_prog,
                             &p2_args,
@@ -10842,19 +11016,16 @@ pub fn run_sleep_consolidation(
                             p2_timeout_secs,
                             p2_timeout_mode,
                             soft_grace_secs,
-                            &p2_watchdog,
+                            &pass_watchdog,
                         );
-                        drop(p2_grok_sock_guard);
                         drop(ws_lock);
                         match p2_outcome {
-                            Ok((p2_raw_status, p2_code, p2_overrun, p2_retries)) => {
+                            Ok((p2_raw_status, p2_code, p2_overrun)) => {
                                 let (p2_status, mut p2_excerpt) =
                                     inspect_sleep_log_failure(&p2_log, &p2_raw_status);
                                 if p2_status == "startup_stall" && p2_excerpt.is_none() {
-                                    p2_excerpt = Some(format_startup_stall_excerpt(
-                                        startup_stall_secs,
-                                        p2_retries,
-                                    ));
+                                    p2_excerpt =
+                                        Some(format_startup_stall_excerpt(startup_stall_secs));
                                 }
                                 let mut p2_obj = json!({
                                     "status": p2_status,
@@ -10863,9 +11034,6 @@ pub fn run_sleep_consolidation(
                                     "timeout_secs": p2_timeout_secs,
                                     "timeout_mode": p2_timeout_mode.as_str(),
                                 });
-                                if p2_retries > 0 {
-                                    p2_obj["startup_retries"] = json!(p2_retries);
-                                }
                                 if let Some(ov) = p2_overrun.filter(|&v| v > 0) {
                                     p2_obj["soft_overrun_secs"] = json!(ov);
                                 }
@@ -10874,7 +11042,6 @@ pub fn run_sleep_consolidation(
                                 }
                                 let total_overrun =
                                     p1_overrun.unwrap_or(0) + p2_overrun.unwrap_or(0);
-                                let total_retries = p1_retries.saturating_add(p2_retries);
                                 let mut row = json!({
                                     "agent_id": ag,
                                     "harness": entry.harness,
@@ -10894,9 +11061,6 @@ pub fn run_sleep_consolidation(
                                     "pass1": p1_obj,
                                     "pass2": p2_obj,
                                 });
-                                if total_retries > 0 {
-                                    row["startup_retries"] = json!(total_retries);
-                                }
                                 if total_overrun > 0 {
                                     row["soft_overrun_secs"] = json!(total_overrun);
                                 }
@@ -10948,9 +11112,6 @@ pub fn run_sleep_consolidation(
                                 "status": "skipped_pass1_failed",
                             },
                         });
-                        if p1_retries > 0 {
-                            row["startup_retries"] = json!(p1_retries);
-                        }
                         if let Some(ov) = p1_overrun.filter(|&v| v > 0) {
                             row["soft_overrun_secs"] = json!(ov);
                         }
@@ -11173,48 +11334,15 @@ pub fn run_sleep_consolidation(
                     }
                 }
             };
-            let extra_grok_sock_guard = if !dry_run
-                && is_grok_harness
-                && hermetic_sb
-                    .as_ref()
-                    .and_then(|sb| sb.leader_socket.as_ref())
-                    .is_none()
-            {
-                match prepare_ephemeral_grok_leader_socket(Some(&agent_sandbox_dir), &data_dir_str)
-                {
-                    Ok(pair) => Some(pair),
-                    Err(e) => {
-                        drop(hermetic_sb);
-                        drop(ws_lock);
-                        results.push(stamp_result(
-                            json!({
-                                "agent_id": ag,
-                                "harness": entry.harness,
-                                "model": entry.model,
-                                "tool_policy": policy.as_str(),
-                                "execution_mode": execution_mode,
-                                "timeout_secs": run_limit_secs,
-                                "timeout_mode": run_limit_mode.as_str(),
-                                "pass2_timeout_secs": p2_timeout_secs,
-                                "pass2_timeout_mode": p2_timeout_mode.as_str(),
-                                "status": "sandbox_error",
-                                "error": e.to_string(),
-                            }),
-                            is_shared_workspace,
-                        ));
-                        continue;
-                    }
-                }
-            } else {
-                None
-            };
             let grok_sock_owned = hermetic_sb
                 .as_ref()
                 .and_then(|sb| sb.leader_socket.as_ref())
-                .or_else(|| extra_grok_sock_guard.as_ref().map(|(_, p)| p))
                 .map(|p| p.to_string_lossy().into_owned())
                 .or_else(|| {
-                    (dry_run && is_grok_harness).then(|| "<ephemeral>/leader.sock".to_string())
+                    (dry_run
+                        && policy == SleepToolPolicy::KirokuOnly
+                        && entry.harness.trim().eq_ignore_ascii_case("grok"))
+                    .then(|| "<ephemeral>/leader.sock".to_string())
                 });
             let (program, args) = match build_harness_sleep_command(
                 &entry.harness,
@@ -11309,17 +11437,6 @@ pub fn run_sleep_consolidation(
                 .as_ref()
                 .map(|sb| sb.work_dir.as_path())
                 .unwrap_or(run_dir.as_path());
-            let run_watchdog = SpawnWatchdogOpts {
-                startup_stall_secs,
-                mcp_activity_data_dir: Some(&config.data_dir),
-                mcp_activity_agent_id: Some(&ag),
-                retry_backoff: Duration::from_secs(7),
-                max_startup_retries,
-                cleanup_socket_on_retry: hermetic_sb
-                    .as_ref()
-                    .and_then(|sb| sb.leader_socket.as_deref())
-                    .or_else(|| extra_grok_sock_guard.as_ref().map(|(_, p)| p.as_path())),
-            };
             let run_outcome = spawn_with_limit_watched(
                 &program,
                 &args,
@@ -11331,20 +11448,16 @@ pub fn run_sleep_consolidation(
                 run_limit_secs,
                 run_limit_mode,
                 soft_grace_secs,
-                &run_watchdog,
+                &pass_watchdog,
             );
-            drop(extra_grok_sock_guard);
             drop(ws_lock);
             drop(hermetic_sb);
             match run_outcome {
-                Ok((raw_status, exit_code, run_overrun, run_retries)) => {
+                Ok((raw_status, exit_code, run_overrun)) => {
                     let (status, mut error_excerpt) =
                         inspect_sleep_log_failure(&log_path, &raw_status);
                     if status == "startup_stall" && error_excerpt.is_none() {
-                        error_excerpt = Some(format_startup_stall_excerpt(
-                            startup_stall_secs,
-                            run_retries,
-                        ));
+                        error_excerpt = Some(format_startup_stall_excerpt(startup_stall_secs));
                     }
                     pass_ok = !dream_only && status == "ok";
                     let mut row = json!({
@@ -11365,9 +11478,6 @@ pub fn run_sleep_consolidation(
                         "unconsolidated_episodes": ep_cnt,
                         "log_file": log_path.to_string_lossy(),
                     });
-                    if run_retries > 0 {
-                        row["startup_retries"] = json!(run_retries);
-                    }
                     if let Some(ov) = run_overrun.filter(|&v| v > 0) {
                         row["soft_overrun_secs"] = json!(ov);
                     }
@@ -11454,20 +11564,9 @@ pub fn run_sleep_consolidation(
                 Ok(sb) => sb,
                 Err(_) => break,
             };
-            let drain_extra_grok_sock = if is_grok_harness
-                && drain_hermetic
-                    .as_ref()
-                    .and_then(|sb| sb.leader_socket.as_ref())
-                    .is_none()
-            {
-                prepare_ephemeral_grok_leader_socket(Some(&agent_sandbox_dir), &data_dir_str).ok()
-            } else {
-                None
-            };
             let drain_grok_sock = drain_hermetic
                 .as_ref()
                 .and_then(|sb| sb.leader_socket.as_ref())
-                .or_else(|| drain_extra_grok_sock.as_ref().map(|(_, p)| p))
                 .map(|p| p.to_string_lossy().into_owned());
             let Ok((program_n, args_n)) = build_harness_sleep_command(
                 &entry.harness,
@@ -11503,17 +11602,6 @@ pub fn run_sleep_consolidation(
                 .as_ref()
                 .map(|sb| sb.work_dir.as_path())
                 .unwrap_or(agent_sandbox_dir.as_path());
-            let drain_watchdog = SpawnWatchdogOpts {
-                startup_stall_secs,
-                mcp_activity_data_dir: Some(&config.data_dir),
-                mcp_activity_agent_id: Some(&ag),
-                retry_backoff: Duration::from_secs(7),
-                max_startup_retries,
-                cleanup_socket_on_retry: drain_hermetic
-                    .as_ref()
-                    .and_then(|sb| sb.leader_socket.as_deref())
-                    .or_else(|| drain_extra_grok_sock.as_ref().map(|(_, p)| p.as_path())),
-            };
             let drain_outcome = spawn_with_limit_watched(
                 &program_n,
                 &args_n,
@@ -11525,22 +11613,18 @@ pub fn run_sleep_consolidation(
                 p1_timeout_secs,
                 p1_timeout_mode,
                 soft_grace_secs,
-                &drain_watchdog,
+                &pass_watchdog,
             );
-            drop(drain_extra_grok_sock);
             drop(drain_hermetic);
             let drain_finished_iso = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
             let drain_duration_secs = drain_started_instant.elapsed().as_secs();
             match drain_outcome {
-                Ok((status, exit_code, drain_overrun, drain_retries)) => {
+                Ok((status, exit_code, drain_overrun)) => {
                     pass_ok = status == "ok";
                     let (final_status, mut error_excerpt) =
                         inspect_sleep_log_failure(&log_path_n, &status);
                     if final_status == "startup_stall" && error_excerpt.is_none() {
-                        error_excerpt = Some(format_startup_stall_excerpt(
-                            startup_stall_secs,
-                            drain_retries,
-                        ));
+                        error_excerpt = Some(format_startup_stall_excerpt(startup_stall_secs));
                     }
                     let mut entry_json = json!({
                         "agent_id": ag,
@@ -11562,9 +11646,6 @@ pub fn run_sleep_consolidation(
                         "duration_secs": drain_duration_secs,
                         "shared_workspace": false,
                     });
-                    if drain_retries > 0 {
-                        entry_json["startup_retries"] = json!(drain_retries);
-                    }
                     if let Some(ov) = drain_overrun.filter(|&v| v > 0) {
                         entry_json["soft_overrun_secs"] = json!(ov);
                     }
@@ -13486,7 +13567,7 @@ mod release_hygiene_and_upgrade_tests {
     }
 
     #[test]
-    fn test_issue_52_opencode_and_grok_pass2_isolation() {
+    fn test_issue_52_opencode_standalone_and_grok_pass1_only_socket() {
         for policy in [
             SleepToolPolicy::KirokuOnly,
             SleepToolPolicy::ReadOnly,
@@ -13508,39 +13589,123 @@ mod release_hygiene_and_upgrade_tests {
             assert_eq!(oc_prog, "opencode");
             assert!(
                 oc_args.iter().any(|a| a == "--standalone"),
-                "opencode {policy:?} must pass --standalone to avoid shared-server/setsid startup wedges: {oc_args:?}"
-            );
-
-            let (gk_prog, gk_args) = build_harness_sleep_command(
-                "grok",
-                Some("grok-4.7"),
-                None,
-                600,
-                None,
-                Some("/tmp/kiroku-grok-test/leader.sock"),
-                policy,
-                false,
-                None,
-                "dream prompt",
-            )
-            .unwrap();
-            assert_eq!(gk_prog, "grok");
-            let sock_idx = gk_args
-                .iter()
-                .position(|a| a == "--leader-socket")
-                .unwrap_or_else(|| {
-                    panic!("grok {policy:?} must pass --leader-socket when provided: {gk_args:?}")
-                });
-            assert_eq!(
-                gk_args.get(sock_idx + 1).map(String::as_str),
-                Some("/tmp/kiroku-grok-test/leader.sock")
+                "opencode {policy:?} must pass --standalone to prevent setsid PGID escape: {oc_args:?}"
             );
         }
+
+        // Grok uses --leader-socket strictly in hermetic KirokuOnly Pass 1, not Pass 2 (Issue #53).
+        let (gk_p1_prog, gk_p1_args) = build_harness_sleep_command(
+            "grok",
+            Some("grok-4.7"),
+            None,
+            600,
+            None,
+            Some("/tmp/kiroku-grok-test/leader.sock"),
+            SleepToolPolicy::KirokuOnly,
+            false,
+            None,
+            "pass1 prompt",
+        )
+        .unwrap();
+        assert_eq!(gk_p1_prog, "grok");
+        assert!(gk_p1_args.iter().any(|a| a == "--leader-socket"));
+
+        let (_gk_p2_prog, gk_p2_args) = build_harness_sleep_command(
+            "grok",
+            Some("grok-4.7"),
+            None,
+            600,
+            None,
+            Some("/tmp/kiroku-grok-test/leader.sock"),
+            SleepToolPolicy::Autonomous,
+            false,
+            None,
+            "pass2 prompt",
+        )
+        .unwrap();
+        assert!(!gk_p2_args.iter().any(|a| a == "--leader-socket"));
+    }
+
+    #[test]
+    fn test_issue_53_macos_tcc_volume_collection_and_codesign_parsers() {
+        let td = tempfile::tempdir().unwrap();
+        let mut cfg = ChronicleConfig::for_test(td.path().to_path_buf());
+        cfg.backup.dest = vec![
+            "/Volumes/External NVMe/Kiroku-Backups".to_string(),
+            "/Volumes/External NVMe/Other".to_string(),
+            "/Users/alice/local-backups".to_string(),
+        ];
+        cfg.backup.transcript_dest = vec!["/Volumes/LaCie/Kiroku-Transcripts".to_string()];
+        cfg.backup.vault_dir = Some("/Volumes/External NVMe/Vault".to_string());
+        cfg.sleep.agents = vec![crate::config::SleepAgentConfig {
+            agent_id: "neon".into(),
+            harness: "agy".into(),
+            workdir: Some("/Volumes/WorkDrive/DreamLab".into()),
+            ..Default::default()
+        }];
+        let roots = collect_configured_removable_volume_roots(&cfg);
+        assert_eq!(
+            roots,
+            vec![
+                PathBuf::from("/Volumes/External NVMe"),
+                PathBuf::from("/Volumes/LaCie"),
+                PathBuf::from("/Volumes/WorkDrive"),
+            ]
+        );
+        assert_eq!(extract_macos_volume_root(Path::new("/Volumes/")), None);
+        assert_eq!(extract_macos_volume_root(Path::new("/Volumes/..")), None);
+        assert_eq!(
+            extract_macos_volume_root(Path::new("/Users/kirtaner/Kiroku")),
+            None
+        );
+
+        // codesign -dvv parser
+        assert_eq!(
+            parse_codesign_display_output("Executable=/bin/kiroku\nSignature=adhoc\n"),
+            ("adhoc".to_string(), None)
+        );
+        assert_eq!(
+            parse_codesign_display_output(
+                "Executable=/bin/kiroku\nIdentifier=com.kiroku.cli\nAuthority=Kiroku Local Dev\n"
+            ),
+            ("signed".to_string(), Some("Kiroku Local Dev".to_string()))
+        );
+        assert_eq!(
+            parse_codesign_display_output("/bin/kiroku: code object is not signed at all\n"),
+            ("unsigned".to_string(), None)
+        );
+
+        // security find-identity parser: prefers trusted (-v), falls back to unexpired self-signed,
+        // and rejects expired/revoked entries.
+        let valid_empty = "     0 valid identities found\n";
+        let all_self_signed = "\
+  1) 1111111111111111111111111111111111111111 \"Kiroku Local Dev\" (CSSMERR_TP_CERT_EXPIRED)\n\
+  2) 0E05D278D01958E4F36560E09FFBC245537A86F9 \"Kiroku Local Dev\" (CSSMERR_TP_NOT_TRUSTED)\n\
+     2 identities found\n";
+        assert_eq!(
+            parse_macos_codesign_identity(valid_empty, all_self_signed, "Kiroku Local Dev"),
+            Some("0E05D278D01958E4F36560E09FFBC245537A86F9".to_string())
+        );
+
+        let valid_trusted = "\
+  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA \"Kiroku Local Dev\"\n\
+     1 valid identities found\n";
+        assert_eq!(
+            parse_macos_codesign_identity(valid_trusted, all_self_signed, "Kiroku Local Dev"),
+            Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string())
+        );
+
+        let all_revoked = "\
+  1) 2222222222222222222222222222222222222222 \"Kiroku Local Dev\" (CSSMERR_TP_CERT_REVOKED)\n";
+        assert_eq!(
+            parse_macos_codesign_identity(valid_empty, all_revoked, "Kiroku Local Dev"),
+            None
+        );
     }
 
     #[cfg(unix)]
     #[test]
-    fn test_issue_52_startup_stall_watchdog_retry_and_mcp_liveness() {
+    fn test_issue_52_startup_stall_watchdog_and_mcp_liveness() {
         let td = tempfile::tempdir().unwrap();
         let data_dir = td.path().join("data");
         let work_dir = td.path().join("work");
@@ -13548,13 +13713,10 @@ mod release_hygiene_and_upgrade_tests {
         fs::create_dir_all(&work_dir).unwrap();
 
         // A. 0-byte cold-start hang under Soft mode with soft_grace_secs=300 & limit_secs=30:
-        //    must reap early (~2s total for 2 attempts) as "startup_stall" with 1 retry,
-        //    AND clean stale leader.sock between attempts!
-        let stale_sock = td.path().join("leader.sock");
-        fs::write(&stale_sock, "stale").unwrap();
+        //    must fail fast (~1s) as "startup_stall" instead of burning 35m!
         let stall_log = td.path().join("stall.log");
         let started = std::time::Instant::now();
-        let (st_a, code_a, ov_a, retries_a) = spawn_with_limit_watched(
+        let (st_a, code_a, ov_a) = spawn_with_limit_watched(
             "/bin/sh",
             &["-c".to_string(), "sleep 30".to_string()],
             &[],
@@ -13569,64 +13731,19 @@ mod release_hygiene_and_upgrade_tests {
                 startup_stall_secs: 1,
                 mcp_activity_data_dir: Some(&data_dir),
                 mcp_activity_agent_id: Some("grok"),
-                retry_backoff: Duration::from_millis(50),
-                max_startup_retries: 1,
-                cleanup_socket_on_retry: Some(&stale_sock),
             },
         )
         .unwrap();
         assert_eq!(st_a, "startup_stall");
         assert_eq!(code_a, None);
         assert_eq!(ov_a, None);
-        assert_eq!(retries_a, 1);
         assert!(
-            !stale_sock.exists(),
-            "stale leader.sock must be removed before retry"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(12),
+            started.elapsed() < Duration::from_secs(10),
             "startup_stall watchdog took too long ({:?})",
             started.elapsed()
         );
 
-        // B. 1st attempt stalls (0 bytes), 2nd attempt recovers and exits 0 -> "ok" with retries=1
-        let attempt_marker = td.path().join("attempt1.seen");
-        let recover_log = td.path().join("recover.log");
-        let recover_script = format!(
-            "if [ ! -f '{m}' ]; then touch '{m}'; sleep 30; else echo recovered; fi",
-            m = attempt_marker.display()
-        );
-        let (st_b, code_b, _ov_b, retries_b) = spawn_with_limit_watched(
-            "/bin/sh",
-            &["-c".to_string(), recover_script],
-            &[],
-            &[],
-            &work_dir,
-            false,
-            &recover_log,
-            30,
-            SleepTimeoutMode::Soft,
-            300,
-            &SpawnWatchdogOpts {
-                startup_stall_secs: 1,
-                mcp_activity_data_dir: Some(&data_dir),
-                mcp_activity_agent_id: Some("qwen"),
-                retry_backoff: Duration::from_millis(50),
-                max_startup_retries: 1,
-                cleanup_socket_on_retry: None,
-            },
-        )
-        .unwrap();
-        assert_eq!(st_b, "ok");
-        assert_eq!(code_b, Some(0));
-        assert_eq!(retries_b, 1);
-        assert!(
-            fs::read_to_string(&recover_log)
-                .unwrap()
-                .contains("recovered")
-        );
-
-        // C. Buffered stdout (0 bytes written) + live Kiroku MCP activity for that lineage:
+        // B. Buffered stdout (0 bytes written) + live Kiroku MCP activity for that lineage:
         //    must disarm startup_stall watchdog and let process run past startup_stall_secs -> "ok"!
         let mcp_log = td.path().join("mcp_alive.log");
         let data_dir_bg = data_dir.clone();
@@ -13634,7 +13751,7 @@ mod release_hygiene_and_upgrade_tests {
             std::thread::sleep(Duration::from_millis(350));
             record_sleep_mcp_activity(&data_dir_bg, "neon");
         });
-        let (st_c, code_c, _ov_c, retries_c) = spawn_with_limit_watched(
+        let (st_b, code_b, _ov_b) = spawn_with_limit_watched(
             "/bin/sh",
             &["-c".to_string(), "sleep 1.6".to_string()],
             &[],
@@ -13649,20 +13766,16 @@ mod release_hygiene_and_upgrade_tests {
                 startup_stall_secs: 1,
                 mcp_activity_data_dir: Some(&data_dir),
                 mcp_activity_agent_id: Some("neon"),
-                retry_backoff: Duration::from_millis(50),
-                max_startup_retries: 1,
-                cleanup_socket_on_retry: None,
             },
         )
         .unwrap();
         pulse_handle.join().unwrap();
-        assert_eq!(st_c, "ok");
-        assert_eq!(code_c, Some(0));
-        assert_eq!(retries_c, 0);
+        assert_eq!(st_b, "ok");
+        assert_eq!(code_b, Some(0));
 
-        // D. startup_stall_secs == 0 disables early watchdog completely
+        // C. startup_stall_secs == 0 disables early watchdog completely
         let dis_log = td.path().join("disabled.log");
-        let (st_d, code_d, _ov_d, retries_d) = spawn_with_limit_watched(
+        let (st_c, code_c, _ov_c) = spawn_with_limit_watched(
             "/bin/sh",
             &["-c".to_string(), "sleep 1.3".to_string()],
             &[],
@@ -13677,14 +13790,10 @@ mod release_hygiene_and_upgrade_tests {
                 startup_stall_secs: 0,
                 mcp_activity_data_dir: Some(&data_dir),
                 mcp_activity_agent_id: Some("neon"),
-                retry_backoff: Duration::from_millis(50),
-                max_startup_retries: 1,
-                cleanup_socket_on_retry: None,
             },
         )
         .unwrap();
-        assert_eq!(st_d, "ok");
-        assert_eq!(code_d, Some(0));
-        assert_eq!(retries_d, 0);
+        assert_eq!(st_c, "ok");
+        assert_eq!(code_c, Some(0));
     }
 }

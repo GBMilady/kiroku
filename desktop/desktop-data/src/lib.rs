@@ -950,8 +950,6 @@ pub struct SleepPassStatus {
     pub log_file: Option<String>,
     #[serde(default)]
     pub error_excerpt: Option<String>,
-    #[serde(default)]
-    pub startup_retries: u32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -984,8 +982,6 @@ pub struct SleepAgentRunStatus {
     pub duration_secs: Option<u64>,
     #[serde(default)]
     pub soft_overrun_secs: Option<u64>,
-    #[serde(default)]
-    pub startup_retries: u32,
     #[serde(default)]
     pub pending_sessions: Option<u64>,
     #[serde(default)]
@@ -2545,11 +2541,6 @@ impl DesktopStore {
                             .get("error_excerpt")
                             .and_then(|v| v.as_str())
                             .map(str::to_string),
-                        startup_retries: obj
-                            .get("startup_retries")
-                            .and_then(|v| v.as_u64())
-                            .and_then(|n| u32::try_from(n).ok())
-                            .unwrap_or(0),
                     })
                 };
                 let pass1 = parse_pass("pass1");
@@ -2615,14 +2606,6 @@ impl DesktopStore {
                         .map(str::to_string),
                     duration_secs: item.get("duration_secs").and_then(|v| v.as_u64()),
                     soft_overrun_secs: item.get("soft_overrun_secs").and_then(|v| v.as_u64()),
-                    startup_retries: item
-                        .get("startup_retries")
-                        .and_then(|v| v.as_u64())
-                        .and_then(|n| u32::try_from(n).ok())
-                        .unwrap_or_else(|| {
-                            pass1.as_ref().map_or(0, |p| p.startup_retries)
-                                + pass2.as_ref().map_or(0, |p| p.startup_retries)
-                        }),
                     pending_sessions: item.get("pending_sessions").and_then(|v| v.as_u64()),
                     unconsolidated_episodes: item
                         .get("unconsolidated_episodes")
@@ -10620,8 +10603,11 @@ fn sync_standalone_cli_with_sidecar(sidecar: &Path) -> (Vec<String>, bool) {
                     .and_then(|_| {
                         std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
                     })
-                    .and_then(|_| std::fs::rename(&staged, &cand))
-                {
+                    .and_then(|_| {
+                        #[cfg(target_os = "macos")]
+                        auto_sign_macos_cli_if_available(&staged);
+                        std::fs::rename(&staged, &cand)
+                    }) {
                     Ok(()) => notes.push(format!(
                         "{} CLI at {}",
                         if was_dangling {
@@ -10668,6 +10654,60 @@ fn sync_standalone_cli_with_sidecar(sidecar: &Path) -> (Vec<String>, bool) {
         }
 
         (notes, had_warn)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn auto_sign_macos_cli_if_available(bin_path: &Path) {
+    let parse_id = |raw: &str, allow_untrusted: bool| -> Option<String> {
+        for line in raw.lines() {
+            if !line.contains("\"Kiroku Local Dev\"") {
+                continue;
+            }
+            if allow_untrusted
+                && (line.contains("CSSMERR_TP_CERT_EXPIRED")
+                    || line.contains("CSSMERR_TP_CERT_REVOKED"))
+            {
+                continue;
+            }
+            let mut parts = line.split_whitespace();
+            let _idx = parts.next()?;
+            let sha1 = parts.next()?;
+            if sha1.len() == 40 && sha1.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Some(sha1.to_string());
+            }
+        }
+        None
+    };
+
+    let identity = std::env::var("KIROKU_CODESIGN_IDENTITY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let valid_out = std::process::Command::new("security")
+                .args(["find-identity", "-v", "-p", "codesigning"])
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            if let Some(id) = parse_id(&valid_out, false) {
+                return Some(id);
+            }
+            let all_out = std::process::Command::new("security")
+                .args(["find-identity", "-p", "codesigning"])
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            parse_id(&all_out, true)
+        });
+
+    if let Some(id) = identity {
+        let _ = std::process::Command::new("codesign")
+            .args(["--force", "--sign", &id, "--identifier", "com.kiroku.cli"])
+            .arg(bin_path)
+            .output();
     }
 }
 
@@ -15462,10 +15502,9 @@ harness = "claude"
             Some("OAuth token expired")
         );
         assert_eq!(parsed.results[2].status, "startup_stall");
-        assert_eq!(parsed.results[2].startup_retries, 1);
         assert_eq!(
-            parsed.results[2].pass2.as_ref().map(|p| p.startup_retries),
-            Some(1)
+            parsed.results[2].pass2.as_ref().map(|p| p.status.as_str()),
+            Some("startup_stall")
         );
 
         let snap_stall = store.read_config_redacted().unwrap();

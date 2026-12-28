@@ -748,6 +748,8 @@ mod platform {
         };
 
         super::write_daemon_embedder_sig(&store.config);
+        #[cfg(target_os = "macos")]
+        crate::setup::spawn_macos_tcc_volume_warmup(cfg_for_bg.clone());
         let my_sig = Arc::new(binary_build_signature_for_config(&store.config));
         let active_clients = Arc::new(AtomicUsize::new(0));
         let db_path_arc = Arc::new(db_path);
