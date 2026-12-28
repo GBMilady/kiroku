@@ -45,6 +45,10 @@ pub struct OverviewStats {
     pub known_projects: Vec<String>,
 }
 
+fn default_visibility_group() -> String {
+    "group".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EpisodeRow {
     pub id: String,
@@ -68,6 +72,10 @@ pub struct EpisodeRow {
     pub evidence_ref: Option<String>,
     pub rival_refutation: Option<String>,
     pub reconsider_if: Option<String>,
+    #[serde(default = "default_visibility_group")]
+    pub visibility: String,
+    #[serde(default)]
+    pub discreet: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,6 +101,10 @@ pub struct GraphNode {
     pub evidence_ref: Option<String>,
     pub rival_refutation: Option<String>,
     pub reconsider_if: Option<String>,
+    #[serde(default = "default_visibility_group")]
+    pub visibility: String,
+    #[serde(default)]
+    pub discreet: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,6 +122,38 @@ pub struct EvidenceEdgeRow {
     pub peer_title: String,
     pub peer_kind: String,
     pub direction: String,
+    #[serde(default)]
+    pub peer_author_agent: Option<String>,
+    #[serde(default)]
+    pub peer_occurred_at: Option<String>,
+    #[serde(default = "default_visibility_group")]
+    pub peer_visibility: String,
+    #[serde(default)]
+    pub peer_discreet: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinkedChapterRow {
+    pub id: String,
+    pub level: String,
+    pub title: String,
+    pub author_agent: String,
+    pub start_date: String,
+    pub end_date: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChapterSourceEpisodeRow {
+    pub id: String,
+    pub title: String,
+    pub author_agent: String,
+    pub occurred_at: String,
+    pub local_date: String,
+    pub category: String,
+    #[serde(default = "default_visibility_group")]
+    pub visibility: String,
+    #[serde(default)]
+    pub discreet: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,6 +178,10 @@ pub struct EpistemicTransitionRow {
 pub struct ItemEvidenceDetails {
     pub edges: Vec<EvidenceEdgeRow>,
     pub transitions: Vec<EpistemicTransitionRow>,
+    #[serde(default)]
+    pub linked_chapters: Vec<LinkedChapterRow>,
+    #[serde(default)]
+    pub source_episodes: Vec<ChapterSourceEpisodeRow>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -321,6 +369,10 @@ pub struct GraphNodeDetail {
     pub rival_refutation: Option<String>,
     pub reconsider_if: Option<String>,
     pub edges: Vec<EvidenceEdgeRow>,
+    #[serde(default = "default_visibility_group")]
+    pub visibility: String,
+    #[serde(default)]
+    pub discreet: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -368,6 +420,10 @@ pub struct HubNode {
     pub author_agent: String,
     pub date: String,
     pub degree: i64,
+    #[serde(default = "default_visibility_group")]
+    pub visibility: String,
+    #[serde(default)]
+    pub discreet: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -425,6 +481,10 @@ pub struct SpotlightHit {
     pub occurred_at: String,
     pub meta: String,
     pub score: i64,
+    #[serde(default = "default_visibility_group")]
+    pub visibility: String,
+    #[serde(default)]
+    pub discreet: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -16428,6 +16488,75 @@ harness = "claude"
         }))
         .unwrap();
         assert_eq!(spot.corrupt_raw_skipped, 3);
+
+        // 9. Issues #50 & #51: backward-compat serde defaults AND populated visibility/linkage DTOs
+        let legacy_ev: ItemEvidenceDetails = serde_json::from_value(serde_json::json!({
+            "edges": [{
+                "rel_type": "caused_by",
+                "peer_id": "ep-1",
+                "peer_title": "Legacy Peer",
+                "peer_kind": "episode",
+                "direction": "outgoing"
+            }],
+            "transitions": []
+        }))
+        .unwrap();
+        assert_eq!(legacy_ev.edges[0].peer_visibility, "group");
+        assert!(!legacy_ev.edges[0].peer_discreet);
+        assert!(legacy_ev.edges[0].peer_author_agent.is_none());
+        assert!(legacy_ev.linked_chapters.is_empty());
+        assert!(legacy_ev.source_episodes.is_empty());
+
+        let rich_ev: ItemEvidenceDetails = serde_json::from_value(serde_json::json!({
+            "edges": [{
+                "rel_type": "caused_by",
+                "peer_id": "ep-priv",
+                "peer_title": "Private Peer",
+                "peer_kind": "episode",
+                "direction": "incoming",
+                "peer_author_agent": "neon",
+                "peer_occurred_at": "2026-12-27T12:00:00Z",
+                "peer_visibility": "private",
+                "peer_discreet": true
+            }],
+            "transitions": [],
+            "linked_chapters": [{
+                "id": "ch-1",
+                "level": "day",
+                "title": "Chapter One",
+                "author_agent": "neon",
+                "start_date": "2026-12-26",
+                "end_date": "2026-12-27"
+            }],
+            "source_episodes": [{
+                "id": "ep-priv",
+                "title": "Private Peer",
+                "author_agent": "neon",
+                "occurred_at": "2026-12-27T12:00:00Z",
+                "local_date": "2026-12-27",
+                "category": "engineering",
+                "visibility": "private",
+                "discreet": false
+            }]
+        }))
+        .unwrap();
+        assert_eq!(rich_ev.edges[0].peer_visibility, "private");
+        assert!(rich_ev.edges[0].peer_discreet);
+        assert_eq!(rich_ev.edges[0].peer_author_agent.as_deref(), Some("neon"));
+        assert_eq!(rich_ev.linked_chapters.len(), 1);
+        assert_eq!(rich_ev.source_episodes.len(), 1);
+        assert_eq!(rich_ev.source_episodes[0].visibility, "private");
+
+        let legacy_hub: HubNode = serde_json::from_value(serde_json::json!({
+            "id": "ep-1",
+            "title": "Legacy Hub",
+            "author_agent": "neon",
+            "date": "2026-12-27",
+            "degree": 2
+        }))
+        .unwrap();
+        assert_eq!(legacy_hub.visibility, "group");
+        assert!(!legacy_hub.discreet);
 
         let _ = std::fs::remove_dir_all(&root);
     }

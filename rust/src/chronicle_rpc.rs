@@ -97,6 +97,29 @@ pub struct IndexProgressSnapshot {
     pub scopes: Vec<IndexScopeProgress>,
 }
 
+fn default_visibility_group() -> String {
+    "group".to_string()
+}
+
+fn visibility_for_scope(scope: &str) -> String {
+    let trimmed = scope.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("group")
+        || trimmed.eq_ignore_ascii_case("user")
+    {
+        "group".to_string()
+    } else {
+        "private".to_string()
+    }
+}
+
+fn normalize_visibility(vis: Option<String>) -> String {
+    match vis.as_deref().map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("private") => "private".to_string(),
+        _ => "group".to_string(),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EpisodeRow {
     pub id: String,
@@ -120,6 +143,10 @@ pub struct EpisodeRow {
     pub evidence_ref: Option<String>,
     pub rival_refutation: Option<String>,
     pub reconsider_if: Option<String>,
+    #[serde(default = "default_visibility_group")]
+    pub visibility: String,
+    #[serde(default)]
+    pub discreet: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,6 +173,10 @@ pub struct SpotlightHit {
     pub occurred_at: String,
     pub meta: String,
     pub score: i64,
+    #[serde(default = "default_visibility_group")]
+    pub visibility: String,
+    #[serde(default)]
+    pub discreet: bool,
 }
 
 fn is_zero_usize(n: &usize) -> bool {
@@ -169,6 +200,10 @@ pub struct HubNode {
     pub author_agent: String,
     pub date: String,
     pub degree: i64,
+    #[serde(default = "default_visibility_group")]
+    pub visibility: String,
+    #[serde(default)]
+    pub discreet: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -194,6 +229,10 @@ pub struct GraphNode {
     pub evidence_ref: Option<String>,
     pub rival_refutation: Option<String>,
     pub reconsider_if: Option<String>,
+    #[serde(default = "default_visibility_group")]
+    pub visibility: String,
+    #[serde(default)]
+    pub discreet: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -252,6 +291,10 @@ pub struct GraphNodeDetail {
     pub rival_refutation: Option<String>,
     pub reconsider_if: Option<String>,
     pub edges: Vec<EvidenceEdgeRow>,
+    #[serde(default = "default_visibility_group")]
+    pub visibility: String,
+    #[serde(default)]
+    pub discreet: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -286,6 +329,38 @@ pub struct EvidenceEdgeRow {
     pub peer_title: String,
     pub peer_kind: String,
     pub direction: String,
+    #[serde(default)]
+    pub peer_author_agent: Option<String>,
+    #[serde(default)]
+    pub peer_occurred_at: Option<String>,
+    #[serde(default = "default_visibility_group")]
+    pub peer_visibility: String,
+    #[serde(default)]
+    pub peer_discreet: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinkedChapterRow {
+    pub id: String,
+    pub level: String,
+    pub title: String,
+    pub author_agent: String,
+    pub start_date: String,
+    pub end_date: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChapterSourceEpisodeRow {
+    pub id: String,
+    pub title: String,
+    pub author_agent: String,
+    pub occurred_at: String,
+    pub local_date: String,
+    pub category: String,
+    #[serde(default = "default_visibility_group")]
+    pub visibility: String,
+    #[serde(default)]
+    pub discreet: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -310,6 +385,10 @@ pub struct EpistemicTransitionRow {
 pub struct ItemEvidenceDetails {
     pub edges: Vec<EvidenceEdgeRow>,
     pub transitions: Vec<EpistemicTransitionRow>,
+    #[serde(default)]
+    pub linked_chapters: Vec<LinkedChapterRow>,
+    #[serde(default)]
+    pub source_episodes: Vec<ChapterSourceEpisodeRow>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1023,6 +1102,16 @@ fn rpc_list_episodes(
         } else {
             "NULL, NULL, NULL, NULL, NULL, NULL"
         };
+        let vis_col = if has_column(conn, "episodes", "visibility") {
+            "COALESCE(visibility, 'group')"
+        } else {
+            "'group'"
+        };
+        let discreet_col = if has_column(conn, "episodes", "discreet") {
+            "COALESCE(discreet, 0)"
+        } else {
+            "0"
+        };
         let status_clause = if has_rigor {
             "AND (?3 IS NULL OR epistemic_status = ?3 OR investigation_status = ?3)"
         } else {
@@ -1067,7 +1156,7 @@ fn rpc_list_episodes(
             "SELECT id, occurred_at, local_date, title, narrative,
                     author_agent, category, significance, mood, pinned,
                     tags_json, people_json, projects_json,
-                    {rigor_cols}
+                    {rigor_cols}, {vis_col}, {discreet_col}
              FROM episodes
              WHERE archived = 0
                AND (?1 IS NULL OR author_agent = ?1)
@@ -1620,6 +1709,8 @@ fn decode_and_match_raw_rows(
                         occurred_at: row.occurred_at,
                         meta,
                         score,
+                        visibility: default_visibility_group(),
+                        discreet: false,
                     },
                     body,
                     extra,
@@ -1669,7 +1760,17 @@ fn rpc_top_hubs(store: &ChronicleStore, limit: usize, offset: usize) -> Result<V
 }
 
 fn query_top_hubs(conn: &Connection, limit: usize, offset: usize) -> Result<Vec<HubNode>> {
-    let mut stmt = conn.prepare(
+    let ep_vis_expr = if has_column(conn, "episodes", "visibility") {
+        "COALESCE(e.visibility, 'group')"
+    } else {
+        "'group'"
+    };
+    let ep_discreet_expr = if has_column(conn, "episodes", "discreet") {
+        "COALESCE(e.discreet, 0)"
+    } else {
+        "0"
+    };
+    let sql = format!(
         "WITH deg AS (
             SELECT src_id AS nid FROM causal_links
             UNION ALL
@@ -1687,14 +1788,24 @@ fn query_top_hubs(conn: &Connection, limit: usize, offset: usize) -> Result<Vec<
                 ) AS title,
                 COALESCE(e.author_agent, ch.author_agent, f.author_agent, 'group') AS author,
                 COALESCE(e.local_date, ch.end_date, substr(f.valid_from, 1, 10), '') AS dt,
-                c.c
+                c.c,
+                CASE
+                    WHEN e.id IS NOT NULL THEN {ep_vis_expr}
+                    WHEN f.id IS NOT NULL AND lower(trim(f.scope)) NOT IN ('group', 'user', '') THEN 'private'
+                    ELSE 'group'
+                END AS vis,
+                CASE
+                    WHEN e.id IS NOT NULL THEN {ep_discreet_expr}
+                    ELSE 0
+                END AS disc
          FROM counts c
          LEFT JOIN episodes e ON e.id = c.nid
          LEFT JOIN chapters ch ON ch.id = c.nid
          LEFT JOIN facts f ON f.id = c.nid
          ORDER BY c.c DESC, dt DESC, c.nid ASC
-         LIMIT ?1 OFFSET ?2",
-    )?;
+         LIMIT ?1 OFFSET ?2"
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
         .query_map(
             params![
@@ -1702,12 +1813,16 @@ fn query_top_hubs(conn: &Connection, limit: usize, offset: usize) -> Result<Vec<
                 offset.min(MAX_RPC_OFFSET) as i64,
             ],
             |r| {
+                let vis_raw: Option<String> = r.get(5)?;
+                let disc_i: i64 = r.get(6)?;
                 Ok(HubNode {
                     id: r.get(0)?,
                     title: r.get(1)?,
                     author_agent: r.get(2)?,
                     date: r.get(3)?,
                     degree: r.get(4)?,
+                    visibility: normalize_visibility(vis_raw),
+                    discreet: disc_i != 0,
                 })
             },
         )?
@@ -1888,6 +2003,8 @@ fn rpc_full_constellation(store: &ChronicleStore) -> Result<CausalGraph> {
                 evidence_ref: None,
                 rival_refutation: None,
                 reconsider_if: None,
+                visibility: default_visibility_group(),
+                discreet: false,
             })
         })?;
         for n in ch_rows.flatten() {
@@ -1900,6 +2017,16 @@ fn rpc_full_constellation(store: &ChronicleStore) -> Result<CausalGraph> {
         } else {
             "NULL AS epistemic_status, NULL AS investigation_status, NULL AS evidence_basis, NULL AS evidence_ref, NULL AS rival_refutation, NULL AS reconsider_if"
         };
+        let ep_vis_col = if has_column(conn, "episodes", "visibility") {
+            "COALESCE(e.visibility, 'group') AS visibility"
+        } else {
+            "'group' AS visibility"
+        };
+        let ep_discreet_col = if has_column(conn, "episodes", "discreet") {
+            "COALESCE(e.discreet, 0) AS discreet"
+        } else {
+            "0 AS discreet"
+        };
         let ep_sql = format!(
             "WITH deg AS (
                 SELECT src_id AS nid FROM causal_links
@@ -1911,10 +2038,11 @@ fn rpc_full_constellation(store: &ChronicleStore) -> Result<CausalGraph> {
              )
              SELECT id, title, author_agent, local_date, category, narrative, pinned,
                     epistemic_status, investigation_status, evidence_basis,
-                    evidence_ref, rival_refutation, reconsider_if
+                    evidence_ref, rival_refutation, reconsider_if,
+                    visibility, discreet
              FROM (
                 SELECT e.id, e.title, e.author_agent, e.local_date, e.category, e.narrative, e.pinned,
-                       e.occurred_at, {ep_rigor_cols}
+                       e.occurred_at, {ep_rigor_cols}, {ep_vis_col}, {ep_discreet_col}
                 FROM episodes e
                 LEFT JOIN counts d ON d.nid = e.id
                 WHERE e.archived = 0
@@ -1941,6 +2069,8 @@ fn rpc_full_constellation(store: &ChronicleStore) -> Result<CausalGraph> {
             } else {
                 2
             };
+            let vis_raw: Option<String> = r.get(13)?;
+            let disc_i: i64 = r.get(14)?;
             Ok(GraphNode {
                 id,
                 kind: "episode".to_string(),
@@ -1956,6 +2086,8 @@ fn rpc_full_constellation(store: &ChronicleStore) -> Result<CausalGraph> {
                 evidence_ref: r.get(10)?,
                 rival_refutation: r.get(11)?,
                 reconsider_if: r.get(12)?,
+                visibility: normalize_visibility(vis_raw),
+                discreet: disc_i != 0,
             })
         })?;
         for n in ep_rows.flatten() {
@@ -2270,6 +2402,7 @@ fn load_fact_node_detail(
             } else {
                 format!("{object}\n\nNotes: {notes}")
             };
+            let visibility = visibility_for_scope(&scope);
             Ok(GraphNodeDetail {
                 id: r.get(0)?,
                 kind: "fact".to_string(),
@@ -2296,6 +2429,8 @@ fn load_fact_node_detail(
                 rival_refutation: r.get(15)?,
                 reconsider_if: r.get(16)?,
                 edges: Vec::new(),
+                visibility,
+                discreet: false,
             })
         })
         .optional()?;
@@ -2318,10 +2453,20 @@ fn load_episode_node_detail(
     } else {
         "NULL, NULL, NULL, NULL, NULL, NULL"
     };
+    let vis_col = if has_column(conn, "episodes", "visibility") {
+        "COALESCE(visibility, 'group')"
+    } else {
+        "'group'"
+    };
+    let discreet_col = if has_column(conn, "episodes", "discreet") {
+        "COALESCE(discreet, 0)"
+    } else {
+        "0"
+    };
     let sql = format!(
         "SELECT id, title, author_agent, local_date, occurred_at, category, significance,
                 mood, pinned, narrative, tags_json, projects_json, people_json,
-                {rigor_cols}
+                {rigor_cols}, {vis_col}, {discreet_col}
          FROM episodes
          WHERE id = ?1"
     );
@@ -2331,6 +2476,8 @@ fn load_episode_node_detail(
             let tags_json: String = r.get(10)?;
             let projects_json: String = r.get(11)?;
             let people_json: String = r.get(12)?;
+            let vis_raw: Option<String> = r.get(19)?;
+            let disc_i: i64 = r.get(20)?;
             Ok(GraphNodeDetail {
                 id: r.get(0)?,
                 kind: "episode".to_string(),
@@ -2353,6 +2500,8 @@ fn load_episode_node_detail(
                 rival_refutation: r.get(17)?,
                 reconsider_if: r.get(18)?,
                 edges: Vec::new(),
+                visibility: normalize_visibility(vis_raw),
+                discreet: disc_i != 0,
             })
         })
         .optional()?;
@@ -2410,6 +2559,8 @@ fn load_chapter_node_detail(conn: &Connection, id: &str) -> Result<Option<GraphN
                     rival_refutation: None,
                     reconsider_if: None,
                     edges: Vec::new(),
+                    visibility: default_visibility_group(),
+                    discreet: false,
                 })
             },
         )
@@ -2430,13 +2581,17 @@ fn load_item_edges(conn: &Connection, item_id: &str) -> Vec<EvidenceEdgeRow> {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
     }) {
         for (rel_type, target_id) in rows.flatten() {
-            let (peer_kind, peer_title) = lookup_item_label(conn, &target_id);
+            let meta = lookup_item_peer_meta(conn, &target_id);
             edges.push(EvidenceEdgeRow {
                 rel_type,
                 peer_id: target_id,
-                peer_title,
-                peer_kind,
+                peer_title: meta.title,
+                peer_kind: meta.kind,
                 direction: "outgoing".to_string(),
+                peer_author_agent: meta.author_agent,
+                peer_occurred_at: meta.occurred_at,
+                peer_visibility: meta.visibility,
+                peer_discreet: meta.discreet,
             });
         }
     }
@@ -2448,13 +2603,17 @@ fn load_item_edges(conn: &Connection, item_id: &str) -> Vec<EvidenceEdgeRow> {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
     }) {
         for (rel_type, src_id) in rows.flatten() {
-            let (peer_kind, peer_title) = lookup_item_label(conn, &src_id);
+            let meta = lookup_item_peer_meta(conn, &src_id);
             edges.push(EvidenceEdgeRow {
                 rel_type,
                 peer_id: src_id,
-                peer_title,
-                peer_kind,
+                peer_title: meta.title,
+                peer_kind: meta.kind,
                 direction: "incoming".to_string(),
+                peer_author_agent: meta.author_agent,
+                peer_occurred_at: meta.occurred_at,
+                peer_visibility: meta.visibility,
+                peer_discreet: meta.discreet,
             });
         }
     }
@@ -2725,7 +2884,80 @@ fn rpc_item_evidence(
             transitions.extend(rows.flatten());
         }
 
-        Ok(ItemEvidenceDetails { edges, transitions })
+        let mut linked_chapters: Vec<LinkedChapterRow> = Vec::new();
+        if item_type == "episode"
+            && has_table(conn, "chapter_episodes")
+            && has_table(conn, "chapters")
+            && let Ok(mut stmt) = conn.prepare(
+                "SELECT c.id, c.level, c.title, c.author_agent, c.start_date, c.end_date
+                 FROM chapter_episodes ce
+                 JOIN chapters c ON c.id = ce.chapter_id
+                 WHERE ce.episode_id = ?1 AND c.archived = 0
+                 ORDER BY c.end_date DESC, c.created_at DESC, c.id ASC",
+            )
+            && let Ok(rows) = stmt.query_map(params![item_id], |r| {
+                Ok(LinkedChapterRow {
+                    id: r.get(0)?,
+                    level: r.get(1)?,
+                    title: r.get(2)?,
+                    author_agent: r.get(3)?,
+                    start_date: r.get(4)?,
+                    end_date: r.get(5)?,
+                })
+            })
+        {
+            linked_chapters.extend(rows.flatten());
+        }
+
+        let mut source_episodes: Vec<ChapterSourceEpisodeRow> = Vec::new();
+        if item_type == "chapter"
+            && has_table(conn, "chapter_episodes")
+            && has_table(conn, "episodes")
+        {
+            let vis_col = if has_column(conn, "episodes", "visibility") {
+                "COALESCE(e.visibility, 'group')"
+            } else {
+                "'group'"
+            };
+            let discreet_col = if has_column(conn, "episodes", "discreet") {
+                "COALESCE(e.discreet, 0)"
+            } else {
+                "0"
+            };
+            let sql = format!(
+                "SELECT e.id, e.title, e.author_agent, e.occurred_at, e.local_date, e.category,
+                        {vis_col}, {discreet_col}
+                 FROM chapter_episodes ce
+                 JOIN episodes e ON e.id = ce.episode_id
+                 WHERE ce.chapter_id = ?1 AND e.archived = 0
+                 ORDER BY e.occurred_at ASC, e.id ASC"
+            );
+            if let Ok(mut stmt) = conn.prepare(&sql)
+                && let Ok(rows) = stmt.query_map(params![item_id], |r| {
+                    let vis_raw: Option<String> = r.get(6)?;
+                    let disc_i: i64 = r.get(7)?;
+                    Ok(ChapterSourceEpisodeRow {
+                        id: r.get(0)?,
+                        title: r.get(1)?,
+                        author_agent: r.get(2)?,
+                        occurred_at: r.get(3)?,
+                        local_date: r.get(4)?,
+                        category: r.get(5)?,
+                        visibility: normalize_visibility(vis_raw),
+                        discreet: disc_i != 0,
+                    })
+                })
+            {
+                source_episodes.extend(rows.flatten());
+            }
+        }
+
+        Ok(ItemEvidenceDetails {
+            edges,
+            transitions,
+            linked_chapters,
+            source_episodes,
+        })
     })
 }
 
@@ -3765,8 +3997,27 @@ impl SearchSource {
         ids: &[i64],
         out: &mut Vec<SearchCandidate>,
     ) -> Result<()> {
+        let (vis_expr, discreet_expr) = match self.kind {
+            "episode" => (
+                if has_column(conn, "episodes", "visibility") {
+                    "COALESCE(visibility, 'group')"
+                } else {
+                    "'group'"
+                },
+                if has_column(conn, "episodes", "discreet") {
+                    "COALESCE(discreet, 0)"
+                } else {
+                    "0"
+                },
+            ),
+            "fact" => (
+                "CASE WHEN lower(trim(scope)) NOT IN ('group', 'user', '') THEN 'private' ELSE 'group' END",
+                "0",
+            ),
+            _ => ("'group'", "0"),
+        };
         let sql = format!(
-            "SELECT {}, {}, {}, {}, {}, {}, {}, {}, {} FROM {} WHERE rowid = ?1",
+            "SELECT {}, {}, {}, {}, {}, {}, {}, {}, {}, {vis_expr}, {discreet_expr} FROM {} WHERE rowid = ?1",
             self.id,
             self.title,
             self.body,
@@ -3784,6 +4035,8 @@ impl SearchSource {
                 let title: String = r.get(1)?;
                 let body: String = r.get(2)?;
                 let score = q.score(&title, &body, r.get(8)?) + self.tier_boost;
+                let vis_raw: Option<String> = r.get(9)?;
+                let disc_i: i64 = r.get(10)?;
                 Ok(SearchCandidate {
                     hit: SpotlightHit {
                         kind: self.kind.to_string(),
@@ -3795,6 +4048,8 @@ impl SearchSource {
                         occurred_at: r.get(6)?,
                         meta: r.get(7)?,
                         score,
+                        visibility: normalize_visibility(vis_raw),
+                        discreet: disc_i != 0,
                     },
                     body,
                     extra: r.get(3)?,
@@ -4034,18 +4289,30 @@ fn compute_pending_counts(conn: &Connection) -> (i64, i64) {
 }
 
 fn lookup_node(conn: &Connection, id: &str, hop: u8, has_rigor: bool) -> GraphNode {
-    let ep_sql = if has_rigor {
-        "SELECT title, author_agent, local_date, category, narrative,
-                epistemic_status, investigation_status, evidence_basis,
-                evidence_ref, rival_refutation, reconsider_if
-         FROM episodes WHERE id = ?1"
+    let ep_vis_col = if has_column(conn, "episodes", "visibility") {
+        "COALESCE(visibility, 'group')"
     } else {
-        "SELECT title, author_agent, local_date, category, narrative,
-                NULL, NULL, NULL, NULL, NULL, NULL
-         FROM episodes WHERE id = ?1"
+        "'group'"
     };
-    if let Ok(node) = conn.query_row(ep_sql, params![id], |r| {
+    let ep_discreet_col = if has_column(conn, "episodes", "discreet") {
+        "COALESCE(discreet, 0)"
+    } else {
+        "0"
+    };
+    let ep_rigor_cols = if has_rigor {
+        "epistemic_status, investigation_status, evidence_basis, evidence_ref, rival_refutation, reconsider_if"
+    } else {
+        "NULL, NULL, NULL, NULL, NULL, NULL"
+    };
+    let ep_sql = format!(
+        "SELECT title, author_agent, local_date, category, narrative,
+                {ep_rigor_cols}, {ep_vis_col}, {ep_discreet_col}
+         FROM episodes WHERE id = ?1"
+    );
+    if let Ok(node) = conn.query_row(&ep_sql, params![id], |r| {
         let nar: String = r.get(4)?;
+        let vis_raw: Option<String> = r.get(11)?;
+        let disc_i: i64 = r.get(12)?;
         Ok(GraphNode {
             id: id.to_string(),
             kind: "episode".to_string(),
@@ -4061,6 +4328,8 @@ fn lookup_node(conn: &Connection, id: &str, hop: u8, has_rigor: bool) -> GraphNo
             evidence_ref: r.get(8)?,
             rival_refutation: r.get(9)?,
             reconsider_if: r.get(10)?,
+            visibility: normalize_visibility(vis_raw),
+            discreet: disc_i != 0,
         })
     }) {
         return node;
@@ -4085,6 +4354,8 @@ fn lookup_node(conn: &Connection, id: &str, hop: u8, has_rigor: bool) -> GraphNo
                 evidence_ref: None,
                 rival_refutation: None,
                 reconsider_if: None,
+                visibility: default_visibility_group(),
+                discreet: false,
             })
         },
     ) {
@@ -4105,13 +4376,15 @@ fn lookup_node(conn: &Connection, id: &str, hop: u8, has_rigor: bool) -> GraphNo
         let pred: String = r.get(1)?;
         let obj: String = r.get(2)?;
         let vf: String = r.get(4)?;
+        let scope: String = r.get(5)?;
+        let visibility = visibility_for_scope(&scope);
         Ok(GraphNode {
             id: id.to_string(),
             kind: "fact".to_string(),
             title: format!("{subj}.{pred}"),
             author_agent: r.get(3)?,
             date: vf.chars().take(10).collect(),
-            category: r.get(5)?,
+            category: scope,
             hop,
             snippet: truncate_chars(&obj, 180),
             epistemic_status: r.get(6)?,
@@ -4120,6 +4393,8 @@ fn lookup_node(conn: &Connection, id: &str, hop: u8, has_rigor: bool) -> GraphNo
             evidence_ref: r.get(9)?,
             rival_refutation: r.get(10)?,
             reconsider_if: r.get(11)?,
+            visibility,
+            discreet: false,
         })
     }) {
         return node;
@@ -4139,6 +4414,8 @@ fn lookup_node(conn: &Connection, id: &str, hop: u8, has_rigor: bool) -> GraphNo
         evidence_ref: None,
         rival_refutation: None,
         reconsider_if: None,
+        visibility: default_visibility_group(),
+        discreet: false,
     }
 }
 
@@ -4160,29 +4437,92 @@ fn graph_has_rigor_data(nodes: &[GraphNode], edges: &[CausalEdge]) -> bool {
         || edges.iter().any(|e| is_evidence_rel(&e.rel_type))
 }
 
-fn lookup_item_label(conn: &Connection, id: &str) -> (String, String) {
-    if let Ok(title) = conn.query_row(
-        "SELECT title FROM episodes WHERE id = ?1",
-        params![id],
-        |r| r.get::<_, String>(0),
-    ) {
-        return ("episode".to_string(), title);
+struct PeerMeta {
+    kind: String,
+    title: String,
+    author_agent: Option<String>,
+    occurred_at: Option<String>,
+    visibility: String,
+    discreet: bool,
+}
+
+fn lookup_item_peer_meta(conn: &Connection, id: &str) -> PeerMeta {
+    let ep_vis_col = if has_column(conn, "episodes", "visibility") {
+        "COALESCE(visibility, 'group')"
+    } else {
+        "'group'"
+    };
+    let ep_discreet_col = if has_column(conn, "episodes", "discreet") {
+        "COALESCE(discreet, 0)"
+    } else {
+        "0"
+    };
+    let ep_sql = format!(
+        "SELECT title, author_agent, occurred_at, {ep_vis_col}, {ep_discreet_col}
+         FROM episodes WHERE id = ?1"
+    );
+    if let Ok(meta) = conn.query_row(&ep_sql, params![id], |r| {
+        let vis_raw: Option<String> = r.get(3)?;
+        let disc_i: i64 = r.get(4)?;
+        Ok(PeerMeta {
+            kind: "episode".to_string(),
+            title: r.get(0)?,
+            author_agent: r.get(1)?,
+            occurred_at: r.get(2)?,
+            visibility: normalize_visibility(vis_raw),
+            discreet: disc_i != 0,
+        })
+    }) {
+        return meta;
     }
-    if let Ok(title) = conn.query_row(
-        "SELECT title FROM chapters WHERE id = ?1",
+    if let Ok(meta) = conn.query_row(
+        "SELECT title, author_agent,
+                CASE WHEN trim(ifnull(end_date, '')) != '' THEN end_date ELSE created_at END
+         FROM chapters WHERE id = ?1",
         params![id],
-        |r| r.get::<_, String>(0),
+        |r| {
+            Ok(PeerMeta {
+                kind: "chapter".to_string(),
+                title: r.get(0)?,
+                author_agent: r.get(1)?,
+                occurred_at: r.get(2)?,
+                visibility: default_visibility_group(),
+                discreet: false,
+            })
+        },
     ) {
-        return ("chapter".to_string(), title);
+        return meta;
     }
-    if let Ok((s, p)) = conn.query_row(
-        "SELECT subject, predicate FROM facts WHERE id = ?1",
+    if let Ok(meta) = conn.query_row(
+        "SELECT subject, predicate, author_agent,
+                CASE WHEN trim(ifnull(recorded_at, '')) != '' THEN recorded_at ELSE valid_from END,
+                scope
+         FROM facts WHERE id = ?1",
         params![id],
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        |r| {
+            let s: String = r.get(0)?;
+            let p: String = r.get(1)?;
+            let scope: String = r.get(4)?;
+            Ok(PeerMeta {
+                kind: "fact".to_string(),
+                title: format!("{s}.{p}"),
+                author_agent: r.get(2)?,
+                occurred_at: r.get(3)?,
+                visibility: visibility_for_scope(&scope),
+                discreet: false,
+            })
+        },
     ) {
-        return ("fact".to_string(), format!("{s}.{p}"));
+        return meta;
     }
-    ("ref".to_string(), id.to_string())
+    PeerMeta {
+        kind: "ref".to_string(),
+        title: id.to_string(),
+        author_agent: None,
+        occurred_at: None,
+        visibility: default_visibility_group(),
+        discreet: false,
+    }
 }
 
 fn parse_episode_row(
@@ -4196,6 +4536,8 @@ fn parse_episode_row(
     let projects_json: String = r.get(12)?;
     let pinned_i: i64 = r.get(9)?;
     let link_count = *link_counts.get(&id).unwrap_or(&0);
+    let vis_raw: Option<String> = r.get(19)?;
+    let disc_i: i64 = r.get(20)?;
     Ok(EpisodeRow {
         id,
         occurred_at: r.get(1)?,
@@ -4218,6 +4560,8 @@ fn parse_episode_row(
         evidence_ref: r.get(16)?,
         rival_refutation: r.get(17)?,
         reconsider_if: r.get(18)?,
+        visibility: normalize_visibility(vis_raw),
+        discreet: disc_i != 0,
     })
 }
 

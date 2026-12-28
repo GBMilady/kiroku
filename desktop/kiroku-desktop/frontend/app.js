@@ -3172,7 +3172,7 @@
     if (mode === 'chapters') {
       return `ch:${r.id}:${r.title}:${fnv1a36(r.summary)}:${r.start_date}:${r.end_date}:${r.level}:${pinMark}:${av}:${state.theme}`;
     }
-    return `ep:${r.id}:${r.title}:${r.occurred_at}:${r.category}:${r.significance}:${r.pinned ? 1 : 0}:${r.link_count || 0}:${r.epistemic_status || ''}:${r.investigation_status || ''}:${pinMark}:${av}:${state.theme}`;
+    return `ep:${r.id}:${r.title}:${r.occurred_at}:${r.category}:${r.significance}:${r.pinned ? 1 : 0}:${r.link_count || 0}:${r.visibility || 'group'}:${r.discreet ? 1 : 0}:${r.epistemic_status || ''}:${r.investigation_status || ''}:${pinMark}:${av}:${state.theme}`;
   }
 
   function renderFeed({ animateNew = false, forceRebuild = false, live = false } = {}) {
@@ -3376,6 +3376,39 @@
     );
   }
 
+  function isPrivateItem(item) {
+    if (!item) return false;
+    const vis = String(item.visibility || item.peer_visibility || '').trim().toLowerCase();
+    if (vis === 'private') return true;
+    if (item.scope != null) {
+      const sc = String(item.scope).trim().toLowerCase();
+      if (sc && sc !== 'group' && sc !== 'user') return true;
+    }
+    return false;
+  }
+
+  function isDiscreetItem(item) {
+    return Boolean(item && (item.discreet || item.peer_discreet));
+  }
+
+  // Only private/discreet items carry visibility pills — normal shared group items stay clean.
+  function privacyBadges(item, { compact = false } = {}) {
+    const out = [];
+    if (!item) return out;
+    const clsSuffix = compact ? ' compact' : '';
+    if (isPrivateItem(item)) {
+      const p = el('span', `vis-pill vis-private${clsSuffix}`, 'PRIVATE');
+      p.title = 'Private — visible only to its authoring lineage';
+      out.push(p);
+    }
+    if (isDiscreetItem(item)) {
+      const d = el('span', `vis-pill vis-discreet${clsSuffix}`, 'DISCREET');
+      d.title = 'Discreet — veiled from sibling boot cards';
+      out.push(d);
+    }
+    return out;
+  }
+
   function makeEpisodeRow(ep) {
     const right = [];
     if (ep.link_count > 0) right.push(el('span', 'link-pill', `◈ ${ep.link_count}`));
@@ -3388,6 +3421,7 @@
         stampEl(ep.occurred_at, 'minute', ''),
         el('span', 'ep-cat-tag', ep.category),
         el('span', 'ep-hash', `#${ep.id.slice(-6)}`),
+        ...privacyBadges(ep, { compact: true }),
         ...rigorBadges(ep, { compact: true }),
       ],
       right
@@ -3424,7 +3458,7 @@
     if (item.isChapter) {
       return `ch:${item.id}:${fnv1a36(item.title)}:${fnv1a36(item.summary)}:${item.start_date}:${item.end_date}:${item.level || ''}:${av}:${state.theme}:${readerForceGen}`;
     }
-    return `ep:${item.id}:${fnv1a36(item.title)}:${fnv1a36(item.narrative)}:${item.occurred_at || ''}:${item.category || ''}:${item.significance || ''}:${item.mood || ''}:${(item.tags || []).join(',')}:${(item.projects || []).join(',')}:${(item.people || []).join(',')}:${item.pinned ? 1 : 0}:${item.link_count || 0}:${item.epistemic_status || ''}:${item.investigation_status || ''}:${fnv1a36(item.evidence_ref || '')}:${fnv1a36(item.rival_refutation || '')}:${fnv1a36(item.reconsider_if || '')}:${av}:${state.theme}:${readerForceGen}`;
+    return `ep:${item.id}:${fnv1a36(item.title)}:${fnv1a36(item.narrative)}:${item.occurred_at || ''}:${item.category || ''}:${item.significance || ''}:${item.mood || ''}:${(item.tags || []).join(',')}:${(item.projects || []).join(',')}:${(item.people || []).join(',')}:${item.pinned ? 1 : 0}:${item.link_count || 0}:${item.visibility || 'group'}:${item.discreet ? 1 : 0}:${item.epistemic_status || ''}:${item.investigation_status || ''}:${fnv1a36(item.evidence_ref || '')}:${fnv1a36(item.rival_refutation || '')}:${fnv1a36(item.reconsider_if || '')}:${av}:${state.theme}:${readerForceGen}`;
   }
   function selectRow(item) {
     const mode = state.feedMode;
@@ -3655,6 +3689,7 @@
       makeLineageChip(ep.author_agent, 30),
       el('span', 'mono-bright', ep.category.toUpperCase()), el('span', 'dot-sep', '·'),
       sigEl,
+      ...privacyBadges(ep),
       ...rigorBadges(ep)
     );
     const metaCells = [
@@ -3676,11 +3711,13 @@
 
     const evidenceHost = el('div', 'hidden');
     header.appendChild(evidenceHost);
-    body.append(header, renderSafeMarkdown(ep.narrative));
+    const linksHost = el('div', 'reader-links-footer hidden');
+    body.append(header, renderSafeMarkdown(ep.narrative), linksHost);
 
-    // Hydrate evidence metadata, genealogy edges, and epistemic transitions
+    // Hydrate evidence metadata, genealogy edges, parent chapters, causal links, and epistemic transitions
     invoke('get_item_evidence', { itemType: 'episode', itemId: ep.id }).then((details) => {
       if (evidenceHost.isConnected) renderReaderEvidencePanel(evidenceHost, ep, details);
+      if (linksHost.isConnected) renderReaderLinksFooter(linksHost, 'episode', details);
     }).catch(reportFault('EVIDENCE LOAD FAILED'));
   }
 
@@ -3701,7 +3738,172 @@
       ch.tags.forEach((t) => chips.appendChild(el('span', 'tag-chip', `#${t}`)));
       header.appendChild(chips);
     }
-    body.append(header, renderSafeMarkdown(ch.summary));
+    const linksHost = el('div', 'reader-links-footer hidden');
+    body.append(header, renderSafeMarkdown(ch.summary), linksHost);
+
+    invoke('get_item_evidence', { itemType: 'chapter', itemId: ch.id }).then((details) => {
+      if (linksHost.isConnected) renderReaderLinksFooter(linksHost, 'chapter', details);
+    }).catch(reportFault('CHAPTER LINKS LOAD FAILED'));
+  }
+
+  function formatCausalRel(edge) {
+    const rel = String(edge.rel_type || '').toLowerCase();
+    const inc = edge.direction === 'incoming';
+    if (rel === 'caused_by') {
+      return inc
+        ? { label: 'EFFECT', cls: 'effect', arrow: '←' }
+        : { label: 'CAUSED_BY', cls: 'caused-by', arrow: '→' };
+    }
+    if (rel === 'linked_to') {
+      return inc
+        ? { label: 'LINKED_FROM', cls: 'linked', arrow: '←' }
+        : { label: 'LINKED_TO', cls: 'linked', arrow: '→' };
+    }
+    return {
+      label: rel ? rel.toUpperCase() : 'LINK',
+      cls: '',
+      arrow: inc ? '←' : '→',
+    };
+  }
+
+  function renderReaderLinksFooter(host, itemType, details) {
+    const chapters = itemType === 'episode' && Array.isArray(details && details.linked_chapters)
+      ? details.linked_chapters
+      : [];
+    const sources = itemType === 'chapter' && Array.isArray(details && details.source_episodes)
+      ? details.source_episodes
+      : [];
+    const causalEdges = ((details && details.edges) || []).filter((e) => !EVIDENCE_REL_TYPES.has(e.rel_type));
+
+    clear(host);
+    if (!chapters.length && !sources.length && !causalEdges.length) {
+      host.classList.add('hidden');
+      return;
+    }
+    host.classList.remove('hidden');
+
+    if (chapters.length) {
+      const sec = el('section', 'reader-links-sec');
+      const head = el('div', 'reader-links-head');
+      head.append(el('span', 'pane-title', 'PART OF CHAPTERS'), el('span', 'reader-links-count', String(chapters.length)));
+      sec.appendChild(head);
+      const list = el('div', 'reader-links-list');
+      chapters.forEach((ch) => {
+        const row = el('button', 'reader-chapter-row');
+        row.type = 'button';
+        const levelTxt = String(ch.level || 'daily').toUpperCase();
+        const titleEl = el('span', 'reader-chapter-title', ch.title);
+        const spanEl = el('span', 'reader-chapter-span', chapterSpan(ch));
+        row.append(el('span', 'reader-chapter-lvl', levelTxt), titleEl, spanEl);
+        row.title = `Open chapter: ${ch.title}`;
+        row.addEventListener('click', () => openSpotHit({
+          kind: 'chapter',
+          id: ch.id,
+          title: ch.title,
+          author_agent: ch.author_agent || '',
+          date: ch.end_date || ch.start_date || '',
+          occurred_at: ch.end_date || ch.start_date || '',
+          excerpt: '',
+        }));
+        list.appendChild(row);
+      });
+      sec.appendChild(list);
+      host.appendChild(sec);
+    }
+
+    if (sources.length) {
+      const sec = el('section', 'reader-links-sec');
+      const head = el('div', 'reader-links-head');
+      head.append(el('span', 'pane-title', 'SOURCE EPISODES'), el('span', 'reader-links-count', String(sources.length)));
+      sec.appendChild(head);
+      const list = el('div', 'reader-links-list');
+      sources.forEach((ep) => {
+        const card = el('button', 'reader-link-card');
+        card.type = 'button';
+        const meta = el('div', 'reader-link-meta');
+        if (ep.category) meta.appendChild(el('span', 'reader-link-cat', String(ep.category).toUpperCase()));
+        if (ep.author_agent) {
+          const auth = el('span', 'reader-link-agent');
+          auth.appendChild(makeAgentAvatar(ep.author_agent, { size: 16, cornerBadge: false }));
+          const nm = el('span', '', displayNameFor(ep.author_agent));
+          nm.style.color = colorFor(ep.author_agent);
+          auth.appendChild(nm);
+          meta.appendChild(auth);
+        }
+        if (ep.occurred_at || ep.local_date) {
+          meta.appendChild(stampEl(ep.occurred_at || ep.local_date, 'minute', 'reader-link-ts'));
+        }
+        meta.append(...privacyBadges(ep, { compact: true }));
+        const titleEl = el('div', 'reader-link-title', ep.title || ep.id);
+        card.append(meta, titleEl);
+        card.title = `Open episode: ${ep.title || ep.id}`;
+        card.addEventListener('click', () => openSpotHit({
+          kind: 'episode',
+          id: ep.id,
+          title: ep.title || ep.id,
+          author_agent: ep.author_agent || '',
+          date: ep.local_date || '',
+          occurred_at: ep.occurred_at || ep.local_date || '',
+          excerpt: '',
+        }));
+        list.appendChild(card);
+      });
+      sec.appendChild(list);
+      host.appendChild(sec);
+    }
+
+    if (causalEdges.length) {
+      const sec = el('section', 'reader-links-sec');
+      const head = el('div', 'reader-links-head');
+      head.append(el('span', 'pane-title', 'CAUSAL & RELATED LINKS'), el('span', 'reader-links-count', String(causalEdges.length)));
+      sec.appendChild(head);
+      const list = el('div', 'reader-links-list');
+      causalEdges.forEach((edge) => {
+        const card = el('button', 'reader-link-card');
+        card.type = 'button';
+        const rel = formatCausalRel(edge);
+        const meta = el('div', 'reader-link-meta');
+        meta.appendChild(el('span', `reader-link-rel${rel.cls ? ` ${rel.cls}` : ''}`, `${rel.arrow} ${rel.label}`));
+        if (edge.peer_author_agent) {
+          const auth = el('span', 'reader-link-agent');
+          auth.appendChild(makeAgentAvatar(edge.peer_author_agent, { size: 16, cornerBadge: false }));
+          const nm = el('span', '', displayNameFor(edge.peer_author_agent));
+          nm.style.color = colorFor(edge.peer_author_agent);
+          auth.appendChild(nm);
+          meta.appendChild(auth);
+        }
+        if (edge.peer_occurred_at) {
+          meta.appendChild(stampEl(edge.peer_occurred_at, 'minute', 'reader-link-ts'));
+        }
+        meta.append(...privacyBadges(edge, { compact: true }));
+        if (edge.peer_kind && edge.peer_kind !== 'episode') {
+          meta.appendChild(el('span', 'reader-link-kind', String(edge.peer_kind).toUpperCase()));
+        }
+        const titleEl = el('div', 'reader-link-title', edge.peer_title || edge.peer_id);
+        card.append(meta, titleEl);
+        card.title = `${rel.label}: ${edge.peer_title || edge.peer_id}`;
+        card.addEventListener('click', () => {
+          const k = edge.peer_kind;
+          if (k === 'episode' || k === 'chapter' || k === 'fact') {
+            openSpotHit({
+              kind: k,
+              id: edge.peer_id,
+              title: edge.peer_title || edge.peer_id,
+              author_agent: edge.peer_author_agent || '',
+              date: (edge.peer_occurred_at || '').slice(0, 10),
+              occurred_at: edge.peer_occurred_at || '',
+              excerpt: '',
+            });
+          } else {
+            switchView('graph', { load: false });
+            loadGraph(edge.peer_id, true);
+          }
+        });
+        list.appendChild(card);
+      });
+      sec.appendChild(list);
+      host.appendChild(sec);
+    }
   }
 
   function renderReaderEvidencePanel(host, ep, details) {
@@ -3752,7 +3954,7 @@
         const col = evidenceEdgeColor(edge.rel_type);
         relChip.style.borderColor = col;
         relChip.style.color = col;
-        er.append(dirTag, relChip, el('span', 'rigor-edge-title', edge.peer_title), el('span', 'mono-dim', edge.peer_kind));
+        er.append(dirTag, relChip, ...privacyBadges(edge, { compact: true }), el('span', 'rigor-edge-title', edge.peer_title), el('span', 'mono-dim', edge.peer_kind));
         actionable(er, () => {
           switchView('graph', { load: false });
           loadGraph(edge.peer_id, true);
@@ -3982,13 +4184,15 @@
           date: hit.date || (hit.occurred_at || '').slice(0, 10),
           degree: existingHub ? existingHub.degree : 0,
           kind: hit.kind,
+          visibility: hit.visibility || (existingHub && existingHub.visibility) || 'group',
+          discreet: Boolean(hit.discreet || (existingHub && existingHub.discreet)),
         });
       });
     } else {
       rows = state.hubs;
     }
 
-    const sig = `${q}|${state.graphSearchLoading ? 1 : 0}|${centerId}|${state.hubsHasMore ? 1 : 0}|${hubsLoadingMore ? 1 : 0}|${state.theme}|${rows.map((h) => `${h.id}:${h.degree}:${h.date}:${avatarSigFor(h.author_agent)}:${fnv1a36(h.title)}`).join('|')}`;
+    const sig = `${q}|${state.graphSearchLoading ? 1 : 0}|${centerId}|${state.hubsHasMore ? 1 : 0}|${hubsLoadingMore ? 1 : 0}|${state.theme}|${rows.map((h) => `${h.id}:${h.degree}:${h.date}:${h.visibility || 'group'}:${h.discreet ? 1 : 0}:${avatarSigFor(h.author_agent)}:${fnv1a36(h.title)}`).join('|')}`;
     if (!force && sig === lastHubsSig && host.childElementCount > 0) return;
     lastHubsSig = sig;
     const keepScroll = host.scrollTop;
@@ -4008,7 +4212,7 @@
       authWrap.appendChild(makeAgentAvatar(h.author_agent, { size: 19 }));
       const auth = el('span', 'lbar-name', displayNameFor(h.author_agent));
       auth.style.color = colorFor(h.author_agent);
-      authWrap.appendChild(auth);
+      authWrap.append(auth, ...privacyBadges(h, { compact: true }));
       const rightMeta = el('span', 'hub-meta-r');
       const degEl = el('span', 'hub-deg' + (h.degree > 0 ? '' : ' isolated'),
         h.degree > 0 ? `${h.degree} ${h.degree === 1 ? 'LINK' : 'LINKS'}` : '0 LINKS');
@@ -4051,7 +4255,7 @@
     const headRow = el('div', 'node-detail-head');
     const ident = el('div', 'node-detail-ident');
     ident.appendChild(makeAgentAvatar(author, { size: 26, cornerBadge: false }));
-    ident.append(makeLineageChip(author, 24), ...rigorBadges(rigorSrc));
+    ident.append(makeLineageChip(author, 24), ...privacyBadges(rigorSrc), ...rigorBadges(rigorSrc));
     if (category) ident.appendChild(el('span', 'tag-chip', category.toUpperCase()));
     if (significance && significance !== 'medium') ident.appendChild(el('span', 'tag-chip', significance.toUpperCase()));
     if (mood) ident.appendChild(el('span', 'tag-chip', mood));
@@ -4130,6 +4334,8 @@
               peer_title: (peer && peer.title) || peerId,
               peer_kind: (peer && peer.kind) || 'episode',
               direction: e.src_id === n.id ? 'outgoing' : 'incoming',
+              peer_visibility: (peer && peer.visibility) || 'group',
+              peer_discreet: Boolean(peer && peer.discreet),
             };
           });
     if (edges.length) {
@@ -4144,6 +4350,7 @@
         const relCls = ed.rel_type === 'linked_to' ? ' linked' : '';
         row.append(
           el('span', `node-link-rel${relCls}`, `${arrow} ${ed.rel_type}`),
+          ...privacyBadges(ed, { compact: true }),
           el('span', 'node-link-peer', ed.peer_title || ed.peer_id),
         );
         row.title = `${ed.rel_type}: ${ed.peer_title || ed.peer_id}`;
@@ -5334,7 +5541,7 @@
     spo.appendChild(el('span', 'fact-subj', hit.title));
     const meta = el('div', 'fact-meta-row');
     const ml = el('div', 'fact-meta-l');
-    ml.append(el('span', 'link-pill', 'SEARCH'), makeFactAuthorPill(hit.author_agent));
+    ml.append(el('span', 'link-pill', 'SEARCH'), ...privacyBadges(hit, { compact: true }), makeFactAuthorPill(hit.author_agent));
     const mr = el('div', 'fact-meta-r');
     mr.appendChild(stampEl(hit.occurred_at || hit.date, 'date', ''));
     meta.append(ml, mr);
@@ -5499,7 +5706,7 @@
 
       clear(bar);
       const meta = el('div', 'fact-drawer-meta');
-      meta.append(makeFactScopePill(shown.scope), makeFactAuthorPill(shown.author_agent));
+      meta.append(...privacyBadges(shown), makeFactScopePill(shown.scope), makeFactAuthorPill(shown.author_agent));
       if (shown.confidence < 1) meta.appendChild(el('span', 'fact-conf-pill', `${Math.round(shown.confidence * 100)}%`));
       const dateSpan = el('span', '');
       dateSpan.append(document.createTextNode('valid '), stampEl(shown.valid_from, 'date', ''));
@@ -5708,14 +5915,11 @@
         const sc = String(f.scope || 'group').toLowerCase();
         if (!f.is_active) {
           right.appendChild(el('span', 'fact-scope-mini ret', 'RETIRED'));
-        } else if (sc === 'user') {
+        }
+        if (sc !== 'group' && sc !== 'user') {
+          right.append(...privacyBadges(f, { compact: true }));
+        } else if (sc === 'user' && f.is_active) {
           right.appendChild(el('span', 'fact-scope-mini user', 'USER'));
-        } else if (sc !== 'group') {
-          const st = el('span', 'fact-scope-mini', 'PRIV');
-          st.style.borderColor = colorFor(sc);
-          st.style.color = colorFor(sc);
-          st.title = `Private · ${sc}`;
-          right.appendChild(st);
         }
         right.appendChild(makeAgentAvatar(f.author_agent, { size: 16, cornerBadge: false }));
         const dt = el('span', 'fact-row-date', fmtFactShortDate(f.valid_from));
@@ -15446,7 +15650,7 @@
       const foot = el('div', 'ep-meta');
       const who = el('span', 'spot-agent', displayNameFor(hit.author_agent));
       who.style.color = colorFor(hit.author_agent);
-      foot.appendChild(who);
+      foot.append(who, ...privacyBadges(hit, { compact: true }));
       if (hit.occurred_at || hit.date) foot.appendChild(stampEl(hit.occurred_at || hit.date, 'full', ''));
       const extra = hit.kind === 'raw' ? cleanWorkspace(hit.meta) : hit.meta;
       if (extra && extra !== hit.author_agent) foot.appendChild(el('span', 'spot-extra', extra));
@@ -15509,8 +15713,14 @@
   async function findEpisode(hit) {
     const known = state.episodes.find((e) => e.id === hit.id);
     if (known) return known;
-    for (const query of [hit.id, hit.title]) {
-      const rows = await invoke('list_episodes', { query, author: hit.author_agent, category: null, epistemicStatus: null, limit: 250 });
+    const authorHint = hit.author_agent || null;
+    for (const query of [hit.id, hit.title].filter((s) => Boolean(s && String(s).trim()))) {
+      const rows = await invoke('list_episodes', { query, author: authorHint, category: null, epistemicStatus: null, limit: 250 });
+      const found = rows.find((e) => e.id === hit.id);
+      if (found) return found;
+    }
+    if (authorHint && hit.id) {
+      const rows = await invoke('list_episodes', { query: hit.id, author: null, category: null, epistemicStatus: null, limit: 250 });
       const found = rows.find((e) => e.id === hit.id);
       if (found) return found;
     }

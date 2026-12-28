@@ -1712,3 +1712,294 @@ fn test_search_raw_index_zstd_fts_prefilter_and_bounded_cap() {
     assert_eq!(res_punct["counts"]["raw"], 190);
     assert_eq!(res_punct["hits"].as_array().unwrap().len(), 150);
 }
+
+#[test]
+fn test_issue_50_and_51_reader_links_and_visibility_propagation() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_cfg(&tmp);
+    let store = ChronicleStore::open(cfg).unwrap();
+
+    // 1. Seed a shared episode, a private episode, a discreet group episode, a private fact, and a chapter.
+    let shared_ep = store
+        .record_episode(
+            "Shared Anchor Signal",
+            "Public group episode for issue5051 linkage test.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                visibility: "group",
+                category: "engineering",
+                significance: "high",
+                embed: false,
+                ..RecordEpisodeOpts::default()
+            },
+        )
+        .unwrap();
+
+    let private_ep = store
+        .record_episode(
+            "Private Diary Note",
+            "Strictly private issue5051 episode linked to shared anchor.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                visibility: "private",
+                category: "self_model",
+                significance: "medium",
+                caused_by: vec![shared_ep.id.clone()],
+                embed: false,
+                ..RecordEpisodeOpts::default()
+            },
+        )
+        .unwrap();
+
+    let discreet_ep = store
+        .record_episode(
+            "Discreet Followup",
+            "Group issue5051 episode later marked discreet.",
+            RecordEpisodeOpts {
+                author_agent: Some("opus"),
+                visibility: "group",
+                category: "research",
+                significance: "medium",
+                linked_to: vec![shared_ep.id.clone(), private_ep.id.clone()],
+                embed: false,
+                ..RecordEpisodeOpts::default()
+            },
+        )
+        .unwrap();
+
+    store
+        .amend_item_with_privacy(
+            "episode",
+            &discreet_ep.id,
+            AmendOpts {
+                reason: "keep out of sibling boot cards",
+                caller_agent: Some("opus"),
+                ..AmendOpts::default()
+            },
+            None,
+            Some(true),
+        )
+        .unwrap();
+
+    let priv_fact = store
+        .fact_set_with_rigor(
+            "issue5051",
+            "private_pref",
+            "neon-only issue5051 calibration note",
+            "neon",
+            Some("neon"),
+            None,
+            None,
+            Some(&private_ep.id),
+            Some(1.0),
+            "private fact",
+            true,
+            false,
+            FactRigorOpts::default(),
+        )
+        .unwrap();
+    let priv_fact_id = priv_fact["fact"]["id"].as_str().unwrap().to_string();
+
+    let ch = store
+        .consolidate_chapter(
+            "day",
+            "2026-12-26",
+            "2026-12-27",
+            "Issue 50/51 Consolidation Chapter",
+            "Consolidates shared and discreet episodes for issue5051.",
+            &[shared_ep.id.clone(), discreet_ep.id.clone()],
+            Some("neon"),
+            Some("neon"),
+            &["issue5051".to_string()],
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+
+    // 2. chronicle/list_episodes carries visibility + discreet cleanly
+    let eps = dispatch(
+        &store,
+        "chronicle/list_episodes",
+        &json!({ "query": "issue5051", "limit": 20 }),
+    )
+    .unwrap();
+    let eps_arr = eps.as_array().unwrap();
+    let by_id = |id: &str| {
+        eps_arr
+            .iter()
+            .find(|r| r["id"] == id)
+            .cloned()
+            .expect("episode missing")
+    };
+    assert_eq!(by_id(&shared_ep.id)["visibility"], "group");
+    assert_eq!(by_id(&shared_ep.id)["discreet"], false);
+    assert_eq!(by_id(&private_ep.id)["visibility"], "private");
+    assert_eq!(by_id(&private_ep.id)["discreet"], false);
+    assert_eq!(by_id(&discreet_ep.id)["visibility"], "group");
+    assert_eq!(by_id(&discreet_ep.id)["discreet"], true);
+
+    // 3. chronicle/search propagates visibility + discreet on episodes and private facts
+    let sr = dispatch(
+        &store,
+        "chronicle/search",
+        &json!({ "query": "issue5051", "limit": 50 }),
+    )
+    .unwrap();
+    let hits = sr["hits"].as_array().unwrap();
+    let hit_by_id = |id: &str| {
+        hits.iter()
+            .find(|h| h["id"] == id)
+            .cloned()
+            .expect("spotlight hit missing")
+    };
+    assert_eq!(hit_by_id(&shared_ep.id)["visibility"], "group");
+    assert_eq!(hit_by_id(&private_ep.id)["visibility"], "private");
+    assert_eq!(hit_by_id(&discreet_ep.id)["discreet"], true);
+    assert_eq!(hit_by_id(&priv_fact_id)["visibility"], "private");
+    assert_eq!(hit_by_id(&ch.id)["visibility"], "group");
+
+    // 4. chronicle/top_hubs, causal_graph, full_constellation, get_node carry visibility + discreet
+    let hubs = dispatch(&store, "chronicle/top_hubs", &json!({ "limit": 10 })).unwrap();
+    let hubs_arr = hubs.as_array().unwrap();
+    let priv_hub = hubs_arr
+        .iter()
+        .find(|h| h["id"] == private_ep.id)
+        .expect("private episode should appear in hubs");
+    assert_eq!(priv_hub["visibility"], "private");
+    let disc_hub = hubs_arr
+        .iter()
+        .find(|h| h["id"] == discreet_ep.id)
+        .expect("discreet episode should appear in hubs");
+    assert_eq!(disc_hub["discreet"], true);
+
+    let cg = dispatch(
+        &store,
+        "chronicle/causal_graph",
+        &json!({ "center_id": shared_ep.id, "max_hops": 2 }),
+    )
+    .unwrap();
+    let cg_nodes = cg["nodes"].as_array().unwrap();
+    assert_eq!(
+        cg_nodes.iter().find(|n| n["id"] == private_ep.id).unwrap()["visibility"],
+        "private"
+    );
+    assert_eq!(
+        cg_nodes.iter().find(|n| n["id"] == discreet_ep.id).unwrap()["discreet"],
+        true
+    );
+
+    let fc = dispatch(&store, "chronicle/full_constellation", &json!({})).unwrap();
+    let fc_nodes = fc["nodes"].as_array().unwrap();
+    assert_eq!(
+        fc_nodes.iter().find(|n| n["id"] == private_ep.id).unwrap()["visibility"],
+        "private"
+    );
+
+    let node_priv = dispatch(
+        &store,
+        "chronicle/get_node",
+        &json!({ "kind": "episode", "id": private_ep.id }),
+    )
+    .unwrap();
+    assert_eq!(node_priv["visibility"], "private");
+    assert_eq!(node_priv["discreet"], false);
+    let node_fact = dispatch(
+        &store,
+        "chronicle/get_node",
+        &json!({ "kind": "fact", "id": priv_fact_id }),
+    )
+    .unwrap();
+    assert_eq!(node_fact["visibility"], "private");
+
+    // 5. Issue #50: chronicle/item_evidence returns linked_chapters for episodes,
+    //    source_episodes for chapters, and enriched peer metadata on edges!
+    let ep_ev = dispatch(
+        &store,
+        "chronicle/item_evidence",
+        &json!({ "item_type": "episode", "item_id": shared_ep.id }),
+    )
+    .unwrap();
+    let linked_ch = ep_ev["linked_chapters"].as_array().unwrap();
+    assert_eq!(linked_ch.len(), 1);
+    assert_eq!(linked_ch[0]["id"], ch.id);
+    assert_eq!(linked_ch[0]["level"], "day");
+    assert_eq!(linked_ch[0]["title"], "Issue 50/51 Consolidation Chapter");
+    assert_eq!(linked_ch[0]["start_date"], "2026-12-26");
+    assert_eq!(linked_ch[0]["end_date"], "2026-12-27");
+    assert!(ep_ev["source_episodes"].as_array().unwrap().is_empty());
+
+    let edges = ep_ev["edges"].as_array().unwrap();
+    let priv_edge = edges
+        .iter()
+        .find(|e| e["peer_id"] == private_ep.id)
+        .expect("expected incoming caused_by edge from private_ep");
+    assert_eq!(priv_edge["rel_type"], "caused_by");
+    assert_eq!(priv_edge["direction"], "incoming");
+    assert_eq!(priv_edge["peer_author_agent"], "neon");
+    assert!(!priv_edge["peer_occurred_at"].as_str().unwrap().is_empty());
+    assert_eq!(priv_edge["peer_visibility"], "private");
+    assert_eq!(priv_edge["peer_discreet"], false);
+
+    let disc_edge = edges
+        .iter()
+        .find(|e| e["peer_id"] == discreet_ep.id)
+        .expect("expected incoming linked_to edge from discreet_ep");
+    assert_eq!(disc_edge["rel_type"], "linked_to");
+    assert_eq!(disc_edge["direction"], "incoming");
+    assert_eq!(disc_edge["peer_author_agent"], "opus");
+    assert_eq!(disc_edge["peer_visibility"], "group");
+    assert_eq!(disc_edge["peer_discreet"], true);
+
+    let ch_ev = dispatch(
+        &store,
+        "chronicle/item_evidence",
+        &json!({ "item_type": "chapter", "item_id": ch.id }),
+    )
+    .unwrap();
+    assert!(ch_ev["linked_chapters"].as_array().unwrap().is_empty());
+    let src_eps = ch_ev["source_episodes"].as_array().unwrap();
+    assert_eq!(src_eps.len(), 2);
+    let src_disc = src_eps
+        .iter()
+        .find(|e| e["id"] == discreet_ep.id)
+        .expect("expected discreet_ep in chapter source_episodes");
+    assert_eq!(src_disc["author_agent"], "opus");
+    assert_eq!(src_disc["category"], "research");
+    assert_eq!(src_disc["discreet"], true);
+
+    // 6. Promoting private_ep -> group updates visibility immediately across list_episodes & item_evidence
+    store
+        .amend_item_with_privacy(
+            "episode",
+            &private_ep.id,
+            AmendOpts {
+                reason: "promote private episode to group",
+                caller_agent: Some("neon"),
+                ..AmendOpts::default()
+            },
+            Some("group"),
+            None,
+        )
+        .unwrap();
+    let eps_after = dispatch(
+        &store,
+        "chronicle/list_episodes",
+        &json!({ "query": private_ep.id, "limit": 10 }),
+    )
+    .unwrap();
+    assert_eq!(eps_after[0]["visibility"], "group");
+    let ev_after = dispatch(
+        &store,
+        "chronicle/item_evidence",
+        &json!({ "item_type": "episode", "item_id": shared_ep.id }),
+    )
+    .unwrap();
+    let promoted_edge = ev_after["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["peer_id"] == private_ep.id)
+        .unwrap();
+    assert_eq!(promoted_edge["peer_visibility"], "group");
+}
