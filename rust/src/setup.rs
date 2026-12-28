@@ -3207,6 +3207,7 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
     }
 
     let removable_volumes = collect_configured_removable_volume_roots(config);
+    let tcc_protected_roots = collect_configured_macos_tcc_roots(config);
     #[cfg(target_os = "macos")]
     let macos_tcc_diag = {
         let exe_path = std::env::current_exe().ok();
@@ -3214,9 +3215,10 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
             .as_deref()
             .map(inspect_macos_codesign)
             .unwrap_or_else(|| ("unknown".to_string(), None));
-        if !removable_volumes.is_empty() && matches!(codesign_status.as_str(), "adhoc" | "unsigned")
+        if !tcc_protected_roots.is_empty()
+            && matches!(codesign_status.as_str(), "adhoc" | "unsigned")
         {
-            let vols_display = removable_volumes
+            let roots_display = tcc_protected_roots
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect::<Vec<_>>()
@@ -3226,11 +3228,12 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "kiroku".to_string());
             warnings.push(format!(
-                "macOS binary ({exe_display}) is {codesign_status}-signed while configured paths reference removable volume(s) ({vols_display}). Rebuilding or upgrading changes the Mach-O CDHash and invalidates macOS Removable Volumes (TCC) permission, which can stall unattended backups and sleep cycles. Create a local \"Kiroku Local Dev\" code-signing certificate in Keychain (or set KIROKU_CODESIGN_IDENTITY) and sign with `codesign --force --sign \"Kiroku Local Dev\" --identifier com.kiroku.cli {exe_display}`."
+                "macOS binary ({exe_display}) is {codesign_status}-signed while configured paths reference TCC-protected location(s) ({roots_display}). Rebuilding or upgrading changes the Mach-O CDHash and invalidates macOS Files & Folders / Removable Volumes (TCC) permissions, which can stall unattended backups and sleep cycles. Create a local \"Kiroku Local Dev\" code-signing certificate in Keychain (or set KIROKU_CODESIGN_IDENTITY) and sign with `codesign --force --sign \"Kiroku Local Dev\" --identifier com.kiroku.cli {exe_display}`."
             ));
         }
         json!({
             "removable_volumes": removable_volumes.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+            "tcc_protected_roots": tcc_protected_roots.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>(),
             "codesign_status": codesign_status,
             "codesign_authority": codesign_authority,
         })
@@ -3238,6 +3241,7 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
     #[cfg(not(target_os = "macos"))]
     let macos_tcc_diag = json!({
         "removable_volumes": removable_volumes.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+        "tcc_protected_roots": tcc_protected_roots.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>(),
     });
 
     Ok(json!({
@@ -9747,10 +9751,23 @@ pub fn extract_macos_volume_root(path: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(format!("/Volumes/{vol}")))
 }
 
-/// Enumerate deduplicated, sorted `/Volumes/<vol>` roots referenced by configured backup
-/// destinations, transcript mirrors, Git vault, sleep sandbox, sleep workdirs, or `data_dir`
-/// (Issue #53).
-pub fn collect_configured_removable_volume_roots(config: &ChronicleConfig) -> Vec<PathBuf> {
+/// Extract a macOS TCC-protected root when `path` resides under `/Volumes/<vol>` (Removable or
+/// Network Volumes) or under `~/Desktop`, `~/Documents`, or `~/Downloads` (Files & Folders TCC
+/// buckets). Pure cross-platform helper using component-aware `Path::starts_with`.
+pub fn extract_macos_tcc_protected_root(path: &Path, home: &Path) -> Option<PathBuf> {
+    if let Some(vol) = extract_macos_volume_root(path) {
+        return Some(vol);
+    }
+    for folder in ["Desktop", "Documents", "Downloads"] {
+        let root = home.join(folder);
+        if path.starts_with(&root) {
+            return Some(root);
+        }
+    }
+    None
+}
+
+fn collect_configured_tcc_candidate_paths(config: &ChronicleConfig) -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     candidates.push(config.data_dir.clone());
     for d in &config.backup.dest {
@@ -9776,14 +9793,39 @@ pub fn collect_configured_removable_volume_roots(config: &ChronicleConfig) -> Ve
             candidates.push(expand_tilde(wd.trim()));
         }
     }
+    candidates
+}
 
-    let mut roots: Vec<PathBuf> = candidates
+/// Enumerate deduplicated, sorted `/Volumes/<vol>` roots referenced by configured backup
+/// destinations, transcript mirrors, Git vault, sleep sandbox, sleep workdirs, or `data_dir`
+/// (Issue #53).
+pub fn collect_configured_removable_volume_roots(config: &ChronicleConfig) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = collect_configured_tcc_candidate_paths(config)
         .iter()
         .filter_map(|p| extract_macos_volume_root(p))
         .collect();
     roots.sort();
     roots.dedup();
     roots
+}
+
+fn collect_configured_macos_tcc_roots_with_home(
+    config: &ChronicleConfig,
+    home: &Path,
+) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = collect_configured_tcc_candidate_paths(config)
+        .iter()
+        .filter_map(|p| extract_macos_tcc_protected_root(p, home))
+        .collect();
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
+/// Enumerate deduplicated, sorted macOS TCC-protected roots (`/Volumes/<vol>`, `~/Desktop`,
+/// `~/Documents`, `~/Downloads`) explicitly referenced by configured Kiroku paths.
+pub fn collect_configured_macos_tcc_roots(config: &ChronicleConfig) -> Vec<PathBuf> {
+    collect_configured_macos_tcc_roots_with_home(config, &home_dir())
 }
 
 /// Parse `codesign -dvv` diagnostic output into `(status, authority)`:
@@ -9923,36 +9965,37 @@ pub fn auto_sign_macos_binary_if_available(bin_path: &Path) -> Option<String> {
 }
 
 /// Non-blocking macOS daemon startup TCC warm-up (Issue #53):
-/// Probes mounted configured `/Volumes/<vol>` roots via read-only `fs::read_dir` on a detached
-/// background thread AFTER daemon IPC/HTTP bind so macOS pops any required Removable Volumes
-/// permission modal immediately while the user is awake instead of silently stalling an
-/// unattended 2 AM backup or 5 AM sleep cycle.
+/// Probes mounted configured `/Volumes/<vol>` roots AND configured `~/Desktop`, `~/Documents`,
+/// and `~/Downloads` folders via read-only `fs::read_dir` on a detached background thread AFTER
+/// daemon IPC/HTTP bind so macOS pops any required Files & Folders / Removable Volumes dialog
+/// immediately while the user is awake instead of silently stalling an unattended 2 AM backup
+/// or 5 AM sleep cycle.
 #[cfg(target_os = "macos")]
 pub fn spawn_macos_tcc_volume_warmup(config: ChronicleConfig) {
-    let roots = collect_configured_removable_volume_roots(&config);
+    let roots = collect_configured_macos_tcc_roots(&config);
     if roots.is_empty() {
         return;
     }
     let _ = std::thread::Builder::new()
         .name("kiroku-tcc-warmup".to_string())
         .spawn(move || {
-            for vol_root in roots {
-                // Skip unmounted volumes and root-volume symlinks (e.g. `/Volumes/Macintosh HD` -> `/`)
-                let Ok(meta) = fs::symlink_metadata(&vol_root) else {
+            for tcc_root in roots {
+                // Skip unmounted volumes / absent folders and root-volume symlinks (`/Volumes/Macintosh HD` -> `/`)
+                let Ok(meta) = fs::symlink_metadata(&tcc_root) else {
                     continue;
                 };
                 if meta.file_type().is_symlink()
-                    && fs::canonicalize(&vol_root).ok().as_deref() == Some(Path::new("/"))
+                    && fs::canonicalize(&tcc_root).ok().as_deref() == Some(Path::new("/"))
                 {
                     continue;
                 }
                 let (tx, rx) = std::sync::mpsc::channel::<std::io::Result<()>>();
-                let probe_path = vol_root.clone();
+                let probe_path = tcc_root.clone();
                 let _ = std::thread::Builder::new()
                     .name("kiroku-tcc-probe".to_string())
                     .spawn(move || {
-                        // Opening the directory FD triggers macOS TCC Removable Volumes check
-                        // cleanly without writing or scanning subdirectories.
+                        // Opening the directory FD triggers macOS TCC check cleanly without
+                        // writing or scanning subdirectories.
                         let res = fs::read_dir(&probe_path).map(|_| ());
                         let _ = tx.send(res);
                     });
@@ -9961,27 +10004,27 @@ pub fn spawn_macos_tcc_volume_warmup(config: ChronicleConfig) {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
                         eprintln!(
-                            "[kiroku] macOS TCC warm-up probe for {} failed: {e} — check System Settings → Privacy & Security → Files & Folders → Removable Volumes for kiroku.",
-                            vol_root.display()
+                            "[kiroku] macOS TCC warm-up probe for {} failed: {e} — check System Settings → Privacy & Security → Files & Folders for kiroku.",
+                            tcc_root.display()
                         );
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                         eprintln!(
-                            "[kiroku] macOS TCC warm-up for {} is still pending after 10s — check for a macOS \"kiroku would like to access files on a removable volume\" dialog (or System Settings → Privacy & Security → Files & Folders → Removable Volumes).",
-                            vol_root.display()
+                            "[kiroku] macOS TCC warm-up for {} is still pending after 10s — check for a macOS permission dialog for kiroku (or System Settings → Privacy & Security → Files & Folders).",
+                            tcc_root.display()
                         );
                         if let Ok(res) = rx.recv() {
                             match res {
                                 Ok(()) => {
                                     eprintln!(
                                         "[kiroku] macOS TCC warm-up approved for {}.",
-                                        vol_root.display()
+                                        tcc_root.display()
                                     );
                                 }
                                 Err(e) => {
                                     eprintln!(
                                         "[kiroku] macOS TCC warm-up denied/failed for {}: {e}",
-                                        vol_root.display()
+                                        tcc_root.display()
                                     );
                                 }
                             }
@@ -13656,6 +13699,41 @@ mod release_hygiene_and_upgrade_tests {
         assert_eq!(extract_macos_volume_root(Path::new("/Volumes/..")), None);
         assert_eq!(
             extract_macos_volume_root(Path::new("/Users/kirtaner/Kiroku")),
+            None
+        );
+
+        // Protected home folders (Desktop / Documents / Downloads) included only when configured,
+        // and component-aware (~/DocumentsBackup must NOT match ~/Documents).
+        let fake_home = Path::new("/Users/alice");
+        cfg.backup
+            .dest
+            .push("/Users/alice/Documents/Kiroku-Backups".to_string());
+        cfg.backup
+            .dest
+            .push("/Users/alice/DocumentsBackup/NotProtected".to_string());
+        cfg.backup
+            .transcript_dest
+            .push("/Users/alice/Downloads/kiroku-replays".to_string());
+        cfg.sleep.agents.push(crate::config::SleepAgentConfig {
+            agent_id: "opus".into(),
+            harness: "claude".into(),
+            workdir: Some("/Users/alice/Desktop/DreamNotes".into()),
+            ..Default::default()
+        });
+        let all_tcc = collect_configured_macos_tcc_roots_with_home(&cfg, fake_home);
+        assert_eq!(
+            all_tcc,
+            vec![
+                PathBuf::from("/Users/alice/Desktop"),
+                PathBuf::from("/Users/alice/Documents"),
+                PathBuf::from("/Users/alice/Downloads"),
+                PathBuf::from("/Volumes/External NVMe"),
+                PathBuf::from("/Volumes/LaCie"),
+                PathBuf::from("/Volumes/WorkDrive"),
+            ]
+        );
+        assert_eq!(
+            extract_macos_tcc_protected_root(Path::new("/Users/alice/DocumentsBackup"), fake_home),
             None
         );
 
