@@ -102,6 +102,20 @@ pub struct AgentProfile {
     pub updated_at: String,
 }
 
+/// Canonical validator/normalizer for episode `dream_kind` structural provenance.
+/// Accepts ONLY exact `"dream"` (Pass 1 sleep consolidation) or `"dream_lab"` (Pass 2 dream-time /
+/// dream lab), trimmed ASCII case-insensitively; everything else resolves to `None`.
+pub fn normalize_dream_kind(raw: Option<&str>) -> Option<&'static str> {
+    let trimmed = raw?.trim();
+    if trimmed.eq_ignore_ascii_case("dream") {
+        Some("dream")
+    } else if trimmed.eq_ignore_ascii_case("dream_lab") {
+        Some("dream_lab")
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoreSection {
     pub scope: String,
@@ -134,6 +148,8 @@ pub struct Episode {
     pub discreet_challenge_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub promoted_from_private_amend_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dream_kind: Option<String>,
     pub thread_id: Option<String>,
     pub tags: Vec<String>,
     pub people: Vec<String>,

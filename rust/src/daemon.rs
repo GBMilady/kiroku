@@ -158,6 +158,18 @@ pub(crate) fn configure_spawned_daemon_embedder_env(
     cmd: &mut std::process::Command,
     config: &ChronicleConfig,
 ) {
+    // Always scrub sleep-runner env vars from any auto-spawned shared daemon so a daemon
+    // launched by a sleep shim never inherits `KIROKU_SLEEP_ORIGIN` or soft-clock deadlines
+    // into subsequent waking sessions (Issue #55).
+    for sleep_var in [
+        "KIROKU_SLEEP_ORIGIN",
+        "KIROKU_SLEEP_PHASE",
+        "KIROKU_SLEEP_SOFT_DEADLINE_EPOCH",
+        "KIROKU_SLEEP_SOFT_BUDGET_SECS",
+        "KIROKU_SLEEP_ACTIVITY_FILE",
+    ] {
+        cmd.env_remove(sleep_var);
+    }
     if config.data_dir.join("config.toml").is_file() {
         for suffix in [
             "EMBEDDER",
@@ -444,7 +456,7 @@ mod platform {
 
     use super::{bump_chronicle_rev, effective_chronicle_rev};
     use crate::config::ChronicleConfig;
-    use crate::mcp::{CallContext, handle_jsonrpc_message};
+    use crate::mcp::CallContext;
     use crate::storage::ChronicleStore;
 
     const MAX_UNIX_CLIENTS: usize = 64;
@@ -612,6 +624,8 @@ mod platform {
         client_sig: Option<String>,
         #[serde(default)]
         brief_budget: Option<usize>,
+        #[serde(default)]
+        sleep_origin: Option<String>,
     }
 
     #[derive(Debug, Serialize, Deserialize)]
@@ -1139,8 +1153,16 @@ mod platform {
                 thread_id: env_msg.thread_id,
                 brief_budget: env_msg.brief_budget,
             };
+            let req_sleep_origin =
+                crate::models::normalize_dream_kind(env_msg.sleep_origin.as_deref());
             let resp = match catch_unwind(AssertUnwindSafe(|| {
-                handle_jsonrpc_message(&store, &env_msg.request, &ctx)
+                crate::mcp::handle_jsonrpc_message_with_options(
+                    &store,
+                    &env_msg.request,
+                    &ctx,
+                    None,
+                    req_sleep_origin,
+                )
             })) {
                 Ok(r) => r,
                 Err(_) => {
@@ -1186,6 +1208,7 @@ mod platform {
             request: json!({"jsonrpc": "2.0", "id": 0, "method": "daemon/version"}),
             client_sig: Some(binary_build_signature()),
             brief_budget: None,
+            sleep_origin: None,
         };
         let mut wire = serde_json::to_string(&env_msg).ok()?;
         wire.push('\n');
@@ -1371,6 +1394,7 @@ mod platform {
                     request: json!({"jsonrpc": "2.0", "id": 0, "method": "daemon/shutdown"}),
                     client_sig: Some(binary_build_signature()),
                     brief_budget: None,
+                    sleep_origin: None,
                 };
                 if let Ok(mut wire) = serde_json::to_string(&env_msg) {
                     wire.push('\n');
@@ -1645,6 +1669,7 @@ mod platform {
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
 
+        let sleep_origin = crate::mcp::current_sleep_origin();
         let ctx = CallContext {
             default_agent_id: config.default_agent_id.clone(),
             thread_id: current_thread_id(),
@@ -1666,7 +1691,13 @@ mod platform {
                     Ok(v) => v,
                     Err(_) => continue,
                 };
-                if let Some(resp) = handle_jsonrpc_message(&store, &req, &ctx) {
+                if let Some(resp) = crate::mcp::handle_jsonrpc_message_with_options(
+                    &store,
+                    &req,
+                    &ctx,
+                    None,
+                    sleep_origin.as_deref(),
+                ) {
                     let s = serde_json::to_string(&resp)?;
                     writeln!(out_lock, "{s}")?;
                     out_lock.flush()?;
@@ -1755,6 +1786,7 @@ mod platform {
                 request: req,
                 client_sig: Some(my_sig.clone()),
                 brief_budget: ctx.brief_budget,
+                sleep_origin: sleep_origin.clone(),
             };
             let mut wire = match serde_json::to_string(&env_msg) {
                 Ok(w) => w,
@@ -1876,7 +1908,7 @@ mod platform {
     use serde_json::Value;
 
     use crate::config::ChronicleConfig;
-    use crate::mcp::{CallContext, handle_jsonrpc_message};
+    use crate::mcp::CallContext;
     use crate::storage::ChronicleStore;
 
     static DAEMON_SHUTDOWN: AtomicBool = AtomicBool::new(false);
@@ -2286,6 +2318,7 @@ mod platform {
             }
         }
 
+        let sleep_origin = crate::mcp::current_sleep_origin();
         let ctx = CallContext {
             default_agent_id: config.default_agent_id.clone(),
             thread_id: current_thread_id(),
@@ -2304,7 +2337,13 @@ mod platform {
                 Ok(v) => v,
                 Err(_) => continue,
             };
-            if let Some(resp) = handle_jsonrpc_message(&store, &req, &ctx) {
+            if let Some(resp) = crate::mcp::handle_jsonrpc_message_with_options(
+                &store,
+                &req,
+                &ctx,
+                None,
+                sleep_origin.as_deref(),
+            ) {
                 let s = serde_json::to_string(&resp)?;
                 writeln!(out_lock, "{s}")?;
                 out_lock.flush()?;

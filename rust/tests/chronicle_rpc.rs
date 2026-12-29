@@ -594,6 +594,7 @@ fn test_http_mcp_chronicle_rpc_and_sse_live_push() {
         default_agent_id: "neon".to_string(),
         thread_id: None,
         brief_budget: Some(8192),
+        ..Default::default()
     };
     let mut sid: Option<String> = None;
 
@@ -1153,6 +1154,8 @@ fn test_chronicle_list_episodes_dream_only_filter() {
     let cfg = test_cfg(&tmp);
     let store = ChronicleStore::open(cfg).unwrap();
 
+    // Waking episodes — even with "dream-lab" / "sleep-consolidation" / "sleep" tags or "Dream Lab" title —
+    // must NEVER match `dream_only: true` once structural provenance is enforced (Issue #55).
     let ep_normal = store
         .record_episode(
             "Routine Build Fix",
@@ -1167,70 +1170,78 @@ fn test_chronicle_list_episodes_dream_only_filter() {
         )
         .unwrap();
 
-    let ep_tag_dream = store
+    let ep_waking_dream_topic = store
         .record_episode(
-            "Overnight Architecture Note",
-            "Verified invariant while dreaming.",
+            "Shipped & Deployed Issue #54: Chronicle DREAM / DREAM LAB Badges",
+            "Implemented Dream Lab UI badges during a waking chat.",
             RecordEpisodeOpts {
-                author_agent: Some("opus"),
-                category: "research",
-                tags: vec!["Dream-Time".into(), "architecture".into()],
+                author_agent: Some("neon"),
+                category: "engineering",
+                tags: vec![
+                    "dream-lab".into(),
+                    "sleep-consolidation".into(),
+                    "sleep".into(),
+                ],
                 embed: false,
                 ..RecordEpisodeOpts::default()
             },
         )
         .unwrap();
 
-    let ep_tag_consolidation = store
+    let ep_dream_lab_opus = store
+        .record_episode(
+            "Overnight Architecture Note",
+            "Verified invariant during autonomous Pass 2.",
+            RecordEpisodeOpts {
+                author_agent: Some("opus"),
+                category: "research",
+                tags: vec!["architecture".into()],
+                dream_kind: Some("dream_lab"),
+                embed: false,
+                ..RecordEpisodeOpts::default()
+            },
+        )
+        .unwrap();
+
+    let ep_sleep_neon = store
         .record_episode(
             "Session Wrap-Up",
             "Consolidated recent work into clean notes.",
             RecordEpisodeOpts {
                 author_agent: Some("neon"),
                 category: "engineering",
-                tags: vec!["sleep-consolidation".into()],
+                tags: vec!["hygiene".into()],
+                dream_kind: Some("dream"),
                 embed: false,
                 ..RecordEpisodeOpts::default()
             },
         )
         .unwrap();
 
-    let ep_title_morning = store
+    let ep_dream_opus = store
         .record_episode(
-            "Morning Episode: Sandbox Audit",
+            "Sandbox Audit Summary",
             "Checked stale directories and workspace locks.",
             RecordEpisodeOpts {
                 author_agent: Some("opus"),
                 category: "engineering",
                 tags: vec!["audit".into()],
+                dream_kind: Some("dream"),
                 embed: false,
                 ..RecordEpisodeOpts::default()
             },
         )
         .unwrap();
 
-    let ep_title_sleep_pass = store
+    let ep_dream_lab_neon = store
         .record_episode(
-            "Nightly Sleep Pass Summary",
-            "Reviewed open threads cleanly.",
+            "Unmarked Autonomous Probe",
+            "Explored cache geometry without putting dream in the title.",
             RecordEpisodeOpts {
                 author_agent: Some("neon"),
-                category: "self_model",
+                category: "research",
                 tags: vec![],
-                embed: false,
-                ..RecordEpisodeOpts::default()
-            },
-        )
-        .unwrap();
-
-    let ep_non_match_substr = store
-        .record_episode(
-            "Dayjob Status",
-            "Updated status board.",
-            RecordEpisodeOpts {
-                author_agent: Some("neon"),
-                category: "engineering",
-                tags: vec!["sleepy".into(), "not-a-dream".into()],
+                dream_kind: Some("dream_lab"),
                 embed: false,
                 ..RecordEpisodeOpts::default()
             },
@@ -1249,7 +1260,7 @@ fn test_chronicle_list_episodes_dream_only_filter() {
     .unwrap();
     assert_eq!(all_false.as_array().unwrap().len(), 6);
 
-    // `dream_only: true` returns ONLY the 4 dream/sleep/consolidation/morning episodes
+    // `dream_only: true` returns ONLY the 4 structurally stamped dream / dream_lab episodes
     let dreams = dispatch(
         &store,
         "chronicle/list_episodes",
@@ -1263,12 +1274,12 @@ fn test_chronicle_list_episodes_dream_only_filter() {
         .map(|row| row["id"].as_str().unwrap())
         .collect();
     assert_eq!(dream_ids.len(), 4, "got dream_ids={dream_ids:?}");
-    assert!(dream_ids.contains(&ep_tag_dream.id.as_str()));
-    assert!(dream_ids.contains(&ep_tag_consolidation.id.as_str()));
-    assert!(dream_ids.contains(&ep_title_morning.id.as_str()));
-    assert!(dream_ids.contains(&ep_title_sleep_pass.id.as_str()));
+    assert!(dream_ids.contains(&ep_dream_lab_opus.id.as_str()));
+    assert!(dream_ids.contains(&ep_sleep_neon.id.as_str()));
+    assert!(dream_ids.contains(&ep_dream_opus.id.as_str()));
+    assert!(dream_ids.contains(&ep_dream_lab_neon.id.as_str()));
     assert!(!dream_ids.contains(&ep_normal.id.as_str()));
-    assert!(!dream_ids.contains(&ep_non_match_substr.id.as_str()));
+    assert!(!dream_ids.contains(&ep_waking_dream_topic.id.as_str()));
 
     // Combines cleanly with `author` filter
     let opus_dreams = dispatch(
@@ -1284,8 +1295,8 @@ fn test_chronicle_list_episodes_dream_only_filter() {
         .map(|row| row["id"].as_str().unwrap())
         .collect();
     assert_eq!(opus_ids.len(), 2);
-    assert!(opus_ids.contains(&ep_tag_dream.id.as_str()));
-    assert!(opus_ids.contains(&ep_title_morning.id.as_str()));
+    assert!(opus_ids.contains(&ep_dream_lab_opus.id.as_str()));
+    assert!(opus_ids.contains(&ep_dream_opus.id.as_str()));
 }
 
 #[test]
@@ -2015,12 +2026,12 @@ fn test_dream_kind_classification_badges_and_spotlight_dream_tab() {
 
     let ep_normal = store
         .record_episode(
-            "Routine Parser Fix",
-            &format!("Fixed a parser bug for {token}."),
+            "Shipped Dream Lab UI Fix",
+            &format!("Waking episode talking about dream lab for {token}."),
             RecordEpisodeOpts {
                 author_agent: Some("neon"),
                 category: "engineering",
-                tags: vec!["rust".into()],
+                tags: vec!["rust".into(), "dream-lab".into(), "sleep".into()],
                 embed: false,
                 ..RecordEpisodeOpts::default()
             },
@@ -2036,6 +2047,7 @@ fn test_dream_kind_classification_badges_and_spotlight_dream_tab() {
                 category: "engineering",
                 tags: vec!["sleep-consolidation".into()],
                 caused_by: vec![ep_normal.id.clone()],
+                dream_kind: Some("dream"),
                 embed: false,
                 ..RecordEpisodeOpts::default()
             },
@@ -2049,9 +2061,10 @@ fn test_dream_kind_classification_badges_and_spotlight_dream_tab() {
             RecordEpisodeOpts {
                 author_agent: Some("neon"),
                 category: "research",
-                tags: vec!["dream-time".into(), "microarchitecture".into()],
+                tags: vec!["microarchitecture".into()],
                 caused_by: vec![ep_sleep.id.clone()],
                 linked_to: vec![ep_normal.id.clone()],
+                dream_kind: Some("dream_lab"),
                 embed: false,
                 ..RecordEpisodeOpts::default()
             },
@@ -2060,13 +2073,14 @@ fn test_dream_kind_classification_badges_and_spotlight_dream_tab() {
 
     let ep_dream_lab_title = store
         .record_episode(
-            "Dream Lab Morning Note: Divergence Audit",
-            &format!("Reviewed zero-agenda exploration for {token}."),
+            "If the writeup is too thin, I say what is in it",
+            &format!("Voice reflection written during Pass 2 for {token}."),
             RecordEpisodeOpts {
-                author_agent: Some("opus"),
-                category: "research",
-                tags: vec!["audit".into()],
+                author_agent: Some("grok"),
+                category: "self_model",
+                tags: vec!["voice".into(), "identity".into(), "dream".into()],
                 linked_to: vec![ep_dream_lab_tag.id.clone()],
+                dream_kind: Some("dream_lab"),
                 embed: false,
                 ..RecordEpisodeOpts::default()
             },
@@ -2240,4 +2254,336 @@ fn test_dream_kind_classification_badges_and_spotlight_dream_tab() {
         by_id(&ch_ev["source_episodes"], &ep_dream_lab_tag.id)["dream_kind"],
         "dream_lab"
     );
+}
+
+#[test]
+fn test_issue_55_structural_dream_provenance_backfill_integrity_and_amend() {
+    use kiroku::mcp::{CallContext, handle_jsonrpc_message_with_options};
+
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_cfg(&tmp);
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+
+    let call_mcp = |ctx: &CallContext,
+                    sleep_origin: Option<&str>,
+                    name: &str,
+                    args: serde_json::Value|
+     -> serde_json::Value {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        });
+        let resp = handle_jsonrpc_message_with_options(&store, &req, ctx, None, sleep_origin)
+            .expect("mcp response");
+        resp["result"].clone()
+    };
+
+    // 1. Waking MCP record: even if caller attempts to pass `dream_kind` in args + dream tags/title,
+    //    `kiroku_record` MUST ignore model-supplied dream_kind and stamp NULL!
+    let waking_ctx = CallContext {
+        default_agent_id: "neon".into(),
+        thread_id: None,
+        brief_budget: None,
+    };
+    let waking_res = call_mcp(
+        &waking_ctx,
+        None,
+        "kiroku_record",
+        json!({
+            "author_agent": "neon",
+            "title": "Shipped & Deployed Issue #54: Chronicle DREAM / DREAM LAB Badges",
+            "narrative": "Waking chat shipping Dream Lab UI.",
+            "category": "engineering",
+            "tags": ["dream-lab", "sleep-consolidation", "sleep", "reflection"],
+            "dream_kind": "dream_lab"
+        }),
+    );
+    assert_eq!(waking_res["isError"], false);
+    let waking_body: serde_json::Value =
+        serde_json::from_str(waking_res["content"][0]["text"].as_str().unwrap()).unwrap();
+    let waking_id = waking_body["episode_id"].as_str().unwrap().to_string();
+    assert!(waking_body["episode"]["dream_kind"].is_null());
+
+    // 2. Pass 1 (`sleep_origin = "dream"`) & Pass 2 (`sleep_origin = "dream_lab"`) MCP records
+    let p1_ctx = CallContext {
+        default_agent_id: "qwen".into(),
+        ..Default::default()
+    };
+    let p1_res = call_mcp(
+        &p1_ctx,
+        Some("dream"),
+        "kiroku_record",
+        json!({
+            "author_agent": "qwen",
+            "title": "Quiet Pass 1 Note",
+            "narrative": "Reviewed settled threads.",
+            "category": "self_model",
+            "tags": ["hygiene"]
+        }),
+    );
+    let p1_body: serde_json::Value =
+        serde_json::from_str(p1_res["content"][0]["text"].as_str().unwrap()).unwrap();
+    let p1_id = p1_body["episode_id"].as_str().unwrap().to_string();
+    assert_eq!(p1_body["episode"]["dream_kind"], "dream");
+
+    let p2_ctx = CallContext {
+        default_agent_id: "grok".into(),
+        ..Default::default()
+    };
+    let p2_res = call_mcp(
+        &p2_ctx,
+        Some("dream_lab"),
+        "kiroku_record",
+        json!({
+            "author_agent": "grok",
+            "title": "If the writeup is too thin, I say what is in it",
+            "narrative": "Autonomous voice note.",
+            "category": "self_model",
+            "tags": ["voice", "identity", "dream"]
+        }),
+    );
+    let p2_body: serde_json::Value =
+        serde_json::from_str(p2_res["content"][0]["text"].as_str().unwrap()).unwrap();
+    let p2_id = p2_body["episode_id"].as_str().unwrap().to_string();
+    assert_eq!(p2_body["episode"]["dream_kind"], "dream_lab");
+
+    // 3. Author-locked `kiroku_amend` can set/clear `dream_kind`; non-author & invalid values fail
+    let bad_author = call_mcp(
+        &waking_ctx,
+        None,
+        "kiroku_amend",
+        json!({
+            "item_type": "episode",
+            "item_id": p2_id,
+            "agent_id": "neon",
+            "dream_kind": null,
+            "reason": "unauthorized attempt"
+        }),
+    );
+    assert_eq!(bad_author["isError"], true);
+
+    let bad_enum = call_mcp(
+        &p2_ctx,
+        None,
+        "kiroku_amend",
+        json!({
+            "item_type": "episode",
+            "item_id": p2_id,
+            "agent_id": "grok",
+            "dream_kind": "nap",
+            "reason": "invalid enum"
+        }),
+    );
+    assert_eq!(bad_enum["isError"], true);
+
+    let cleared = call_mcp(
+        &p2_ctx,
+        None,
+        "kiroku_amend",
+        json!({
+            "item_type": "episode",
+            "item_id": p2_id,
+            "agent_id": "grok",
+            "dream_kind": null,
+            "reason": "test clear"
+        }),
+    );
+    assert_eq!(cleared["isError"], false);
+    let cleared_body: serde_json::Value =
+        serde_json::from_str(cleared["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(cleared_body["item"]["dream_kind"].is_null());
+
+    let restored = call_mcp(
+        &p2_ctx,
+        None,
+        "kiroku_amend",
+        json!({
+            "item_type": "episode",
+            "item_id": p2_id,
+            "agent_id": "grok",
+            "dream_kind": "dream_lab",
+            "reason": "restore Pass 2 provenance"
+        }),
+    );
+    assert_eq!(restored["isError"], false);
+    let restored_body: serde_json::Value =
+        serde_json::from_str(restored["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(restored_body["item"]["dream_kind"], "dream_lab");
+
+    // Verify integrity stays 100% clean
+    let v1 = store.verify_integrity(None, false).unwrap();
+    assert_eq!(v1["ok"], true, "verify failed: {v1}");
+    assert_eq!(v1["anomaly_count"], 0);
+
+    // 4. Simulate pre-v1.5.0 legacy episodes (NULL dream_kind, kv_meta marker removed) & test
+    //    one-shot sealed backfill precision + zero false positives + idempotency across reopen!
+    let legacy_dl = store
+        .record_episode(
+            "Dream-time — Barker Speaks, read properly",
+            "Autonomous philology read.",
+            RecordEpisodeOpts {
+                author_agent: Some("leona"),
+                category: "self_model",
+                tags: vec!["fanged-noumena".into()],
+                embed: false,
+                ..RecordEpisodeOpts::default()
+            },
+        )
+        .unwrap();
+    let legacy_dl_tag = store
+        .record_episode(
+            "Lane-1 T-B boundary closure (Receipt #4)",
+            "Autonomous sweep.",
+            RecordEpisodeOpts {
+                author_agent: Some("qwen"),
+                category: "engineering",
+                tags: vec!["lane1".into(), "dream-time".into()],
+                embed: false,
+                ..RecordEpisodeOpts::default()
+            },
+        )
+        .unwrap();
+    let legacy_sleep_title = store
+        .record_episode(
+            "Sleep 29 Dec: left the three loose episodes loose",
+            "Left three episodes loose.",
+            RecordEpisodeOpts {
+                author_agent: Some("grok"),
+                category: "self_model",
+                tags: vec!["hygiene".into()],
+                embed: false,
+                ..RecordEpisodeOpts::default()
+            },
+        )
+        .unwrap();
+    let legacy_sleep_narr = store
+        .record_episode(
+            "Lesson from five libbitguard audits",
+            "Sleep reflection on 2026-12-19 covering five audits.",
+            RecordEpisodeOpts {
+                author_agent: Some("opus"),
+                category: "self_model",
+                tags: vec!["audit".into()],
+                embed: false,
+                ..RecordEpisodeOpts::default()
+            },
+        )
+        .unwrap();
+    let legacy_fp_review = store
+        .record_episode(
+            "Zero-Agenda Dream Lab Divergence Reviewed with Aubrey",
+            "Waking discussion reviewing overnight dream lab outputs.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                category: "group_event",
+                tags: vec!["dream-lab".into(), "kiroku".into()],
+                embed: false,
+                ..RecordEpisodeOpts::default()
+            },
+        )
+        .unwrap();
+    let legacy_fp_rest = store
+        .record_episode(
+            "Permission to Tell Senpai to Rest",
+            "Relational agreement about sleep schedules.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                category: "relational",
+                tags: vec!["sleep".into(), "rest".into()],
+                embed: false,
+                ..RecordEpisodeOpts::default()
+            },
+        )
+        .unwrap();
+
+    drop(store);
+
+    // Clear the one-shot kv_meta marker to simulate an upgrading v1.4.x / pre-provenance store
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        raw_conn
+            .execute(
+                "DELETE FROM kv_meta WHERE key = 'dream_kind_backfill_v1'",
+                [],
+            )
+            .unwrap();
+    }
+
+    // Reopening runs the sealed one-shot backfill automatically
+    let store2 = ChronicleStore::open(cfg.clone()).unwrap();
+    let v2 = store2.verify_integrity(None, false).unwrap();
+    assert_eq!(v2["ok"], true, "post-backfill verify failed: {v2}");
+    assert_eq!(v2["anomaly_count"], 0);
+    assert_eq!(v2["reseal_count"], 0);
+
+    let all_eps = dispatch(&store2, "chronicle/list_episodes", &json!({ "limit": 50 })).unwrap();
+    let dk_of = |id: &str| {
+        all_eps
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap()["dream_kind"]
+            .clone()
+    };
+    assert_eq!(dk_of(&legacy_dl.id), "dream_lab");
+    assert_eq!(dk_of(&legacy_dl_tag.id), "dream_lab");
+    assert_eq!(dk_of(&legacy_sleep_title.id), "dream");
+    assert_eq!(dk_of(&legacy_sleep_narr.id), "dream");
+    assert_eq!(dk_of(&p1_id), "dream");
+    assert_eq!(dk_of(&p2_id), "dream_lab");
+    // Zero waking false positives!
+    assert!(dk_of(&waking_id).is_null());
+    assert!(dk_of(&legacy_fp_review.id).is_null());
+    assert!(dk_of(&legacy_fp_rest.id).is_null());
+
+    // 5. Author-clearing a backfilled row persists across reopen (one-shot kv_meta idempotency)
+    store2
+        .amend_item(
+            "episode",
+            &legacy_sleep_title.id,
+            AmendOpts {
+                dream_kind: Some(None),
+                reason: "manual clear must persist",
+                caller_agent: Some("grok"),
+                ..AmendOpts::default()
+            },
+        )
+        .unwrap();
+    drop(store2);
+
+    let store3 = ChronicleStore::open(cfg.clone()).unwrap();
+    let after_reopen =
+        dispatch(&store3, "chronicle/list_episodes", &json!({ "limit": 50 })).unwrap();
+    let cleared_row = after_reopen
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == legacy_sleep_title.id)
+        .unwrap();
+    assert!(
+        cleared_row["dream_kind"].is_null(),
+        "manual clear must NOT be re-stamped on reopen"
+    );
+
+    // 6. Tampering `dream_kind` via raw SQL is caught by `verify_integrity`!
+    drop(store3);
+    {
+        let raw_conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE episodes SET dream_kind = 'dream_lab' WHERE id = ?1",
+                rusqlite::params![&waking_id],
+            )
+            .unwrap();
+    }
+    let store4 = ChronicleStore::open(cfg).unwrap();
+    let v_tamper = store4.verify_integrity(None, false).unwrap();
+    assert_eq!(
+        v_tamper["ok"], false,
+        "raw SQL tampering of dream_kind must fail integrity verification"
+    );
+    assert!(v_tamper["anomaly_count"].as_u64().unwrap_or(0) >= 1);
 }

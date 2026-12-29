@@ -866,6 +866,67 @@ pub fn digest_episode_with_privacy_and_rigor(
     created_at: &str,
     rigor: &RigorSealFields<'_>,
 ) -> String {
+    digest_episode_with_privacy_rigor_and_dream(
+        id,
+        occurred_at,
+        local_date,
+        title,
+        narrative,
+        author_agent,
+        visibility,
+        category,
+        reconstructed,
+        archived,
+        pinned,
+        discreet,
+        discreet_reason,
+        discreet_challenged_by,
+        discreet_challenge_reason,
+        promoted_from_private_amend_id,
+        thread_id,
+        tags_json,
+        people_json,
+        projects_json,
+        significance,
+        mood,
+        created_at,
+        rigor,
+        None,
+    )
+}
+
+/// Canonical episode digest extending `digest_episode_with_privacy_and_rigor` with optional
+/// structural sleep provenance (`dream_kind`: `"dream"` | `"dream_lab"`).
+/// When `dream_kind` is `None`, the digest is bit-for-bit identical to
+/// `digest_episode_with_privacy_and_rigor` (zero reseal required for waking episodes).
+#[allow(clippy::too_many_arguments)]
+pub fn digest_episode_with_privacy_rigor_and_dream(
+    id: &str,
+    occurred_at: &str,
+    local_date: &str,
+    title: &str,
+    narrative: &str,
+    author_agent: &str,
+    visibility: &str,
+    category: &str,
+    reconstructed: i64,
+    archived: i64,
+    pinned: i64,
+    discreet: i64,
+    discreet_reason: Option<&str>,
+    discreet_challenged_by: Option<&str>,
+    discreet_challenge_reason: Option<&str>,
+    promoted_from_private_amend_id: Option<i64>,
+    thread_id: Option<&str>,
+    tags_json: &str,
+    people_json: &str,
+    projects_json: &str,
+    significance: &str,
+    mood: Option<&str>,
+    created_at: &str,
+    rigor: &RigorSealFields<'_>,
+    dream_kind: Option<&str>,
+) -> String {
     let mut buf = Vec::with_capacity(title.len() + narrative.len() + 400);
     push_field(
         &mut buf,
@@ -911,6 +972,10 @@ pub fn digest_episode_with_privacy_and_rigor(
     if let Some(pid) = promoted_from_private_amend_id {
         push_field(&mut buf, "promoted_from_private_amend_id");
         push_field(&mut buf, &pid.to_string());
+    }
+    if let Some(dk) = dream_kind {
+        push_field(&mut buf, "dream_kind");
+        push_field(&mut buf, dk);
     }
     sha256_hex(&buf)
 }
@@ -1364,7 +1429,7 @@ fn digest_snapshot_json(v: &Value) -> Option<String> {
                 }
             };
             let rigor = parse_snapshot_rigor(obj)?;
-            Some(digest_episode_with_privacy_and_rigor(
+            Some(digest_episode_with_privacy_rigor_and_dream(
                 req_s("id")?,
                 req_s("occurred_at")?,
                 req_s("local_date")?,
@@ -1389,6 +1454,7 @@ fn digest_snapshot_json(v: &Value) -> Option<String> {
                 req_opt_s("mood")?,
                 req_s("created_at")?,
                 &rigor,
+                opt_typed_s("dream_kind")?,
             ))
         }
         "chapter" => Some(digest_chapter(
@@ -2915,6 +2981,7 @@ struct EpisodePrivacyCols {
     has_challenged_by: bool,
     has_challenge_reason: bool,
     has_promoted_amend_id: bool,
+    has_dream_kind: bool,
 }
 
 fn inspect_episode_privacy_columns(conn: &Connection) -> EpisodePrivacyCols {
@@ -2924,6 +2991,7 @@ fn inspect_episode_privacy_columns(conn: &Connection) -> EpisodePrivacyCols {
         has_challenged_by: false,
         has_challenge_reason: false,
         has_promoted_amend_id: false,
+        has_dream_kind: false,
     };
     let Ok(mut stmt) = conn.prepare("PRAGMA table_info(episodes)") else {
         return cols;
@@ -2938,6 +3006,7 @@ fn inspect_episode_privacy_columns(conn: &Connection) -> EpisodePrivacyCols {
             "discreet_challenged_by" => cols.has_challenged_by = true,
             "discreet_challenge_reason" => cols.has_challenge_reason = true,
             "promoted_from_private_amend_id" => cols.has_promoted_amend_id = true,
+            "dream_kind" => cols.has_dream_kind = true,
             _ => {}
         }
     }
@@ -2971,6 +3040,11 @@ fn episode_select_sql(conn: &Connection, has_rigor: bool, tail: &str) -> String 
     } else {
         "NULL AS promoted_from_private_amend_id"
     };
+    let e_dream = if c.has_dream_kind {
+        "dream_kind"
+    } else {
+        "NULL AS dream_kind"
+    };
     let rigor_cols = if has_rigor {
         "epistemic_status, investigation_status, evidence_basis, evidence_ref, rival_refutation, reconsider_if"
     } else {
@@ -2980,7 +3054,7 @@ fn episode_select_sql(conn: &Connection, has_rigor: bool, tail: &str) -> String 
         "SELECT id, occurred_at, local_date, title, narrative, author_agent, visibility, category,
                 reconstructed, archived, pinned, thread_id, tags_json, people_json, projects_json,
                 significance, mood, created_at,
-                {e_discreet}, {e_cb}, {e_cr}, {e_dr}, {e_promo},
+                {e_discreet}, {e_cb}, {e_cr}, {e_dr}, {e_promo}, {e_dream},
                 {rigor_cols}
          FROM episodes {tail}"
     )
@@ -2993,6 +3067,7 @@ fn attach_privacy_snapshot(
     discreet_challenged_by: Option<&str>,
     discreet_challenge_reason: Option<&str>,
     promoted_from_private_amend_id: Option<i64>,
+    dream_kind: Option<&str>,
 ) {
     if let Some(obj) = snap.as_object_mut() {
         if discreet != 0 {
@@ -3009,6 +3084,9 @@ fn attach_privacy_snapshot(
         }
         if let Some(pid) = promoted_from_private_amend_id {
             obj.insert("promoted_from_private_amend_id".into(), json!(pid));
+        }
+        if let Some(dk) = dream_kind {
+            obj.insert("dream_kind".into(), json!(dk));
         }
     }
 }
@@ -3049,6 +3127,7 @@ pub fn seal_episode_by_id(
             let discreet_challenge_reason: Option<String> = r.get("discreet_challenge_reason")?;
             let promoted_from_private_amend_id: Option<i64> =
                 r.get("promoted_from_private_amend_id")?;
+            let dream_kind: Option<String> = r.get("dream_kind")?;
             let epistemic_status: Option<String> = r.get("epistemic_status")?;
             let investigation_status: Option<String> = r.get("investigation_status")?;
             let evidence_basis: Option<String> = r.get("evidence_basis")?;
@@ -3064,7 +3143,7 @@ pub fn seal_episode_by_id(
                 reconsider_if: reconsider_if.as_deref(),
                 evidence_links: ev_links.clone(),
             };
-            let digest = digest_episode_with_privacy_and_rigor(
+            let digest = digest_episode_with_privacy_rigor_and_dream(
                 &id,
                 &occurred_at,
                 &local_date,
@@ -3089,6 +3168,7 @@ pub fn seal_episode_by_id(
                 mood.as_deref(),
                 &created_at,
                 &rigor,
+                dream_kind.as_deref(),
             );
             let mut snap = json!({
                 "item_type": "episode",
@@ -3118,6 +3198,7 @@ pub fn seal_episode_by_id(
                 discreet_challenged_by.as_deref(),
                 discreet_challenge_reason.as_deref(),
                 promoted_from_private_amend_id,
+                dream_kind.as_deref(),
             );
             attach_rigor_snapshot(&mut snap, &rigor);
             Ok((author, digest, snap))
@@ -3827,6 +3908,7 @@ fn snapshot_live_semantic_items(
             let discreet_challenge_reason: Option<String> = r.get("discreet_challenge_reason")?;
             let promoted_from_private_amend_id: Option<i64> =
                 r.get("promoted_from_private_amend_id")?;
+            let dream_kind: Option<String> = r.get("dream_kind")?;
             let epistemic_status: Option<String> = r.get("epistemic_status")?;
             let investigation_status: Option<String> = r.get("investigation_status")?;
             let evidence_basis: Option<String> = r.get("evidence_basis")?;
@@ -3846,7 +3928,7 @@ fn snapshot_live_semantic_items(
                 reconsider_if: reconsider_if.as_deref(),
                 evidence_links: ev_links,
             };
-            let d = digest_episode_with_privacy_and_rigor(
+            let d = digest_episode_with_privacy_rigor_and_dream(
                 &id,
                 &occurred_at,
                 &local_date,
@@ -3871,6 +3953,7 @@ fn snapshot_live_semantic_items(
                 mood.as_deref(),
                 &created_at,
                 &rigor,
+                dream_kind.as_deref(),
             );
             let mut snap = json!({
                 "item_type": "episode",
@@ -3900,6 +3983,7 @@ fn snapshot_live_semantic_items(
                 discreet_challenged_by.as_deref(),
                 discreet_challenge_reason.as_deref(),
                 promoted_from_private_amend_id,
+                dream_kind.as_deref(),
             );
             attach_rigor_snapshot(&mut snap, &rigor);
             Ok((author, id, d, snap))
@@ -6159,6 +6243,7 @@ pub fn verify_single_item(
                 let cb: Option<String> = r.get("discreet_challenged_by")?;
                 let cr: Option<String> = r.get("discreet_challenge_reason")?;
                 let promo: Option<i64> = r.get("promoted_from_private_amend_id")?;
+                let dream_k: Option<String> = r.get("dream_kind")?;
                 let ep_st: Option<String> = r.get("epistemic_status")?;
                 let inv_st: Option<String> = r.get("investigation_status")?;
                 let ev_bas: Option<String> = r.get("evidence_basis")?;
@@ -6174,7 +6259,7 @@ pub fn verify_single_item(
                     reconsider_if: recon.as_deref(),
                     evidence_links: ev_links.clone(),
                 };
-                Ok(digest_episode_with_privacy_and_rigor(
+                Ok(digest_episode_with_privacy_rigor_and_dream(
                     &r.get::<_, String>("id")?,
                     &r.get::<_, String>("occurred_at")?,
                     &r.get::<_, String>("local_date")?,
@@ -6199,6 +6284,7 @@ pub fn verify_single_item(
                     r.get::<_, Option<String>>("mood")?.as_deref(),
                     &r.get::<_, String>("created_at")?,
                     &rigor,
+                    dream_k.as_deref(),
                 ))
             })
             .optional()?

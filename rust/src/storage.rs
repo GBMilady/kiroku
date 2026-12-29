@@ -289,6 +289,7 @@ CREATE TABLE IF NOT EXISTS episodes (
     discreet_challenged_by TEXT,
     discreet_challenge_reason TEXT,
     promoted_from_private_amend_id INTEGER,
+    dream_kind TEXT,
     thread_id TEXT,
     tags_json TEXT NOT NULL DEFAULT '[]',
     people_json TEXT NOT NULL DEFAULT '[]',
@@ -1074,6 +1075,9 @@ pub struct RecordEpisodeOpts<'a> {
     pub rival_refutation: Option<&'a str>,
     pub reconsider_if: Option<&'a str>,
     pub evidence_links: Vec<EvidenceLink>,
+    /// Write-time structural sleep provenance (`"dream"` | `"dream_lab"`), stamped strictly from
+    /// `KIROKU_SLEEP_ORIGIN` / per-request `CallContext::sleep_origin` (never model-supplied).
+    pub dream_kind: Option<&'a str>,
 }
 
 #[derive(Debug, Default)]
@@ -1126,6 +1130,10 @@ pub struct AmendOpts<'a> {
     pub rival_refutation: Option<&'a str>,
     pub reconsider_if: Option<&'a str>,
     pub evidence_links: Option<Vec<EvidenceLink>>,
+    /// Explicit author-only correction of episode `dream_kind`:
+    /// `None` = leave unchanged; `Some(None)` / `Some(Some(""))` = clear to `NULL`;
+    /// `Some(Some("dream" | "dream_lab"))` = set.
+    pub dream_kind: Option<Option<&'a str>>,
 }
 
 struct CachedBootStage2 {
@@ -1936,6 +1944,11 @@ impl ChronicleStore {
             &config.data_dir,
             config.integrity_key.as_deref(),
             allow_keyed_genesis,
+        )?;
+        Self::backfill_dream_kind_once_conn(
+            &mut conn,
+            &config.data_dir,
+            config.integrity_key.as_deref(),
         )?;
         // Seed `embedder_vector_fingerprint` once on upgrade ONLY if embeddings already exist AND
         // every stored `(model, dims)` matches the active config (never launder real model/dims drift
@@ -2929,6 +2942,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             ("discreet_challenged_by", "TEXT"),
             ("discreet_challenge_reason", "TEXT"),
             ("promoted_from_private_amend_id", "INTEGER"),
+            ("dream_kind", "TEXT"),
         ];
         if !needed.iter().all(|(col, _)| ep_cols.contains(*col)) {
             // Serialize concurrent first-open schema additions via IMMEDIATE transaction (closes P3 upgrade race).
@@ -2980,6 +2994,179 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             tx3.commit()?;
         }
         Ok(())
+    }
+
+    /// High-precision pure-DB structural classifier for one-shot legacy `dream_kind` backfill
+    /// on upgrading stores (`v1.4.x` / pre-provenance `dev` -> `v1.5.0`).
+    /// Deliberately excludes topic tags (`dream`, `dream-lab`, `sleep`, `sleep-consolidation`,
+    /// `memory-consolidation`, `consolidation`, `reflection`, `morning-note`) and arbitrary title
+    /// substrings so waking engineering/relational notes about dreams are never false-positived.
+    pub fn classify_legacy_dream_backfill(
+        title: &str,
+        tags: &[String],
+        narrative: &str,
+    ) -> Option<&'static str> {
+        fn starts_with_word_ci(hay: &str, prefix: &str) -> bool {
+            let trimmed = hay.trim_start();
+            if trimmed.len() < prefix.len() {
+                return false;
+            }
+            let Some(head) = trimmed.get(..prefix.len()) else {
+                return false;
+            };
+            if !head.eq_ignore_ascii_case(prefix) {
+                return false;
+            }
+            match trimmed[prefix.len()..].chars().next() {
+                None => true,
+                Some(c) => !c.is_ascii_alphanumeric(),
+            }
+        }
+
+        fn title_matches_sleep_day_month(title: &str) -> bool {
+            let trimmed = title.trim_start();
+            let Some(rest) = trimmed
+                .get(..5)
+                .filter(|h| h.eq_ignore_ascii_case("sleep"))
+                .map(|_| &trimmed[5..])
+            else {
+                return false;
+            };
+            if !rest.starts_with(char::is_whitespace) {
+                return false;
+            }
+            let after_ws = rest.trim_start();
+            let digit_len = after_ws.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digit_len == 0 || digit_len > 2 {
+                return false;
+            }
+            let after_day = &after_ws[digit_len..];
+            if !after_day.starts_with(char::is_whitespace) {
+                return false;
+            }
+            let mon_part = after_day.trim_start();
+            const MONTHS: [&str; 12] = [
+                "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+            ];
+            MONTHS.iter().any(|m| starts_with_word_ci(mon_part, m))
+        }
+
+        // Pass 2 Dream Lab: unambiguous `dream-time` tag or explicit `Dream-time` lead.
+        if tags
+            .iter()
+            .any(|t| t.trim().eq_ignore_ascii_case("dream-time"))
+            || starts_with_word_ci(title, "dream-time")
+            || starts_with_word_ci(title, "dream time")
+            || starts_with_word_ci(narrative, "dream-time")
+            || starts_with_word_ci(narrative, "dream time")
+            || starts_with_word_ci(narrative, "spent dream-time")
+            || starts_with_word_ci(narrative, "spent dream time")
+            || starts_with_word_ci(narrative, "completed dream-time")
+            || starts_with_word_ci(narrative, "completed dream time")
+        {
+            return Some("dream_lab");
+        }
+
+        // Pass 1 Sleep Consolidation: explicit sleep-pass report titles or narrative leads only.
+        if starts_with_word_ci(title, "sleep pass")
+            || starts_with_word_ci(title, "sleep consolidation")
+            || title_matches_sleep_day_month(title)
+            || starts_with_word_ci(narrative, "sleep consolidation")
+            || starts_with_word_ci(narrative, "sleep pass")
+            || starts_with_word_ci(narrative, "autonomous sleep pass")
+            || starts_with_word_ci(narrative, "sleep review")
+            || starts_with_word_ci(narrative, "sleep reflection")
+            || starts_with_word_ci(narrative, "written during sleep consolidation")
+            || starts_with_word_ci(
+                narrative,
+                "recorded after the fact during sleep consolidation",
+            )
+        {
+            return Some("dream");
+        }
+
+        None
+    }
+
+    /// One-shot, idempotent, cryptographically sealed backfill of legacy `episodes.dream_kind`
+    /// guarded by `kv_meta['dream_kind_backfill_v1']` so future opens incur zero write lock and
+    /// author clears via `kiroku_amend(..., dream_kind=null)` are never undone.
+    fn backfill_dream_kind_once_conn(
+        conn: &mut Connection,
+        data_dir: &std::path::Path,
+        integrity_key: Option<&[u8]>,
+    ) -> Result<usize> {
+        const MARKER_KEY: &str = "dream_kind_backfill_v1";
+        if Self::kv_meta_get_conn(conn, MARKER_KEY)?.is_some() {
+            return Ok(0);
+        }
+        // Never append unkeyed sha256 entries onto an HMAC-keyed ledger when opened without a key.
+        if integrity_key.is_none() {
+            let has_hmac: bool = conn
+                .query_row(
+                    "SELECT 1 FROM integrity_ledger WHERE algo = 'hmac-sha256' LIMIT 1",
+                    [],
+                    |_| Ok(true),
+                )
+                .optional()
+                .unwrap_or(None)
+                .unwrap_or(false);
+            if has_hmac {
+                return Ok(0);
+            }
+        }
+
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if Self::kv_meta_get_conn(&tx, MARKER_KEY)?.is_some() {
+            return Ok(0);
+        }
+        let candidates: Vec<(String, String, String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, title, COALESCE(tags_json, '[]'), narrative
+                 FROM episodes
+                 WHERE archived = 0 AND dream_kind IS NULL
+                 ORDER BY occurred_at ASC, id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+
+        let now = now_utc_iso();
+        let mut updated = 0usize;
+        for (id, title, tags_json, narrative) in candidates {
+            let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+            if let Some(dk) = Self::classify_legacy_dream_backfill(&title, &tags, &narrative) {
+                tx.execute(
+                    "UPDATE episodes SET dream_kind = ?1 WHERE id = ?2 AND dream_kind IS NULL",
+                    params![dk, &id],
+                )?;
+                crate::integrity::seal_episode_by_id(
+                    &tx,
+                    integrity_key,
+                    &id,
+                    "dream_backfill",
+                    &now,
+                )?;
+                updated += 1;
+            }
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO kv_meta(key, value, updated_at) VALUES (?1, ?2, ?3)",
+            params![MARKER_KEY, updated.to_string(), &now],
+        )?;
+        tx.commit()?;
+
+        if updated > 0 {
+            let _ = crate::integrity::sync_anchor_file(
+                conn,
+                data_dir,
+                integrity_key,
+                crate::integrity::AnchorReset::None,
+            );
+        }
+        Ok(updated)
     }
 
     fn migrate_v2(conn: &Connection) -> Result<()> {
@@ -4296,6 +4483,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             promoted_from_private_amend_id: r
                 .get::<_, Option<i64>>("promoted_from_private_amend_id")
                 .unwrap_or(None),
+            dream_kind: r.get::<_, Option<String>>("dream_kind").unwrap_or(None),
             thread_id: r.get("thread_id")?,
             tags: serde_json::from_str(&tags_s).unwrap_or_default(),
             people: serde_json::from_str(&people_s).unwrap_or_default(),
@@ -4683,6 +4871,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             discreet_challenged_by: None,
             discreet_challenge_reason: None,
             promoted_from_private_amend_id: None,
+            dream_kind: crate::models::normalize_dream_kind(opts.dream_kind).map(str::to_string),
             thread_id: opts
                 .thread_id
                 .map(|s| s.trim().to_string())
@@ -4952,8 +5141,9 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 INSERT INTO episodes(
                     id, occurred_at, local_date, title, narrative, author_agent, visibility, category,
                     reconstructed, pinned, thread_id, tags_json, people_json, projects_json, significance, mood, created_at,
-                    epistemic_status, investigation_status, evidence_basis, evidence_ref, rival_refutation, reconsider_if
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+                    epistemic_status, investigation_status, evidence_basis, evidence_ref, rival_refutation, reconsider_if,
+                    dream_kind
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
                 ON CONFLICT(id) DO UPDATE SET
                     occurred_at = excluded.occurred_at,
                     local_date = excluded.local_date,
@@ -4975,7 +5165,8 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     evidence_basis = COALESCE(excluded.evidence_basis, episodes.evidence_basis),
                     evidence_ref = COALESCE(excluded.evidence_ref, episodes.evidence_ref),
                     rival_refutation = COALESCE(excluded.rival_refutation, episodes.rival_refutation),
-                    reconsider_if = COALESCE(excluded.reconsider_if, episodes.reconsider_if)
+                    reconsider_if = COALESCE(excluded.reconsider_if, episodes.reconsider_if),
+                    dream_kind = COALESCE(excluded.dream_kind, episodes.dream_kind)
                 "#,
                 params![
                     ep.id,
@@ -5001,6 +5192,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     ep.evidence_ref,
                     ep.rival_refutation,
                     ep.reconsider_if,
+                    ep.dream_kind,
                 ],
             )?;
             if let Some((ref p_ep, ref p_inv, ref p_eb, ref p_er, ref p_rr, ref p_rc)) =
@@ -11706,11 +11898,27 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         if kind != "episode" && kind != "chapter" {
             return Err(anyhow!("item_type must be 'episode' or 'chapter'"));
         }
-        if kind == "chapter" && (visibility.is_some() || discreet.is_some()) {
+        if kind == "chapter"
+            && (visibility.is_some() || discreet.is_some() || opts.dream_kind.is_some())
+        {
             return Err(anyhow!(
-                "visibility and discreet amendments only apply to episodes"
+                "visibility, discreet, and dream_kind amendments only apply to episodes"
             ));
         }
+        let normalized_dream_kind: Option<Option<String>> = match opts.dream_kind {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(raw)) if raw.trim().is_empty() => Some(None),
+            Some(Some(raw)) => match crate::models::normalize_dream_kind(Some(raw)) {
+                Some(valid) => Some(Some(valid.to_string())),
+                None => {
+                    return Err(anyhow!(
+                        "dream_kind must be 'dream', 'dream_lab', or null (got '{}')",
+                        raw.trim()
+                    ));
+                }
+            },
+        };
         let normalized_vis = match visibility.map(|v| v.trim().to_ascii_lowercase()) {
             None => None,
             Some(v) if v.is_empty() => None,
@@ -11737,10 +11945,11 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             && opts.archive.is_none()
             && normalized_vis.is_none()
             && discreet.is_none()
+            && normalized_dream_kind.is_none()
             && !has_rigor_edit
         {
             return Err(anyhow!(
-                "At least one of title, body, tags, pinned, caused_by, linked_to, archive, visibility, discreet, epistemic_status, investigation_status, evidence_basis, evidence_ref, rival_refutation, reconsider_if, or evidence_links must be provided"
+                "At least one of title, body, tags, pinned, caused_by, linked_to, archive, visibility, discreet, dream_kind, epistemic_status, investigation_status, evidence_basis, evidence_ref, rival_refutation, reconsider_if, or evidence_links must be provided"
             ));
         }
         if kind != "episode" && has_rigor_edit {
@@ -11961,6 +12170,14 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                         privacy_notes.push(format!("discreet: {d}"));
                     }
                 }
+                if let Some(ref target_dk) = normalized_dream_kind
+                    && ep.dream_kind != *target_dk
+                {
+                    let prev_dk = ep.dream_kind.as_deref().unwrap_or("none");
+                    let next_dk = target_dk.as_deref().unwrap_or("none");
+                    privacy_notes.push(format!("dream_kind: {prev_dk} -> {next_dk}"));
+                    ep.dream_kind = target_dk.clone();
+                }
                 if let Some(es) = new_ep_status {
                     ep.epistemic_status = Some(es);
                 }
@@ -11985,6 +12202,11 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 let effective_reason = if opts.reason.trim().is_empty() && !privacy_notes.is_empty()
                 {
                     privacy_notes.join("; ")
+                } else if !privacy_notes.is_empty()
+                    && normalized_dream_kind.is_some()
+                    && !opts.reason.contains("dream_kind:")
+                {
+                    format!("{} [{}]", opts.reason.trim(), privacy_notes.join("; "))
                 } else {
                     opts.reason.trim().to_string()
                 };
@@ -12011,8 +12233,9 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                          discreet_challenged_by = ?9, discreet_challenge_reason = ?10,
                          promoted_from_private_amend_id = ?11,
                          epistemic_status = ?12, investigation_status = ?13, evidence_basis = ?14,
-                         evidence_ref = ?15, rival_refutation = ?16, reconsider_if = ?17
-                     WHERE id = ?18",
+                         evidence_ref = ?15, rival_refutation = ?16, reconsider_if = ?17,
+                         dream_kind = ?18
+                     WHERE id = ?19",
                     params![
                         ep.title,
                         ep.narrative,
@@ -12031,6 +12254,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                         ep.evidence_ref,
                         ep.rival_refutation,
                         ep.reconsider_if,
+                        ep.dream_kind,
                         ep.id,
                     ],
                 )?;

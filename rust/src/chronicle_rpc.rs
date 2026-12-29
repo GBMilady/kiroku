@@ -120,66 +120,12 @@ fn normalize_visibility(vis: Option<String>) -> String {
     }
 }
 
-/// Canonical SQL predicate matching dream / sleep consolidation / Dream-Time / Dream Lab episodes.
+/// Canonical SQL predicate matching structurally stamped sleep / dream-lab episodes.
 /// Shared by `chronicle/list_episodes` (`dream_only = true`) and `chronicle/search` (`kind = "dream"`).
-const DREAM_EPISODE_SQL_PREDICATE: &str = "(
-    lower(tags_json) LIKE '%\"dream\"%'
-    OR lower(tags_json) LIKE '%\"dream-lab\"%'
-    OR lower(tags_json) LIKE '%\"dream-time\"%'
-    OR lower(tags_json) LIKE '%\"dreaming\"%'
-    OR lower(tags_json) LIKE '%\"sleep\"%'
-    OR lower(tags_json) LIKE '%\"sleep-consolidation\"%'
-    OR lower(tags_json) LIKE '%\"memory-consolidation\"%'
-    OR lower(tags_json) LIKE '%\"consolidation\"%'
-    OR lower(tags_json) LIKE '%\"reflection\"%'
-    OR lower(tags_json) LIKE '%\"morning-note\"%'
-    OR lower(title) LIKE '%dream%'
-    OR lower(title) LIKE '%sleep consolidation%'
-    OR lower(title) LIKE '%sleep pass%'
-    OR lower(title) LIKE '%morning episode%'
-    OR lower(title) LIKE '%morning note%'
-)";
+const DREAM_EPISODE_SQL_PREDICATE: &str = "dream_kind IN ('dream', 'dream_lab')";
 
-/// Classifies an episode into `"dream_lab"` (Pass 2 autonomous Dream-Time / Dream Lab /
-/// morning-note explorations), `"dream"` (Pass 1 sleep consolidation / reflection / dream passes),
-/// or `None` for ordinary episodes. Kept in strict parity with `DREAM_EPISODE_SQL_PREDICATE`.
-fn classify_dream_kind_from_tags(title: &str, tags: &[String]) -> Option<String> {
-    let title_lc = title.to_ascii_lowercase();
-    let has_tag = |needle: &str| tags.iter().any(|t| t.trim().eq_ignore_ascii_case(needle));
-
-    if has_tag("dream-lab")
-        || has_tag("dream-time")
-        || has_tag("dreaming")
-        || has_tag("morning-note")
-        || title_lc.contains("dream lab")
-        || title_lc.contains("dream-lab")
-        || title_lc.contains("dream-time")
-        || title_lc.contains("dream time")
-        || title_lc.contains("morning note")
-        || title_lc.contains("morning episode")
-    {
-        return Some("dream_lab".to_string());
-    }
-
-    if has_tag("dream")
-        || has_tag("sleep")
-        || has_tag("sleep-consolidation")
-        || has_tag("memory-consolidation")
-        || has_tag("consolidation")
-        || has_tag("reflection")
-        || title_lc.contains("dream")
-        || title_lc.contains("sleep consolidation")
-        || title_lc.contains("sleep pass")
-    {
-        return Some("dream".to_string());
-    }
-
-    None
-}
-
-fn classify_dream_kind(title: &str, tags_json: &str) -> Option<String> {
-    let tags: Vec<String> = serde_json::from_str(tags_json).unwrap_or_default();
-    classify_dream_kind_from_tags(title, &tags)
+fn normalize_dream_kind_opt(raw: Option<String>) -> Option<String> {
+    crate::models::normalize_dream_kind(raw.as_deref()).map(str::to_string)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1188,13 +1134,19 @@ fn rpc_list_episodes(
         } else {
             "0"
         };
+        let has_dream_kind = has_column(conn, "episodes", "dream_kind");
+        let dream_kind_col = if has_dream_kind { "dream_kind" } else { "NULL" };
         let status_clause = if has_rigor {
             "AND (?3 IS NULL OR epistemic_status = ?3 OR investigation_status = ?3)"
         } else {
             ""
         };
         let dream_clause = if dream_only {
-            format!("AND {DREAM_EPISODE_SQL_PREDICATE}")
+            if has_dream_kind {
+                format!("AND {DREAM_EPISODE_SQL_PREDICATE}")
+            } else {
+                "AND 0".to_string()
+            }
         } else {
             String::new()
         };
@@ -1218,7 +1170,7 @@ fn rpc_list_episodes(
             "SELECT id, occurred_at, local_date, title, narrative,
                     author_agent, category, significance, mood, pinned,
                     tags_json, people_json, projects_json,
-                    {rigor_cols}, {vis_col}, {discreet_col}
+                    {rigor_cols}, {vis_col}, {discreet_col}, {dream_kind_col}
              FROM episodes
              WHERE archived = 0
                AND (?1 IS NULL OR author_agent = ?1)
@@ -1522,8 +1474,11 @@ fn rpc_search(
             let ids = src.matching_rowids(&tx, &sq)?;
             counts.insert(src.kind.to_string(), ids.len());
             if src.kind == "episode" {
-                let dream_ids =
-                    src.matching_rowids_filtered(&tx, &sq, Some(DREAM_EPISODE_SQL_PREDICATE))?;
+                let dream_ids = if has_column(&tx, "episodes", "dream_kind") {
+                    src.matching_rowids_filtered(&tx, &sq, Some(DREAM_EPISODE_SQL_PREDICATE))?
+                } else {
+                    Vec::new()
+                };
                 counts.insert("dream".to_string(), dream_ids.len());
                 if kind == Some("dream") {
                     src.load_candidates(&tx, &sq, &dream_ids, &mut found)?;
@@ -1848,6 +1803,11 @@ fn query_top_hubs(conn: &Connection, limit: usize, offset: usize) -> Result<Vec<
     } else {
         "0"
     };
+    let ep_dream_expr = if has_column(conn, "episodes", "dream_kind") {
+        "e.dream_kind"
+    } else {
+        "NULL"
+    };
     let sql = format!(
         "WITH deg AS (
             SELECT src_id AS nid FROM causal_links
@@ -1877,9 +1837,9 @@ fn query_top_hubs(conn: &Connection, limit: usize, offset: usize) -> Result<Vec<
                     ELSE 0
                 END AS disc,
                 CASE
-                    WHEN e.id IS NOT NULL THEN COALESCE(e.tags_json, '[]')
+                    WHEN e.id IS NOT NULL THEN {ep_dream_expr}
                     ELSE NULL
-                END AS ep_tags
+                END AS ep_dream
          FROM counts c
          LEFT JOIN episodes e ON e.id = c.nid
          LEFT JOIN chapters ch ON ch.id = c.nid
@@ -1898,10 +1858,7 @@ fn query_top_hubs(conn: &Connection, limit: usize, offset: usize) -> Result<Vec<
                 let title: String = r.get(1)?;
                 let vis_raw: Option<String> = r.get(5)?;
                 let disc_i: i64 = r.get(6)?;
-                let ep_tags: Option<String> = r.get(7)?;
-                let dream_kind = ep_tags
-                    .as_deref()
-                    .and_then(|tj| classify_dream_kind(&title, tj));
+                let dream_raw: Option<String> = r.get(7)?;
                 Ok(HubNode {
                     id: r.get(0)?,
                     title,
@@ -1910,7 +1867,7 @@ fn query_top_hubs(conn: &Connection, limit: usize, offset: usize) -> Result<Vec<
                     degree: r.get(4)?,
                     visibility: normalize_visibility(vis_raw),
                     discreet: disc_i != 0,
-                    dream_kind,
+                    dream_kind: normalize_dream_kind_opt(dream_raw),
                 })
             },
         )?
@@ -2116,6 +2073,11 @@ fn rpc_full_constellation(store: &ChronicleStore) -> Result<CausalGraph> {
         } else {
             "0 AS discreet"
         };
+        let ep_dream_col = if has_column(conn, "episodes", "dream_kind") {
+            "e.dream_kind AS dream_kind"
+        } else {
+            "NULL AS dream_kind"
+        };
         let ep_sql = format!(
             "WITH deg AS (
                 SELECT src_id AS nid FROM causal_links
@@ -2128,11 +2090,10 @@ fn rpc_full_constellation(store: &ChronicleStore) -> Result<CausalGraph> {
              SELECT id, title, author_agent, local_date, category, narrative, pinned,
                     epistemic_status, investigation_status, evidence_basis,
                     evidence_ref, rival_refutation, reconsider_if,
-                    visibility, discreet, tags_json
+                    visibility, discreet, dream_kind
              FROM (
                 SELECT e.id, e.title, e.author_agent, e.local_date, e.category, e.narrative, e.pinned,
-                       e.occurred_at, {ep_rigor_cols}, {ep_vis_col}, {ep_discreet_col},
-                       COALESCE(e.tags_json, '[]') AS tags_json
+                       e.occurred_at, {ep_rigor_cols}, {ep_vis_col}, {ep_discreet_col}, {ep_dream_col}
                 FROM episodes e
                 LEFT JOIN counts d ON d.nid = e.id
                 WHERE e.archived = 0
@@ -2162,8 +2123,7 @@ fn rpc_full_constellation(store: &ChronicleStore) -> Result<CausalGraph> {
             };
             let vis_raw: Option<String> = r.get(13)?;
             let disc_i: i64 = r.get(14)?;
-            let tags_json: String = r.get(15)?;
-            let dream_kind = classify_dream_kind(&title, &tags_json);
+            let dream_raw: Option<String> = r.get(15)?;
             Ok(GraphNode {
                 id,
                 kind: "episode".to_string(),
@@ -2181,7 +2141,7 @@ fn rpc_full_constellation(store: &ChronicleStore) -> Result<CausalGraph> {
                 reconsider_if: r.get(12)?,
                 visibility: normalize_visibility(vis_raw),
                 discreet: disc_i != 0,
-                dream_kind,
+                dream_kind: normalize_dream_kind_opt(dream_raw),
             })
         })?;
         for n in ep_rows.flatten() {
@@ -2558,10 +2518,15 @@ fn load_episode_node_detail(
     } else {
         "0"
     };
+    let dream_col = if has_column(conn, "episodes", "dream_kind") {
+        "dream_kind"
+    } else {
+        "NULL"
+    };
     let sql = format!(
         "SELECT id, title, author_agent, local_date, occurred_at, category, significance,
                 mood, pinned, narrative, tags_json, projects_json, people_json,
-                {rigor_cols}, {vis_col}, {discreet_col}
+                {rigor_cols}, {vis_col}, {discreet_col}, {dream_col}
          FROM episodes
          WHERE id = ?1"
     );
@@ -2575,7 +2540,7 @@ fn load_episode_node_detail(
             let people_json: String = r.get(12)?;
             let vis_raw: Option<String> = r.get(19)?;
             let disc_i: i64 = r.get(20)?;
-            let dream_kind = classify_dream_kind_from_tags(&title, &tags);
+            let dream_raw: Option<String> = r.get(21)?;
             Ok(GraphNodeDetail {
                 id: r.get(0)?,
                 kind: "episode".to_string(),
@@ -2600,7 +2565,7 @@ fn load_episode_node_detail(
                 edges: Vec::new(),
                 visibility: normalize_visibility(vis_raw),
                 discreet: disc_i != 0,
-                dream_kind,
+                dream_kind: normalize_dream_kind_opt(dream_raw),
             })
         })
         .optional()?;
@@ -3026,9 +2991,14 @@ fn rpc_item_evidence(
             } else {
                 "0"
             };
+            let dream_col = if has_column(conn, "episodes", "dream_kind") {
+                "e.dream_kind"
+            } else {
+                "NULL"
+            };
             let sql = format!(
                 "SELECT e.id, e.title, e.author_agent, e.occurred_at, e.local_date, e.category,
-                        {vis_col}, {discreet_col}, COALESCE(e.tags_json, '[]')
+                        {vis_col}, {discreet_col}, {dream_col}
                  FROM chapter_episodes ce
                  JOIN episodes e ON e.id = ce.episode_id
                  WHERE ce.chapter_id = ?1 AND e.archived = 0
@@ -3039,8 +3009,7 @@ fn rpc_item_evidence(
                     let title: String = r.get(1)?;
                     let vis_raw: Option<String> = r.get(6)?;
                     let disc_i: i64 = r.get(7)?;
-                    let tags_json: String = r.get(8)?;
-                    let dream_kind = classify_dream_kind(&title, &tags_json);
+                    let dream_raw: Option<String> = r.get(8)?;
                     Ok(ChapterSourceEpisodeRow {
                         id: r.get(0)?,
                         title,
@@ -3050,7 +3019,7 @@ fn rpc_item_evidence(
                         category: r.get(5)?,
                         visibility: normalize_visibility(vis_raw),
                         discreet: disc_i != 0,
-                        dream_kind,
+                        dream_kind: normalize_dream_kind_opt(dream_raw),
                     })
                 })
             {
@@ -4116,7 +4085,7 @@ impl SearchSource {
         ids: &[i64],
         out: &mut Vec<SearchCandidate>,
     ) -> Result<()> {
-        let (vis_expr, discreet_expr, tags_expr) = match self.kind {
+        let (vis_expr, discreet_expr, dream_expr) = match self.kind {
             "episode" => (
                 if has_column(conn, "episodes", "visibility") {
                     "COALESCE(visibility, 'group')"
@@ -4128,17 +4097,21 @@ impl SearchSource {
                 } else {
                     "0"
                 },
-                "COALESCE(tags_json, '[]')",
+                if has_column(conn, "episodes", "dream_kind") {
+                    "dream_kind"
+                } else {
+                    "NULL"
+                },
             ),
             "fact" => (
                 "CASE WHEN lower(trim(scope)) NOT IN ('group', 'user', '') THEN 'private' ELSE 'group' END",
                 "0",
-                "''",
+                "NULL",
             ),
-            _ => ("'group'", "0", "''"),
+            _ => ("'group'", "0", "NULL"),
         };
         let sql = format!(
-            "SELECT {}, {}, {}, {}, {}, {}, {}, {}, {}, {vis_expr}, {discreet_expr}, {tags_expr} FROM {} WHERE rowid = ?1",
+            "SELECT {}, {}, {}, {}, {}, {}, {}, {}, {}, {vis_expr}, {discreet_expr}, {dream_expr} FROM {} WHERE rowid = ?1",
             self.id,
             self.title,
             self.body,
@@ -4158,9 +4131,9 @@ impl SearchSource {
                 let score = q.score(&title, &body, r.get(8)?) + self.tier_boost;
                 let vis_raw: Option<String> = r.get(9)?;
                 let disc_i: i64 = r.get(10)?;
-                let tags_json: String = r.get(11)?;
+                let dream_raw: Option<String> = r.get(11)?;
                 let dream_kind = if self.kind == "episode" {
-                    classify_dream_kind(&title, &tags_json)
+                    normalize_dream_kind_opt(dream_raw)
                 } else {
                     None
                 };
@@ -4432,9 +4405,14 @@ fn lookup_node(conn: &Connection, id: &str, hop: u8, has_rigor: bool) -> GraphNo
     } else {
         "NULL, NULL, NULL, NULL, NULL, NULL"
     };
+    let ep_dream_col = if has_column(conn, "episodes", "dream_kind") {
+        "dream_kind"
+    } else {
+        "NULL"
+    };
     let ep_sql = format!(
         "SELECT title, author_agent, local_date, category, narrative,
-                {ep_rigor_cols}, {ep_vis_col}, {ep_discreet_col}, COALESCE(tags_json, '[]')
+                {ep_rigor_cols}, {ep_vis_col}, {ep_discreet_col}, {ep_dream_col}
          FROM episodes WHERE id = ?1"
     );
     if let Ok(node) = conn.query_row(&ep_sql, params![id], |r| {
@@ -4442,8 +4420,7 @@ fn lookup_node(conn: &Connection, id: &str, hop: u8, has_rigor: bool) -> GraphNo
         let nar: String = r.get(4)?;
         let vis_raw: Option<String> = r.get(11)?;
         let disc_i: i64 = r.get(12)?;
-        let tags_json: String = r.get(13)?;
-        let dream_kind = classify_dream_kind(&title, &tags_json);
+        let dream_raw: Option<String> = r.get(13)?;
         Ok(GraphNode {
             id: id.to_string(),
             kind: "episode".to_string(),
@@ -4461,7 +4438,7 @@ fn lookup_node(conn: &Connection, id: &str, hop: u8, has_rigor: bool) -> GraphNo
             reconsider_if: r.get(10)?,
             visibility: normalize_visibility(vis_raw),
             discreet: disc_i != 0,
-            dream_kind,
+            dream_kind: normalize_dream_kind_opt(dream_raw),
         })
     }) {
         return node;
@@ -4593,16 +4570,20 @@ fn lookup_item_peer_meta(conn: &Connection, id: &str) -> PeerMeta {
     } else {
         "0"
     };
+    let ep_dream_col = if has_column(conn, "episodes", "dream_kind") {
+        "dream_kind"
+    } else {
+        "NULL"
+    };
     let ep_sql = format!(
-        "SELECT title, author_agent, occurred_at, {ep_vis_col}, {ep_discreet_col}, COALESCE(tags_json, '[]')
+        "SELECT title, author_agent, occurred_at, {ep_vis_col}, {ep_discreet_col}, {ep_dream_col}
          FROM episodes WHERE id = ?1"
     );
     if let Ok(meta) = conn.query_row(&ep_sql, params![id], |r| {
         let title: String = r.get(0)?;
         let vis_raw: Option<String> = r.get(3)?;
         let disc_i: i64 = r.get(4)?;
-        let tags_json: String = r.get(5)?;
-        let dream_kind = classify_dream_kind(&title, &tags_json);
+        let dream_raw: Option<String> = r.get(5)?;
         Ok(PeerMeta {
             kind: "episode".to_string(),
             title,
@@ -4610,7 +4591,7 @@ fn lookup_item_peer_meta(conn: &Connection, id: &str) -> PeerMeta {
             occurred_at: r.get(2)?,
             visibility: normalize_visibility(vis_raw),
             discreet: disc_i != 0,
-            dream_kind,
+            dream_kind: normalize_dream_kind_opt(dream_raw),
         })
     }) {
         return meta;
@@ -4683,7 +4664,7 @@ fn parse_episode_row(
     let link_count = *link_counts.get(&id).unwrap_or(&0);
     let vis_raw: Option<String> = r.get(19)?;
     let disc_i: i64 = r.get(20)?;
-    let dream_kind = classify_dream_kind_from_tags(&title, &tags);
+    let dream_raw: Option<String> = r.get(21)?;
     Ok(EpisodeRow {
         id,
         occurred_at: r.get(1)?,
@@ -4708,7 +4689,7 @@ fn parse_episode_row(
         reconsider_if: r.get(18)?,
         visibility: normalize_visibility(vis_raw),
         discreet: disc_i != 0,
-        dream_kind,
+        dream_kind: normalize_dream_kind_opt(dream_raw),
     })
 }
 

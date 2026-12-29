@@ -3996,7 +3996,7 @@
         const col = evidenceEdgeColor(edge.rel_type);
         relChip.style.borderColor = col;
         relChip.style.color = col;
-        er.append(dirTag, relChip, ...dreamBadges(edge, { compact: true }), ...privacyBadges(edge, { compact: true }), el('span', 'rigor-edge-title', edge.peer_title), el('span', 'mono-dim', edge.peer_kind));
+        er.append(dirTag, relChip, ...dreamBadges(edge), ...privacyBadges(edge), el('span', 'rigor-edge-title', edge.peer_title), el('span', 'mono-dim', edge.peer_kind));
         actionable(er, () => {
           switchView('graph', { load: false });
           loadGraph(edge.peer_id, true);

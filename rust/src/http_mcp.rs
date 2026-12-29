@@ -1355,7 +1355,7 @@ fn handle_http_connection(
             ));
             cors_headers.push((
                 "Access-Control-Allow-Headers",
-                "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, X-Kiroku-Agent-Id, X-Kiroku-Brief-Budget, X-Kiroku-Thread-Id".into(),
+                "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, X-Kiroku-Agent-Id, X-Kiroku-Brief-Budget, X-Kiroku-Thread-Id, X-Kiroku-Sleep-Origin".into(),
             ));
             cors_headers.push(("Access-Control-Expose-Headers", "Mcp-Session-Id".into()));
             write_simple_response(
@@ -1613,6 +1613,11 @@ fn handle_http_connection(
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
 
+                let sleep_origin = req
+                    .headers
+                    .get("x-kiroku-sleep-origin")
+                    .and_then(|s| crate::models::normalize_dream_kind(Some(s.as_str())));
+
                 let ctx = CallContext {
                     default_agent_id: default_agent_id.clone(),
                     thread_id,
@@ -1700,6 +1705,7 @@ fn handle_http_connection(
                                     &ctx,
                                     peer_is_loopback,
                                     Some(&state.daemon_sig),
+                                    sleep_origin,
                                 ) {
                                     replies.push(r);
                                 }
@@ -1737,6 +1743,7 @@ fn handle_http_connection(
                             &ctx,
                             peer_is_loopback,
                             Some(&state.daemon_sig),
+                            sleep_origin,
                         ) {
                             let body = serde_json::to_vec(&resp)?;
                             let h = with_resp_mac(&resp_headers, 200, &body);
@@ -1803,7 +1810,7 @@ pub fn dispatch_http_jsonrpc(
     ctx: &CallContext,
     peer_is_loopback: bool,
 ) -> Option<Value> {
-    dispatch_http_jsonrpc_with_sig(store, req, ctx, peer_is_loopback, None)
+    dispatch_http_jsonrpc_with_sig(store, req, ctx, peer_is_loopback, None, None)
 }
 
 fn dispatch_http_jsonrpc_with_sig(
@@ -1812,6 +1819,7 @@ fn dispatch_http_jsonrpc_with_sig(
     ctx: &CallContext,
     peer_is_loopback: bool,
     snapshotted_daemon_sig: Option<&str>,
+    sleep_origin: Option<&str>,
 ) -> Option<Value> {
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     if method.starts_with("chronicle/") || method == "daemon/status" {
@@ -1871,7 +1879,13 @@ fn dispatch_http_jsonrpc_with_sig(
                     | "kiroku_agents"
             )
         );
-    let resp = crate::mcp::handle_jsonrpc_message_with_locked_agent(store, req, ctx, locked_agent);
+    let resp = crate::mcp::handle_jsonrpc_message_with_options(
+        store,
+        req,
+        ctx,
+        locked_agent,
+        sleep_origin,
+    );
     if mutates_chronicle {
         crate::daemon::bump_chronicle_rev();
     }
@@ -1890,6 +1904,26 @@ pub fn forward_jsonrpc_over_http(
     session_id: &mut Option<String>,
     req: &Value,
 ) -> Result<Option<Value>> {
+    forward_jsonrpc_over_http_with_sleep_origin(
+        agent,
+        mcp_url,
+        token,
+        ctx,
+        session_id,
+        req,
+        crate::mcp::current_sleep_origin().as_deref(),
+    )
+}
+
+pub fn forward_jsonrpc_over_http_with_sleep_origin(
+    agent: &ureq::Agent,
+    mcp_url: &str,
+    token: &str,
+    ctx: &CallContext,
+    session_id: &mut Option<String>,
+    req: &Value,
+    sleep_origin: Option<&str>,
+) -> Result<Option<Value>> {
     let body_bytes = serde_json::to_vec(req)?;
     let target = request_target_from_url(mcp_url);
     let (auth_hdr, req_nonce) =
@@ -1907,6 +1941,9 @@ pub fn forward_jsonrpc_over_http(
     }
     if let Some(ref tid) = ctx.thread_id {
         builder = builder.set("X-Kiroku-Thread-Id", tid);
+    }
+    if let Some(origin) = crate::models::normalize_dream_kind(sleep_origin) {
+        builder = builder.set("X-Kiroku-Sleep-Origin", origin);
     }
     if let Some(ref sid) = *session_id {
         builder = builder.set("Mcp-Session-Id", sid);
@@ -2072,6 +2109,7 @@ pub fn run_mcp_http_bridge_with_options(
     let thread_id = ["T3_THREAD_ID", "OPENCODE_SESSION_ID", "CLAUDE_SESSION_ID"]
         .iter()
         .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()));
+    let sleep_origin = crate::mcp::current_sleep_origin();
     let ctx = CallContext {
         default_agent_id: config.default_agent_id.clone(),
         thread_id,
@@ -2093,7 +2131,15 @@ pub fn run_mcp_http_bridge_with_options(
             Err(_) => continue,
         };
         let is_tools_call = req.get("method").and_then(Value::as_str) == Some("tools/call");
-        match forward_jsonrpc_over_http(&agent, &mcp_url, token, &ctx, &mut session_id, &req) {
+        match forward_jsonrpc_over_http_with_sleep_origin(
+            &agent,
+            &mcp_url,
+            token,
+            &ctx,
+            &mut session_id,
+            &req,
+            sleep_origin.as_deref(),
+        ) {
             Ok(Some(mut resp)) => {
                 if is_tools_call {
                     crate::mcp::append_sleep_clock_notice_to_response(&mut resp);

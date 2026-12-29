@@ -10068,6 +10068,24 @@ fn format_startup_stall_excerpt(startup_stall_secs: u64) -> String {
     }
 }
 
+/// Unconditional structural sleep provenance env var injected into every `kiroku sleep` child
+/// process and generated MCP config (both Soft and Hard timeout modes).
+fn build_sleep_origin_envs(origin: &str) -> Vec<(String, String)> {
+    vec![("KIROKU_SLEEP_ORIGIN".to_string(), origin.to_string())]
+}
+
+/// Merge unconditional `KIROKU_SLEEP_ORIGIN` with optional Soft-mode sleep clock env vars.
+fn build_sleep_pass_envs(
+    limit_secs: u64,
+    mode: SleepTimeoutMode,
+    phase: &str,
+    origin: &str,
+) -> Vec<(String, String)> {
+    let mut envs = build_sleep_origin_envs(origin);
+    envs.extend(build_sleep_clock_envs(limit_secs, mode, phase));
+    envs
+}
+
 fn build_sleep_clock_envs(
     limit_secs: u64,
     mode: SleepTimeoutMode,
@@ -10654,7 +10672,12 @@ pub fn run_sleep_consolidation(
             let p1_clock_envs = if dry_run {
                 Vec::new()
             } else {
-                build_sleep_clock_envs(p1_timeout_secs, p1_timeout_mode, "pass1_consolidation")
+                build_sleep_pass_envs(
+                    p1_timeout_secs,
+                    p1_timeout_mode,
+                    "pass1_consolidation",
+                    "dream",
+                )
             };
             let p1_clock_refs: Vec<(&str, &str)> = p1_clock_envs
                 .iter()
@@ -10994,8 +11017,12 @@ pub fn run_sleep_consolidation(
                             p2_timeout_mode,
                             soft_grace_secs,
                         ));
-                        let p2_clock_envs =
-                            build_sleep_clock_envs(p2_timeout_secs, p2_timeout_mode, "pass2_dream");
+                        let p2_clock_envs = build_sleep_pass_envs(
+                            p2_timeout_secs,
+                            p2_timeout_mode,
+                            "pass2_dream",
+                            "dream_lab",
+                        );
                         let p2_clock_refs: Vec<(&str, &str)> = p2_clock_envs
                             .iter()
                             .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -11329,7 +11356,8 @@ pub fn run_sleep_consolidation(
             let run_clock_envs = if dry_run {
                 Vec::new()
             } else {
-                build_sleep_clock_envs(run_limit_secs, run_limit_mode, run_phase)
+                let run_origin = if dream_only { "dream_lab" } else { "dream" };
+                build_sleep_pass_envs(run_limit_secs, run_limit_mode, run_phase, run_origin)
             };
             let run_clock_refs: Vec<(&str, &str)> = run_clock_envs
                 .iter()
@@ -11582,8 +11610,12 @@ pub fn run_sleep_consolidation(
             } else {
                 SleepToolPolicy::KirokuOnly
             };
-            let drain_clock_envs =
-                build_sleep_clock_envs(p1_timeout_secs, p1_timeout_mode, "pass1_consolidation");
+            let drain_clock_envs = build_sleep_pass_envs(
+                p1_timeout_secs,
+                p1_timeout_mode,
+                "pass1_consolidation",
+                "dream",
+            );
             let drain_clock_refs: Vec<(&str, &str)> = drain_clock_envs
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -13541,6 +13573,76 @@ mod release_hygiene_and_upgrade_tests {
             claude_cfg["mcpServers"]["kiroku"]["env"]["KIROKU_SLEEP_PHASE"],
             "pass2_dream"
         );
+
+        // Issue #55: unconditional `KIROKU_SLEEP_ORIGIN` present in BOTH Soft and Hard modes
+        let hard_p1 =
+            build_sleep_pass_envs(300, SleepTimeoutMode::Hard, "pass1_consolidation", "dream");
+        assert_eq!(
+            hard_p1,
+            vec![("KIROKU_SLEEP_ORIGIN".to_string(), "dream".to_string())]
+        );
+        let soft_p2 =
+            build_sleep_pass_envs(600, SleepTimeoutMode::Soft, "pass2_dream", "dream_lab");
+        assert!(soft_p2.contains(&("KIROKU_SLEEP_ORIGIN".to_string(), "dream_lab".to_string())));
+        assert!(
+            soft_p2
+                .iter()
+                .any(|(k, _)| k == "KIROKU_SLEEP_SOFT_DEADLINE_EPOCH")
+        );
+
+        let hard_refs: Vec<(&str, &str)> = hard_p1
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let hard_claude_cfg: Value =
+            serde_json::from_str(&build_claude_sleep_mcp_config_with_envs(
+                "/bin/kiroku",
+                &["mcp"],
+                Some("/tmp/data"),
+                "neon",
+                &hard_refs,
+            ))
+            .unwrap();
+        assert_eq!(
+            hard_claude_cfg["mcpServers"]["kiroku"]["env"]["KIROKU_SLEEP_ORIGIN"],
+            "dream"
+        );
+
+        let td = tempfile::tempdir().unwrap();
+        let sb = prepare_hermetic_sleep_sandbox_with_envs(
+            "agy",
+            SleepToolPolicy::KirokuOnly,
+            "/bin/kiroku",
+            &td.path().to_string_lossy(),
+            "neon",
+            td.path(),
+            &hard_refs,
+        )
+        .unwrap()
+        .expect("agy sandbox hard");
+        let hard_agent_md = fs::read_to_string(&sb.config_path).unwrap();
+        assert!(hard_agent_md.contains("KIROKU_SLEEP_ORIGIN: \"dream\""));
+
+        // Daemon spawn env sanitizer must scrub ALL `KIROKU_SLEEP_*` vars
+        let mut daemon_cmd = std::process::Command::new("/bin/true");
+        let test_cfg = ChronicleConfig::from_env(Some(td.path().to_path_buf()), None);
+        crate::daemon::configure_spawned_daemon_embedder_env(&mut daemon_cmd, &test_cfg);
+        let removed_keys: Vec<String> = daemon_cmd
+            .get_envs()
+            .filter_map(|(k, v)| v.is_none().then(|| k.to_string_lossy().into_owned()))
+            .collect();
+        for expected_scrub in [
+            "KIROKU_SLEEP_ORIGIN",
+            "KIROKU_SLEEP_PHASE",
+            "KIROKU_SLEEP_SOFT_DEADLINE_EPOCH",
+            "KIROKU_SLEEP_SOFT_BUDGET_SECS",
+            "KIROKU_SLEEP_ACTIVITY_FILE",
+        ] {
+            assert!(
+                removed_keys.iter().any(|k| k == expected_scrub),
+                "expected daemon spawn to scrub {expected_scrub}, got {removed_keys:?}"
+            );
+        }
 
         let td = tempfile::tempdir().unwrap();
         let sb = prepare_hermetic_sleep_sandbox_with_envs(

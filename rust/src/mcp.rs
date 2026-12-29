@@ -29,6 +29,12 @@ pub struct CallContext {
     pub brief_budget: Option<usize>,
 }
 
+/// Read and strictly normalize `KIROKU_SLEEP_ORIGIN` from the current stdio process environment.
+pub fn current_sleep_origin() -> Option<String> {
+    let raw = std::env::var("KIROKU_SLEEP_ORIGIN").ok()?;
+    crate::models::normalize_dream_kind(Some(&raw)).map(str::to_string)
+}
+
 fn epistemic_status_write_schema() -> Value {
     json!({
         "type": ["string", "null"],
@@ -290,6 +296,7 @@ pub fn list_tools_json_with_rigor(rigor_enabled: bool) -> Value {
                         "visibility": { "type": ["string", "null"], "enum": ["group", "private", null] },
                         "discreet": { "type": ["boolean", "null"] },
                         "challenge_discreet": { "type": ["string", "null"] },
+                        "dream_kind": { "type": ["string", "null"], "enum": ["dream", "dream_lab", null], "description": "Optional author-only correction or clear for episode sleep/dream provenance ('dream' = Pass 1 sleep consolidation, 'dream_lab' = Pass 2 dream-time / dream lab, null = clear to ordinary waking episode). Episodes only." },
                         "caused_by": { "type": ["array", "null"], "items": { "type": "string" } },
                         "linked_to": { "type": ["array", "null"], "items": { "type": "string" } },
                         "archive": { "type": ["boolean", "null"] },
@@ -538,6 +545,17 @@ pub fn call_tool_with_locked_agent(
     args: &Value,
     ctx: &CallContext,
     locked_agent_id: Option<&str>,
+) -> (String, bool) {
+    call_tool_with_options(store, name, args, ctx, locked_agent_id, None)
+}
+
+pub fn call_tool_with_options(
+    store: &ChronicleStore,
+    name: &str,
+    args: &Value,
+    ctx: &CallContext,
+    locked_agent_id: Option<&str>,
+    sleep_origin: Option<&str>,
 ) -> (String, bool) {
     let resolved_locked = locked_agent_id
         .map(str::trim)
@@ -1197,6 +1215,7 @@ pub fn call_tool_with_locked_agent(
                         rival_refutation: str_opt(args, "rival_refutation"),
                         reconsider_if: str_opt(args, "reconsider_if"),
                         evidence_links: evidence_links.unwrap_or_default(),
+                        dream_kind: crate::models::normalize_dream_kind(sleep_origin),
                     };
                     store.record_episode_with_rigor(title, narrative, opts).map(
                         |(ep, rigor_hints, prior_art)| {
@@ -1431,6 +1450,15 @@ pub fn call_tool_with_locked_agent(
             if let Some(e) = scrub_type_err {
                 return (format!("Error: {e}"), true);
             }
+            let opt_dream_kind: anyhow::Result<Option<Option<&str>>> = match args.get("dream_kind")
+            {
+                None => Ok(None),
+                Some(Value::Null) => Ok(Some(None)),
+                Some(Value::String(s)) => Ok(Some(Some(s.as_str()))),
+                Some(_) => Err(anyhow::anyhow!(
+                    "dream_kind must be 'dream', 'dream_lab', or null"
+                )),
+            };
             match (
                 opt_str_strict("visibility"),
                 opt_bool_strict("discreet"),
@@ -1438,6 +1466,7 @@ pub fn call_tool_with_locked_agent(
                 opt_bool_strict("pinned"),
                 opt_bool_strict("archive"),
                 vec_evidence_links_opt(args, "evidence_links"),
+                opt_dream_kind,
             ) {
                 (
                     Ok(visibility),
@@ -1446,6 +1475,7 @@ pub fn call_tool_with_locked_agent(
                     Ok(pinned),
                     Ok(archive),
                     Ok(ev_links),
+                    Ok(dream_kind),
                 ) => {
                     let opts = AmendOpts {
                         title: str_present(args, "title"),
@@ -1465,6 +1495,7 @@ pub fn call_tool_with_locked_agent(
                         rival_refutation: str_present(args, "rival_refutation"),
                         reconsider_if: str_present(args, "reconsider_if"),
                         evidence_links: ev_links,
+                        dream_kind,
                     };
                     if let Some(ch_reason) = challenge_discreet {
                         if item_type.trim().to_ascii_lowercase() != "episode" {
@@ -1485,6 +1516,7 @@ pub fn call_tool_with_locked_agent(
                             || opts.rival_refutation.is_some()
                             || opts.reconsider_if.is_some()
                             || opts.evidence_links.is_some()
+                            || opts.dream_kind.is_some()
                             || visibility.is_some()
                             || discreet.is_some()
                         {
@@ -1502,12 +1534,13 @@ pub fn call_tool_with_locked_agent(
                             .map(|v| serde_json::to_string(&v).unwrap_or_default())
                     }
                 }
-                (Err(e), _, _, _, _, _)
-                | (_, Err(e), _, _, _, _)
-                | (_, _, Err(e), _, _, _)
-                | (_, _, _, Err(e), _, _)
-                | (_, _, _, _, Err(e), _)
-                | (_, _, _, _, _, Err(e)) => Err(e),
+                (Err(e), _, _, _, _, _, _)
+                | (_, Err(e), _, _, _, _, _)
+                | (_, _, Err(e), _, _, _, _)
+                | (_, _, _, Err(e), _, _, _)
+                | (_, _, _, _, Err(e), _, _)
+                | (_, _, _, _, _, Err(e), _)
+                | (_, _, _, _, _, _, Err(e)) => Err(e),
             }
         }
         "kiroku_agents" | "chronicle_agents" => {
@@ -1755,6 +1788,18 @@ pub fn handle_jsonrpc_message_with_locked_agent(
     ctx: &CallContext,
     locked_agent_id: Option<&str>,
 ) -> Option<Value> {
+    handle_jsonrpc_message_with_options(store, req, ctx, locked_agent_id, None)
+}
+
+/// Like [`handle_jsonrpc_message_with_locked_agent`], additionally propagating per-request
+/// structural sleep provenance (`"dream"` | `"dream_lab"`) without mutating `CallContext`.
+pub fn handle_jsonrpc_message_with_options(
+    store: &ChronicleStore,
+    req: &Value,
+    ctx: &CallContext,
+    locked_agent_id: Option<&str>,
+    sleep_origin: Option<&str>,
+) -> Option<Value> {
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let id = req.get("id").cloned();
 
@@ -1798,7 +1843,7 @@ pub fn handle_jsonrpc_message_with_locked_agent(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let (text, is_error) =
-                call_tool_with_locked_agent(store, name, &args, ctx, locked_agent_id);
+                call_tool_with_options(store, name, &args, ctx, locked_agent_id, sleep_origin);
             let mut content = vec![json!({ "type": "text", "text": text })];
             if let Some(notice) = current_sleep_clock_notice() {
                 content.push(json!({ "type": "text", "text": notice }));
