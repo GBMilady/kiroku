@@ -2508,11 +2508,12 @@ pub const UPGRADE_MILESTONES: &[UpgradeMilestone] = &[
     UpgradeMilestone {
         version: "1.5.0",
         schema_version: 5,
-        highlights: "Kiroku Chronicle desktop companion (daemon-owned RPC, zero-SQLite UI, #45), Schema v5 opt-in Research Rigor (#12), Daemon RAM Diet (-86.7% idle RAM, #47), per-lineage/shared sleep sandboxes, and soft dream deadlines.",
+        highlights: "Kiroku Chronicle desktop app (#45/#50-#54), Schema v5 Research Rigor (#12), Daemon RAM Diet (#47), boot clock & WAL fsync (#48/#49), sleep watchdog & macOS TCC signing (#52/#53), structural dream provenance (#55), digest-pinned source_refs (#56) & Tier-1 pkgs.",
         required_actions: &[],
         optional_actions: &[
             "Optional: enable opt-in Research Rigor via `[rigor] mode = \"advisory\"` (or `\"strict\"`) in `config.toml` or Kiroku Chronicle (`04 DREAMING`).",
             "Optional: tune `[embedder] idle_unload_secs` (default `300`s) and `[sleep]` soft/hard pass deadlines or per-lineage/shared sandboxes.",
+            "Optional: anchor reconstructed/backfill episodes to raw transcript spans via `source_refs` on `kiroku_record` / `kiroku_amend` and inspect coverage in `kiroku doctor`.",
         ],
         one_way_boundary: Some(
             "Schema v4 -> v5 (v1.4.12 and older refuse v5 DBs; downgrade requires restoring the verified v4-to-v5 pre-migration snapshot).",
@@ -2765,6 +2766,7 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
     let mut epistemic_integrity: Option<Value> = None;
     let mut epistemic_integrity_err: Option<String> = None;
     let mut source_anchors: Option<Value> = None;
+    let mut source_anchors_err: Option<String> = None;
 
     if db_exists {
         let conn = Connection::open_with_flags(
@@ -2790,8 +2792,9 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
                 Err(e) => epistemic_integrity_err = Some(e.to_string()),
             }
         }
-        if let Ok(sa) = crate::integrity::audit_source_anchors_conn(&conn) {
-            source_anchors = Some(sa);
+        match crate::integrity::audit_source_anchors_conn(&conn, config.integrity_key.as_deref()) {
+            Ok(sa) => source_anchors = Some(sa),
+            Err(e) => source_anchors_err = Some(e.to_string()),
         }
         let q = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
         let ep_active = q("SELECT COUNT(*) FROM episodes WHERE archived = 0");
@@ -3051,6 +3054,17 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
         warnings.push(format!(
             "Epistemic integrity check failed ({cnt} anomaly/ies detected — possible direct out-of-band DB edit or deletion). Run `kiroku verify` for details."
         ));
+    }
+    if let Some(ref e) = source_anchors_err {
+        warnings.push(format!("Source anchor audit errored: {e}"));
+    }
+    if let Some(ref sa) = source_anchors {
+        let mismatched = sa["anchors_mismatched"].as_u64().unwrap_or(0);
+        if mismatched > 0 {
+            warnings.push(format!(
+                "{mismatched} episode source_refs anchor(s) failed digest verification (mismatched or unsealed source) — inspect `source_anchors.issues`."
+            ));
+        }
     }
 
     let harness_sync = if env::var("KIROKU_SKIP_HARNESS_SYNC").ok().as_deref() == Some("1") {

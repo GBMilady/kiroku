@@ -3142,9 +3142,23 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
 
         let now = now_utc_iso();
         let mut updated = 0usize;
+        let mut skipped_tampered = 0usize;
         for (id, title, tags_json, narrative) in candidates {
             let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
             if let Some(dk) = Self::classify_legacy_dream_backfill(&title, &tags, &narrative) {
+                // P0 integrity guard: NEVER overwrite or re-seal an already-tampered episode
+                // during one-shot upgrade backfill (would launder out-of-band SQL tampering).
+                if crate::integrity::assert_item_unmodified_before_write(
+                    &tx,
+                    integrity_key,
+                    "episode",
+                    &id,
+                )
+                .is_err()
+                {
+                    skipped_tampered += 1;
+                    continue;
+                }
                 tx.execute(
                     "UPDATE episodes SET dream_kind = ?1 WHERE id = ?2 AND dream_kind IS NULL",
                     params![dk, &id],
@@ -3159,10 +3173,12 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 updated += 1;
             }
         }
-        tx.execute(
-            "INSERT OR REPLACE INTO kv_meta(key, value, updated_at) VALUES (?1, ?2, ?3)",
-            params![MARKER_KEY, updated.to_string(), &now],
-        )?;
+        if skipped_tampered == 0 {
+            tx.execute(
+                "INSERT OR REPLACE INTO kv_meta(key, value, updated_at) VALUES (?1, ?2, ?3)",
+                params![MARKER_KEY, updated.to_string(), &now],
+            )?;
+        }
         tx.commit()?;
 
         if updated > 0 {
@@ -4518,26 +4534,27 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     ));
                 }
             };
-            let (count, span_digest, _) =
-                crate::integrity::compute_source_span_conn(conn, &cid, start_step, end_step)?;
-            if count == 0 {
+            let span = crate::integrity::compute_source_span_conn(
+                conn, None, &cid, start_step, end_step, true,
+            )?;
+            if span.count == 0 {
                 return Err(anyhow!(
                     "source_refs[{idx}]: no raw_index turns found for conversation '{cid}' in steps {start_step}..={end_step}"
                 ));
             }
             resolved.push(SourceRef {
                 conversation_id: cid,
-                start_step,
-                end_step,
-                count,
-                span_digest,
+                start_step: span.actual_start_step,
+                end_step: span.actual_end_step,
+                count: span.count,
+                span_digest: span.span_digest,
             });
         }
         Ok(crate::models::canonicalize_source_refs(&resolved))
     }
 
-    /// Collect all `raw_index.conversation_id`s currently anchored by non-archived episodes so
-    /// automated T3 deduplication / cleanup never silently orphans valid episode source anchors.
+    /// Collect all `raw_index.conversation_id`s currently anchored by any episode (active or
+    /// archived) so automated T3 deduplication / cleanup never silently orphans valid anchors.
     fn anchored_raw_conversations_conn(conn: &Connection) -> Result<HashSet<String>> {
         let mut anchored = HashSet::new();
         let cols = Self::table_columns(conn, "episodes")?;
@@ -4545,7 +4562,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             return Ok(anchored);
         }
         let mut stmt = conn.prepare(
-            "SELECT source_refs_json FROM episodes WHERE archived = 0 AND source_refs_json IS NOT NULL AND source_refs_json != '[]'",
+            "SELECT source_refs_json FROM episodes WHERE source_refs_json IS NOT NULL AND source_refs_json != '[]'",
         )?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         for raw in rows.flatten() {
@@ -5051,12 +5068,8 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
             let tx = conn.transaction()?;
 
-            if !opts.source_refs.is_empty() {
-                ep.source_refs = Self::resolve_source_refs_conn(&tx, &opts.source_refs)?;
-            }
-
-            // Idempotency guard (Issue #24): resolve post-timeout retries cleanly to the
-            // already-committed episode instead of inserting silent duplicates.
+            // Idempotency guard (Issue #24): check BEFORE resolving `source_refs` so retries after
+            // a raw transcript purge still resolve cleanly to the already-committed episode.
             if !has_explicit_id {
                 if let Some(ref k) = idemp_key
                     && let Some(existing_id) = tx
@@ -5079,7 +5092,13 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 {
                     return Ok((existing_ep, Vec::new(), Vec::new()));
                 }
+            }
 
+            if !opts.source_refs.is_empty() {
+                ep.source_refs = Self::resolve_source_refs_conn(&tx, &opts.source_refs)?;
+            }
+
+            if !has_explicit_id {
                 // Short-window (120s) exact-match dedup when no explicit episode_id was given.
                 // Compares EVERY persisted field (including pinned, reconstructed, mood, thread_id,
                 // tags, people, projects, and resolved causal links) so distinct re-records with
@@ -5202,6 +5221,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                         || cand.evidence_ref != ep.evidence_ref
                         || cand.rival_refutation != ep.rival_refutation
                         || cand.reconsider_if != ep.reconsider_if
+                        || cand.dream_kind != ep.dream_kind
                         || cand.source_refs != ep.source_refs
                     {
                         return false;
@@ -11259,9 +11279,17 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                         obj.insert("status_transitions".into(), json!(status_transitions));
                     }
                     if !ep.source_refs.is_empty() {
+                        let ep_tampered = int_status == "tampered";
                         let mut checks = Vec::with_capacity(ep.source_refs.len());
                         for sref in &ep.source_refs {
-                            if let Ok(chk) = crate::integrity::verify_source_ref_conn(&conn, sref) {
+                            if let Ok(mut chk) = crate::integrity::verify_source_ref_conn(
+                                &conn,
+                                self.integrity_key(),
+                                sref,
+                            ) {
+                                if ep_tampered {
+                                    chk.status = "unsealed_source".to_string();
+                                }
                                 checks.push(chk);
                             }
                         }
@@ -11357,17 +11385,39 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     &ch.id,
                 )
                 .unwrap_or_else(|_| ("error".into(), None));
-                let mut inherited_srefs_raw: Vec<SourceRef> = Vec::new();
+                let mut inherited_pairs: Vec<(SourceRef, bool)> = Vec::new();
                 if let Ok(mut sref_stmt) = conn.prepare(
-                    "SELECT e.source_refs_json FROM episodes e JOIN chapter_episodes ce ON ce.episode_id = e.id WHERE ce.chapter_id = ?1 AND (e.visibility = 'group' OR e.author_agent = ?2) AND e.source_refs_json IS NOT NULL AND e.source_refs_json != '[]'",
-                ) && let Ok(rows) = sref_stmt.query_map(params![iid, caller], |r| r.get::<_, String>(0))
-                {
-                    for raw in rows.flatten() {
-                        inherited_srefs_raw.extend(crate::models::parse_source_refs_json(Some(&raw)));
+                    "SELECT e.id, e.source_refs_json
+                     FROM episodes e
+                     JOIN chapter_episodes ce ON ce.episode_id = e.id
+                     WHERE ce.chapter_id = ?1
+                       AND e.archived = 0
+                       AND (e.visibility = 'group' OR e.author_agent = ?2)
+                       AND e.source_refs_json IS NOT NULL
+                       AND e.source_refs_json != '[]'",
+                ) && let Ok(rows) = sref_stmt.query_map(params![iid, caller], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                }) {
+                    for (src_ep_id, raw) in rows.flatten() {
+                        let src_tampered = crate::integrity::verify_single_item(
+                            &conn,
+                            self.integrity_key(),
+                            "episode",
+                            &src_ep_id,
+                        )
+                        .map(|(st, _)| st == "tampered")
+                        .unwrap_or(false);
+                        for sref in crate::models::parse_source_refs_json(Some(&raw)) {
+                            inherited_pairs.push((sref, src_tampered));
+                        }
                     }
                 }
-                let inherited_source_refs =
-                    crate::models::canonicalize_source_refs(&inherited_srefs_raw);
+                let inherited_source_refs = crate::models::canonicalize_source_refs(
+                    &inherited_pairs
+                        .iter()
+                        .map(|(s, _)| s.clone())
+                        .collect::<Vec<_>>(),
+                );
                 let mut res = json!({
                     "found": true,
                     "caller_agent": caller,
@@ -11389,7 +11439,15 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 {
                     let mut checks = Vec::with_capacity(inherited_source_refs.len());
                     for sref in &inherited_source_refs {
-                        if let Ok(chk) = crate::integrity::verify_source_ref_conn(&conn, sref) {
+                        let any_tampered = inherited_pairs.iter().any(|(s, t)| s == sref && *t);
+                        if let Ok(mut chk) = crate::integrity::verify_source_ref_conn(
+                            &conn,
+                            self.integrity_key(),
+                            sref,
+                        ) {
+                            if any_tampered {
+                                chk.status = "unsealed_source".to_string();
+                            }
                             checks.push(chk);
                         }
                     }
@@ -12397,11 +12455,13 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 let effective_reason = if opts.reason.trim().is_empty() && !privacy_notes.is_empty()
                 {
                     privacy_notes.join("; ")
-                } else if !privacy_notes.is_empty()
-                    && normalized_dream_kind.is_some()
-                    && !opts.reason.contains("dream_kind:")
-                {
-                    format!("{} [{}]", opts.reason.trim(), privacy_notes.join("; "))
+                } else if !privacy_notes.is_empty() {
+                    let notes_str = privacy_notes.join("; ");
+                    if opts.reason.contains(&notes_str) {
+                        opts.reason.trim().to_string()
+                    } else {
+                        format!("{} [{}]", opts.reason.trim(), notes_str)
+                    }
                 } else {
                     opts.reason.trim().to_string()
                 };

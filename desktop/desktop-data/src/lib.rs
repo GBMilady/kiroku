@@ -195,6 +195,16 @@ pub struct SourceAnchorRow {
     pub thread_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_raw_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_occurred_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_author_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_model_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_thread_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -16715,6 +16725,37 @@ harness = "claude"
         assert_eq!(
             dream_ev.source_episodes[0].dream_kind.as_deref(),
             Some("dream")
+        );
+        assert!(legacy_ev.source_refs.is_empty());
+        assert!(dream_ev.source_refs.is_empty());
+
+        // 11. Issue #56: SourceAnchorRow backward-compat defaults & populated DTOs
+        let anchored_ev: ItemEvidenceDetails = serde_json::from_value(serde_json::json!({
+            "edges": [],
+            "transitions": [],
+            "source_refs": [{
+                "conversation_id": "conv-56",
+                "start_step": 0,
+                "end_step": 4,
+                "expected_count": 3,
+                "found_count": 3,
+                "span_digest": "deadbeef",
+                "status": "verified",
+                "thread_title": "Anchor Thread",
+                "first_raw_id": "conv-56:0",
+                "first_occurred_at": "2026-12-29T10:00:00Z",
+                "first_author_agent": "neon",
+                "first_workspace": "/tmp/ws",
+                "first_model_name": "gemini-4-neon",
+                "first_thread_kind": "direct"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(anchored_ev.source_refs.len(), 1);
+        assert_eq!(anchored_ev.source_refs[0].status, "verified");
+        assert_eq!(
+            anchored_ev.source_refs[0].first_author_agent.as_deref(),
+            Some("neon")
         );
 
         let dream_hit: SpotlightHit = serde_json::from_value(serde_json::json!({

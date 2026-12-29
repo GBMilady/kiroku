@@ -52,6 +52,7 @@
   --orange-rgb: 255 107 71;
   --sky-rgb: 82 200 255;
   --indigo-rgb: 168 181 255;
+  --crimson-rgb: 255 92 122;
   --on-accent: #070a10;
   --shade: rgba(0, 0, 0, 0.65);
   --cyan-glow: rgba(24, 236, 255, 0.45);
@@ -63,6 +64,7 @@
   --rose: #ff77bd;
   --sky: #52c8ff;
   --indigo: #a8b5ff;
+  --crimson: #ff5c7a;
   --emerald: #3ee8a8;
   --white: #ffffff;
   --inv-bg: #f4f7fc;
@@ -100,6 +102,7 @@
   --orange-rgb: 185 28 28;
   --sky-rgb: 3 105 161;
   --indigo-rgb: 67 56 202;
+  --crimson-rgb: 190 18 60;
   --on-accent: #ffffff;
   --shade: rgba(20, 23, 31, 0.16);
   --cyan-glow: rgba(15, 118, 110, 0.12);
@@ -107,6 +110,7 @@
   --amber: #b45309;
   --magenta: #7e22ce;
   --indigo: #4338ca;
+  --crimson: #be123c;
   --prism-cyber: linear-gradient(90deg, #0f766e 0%, #0369a1 52%, #7e22ce 100%);
   --prism-download: linear-gradient(90deg, #0f766e 0%, #0d9488 55%, #0369a1 100%);
   --prism-amber: linear-gradient(90deg, #c2410c 0%, #b45309 55%, #ca8a04 100%);
@@ -5013,10 +5017,11 @@ mark.hl { background: rgb(var(--cyan-rgb) / 0.2); color: var(--white); font-weig
   background: rgb(var(--amber-rgb, 255 190 59) / 0.12);
   color: var(--amber, #ffbe3b);
 }
-.anchor-pill.st-mismatch {
-  border-color: rgb(var(--crimson-rgb, 255 92 122) / 0.55);
-  background: rgb(var(--crimson-rgb, 255 92 122) / 0.12);
-  color: var(--crimson, #ff5c7a);
+.anchor-pill.st-mismatch,
+.anchor-pill.st-unsealed {
+  border-color: rgb(var(--crimson-rgb) / 0.55);
+  background: rgb(var(--crimson-rgb) / 0.12);
+  color: var(--crimson);
 }
 .reader-link-card {
   width: 100%; display: flex; flex-direction: column; align-items: stretch; gap: 5px;

@@ -3909,8 +3909,20 @@
         const row = el(clickable ? 'button' : 'div', `reader-anchor-row${clickable ? '' : ' is-static'}`);
         if (clickable) row.type = 'button';
         const st = String(ref.status || 'verified');
-        const stCls = st === 'verified' ? 'st-verified' : st === 'partial_or_purged' ? 'st-purged' : 'st-mismatch';
-        const stTxt = st === 'verified' ? 'VERIFIED' : st === 'partial_or_purged' ? 'PURGED' : 'MISMATCH';
+        const stCls = st === 'verified'
+          ? 'st-verified'
+          : st === 'partial_or_purged'
+            ? 'st-purged'
+            : st === 'unsealed_source'
+              ? 'st-unsealed'
+              : 'st-mismatch';
+        const stTxt = st === 'verified'
+          ? 'VERIFIED'
+          : st === 'partial_or_purged'
+            ? 'PURGED'
+            : st === 'unsealed_source'
+              ? 'UNSEALED'
+              : 'MISMATCH';
         const badge = el('span', `anchor-pill ${stCls}`, stTxt);
         const titleEl = el('span', 'reader-chapter-title', ref.thread_title || ref.conversation_id);
         const stepTxt = ref.start_step === ref.end_step
@@ -3920,13 +3932,17 @@
         row.append(badge, titleEl, spanEl);
         row.title = `${ref.conversation_id} · ${stepTxt} · ${stTxt} · ${String(ref.span_digest || '').slice(0, 16)}`;
         if (clickable) {
+          const occ = ref.first_occurred_at || '';
           row.addEventListener('click', () => openSpotHit({
             kind: 'raw',
             id: ref.first_raw_id,
             title: ref.thread_title || ref.conversation_id,
-            author_agent: '',
-            date: '',
-            occurred_at: '',
+            author_agent: ref.first_author_agent || '',
+            date: occ ? occ.slice(0, 10) : '',
+            occurred_at: occ,
+            meta: ref.first_workspace || '',
+            model_name: ref.first_model_name || '',
+            thread_kind: ref.first_thread_kind || '',
             excerpt: '',
           }));
         }
@@ -15850,9 +15866,13 @@
     if (known) return known;
     const slice = (hit.excerpt || '').replace(/^…\S*\s/, '').replace(/\s\S*…$/, '');
     for (const query of [slice, hit.title].filter(Boolean)) {
-      const rows = await invoke('list_raw_turns', { query, limit: 150 });
-      const found = rows.find((rt) => rt.id === hit.id);
-      if (found) return found;
+      try {
+        const rows = await invoke('list_raw_turns', { query, limit: 150 });
+        const found = rows.find((rt) => rt.id === hit.id);
+        if (found) return found;
+      } catch (_) {
+        // Fall through to synthetic turn hydration via get_raw_turn_content
+      }
     }
     // Still not in reach: the hit plus its id (`conversation:step`) is enough for the reader
     const cut = hit.id.lastIndexOf(':');
@@ -15861,13 +15881,13 @@
       conversation_id: cut > 0 ? hit.id.slice(0, cut) : hit.id,
       step_index: cut > 0 ? hit.id.slice(cut + 1) : '—',
       role: '',
-      local_date: hit.date,
-      occurred_at: hit.occurred_at,
+      local_date: hit.date || '',
+      occurred_at: hit.occurred_at || '',
       thread_title: hit.title,
       workspace: hit.meta,
-      author_agent: hit.author_agent,
-      model_name: '',
-      thread_kind: '',
+      author_agent: hit.author_agent || '',
+      model_name: hit.model_name || '',
+      thread_kind: hit.thread_kind || '',
       snippet: hit.excerpt || '',
       char_count: 0,
     };

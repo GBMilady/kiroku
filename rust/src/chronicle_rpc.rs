@@ -416,6 +416,16 @@ pub struct SourceAnchorRow {
     pub thread_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_raw_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_occurred_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_author_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_model_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_thread_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3044,9 +3054,10 @@ fn rpc_item_evidence(
             }
         }
 
+        let integrity_key = store.config.integrity_key.as_deref();
         let mut source_refs: Vec<SourceAnchorRow> = Vec::new();
         if has_table(conn, "episodes") && has_column(conn, "episodes", "source_refs_json") {
-            let mut raw_refs: Vec<crate::models::SourceRef> = Vec::new();
+            let mut raw_pairs: Vec<(crate::models::SourceRef, bool)> = Vec::new();
             if item_type == "episode" {
                 if let Ok(Some(raw_json)) = conn
                     .query_row(
@@ -3056,36 +3067,113 @@ fn rpc_item_evidence(
                     )
                     .optional()
                 {
-                    raw_refs.extend(crate::models::parse_source_refs_json(raw_json.as_deref()));
+                    let ep_tampered = crate::integrity::verify_single_item(
+                        conn,
+                        integrity_key,
+                        "episode",
+                        item_id,
+                    )
+                    .map(|(st, _)| st == "tampered")
+                    .unwrap_or(false);
+                    for sref in crate::models::parse_source_refs_json(raw_json.as_deref()) {
+                        raw_pairs.push((sref, ep_tampered));
+                    }
                 }
-            } else if item_type == "chapter"
-                && has_table(conn, "chapter_episodes")
-                && let Ok(mut stmt) = conn.prepare(
-                    "SELECT e.source_refs_json
+            } else if item_type == "chapter" && has_table(conn, "chapter_episodes") {
+                let vis_filter = if has_column(conn, "episodes", "visibility") {
+                    "AND COALESCE(e.visibility, 'group') = 'group'"
+                } else {
+                    ""
+                };
+                let sql = format!(
+                    "SELECT e.id, e.source_refs_json
                      FROM chapter_episodes ce
                      JOIN episodes e ON e.id = ce.episode_id
-                     WHERE ce.chapter_id = ?1 AND e.archived = 0
-                       AND e.source_refs_json IS NOT NULL AND e.source_refs_json != '[]'",
-                )
-                && let Ok(rows) = stmt.query_map(params![item_id], |r| r.get::<_, String>(0))
-            {
-                for raw in rows.flatten() {
-                    raw_refs.extend(crate::models::parse_source_refs_json(Some(&raw)));
+                     WHERE ce.chapter_id = ?1
+                       AND e.archived = 0
+                       {vis_filter}
+                       AND e.source_refs_json IS NOT NULL
+                       AND e.source_refs_json != '[]'"
+                );
+                if let Ok(mut stmt) = conn.prepare(&sql)
+                    && let Ok(rows) = stmt.query_map(params![item_id], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
+                {
+                    for (src_ep_id, raw) in rows.flatten() {
+                        let ep_tampered = crate::integrity::verify_single_item(
+                            conn,
+                            integrity_key,
+                            "episode",
+                            &src_ep_id,
+                        )
+                        .map(|(st, _)| st == "tampered")
+                        .unwrap_or(false);
+                        for sref in crate::models::parse_source_refs_json(Some(&raw)) {
+                            raw_pairs.push((sref, ep_tampered));
+                        }
+                    }
                 }
             }
-            let canonical_refs = crate::models::canonicalize_source_refs(&raw_refs);
+            let canonical_refs = crate::models::canonicalize_source_refs(
+                &raw_pairs
+                    .iter()
+                    .map(|(s, _)| s.clone())
+                    .collect::<Vec<_>>(),
+            );
             for sref in canonical_refs {
-                if let Ok(chk) = crate::integrity::verify_source_ref_conn(conn, &sref) {
-                    let first_raw_id: Option<String> = conn
+                let any_tampered = raw_pairs.iter().any(|(s, t)| s == &sref && *t);
+                if let Ok(mut chk) =
+                    crate::integrity::verify_source_ref_conn(conn, integrity_key, &sref)
+                {
+                    if any_tampered {
+                        chk.status = "unsealed_source".to_string();
+                    }
+                    let first_turn: Option<(
+                        String,
+                        Option<String>,
+                        Option<String>,
+                        Option<String>,
+                        Option<String>,
+                        Option<String>,
+                    )> = conn
                         .query_row(
-                            "SELECT id FROM raw_index
+                            "SELECT id, occurred_at, author_agent, workspace, model_name, thread_kind
+                             FROM raw_index
                              WHERE conversation_id = ?1 AND step_index BETWEEN ?2 AND ?3
                              ORDER BY step_index ASC LIMIT 1",
                             params![&sref.conversation_id, sref.start_step, sref.end_step],
-                            |r| r.get::<_, String>(0),
+                            |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, Option<String>>(1)?,
+                                    r.get::<_, Option<String>>(2)?,
+                                    r.get::<_, Option<String>>(3)?,
+                                    r.get::<_, Option<String>>(4)?,
+                                    r.get::<_, Option<String>>(5)?,
+                                ))
+                            },
                         )
                         .optional()
                         .unwrap_or(None);
+                    let (
+                        first_raw_id,
+                        first_occurred_at,
+                        first_author_agent,
+                        first_workspace,
+                        first_model_name,
+                        first_thread_kind,
+                    ) = match first_turn {
+                        Some((id, occ, auth, ws, model, tk)) => (
+                            Some(id),
+                            occ.filter(|s| !s.is_empty()),
+                            auth.filter(|s| !s.is_empty()),
+                            ws.filter(|s| !s.is_empty()),
+                            model.filter(|s| !s.is_empty()),
+                            tk.filter(|s| !s.is_empty()),
+                        ),
+                        None => (None, None, None, None, None, None),
+                    };
                     source_refs.push(SourceAnchorRow {
                         conversation_id: chk.conversation_id,
                         start_step: chk.start_step,
@@ -3096,6 +3184,11 @@ fn rpc_item_evidence(
                         status: chk.status,
                         thread_title: chk.thread_title,
                         first_raw_id,
+                        first_occurred_at,
+                        first_author_agent,
+                        first_workspace,
+                        first_model_name,
+                        first_thread_kind,
                     });
                 }
             }

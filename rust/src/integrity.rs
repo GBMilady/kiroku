@@ -2170,9 +2170,37 @@ pub fn verify_raw_conversation_intact(
     Ok(seen_any)
 }
 
+/// Key-independent canonical SHA-256 digest of a single `raw_index` turn's immutable
+/// content fields (`raw_index_anchor:v1`: `id`, `conversation_id`, `step_index`, `role`,
+/// `occurred_at`, `author_agent`, `content`). Excludes mutable re-ingest metadata
+/// (`thread_title`, `model_name`, `workspace`) so legitimate thread renames or model
+/// backfills never cause false anchor mismatches, while staying portable across HMAC
+/// enablement and key rotation (Issue #56).
+#[allow(clippy::too_many_arguments)]
+pub fn digest_raw_turn_anchor_content(
+    id: &str,
+    conversation_id: &str,
+    step_index: i64,
+    role: &str,
+    occurred_at: &str,
+    author_agent: &str,
+    content: &str,
+) -> String {
+    let step = step_index.to_string();
+    let payload = canonical_bytes(&[
+        "raw_index_anchor:v1",
+        id,
+        conversation_id,
+        &step,
+        role,
+        occurred_at,
+        author_agent,
+        content,
+    ]);
+    sha256_hex(&payload)
+}
+
 /// Key-independent canonical SHA-256 digest of a single `raw_index` turn (`raw_index:v2`).
-/// Used for episode `source_refs` span pinning so enabling HMAC or rotating integrity keys
-/// never causes false anchor drift across historical episodes (Issue #56).
 #[allow(clippy::too_many_arguments)]
 pub fn digest_raw_turn_unkeyed(
     id: &str,
@@ -2203,7 +2231,7 @@ pub fn digest_raw_turn_unkeyed(
 
 /// Domain-separated, length-prefixed ordered SHA-256 digest over a `raw_index` turn span
 /// (`kiroku-source-span-v1`). Binds `conversation_id`, `[start_step, end_step]`, `count`,
-/// and every `(step_index, unkeyed_turn_digest)` pair in ascending step order.
+/// and every `(step_index, immutable_turn_digest)` pair in ascending step order.
 pub fn digest_source_span(
     conversation_id: &str,
     start_step: i64,
@@ -2229,6 +2257,19 @@ pub fn digest_source_span(
     sha256_hex(&buf)
 }
 
+/// Computed span summary over live `raw_index` rows in `(conversation_id, start_step..=end_step)`.
+#[derive(Debug, Clone)]
+pub struct ComputedSourceSpan {
+    pub count: i64,
+    pub actual_start_step: i64,
+    pub actual_end_step: i64,
+    pub span_digest: String,
+    pub thread_title: Option<String>,
+    /// False if any surviving row failed its own stored `raw_index.content_sha256` verification
+    /// (catches partial-purge + surviving-turn-alteration attacks).
+    pub surviving_rows_tampered: bool,
+}
+
 /// Live verification status of a single `SourceRef` anchor against `raw_index`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SourceRefCheckResult {
@@ -2238,24 +2279,28 @@ pub struct SourceRefCheckResult {
     pub expected_count: i64,
     pub found_count: i64,
     pub span_digest: String,
-    /// `"verified"` | `"partial_or_purged"` | `"mismatched"`
+    /// `"verified"` | `"partial_or_purged"` | `"mismatched"` | `"unsealed_source"`
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_title: Option<String>,
 }
 
-/// Compute `(found_count, span_digest, thread_title)` over `raw_index` rows in
+/// Compute span digest and actual `[min_step, max_step]` bounds over `raw_index` rows in
 /// `(conversation_id, start_step..=end_step)` ordered by `step_index ASC`.
-/// Returns `Ok((0, String::new(), None))` when no rows exist in the range.
+/// When `clamp_bounds_for_digest` is true (write-time resolution), clamps the span digest
+/// preimage to `[actual_start_step, actual_end_step]` so anchoring a live conversation with a
+/// wide requested `end_step` never breaks when future turns are appended.
 pub fn compute_source_span_conn(
     conn: &Connection,
+    key: Option<&[u8]>,
     conversation_id: &str,
     start_step: i64,
     end_step: i64,
-) -> Result<(i64, String, Option<String>)> {
+    clamp_bounds_for_digest: bool,
+) -> Result<ComputedSourceSpan> {
     let mut stmt = conn.prepare(
         "SELECT id, conversation_id, step_index, role, occurred_at, author_agent, model_name,
-                thread_title, workspace, content
+                thread_title, workspace, content, content_sha256
          FROM raw_index
          WHERE conversation_id = ?1 AND step_index BETWEEN ?2 AND ?3
          ORDER BY step_index ASC",
@@ -2272,42 +2317,100 @@ pub fn compute_source_span_conn(
             r.get::<_, String>(7)?,
             r.get::<_, String>(8)?,
             get_raw_content_col(r, 9)?,
+            r.get::<_, String>(10)?,
         ))
     })?;
 
     let mut step_digests: Vec<(i64, String)> = Vec::new();
     let mut title_out: Option<String> = None;
+    let mut actual_start_step = start_step;
+    let mut actual_end_step = end_step;
+    let mut surviving_rows_tampered = false;
     for r in rows {
-        let (id, cid, step, role, occ, author, model, title, ws, content) = r?;
+        let (id, cid, step, role, occ, author, model, title, ws, content, stored_sha) = r?;
+        if step_digests.is_empty() {
+            actual_start_step = step;
+        }
+        actual_end_step = step;
         if title_out.is_none() && !title.trim().is_empty() {
             title_out = Some(title.clone());
         }
-        let d = digest_raw_turn_unkeyed(
-            &id, &cid, step, &role, &occ, &author, &model, &title, &ws, &content,
-        );
+        if !stored_sha.is_empty() {
+            match verify_raw_turn_stored_digest(
+                &stored_sha,
+                key,
+                &id,
+                &cid,
+                step,
+                &role,
+                &occ,
+                &author,
+                &model,
+                &title,
+                &ws,
+                &content,
+            ) {
+                Ok(true) => {}
+                Ok(false) => surviving_rows_tampered = true,
+                Err("hmac_key_missing" | "hmac_key_mismatch") => {
+                    // Key unavailable or rotated — stay portable for span verification.
+                }
+                Err(_) => surviving_rows_tampered = true,
+            }
+        }
+        let d = digest_raw_turn_anchor_content(&id, &cid, step, &role, &occ, &author, &content);
         step_digests.push((step, d));
     }
     let count = step_digests.len() as i64;
     if count == 0 {
-        return Ok((0, String::new(), None));
+        return Ok(ComputedSourceSpan {
+            count: 0,
+            actual_start_step: start_step,
+            actual_end_step: end_step,
+            span_digest: String::new(),
+            thread_title: None,
+            surviving_rows_tampered: false,
+        });
     }
-    let span_digest = digest_source_span(conversation_id, start_step, end_step, &step_digests);
-    Ok((count, span_digest, title_out))
+    let (h_start, h_end) = if clamp_bounds_for_digest {
+        (actual_start_step, actual_end_step)
+    } else {
+        (start_step, end_step)
+    };
+    let span_digest = digest_source_span(conversation_id, h_start, h_end, &step_digests);
+    Ok(ComputedSourceSpan {
+        count,
+        actual_start_step,
+        actual_end_step,
+        span_digest,
+        thread_title: title_out,
+        surviving_rows_tampered,
+    })
 }
 
-/// Verify a single digest-pinned `SourceRef` against live `raw_index` rows using a 3-state taxonomy:
+/// Verify a single digest-pinned `SourceRef` against live `raw_index` rows:
 /// - `"verified"`: exact row count matches and recomputed `kiroku-source-span-v1` digest matches
-/// - `"partial_or_purged"`: fewer rows present than at authoring time (operator purge / partial removal)
-/// - `"mismatched"`: unexpected row count expansion, corrupt content blob, or in-place alteration
+/// - `"partial_or_purged"`: fewer rows present than at authoring time AND all surviving rows pass
+///   their own stored `raw_index` digest checks (legitimate operator purge)
+/// - `"mismatched"`: digest mismatch, unexpected extra rows, corrupt content blob, or a surviving
+///   row in a partial span failed its stored digest check (partial-purge + alteration)
 pub fn verify_source_ref_conn(
     conn: &Connection,
+    key: Option<&[u8]>,
     sref: &crate::models::SourceRef,
 ) -> Result<SourceRefCheckResult> {
-    match compute_source_span_conn(conn, &sref.conversation_id, sref.start_step, sref.end_step) {
-        Ok((found_count, actual_digest, thread_title)) => {
-            let status = if found_count == sref.count && actual_digest == sref.span_digest {
+    match compute_source_span_conn(
+        conn,
+        key,
+        &sref.conversation_id,
+        sref.start_step,
+        sref.end_step,
+        false,
+    ) {
+        Ok(span) => {
+            let status = if span.count == sref.count && span.span_digest == sref.span_digest {
                 "verified"
-            } else if found_count < sref.count {
+            } else if span.count < sref.count && !span.surviving_rows_tampered {
                 "partial_or_purged"
             } else {
                 "mismatched"
@@ -2317,10 +2420,10 @@ pub fn verify_source_ref_conn(
                 start_step: sref.start_step,
                 end_step: sref.end_step,
                 expected_count: sref.count,
-                found_count,
+                found_count: span.count,
                 span_digest: sref.span_digest.clone(),
                 status: status.to_string(),
-                thread_title,
+                thread_title: span.thread_title,
             })
         }
         Err(_) => Ok(SourceRefCheckResult {
@@ -2337,8 +2440,8 @@ pub fn verify_source_ref_conn(
 }
 
 /// Informational source-anchor coverage and health report for `kiroku doctor` (Issue #56).
-/// Purely informational — unanchored episodes never fail verification.
-pub fn audit_source_anchors_conn(conn: &Connection) -> Result<Value> {
+/// Unanchored episodes never fail verification; mismatched or tampered-source anchors are surfaced.
+pub fn audit_source_anchors_conn(conn: &Connection, key: Option<&[u8]>) -> Result<Value> {
     let has_col = table_has_column(conn, "episodes", "source_refs_json")?;
     let mut episodes_total: i64 = 0;
     let mut episodes_anchored: i64 = 0;
@@ -2379,9 +2482,15 @@ pub fn audit_source_anchors_conn(conn: &Connection) -> Result<Value> {
         if reconstructed != 0 {
             reconstructed_anchored += 1;
         }
+        let ep_tampered = verify_single_item(conn, key, "episode", &ep_id)
+            .map(|(st, _)| st == "tampered")
+            .unwrap_or(false);
         for sref in &refs {
             anchors_total += 1;
-            let chk = verify_source_ref_conn(conn, sref)?;
+            let mut chk = verify_source_ref_conn(conn, key, sref)?;
+            if ep_tampered {
+                chk.status = "unsealed_source".to_string();
+            }
             match chk.status.as_str() {
                 "verified" => anchors_verified += 1,
                 "partial_or_purged" => {

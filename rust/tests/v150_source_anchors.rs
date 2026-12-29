@@ -4,7 +4,7 @@ use kiroku::integrity::{
     RigorSealFields, audit_source_anchors_conn, digest_episode_with_privacy_rigor_and_dream,
     digest_episode_with_source_refs, digest_source_span, verify_integrity, verify_source_ref_conn,
 };
-use kiroku::mcp::{CallContext, handle_jsonrpc_message};
+use kiroku::mcp::{CallContext, handle_jsonrpc_message, list_tools_json_with_rigor};
 use kiroku::models::{RawTurn, SourceRefInput};
 use kiroku::setup::run_doctor;
 use kiroku::storage::{AmendOpts, ChronicleStore, RecordEpisodeOpts};
@@ -275,6 +275,8 @@ fn test_source_refs_span_hashing_zero_reseal_and_mcp_roundtrip() {
         ep_ev["source_refs"][1]["thread_title"],
         "Anchor Spec Thread"
     );
+    assert_eq!(ep_ev["source_refs"][1]["first_author_agent"], "neon");
+    assert_eq!(ep_ev["source_refs"][1]["first_workspace"], "/tmp/ws");
 
     let ch_ev = chronicle_dispatch(
         &store,
@@ -368,8 +370,12 @@ fn test_source_refs_three_state_doctor_tamper_and_hmac_portability() {
         stored_raw_sha.starts_with("hmac:"),
         "expected hmac-keyed raw_index row, got {stored_raw_sha}"
     );
-    let chk_ok = verify_source_ref_conn(&conn, pinned).unwrap();
+    let key_ref = cfg.integrity_key.as_deref();
+    let chk_ok = verify_source_ref_conn(&conn, key_ref, pinned).unwrap();
     assert_eq!(chk_ok.status, "verified");
+    // Also verify key-independent verification when no key is passed.
+    let chk_ok_nokey = verify_source_ref_conn(&conn, None, pinned).unwrap();
+    assert_eq!(chk_ok_nokey.status, "verified");
 
     // State 2: In-place content alteration (same row count = 3, digest disagrees) => "mismatched".
     conn.execute(
@@ -377,12 +383,25 @@ fn test_source_refs_three_state_doctor_tamper_and_hmac_portability() {
         [],
     )
     .unwrap();
-    let chk_mismatch = verify_source_ref_conn(&conn, pinned).unwrap();
+    let chk_mismatch = verify_source_ref_conn(&conn, key_ref, pinned).unwrap();
     assert_eq!(chk_mismatch.status, "mismatched");
     assert_eq!(chk_mismatch.found_count, 3);
-    let audit_mis = audit_source_anchors_conn(&conn).unwrap();
+    let audit_mis = audit_source_anchors_conn(&conn, key_ref).unwrap();
     assert_eq!(audit_mis["anchors_mismatched"], 1);
     assert_eq!(audit_mis["issues"][0]["status"], "mismatched");
+
+    // Doctor MUST surface warning (ok=false) when anchors_mismatched > 0.
+    let doc_mis = run_doctor(&cfg).unwrap();
+    assert_eq!(doc_mis["ok"], json!(false));
+    assert!(
+        doc_mis["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("source_refs anchor")),
+        "expected doctor warning on mismatched anchor, got: {}",
+        doc_mis["warnings"]
+    );
 
     // Restore turn 1 and partially purge turn 2 (operator purge: found_count < expected_count) => "partial_or_purged".
     conn.execute(
@@ -392,11 +411,11 @@ fn test_source_refs_three_state_doctor_tamper_and_hmac_portability() {
     .unwrap();
     conn.execute("DELETE FROM raw_index WHERE id = 'conv-hmac:2'", [])
         .unwrap();
-    let chk_purged = verify_source_ref_conn(&conn, pinned).unwrap();
+    let chk_purged = verify_source_ref_conn(&conn, key_ref, pinned).unwrap();
     assert_eq!(chk_purged.status, "partial_or_purged");
     assert_eq!(chk_purged.found_count, 2);
     assert_eq!(chk_purged.expected_count, 3);
-    let audit_purged = audit_source_anchors_conn(&conn).unwrap();
+    let audit_purged = audit_source_anchors_conn(&conn, key_ref).unwrap();
     assert_eq!(audit_purged["anchors_partial_or_purged"], 1);
     assert_eq!(audit_purged["anchors_mismatched"], 0);
 }
@@ -581,4 +600,380 @@ fn test_source_refs_validation_rejects_bad_inputs() {
         }),
     );
     assert!(is_err);
+}
+
+#[test]
+fn test_p0_dream_backfill_refuses_to_launder_tampered_episode() {
+    let td = TempDir::new().unwrap();
+    let cfg = test_cfg(&td);
+    let ep_id = {
+        let store = ChronicleStore::open(cfg.clone()).unwrap();
+        let ep = store
+            .record_episode(
+                "Ordinary Engineering Note",
+                "Original sealed waking narrative.",
+                RecordEpisodeOpts {
+                    author_agent: Some("neon"),
+                    embed: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(ep.dream_kind.is_none());
+        ep.id
+    };
+
+    // Out-of-band attacker edits the narrative to match the legacy dream classifier AND simulates
+    // a pre-v1.5 DB opening for the first time (no dream_kind_backfill_v1 marker).
+    {
+        let conn = Connection::open(cfg.db_path()).unwrap();
+        conn.execute(
+            "UPDATE episodes SET narrative = 'Sleep pass: attacker injected narrative' WHERE id = ?1",
+            params![&ep_id],
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM kv_meta WHERE key = 'dream_kind_backfill_v1'",
+            [],
+        )
+        .unwrap();
+        let pre = verify_integrity(&conn, &cfg.data_dir, None, None, true).unwrap();
+        assert_eq!(pre["ok"], json!(false), "tamper must fail before reopen");
+    }
+
+    // Re-opening runs backfill_dream_kind_once_conn — MUST skip the tampered row and NOT launder it.
+    let _reopened = ChronicleStore::open(cfg.clone()).unwrap();
+    let conn = Connection::open(cfg.db_path()).unwrap();
+    let post = verify_integrity(&conn, &cfg.data_dir, None, None, true).unwrap();
+    assert_eq!(
+        post["ok"],
+        json!(false),
+        "P0 regression: dream backfill laundered a tampered episode: {post}"
+    );
+    let dk: Option<String> = conn
+        .query_row(
+            "SELECT dream_kind FROM episodes WHERE id = ?1",
+            params![&ep_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        dk.is_none(),
+        "tampered row must not have dream_kind stamped"
+    );
+}
+
+#[test]
+fn test_p1_partial_purge_plus_edit_thread_rename_and_end_step_clamping() {
+    let td = TempDir::new().unwrap();
+    let cfg = test_cfg(&td);
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+
+    // Seed 3 turns (0, 1, 2) for A1 + A2, and 2 turns (0, 1) for A3 clamping.
+    store
+        .index_raw_turns(
+            &[
+                make_turn("conv-p1", 0, "user", "Turn zero", "Initial Title"),
+                make_turn("conv-p1", 1, "assistant", "Turn one", "Initial Title"),
+                make_turn("conv-p1", 2, "user", "Turn two", "Initial Title"),
+                make_turn("conv-live", 0, "user", "Live zero", "Live Thread"),
+                make_turn("conv-live", 1, "assistant", "Live one", "Live Thread"),
+            ],
+            false,
+        )
+        .unwrap();
+
+    // A3: Anchor steps 0..=10 on a 2-turn live conversation -> must clamp end_step to 1!
+    let ep_live = store
+        .record_episode(
+            "Live Conversation Anchor",
+            "Anchored while conversation is still active.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                embed: false,
+                source_refs: vec![SourceRefInput {
+                    raw_id: None,
+                    conversation_id: Some("conv-live".into()),
+                    start_step: Some(0),
+                    end_step: Some(10),
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(ep_live.source_refs[0].start_step, 0);
+    assert_eq!(ep_live.source_refs[0].end_step, 1);
+    assert_eq!(ep_live.source_refs[0].count, 2);
+
+    // Append step 2 normally -> clamped anchor 0..=1 MUST remain "verified"!
+    store
+        .index_raw_turns(
+            &[make_turn(
+                "conv-live",
+                2,
+                "user",
+                "Live two appended later",
+                "Live Thread",
+            )],
+            false,
+        )
+        .unwrap();
+    {
+        let conn = Connection::open(cfg.db_path()).unwrap();
+        let chk = verify_source_ref_conn(&conn, None, &ep_live.source_refs[0]).unwrap();
+        assert_eq!(chk.status, "verified");
+    }
+
+    // A2: Rename thread_title & update model_name via normal index_raw_turns -> MUST stay "verified"!
+    let ep_p1 = store
+        .record_episode(
+            "P1 Span Test",
+            "Pinned across 0..=2.",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                embed: false,
+                source_refs: vec![SourceRefInput {
+                    raw_id: None,
+                    conversation_id: Some("conv-p1".into()),
+                    start_step: Some(0),
+                    end_step: Some(2),
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut renamed = make_turn(
+        "conv-p1",
+        1,
+        "assistant",
+        "Turn one",
+        "Renamed Thread Title",
+    );
+    renamed.model_name = "gemini-4-neon-updated".to_string();
+    renamed.workspace = "/tmp/ws-moved".to_string();
+    store.index_raw_turns(&[renamed], false).unwrap();
+    {
+        let conn = Connection::open(cfg.db_path()).unwrap();
+        let chk = verify_source_ref_conn(&conn, None, &ep_p1.source_refs[0]).unwrap();
+        assert_eq!(
+            chk.status, "verified",
+            "mutable metadata re-ingest must not break anchor"
+        );
+    }
+
+    // A1: Delete turn 2 AND tamper turn 1 in place -> MUST report "mismatched", NOT "partial_or_purged"!
+    {
+        let conn = Connection::open(cfg.db_path()).unwrap();
+        conn.execute("DELETE FROM raw_index WHERE id = 'conv-p1:2'", [])
+            .unwrap();
+        conn.execute(
+            "UPDATE raw_index SET content = 'Silently tampered survivor' WHERE id = 'conv-p1:1'",
+            [],
+        )
+        .unwrap();
+        let chk = verify_source_ref_conn(&conn, None, &ep_p1.source_refs[0]).unwrap();
+        assert_eq!(
+            chk.status, "mismatched",
+            "partial purge + surviving turn alteration must report mismatched"
+        );
+    }
+}
+
+#[test]
+fn test_p2_forged_anchor_unsealed_idempotency_after_purge_amend_reason_dedup_and_rigor_off() {
+    let td = TempDir::new().unwrap();
+    let cfg = test_cfg(&td);
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+
+    store
+        .index_raw_turns(
+            &[
+                make_turn("conv-p2", 0, "user", "First turn", "P2 Thread"),
+                make_turn("conv-p2", 1, "assistant", "Second turn", "P2 Thread"),
+            ],
+            false,
+        )
+        .unwrap();
+
+    // 1. rigor=off retains source_refs on kiroku_record and kiroku_amend.
+    let tools_off = list_tools_json_with_rigor(false);
+    for tname in ["kiroku_record", "kiroku_amend"] {
+        let tool = tools_off["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == tname)
+            .unwrap();
+        assert!(
+            tool["inputSchema"]["properties"]
+                .get("source_refs")
+                .is_some(),
+            "{tname} must expose source_refs even when rigor is off"
+        );
+    }
+
+    // 2. idempotency_key retry succeeds even after referenced raw turn is deleted.
+    let (first_rec, is_err) = mcp_call(
+        &store,
+        "neon",
+        "kiroku_record",
+        json!({
+            "title": "Idempotent Anchored Episode",
+            "narrative": "Recorded with idempotency_key.",
+            "idempotency_key": "idem-anchor-1",
+            "source_refs": ["conv-p2:0"]
+        }),
+    );
+    assert!(!is_err, "initial record failed: {first_rec}");
+    let idem_ep_id = first_rec["episode_id"].as_str().unwrap().to_string();
+    {
+        let conn = Connection::open(cfg.db_path()).unwrap();
+        conn.execute("DELETE FROM raw_index WHERE id = 'conv-p2:0'", [])
+            .unwrap();
+    }
+    let (retry_rec, is_err) = mcp_call(
+        &store,
+        "neon",
+        "kiroku_record",
+        json!({
+            "title": "Idempotent Anchored Episode",
+            "narrative": "Recorded with idempotency_key.",
+            "idempotency_key": "idem-anchor-1",
+            "source_refs": ["conv-p2:0"]
+        }),
+    );
+    assert!(
+        !is_err,
+        "idempotency retry after purge must return committed episode: {retry_rec}"
+    );
+    assert_eq!(retry_rec["episode_id"], idem_ep_id);
+
+    // 3. 120s dedup distinguishes dream_kind (must not collapse waking vs dream_lab).
+    let ep_waking = store
+        .record_episode(
+            "Same Title Dedup",
+            "Same Narrative Dedup",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                embed: false,
+                dream_kind: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let ep_dream = store
+        .record_episode(
+            "Same Title Dedup",
+            "Same Narrative Dedup",
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                embed: false,
+                dream_kind: Some("dream_lab"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_ne!(
+        ep_waking.id, ep_dream.id,
+        "120s dedup must compare dream_kind"
+    );
+
+    // 4. Normal amend reason preserves `[source_refs: 0 -> 1]` in amendment_history.
+    let (amend_ok, is_err) = mcp_call(
+        &store,
+        "neon",
+        "kiroku_amend",
+        json!({
+            "item_type": "episode",
+            "item_id": ep_waking.id,
+            "source_refs": ["conv-p2:1"],
+            "reason": "attach transcript"
+        }),
+    );
+    assert!(!is_err, "amend failed: {amend_ok}");
+    let (read_after_amend, _) = mcp_call(
+        &store,
+        "neon",
+        "kiroku_read",
+        json!({ "item_type": "episode", "item_id": ep_waking.id }),
+    );
+    let reason_logged = read_after_amend["amendment_history"][0]["reason"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        reason_logged.contains("attach transcript")
+            && reason_logged.contains("source_refs: 0 -> 1"),
+        "expected reason + source_refs note, got: {reason_logged}"
+    );
+
+    // 5. challenge_discreet cannot be combined with source_refs.
+    let (_, is_err) = mcp_call(
+        &store,
+        "opus",
+        "kiroku_amend",
+        json!({
+            "item_type": "episode",
+            "item_id": ep_waking.id,
+            "challenge_discreet": "nope",
+            "source_refs": ["conv-p2:1"]
+        }),
+    );
+    assert!(is_err, "challenge_discreet + source_refs must be rejected");
+
+    // 6. A5: Forged SQL anchor on an episode inside a chapter MUST report "unsealed_source"
+    // in BOTH kiroku_read(chapter) AND chronicle/item_evidence(chapter) — NEVER "verified"!
+    let ch = store
+        .consolidate_chapter(
+            "day",
+            "2026-12-29",
+            "2026-12-29",
+            "Chapter For Forged Anchor Test",
+            "Consolidated before SQL forgery.",
+            std::slice::from_ref(&ep_dream.id),
+            Some("neon"),
+            Some("neon"),
+            &[],
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+    let valid_sref_json: String = {
+        let conn = Connection::open(cfg.db_path()).unwrap();
+        conn.query_row(
+            "SELECT source_refs_json FROM episodes WHERE id = ?1",
+            params![&ep_waking.id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    {
+        let conn = Connection::open(cfg.db_path()).unwrap();
+        conn.execute(
+            "UPDATE episodes SET source_refs_json = ?1 WHERE id = ?2",
+            params![&valid_sref_json, &ep_dream.id],
+        )
+        .unwrap();
+    }
+    let (read_ch, is_err) = mcp_call(
+        &store,
+        "opus",
+        "kiroku_read",
+        json!({ "item_type": "chapter", "item_id": ch.id }),
+    );
+    assert!(!is_err);
+    assert_eq!(
+        read_ch["inherited_source_refs_status"][0]["status"], "unsealed_source",
+        "forged SQL anchor on tampered episode must never show verified in chapter read"
+    );
+    let ch_ev = chronicle_dispatch(
+        &store,
+        "chronicle/item_evidence",
+        &json!({ "item_type": "chapter", "item_id": ch.id }),
+    )
+    .unwrap();
+    assert_eq!(
+        ch_ev["source_refs"][0]["status"], "unsealed_source",
+        "forged SQL anchor on tampered episode must never show verified in chronicle/item_evidence"
+    );
 }
