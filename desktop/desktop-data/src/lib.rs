@@ -76,6 +76,8 @@ pub struct EpisodeRow {
     pub visibility: String,
     #[serde(default)]
     pub discreet: bool,
+    #[serde(default)]
+    pub dream_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,6 +107,8 @@ pub struct GraphNode {
     pub visibility: String,
     #[serde(default)]
     pub discreet: bool,
+    #[serde(default)]
+    pub dream_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,6 +134,8 @@ pub struct EvidenceEdgeRow {
     pub peer_visibility: String,
     #[serde(default)]
     pub peer_discreet: bool,
+    #[serde(default)]
+    pub peer_dream_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -154,6 +160,8 @@ pub struct ChapterSourceEpisodeRow {
     pub visibility: String,
     #[serde(default)]
     pub discreet: bool,
+    #[serde(default)]
+    pub dream_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -377,6 +385,8 @@ pub struct GraphNodeDetail {
     pub visibility: String,
     #[serde(default)]
     pub discreet: bool,
+    #[serde(default)]
+    pub dream_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -428,6 +438,8 @@ pub struct HubNode {
     pub visibility: String,
     #[serde(default)]
     pub discreet: bool,
+    #[serde(default)]
+    pub dream_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -489,6 +501,8 @@ pub struct SpotlightHit {
     pub visibility: String,
     #[serde(default)]
     pub discreet: bool,
+    #[serde(default)]
+    pub dream_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -16652,6 +16666,67 @@ harness = "claude"
         assert_eq!(rich_ev.linked_chapters.len(), 1);
         assert_eq!(rich_ev.source_episodes.len(), 1);
         assert_eq!(rich_ev.source_episodes[0].visibility, "private");
+        assert!(legacy_ev.edges[0].peer_dream_kind.is_none());
+        assert!(rich_ev.source_episodes[0].dream_kind.is_none());
+
+        // 10. Issue #54: dream_kind / peer_dream_kind backward-compat defaults & populated DTOs
+        let dream_ev: ItemEvidenceDetails = serde_json::from_value(serde_json::json!({
+            "edges": [{
+                "rel_type": "caused_by",
+                "peer_id": "ep-dream-lab",
+                "peer_title": "Dream-Time Run",
+                "peer_kind": "episode",
+                "direction": "outgoing",
+                "peer_dream_kind": "dream_lab"
+            }],
+            "transitions": [],
+            "source_episodes": [{
+                "id": "ep-sleep",
+                "title": "Sleep Pass",
+                "author_agent": "qwen",
+                "occurred_at": "2026-12-29T05:00:00Z",
+                "local_date": "2026-12-29",
+                "category": "engineering",
+                "dream_kind": "dream"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(
+            dream_ev.edges[0].peer_dream_kind.as_deref(),
+            Some("dream_lab")
+        );
+        assert_eq!(
+            dream_ev.source_episodes[0].dream_kind.as_deref(),
+            Some("dream")
+        );
+
+        let dream_hit: SpotlightHit = serde_json::from_value(serde_json::json!({
+            "kind": "episode",
+            "id": "ep-dream-lab",
+            "title": "Dream-Time Run",
+            "excerpt": "Explored T6030",
+            "author_agent": "neon",
+            "date": "2026-12-29",
+            "occurred_at": "2026-12-29T05:00:00Z",
+            "meta": "research",
+            "score": 160,
+            "dream_kind": "dream_lab"
+        }))
+        .unwrap();
+        assert_eq!(dream_hit.dream_kind.as_deref(), Some("dream_lab"));
+        let legacy_hit: SpotlightHit = serde_json::from_value(serde_json::json!({
+            "kind": "episode",
+            "id": "ep-old",
+            "title": "Legacy Hit",
+            "excerpt": "old daemon",
+            "author_agent": "neon",
+            "date": "2026-12-29",
+            "occurred_at": "2026-12-29T05:00:00Z",
+            "meta": "engineering",
+            "score": 100
+        }))
+        .unwrap();
+        assert!(legacy_hit.dream_kind.is_none());
 
         let legacy_hub: HubNode = serde_json::from_value(serde_json::json!({
             "id": "ep-1",

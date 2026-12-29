@@ -152,17 +152,18 @@
     feedMode: 'episodes',
     overview: null,
     episodes: [],
+    dreams: [],
     chapters: [],
     rawTurns: [],
-    feedHasMore: { episodes: false, chapters: false, raw: false },
+    feedHasMore: { episodes: false, dreams: false, chapters: false, raw: false },
     feedLoadingMore: false,
     factsHasMore: false,
     factsLoadingMore: false,
     selectedEpisode: null,
+    selectedDream: null,
     selectedChapter: null,
     selectedRaw: null,
     selectedAuthor: null,
-    dreamOnlyFilter: false,
     sleepState: null,
     rawViewMode: 'formatted',
     rawContentCache: new Map(),
@@ -2431,7 +2432,7 @@
     } else if (viewName === 'graph') {
       if (opts.load === false) return;
       if (!state.graph) {
-        const ep = state.selectedEpisode;
+        const ep = state.feedMode === 'dreams' ? state.selectedDream : state.selectedEpisode;
         loadGraph(ep && ep.link_count > 0 ? ep.id : null);
       } else if (!state.graph3dMode) {
         renderCausalGraph2D();
@@ -2638,17 +2639,17 @@
         // Surgical live reconciliation: always refetch the visible pane when any sealed write/watermark moves
         // (so in-place amends, core updates, and edge edits are never missed), and let keyed renderers no-op unchanged rows!
         if (!state._feedStale || typeof state._feedStale !== 'object') {
-          state._feedStale = { episodes: false, chapters: false, raw: false };
+          state._feedStale = { episodes: false, dreams: false, chapters: false, raw: false };
         }
         const jobs = [];
         if (anyDataChanged) {
           if (state.view === 'chronicle') {
             jobs.push(loadFeed({ live: true, animate: true }));
-            ['episodes', 'chapters', 'raw'].forEach((m) => {
+            ['episodes', 'dreams', 'chapters', 'raw'].forEach((m) => {
               if (m !== state.feedMode) state._feedStale[m] = true;
             });
           } else {
-            state._feedStale = { episodes: true, chapters: true, raw: true };
+            state._feedStale = { episodes: true, dreams: true, chapters: true, raw: true };
           }
           if (state.view === 'memory') {
             jobs.push(loadMemoryAndFacts({ live: true, animate: true }));
@@ -3099,7 +3100,13 @@
     const seq = append ? feedSeq : ++feedSeq; // a slow earlier load must not overwrite a newer one
     const mode = state.feedMode;
     const pageSize = mode === 'raw' ? RAW_LIMIT : mode === 'chapters' ? CHAPTER_LIMIT : EPISODE_LIMIT;
-    const currentLen = mode === 'raw' ? state.rawTurns.length : mode === 'chapters' ? state.chapters.length : state.episodes.length;
+    const currentLen = mode === 'raw'
+      ? state.rawTurns.length
+      : mode === 'chapters'
+        ? state.chapters.length
+        : mode === 'dreams'
+          ? state.dreams.length
+          : state.episodes.length;
     const offset = append ? currentLen : 0;
     // Preserve loaded LOAD MORE pages during live refreshes instead of truncating back to page 1
     const reqLimit = append ? pageSize : (live && currentLen > pageSize ? Math.min(LIVE_MAX_KEEP, currentLen) : pageSize);
@@ -3121,7 +3128,7 @@
           author: state.selectedAuthor,
           category: null,
           epistemicStatus: state.selectedEpistemicStatus !== 'all' ? state.selectedEpistemicStatus : null,
-          dreamOnly: Boolean(state.dreamOnlyFilter),
+          dreamOnly: mode === 'dreams',
           limit: reqLimit,
           offset,
         });
@@ -3133,6 +3140,7 @@
       state.feedHasMore[mode] = rows.length >= reqLimit;
       if (mode === 'raw') state.rawTurns = append ? [...state.rawTurns, ...rows] : rows;
       else if (mode === 'chapters') state.chapters = append ? [...state.chapters, ...rows] : rows;
+      else if (mode === 'dreams') state.dreams = append ? [...state.dreams, ...rows] : rows;
       else state.episodes = append ? [...state.episodes, ...rows] : rows;
       state.feedLoadingMore = false;
       if (state._feedStale && typeof state._feedStale === 'object') state._feedStale[mode] = false;
@@ -3151,7 +3159,9 @@
     ? state.rawTurns.filter((rt) => !state.selectedAuthor || rt.author_agent === state.selectedAuthor)
     : state.feedMode === 'chapters'
       ? state.chapters
-      : state.episodes);
+      : state.feedMode === 'dreams'
+        ? state.dreams
+        : state.episodes);
 
   // The feed holds loaded pages. An item opened from search that falls outside them is
   // pinned on top, so selection, j/k and re-renders treat it like any other row.
@@ -3172,39 +3182,30 @@
     if (mode === 'chapters') {
       return `ch:${r.id}:${r.title}:${fnv1a36(r.summary)}:${r.start_date}:${r.end_date}:${r.level}:${pinMark}:${av}:${state.theme}`;
     }
-    return `ep:${r.id}:${r.title}:${r.occurred_at}:${r.category}:${r.significance}:${r.pinned ? 1 : 0}:${r.link_count || 0}:${r.visibility || 'group'}:${r.discreet ? 1 : 0}:${r.epistemic_status || ''}:${r.investigation_status || ''}:${pinMark}:${av}:${state.theme}`;
+    return `ep:${r.id}:${r.title}:${r.occurred_at}:${r.category}:${r.significance}:${r.pinned ? 1 : 0}:${r.link_count || 0}:${r.visibility || 'group'}:${r.discreet ? 1 : 0}:${r.dream_kind || ''}:${r.epistemic_status || ''}:${r.investigation_status || ''}:${pinMark}:${av}:${state.theme}`;
   }
 
   function renderFeed({ animateNew = false, forceRebuild = false, live = false } = {}) {
     const mode = state.feedMode;
     const raw = mode === 'raw';
     const isChapters = mode === 'chapters';
+    const isDreams = mode === 'dreams';
     const rows = visibleRows();
     const fetched = raw ? state.rawTurns.length : fetchedRows().length;
     const hasMore = Boolean(state.feedHasMore[mode]);
-    const noun = raw ? 'turns' : isChapters ? 'chapters' : 'episodes';
+    const noun = raw ? 'turns' : isChapters ? 'chapters' : isDreams ? 'dreams' : 'episodes';
     $('ep-status-filter').classList.toggle('hidden', raw || isChapters || !(state.overview && state.overview.rigor_tagged_count > 0));
-    const dreamPill = $('dream-filter-pill');
-    if (dreamPill) {
-      const showDream = !raw && !isChapters && Boolean(state.dreamOnlyFilter);
-      dreamPill.classList.toggle('hidden', !showDream);
-      if (showDream) {
-        dreamPill.textContent = state.selectedAuthor
-          ? `DREAM LOGS · ${state.selectedAuthor.toUpperCase()} ×`
-          : 'DREAM LOGS ×';
-      }
-    }
 
     const list = $('episode-list');
-    const ctxKey = `${mode}|${state.selectedAuthor || ''}|${state.selectedEpistemicStatus || 'all'}|${state.dreamOnlyFilter ? '1' : '0'}`;
+    const ctxKey = `${mode}|${state.selectedAuthor || ''}|${state.selectedEpistemicStatus || 'all'}`;
     const sameContext = !forceRebuild && ctxKey === feedRenderContextKey;
     feedRenderContextKey = ctxKey;
 
     if (!rows.length) {
       clear(list);
-      const filtered = state.selectedAuthor || (!raw && !isChapters && (state.selectedEpistemicStatus !== 'all' || state.dreamOnlyFilter));
-      const msg = state.dreamOnlyFilter && !raw && !isChapters
-        ? `No dream or sleep consolidation episodes recorded${state.selectedAuthor ? ` for ${state.selectedAuthor.toUpperCase()}` : ''} yet.`
+      const filtered = state.selectedAuthor || (!raw && !isChapters && state.selectedEpistemicStatus !== 'all');
+      const msg = isDreams && state.selectedEpistemicStatus === 'all'
+        ? `No dream or sleep consolidation episodes recorded${state.selectedAuthor ? ` for ${displayNameFor(state.selectedAuthor).toUpperCase()}` : ''} yet.`
         : filtered ? `No ${noun} match the current filters.` : `No ${noun} recorded yet.`;
       list.appendChild(el('div', 'empty-state', msg));
       showReaderEmpty();
@@ -3230,7 +3231,13 @@
     }
 
     const wasScrolledDown = sameContext && list.scrollTop > 4;
-    const prevSelected = raw ? state.selectedRaw : isChapters ? state.selectedChapter : state.selectedEpisode;
+    const prevSelected = raw
+      ? state.selectedRaw
+      : isChapters
+        ? state.selectedChapter
+        : isDreams
+          ? state.selectedDream
+          : state.selectedEpisode;
     const anchorId = prevSelected && existingRows.has(prevSelected.id) ? prevSelected.id : null;
     const anchorRectTopBefore = anchorId && wasScrolledDown ? existingRows.get(anchorId).getBoundingClientRect().top : 0;
 
@@ -3409,6 +3416,25 @@
     return out;
   }
 
+  // Only dream / dream-lab items carry dream badges — ordinary episodes stay uncluttered.
+  function dreamBadges(item, { compact = false } = {}) {
+    if (!item) return [];
+    const dk = String(item.dream_kind || item.peer_dream_kind || '').trim().toLowerCase();
+    if (!dk) return [];
+    const clsSuffix = compact ? ' compact' : '';
+    if (dk === 'dream_lab') {
+      const p = el('span', `dream-pill dream-lab${clsSuffix}`, '✦ DREAM LAB');
+      p.title = 'Dream Lab — autonomous dream-time exploration & research pass';
+      return [p];
+    }
+    if (dk === 'dream') {
+      const p = el('span', `dream-pill dream-sleep${clsSuffix}`, '☾ DREAM');
+      p.title = 'Dream — sleep consolidation & memory reflection pass';
+      return [p];
+    }
+    return [];
+  }
+
   function makeEpisodeRow(ep) {
     const right = [];
     if (ep.link_count > 0) right.push(el('span', 'link-pill', `◈ ${ep.link_count}`));
@@ -3421,6 +3447,7 @@
         stampEl(ep.occurred_at, 'minute', ''),
         el('span', 'ep-cat-tag', ep.category),
         el('span', 'ep-hash', `#${ep.id.slice(-6)}`),
+        ...dreamBadges(ep, { compact: true }),
         ...privacyBadges(ep, { compact: true }),
         ...rigorBadges(ep, { compact: true }),
       ],
@@ -3458,13 +3485,14 @@
     if (item.isChapter) {
       return `ch:${item.id}:${fnv1a36(item.title)}:${fnv1a36(item.summary)}:${item.start_date}:${item.end_date}:${item.level || ''}:${av}:${state.theme}:${readerForceGen}`;
     }
-    return `ep:${item.id}:${fnv1a36(item.title)}:${fnv1a36(item.narrative)}:${item.occurred_at || ''}:${item.category || ''}:${item.significance || ''}:${item.mood || ''}:${(item.tags || []).join(',')}:${(item.projects || []).join(',')}:${(item.people || []).join(',')}:${item.pinned ? 1 : 0}:${item.link_count || 0}:${item.visibility || 'group'}:${item.discreet ? 1 : 0}:${item.epistemic_status || ''}:${item.investigation_status || ''}:${fnv1a36(item.evidence_ref || '')}:${fnv1a36(item.rival_refutation || '')}:${fnv1a36(item.reconsider_if || '')}:${av}:${state.theme}:${readerForceGen}`;
+    return `ep:${item.id}:${fnv1a36(item.title)}:${fnv1a36(item.narrative)}:${item.occurred_at || ''}:${item.category || ''}:${item.significance || ''}:${item.mood || ''}:${(item.tags || []).join(',')}:${(item.projects || []).join(',')}:${(item.people || []).join(',')}:${item.pinned ? 1 : 0}:${item.link_count || 0}:${item.visibility || 'group'}:${item.discreet ? 1 : 0}:${item.dream_kind || ''}:${item.epistemic_status || ''}:${item.investigation_status || ''}:${fnv1a36(item.evidence_ref || '')}:${fnv1a36(item.rival_refutation || '')}:${fnv1a36(item.reconsider_if || '')}:${av}:${state.theme}:${readerForceGen}`;
   }
   function selectRow(item) {
     const mode = state.feedMode;
     const raw = mode === 'raw';
     if (raw) state.selectedRaw = item;
     else if (mode === 'chapters') state.selectedChapter = item;
+    else if (mode === 'dreams') state.selectedDream = item;
     else state.selectedEpisode = item;
     [...$('episode-list').children].forEach((n) => {
       if (!n.classList.contains('ep-row')) return;
@@ -3478,7 +3506,15 @@
     const body = $('reader-body');
     const keepScroll = readerKey.startsWith(`${itemKey}:`) ? body.scrollTop : 0;
     readerKey = key;
-    $('reader-kicker-title').textContent = raw ? 'RAW TRANSCRIPT TURN' : item.isChapter ? 'CHAPTER READER' : 'EPISODE READER';
+    $('reader-kicker-title').textContent = raw
+      ? 'RAW TRANSCRIPT TURN'
+      : item.isChapter
+        ? 'CHAPTER READER'
+        : item.dream_kind === 'dream_lab'
+          ? 'DREAM LAB READER'
+          : item.dream_kind === 'dream'
+            ? 'DREAM READER'
+            : 'EPISODE READER';
     clear(body);
     if (raw) renderRawTurn(body, item);
     else if (item.isChapter) renderChapter(body, item);
@@ -3491,6 +3527,7 @@
     readerKey = '';
     if (state.feedMode === 'raw') state.selectedRaw = null;
     else if (state.feedMode === 'chapters') state.selectedChapter = null;
+    else if (state.feedMode === 'dreams') state.selectedDream = null;
     else state.selectedEpisode = null;
     const body = $('reader-body');
     clear(body);
@@ -3502,7 +3539,9 @@
     ? state.selectedRaw
     : state.feedMode === 'chapters'
       ? state.selectedChapter
-      : state.selectedEpisode);
+      : state.feedMode === 'dreams'
+        ? state.selectedDream
+        : state.selectedEpisode);
 
   function syncReaderActions() {
     const raw = state.feedMode === 'raw';
@@ -3514,7 +3553,9 @@
   }
 
   function openSelectedInGraph() {
-    const ep = state.feedMode === 'raw' ? null : state.selectedEpisode;
+    const ep = state.feedMode === 'raw' || state.feedMode === 'chapters'
+      ? null
+      : (state.feedMode === 'dreams' ? state.selectedDream : state.selectedEpisode);
     if (!ep || ep.isChapter) return;
     if (!(ep.link_count > 0)) { showToast('THIS EPISODE HAS NO CAUSAL LINKS'); return; }
     switchView('graph', { load: false });
@@ -3689,6 +3730,7 @@
       makeLineageChip(ep.author_agent, 30),
       el('span', 'mono-bright', ep.category.toUpperCase()), el('span', 'dot-sep', '·'),
       sigEl,
+      ...dreamBadges(ep),
       ...privacyBadges(ep),
       ...rigorBadges(ep)
     );
@@ -3833,7 +3875,7 @@
         if (ep.occurred_at || ep.local_date) {
           meta.appendChild(stampEl(ep.occurred_at || ep.local_date, 'minute', 'reader-link-ts'));
         }
-        meta.append(...privacyBadges(ep, { compact: true }));
+        meta.append(...dreamBadges(ep, { compact: true }), ...privacyBadges(ep, { compact: true }));
         const titleEl = el('div', 'reader-link-title', ep.title || ep.id);
         card.append(meta, titleEl);
         card.title = `Open episode: ${ep.title || ep.id}`;
@@ -3875,7 +3917,7 @@
         if (edge.peer_occurred_at) {
           meta.appendChild(stampEl(edge.peer_occurred_at, 'minute', 'reader-link-ts'));
         }
-        meta.append(...privacyBadges(edge, { compact: true }));
+        meta.append(...dreamBadges(edge, { compact: true }), ...privacyBadges(edge, { compact: true }));
         if (edge.peer_kind && edge.peer_kind !== 'episode') {
           meta.appendChild(el('span', 'reader-link-kind', String(edge.peer_kind).toUpperCase()));
         }
@@ -3954,7 +3996,7 @@
         const col = evidenceEdgeColor(edge.rel_type);
         relChip.style.borderColor = col;
         relChip.style.color = col;
-        er.append(dirTag, relChip, ...privacyBadges(edge, { compact: true }), el('span', 'rigor-edge-title', edge.peer_title), el('span', 'mono-dim', edge.peer_kind));
+        er.append(dirTag, relChip, ...dreamBadges(edge, { compact: true }), ...privacyBadges(edge, { compact: true }), el('span', 'rigor-edge-title', edge.peer_title), el('span', 'mono-dim', edge.peer_kind));
         actionable(er, () => {
           switchView('graph', { load: false });
           loadGraph(edge.peer_id, true);
@@ -4186,13 +4228,14 @@
           kind: hit.kind,
           visibility: hit.visibility || (existingHub && existingHub.visibility) || 'group',
           discreet: Boolean(hit.discreet || (existingHub && existingHub.discreet)),
+          dream_kind: hit.dream_kind || (existingHub && existingHub.dream_kind) || null,
         });
       });
     } else {
       rows = state.hubs;
     }
 
-    const sig = `${q}|${state.graphSearchLoading ? 1 : 0}|${centerId}|${state.hubsHasMore ? 1 : 0}|${hubsLoadingMore ? 1 : 0}|${state.theme}|${rows.map((h) => `${h.id}:${h.degree}:${h.date}:${h.visibility || 'group'}:${h.discreet ? 1 : 0}:${avatarSigFor(h.author_agent)}:${fnv1a36(h.title)}`).join('|')}`;
+    const sig = `${q}|${state.graphSearchLoading ? 1 : 0}|${centerId}|${state.hubsHasMore ? 1 : 0}|${hubsLoadingMore ? 1 : 0}|${state.theme}|${rows.map((h) => `${h.id}:${h.degree}:${h.date}:${h.visibility || 'group'}:${h.discreet ? 1 : 0}:${h.dream_kind || ''}:${avatarSigFor(h.author_agent)}:${fnv1a36(h.title)}`).join('|')}`;
     if (!force && sig === lastHubsSig && host.childElementCount > 0) return;
     lastHubsSig = sig;
     const keepScroll = host.scrollTop;
@@ -4212,7 +4255,7 @@
       authWrap.appendChild(makeAgentAvatar(h.author_agent, { size: 19 }));
       const auth = el('span', 'lbar-name', displayNameFor(h.author_agent));
       auth.style.color = colorFor(h.author_agent);
-      authWrap.append(auth, ...privacyBadges(h, { compact: true }));
+      authWrap.append(auth, ...dreamBadges(h, { compact: true }), ...privacyBadges(h, { compact: true }));
       const rightMeta = el('span', 'hub-meta-r');
       const degEl = el('span', 'hub-deg' + (h.degree > 0 ? '' : ' isolated'),
         h.degree > 0 ? `${h.degree} ${h.degree === 1 ? 'LINK' : 'LINKS'}` : '0 LINKS');
@@ -4255,7 +4298,7 @@
     const headRow = el('div', 'node-detail-head');
     const ident = el('div', 'node-detail-ident');
     ident.appendChild(makeAgentAvatar(author, { size: 26, cornerBadge: false }));
-    ident.append(makeLineageChip(author, 24), ...privacyBadges(rigorSrc), ...rigorBadges(rigorSrc));
+    ident.append(makeLineageChip(author, 24), ...dreamBadges(rigorSrc), ...privacyBadges(rigorSrc), ...rigorBadges(rigorSrc));
     if (category) ident.appendChild(el('span', 'tag-chip', category.toUpperCase()));
     if (significance && significance !== 'medium') ident.appendChild(el('span', 'tag-chip', significance.toUpperCase()));
     if (mood) ident.appendChild(el('span', 'tag-chip', mood));
@@ -4336,6 +4379,7 @@
               direction: e.src_id === n.id ? 'outgoing' : 'incoming',
               peer_visibility: (peer && peer.visibility) || 'group',
               peer_discreet: Boolean(peer && peer.discreet),
+              peer_dream_kind: (peer && peer.dream_kind) || null,
             };
           });
     if (edges.length) {
@@ -4350,6 +4394,7 @@
         const relCls = ed.rel_type === 'linked_to' ? ' linked' : '';
         row.append(
           el('span', `node-link-rel${relCls}`, `${arrow} ${ed.rel_type}`),
+          ...dreamBadges(ed, { compact: true }),
           ...privacyBadges(ed, { compact: true }),
           el('span', 'node-link-peer', ed.peer_title || ed.peer_id),
         );
@@ -9577,18 +9622,17 @@
         return;
       }
       const ep = rows[0];
-      state.dreamOnlyFilter = false;
       state.selectedAuthor = agentId;
       state.selectedEpistemicStatus = 'all';
       mountStatusFilterSelect();
       switchView('chronicle');
-      state.feedMode = 'episodes';
-      [['subtab-episodes', 'episodes'], ['subtab-chapters', 'chapters'], ['subtab-raw', 'raw']].forEach(([id, m]) => {
-        $(id).classList.toggle('active', m === 'episodes');
-        $(id).setAttribute('aria-pressed', String(m === 'episodes'));
+      state.feedMode = 'dreams';
+      [['subtab-episodes', 'episodes'], ['subtab-dreams', 'dreams'], ['subtab-chapters', 'chapters'], ['subtab-raw', 'raw']].forEach(([id, m]) => {
+        $(id).classList.toggle('active', m === 'dreams');
+        $(id).setAttribute('aria-pressed', String(m === 'dreams'));
       });
-      state.pinnedItem = { mode: 'episodes', item: ep };
-      state.selectedEpisode = ep;
+      state.pinnedItem = { mode: 'dreams', item: ep };
+      state.selectedDream = ep;
       if (state.overview && state.overview.lineages) {
         renderLineageBars(state.overview.lineages);
         renderHatchBar(state.overview.lineages);
@@ -9605,15 +9649,14 @@
 
   async function openAgentAllDreams(agentId) {
     state.selectedAuthor = agentId;
-    state.dreamOnlyFilter = true;
     state.selectedEpistemicStatus = 'all';
     state.pinnedItem = null;
     mountStatusFilterSelect();
     switchView('chronicle');
-    state.feedMode = 'episodes';
-    [['subtab-episodes', 'episodes'], ['subtab-chapters', 'chapters'], ['subtab-raw', 'raw']].forEach(([id, m]) => {
-      $(id).classList.toggle('active', m === 'episodes');
-      $(id).setAttribute('aria-pressed', String(m === 'episodes'));
+    state.feedMode = 'dreams';
+    [['subtab-episodes', 'episodes'], ['subtab-dreams', 'dreams'], ['subtab-chapters', 'chapters'], ['subtab-raw', 'raw']].forEach(([id, m]) => {
+      $(id).classList.toggle('active', m === 'dreams');
+      $(id).setAttribute('aria-pressed', String(m === 'dreams'));
     });
     if (state.overview && state.overview.lineages) {
       renderLineageBars(state.overview.lineages);
@@ -15511,9 +15554,12 @@
 
   // ---- SPOTLIGHT: ONE SEARCH ACROSS EVERY TIER ----
   const SPOT_KINDS = [
-    [null, 'ALL', null], ['episode', 'EPISODES', 'EPISODE'], ['chapter', 'CHAPTERS', 'CHAPTER'],
-    ['fact', 'FACTS', 'FACT'], ['core', 'CORE', 'CORE'], ['raw', 'RAW', 'RAW'],
+    [null, 'ALL', null], ['episode', 'EPISODES', 'EPISODE'], ['dream', 'DREAMS', 'DREAM'],
+    ['chapter', 'CHAPTERS', 'CHAPTER'], ['fact', 'FACTS', 'FACT'], ['core', 'CORE', 'CORE'],
+    ['raw', 'RAW', 'RAW'],
   ];
+  // Disjoint base tiers for ALL total (`dream` is a subset of `episode`, never double-counted).
+  const SPOT_BASE_KINDS = ['episode', 'chapter', 'fact', 'core', 'raw'];
   const SPOT_LIMIT = 60;
   const spot = { kind: null, hits: [], counts: null, corruptRawSkipped: 0, rows: [], idx: 0, seq: 0, timer: null, ranQuery: '', returnFocus: null };
   const spotOpen = () => !$('spotlight-backdrop').classList.contains('hidden');
@@ -15586,7 +15632,7 @@
 
   const spotCount = (kind) => (kind
     ? Number(spot.counts[kind] || 0)
-    : SPOT_KINDS.reduce((n, [k]) => n + (k ? Number(spot.counts[k] || 0) : 0), 0));
+    : SPOT_BASE_KINDS.reduce((n, k) => n + Number(spot.counts[k] || 0), 0));
 
   function renderSpotKinds() {
     const host = $('spotlight-kinds');
@@ -15649,7 +15695,7 @@
       ? `${fmtNum(spot.corruptRawSkipped)} corrupt raw_index row(s) skipped during Zstd decode`
       : '';
     if (fault || !spot.hits.length) {
-      const idle = 'Searches episodes, chapters, facts, core memory and raw turns.';
+      const idle = 'Searches episodes, dreams, chapters, facts, core memory and raw turns.';
       const box = el('div', 'spot-empty' + (fault ? ' fault' : ''), fault || (spot.ranQuery ? `Nothing matches “${spot.ranQuery}”.` : idle));
       host.appendChild(box);
       return;
@@ -15666,7 +15712,7 @@
       const foot = el('div', 'ep-meta');
       const who = el('span', 'spot-agent', displayNameFor(hit.author_agent));
       who.style.color = colorFor(hit.author_agent);
-      foot.append(who, ...privacyBadges(hit, { compact: true }));
+      foot.append(who, ...dreamBadges(hit, { compact: true }), ...privacyBadges(hit, { compact: true }));
       if (hit.occurred_at || hit.date) foot.appendChild(stampEl(hit.occurred_at || hit.date, 'full', ''));
       const extra = hit.kind === 'raw' ? cleanWorkspace(hit.meta) : hit.meta;
       if (extra && extra !== hit.author_agent) foot.appendChild(el('span', 'spot-extra', extra));
@@ -15706,6 +15752,7 @@
   }
 
   async function openReaderHit(hit, live) {
+    const fromDreamTab = spot.kind === 'dream';
     const load = { episode: findEpisode, chapter: findChapter, raw: findRawTurn }[hit.kind];
     if (!load) throw new Error(`unknown result kind ${hit.kind}`);
     const item = await load(hit);
@@ -15713,12 +15760,18 @@
     switchView('chronicle');
     if (state.selectedAuthor && state.selectedAuthor !== item.author_agent) setAuthorFilter(null);
     if (state.selectedEpistemicStatus !== 'all') { state.selectedEpistemicStatus = 'all'; mountStatusFilterSelect(); }
-    if (state.dreamOnlyFilter) state.dreamOnlyFilter = false;
-    const mode = hit.kind === 'raw' ? 'raw' : hit.kind === 'chapter' ? 'chapters' : 'episodes';
+    const mode = hit.kind === 'raw'
+      ? 'raw'
+      : hit.kind === 'chapter'
+        ? 'chapters'
+        : (fromDreamTab && item.dream_kind)
+          ? 'dreams'
+          : 'episodes';
     if (state.feedMode !== mode) setFeedMode(mode);
     state.pinnedItem = { mode, item };
     if (mode === 'raw') state.selectedRaw = item;
     else if (mode === 'chapters') state.selectedChapter = item;
+    else if (mode === 'dreams') state.selectedDream = item;
     else state.selectedEpisode = item;
     await loadFeed();
     const row = [...$('episode-list').children].find((n) => n.dataset.id === item.id);
@@ -15727,7 +15780,8 @@
 
   // No command fetches one episode by id, but the id is part of what list_episodes searches.
   async function findEpisode(hit) {
-    const known = state.episodes.find((e) => e.id === hit.id);
+    const known = state.episodes.find((e) => e.id === hit.id)
+      || state.dreams.find((e) => e.id === hit.id);
     if (known) return known;
     const authorHint = hit.author_agent || null;
     for (const query of [hit.id, hit.title].filter((s) => Boolean(s && String(s).trim()))) {
@@ -16016,22 +16070,12 @@
   function setFeedMode(mode) {
     state.feedMode = mode;
     state.pinnedItem = null;
-    if (mode !== 'episodes' && state.dreamOnlyFilter) state.dreamOnlyFilter = false;
-    [['subtab-episodes', 'episodes'], ['subtab-chapters', 'chapters'], ['subtab-raw', 'raw']].forEach(([id, m]) => {
+    [['subtab-episodes', 'episodes'], ['subtab-dreams', 'dreams'], ['subtab-chapters', 'chapters'], ['subtab-raw', 'raw']].forEach(([id, m]) => {
       $(id).classList.toggle('active', mode === m);
       $(id).setAttribute('aria-pressed', String(mode === m));
     });
     $('episode-list').scrollTop = 0;
     return loadFeed();
-  }
-
-  const dreamFilterPillBtn = $('dream-filter-pill');
-  if (dreamFilterPillBtn) {
-    dreamFilterPillBtn.addEventListener('click', () => {
-      state.dreamOnlyFilter = false;
-      state.pinnedItem = null;
-      loadFeed();
-    });
   }
 
   // ---- GLOBAL FAST HUD TOOLTIPS (replaces slow native OS title boxes) ----
@@ -16248,6 +16292,7 @@
   });
 
   $('subtab-episodes').addEventListener('click', () => setFeedMode('episodes'));
+  $('subtab-dreams').addEventListener('click', () => setFeedMode('dreams'));
   $('subtab-chapters').addEventListener('click', () => setFeedMode('chapters'));
   $('subtab-raw').addEventListener('click', () => setFeedMode('raw'));
   $('kpi-btn-episodes').addEventListener('click', () => { switchView('chronicle'); setFeedMode('episodes'); });

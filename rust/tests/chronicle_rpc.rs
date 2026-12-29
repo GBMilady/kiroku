@@ -2003,3 +2003,241 @@ fn test_issue_50_and_51_reader_links_and_visibility_propagation() {
         .unwrap();
     assert_eq!(promoted_edge["peer_visibility"], "group");
 }
+
+#[test]
+fn test_dream_kind_classification_badges_and_spotlight_dream_tab() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_cfg(&tmp);
+    let store = ChronicleStore::open(cfg).unwrap();
+
+    // Common search token across all items so Spotlight counts & total non-double-counting are verified
+    let token = "starlight_dream_badge_token";
+
+    let ep_normal = store
+        .record_episode(
+            "Routine Parser Fix",
+            &format!("Fixed a parser bug for {token}."),
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                category: "engineering",
+                tags: vec!["rust".into()],
+                embed: false,
+                ..RecordEpisodeOpts::default()
+            },
+        )
+        .unwrap();
+
+    let ep_sleep = store
+        .record_episode(
+            "Sleep Consolidation Pass 29 Dec",
+            &format!("Consolidated overnight episodes for {token}."),
+            RecordEpisodeOpts {
+                author_agent: Some("qwen"),
+                category: "engineering",
+                tags: vec!["sleep-consolidation".into()],
+                caused_by: vec![ep_normal.id.clone()],
+                embed: false,
+                ..RecordEpisodeOpts::default()
+            },
+        )
+        .unwrap();
+
+    let ep_dream_lab_tag = store
+        .record_episode(
+            "Autonomous T6030 Execution Core Sweep",
+            &format!("Explored AMX port geometry for {token}."),
+            RecordEpisodeOpts {
+                author_agent: Some("neon"),
+                category: "research",
+                tags: vec!["dream-time".into(), "microarchitecture".into()],
+                caused_by: vec![ep_sleep.id.clone()],
+                linked_to: vec![ep_normal.id.clone()],
+                embed: false,
+                ..RecordEpisodeOpts::default()
+            },
+        )
+        .unwrap();
+
+    let ep_dream_lab_title = store
+        .record_episode(
+            "Dream Lab Morning Note: Divergence Audit",
+            &format!("Reviewed zero-agenda exploration for {token}."),
+            RecordEpisodeOpts {
+                author_agent: Some("opus"),
+                category: "research",
+                tags: vec!["audit".into()],
+                linked_to: vec![ep_dream_lab_tag.id.clone()],
+                embed: false,
+                ..RecordEpisodeOpts::default()
+            },
+        )
+        .unwrap();
+
+    let ch = store
+        .consolidate_chapter(
+            "day",
+            "2026-12-29",
+            "2026-12-29",
+            "Overnight Chapter",
+            &format!("Summary covering {token} across normal and dream runs."),
+            &[
+                ep_normal.id.clone(),
+                ep_sleep.id.clone(),
+                ep_dream_lab_tag.id.clone(),
+            ],
+            Some("neon"),
+            Some("neon"),
+            &["summary".into()],
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+
+    // 1. chronicle/list_episodes classifies dream_kind cleanly
+    let all_eps = dispatch(&store, "chronicle/list_episodes", &json!({ "limit": 20 })).unwrap();
+    let by_id = |arr: &serde_json::Value, id: &str| {
+        arr.as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing row {id}"))
+    };
+    assert!(by_id(&all_eps, &ep_normal.id)["dream_kind"].is_null());
+    assert_eq!(by_id(&all_eps, &ep_sleep.id)["dream_kind"], "dream");
+    assert_eq!(
+        by_id(&all_eps, &ep_dream_lab_tag.id)["dream_kind"],
+        "dream_lab"
+    );
+    assert_eq!(
+        by_id(&all_eps, &ep_dream_lab_title.id)["dream_kind"],
+        "dream_lab"
+    );
+
+    let dreams_only = dispatch(
+        &store,
+        "chronicle/list_episodes",
+        &json!({ "dream_only": true, "limit": 20 }),
+    )
+    .unwrap();
+    assert_eq!(dreams_only.as_array().unwrap().len(), 3);
+    assert!(
+        dreams_only
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["dream_kind"].is_string())
+    );
+
+    // 2. chronicle/search with kind=None: counts["dream"] is populated and NOT double-counted in total
+    let spot_all = dispatch(
+        &store,
+        "chronicle/search",
+        &json!({ "query": token, "limit": 20 }),
+    )
+    .unwrap();
+    assert_eq!(spot_all["counts"]["episode"], 4);
+    assert_eq!(spot_all["counts"]["dream"], 3);
+    assert_eq!(spot_all["counts"]["chapter"], 1);
+    assert_eq!(spot_all["counts"]["fact"], 0);
+    assert_eq!(spot_all["counts"]["core"], 0);
+    assert_eq!(spot_all["counts"]["raw"], 0);
+    assert_eq!(
+        spot_all["total"], 5,
+        "total must sum only disjoint base kinds (4 episodes + 1 chapter = 5), never double-counting dream"
+    );
+    assert!(by_id(&spot_all["hits"], &ep_normal.id)["dream_kind"].is_null());
+    assert_eq!(
+        by_id(&spot_all["hits"], &ep_sleep.id)["dream_kind"],
+        "dream"
+    );
+    assert_eq!(
+        by_id(&spot_all["hits"], &ep_dream_lab_tag.id)["dream_kind"],
+        "dream_lab"
+    );
+    assert!(by_id(&spot_all["hits"], &ch.id)["dream_kind"].is_null());
+
+    // 3. chronicle/search with kind="dream" returns ONLY the 3 dream/dream_lab hits
+    let spot_dream = dispatch(
+        &store,
+        "chronicle/search",
+        &json!({ "query": token, "kind": "dream", "limit": 20 }),
+    )
+    .unwrap();
+    assert_eq!(spot_dream["total"], 5);
+    assert_eq!(spot_dream["counts"]["dream"], 3);
+    let dream_hits = spot_dream["hits"].as_array().unwrap();
+    assert_eq!(dream_hits.len(), 3);
+    assert!(dream_hits.iter().all(|h| h["kind"] == "episode"));
+    assert!(dream_hits.iter().all(|h| h["dream_kind"].is_string()));
+    assert!(!dream_hits.iter().any(|h| h["id"] == ep_normal.id));
+
+    // 4. top_hubs, causal_graph, full_constellation, and get_node all carry dream_kind
+    let hubs = dispatch(&store, "chronicle/top_hubs", &json!({ "limit": 20 })).unwrap();
+    assert_eq!(
+        by_id(&hubs, &ep_dream_lab_tag.id)["dream_kind"],
+        "dream_lab"
+    );
+    assert_eq!(by_id(&hubs, &ep_sleep.id)["dream_kind"], "dream");
+    assert!(by_id(&hubs, &ep_normal.id)["dream_kind"].is_null());
+
+    let graph = dispatch(
+        &store,
+        "chronicle/causal_graph",
+        &json!({ "center_id": ep_dream_lab_tag.id, "max_hops": 2 }),
+    )
+    .unwrap();
+    assert_eq!(
+        by_id(&graph["nodes"], &ep_dream_lab_tag.id)["dream_kind"],
+        "dream_lab"
+    );
+    assert_eq!(by_id(&graph["nodes"], &ep_sleep.id)["dream_kind"], "dream");
+    assert!(by_id(&graph["nodes"], &ep_normal.id)["dream_kind"].is_null());
+
+    let full = dispatch(&store, "chronicle/full_constellation", &json!({})).unwrap();
+    assert_eq!(
+        by_id(&full["nodes"], &ep_dream_lab_tag.id)["dream_kind"],
+        "dream_lab"
+    );
+    assert!(by_id(&full["nodes"], &ch.id)["dream_kind"].is_null());
+
+    let node = dispatch(
+        &store,
+        "chronicle/get_node",
+        &json!({ "kind": "episode", "id": ep_dream_lab_tag.id }),
+    )
+    .unwrap();
+    assert_eq!(node["dream_kind"], "dream_lab");
+    let sleep_edge = node["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["peer_id"] == ep_sleep.id)
+        .expect("expected edge to ep_sleep");
+    assert_eq!(sleep_edge["peer_dream_kind"], "dream");
+    let title_edge = node["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["peer_id"] == ep_dream_lab_title.id)
+        .expect("expected edge from ep_dream_lab_title");
+    assert_eq!(title_edge["peer_dream_kind"], "dream_lab");
+
+    // 5. item_evidence carries peer_dream_kind on edges & dream_kind on chapter source_episodes
+    let ch_ev = dispatch(
+        &store,
+        "chronicle/item_evidence",
+        &json!({ "item_type": "chapter", "item_id": ch.id }),
+    )
+    .unwrap();
+    assert!(by_id(&ch_ev["source_episodes"], &ep_normal.id)["dream_kind"].is_null());
+    assert_eq!(
+        by_id(&ch_ev["source_episodes"], &ep_sleep.id)["dream_kind"],
+        "dream"
+    );
+    assert_eq!(
+        by_id(&ch_ev["source_episodes"], &ep_dream_lab_tag.id)["dream_kind"],
+        "dream_lab"
+    );
+}

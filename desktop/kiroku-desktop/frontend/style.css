@@ -1389,10 +1389,11 @@ body.win-maximized .app-shell {
 .mono-strong { font-family: var(--mono); font-size: 12px; color: var(--white); font-weight: 800; }
 .dot-sep { color: var(--text-muted); }
 
-.subtab-strip { display: flex; gap: 6px; }
+.subtab-strip { display: flex; flex-wrap: wrap; gap: 4px; }
 .subtab {
   background: transparent; border: 1px solid transparent; color: var(--text-dim);
-  font-family: var(--mono); font-size: 11px; font-weight: 700; letter-spacing: 0.1em; padding: 3px 9px; cursor: pointer;
+  font-family: var(--mono); font-size: 11px; font-weight: 700; letter-spacing: 0.09em;
+  padding: 3px 8px; cursor: pointer; white-space: nowrap;
 }
 .subtab.active {
   border-color: var(--cyan); color: var(--cyan); background: var(--cyan-soft);
@@ -4916,6 +4917,34 @@ mark.hl { background: rgb(var(--cyan-rgb) / 0.2); color: var(--white); font-weig
 }
 [data-theme="light"] .vis-pill.vis-discreet {
   background: rgb(var(--amber-rgb) / 0.09);
+}
+
+/* DREAM / DREAM LAB BADGES (rendered only on dream / sleep consolidation / dream-lab items) */
+.dream-pill {
+  display: inline-flex; align-items: center; gap: 3px; flex-shrink: 0;
+  padding: 2px 6px; border: 1px solid var(--border-bright);
+  font-family: var(--mono); font-size: 9.5px; font-weight: 800;
+  letter-spacing: 0.09em; line-height: 1.1; text-transform: uppercase;
+  white-space: nowrap;
+}
+.dream-pill.compact { padding: 1px 5px; font-size: 8.5px; letter-spacing: 0.08em; }
+.dream-pill.dream-lab {
+  border-color: rgb(var(--sky-rgb) / 0.72);
+  background: rgb(var(--sky-rgb) / 0.13);
+  color: var(--sky);
+}
+.dream-pill.dream-sleep {
+  border-color: rgba(154, 168, 255, 0.70);
+  background: rgba(154, 168, 255, 0.13);
+  color: #a8b5ff;
+}
+[data-theme="light"] .dream-pill.dream-lab {
+  background: rgb(var(--sky-rgb) / 0.09);
+}
+[data-theme="light"] .dream-pill.dream-sleep {
+  border-color: rgba(67, 56, 202, 0.58);
+  background: rgba(67, 56, 202, 0.08);
+  color: #4338ca;
 }
 
 /* READER FOOTER: PART OF CHAPTERS, SOURCE EPISODES, CAUSAL & RELATED LINKS */
