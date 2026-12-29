@@ -404,6 +404,21 @@ pub struct EpistemicTransitionRow {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceAnchorRow {
+    pub conversation_id: String,
+    pub start_step: i64,
+    pub end_step: i64,
+    pub expected_count: i64,
+    pub found_count: i64,
+    pub span_digest: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_raw_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ItemEvidenceDetails {
     pub edges: Vec<EvidenceEdgeRow>,
     pub transitions: Vec<EpistemicTransitionRow>,
@@ -411,6 +426,8 @@ pub struct ItemEvidenceDetails {
     pub linked_chapters: Vec<LinkedChapterRow>,
     #[serde(default)]
     pub source_episodes: Vec<ChapterSourceEpisodeRow>,
+    #[serde(default)]
+    pub source_refs: Vec<SourceAnchorRow>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3027,11 +3044,69 @@ fn rpc_item_evidence(
             }
         }
 
+        let mut source_refs: Vec<SourceAnchorRow> = Vec::new();
+        if has_table(conn, "episodes") && has_column(conn, "episodes", "source_refs_json") {
+            let mut raw_refs: Vec<crate::models::SourceRef> = Vec::new();
+            if item_type == "episode" {
+                if let Ok(Some(raw_json)) = conn
+                    .query_row(
+                        "SELECT source_refs_json FROM episodes WHERE id = ?1",
+                        params![item_id],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .optional()
+                {
+                    raw_refs.extend(crate::models::parse_source_refs_json(raw_json.as_deref()));
+                }
+            } else if item_type == "chapter"
+                && has_table(conn, "chapter_episodes")
+                && let Ok(mut stmt) = conn.prepare(
+                    "SELECT e.source_refs_json
+                     FROM chapter_episodes ce
+                     JOIN episodes e ON e.id = ce.episode_id
+                     WHERE ce.chapter_id = ?1 AND e.archived = 0
+                       AND e.source_refs_json IS NOT NULL AND e.source_refs_json != '[]'",
+                )
+                && let Ok(rows) = stmt.query_map(params![item_id], |r| r.get::<_, String>(0))
+            {
+                for raw in rows.flatten() {
+                    raw_refs.extend(crate::models::parse_source_refs_json(Some(&raw)));
+                }
+            }
+            let canonical_refs = crate::models::canonicalize_source_refs(&raw_refs);
+            for sref in canonical_refs {
+                if let Ok(chk) = crate::integrity::verify_source_ref_conn(conn, &sref) {
+                    let first_raw_id: Option<String> = conn
+                        .query_row(
+                            "SELECT id FROM raw_index
+                             WHERE conversation_id = ?1 AND step_index BETWEEN ?2 AND ?3
+                             ORDER BY step_index ASC LIMIT 1",
+                            params![&sref.conversation_id, sref.start_step, sref.end_step],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()
+                        .unwrap_or(None);
+                    source_refs.push(SourceAnchorRow {
+                        conversation_id: chk.conversation_id,
+                        start_step: chk.start_step,
+                        end_step: chk.end_step,
+                        expected_count: chk.expected_count,
+                        found_count: chk.found_count,
+                        span_digest: chk.span_digest,
+                        status: chk.status,
+                        thread_title: chk.thread_title,
+                        first_raw_id,
+                    });
+                }
+            }
+        }
+
         Ok(ItemEvidenceDetails {
             edges,
             transitions,
             linked_chapters,
             source_episodes,
+            source_refs,
         })
     })
 }

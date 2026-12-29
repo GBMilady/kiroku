@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 
 use crate::brief::clip_text;
-use crate::models::EvidenceLink;
+use crate::models::{EvidenceLink, SourceRefInput};
 use crate::storage::{AmendOpts, ChronicleStore, FactRigorOpts, RecordEpisodeOpts, SearchOpts};
 
 pub const SERVER_NAME: &str = "kiroku";
@@ -73,6 +73,27 @@ fn evidence_links_schema() -> Value {
     })
 }
 
+fn source_refs_schema() -> Value {
+    json!({
+        "type": ["array", "null"],
+        "description": "Optional raw_index transcript anchors resolved & digest-pinned server-side (Issue #56). Each entry is either a raw_index id string ('<conversation_id>:<step>') or an object { raw_id } or { conversation_id, start_step, end_step? }. Especially useful for reconstructed/backfill episodes; never required.",
+        "items": {
+            "anyOf": [
+                { "type": "string" },
+                {
+                    "type": "object",
+                    "properties": {
+                        "raw_id": { "type": ["string", "null"] },
+                        "conversation_id": { "type": ["string", "null"] },
+                        "start_step": { "type": ["integer", "null"] },
+                        "end_step": { "type": ["integer", "null"] }
+                    }
+                }
+            ]
+        }
+    })
+}
+
 const RIGOR_WRITE_SCHEMA_KEYS: &[&str] = &[
     "epistemic_status",
     "investigation_status",
@@ -95,6 +116,7 @@ pub fn list_tools_json_with_rigor(rigor_enabled: bool) -> Value {
     let ep_status_write = epistemic_status_write_schema();
     let ev_basis = evidence_basis_schema();
     let ev_ref = evidence_ref_schema();
+    let src_refs = source_refs_schema();
     let mut payload = json!({
         "tools": [
             {
@@ -355,10 +377,25 @@ pub fn list_tools_json_with_rigor(rigor_enabled: bool) -> Value {
             }
         ]
     });
-    if !rigor_enabled && let Some(tools) = payload.get_mut("tools").and_then(Value::as_array_mut) {
+    if let Some(tools) = payload.get_mut("tools").and_then(Value::as_array_mut) {
         for tool in tools.iter_mut() {
-            let name = tool.get("name").and_then(Value::as_str).unwrap_or("");
-            if matches!(name, "kiroku_record" | "kiroku_fact_set" | "kiroku_amend")
+            let name = tool
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if matches!(name.as_str(), "kiroku_record" | "kiroku_amend")
+                && let Some(props) = tool
+                    .pointer_mut("/inputSchema/properties")
+                    .and_then(Value::as_object_mut)
+            {
+                props.insert("source_refs".to_string(), src_refs.clone());
+            }
+            if !rigor_enabled
+                && matches!(
+                    name.as_str(),
+                    "kiroku_record" | "kiroku_fact_set" | "kiroku_amend"
+                )
                 && let Some(props) = tool
                     .pointer_mut("/inputSchema/properties")
                     .and_then(Value::as_object_mut)
@@ -420,6 +457,64 @@ fn vec_evidence_links_opt(args: &Value, key: &str) -> anyhow::Result<Option<Vec<
         out.push(EvidenceLink {
             rel: rel.to_string(),
             target_id: target_id.to_string(),
+        });
+    }
+    Ok(Some(out))
+}
+
+fn vec_source_ref_inputs_opt(
+    args: &Value,
+    key: &str,
+) -> anyhow::Result<Option<Vec<SourceRefInput>>> {
+    let Some(val) = args.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(arr) = val.as_array() else {
+        return Err(anyhow::anyhow!(
+            "{key} must be an array of raw_id strings or {{raw_id | conversation_id, start_step, end_step?}} objects"
+        ));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        if let Some(raw_id) = item.as_str() {
+            out.push(SourceRefInput {
+                raw_id: Some(raw_id.to_string()),
+                conversation_id: None,
+                start_step: None,
+                end_step: None,
+            });
+            continue;
+        }
+        let obj = item.as_object().ok_or_else(|| {
+            anyhow::anyhow!(
+                "{key}[{idx}] must be a raw_id string or an object with raw_id or conversation_id + start_step"
+            )
+        })?;
+        let opt_s = |field: &str| -> anyhow::Result<Option<String>> {
+            match obj.get(field) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(s)) => Ok(Some(s.clone())),
+                Some(other) => Err(anyhow::anyhow!(
+                    "{key}[{idx}].{field} must be a string, got {other}"
+                )),
+            }
+        };
+        let opt_i = |field: &str| -> anyhow::Result<Option<i64>> {
+            match obj.get(field) {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => v.as_i64().map(Some).ok_or_else(|| {
+                    anyhow::anyhow!("{key}[{idx}].{field} must be an integer, got {v}")
+                }),
+            }
+        };
+        out.push(SourceRefInput {
+            raw_id: opt_s("raw_id")?,
+            conversation_id: opt_s("conversation_id")?,
+            start_step: opt_i("start_step")?,
+            end_step: opt_i("end_step")?,
         });
     }
     Ok(Some(out))
@@ -1190,60 +1285,69 @@ pub fn call_tool_with_options(
                         .map(|evidence_links| (visibility, idempotency_key, evidence_links))
                 })
                 .and_then(|(visibility, idempotency_key, evidence_links)| {
-                    let opts = RecordEpisodeOpts {
-                        occurred_at: str_opt(args, "occurred_at"),
-                        author_agent: Some(author),
-                        visibility,
-                        category: str_opt(args, "category").unwrap_or("engineering"),
-                        reconstructed: bool_or(args, "reconstructed", false),
-                        pinned: bool_or(args, "pinned", false),
-                        thread_id,
-                        tags: vec_str_opt(args, "tags").unwrap_or_default(),
-                        people: vec_str_opt(args, "people").unwrap_or_default(),
-                        projects: vec_str_opt(args, "projects").unwrap_or_default(),
-                        caused_by: vec_str_opt(args, "caused_by").unwrap_or_default(),
-                        linked_to: vec_str_opt(args, "linked_to").unwrap_or_default(),
-                        significance: str_opt(args, "significance").unwrap_or("medium"),
-                        mood: str_opt(args, "mood"),
-                        episode_id: None,
-                        idempotency_key,
-                        embed: true,
-                        epistemic_status: str_opt(args, "epistemic_status"),
-                        investigation_status: str_opt(args, "investigation_status"),
-                        evidence_basis: str_opt(args, "evidence_basis"),
-                        evidence_ref: str_opt(args, "evidence_ref"),
-                        rival_refutation: str_opt(args, "rival_refutation"),
-                        reconsider_if: str_opt(args, "reconsider_if"),
-                        evidence_links: evidence_links.unwrap_or_default(),
-                        dream_kind: crate::models::normalize_dream_kind(sleep_origin),
-                    };
-                    store.record_episode_with_rigor(title, narrative, opts).map(
-                        |(ep, rigor_hints, prior_art)| {
-                            let mut payload = json!({
-                                "recorded": true,
-                                "episode_id": ep.id,
-                                "episode": ep,
-                            });
-                            if ep.pinned
-                                && let Ok(Some(pb)) = store.pin_budget_advisory(&ep.author_agent)
-                                && let Some(obj) = payload.as_object_mut()
-                            {
-                                obj.insert("pin_budget".into(), pb);
-                            }
-                            if !prior_art.is_empty()
-                                && let Some(obj) = payload.as_object_mut()
-                            {
-                                obj.insert("prior_art".into(), Value::Array(prior_art));
-                            }
-                            if !rigor_hints.is_empty()
-                                && let Some(obj) = payload.as_object_mut()
-                            {
-                                obj.insert("rigor_hints".into(), json!(rigor_hints));
-                            }
-                            serde_json::to_string(&payload).unwrap_or_default()
-                        },
-                    )
+                    vec_source_ref_inputs_opt(args, "source_refs").map(|source_refs| {
+                        (visibility, idempotency_key, evidence_links, source_refs)
+                    })
                 })
+                .and_then(
+                    |(visibility, idempotency_key, evidence_links, source_refs)| {
+                        let opts = RecordEpisodeOpts {
+                            occurred_at: str_opt(args, "occurred_at"),
+                            author_agent: Some(author),
+                            visibility,
+                            category: str_opt(args, "category").unwrap_or("engineering"),
+                            reconstructed: bool_or(args, "reconstructed", false),
+                            pinned: bool_or(args, "pinned", false),
+                            thread_id,
+                            tags: vec_str_opt(args, "tags").unwrap_or_default(),
+                            people: vec_str_opt(args, "people").unwrap_or_default(),
+                            projects: vec_str_opt(args, "projects").unwrap_or_default(),
+                            caused_by: vec_str_opt(args, "caused_by").unwrap_or_default(),
+                            linked_to: vec_str_opt(args, "linked_to").unwrap_or_default(),
+                            significance: str_opt(args, "significance").unwrap_or("medium"),
+                            mood: str_opt(args, "mood"),
+                            episode_id: None,
+                            idempotency_key,
+                            embed: true,
+                            epistemic_status: str_opt(args, "epistemic_status"),
+                            investigation_status: str_opt(args, "investigation_status"),
+                            evidence_basis: str_opt(args, "evidence_basis"),
+                            evidence_ref: str_opt(args, "evidence_ref"),
+                            rival_refutation: str_opt(args, "rival_refutation"),
+                            reconsider_if: str_opt(args, "reconsider_if"),
+                            evidence_links: evidence_links.unwrap_or_default(),
+                            dream_kind: crate::models::normalize_dream_kind(sleep_origin),
+                            source_refs: source_refs.unwrap_or_default(),
+                        };
+                        store.record_episode_with_rigor(title, narrative, opts).map(
+                            |(ep, rigor_hints, prior_art)| {
+                                let mut payload = json!({
+                                    "recorded": true,
+                                    "episode_id": ep.id,
+                                    "episode": ep,
+                                });
+                                if ep.pinned
+                                    && let Ok(Some(pb)) =
+                                        store.pin_budget_advisory(&ep.author_agent)
+                                    && let Some(obj) = payload.as_object_mut()
+                                {
+                                    obj.insert("pin_budget".into(), pb);
+                                }
+                                if !prior_art.is_empty()
+                                    && let Some(obj) = payload.as_object_mut()
+                                {
+                                    obj.insert("prior_art".into(), Value::Array(prior_art));
+                                }
+                                if !rigor_hints.is_empty()
+                                    && let Some(obj) = payload.as_object_mut()
+                                {
+                                    obj.insert("rigor_hints".into(), json!(rigor_hints));
+                                }
+                                serde_json::to_string(&payload).unwrap_or_default()
+                            },
+                        )
+                    },
+                )
         }
         "kiroku_fact_set" | "chronicle_fact_set" => {
             let author = str_opt(args, "author_agent")
@@ -1467,6 +1571,7 @@ pub fn call_tool_with_options(
                 opt_bool_strict("archive"),
                 vec_evidence_links_opt(args, "evidence_links"),
                 opt_dream_kind,
+                vec_source_ref_inputs_opt(args, "source_refs"),
             ) {
                 (
                     Ok(visibility),
@@ -1476,6 +1581,7 @@ pub fn call_tool_with_options(
                     Ok(archive),
                     Ok(ev_links),
                     Ok(dream_kind),
+                    Ok(source_refs),
                 ) => {
                     let opts = AmendOpts {
                         title: str_present(args, "title"),
@@ -1496,6 +1602,7 @@ pub fn call_tool_with_options(
                         reconsider_if: str_present(args, "reconsider_if"),
                         evidence_links: ev_links,
                         dream_kind,
+                        source_refs,
                     };
                     if let Some(ch_reason) = challenge_discreet {
                         if item_type.trim().to_ascii_lowercase() != "episode" {
@@ -1517,6 +1624,7 @@ pub fn call_tool_with_options(
                             || opts.reconsider_if.is_some()
                             || opts.evidence_links.is_some()
                             || opts.dream_kind.is_some()
+                            || opts.source_refs.is_some()
                             || visibility.is_some()
                             || discreet.is_some()
                         {
@@ -1534,13 +1642,14 @@ pub fn call_tool_with_options(
                             .map(|v| serde_json::to_string(&v).unwrap_or_default())
                     }
                 }
-                (Err(e), _, _, _, _, _, _)
-                | (_, Err(e), _, _, _, _, _)
-                | (_, _, Err(e), _, _, _, _)
-                | (_, _, _, Err(e), _, _, _)
-                | (_, _, _, _, Err(e), _, _)
-                | (_, _, _, _, _, Err(e), _)
-                | (_, _, _, _, _, _, Err(e)) => Err(e),
+                (Err(e), _, _, _, _, _, _, _)
+                | (_, Err(e), _, _, _, _, _, _)
+                | (_, _, Err(e), _, _, _, _, _)
+                | (_, _, _, Err(e), _, _, _, _)
+                | (_, _, _, _, Err(e), _, _, _)
+                | (_, _, _, _, _, Err(e), _, _)
+                | (_, _, _, _, _, _, Err(e), _)
+                | (_, _, _, _, _, _, _, Err(e)) => Err(e),
             }
         }
         "kiroku_agents" | "chronicle_agents" => {

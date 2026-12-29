@@ -24,7 +24,7 @@ use crate::embedder::{
 };
 use crate::models::{
     AgentProfile, Chapter, CoreSection, EPISODE_CATEGORIES, Episode, EvidenceLink, Fact,
-    RAW_THREAD_KINDS, RawTurn, SearchHit, perspective_for,
+    RAW_THREAD_KINDS, RawTurn, SearchHit, SourceRef, SourceRefInput, perspective_for,
 };
 
 /// Monotonic SQLite schema version (`PRAGMA user_version`).
@@ -290,6 +290,7 @@ CREATE TABLE IF NOT EXISTS episodes (
     discreet_challenge_reason TEXT,
     promoted_from_private_amend_id INTEGER,
     dream_kind TEXT,
+    source_refs_json TEXT NOT NULL DEFAULT '[]',
     thread_id TEXT,
     tags_json TEXT NOT NULL DEFAULT '[]',
     people_json TEXT NOT NULL DEFAULT '[]',
@@ -1078,6 +1079,8 @@ pub struct RecordEpisodeOpts<'a> {
     /// Write-time structural sleep provenance (`"dream"` | `"dream_lab"`), stamped strictly from
     /// `KIROKU_SLEEP_ORIGIN` / per-request `CallContext::sleep_origin` (never model-supplied).
     pub dream_kind: Option<&'a str>,
+    /// Optional raw transcript span anchors resolved and digest-pinned server-side at write time (Issue #56).
+    pub source_refs: Vec<SourceRefInput>,
 }
 
 #[derive(Debug, Default)]
@@ -1134,6 +1137,9 @@ pub struct AmendOpts<'a> {
     /// `None` = leave unchanged; `Some(None)` / `Some(Some(""))` = clear to `NULL`;
     /// `Some(Some("dream" | "dream_lab"))` = set.
     pub dream_kind: Option<Option<&'a str>>,
+    /// Explicit author-only update of episode `source_refs`:
+    /// `None` = leave unchanged; `Some(vec![])` = clear; `Some(inputs)` = resolve & pin server-side.
+    pub source_refs: Option<Vec<SourceRefInput>>,
 }
 
 struct CachedBootStage2 {
@@ -2943,6 +2949,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             ("discreet_challenge_reason", "TEXT"),
             ("promoted_from_private_amend_id", "INTEGER"),
             ("dream_kind", "TEXT"),
+            ("source_refs_json", "TEXT NOT NULL DEFAULT '[]'"),
         ];
         if !needed.iter().all(|(col, _)| ep_cols.contains(*col)) {
             // Serialize concurrent first-open schema additions via IMMEDIATE transaction (closes P3 upgrade race).
@@ -4439,6 +4446,116 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         Ok(())
     }
 
+    /// Resolve caller-supplied `SourceRefInput` items against `raw_index` and stamp
+    /// key-independent `kiroku-source-span-v1` digests server-side (Issue #56).
+    fn resolve_source_refs_conn(
+        conn: &Connection,
+        inputs: &[SourceRefInput],
+    ) -> Result<Vec<SourceRef>> {
+        const MAX_SOURCE_REFS_PER_EPISODE: usize = 64;
+        const MAX_SPAN_WIDTH_STEPS: i64 = 500;
+        if inputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        if inputs.len() > MAX_SOURCE_REFS_PER_EPISODE {
+            return Err(anyhow!(
+                "source_refs accepts at most {MAX_SOURCE_REFS_PER_EPISODE} anchors per episode (got {})",
+                inputs.len()
+            ));
+        }
+        let mut resolved: Vec<SourceRef> = Vec::with_capacity(inputs.len());
+        for (idx, inp) in inputs.iter().enumerate() {
+            let raw_id = inp
+                .raw_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let conv_id = inp
+                .conversation_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let (cid, start_step, end_step) = match (raw_id, conv_id) {
+                (Some(_), Some(_)) => {
+                    return Err(anyhow!(
+                        "source_refs[{idx}]: specify either raw_id or conversation_id, not both"
+                    ));
+                }
+                (Some(rid), None) => {
+                    let found: Option<(String, i64)> = conn
+                        .query_row(
+                            "SELECT conversation_id, step_index FROM raw_index WHERE id = ?1",
+                            params![rid],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?;
+                    let (c, step) = found.ok_or_else(|| {
+                        anyhow!("source_refs[{idx}]: raw_index turn '{rid}' not found")
+                    })?;
+                    (c, step, step)
+                }
+                (None, Some(c)) => {
+                    let start = inp.start_step.ok_or_else(|| {
+                        anyhow!("source_refs[{idx}]: conversation_id '{c}' requires start_step")
+                    })?;
+                    let end = inp.end_step.unwrap_or(start);
+                    if start < 0 || end < start {
+                        return Err(anyhow!(
+                            "source_refs[{idx}]: invalid step span {start}..={end} (require 0 <= start_step <= end_step)"
+                        ));
+                    }
+                    if end - start > MAX_SPAN_WIDTH_STEPS {
+                        return Err(anyhow!(
+                            "source_refs[{idx}]: span width {} exceeds maximum {MAX_SPAN_WIDTH_STEPS} steps",
+                            end - start
+                        ));
+                    }
+                    (c.to_string(), start, end)
+                }
+                (None, None) => {
+                    return Err(anyhow!(
+                        "source_refs[{idx}]: each entry must specify raw_id or conversation_id + start_step"
+                    ));
+                }
+            };
+            let (count, span_digest, _) =
+                crate::integrity::compute_source_span_conn(conn, &cid, start_step, end_step)?;
+            if count == 0 {
+                return Err(anyhow!(
+                    "source_refs[{idx}]: no raw_index turns found for conversation '{cid}' in steps {start_step}..={end_step}"
+                ));
+            }
+            resolved.push(SourceRef {
+                conversation_id: cid,
+                start_step,
+                end_step,
+                count,
+                span_digest,
+            });
+        }
+        Ok(crate::models::canonicalize_source_refs(&resolved))
+    }
+
+    /// Collect all `raw_index.conversation_id`s currently anchored by non-archived episodes so
+    /// automated T3 deduplication / cleanup never silently orphans valid episode source anchors.
+    fn anchored_raw_conversations_conn(conn: &Connection) -> Result<HashSet<String>> {
+        let mut anchored = HashSet::new();
+        let cols = Self::table_columns(conn, "episodes")?;
+        if !cols.contains("source_refs_json") {
+            return Ok(anchored);
+        }
+        let mut stmt = conn.prepare(
+            "SELECT source_refs_json FROM episodes WHERE archived = 0 AND source_refs_json IS NOT NULL AND source_refs_json != '[]'",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for raw in rows.flatten() {
+            for sref in crate::models::parse_source_refs_json(Some(&raw)) {
+                anchored.insert(sref.conversation_id);
+            }
+        }
+        Ok(anchored)
+    }
+
     fn row_to_episode(r: &Row<'_>, conn: Option<&Connection>) -> Result<Episode> {
         let id: String = r.get("id")?;
         let (cb, lt) = match conn {
@@ -4506,6 +4623,11 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                 .unwrap_or(None),
             reconsider_if: r.get::<_, Option<String>>("reconsider_if").unwrap_or(None),
             evidence_links: ev_links,
+            source_refs: crate::models::parse_source_refs_json(
+                r.get::<_, Option<String>>("source_refs_json")
+                    .unwrap_or(None)
+                    .as_deref(),
+            ),
         })
     }
 
@@ -4894,6 +5016,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             rival_refutation,
             reconsider_if,
             evidence_links: Vec::new(),
+            source_refs: Vec::new(),
         };
 
         let async_embed = opts.embed && self.has_async_embed_worker();
@@ -4927,6 +5050,10 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         {
             let mut conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
             let tx = conn.transaction()?;
+
+            if !opts.source_refs.is_empty() {
+                ep.source_refs = Self::resolve_source_refs_conn(&tx, &opts.source_refs)?;
+            }
 
             // Idempotency guard (Issue #24): resolve post-timeout retries cleanly to the
             // already-committed episode instead of inserting silent duplicates.
@@ -5075,6 +5202,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                         || cand.evidence_ref != ep.evidence_ref
                         || cand.rival_refutation != ep.rival_refutation
                         || cand.reconsider_if != ep.reconsider_if
+                        || cand.source_refs != ep.source_refs
                     {
                         return false;
                     }
@@ -5136,14 +5264,22 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     },
                 )
                 .optional()?;
+            let source_refs_json = crate::models::serialize_source_refs_json(&ep.source_refs);
+            let prev_source_refs_json: Option<String> = tx
+                .query_row(
+                    "SELECT source_refs_json FROM episodes WHERE id = ?1",
+                    params![ep.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
             tx.execute(
                 r#"
                 INSERT INTO episodes(
                     id, occurred_at, local_date, title, narrative, author_agent, visibility, category,
                     reconstructed, pinned, thread_id, tags_json, people_json, projects_json, significance, mood, created_at,
                     epistemic_status, investigation_status, evidence_basis, evidence_ref, rival_refutation, reconsider_if,
-                    dream_kind
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
+                    dream_kind, source_refs_json
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
                 ON CONFLICT(id) DO UPDATE SET
                     occurred_at = excluded.occurred_at,
                     local_date = excluded.local_date,
@@ -5166,7 +5302,8 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     evidence_ref = COALESCE(excluded.evidence_ref, episodes.evidence_ref),
                     rival_refutation = COALESCE(excluded.rival_refutation, episodes.rival_refutation),
                     reconsider_if = COALESCE(excluded.reconsider_if, episodes.reconsider_if),
-                    dream_kind = COALESCE(excluded.dream_kind, episodes.dream_kind)
+                    dream_kind = COALESCE(excluded.dream_kind, episodes.dream_kind),
+                    source_refs_json = CASE WHEN excluded.source_refs_json != '[]' THEN excluded.source_refs_json ELSE episodes.source_refs_json END
                 "#,
                 params![
                     ep.id,
@@ -5193,8 +5330,14 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     ep.rival_refutation,
                     ep.reconsider_if,
                     ep.dream_kind,
+                    source_refs_json,
                 ],
             )?;
+            if ep.source_refs.is_empty()
+                && let Some(ref prev_sr) = prev_source_refs_json
+            {
+                ep.source_refs = crate::models::parse_source_refs_json(Some(prev_sr));
+            }
             if let Some((ref p_ep, ref p_inv, ref p_eb, ref p_er, ref p_rr, ref p_rc)) =
                 prev_ep_rigor
             {
@@ -7240,7 +7383,12 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     let mut del_fts = tx.prepare("DELETE FROM raw_index_fts WHERE rowid = ?1")?;
                     let mut del_raw =
                         tx.prepare("DELETE FROM raw_index WHERE conversation_id = ?1")?;
+                    let anchored_convs = Self::anchored_raw_conversations_conn(&tx)?;
                     for (cid, witnesses) in &to_delete {
+                        // Never silently orphan active episode source anchors during automated dedup/cleanup.
+                        if anchored_convs.contains(cid) {
+                            continue;
+                        }
                         // Only purge conversations whose stored raw_index digests ALL verify intact
                         // (and for T3 dedup, at least one matching native conversation ALSO verifies intact!).
                         if !crate::integrity::verify_raw_conversation_intact(
@@ -11110,6 +11258,15 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     if !status_transitions.is_empty() {
                         obj.insert("status_transitions".into(), json!(status_transitions));
                     }
+                    if !ep.source_refs.is_empty() {
+                        let mut checks = Vec::with_capacity(ep.source_refs.len());
+                        for sref in &ep.source_refs {
+                            if let Ok(chk) = crate::integrity::verify_source_ref_conn(&conn, sref) {
+                                checks.push(chk);
+                            }
+                        }
+                        obj.insert("source_refs_status".into(), json!(checks));
+                    }
                     if !ev_out.is_empty() {
                         obj.insert("evidence_links".into(), Value::Array(ev_out));
                     }
@@ -11200,6 +11357,17 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     &ch.id,
                 )
                 .unwrap_or_else(|_| ("error".into(), None));
+                let mut inherited_srefs_raw: Vec<SourceRef> = Vec::new();
+                if let Ok(mut sref_stmt) = conn.prepare(
+                    "SELECT e.source_refs_json FROM episodes e JOIN chapter_episodes ce ON ce.episode_id = e.id WHERE ce.chapter_id = ?1 AND (e.visibility = 'group' OR e.author_agent = ?2) AND e.source_refs_json IS NOT NULL AND e.source_refs_json != '[]'",
+                ) && let Ok(rows) = sref_stmt.query_map(params![iid, caller], |r| r.get::<_, String>(0))
+                {
+                    for raw in rows.flatten() {
+                        inherited_srefs_raw.extend(crate::models::parse_source_refs_json(Some(&raw)));
+                    }
+                }
+                let inherited_source_refs =
+                    crate::models::canonicalize_source_refs(&inherited_srefs_raw);
                 let mut res = json!({
                     "found": true,
                     "caller_agent": caller,
@@ -11216,6 +11384,18 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     "source_episodes_included": include_source_episodes,
                     "amendment_history": amend_hist,
                 });
+                if !inherited_source_refs.is_empty()
+                    && let Some(obj) = res.as_object_mut()
+                {
+                    let mut checks = Vec::with_capacity(inherited_source_refs.len());
+                    for sref in &inherited_source_refs {
+                        if let Ok(chk) = crate::integrity::verify_source_ref_conn(&conn, sref) {
+                            checks.push(chk);
+                        }
+                    }
+                    obj.insert("inherited_source_refs".into(), json!(inherited_source_refs));
+                    obj.insert("inherited_source_refs_status".into(), json!(checks));
+                }
                 if let Some(w) = int_warn
                     && let Some(obj) = res.as_object_mut()
                 {
@@ -11899,10 +12079,13 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             return Err(anyhow!("item_type must be 'episode' or 'chapter'"));
         }
         if kind == "chapter"
-            && (visibility.is_some() || discreet.is_some() || opts.dream_kind.is_some())
+            && (visibility.is_some()
+                || discreet.is_some()
+                || opts.dream_kind.is_some()
+                || opts.source_refs.is_some())
         {
             return Err(anyhow!(
-                "visibility, discreet, and dream_kind amendments only apply to episodes"
+                "visibility, discreet, dream_kind, and source_refs amendments only apply to episodes (chapters inherit source_refs transitively via episode_ids)"
             ));
         }
         let normalized_dream_kind: Option<Option<String>> = match opts.dream_kind {
@@ -11946,10 +12129,11 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             && normalized_vis.is_none()
             && discreet.is_none()
             && normalized_dream_kind.is_none()
+            && opts.source_refs.is_none()
             && !has_rigor_edit
         {
             return Err(anyhow!(
-                "At least one of title, body, tags, pinned, caused_by, linked_to, archive, visibility, discreet, dream_kind, epistemic_status, investigation_status, evidence_basis, evidence_ref, rival_refutation, reconsider_if, or evidence_links must be provided"
+                "At least one of title, body, tags, pinned, caused_by, linked_to, archive, visibility, discreet, dream_kind, source_refs, epistemic_status, investigation_status, evidence_basis, evidence_ref, rival_refutation, reconsider_if, or evidence_links must be provided"
             ));
         }
         if kind != "episode" && has_rigor_edit {
@@ -12178,6 +12362,17 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     privacy_notes.push(format!("dream_kind: {prev_dk} -> {next_dk}"));
                     ep.dream_kind = target_dk.clone();
                 }
+                if let Some(ref sref_inputs) = opts.source_refs {
+                    let resolved_srefs = Self::resolve_source_refs_conn(&tx, sref_inputs)?;
+                    if ep.source_refs != resolved_srefs {
+                        privacy_notes.push(format!(
+                            "source_refs: {} -> {}",
+                            ep.source_refs.len(),
+                            resolved_srefs.len()
+                        ));
+                        ep.source_refs = resolved_srefs;
+                    }
+                }
                 if let Some(es) = new_ep_status {
                     ep.epistemic_status = Some(es);
                 }
@@ -12226,6 +12421,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                     "amend",
                     &now,
                 )?;
+                let source_refs_json = crate::models::serialize_source_refs_json(&ep.source_refs);
                 tx.execute(
                     "UPDATE episodes
                      SET title = ?1, narrative = ?2, tags_json = ?3, archived = ?4, pinned = ?5,
@@ -12234,8 +12430,8 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                          promoted_from_private_amend_id = ?11,
                          epistemic_status = ?12, investigation_status = ?13, evidence_basis = ?14,
                          evidence_ref = ?15, rival_refutation = ?16, reconsider_if = ?17,
-                         dream_kind = ?18
-                     WHERE id = ?19",
+                         dream_kind = ?18, source_refs_json = ?19
+                     WHERE id = ?20",
                     params![
                         ep.title,
                         ep.narrative,
@@ -12255,6 +12451,7 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
                         ep.rival_refutation,
                         ep.reconsider_if,
                         ep.dream_kind,
+                        source_refs_json,
                         ep.id,
                     ],
                 )?;

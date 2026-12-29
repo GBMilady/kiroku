@@ -927,6 +927,69 @@ pub fn digest_episode_with_privacy_rigor_and_dream(
     rigor: &RigorSealFields<'_>,
     dream_kind: Option<&str>,
 ) -> String {
+    digest_episode_with_source_refs(
+        id,
+        occurred_at,
+        local_date,
+        title,
+        narrative,
+        author_agent,
+        visibility,
+        category,
+        reconstructed,
+        archived,
+        pinned,
+        discreet,
+        discreet_reason,
+        discreet_challenged_by,
+        discreet_challenge_reason,
+        promoted_from_private_amend_id,
+        thread_id,
+        tags_json,
+        people_json,
+        projects_json,
+        significance,
+        mood,
+        created_at,
+        rigor,
+        dream_kind,
+        None,
+    )
+}
+
+/// Canonical episode digest supporting optional structural sleep provenance (`dream_kind`)
+/// and optional digest-pinned transcript anchors (`source_refs_json`, Issue #56).
+/// When `source_refs_json` is `None`, empty, or `"[]"`, the digest is bit-for-bit identical
+/// to `digest_episode_with_privacy_rigor_and_dream` (zero reseal for unanchored episodes).
+#[allow(clippy::too_many_arguments)]
+pub fn digest_episode_with_source_refs(
+    id: &str,
+    occurred_at: &str,
+    local_date: &str,
+    title: &str,
+    narrative: &str,
+    author_agent: &str,
+    visibility: &str,
+    category: &str,
+    reconstructed: i64,
+    archived: i64,
+    pinned: i64,
+    discreet: i64,
+    discreet_reason: Option<&str>,
+    discreet_challenged_by: Option<&str>,
+    discreet_challenge_reason: Option<&str>,
+    promoted_from_private_amend_id: Option<i64>,
+    thread_id: Option<&str>,
+    tags_json: &str,
+    people_json: &str,
+    projects_json: &str,
+    significance: &str,
+    mood: Option<&str>,
+    created_at: &str,
+    rigor: &RigorSealFields<'_>,
+    dream_kind: Option<&str>,
+    source_refs_json: Option<&str>,
+) -> String {
     let mut buf = Vec::with_capacity(title.len() + narrative.len() + 400);
     push_field(
         &mut buf,
@@ -976,6 +1039,13 @@ pub fn digest_episode_with_privacy_rigor_and_dream(
     if let Some(dk) = dream_kind {
         push_field(&mut buf, "dream_kind");
         push_field(&mut buf, dk);
+    }
+    if let Some(srefs) = source_refs_json
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "[]")
+    {
+        push_field(&mut buf, "source_refs:v1");
+        push_field(&mut buf, srefs);
     }
     sha256_hex(&buf)
 }
@@ -1429,7 +1499,7 @@ fn digest_snapshot_json(v: &Value) -> Option<String> {
                 }
             };
             let rigor = parse_snapshot_rigor(obj)?;
-            Some(digest_episode_with_privacy_rigor_and_dream(
+            Some(digest_episode_with_source_refs(
                 req_s("id")?,
                 req_s("occurred_at")?,
                 req_s("local_date")?,
@@ -1455,6 +1525,7 @@ fn digest_snapshot_json(v: &Value) -> Option<String> {
                 req_s("created_at")?,
                 &rigor,
                 opt_typed_s("dream_kind")?,
+                opt_typed_s("source_refs_json")?,
             ))
         }
         "chapter" => Some(digest_chapter(
@@ -2097,6 +2168,275 @@ pub fn verify_raw_conversation_intact(
         }
     }
     Ok(seen_any)
+}
+
+/// Key-independent canonical SHA-256 digest of a single `raw_index` turn (`raw_index:v2`).
+/// Used for episode `source_refs` span pinning so enabling HMAC or rotating integrity keys
+/// never causes false anchor drift across historical episodes (Issue #56).
+#[allow(clippy::too_many_arguments)]
+pub fn digest_raw_turn_unkeyed(
+    id: &str,
+    conversation_id: &str,
+    step_index: i64,
+    role: &str,
+    occurred_at: &str,
+    author_agent: &str,
+    model_name: &str,
+    thread_title: &str,
+    workspace: &str,
+    content: &str,
+) -> String {
+    digest_raw_turn(
+        None,
+        id,
+        conversation_id,
+        step_index,
+        role,
+        occurred_at,
+        author_agent,
+        model_name,
+        thread_title,
+        workspace,
+        content,
+    )
+}
+
+/// Domain-separated, length-prefixed ordered SHA-256 digest over a `raw_index` turn span
+/// (`kiroku-source-span-v1`). Binds `conversation_id`, `[start_step, end_step]`, `count`,
+/// and every `(step_index, unkeyed_turn_digest)` pair in ascending step order.
+pub fn digest_source_span(
+    conversation_id: &str,
+    start_step: i64,
+    end_step: i64,
+    step_digests: &[(i64, String)],
+) -> String {
+    let mut ordered: Vec<(i64, &str)> = step_digests
+        .iter()
+        .map(|(step, d)| (*step, d.as_str()))
+        .collect();
+    ordered.sort_by_key(|(step, _)| *step);
+
+    let mut buf = Vec::with_capacity(128 + ordered.len() * 80);
+    push_field(&mut buf, "kiroku-source-span-v1");
+    push_field(&mut buf, conversation_id);
+    push_field(&mut buf, &start_step.to_string());
+    push_field(&mut buf, &end_step.to_string());
+    push_field(&mut buf, &ordered.len().to_string());
+    for (step, digest) in ordered {
+        push_field(&mut buf, &step.to_string());
+        push_field(&mut buf, digest);
+    }
+    sha256_hex(&buf)
+}
+
+/// Live verification status of a single `SourceRef` anchor against `raw_index`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SourceRefCheckResult {
+    pub conversation_id: String,
+    pub start_step: i64,
+    pub end_step: i64,
+    pub expected_count: i64,
+    pub found_count: i64,
+    pub span_digest: String,
+    /// `"verified"` | `"partial_or_purged"` | `"mismatched"`
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_title: Option<String>,
+}
+
+/// Compute `(found_count, span_digest, thread_title)` over `raw_index` rows in
+/// `(conversation_id, start_step..=end_step)` ordered by `step_index ASC`.
+/// Returns `Ok((0, String::new(), None))` when no rows exist in the range.
+pub fn compute_source_span_conn(
+    conn: &Connection,
+    conversation_id: &str,
+    start_step: i64,
+    end_step: i64,
+) -> Result<(i64, String, Option<String>)> {
+    let mut stmt = conn.prepare(
+        "SELECT id, conversation_id, step_index, role, occurred_at, author_agent, model_name,
+                thread_title, workspace, content
+         FROM raw_index
+         WHERE conversation_id = ?1 AND step_index BETWEEN ?2 AND ?3
+         ORDER BY step_index ASC",
+    )?;
+    let rows = stmt.query_map(params![conversation_id, start_step, end_step], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
+            r.get::<_, String>(8)?,
+            get_raw_content_col(r, 9)?,
+        ))
+    })?;
+
+    let mut step_digests: Vec<(i64, String)> = Vec::new();
+    let mut title_out: Option<String> = None;
+    for r in rows {
+        let (id, cid, step, role, occ, author, model, title, ws, content) = r?;
+        if title_out.is_none() && !title.trim().is_empty() {
+            title_out = Some(title.clone());
+        }
+        let d = digest_raw_turn_unkeyed(
+            &id, &cid, step, &role, &occ, &author, &model, &title, &ws, &content,
+        );
+        step_digests.push((step, d));
+    }
+    let count = step_digests.len() as i64;
+    if count == 0 {
+        return Ok((0, String::new(), None));
+    }
+    let span_digest = digest_source_span(conversation_id, start_step, end_step, &step_digests);
+    Ok((count, span_digest, title_out))
+}
+
+/// Verify a single digest-pinned `SourceRef` against live `raw_index` rows using a 3-state taxonomy:
+/// - `"verified"`: exact row count matches and recomputed `kiroku-source-span-v1` digest matches
+/// - `"partial_or_purged"`: fewer rows present than at authoring time (operator purge / partial removal)
+/// - `"mismatched"`: unexpected row count expansion, corrupt content blob, or in-place alteration
+pub fn verify_source_ref_conn(
+    conn: &Connection,
+    sref: &crate::models::SourceRef,
+) -> Result<SourceRefCheckResult> {
+    match compute_source_span_conn(conn, &sref.conversation_id, sref.start_step, sref.end_step) {
+        Ok((found_count, actual_digest, thread_title)) => {
+            let status = if found_count == sref.count && actual_digest == sref.span_digest {
+                "verified"
+            } else if found_count < sref.count {
+                "partial_or_purged"
+            } else {
+                "mismatched"
+            };
+            Ok(SourceRefCheckResult {
+                conversation_id: sref.conversation_id.clone(),
+                start_step: sref.start_step,
+                end_step: sref.end_step,
+                expected_count: sref.count,
+                found_count,
+                span_digest: sref.span_digest.clone(),
+                status: status.to_string(),
+                thread_title,
+            })
+        }
+        Err(_) => Ok(SourceRefCheckResult {
+            conversation_id: sref.conversation_id.clone(),
+            start_step: sref.start_step,
+            end_step: sref.end_step,
+            expected_count: sref.count,
+            found_count: 0,
+            span_digest: sref.span_digest.clone(),
+            status: "mismatched".to_string(),
+            thread_title: None,
+        }),
+    }
+}
+
+/// Informational source-anchor coverage and health report for `kiroku doctor` (Issue #56).
+/// Purely informational — unanchored episodes never fail verification.
+pub fn audit_source_anchors_conn(conn: &Connection) -> Result<Value> {
+    let has_col = table_has_column(conn, "episodes", "source_refs_json")?;
+    let mut episodes_total: i64 = 0;
+    let mut episodes_anchored: i64 = 0;
+    let mut reconstructed_total: i64 = 0;
+    let mut reconstructed_anchored: i64 = 0;
+    let mut anchors_total: i64 = 0;
+    let mut anchors_verified: i64 = 0;
+    let mut anchors_partial_or_purged: i64 = 0;
+    let mut anchors_mismatched: i64 = 0;
+    let mut issues: Vec<Value> = Vec::new();
+    const MAX_ISSUES: usize = 50;
+
+    let sql = if has_col {
+        "SELECT id, reconstructed, source_refs_json FROM episodes WHERE archived = 0 ORDER BY occurred_at DESC, id DESC"
+    } else {
+        "SELECT id, reconstructed, '[]' AS source_refs_json FROM episodes WHERE archived = 0 ORDER BY occurred_at DESC, id DESC"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, Option<String>>(2)?,
+        ))
+    })?;
+
+    for row in rows {
+        let (ep_id, reconstructed, raw_json) = row?;
+        episodes_total += 1;
+        if reconstructed != 0 {
+            reconstructed_total += 1;
+        }
+        let refs = crate::models::parse_source_refs_json(raw_json.as_deref());
+        if refs.is_empty() {
+            continue;
+        }
+        episodes_anchored += 1;
+        if reconstructed != 0 {
+            reconstructed_anchored += 1;
+        }
+        for sref in &refs {
+            anchors_total += 1;
+            let chk = verify_source_ref_conn(conn, sref)?;
+            match chk.status.as_str() {
+                "verified" => anchors_verified += 1,
+                "partial_or_purged" => {
+                    anchors_partial_or_purged += 1;
+                    if issues.len() < MAX_ISSUES {
+                        issues.push(json!({
+                            "episode_id": ep_id,
+                            "conversation_id": chk.conversation_id,
+                            "start_step": chk.start_step,
+                            "end_step": chk.end_step,
+                            "status": chk.status,
+                            "expected_count": chk.expected_count,
+                            "found_count": chk.found_count,
+                        }));
+                    }
+                }
+                _ => {
+                    anchors_mismatched += 1;
+                    if issues.len() < MAX_ISSUES {
+                        issues.push(json!({
+                            "episode_id": ep_id,
+                            "conversation_id": chk.conversation_id,
+                            "start_step": chk.start_step,
+                            "end_step": chk.end_step,
+                            "status": chk.status,
+                            "expected_count": chk.expected_count,
+                            "found_count": chk.found_count,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    let pct = |num: i64, den: i64| -> f64 {
+        if den <= 0 {
+            0.0
+        } else {
+            ((num as f64 / den as f64) * 1000.0).round() / 10.0
+        }
+    };
+
+    Ok(json!({
+        "episodes_total": episodes_total,
+        "episodes_anchored": episodes_anchored,
+        "episodes_anchored_pct": pct(episodes_anchored, episodes_total),
+        "reconstructed_total": reconstructed_total,
+        "reconstructed_anchored": reconstructed_anchored,
+        "reconstructed_anchored_pct": pct(reconstructed_anchored, reconstructed_total),
+        "anchors_total": anchors_total,
+        "anchors_verified": anchors_verified,
+        "anchors_partial_or_purged": anchors_partial_or_purged,
+        "anchors_mismatched": anchors_mismatched,
+        "issues": issues,
+    }))
 }
 
 /// Read the latest sealed `(raw_count, raw_xor)` state from the `raw_index` ledger scope,
@@ -2982,6 +3322,7 @@ struct EpisodePrivacyCols {
     has_challenge_reason: bool,
     has_promoted_amend_id: bool,
     has_dream_kind: bool,
+    has_source_refs_json: bool,
 }
 
 fn inspect_episode_privacy_columns(conn: &Connection) -> EpisodePrivacyCols {
@@ -2992,6 +3333,7 @@ fn inspect_episode_privacy_columns(conn: &Connection) -> EpisodePrivacyCols {
         has_challenge_reason: false,
         has_promoted_amend_id: false,
         has_dream_kind: false,
+        has_source_refs_json: false,
     };
     let Ok(mut stmt) = conn.prepare("PRAGMA table_info(episodes)") else {
         return cols;
@@ -3007,6 +3349,7 @@ fn inspect_episode_privacy_columns(conn: &Connection) -> EpisodePrivacyCols {
             "discreet_challenge_reason" => cols.has_challenge_reason = true,
             "promoted_from_private_amend_id" => cols.has_promoted_amend_id = true,
             "dream_kind" => cols.has_dream_kind = true,
+            "source_refs_json" => cols.has_source_refs_json = true,
             _ => {}
         }
     }
@@ -3045,6 +3388,11 @@ fn episode_select_sql(conn: &Connection, has_rigor: bool, tail: &str) -> String 
     } else {
         "NULL AS dream_kind"
     };
+    let e_source_refs = if c.has_source_refs_json {
+        "source_refs_json"
+    } else {
+        "NULL AS source_refs_json"
+    };
     let rigor_cols = if has_rigor {
         "epistemic_status, investigation_status, evidence_basis, evidence_ref, rival_refutation, reconsider_if"
     } else {
@@ -3054,12 +3402,13 @@ fn episode_select_sql(conn: &Connection, has_rigor: bool, tail: &str) -> String 
         "SELECT id, occurred_at, local_date, title, narrative, author_agent, visibility, category,
                 reconstructed, archived, pinned, thread_id, tags_json, people_json, projects_json,
                 significance, mood, created_at,
-                {e_discreet}, {e_cb}, {e_cr}, {e_dr}, {e_promo}, {e_dream},
+                {e_discreet}, {e_cb}, {e_cr}, {e_dr}, {e_promo}, {e_dream}, {e_source_refs},
                 {rigor_cols}
          FROM episodes {tail}"
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn attach_privacy_snapshot(
     snap: &mut Value,
     discreet: i64,
@@ -3068,6 +3417,7 @@ fn attach_privacy_snapshot(
     discreet_challenge_reason: Option<&str>,
     promoted_from_private_amend_id: Option<i64>,
     dream_kind: Option<&str>,
+    source_refs_json: Option<&str>,
 ) {
     if let Some(obj) = snap.as_object_mut() {
         if discreet != 0 {
@@ -3087,6 +3437,12 @@ fn attach_privacy_snapshot(
         }
         if let Some(dk) = dream_kind {
             obj.insert("dream_kind".into(), json!(dk));
+        }
+        if let Some(srefs) = source_refs_json
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "[]")
+        {
+            obj.insert("source_refs_json".into(), json!(srefs));
         }
     }
 }
@@ -3128,6 +3484,7 @@ pub fn seal_episode_by_id(
             let promoted_from_private_amend_id: Option<i64> =
                 r.get("promoted_from_private_amend_id")?;
             let dream_kind: Option<String> = r.get("dream_kind")?;
+            let source_refs_json: Option<String> = r.get("source_refs_json")?;
             let epistemic_status: Option<String> = r.get("epistemic_status")?;
             let investigation_status: Option<String> = r.get("investigation_status")?;
             let evidence_basis: Option<String> = r.get("evidence_basis")?;
@@ -3143,7 +3500,7 @@ pub fn seal_episode_by_id(
                 reconsider_if: reconsider_if.as_deref(),
                 evidence_links: ev_links.clone(),
             };
-            let digest = digest_episode_with_privacy_rigor_and_dream(
+            let digest = digest_episode_with_source_refs(
                 &id,
                 &occurred_at,
                 &local_date,
@@ -3169,6 +3526,7 @@ pub fn seal_episode_by_id(
                 &created_at,
                 &rigor,
                 dream_kind.as_deref(),
+                source_refs_json.as_deref(),
             );
             let mut snap = json!({
                 "item_type": "episode",
@@ -3199,6 +3557,7 @@ pub fn seal_episode_by_id(
                 discreet_challenge_reason.as_deref(),
                 promoted_from_private_amend_id,
                 dream_kind.as_deref(),
+                source_refs_json.as_deref(),
             );
             attach_rigor_snapshot(&mut snap, &rigor);
             Ok((author, digest, snap))
@@ -3909,6 +4268,7 @@ fn snapshot_live_semantic_items(
             let promoted_from_private_amend_id: Option<i64> =
                 r.get("promoted_from_private_amend_id")?;
             let dream_kind: Option<String> = r.get("dream_kind")?;
+            let source_refs_json: Option<String> = r.get("source_refs_json")?;
             let epistemic_status: Option<String> = r.get("epistemic_status")?;
             let investigation_status: Option<String> = r.get("investigation_status")?;
             let evidence_basis: Option<String> = r.get("evidence_basis")?;
@@ -3928,7 +4288,7 @@ fn snapshot_live_semantic_items(
                 reconsider_if: reconsider_if.as_deref(),
                 evidence_links: ev_links,
             };
-            let d = digest_episode_with_privacy_rigor_and_dream(
+            let d = digest_episode_with_source_refs(
                 &id,
                 &occurred_at,
                 &local_date,
@@ -3954,6 +4314,7 @@ fn snapshot_live_semantic_items(
                 &created_at,
                 &rigor,
                 dream_kind.as_deref(),
+                source_refs_json.as_deref(),
             );
             let mut snap = json!({
                 "item_type": "episode",
@@ -3984,6 +4345,7 @@ fn snapshot_live_semantic_items(
                 discreet_challenge_reason.as_deref(),
                 promoted_from_private_amend_id,
                 dream_kind.as_deref(),
+                source_refs_json.as_deref(),
             );
             attach_rigor_snapshot(&mut snap, &rigor);
             Ok((author, id, d, snap))
@@ -6244,6 +6606,7 @@ pub fn verify_single_item(
                 let cr: Option<String> = r.get("discreet_challenge_reason")?;
                 let promo: Option<i64> = r.get("promoted_from_private_amend_id")?;
                 let dream_k: Option<String> = r.get("dream_kind")?;
+                let source_refs_j: Option<String> = r.get("source_refs_json")?;
                 let ep_st: Option<String> = r.get("epistemic_status")?;
                 let inv_st: Option<String> = r.get("investigation_status")?;
                 let ev_bas: Option<String> = r.get("evidence_basis")?;
@@ -6259,7 +6622,7 @@ pub fn verify_single_item(
                     reconsider_if: recon.as_deref(),
                     evidence_links: ev_links.clone(),
                 };
-                Ok(digest_episode_with_privacy_rigor_and_dream(
+                Ok(digest_episode_with_source_refs(
                     &r.get::<_, String>("id")?,
                     &r.get::<_, String>("occurred_at")?,
                     &r.get::<_, String>("local_date")?,
@@ -6285,6 +6648,7 @@ pub fn verify_single_item(
                     &r.get::<_, String>("created_at")?,
                     &rigor,
                     dream_k.as_deref(),
+                    source_refs_j.as_deref(),
                 ))
             })
             .optional()?

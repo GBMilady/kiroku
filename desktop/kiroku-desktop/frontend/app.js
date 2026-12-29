@@ -3815,10 +3815,13 @@
     const sources = itemType === 'chapter' && Array.isArray(details && details.source_episodes)
       ? details.source_episodes
       : [];
+    const sourceAnchors = Array.isArray(details && details.source_refs)
+      ? details.source_refs
+      : [];
     const causalEdges = ((details && details.edges) || []).filter((e) => !EVIDENCE_REL_TYPES.has(e.rel_type));
 
     clear(host);
-    if (!chapters.length && !sources.length && !causalEdges.length) {
+    if (!chapters.length && !sources.length && !sourceAnchors.length && !causalEdges.length) {
       host.classList.add('hidden');
       return;
     }
@@ -3889,6 +3892,45 @@
           excerpt: '',
         }));
         list.appendChild(card);
+      });
+      sec.appendChild(list);
+      host.appendChild(sec);
+    }
+
+    if (sourceAnchors.length) {
+      const sec = el('section', 'reader-links-sec');
+      const head = el('div', 'reader-links-head');
+      const label = itemType === 'chapter' ? 'INHERITED TRANSCRIPT ANCHORS' : 'SOURCE TRANSCRIPT ANCHORS';
+      head.append(el('span', 'pane-title', label), el('span', 'reader-links-count', String(sourceAnchors.length)));
+      sec.appendChild(head);
+      const list = el('div', 'reader-links-list');
+      sourceAnchors.forEach((ref) => {
+        const clickable = Boolean(ref.first_raw_id);
+        const row = el(clickable ? 'button' : 'div', `reader-anchor-row${clickable ? '' : ' is-static'}`);
+        if (clickable) row.type = 'button';
+        const st = String(ref.status || 'verified');
+        const stCls = st === 'verified' ? 'st-verified' : st === 'partial_or_purged' ? 'st-purged' : 'st-mismatch';
+        const stTxt = st === 'verified' ? 'VERIFIED' : st === 'partial_or_purged' ? 'PURGED' : 'MISMATCH';
+        const badge = el('span', `anchor-pill ${stCls}`, stTxt);
+        const titleEl = el('span', 'reader-chapter-title', ref.thread_title || ref.conversation_id);
+        const stepTxt = ref.start_step === ref.end_step
+          ? `STEP ${ref.start_step}`
+          : `STEPS ${ref.start_step}–${ref.end_step} (${ref.found_count}/${ref.expected_count})`;
+        const spanEl = el('span', 'reader-chapter-span', stepTxt);
+        row.append(badge, titleEl, spanEl);
+        row.title = `${ref.conversation_id} · ${stepTxt} · ${stTxt} · ${String(ref.span_digest || '').slice(0, 16)}`;
+        if (clickable) {
+          row.addEventListener('click', () => openSpotHit({
+            kind: 'raw',
+            id: ref.first_raw_id,
+            title: ref.thread_title || ref.conversation_id,
+            author_agent: '',
+            date: '',
+            occurred_at: '',
+            excerpt: '',
+          }));
+        }
+        list.appendChild(row);
       });
       sec.appendChild(list);
       host.appendChild(sec);

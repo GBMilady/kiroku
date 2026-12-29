@@ -2764,6 +2764,7 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
     let mut dims_mismatch_count: i64 = 0;
     let mut epistemic_integrity: Option<Value> = None;
     let mut epistemic_integrity_err: Option<String> = None;
+    let mut source_anchors: Option<Value> = None;
 
     if db_exists {
         let conn = Connection::open_with_flags(
@@ -2788,6 +2789,9 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
                 Ok(v) => epistemic_integrity = Some(v),
                 Err(e) => epistemic_integrity_err = Some(e.to_string()),
             }
+        }
+        if let Ok(sa) = crate::integrity::audit_source_anchors_conn(&conn) {
+            source_anchors = Some(sa);
         }
         let q = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
         let ep_active = q("SELECT COUNT(*) FROM episodes WHERE archived = 0");
@@ -3269,6 +3273,7 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
             "rechunk_pending": rechunk_pending,
         },
         "epistemic_integrity": epistemic_integrity,
+        "source_anchors": source_anchors,
         "rigor": rigor_diag,
         "macos_tcc": macos_tcc_diag,
         "embedder": {

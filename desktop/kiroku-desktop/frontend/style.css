@@ -4986,6 +4986,38 @@ mark.hl { background: rgb(var(--cyan-rgb) / 0.2); color: var(--white); font-weig
   font-family: var(--mono); font-size: 10.5px; font-variant-numeric: tabular-nums;
   color: var(--text-dim); white-space: nowrap;
 }
+.reader-anchor-row {
+  width: 100%; display: grid; grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center; gap: 10px; padding: 8px 11px;
+  border: 1px solid var(--border); background: var(--surface); color: var(--text);
+  cursor: pointer; text-align: left;
+  transition: border-color 100ms ease, background 100ms ease;
+}
+.reader-anchor-row:hover:not(.is-static), .reader-anchor-row:focus-visible:not(.is-static) {
+  border-color: var(--cyan); background: var(--surface-2); outline: none;
+}
+.reader-anchor-row.is-static { cursor: default; opacity: 0.85; }
+.anchor-pill {
+  display: inline-flex; align-items: center; justify-content: center;
+  height: 15px; line-height: 1; padding: 0 5px; box-sizing: border-box;
+  border: 1px solid var(--border); font-family: var(--mono);
+  font-size: 8.5px; font-weight: 800; letter-spacing: 0.08em; white-space: nowrap;
+}
+.anchor-pill.st-verified {
+  border-color: rgb(var(--emerald-rgb, 62 232 168) / 0.55);
+  background: rgb(var(--emerald-rgb, 62 232 168) / 0.12);
+  color: var(--emerald, #3ee8a8);
+}
+.anchor-pill.st-purged {
+  border-color: rgb(var(--amber-rgb, 255 190 59) / 0.55);
+  background: rgb(var(--amber-rgb, 255 190 59) / 0.12);
+  color: var(--amber, #ffbe3b);
+}
+.anchor-pill.st-mismatch {
+  border-color: rgb(var(--crimson-rgb, 255 92 122) / 0.55);
+  background: rgb(var(--crimson-rgb, 255 92 122) / 0.12);
+  color: var(--crimson, #ff5c7a);
+}
 .reader-link-card {
   width: 100%; display: flex; flex-direction: column; align-items: stretch; gap: 5px;
   padding: 9px 12px; border: 1px solid var(--border); background: var(--surface);

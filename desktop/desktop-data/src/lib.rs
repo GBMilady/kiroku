@@ -183,6 +183,21 @@ pub struct EpistemicTransitionRow {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceAnchorRow {
+    pub conversation_id: String,
+    pub start_step: i64,
+    pub end_step: i64,
+    pub expected_count: i64,
+    pub found_count: i64,
+    pub span_digest: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_raw_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ItemEvidenceDetails {
     pub edges: Vec<EvidenceEdgeRow>,
     pub transitions: Vec<EpistemicTransitionRow>,
@@ -190,6 +205,8 @@ pub struct ItemEvidenceDetails {
     pub linked_chapters: Vec<LinkedChapterRow>,
     #[serde(default)]
     pub source_episodes: Vec<ChapterSourceEpisodeRow>,
+    #[serde(default)]
+    pub source_refs: Vec<SourceAnchorRow>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

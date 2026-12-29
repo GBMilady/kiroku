@@ -125,6 +125,67 @@ pub struct CoreSection {
     pub updated_at: String,
 }
 
+/// Input reference passed to `kiroku_record` / `kiroku_amend` to anchor an episode
+/// to one or more `raw_index` turns or turn spans. Resolved server-side at write time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceRefInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_step: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_step: Option<i64>,
+}
+
+/// Server-resolved, digest-pinned anchor from an episode to a `raw_index` turn span.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceRef {
+    pub conversation_id: String,
+    pub start_step: i64,
+    pub end_step: i64,
+    pub count: i64,
+    pub span_digest: String,
+}
+
+/// Deterministically sort and deduplicate `SourceRef` lists for canonical storage and hashing.
+pub fn canonicalize_source_refs(refs: &[SourceRef]) -> Vec<SourceRef> {
+    let mut out: Vec<SourceRef> = refs.to_vec();
+    out.sort_by(|a, b| {
+        (
+            a.conversation_id.as_str(),
+            a.start_step,
+            a.end_step,
+            a.count,
+            a.span_digest.as_str(),
+        )
+            .cmp(&(
+                b.conversation_id.as_str(),
+                b.start_step,
+                b.end_step,
+                b.count,
+                b.span_digest.as_str(),
+            ))
+    });
+    out.dedup();
+    out
+}
+
+pub fn parse_source_refs_json(raw: Option<&str>) -> Vec<SourceRef> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty() && *s != "[]") else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<SourceRef>>(s).unwrap_or_default()
+}
+
+pub fn serialize_source_refs_json(refs: &[SourceRef]) -> String {
+    if refs.is_empty() {
+        return "[]".to_string();
+    }
+    serde_json::to_string(&canonicalize_source_refs(refs)).unwrap_or_else(|_| "[]".to_string())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Episode {
     pub id: String,
@@ -173,6 +234,8 @@ pub struct Episode {
     pub reconsider_if: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence_links: Vec<EvidenceLink>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_refs: Vec<SourceRef>,
 }
 
 impl Episode {
