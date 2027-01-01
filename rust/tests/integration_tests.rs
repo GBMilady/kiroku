@@ -22679,3 +22679,124 @@ fn test_grok_subagent_start_hook_and_config_toml_installer() {
             .starts_with("/usr/local/bin/kiroku ")
     );
 }
+
+#[test]
+fn test_pi_omp_hook_fail_closed_and_install_pi_plugin() {
+    use serde_json::Value;
+
+    let td = tempfile::tempdir().unwrap();
+    let data_dir = td.path().join("data");
+    let (mut cfg, store) = make_store(data_dir.clone());
+    cfg.agent_aliases
+        .insert("inference/kimi-k3.1-pro-cyber".into(), "kimi-cyber".into());
+    store
+        .register_agent(
+            "neon",
+            "Neon-chan",
+            "gemini-4-neon",
+            "antigravity",
+            "bubbly",
+        )
+        .unwrap();
+    store
+        .register_agent(
+            "kimi-cyber",
+            "Kimi-cyber",
+            "inference/kimi-k3.1-pro-cyber",
+            "opencode",
+            "razor",
+        )
+        .unwrap();
+    store
+        .core_update("identity", "I am Kimi-cyber.", "init", Some("kimi-cyber"))
+        .unwrap();
+    drop(store);
+
+    // 1. `--harness pi` and `--harness omp` with nested `{providerID, id}` model resolve exact alias.
+    for h in ["pi", "omp"] {
+        let out = kiroku::setup::run_session_start_hook_with_stdin_state(
+            &cfg,
+            h,
+            None,
+            Some(8192),
+            "text",
+            Some(r#"{"model":{"providerID":"inference","id":"kimi-k3.1-pro-cyber"}}"#),
+            false,
+        )
+        .unwrap();
+        assert!(
+            out.contains("I am Kimi-cyber."),
+            "harness={h} should load kimi-cyber self_core: {out}"
+        );
+
+        // Without model metadata on a multi-lineage store -> fail closed (zero default-lineage bleed!).
+        let ambig = kiroku::setup::run_session_start_hook_with_stdin_state(
+            &cfg,
+            h,
+            None,
+            Some(8192),
+            "text",
+            Some(r#"{"cwd":"/tmp"}"#),
+            false,
+        )
+        .unwrap();
+        assert!(
+            ambig.contains("BOOT FIRST REQUIRED"),
+            "harness={h} without model must fail closed: {ambig}"
+        );
+        assert!(!ambig.contains("I am Kimi-cyber."));
+    }
+
+    // 2. `run_install_pi_plugin` dry-run writes nothing, apply writes manifest + index.js + config.json.
+    let pi_agent_dir = td.path().join("pi_agent");
+    let omp_agent_dir = td.path().join("omp_agent");
+    let dry =
+        kiroku::setup::run_install_pi_plugin(&cfg, "pi", Some(&pi_agent_dir), None, false).unwrap();
+    assert_eq!(dry["applied"].as_bool(), Some(false));
+    assert!(!pi_agent_dir.join("extensions/kiroku").exists());
+
+    let applied_pi =
+        kiroku::setup::run_install_pi_plugin(&cfg, "pi", Some(&pi_agent_dir), Some(6144), true)
+            .unwrap();
+    assert_eq!(applied_pi["applied"].as_bool(), Some(true));
+    let pi_pdir = pi_agent_dir.join("extensions/kiroku");
+    for f in ["package.json", "index.js", "README.md", "config.json"] {
+        assert!(pi_pdir.join(f).is_file(), "missing Pi extension file {f}");
+    }
+    let pkg: Value =
+        serde_json::from_str(&fs::read_to_string(pi_pdir.join("package.json")).unwrap()).unwrap();
+    assert_eq!(pkg["type"].as_str(), Some("module"));
+    assert_eq!(pkg["pi"]["extensions"][0].as_str(), Some("./index.js"));
+    assert_eq!(pkg["omp"]["extensions"][0].as_str(), Some("./index.js"));
+
+    let pcfg: Value =
+        serde_json::from_str(&fs::read_to_string(pi_pdir.join("config.json")).unwrap()).unwrap();
+    assert_eq!(pcfg["enabled"].as_bool(), Some(true));
+    assert_eq!(pcfg["harness"].as_str(), Some("pi"));
+    assert_eq!(pcfg["brief_budget"].as_u64(), Some(6144));
+
+    // 3. Re-applying preserves custom keys & existing brief_budget when not overridden.
+    let mut custom = pcfg.as_object().unwrap().clone();
+    custom.insert("enabled".into(), json!(false));
+    custom.insert("custom_note".into(), json!("preserve-me"));
+    fs::write(
+        pi_pdir.join("config.json"),
+        serde_json::to_string_pretty(&Value::Object(custom)).unwrap(),
+    )
+    .unwrap();
+    kiroku::setup::run_install_pi_plugin(&cfg, "pi", Some(&pi_agent_dir), None, true).unwrap();
+    let pcfg2: Value =
+        serde_json::from_str(&fs::read_to_string(pi_pdir.join("config.json")).unwrap()).unwrap();
+    assert_eq!(pcfg2["enabled"].as_bool(), Some(false));
+    assert_eq!(pcfg2["custom_note"].as_str(), Some("preserve-me"));
+    assert_eq!(pcfg2["brief_budget"].as_u64(), Some(6144));
+
+    // 4. OMP target sets harness="omp" cleanly; invalid target returns Err.
+    kiroku::setup::run_install_pi_plugin(&cfg, "omp", Some(&omp_agent_dir), None, true).unwrap();
+    let ocfg: Value = serde_json::from_str(
+        &fs::read_to_string(omp_agent_dir.join("extensions/kiroku/config.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ocfg["harness"].as_str(), Some("omp"));
+    assert!(kiroku::setup::run_install_pi_plugin(&cfg, "invalid", None, None, false).is_err());
+}
