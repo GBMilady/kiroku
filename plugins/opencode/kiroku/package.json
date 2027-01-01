@@ -1,0 +1,10 @@
+{
+  "name": "kiroku-opencode-plugin",
+  "version": "1.0.0",
+  "description": "Native OpenCode v2 Kiroku auto-boot plugin: pre-loads Tier 1 autobiographical memory before Turn 1 and re-anchors after compaction with KV-cache-safe session caching.",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./server": "./index.js"
+  }
+}

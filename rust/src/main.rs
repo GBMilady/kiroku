@@ -25,7 +25,8 @@ use kiroku::setup::{
     InitOptions, check_for_updates, emit_docker_sleep_host_helper, run_alias_list,
     run_alias_remove, run_alias_set, run_backfill_prepare_with_options, run_doctor,
     run_hardware_probe, run_init_full, run_install_hermes_plugin, run_install_mcp_full,
-    run_install_mcp_http_with_options, run_set_default_agent, run_sleep_consolidation,
+    run_install_mcp_http_with_options, run_install_opencode_plugin, run_set_default_agent,
+    run_sleep_consolidation,
 };
 use kiroku::storage::{ChronicleStore, SearchOpts, VALID_SCOPES};
 
@@ -273,6 +274,19 @@ enum Commands {
         #[arg(long)]
         budget: Option<usize>,
         /// Write plugin files and seed `<profile>/kiroku/config.json` on disk (without activating `memory.provider`)
+        #[arg(long)]
+        apply: bool,
+    },
+
+    /// Install Kiroku's native OpenCode v2 server plugin (`~/.config/opencode/plugins/kiroku/`) for pre-Turn-1 auto-boot & post-compaction re-anchor
+    InstallOpencodePlugin {
+        /// Override OpenCode config directory (default: `$XDG_CONFIG_HOME/opencode` or `~/.config/opencode`)
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        /// Optional explicit `brief_budget` override in bytes (2048..49152)
+        #[arg(long)]
+        budget: Option<usize>,
+        /// Write plugin files and seed `plugins/kiroku/config.json` on disk
         #[arg(long)]
         apply: bool,
     },
@@ -798,6 +812,14 @@ fn run_cli() -> Result<()> {
                 budget,
                 apply,
             )?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::InstallOpencodePlugin {
+            config_dir,
+            budget,
+            apply,
+        } => {
+            let res = run_install_opencode_plugin(&cfg, config_dir.as_deref(), budget, apply)?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
         Commands::SyncHarnesses {

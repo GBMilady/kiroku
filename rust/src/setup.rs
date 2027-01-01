@@ -6986,6 +6986,11 @@ const HERMES_PLUGIN_CLIENT_PY: &str = include_str!("../../plugins/hermes/kiroku/
 const HERMES_PLUGIN_INIT_PY: &str = include_str!("../../plugins/hermes/kiroku/__init__.py");
 const HERMES_PLUGIN_README_MD: &str = include_str!("../../plugins/hermes/kiroku/README.md");
 
+const OPENCODE_PLUGIN_PACKAGE_JSON: &str =
+    include_str!("../../plugins/opencode/kiroku/package.json");
+const OPENCODE_PLUGIN_INDEX_JS: &str = include_str!("../../plugins/opencode/kiroku/index.js");
+const OPENCODE_PLUGIN_README_MD: &str = include_str!("../../plugins/opencode/kiroku/README.md");
+
 fn yaml_double_quote(s: &str) -> String {
     let escaped = s
         .replace('\\', "\\\\")
@@ -7363,6 +7368,96 @@ pub fn run_install_hermes_plugin(
         "discovered_profiles": discovered,
         "profiles": installed,
         "next_step": "Open Hermes Desktop -> Agents -> <profile> -> Memory & Context -> Memory provider and select 'Kiroku (記録)' (or set `memory: { provider: kiroku }` in config.yaml).",
+    }))
+}
+
+/// Install Kiroku's native OpenCode v2 server plugin (`plugins/opencode/kiroku`) under
+/// `<opencode_config_dir>/plugins/kiroku/` so OpenCode auto-loads Tier 1 Kiroku memory before
+/// Turn 1's opening thinking trace (KV-cache-safe per session) and refreshes after compaction.
+pub fn run_install_opencode_plugin(
+    config: &ChronicleConfig,
+    config_dir_override: Option<&Path>,
+    budget_override: Option<usize>,
+    apply: bool,
+) -> Result<Value> {
+    let bin = env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "kiroku".to_string());
+    let data_dir = config.data_dir.to_string_lossy().to_string();
+    let opencode_cfg_dir = match config_dir_override {
+        Some(p) => p.to_path_buf(),
+        None => env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(|v| PathBuf::from(v).join("opencode"))
+            .unwrap_or_else(|| crate::config::home_dir().join(".config").join("opencode")),
+    };
+    let plugin_dir = opencode_cfg_dir.join("plugins").join("kiroku");
+    let cfg_path = plugin_dir.join("config.json");
+    let budget = budget_override
+        .unwrap_or(config.brief_budget_bytes.min(8_192))
+        .clamp(
+            crate::config::MIN_BRIEF_BUDGET_BYTES,
+            crate::config::MAX_BRIEF_BUDGET_BYTES,
+        );
+
+    if apply {
+        fs::create_dir_all(&plugin_dir)?;
+        let mut sync_state = read_harness_sync_state(&config.data_dir);
+        for (fname, content) in [
+            ("package.json", OPENCODE_PLUGIN_PACKAGE_JSON),
+            ("index.js", OPENCODE_PLUGIN_INDEX_JS),
+            ("README.md", OPENCODE_PLUGIN_README_MD),
+        ] {
+            let fp = plugin_dir.join(fname);
+            fs::write(&fp, content)?;
+            sync_state.stock_plugin_hashes.insert(
+                fp.to_string_lossy().to_string(),
+                sha256_bytes_hex(content.as_bytes()),
+            );
+        }
+        if fs::create_dir_all(&config.data_dir).is_ok() {
+            let _ = write_harness_sync_state(&config.data_dir, &sync_state);
+        }
+
+        let mut cfg_obj = if cfg_path.is_file() {
+            fs::read_to_string(&cfg_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default()
+        } else {
+            serde_json::Map::new()
+        };
+        cfg_obj
+            .entry("enabled".to_string())
+            .or_insert_with(|| json!(true));
+        cfg_obj.insert("kiroku_bin".to_string(), json!(bin));
+        cfg_obj.insert("data_dir".to_string(), json!(data_dir));
+        if budget_override.is_some() || !cfg_obj.contains_key("brief_budget") {
+            cfg_obj.insert("brief_budget".to_string(), json!(budget));
+        }
+
+        let tmp_cfg = cfg_path.with_file_name(format!(".config.json.tmp.{}", std::process::id()));
+        fs::write(
+            &tmp_cfg,
+            serde_json::to_string_pretty(&Value::Object(cfg_obj))? + "\n",
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp_cfg, fs::Permissions::from_mode(0o600));
+        }
+        fs::rename(&tmp_cfg, &cfg_path)?;
+    }
+
+    Ok(json!({
+        "applied": apply,
+        "opencode_config_dir": opencode_cfg_dir.to_string_lossy(),
+        "plugin_dir": plugin_dir.to_string_lossy(),
+        "config_path": cfg_path.to_string_lossy(),
+        "brief_budget": budget,
+        "files": ["package.json", "index.js", "README.md", "config.json"],
+        "next_step": "Restart OpenCode (`opencode service restart`) so the server loads ~/.config/opencode/plugins/kiroku/ automatically.",
     }))
 }
 

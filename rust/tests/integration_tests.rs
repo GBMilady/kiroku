@@ -22491,3 +22491,58 @@ fn test_session_start_hook_agy_claude_opencode_and_installers() {
         "expected cc-status + compact + startup: {ss:#?}"
     );
 }
+
+#[test]
+fn test_install_opencode_plugin_dry_run_apply_and_config_preservation() {
+    use serde_json::Value;
+
+    let td = tempfile::tempdir().unwrap();
+    let data_dir = td.path().join("data");
+    let oc_cfg_dir = td.path().join("opencode_cfg");
+    fs::create_dir_all(&data_dir).unwrap();
+    let cfg = ChronicleConfig::for_test(data_dir.clone());
+
+    // 1. Dry-run writes nothing to disk.
+    let dry =
+        kiroku::setup::run_install_opencode_plugin(&cfg, Some(&oc_cfg_dir), None, false).unwrap();
+    assert_eq!(dry["applied"].as_bool(), Some(false));
+    assert!(!oc_cfg_dir.join("plugins/kiroku").exists());
+
+    // 2. Apply installs package.json, index.js, README.md, and config.json.
+    let applied =
+        kiroku::setup::run_install_opencode_plugin(&cfg, Some(&oc_cfg_dir), Some(6144), true)
+            .unwrap();
+    assert_eq!(applied["applied"].as_bool(), Some(true));
+    let pdir = oc_cfg_dir.join("plugins/kiroku");
+    for f in ["package.json", "index.js", "README.md", "config.json"] {
+        assert!(pdir.join(f).is_file(), "missing installed plugin file {f}");
+    }
+    let pkg: Value =
+        serde_json::from_str(&fs::read_to_string(pdir.join("package.json")).unwrap()).unwrap();
+    assert_eq!(pkg["type"].as_str(), Some("module"));
+    assert_eq!(pkg["exports"]["./server"].as_str(), Some("./index.js"));
+    let pcfg: Value =
+        serde_json::from_str(&fs::read_to_string(pdir.join("config.json")).unwrap()).unwrap();
+    assert_eq!(pcfg["enabled"].as_bool(), Some(true));
+    assert_eq!(pcfg["brief_budget"].as_u64(), Some(6144));
+    assert_eq!(
+        pcfg["data_dir"].as_str(),
+        Some(data_dir.to_string_lossy().as_ref())
+    );
+
+    // 3. Re-applying preserves user's custom keys (e.g. enabled: false) and existing brief_budget when not overridden.
+    let mut custom = pcfg.as_object().unwrap().clone();
+    custom.insert("enabled".into(), json!(false));
+    custom.insert("custom_note".into(), json!("keep-me"));
+    fs::write(
+        pdir.join("config.json"),
+        serde_json::to_string_pretty(&Value::Object(custom)).unwrap(),
+    )
+    .unwrap();
+    kiroku::setup::run_install_opencode_plugin(&cfg, Some(&oc_cfg_dir), None, true).unwrap();
+    let pcfg2: Value =
+        serde_json::from_str(&fs::read_to_string(pdir.join("config.json")).unwrap()).unwrap();
+    assert_eq!(pcfg2["enabled"].as_bool(), Some(false));
+    assert_eq!(pcfg2["custom_note"].as_str(), Some("keep-me"));
+    assert_eq!(pcfg2["brief_budget"].as_u64(), Some(6144));
+}
