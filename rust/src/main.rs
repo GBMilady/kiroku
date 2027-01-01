@@ -25,7 +25,8 @@ use kiroku::setup::{
     InitOptions, check_for_updates, emit_docker_sleep_host_helper, run_alias_list,
     run_alias_remove, run_alias_set, run_backfill_prepare_with_options, run_doctor,
     run_hardware_probe, run_init_full, run_install_hermes_plugin, run_install_mcp_full,
-    run_install_mcp_http_with_options, run_set_default_agent, run_sleep_consolidation,
+    run_install_mcp_http_with_options, run_install_opencode_plugin, run_install_pi_plugin,
+    run_set_default_agent, run_sleep_consolidation,
 };
 use kiroku::storage::{ChronicleStore, SearchOpts, VALID_SCOPES};
 
@@ -52,7 +53,7 @@ struct Cli {
 enum HookAction {
     /// Emit a fast, inline-safe post-compaction Tier 1 Kiroku re-boot payload (reads optional hook JSON from stdin)
     PostCompact {
-        /// Target harness format (`claude`, `codex`, `opencode`, `gemini`, `antigravity`, `generic`)
+        /// Target harness format (`claude`, `codex`, `opencode`, `grok`, `pi`, `omp`, `gemini`, `antigravity`, `agy`, `generic`)
         #[arg(long, default_value = "generic")]
         harness: String,
         /// Explicit agent/lineage identity (overrides stdin model inference)
@@ -61,7 +62,22 @@ enum HookAction {
         /// Optional soft byte budget (default: min(config.brief_budget_bytes, 8192))
         #[arg(long)]
         budget: Option<usize>,
-        /// Output format: `auto` (claude-json for --harness claude, text otherwise), `claude-json`, or `text`
+        /// Output format: `auto` (`claude-json` for claude, `grok-json` for grok, `agy-json` for agy/antigravity, `text` otherwise), `claude-json`, `grok-json`, `agy-json`, or `text`
+        #[arg(long, default_value = "auto")]
+        format: String,
+    },
+    /// Emit a fast, inline-safe pre-Turn-1 Tier 1 Kiroku auto-boot payload for SessionStart hooks (reads optional hook JSON from stdin)
+    SessionStart {
+        /// Target harness format (`agy`, `antigravity`, `claude`, `opencode`, `grok`, `pi`, `omp`, `codex`, `gemini`, `generic`)
+        #[arg(long, default_value = "generic")]
+        harness: String,
+        /// Explicit agent/lineage identity (overrides stdin model inference)
+        #[arg(long)]
+        agent_id: Option<String>,
+        /// Optional soft byte budget (default: min(config.brief_budget_bytes, 8192))
+        #[arg(long)]
+        budget: Option<usize>,
+        /// Output format: `auto` (`agy-json` for agy/antigravity, `claude-json` for claude, `grok-json` for grok, `text` otherwise), `agy-json`, `claude-json`, `grok-json`, or `text`
         #[arg(long, default_value = "auto")]
         format: String,
     },
@@ -262,6 +278,35 @@ enum Commands {
         apply: bool,
     },
 
+    /// Install Kiroku's native OpenCode v2 auto-boot plugin (`~/.config/opencode/plugins/kiroku/`)
+    InstallOpencodePlugin {
+        /// Optional OpenCode config dir override (defaults to `$XDG_CONFIG_HOME/opencode` or `~/.config/opencode`)
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        /// Optional explicit `brief_budget` override in bytes (2048..49152)
+        #[arg(long)]
+        budget: Option<usize>,
+        /// Write plugin files and seed `config.json` on disk (default: dry-run)
+        #[arg(long)]
+        apply: bool,
+    },
+
+    /// Install Kiroku's native Pi / Oh-My-Pi (OMP) auto-boot extension (`~/.pi/agent/extensions/kiroku/` & `~/.omp/agent/extensions/kiroku/`)
+    InstallPiPlugin {
+        /// Target harness (`pi`, `omp`, or `both`)
+        #[arg(long, default_value = "both")]
+        target: String,
+        /// Optional explicit agent dir override (e.g. `~/.pi/agent` or `~/.omp/agent`)
+        #[arg(long)]
+        agent_dir: Option<PathBuf>,
+        /// Optional explicit `brief_budget` override in bytes (2048..49152)
+        #[arg(long)]
+        budget: Option<usize>,
+        /// Write extension files and seed `config.json` on disk (default: dry-run)
+        #[arg(long)]
+        apply: bool,
+    },
+
     /// Sync embedded `SKILL.md`, Hermes `MemoryProvider` plugins, and fenced `<!-- kiroku:protocol:begin -->` instruction blocks across installed harnesses (preserves customized skills unless `--force`)
     SyncHarnesses {
         /// Apply safe non-destructive updates to outdated stock skills, Hermes plugins, and fenced protocol blocks (default: dry-run)
@@ -382,7 +427,7 @@ enum Commands {
         post_compact: bool,
     },
 
-    /// Harness lifecycle hooks (e.g. deterministic post-compaction Tier 1 re-boot)
+    /// Harness lifecycle hooks (deterministic pre-Turn-1 `session-start` & `post-compact` Tier 1 boot)
     Hook {
         #[command(subcommand)]
         action: HookAction,
@@ -777,6 +822,23 @@ fn run_cli() -> Result<()> {
             )?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
+        Commands::InstallOpencodePlugin {
+            config_dir,
+            budget,
+            apply,
+        } => {
+            let res = run_install_opencode_plugin(&cfg, config_dir.as_deref(), budget, apply)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::InstallPiPlugin {
+            target,
+            agent_dir,
+            budget,
+            apply,
+        } => {
+            let res = run_install_pi_plugin(&cfg, &target, agent_dir.as_deref(), budget, apply)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
         Commands::SyncHarnesses {
             apply,
             force,
@@ -973,99 +1035,115 @@ fn run_cli() -> Result<()> {
                 }
             }
         }
-        Commands::Hook { action } => match action {
-            HookAction::PostCompact {
-                harness,
-                agent_id,
-                budget,
-                format,
-            } => {
+        Commands::Hook { action } => {
+            let read_hook_stdin_bounded = || -> (Option<String>, bool) {
                 use std::io::{IsTerminal, Read};
                 use std::sync::mpsc;
                 use std::time::{Duration, Instant};
-                // Incrementally read non-TTY stdin up to 64 KiB within 250 ms:
-                // - Stops immediately once a complete JSON object arrives (even if the pipe stays open!).
-                // - If the 250 ms deadline expires without complete JSON, passes `stdin_timed_out = true`
-                //   so `run_post_compact_hook` emits a safe re-boot directive instead of guessing a lineage.
-                let (stdin_json, stdin_timed_out) = if !std::io::stdin().is_terminal() {
-                    let (tx, rx) = mpsc::channel::<Vec<u8>>();
-                    std::thread::spawn(move || {
-                        let mut stdin = std::io::stdin().lock();
-                        let mut chunk = [0u8; 4096];
-                        let mut total = 0usize;
-                        while total < 65_536 {
-                            match stdin.read(&mut chunk) {
-                                Ok(0) | Err(_) => break,
-                                Ok(n) => {
-                                    let take = n.min(65_536 - total);
-                                    total += take;
-                                    if tx.send(chunk[..take].to_vec()).is_err() {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    });
-                    let deadline = Instant::now() + Duration::from_millis(250);
-                    let mut acc: Vec<u8> = Vec::new();
-                    let mut timed_out = false;
-                    loop {
-                        let rem = deadline.saturating_duration_since(Instant::now());
-                        if rem.is_zero() {
-                            timed_out = true;
-                            break;
-                        }
-                        match rx.recv_timeout(rem) {
-                            Ok(bytes) => {
-                                acc.extend_from_slice(&bytes);
-                                // Complete JSON value already arrived — return immediately even if EOF never comes!
-                                if let Ok(s) = std::str::from_utf8(&acc) {
-                                    let trimmed = s.trim();
-                                    if !trimmed.is_empty()
-                                        && serde_json::from_str::<serde_json::Value>(trimmed)
-                                            .is_ok()
-                                    {
-                                        break;
-                                    }
-                                }
-                                if acc.len() >= 65_536 {
+                if std::io::stdin().is_terminal() {
+                    return (None, false);
+                }
+                let (tx, rx) = mpsc::channel::<Vec<u8>>();
+                std::thread::spawn(move || {
+                    let mut stdin = std::io::stdin().lock();
+                    let mut chunk = [0u8; 4096];
+                    let mut total = 0usize;
+                    while total < 65_536 {
+                        match stdin.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let take = n.min(65_536 - total);
+                                total += take;
+                                if tx.send(chunk[..take].to_vec()).is_err() {
                                     break;
                                 }
                             }
-                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                            Err(mpsc::RecvTimeoutError::Timeout) => {
-                                timed_out = true;
+                        }
+                    }
+                });
+                let deadline = Instant::now() + Duration::from_millis(250);
+                let mut acc: Vec<u8> = Vec::new();
+                let mut timed_out = false;
+                loop {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        timed_out = true;
+                        break;
+                    }
+                    match rx.recv_timeout(rem) {
+                        Ok(bytes) => {
+                            acc.extend_from_slice(&bytes);
+                            if let Ok(s) = std::str::from_utf8(&acc) {
+                                let trimmed = s.trim();
+                                if !trimmed.is_empty()
+                                    && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+                                {
+                                    break;
+                                }
+                            }
+                            if acc.len() >= 65_536 {
                                 break;
                             }
                         }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            timed_out = true;
+                            break;
+                        }
                     }
-                    let got_bytes = acc.iter().any(|b| !b.is_ascii_whitespace());
-                    let parsed_text = String::from_utf8(acc).ok().filter(|s| !s.trim().is_empty());
-                    let has_valid_json = parsed_text.as_deref().is_some_and(|s| {
-                        serde_json::from_str::<serde_json::Value>(s.trim()).is_ok()
-                    });
-                    if has_valid_json {
-                        (parsed_text, false)
-                    } else if timed_out || got_bytes {
-                        (None, true)
-                    } else {
-                        (parsed_text, false)
-                    }
+                }
+                let got_bytes = acc.iter().any(|b| !b.is_ascii_whitespace());
+                let parsed_text = String::from_utf8(acc).ok().filter(|s| !s.trim().is_empty());
+                let has_valid_json = parsed_text
+                    .as_deref()
+                    .is_some_and(|s| serde_json::from_str::<serde_json::Value>(s.trim()).is_ok());
+                if has_valid_json {
+                    (parsed_text, false)
+                } else if timed_out || got_bytes {
+                    (None, true)
                 } else {
-                    (None, false)
-                };
-                let out = kiroku::setup::run_post_compact_hook_with_stdin_state(
-                    &cfg,
-                    &harness,
-                    agent_id.as_deref().or(cli.agent.as_deref()),
+                    (parsed_text, false)
+                }
+            };
+            match action {
+                HookAction::PostCompact {
+                    harness,
+                    agent_id,
                     budget,
-                    &format,
-                    stdin_json.as_deref(),
-                    stdin_timed_out,
-                )?;
-                println!("{out}");
+                    format,
+                } => {
+                    let (stdin_json, stdin_timed_out) = read_hook_stdin_bounded();
+                    let out = kiroku::setup::run_post_compact_hook_with_stdin_state(
+                        &cfg,
+                        &harness,
+                        agent_id.as_deref().or(cli.agent.as_deref()),
+                        budget,
+                        &format,
+                        stdin_json.as_deref(),
+                        stdin_timed_out,
+                    )?;
+                    println!("{out}");
+                }
+                HookAction::SessionStart {
+                    harness,
+                    agent_id,
+                    budget,
+                    format,
+                } => {
+                    let (stdin_json, stdin_timed_out) = read_hook_stdin_bounded();
+                    let out = kiroku::setup::run_session_start_hook_with_stdin_state(
+                        &cfg,
+                        &harness,
+                        agent_id.as_deref().or(cli.agent.as_deref()),
+                        budget,
+                        &format,
+                        stdin_json.as_deref(),
+                        stdin_timed_out,
+                    )?;
+                    println!("{out}");
+                }
             }
-        },
+        }
         Commands::Search {
             query,
             scopes,

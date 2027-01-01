@@ -487,6 +487,37 @@ pub fn to_local_date(utc_iso: &str, tz_name: &str) -> String {
     dt.with_timezone(&tz).format("%Y-%m-%d").to_string()
 }
 
+fn format_wall_clock_local(now_utc: DateTime<Utc>, tz_name: &str) -> String {
+    let tz: Tz = tz_name.parse().unwrap_or(chrono_tz::UTC);
+    if tz == chrono_tz::UTC {
+        now_utc.format("%Y-%m-%dT%H:%MZ").to_string()
+    } else {
+        now_utc
+            .with_timezone(&tz)
+            .format("%Y-%m-%dT%H:%M%:z")
+            .to_string()
+    }
+}
+
+fn caller_last_episode_recency_conn(
+    conn: &Connection,
+    caller: &str,
+    now_utc: DateTime<Utc>,
+) -> Result<(Option<String>, Option<i64>)> {
+    let last_recorded_at: Option<String> = conn
+        .query_row(
+            "SELECT occurred_at FROM episodes WHERE archived = 0 AND lower(author_agent) = lower(?1) ORDER BY occurred_at DESC, id DESC LIMIT 1",
+            params![caller],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    let last_recorded_ago_min = last_recorded_at
+        .as_deref()
+        .and_then(|s| parse_timestamp_utc(s).ok())
+        .map(|dt| (now_utc - dt).num_minutes().max(0));
+    Ok((last_recorded_at, last_recorded_ago_min))
+}
+
 fn slugify(text: &str, max_len: usize) -> String {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| Regex::new(r"[a-z0-9]+").expect("valid regex"));
@@ -1173,14 +1204,18 @@ impl ChronicleStore {
         Some(h.finalize().into())
     }
 
-    /// Pre-warm local ONNX embedder session and in-RAM vector slabs off the request path
-    /// (called asynchronously right after daemon startup so the first `kiroku_search` hits warm speed).
+    /// Pre-warm in-RAM vector slabs off the request path (called asynchronously right after daemon
+    /// startup so the first `kiroku_search` hits warm scan speed). When `[embedder] idle_unload_secs`
+    /// is `0` (keep-resident mode), also pre-loads the ONNX session; otherwise ONNX loads lazily on
+    /// first search/embed so the daemon boots with a lean physical footprint (Issue #47).
     pub fn warmup_search_caches(&self) {
         let Some(ref emb) = self.embedder else {
             return;
         };
         let model_name = emb.model_name().to_string();
-        if self.config.embedding_backend.eq_ignore_ascii_case("onnx") {
+        if self.config.embedding_backend.eq_ignore_ascii_case("onnx")
+            && self.config.embedding_idle_unload_secs == 0
+        {
             let _ = emb.embed_query("warmup");
         }
         let mut dims = emb.dims();
@@ -1271,6 +1306,35 @@ impl ChronicleStore {
                 cache.insert(scope.to_string(), slab);
             }
         }
+    }
+
+    /// Whether the configured embedder currently holds a resident in-memory inference session.
+    pub fn embedder_session_loaded(&self) -> bool {
+        self.embedder
+            .as_deref()
+            .is_some_and(|e| e.is_session_loaded())
+    }
+
+    /// Release idle daemon memory:
+    /// 1. Unload resident ONNX Runtime sessions unused for `idle_unload_secs` (`0` disables).
+    /// 2. Ask SQLite to release spare page-cache memory (`PRAGMA shrink_memory`).
+    /// 3. Hint the OS allocator to return freed heap pages immediately (Issue #47).
+    pub fn trim_idle_resources(&self, idle_unload_secs: u64) -> bool {
+        let mut released_any = false;
+        if idle_unload_secs > 0
+            && let Some(ref emb) = self.embedder
+            && emb.unload_if_idle(Duration::from_secs(idle_unload_secs))
+        {
+            released_any = true;
+        }
+        // Non-blocking shrink on primary write connection when idle (never stalls active writes).
+        if let Ok(conn) = self.conn.try_lock() {
+            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        }
+        if released_any {
+            crate::embedder::release_os_heap_pages();
+        }
+        released_any
     }
 
     /// Store pre-rendered Stage 2 (`stage="context"`) boot text in RAM so the follow-up call
@@ -2240,8 +2304,12 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         // under heavy concurrent cold-start opens (especially on Windows NTFS); retry cleanly!
         let mut last_err = None;
         for attempt in 0..30u32 {
+            // Issue #49: enforce `synchronous = FULL` + `fullfsync = ON` on the single WAL writer
+            // so committed WAL frames reach durable storage before `sync_anchor_file` can advance
+            // `.integrity_heads.json` (eliminates false-positive `anchor_chain_forked` on OS crash
+            // or sudden power loss).
             match conn.execute_batch(
-                "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA cache_size = -16000;",
+                "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL; PRAGMA fullfsync = ON; PRAGMA cache_size = -16000;",
             ) {
                 Ok(()) => {
                     last_err = None;
@@ -7081,8 +7149,18 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
             report
         };
 
+        let now_utc = Utc::now();
+        let now_utc_str = now_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let now_local_str = format_wall_clock_local(now_utc, &self.config.timezone_name);
+        let (last_recorded_at, last_recorded_ago_min) =
+            caller_last_episode_recency_conn(&conn, &caller, now_utc)?;
+
         Ok(json!({
             "caller_agent": caller,
+            "now_utc": now_utc_str,
+            "now_local": now_local_str,
+            "last_recorded_at": last_recorded_at,
+            "last_recorded_ago_min": last_recorded_ago_min,
             "self_core": self_core,
             "user_core": user_core,
             "group_core": group_core,
@@ -10630,9 +10708,19 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
         }
         let active_facts_omitted = active_facts_total.saturating_sub(active_facts_shown);
 
+        let now_utc = Utc::now();
+        let now_utc_str = now_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let now_local_str = format_wall_clock_local(now_utc, &self.config.timezone_name);
+        let (last_recorded_at, last_recorded_ago_min) =
+            caller_last_episode_recency_conn(&conn, &agent_id, now_utc)?;
+
         let reflection_due = total_pending > 0 || total_unconsolidated >= 6;
         Ok(json!({
             "agent_id": agent_id,
+            "now_utc": now_utc_str,
+            "now_local": now_local_str,
+            "last_recorded_at": last_recorded_at,
+            "last_recorded_ago_min": last_recorded_ago_min,
             "watermark": if watermark.is_empty() { Value::Null } else { Value::String(watermark) },
             "settled_before": settled_cutoff,
             "idle_mins": idle_mins.max(0),
@@ -11047,5 +11135,25 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_type_model_updated ON embeddings(item_
              {agenda_line}- {mode_guidance}\n",
             policy.as_str()
         )
+    }
+}
+
+#[cfg(test)]
+mod wal_durability_tests {
+    use super::*;
+
+    #[test]
+    fn test_issue_49_writer_connection_enforces_synchronous_full_and_fullfsync() {
+        let td = tempfile::tempdir().unwrap();
+        let db_path = td.path().join("chronicle.db");
+        let conn = ChronicleStore::open_connection(&db_path).unwrap();
+        let sync_mode: i64 = conn
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap();
+        let fullfsync: i64 = conn
+            .pragma_query_value(None, "fullfsync", |r| r.get(0))
+            .unwrap();
+        assert_eq!(sync_mode, 2);
+        assert_eq!(fullfsync, 1);
     }
 }

@@ -158,6 +158,7 @@ fn configure_spawned_daemon_embedder_env(
             "EMBED_DEVICE",
             "EMBED_DEVICE_ID",
             "EMBED_STORAGE_QUANT",
+            "EMBED_IDLE_UNLOAD_SECS",
         ] {
             cmd.env_remove(format!("KIROKU_{suffix}"))
                 .env_remove(format!("NEON_CHRONICLE_{suffix}"));
@@ -306,7 +307,7 @@ fn spawn_background_workers(
     // 4. Native in-daemon 3-2-1 backup scheduler (zero cron / zero launchd / zero Windows Task Scheduler!)
     //    Hot-reloads `<data_dir>/config.toml` on every check tick (Issue #25).
     {
-        let mut cfg_backup = config;
+        let mut cfg_backup = config.clone();
         thread::spawn(move || {
             // Startup grace period so interactive boot, cache warmup, watcher, and sleep settle first
             sleep_interruptible(45, shutdown);
@@ -318,6 +319,31 @@ fn spawn_background_workers(
                 }
                 let check_step = interval_secs.min(300);
                 sleep_interruptible(check_step, shutdown);
+            }
+        });
+    }
+
+    // 5. Idle memory diet reaper: unloads resident ONNX Runtime sessions after `[embedder] idle_unload_secs`
+    //    (hot-reloaded from config.toml) and trims excess idle SQLite caches (Issue #47).
+    {
+        let st_mem = Arc::clone(&store);
+        let mut cfg_mem = config;
+        thread::spawn(move || {
+            let initial_step = if cfg_mem.embedding_idle_unload_secs > 0 {
+                cfg_mem.embedding_idle_unload_secs.clamp(1, 30)
+            } else {
+                30
+            };
+            sleep_interruptible(initial_step, shutdown);
+            while !shutdown.load(Ordering::SeqCst) {
+                cfg_mem = reload_daemon_config_or_keep(&cfg_mem);
+                let _ = st_mem.trim_idle_resources(cfg_mem.embedding_idle_unload_secs);
+                let step = if cfg_mem.embedding_idle_unload_secs > 0 {
+                    cfg_mem.embedding_idle_unload_secs.clamp(1, 30)
+                } else {
+                    30
+                };
+                sleep_interruptible(step, shutdown);
             }
         });
     }
@@ -640,6 +666,8 @@ mod platform {
         };
 
         super::write_daemon_embedder_sig(&store.config);
+        #[cfg(target_os = "macos")]
+        crate::setup::spawn_macos_tcc_volume_warmup(cfg_for_bg.clone());
         let my_sig = Arc::new(binary_build_signature_for_config(&store.config));
         let active_clients = Arc::new(AtomicUsize::new(0));
         let db_path_arc = Arc::new(db_path);
@@ -657,7 +685,7 @@ mod platform {
                     let _ = stream.set_nonblocking(false);
                     // 200ms read timeout lets idle client threads wake and exit cleanly in <250ms on shutdown!
                     let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
                     let st = Arc::clone(&store);
                     let sig = Arc::clone(&my_sig);
                     let active = Arc::clone(&active_clients);
@@ -854,8 +882,8 @@ mod platform {
     }
 
     fn query_daemon_version(stream: &mut UnixStream) -> Option<(String, bool)> {
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
         let env_msg = DaemonEnvelope {
             default_agent_id: "default".to_string(),
             thread_id: None,
@@ -1147,8 +1175,8 @@ mod platform {
                 Some((ref sig, true)) => {
                     let daemon_ver = sig.split(':').next().unwrap_or("");
                     if sig == &my_sig || crate::setup::is_newer_version(daemon_ver, my_ver) {
-                        let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
-                        let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(120)));
+                        let _ = s.set_write_timeout(Some(Duration::from_secs(15)));
                         return Ok(s);
                     }
                     drop(s);
@@ -1229,8 +1257,8 @@ mod platform {
         // on large 500 MB+ v1 stores never time out while fast boots still connect in ~25 ms!
         for _ in 0..1800 {
             if let Ok(s) = connect_verified_unix_socket(sock) {
-                let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
-                let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
+                let _ = s.set_read_timeout(Some(Duration::from_secs(120)));
+                let _ = s.set_write_timeout(Some(Duration::from_secs(15)));
                 return Ok(s);
             }
             thread::sleep(Duration::from_millis(25));

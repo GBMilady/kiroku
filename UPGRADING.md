@@ -25,7 +25,9 @@ Useful flags:
 - `--no-restart` — skip automatic daemon respawn and `sync-harnesses --apply`.
 - `--allow-downgrade` — permit an older tag (**still hard-refuses** if live DB `PRAGMA user_version` is newer than the target binary's supported schema; see [Rollback](#5-rollback--downgrade-procedure)).
 
-> **After upgrading:** Restart long-lived MCP harness sessions (Claude Code, Codex, Cursor, Antigravity, OpenCode, Grok, Hermes) so their stdio MCP shims reload the new binary.
+> **Important `v1.4.12` upgrade workaround:** The `v1.4.12` CLI binary had a swapped-argument bug in `kiroku upgrade`'s daemon-stop step (`stop_daemon_if_running(&config.data_dir, &config.socket_path)`). When upgrading **FROM `v1.4.12`** to `v1.4.13`, stop the daemon and use [Manual Upgrade](#2-manual--airgapped--from-source-upgrade) (binary swap + `kiroku verify` + `kiroku sync-harnesses --apply`). Fixed in `v1.4.13+`.
+
+> **After upgrading:** Restart long-lived MCP harness sessions (Claude Code, Codex, Cursor, Antigravity, OpenCode, Grok, Hermes, Pi/OMP) so their stdio MCP shims and new warm-boot plugins/hooks reload cleanly.
 
 ---
 
@@ -68,7 +70,7 @@ Use this path when upgrading from `v1.0.0`–`v1.4.11` (before `kiroku upgrade` 
      ```
 5. **Sync harnesses, apply optional post-upgrade actions, and check health:**
    ```bash
-   kiroku sync-harnesses --apply   # refreshes stock SKILL.md, Hermes plugins, Claude hooks & fenced protocol blocks (preserves custom skills)
+   kiroku sync-harnesses --apply   # refreshes stock SKILL.md, Hermes/OpenCode/Pi/OMP plugins, Claude/Antigravity/Grok warm-boot hooks & fenced protocol blocks (preserves custom files)
    kiroku doctor                   # verify schema_version, embedder, daemon alive, 0 unexpected warnings
    ```
    *(If upgrading from `v1.0.x`–`v1.4.2` whose `CLAUDE.md`/`GEMINI.md`/`AGENTS.md` predate protocol markers, review and optionally run `kiroku sync-harnesses --apply --init-markers`.)*
@@ -86,11 +88,11 @@ Kiroku executes SQLite schema migrations **sequentially and atomically** in a si
 | **`v1.3.0`–`v1.3.5`** (`Schema v3`) | `v3 → v4` | **Never stop on `v1.3.0` or `v1.3.1`** (P0 `embed_missing` lock stall). From `v1.3.5` onward, `codex`/`cursor`/`omp` sleep requires `allow_unrestricted_tools = true` or `tool_policy`, and non-loopback `http://` `--remote` requires `--allow-insecure-http`. | `kiroku sync-harnesses --apply`, `kiroku compact`, `kiroku doctor` (and `kiroku embed-missing --rechunk` if `rechunk_pending > 0`) |
 | **`v1.4.0`–`v1.4.4`** (`Schema v3`) | `v3 → v4` + idempotent privacy columns (`discreet*`, `promoted_from_private_amend_id`) | **macOS `-full` users (`#20`):** `v1.4.0`–`v1.4.4` macOS `-full` tarballs shipped a `.dSYM` file instead of `libonnxruntime.dylib` — run `kiroku init` once on `v1.4.5+` to auto-self-heal. Move any `KIROKU_EMBED*` env vars into `config.toml` if `config.toml` exists. | `kiroku init` (macOS `-full` only), `kiroku sync-harnesses --apply`, `kiroku compact`, `kiroku doctor` |
 | **`v1.4.5`–`v1.4.10`** (`Schema v3`) | `v3 → v4` | Move any `KIROKU_EMBED*` env vars into `config.toml` if `config.toml` exists (daemon scrubs all 16 embedder env vars when `config.toml` is authoritative). If you want immutable append-only offsite Git vault history, set `[backup] vault_keep_commits = 0` before `vault-sync`. | `kiroku sync-harnesses --apply`, `kiroku compact` (shrinks existing DB ~60%), `kiroku doctor` |
-| **`v1.4.11`** (`Schema v4`) | None (drop-in binary upgrade) | None required. | `kiroku sync-harnesses --apply`, `kiroku doctor` (flags any legacy `future_dated_episodes`), optional `[core] shared_writers` in `config.toml` |
+| **`v1.4.11`–`v1.4.12`** (`Schema v4`) | None (drop-in binary upgrade) | None required (if upgrading *from* `v1.4.12`, use manual swap + `kiroku verify` due to the `v1.4.12` daemon-stop arg bug fixed in `v1.4.13`). | `kiroku sync-harnesses --apply` (auto-wires Claude/Antigravity/Grok warm-boot hooks, OpenCode/Pi/OMP plugins & hook-aware protocol blocks), `kiroku doctor` |
 
 ---
 
-## 4. Complete Tag-by-Tag Migration Matrix (`v1.0.0` – `v1.4.12`)
+## 4. Complete Tag-by-Tag Migration Matrix (`v1.0.0` – `v1.4.13`)
 
 Every published tag is mechanically verified against `CHANGELOG.md` and `UPGRADE_MILESTONES` in `rust/src/setup.rs` on every CI run and release build.
 
@@ -121,6 +123,7 @@ Every published tag is mechanically verified against `CHANGELOG.md` and `UPGRADE
 | `v1.4.10` | `v3` | Bulk parallel embedding in `backfill-prepare` & `index_raw_turns` (`#32`) + configurable cross-platform ONNX execution providers (`[embedder] execution_provider`, `device_id`, `#33`; macOS `auto` stays `cpu`). | Drop-in with `v1.4.5`–`v1.4.9` |
 | `v1.4.11` | `v4` | **Schema v3 → v4** storage scaling (`#34`–`#39`): compact `i8`/`f16` on-disk vectors (`storage_quant`), contentless-delete `raw_index_fts` + Zstd `raw_index.content`, `kiroku compact`, embedder config-drift guard (`kv_meta`, 16-var `KIROKU_EMBED*` env scrub when `config.toml` exists), tiered full/slim `.zst` backups (`keep_full_snapshots`), 3-gate `kiroku gc`, bounded Git vault (`vault_keep_commits = 3` default `--force-with-lease`). Optional: run `kiroku compact` once (~60% shrink) and `kiroku gc --apply` after 3+ days. | **One-way for `<= v1.4.10`** (`v1.4.10` refuses `v4` DBs; restore `v3-to-v4` snapshot) |
 | `v1.4.12` | `v4` | First-class `kiroku upgrade` CLI + multi-hop `UPGRADING.md` + zero-lapse CI release gate (`#43`), opt-in `[core] shared_writers` & soft pause-and-confirm major-rewrite guard + `expected_version` (`#42`), future-timestamp rejection & `doctor` check (`#41`), full historical stock `SKILL.md` hash roster, `check-update` CLI alias, and empty contentless-FTS self-heal. | Drop-in with `v1.4.11` |
+| `v1.4.13` | `v4` | Universal pre-Turn-1 warm-boot hooks (`kiroku hook session-start` for Antigravity/Claude/Grok), bundled **OpenCode v2** & **Pi / OMP** KV-cache-safe auto-boot plugins, named Hermes profile binding + extended model families (`titanium`, `glm`, `kimi`, `mistral`, `minimax`, `gemma`, `nemotron`, `cohere`, `phi`, `#57`–`#64`), hook-aware `sync-harnesses` + `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` reconciliation, **Daemon RAM Diet** (`[embedder] idle_unload_secs = 300`, `#47`), wall-clock boot grounding (`#48`), crash-safe WAL `fullfsync` durability (`#49`), 120s IPC shim resilience, macOS TCC warm-up & auto-signing (`#53`), and `kiroku upgrade` daemon-stop fix. | Drop-in with `v1.4.11`–`v1.4.12` |
 
 ---
 
