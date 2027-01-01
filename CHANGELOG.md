@@ -75,6 +75,37 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ---
 
+## [1.4.13] — 2027-01-01
+
+### Added
+- **Deterministic pre-Turn-1 warm-boot hooks (`kiroku hook session-start`, [#59](https://github.com/GBMilady/kiroku/issues/59) / PR [#60](https://github.com/GBMilady/kiroku/pull/60), `main.rs`, `setup.rs`):**
+  - Added `kiroku hook session-start [--harness agy|antigravity|claude|opencode|grok|pi|omp|codex|gemini|generic] [--agent-id <id>] [--budget <bytes>] [--format auto|agy-json|claude-json|grok-json|text]` unified with `post-compact` on one fail-closed lifecycle hook engine (`run_lifecycle_hook_with_stdin_state`).
+  - Parses `model`, Antigravity camelCase `modelName`, `model_name`, `modelId`, nested `{providerID, id}` model objects, and `workspacePaths` from bounded 250 ms stdin JSON; strips thinking-effort suffixes before alias lookup; treats `"auto"`/`"default"`/`"unknown"` as unresolved; fails closed on multi-lineage ambiguity so no sibling's `self_core` ever leaks.
+  - Emits strict Antigravity protojson (`injectSteps[].systemMessage`) for `agy-json`, Claude/Grok `hookSpecificOutput` (`<= 9,500` UTF-16 code units, with a nonce-fenced verbatim `SELF CORE` + `USER` voice-anchor fallback before dropping to a boot-first directive on rich stores), and plain text for plugin hosts.
+- **Bundled zero-dep OpenCode v2 auto-boot plugin ([#61](https://github.com/GBMilady/kiroku/issues/61) / PR [#62](https://github.com/GBMilady/kiroku/pull/62), `plugins/opencode/kiroku/`, `main.rs`, `setup.rs`):**
+  - Added bundled `@opencode/plugin` server plugin (`package.json`, `index.js`, `README.md`) embedded via `include_str!` and installed via `kiroku install-opencode-plugin [--config-dir <path>] [--budget <bytes>] [--apply]` (atomic `0600` `config.json` preserving user keys).
+  - Hooks `ctx.session.hook("context")` and `ctx.session.hook("compaction")`, caches rendered Tier 1 payloads per `(sessionID, providerID/id)` (256-session bound) to keep system-prompt prefixes byte-identical for KV caches, uses an explicit `<!-- kiroku:opencode:injected -->` sentinel, skips sleep runs, and always fails open.
+- **Grok Build `SubagentStart` warm-boot hook & TOML installer ([#63](https://github.com/GBMilady/kiroku/issues/63) / PR [#65](https://github.com/GBMilady/kiroku/pull/65), `setup.rs`):**
+  - Recognized `--harness grok` / `grok-json` with stdin `hook_event_name` / `hookEventName` and `GROK_HOOK_EVENT` detection, and added idempotent TOML-validated `ensure_grok_subagent_start_hook` wired into `kiroku install-mcp --harness grok --apply` (documenting Grok Build's passive top-level `SessionStart` behavior transparently).
+- **Bundled zero-dep Pi & Oh-My-Pi (OMP) auto-boot extension ([#64](https://github.com/GBMilady/kiroku/issues/64) / PR [#66](https://github.com/GBMilady/kiroku/pull/66), `plugins/pi/kiroku/`, `main.rs`, `setup.rs`):**
+  - Added dual-runtime extension (`plugins/pi/kiroku/{package.json,index.js,README.md}`) mutating `event.systemPromptOptions.sections.kiroku` on upstream Pi v1.12+, appending to `event.systemPrompt: string[]` on OMP v19+ (skipping `reason === "revive"`), and supporting plain-string fallback—with KV-cache-safe per-session caching, `session_compact` refresh, fail-closed `--harness pi|omp` multi-model guards, and `kiroku install-pi-plugin [--target pi|omp|both] [--agent-dir <path>] [--budget <bytes>] [--apply]`.
+- **Full `sync-harnesses`, `install-mcp` & `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` protocol reconciliation (`setup.rs`, `skills/kiroku/SKILL.md`, `BOOTSTRAP.md`, `README.md`):**
+  - Updated `canonical_protocol_block()` (`<!-- kiroku:protocol:begin -->`), `skills/kiroku/SKILL.md`, `BOOTSTRAP.md`, and `README.md` with hook-aware Turn-1 rules (skip redundant Stage 1 calls when `[KIROKU SESSION START]` is pre-injected; zero cold thinking when booting cold or post-compaction).
+  - Wired `ensure_claude_session_start_hook` into `install-mcp --harness claude --apply` and `ensure_agy_session_start_hook` into `install-mcp --harness antigravity|gemini --apply`.
+  - Extended `kiroku sync-harnesses --apply` (and `kiroku doctor`) to smoothly auto-install and refresh Claude `SessionStart[startup]`, Antigravity `hooks.json`, Grok `SubagentStart`, OpenCode v2 plugins, and Pi/OMP extensions alongside stock `SKILL.md`, Hermes plugins, and fenced protocol blocks—while strictly preserving locally customized files and other-store hooks.
+
+### Fixed
+- **Named Hermes profile lineage binding & `glm`/`kimi` model inference ([#57](https://github.com/GBMilady/kiroku/issues/57) / PR [#58](https://github.com/GBMilady/kiroku/pull/58), `extractor.rs`):**
+  - Bound opted-in `[paths] hermes_profiles` (`profile_ns = Some(p)`) directly via `config.resolve_agent(Some(p))` so named Hermes profiles never bleed into other lineages when switching models and no longer need global catch-all aliases like `deepseek = "<profile>"` that hijack OpenCode/other harnesses.
+  - Added whole-token `glm` and `kimi`/`moonshot` branches in `infer_agent_from_model` so GLM and Kimi sessions attribute directly instead of falling through to harness defaults.
+- **Fixed `kiroku upgrade` daemon-stop argument order (`setup.rs`):**
+  - Fixed swapped `stop_daemon_if_running(&config.socket_path, &config.data_dir)` arguments introduced in `v1.4.12` so `kiroku upgrade` cleanly stops any running daemon on `v1.4.13+`.
+
+### Upgrade Notes (`v1.4.12` → `v1.4.13`)
+- Drop-in binary upgrade within **Schema v4** — zero DB migration required. Because `v1.4.12`'s `kiroku upgrade` had the swapped daemon-stop argument bug fixed here, upgrade from `v1.4.12` via binary swap + `kiroku verify` + `kiroku sync-harnesses --apply` + `kiroku doctor` (which automatically wires the new warm-boot hooks, OpenCode/Pi/OMP plugins, stock `SKILL.md`, and hook-aware `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` protocol blocks!).
+
+---
+
 ## [1.4.12] — 2026-12-24
 
 ### Added

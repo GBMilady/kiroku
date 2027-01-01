@@ -427,7 +427,7 @@ enum Commands {
         post_compact: bool,
     },
 
-    /// Harness lifecycle hooks (e.g. deterministic post-compaction Tier 1 re-boot)
+    /// Harness lifecycle hooks (deterministic pre-Turn-1 `session-start` & `post-compact` Tier 1 boot)
     Hook {
         #[command(subcommand)]
         action: HookAction,

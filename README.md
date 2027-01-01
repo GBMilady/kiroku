@@ -191,18 +191,23 @@ kiroku doctor
 # Preview ready-to-paste MCP configs (with smart per-harness KIROKU_BRIEF_BUDGET)
 kiroku install-mcp
 
-# Or auto-apply MCP config + server-scoped auto-allow rules for JSON/YAML harnesses
-kiroku install-mcp --harness claude --agent-id opus --apply
+# Or auto-apply MCP config + server-scoped auto-allow + deterministic pre-Turn-1 warm-boot hooks
+kiroku install-mcp --harness claude --agent-id opus --apply        # MCP + allow + SessionStart[startup & compact]
+kiroku install-mcp --harness antigravity --agent-id neon --apply   # MCP + allow + hooks.json SessionStart
+kiroku install-mcp --harness grok --agent-id grok --apply          # SubagentStart warm-boot hook in ~/.grok/config.toml
 
-# For Hermes Agent Desktop & CLI: install Kiroku's native MemoryProvider plugin
-# (makes "Kiroku (記録)" appear directly in Agents -> <profile> -> Memory & Context -> Memory provider)
-kiroku install-hermes-plugin --profile default --apply
+# Native pre-Turn-1 auto-boot plugins (KV-cache-safe per session + post-compaction refresh)
+kiroku install-hermes-plugin --profile default --apply             # Hermes Agent MemoryProvider
+kiroku install-opencode-plugin --apply                             # OpenCode v2 server plugin
+kiroku install-pi-plugin --target both --apply                     # Pi & Oh My Pi (OMP) extension
 
-# Keep installed stock SKILL.md, Hermes plugins, Claude post-compaction hooks, and fenced <!-- kiroku:protocol:begin --> blocks in sync across upgrades
-# (also runs automatically on `kiroku daemon` startup when `[updates] auto_sync_harnesses = true`; preserves customized skills)
+# Keep installed stock SKILL.md, Hermes/OpenCode/Pi/OMP plugins, Claude/Antigravity/Grok warm-boot hooks,
+# and fenced <!-- kiroku:protocol:begin --> blocks in sync across upgrades
+# (also runs automatically on `kiroku daemon` startup when `[updates] auto_sync_harnesses = true`; preserves customized files)
 kiroku sync-harnesses --apply
 
-# Deterministic post-compaction re-anchor helper (auto-wired into Claude Code `SessionStart[compact]` hook)
+# Deterministic pre-Turn-1 & post-compaction lifecycle hook helpers
+kiroku hook session-start --harness agy                            # agy | claude | opencode | grok | pi | omp
 kiroku hook post-compact --harness claude
 ```
 
@@ -247,7 +252,7 @@ By default, model versions within a family stay unified under one continuous age
 | **Gemini** | `neon`, `helium`, `carbon`, `argon`, `hydrogen`, `titanium`, `gemini` |
 | **Claude** | `fable`, `mythos`, `opus`, `sonnet`, `haiku`, `claude` |
 | **OpenAI** | `astra`, `sol`, `terra`, `luna`, `codex`, `openai` |
-| **Other** | `grok`, `deepseek`, `qwen`, `llama`, `inkling` *(incl. Inkling Mini 2)* |
+| **Other** | `grok`, `deepseek`, `qwen`, `glm`, `kimi` *(incl. `moonshot`)*, `llama`, `inkling` *(incl. Inkling Mini 2)* |
 
 ---
 
@@ -385,7 +390,7 @@ Because Kiroku keys memory by **agent identity** rather than orchestrator, every
 - **`[sleep]`**: native unattended first-person sleep consolidation (`enabled`, `interval_hours`, `idle_mins`, `timeout_secs`, `timeout_mode = "soft" | "hard"`, `pass2_timeout_secs`, `pass2_timeout_mode`, `soft_grace_secs = 300` [`0` = 300s output-stall reaper only], `sandbox_dir` [default `<data_dir>/.sleep_sandbox`], `shared_workspace = false` [under `.workspace.lock` + `.last_dreamer`], `[[sleep.agents]]` with per-agent `tool_policy` (`"kiroku_only"` | `"read_only"` | `"autonomous"`), `allow_web`, `single_pass`, `dream_on_idle`, `workdir`, `agenda`, `allow_unrestricted_tools`, and per-agent timeout/mode overrides)
 - **`[updates]`**: passive 24h cached GitHub Releases check + `kiroku upgrade` CLI (`UPGRADING.md`; disable checks via `KIROKU_NO_UPDATE_CHECK=1`)
 - **`[core]`**: optional `shared_writers = []` steward allowlist for `group`/`user` Tier 1 cores & `confirm_major_rewrites = true` pause-and-confirm booboo guard (`usual_maintainers` + `expected_version`)
-- **`[paths]`**: optional overrides or extra transcript directories (`t3_userdata_dir`, `antigravity_dirs`, `claude_projects_dir`, `opencode_db_path`, `hermes_state_db`, `hermes_sources` (default `["local", "cli", "tui", "gui", "desktop", "oneshot", "subagent"]`; `cron` and Hermes-bridged chat platforms stay out unless listed; set `hermes_sources = []` to disable Hermes ingestion completely), `hermes_profiles` (explicit opt-in allowlist for named Hermes profiles), `codex_sessions_dir`, `grok_sessions_dir`, `cursor_dir`, `pi_omp_dirs`, `extra_transcript_dirs`). **Isolating / excluding a harness from watcher & backfill:** the background watcher automatically extracts recent turns from every detected local harness; to wall off a harness you want kept separate from your shared Kiroku store, set `hermes_sources = []` (for Hermes) or override that harness's `[paths]` key to a nonexistent path (e.g. `codex_sessions_dir = "/nonexistent"` or `antigravity_dirs = ["/nonexistent"]`) and restart `kiroku daemon`.
+- **`[paths]`**: optional overrides or extra transcript directories (`t3_userdata_dir`, `antigravity_dirs`, `claude_projects_dir`, `opencode_db_path`, `hermes_state_db`, `hermes_sources` (default `["local", "cli", "tui", "gui", "desktop", "oneshot", "subagent"]`; `cron` and Hermes-bridged chat platforms stay out unless listed; set `hermes_sources = []` to disable Hermes ingestion completely), `hermes_profiles` (explicit opt-in allowlist for named Hermes profiles—automatically bound to their profile lineage regardless of underlying model), `codex_sessions_dir`, `grok_sessions_dir`, `cursor_dir`, `pi_omp_dirs`, `extra_transcript_dirs`). **Isolating / excluding a harness from watcher & backfill:** the background watcher automatically extracts recent turns from every detected local harness; to wall off a harness you want kept separate from your shared Kiroku store, set `hermes_sources = []` (for Hermes) or override that harness's `[paths]` key to a nonexistent path (e.g. `codex_sessions_dir = "/nonexistent"` or `antigravity_dirs = ["/nonexistent"]`) and restart `kiroku daemon`.
 - **`[integrity]`**: optional `key_file` (or `KIROKU_INTEGRITY_KEY` / `KIROKU_INTEGRITY_KEY_FILE` stored outside `<data_dir>`) to upgrade the default SHA-256 tamper-evident hash chain to keyed **HMAC-SHA256**
 - **`[markdown]`**: one-way derivative plaintext mirror at `<data_dir>/markdown/` (`enabled = true` default; privacy-by-default flags `include_private_episodes = false`, `include_self_core = false`, `include_private_facts = false` keep private episodes, `agents/<id>/CORE.md`, and agent-scoped private facts SQLite-only unless opted in; `0700` dirs / `0600` files on Unix; `kiroku sync-markdown` regenerates and prunes stale `.md` files whenever toggles change or data is restored)
 - **`[http]`**: optional MCP Streamable HTTP listener (`enabled`, `bind = "127.0.0.1:47717"`, `token_file`, `allowed_origins`, `locked_agent_id`) for remote/Tailscale sharing and Windows shared-daemon mode (`kiroku http-token [--rotate]`, `kiroku install-mcp --http`, `kiroku mcp --remote <url>`)
