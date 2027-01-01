@@ -5156,6 +5156,14 @@ pub fn build_agy_session_start_hook_command(kiroku_bin: &str, data_dir: &Path) -
     )
 }
 
+pub fn build_grok_subagent_start_hook_command(kiroku_bin: &str, data_dir: &Path) -> String {
+    format!(
+        "{} --data-dir {} hook session-start --harness grok",
+        quote_hook_shell_arg(kiroku_bin),
+        quote_hook_shell_arg(&data_dir.to_string_lossy())
+    )
+}
+
 fn is_kiroku_post_compact_command(cmd: &str) -> bool {
     cmd.contains("hook post-compact") && cmd.to_ascii_lowercase().contains("kiroku")
 }
@@ -5364,6 +5372,100 @@ pub fn ensure_agy_session_start_hook(
     root.insert("kiroku-session-start".into(), desired);
     let rendered = serde_json::to_string_pretty(&doc)? + "\n";
     atomic_write_preserving_mode(hooks_path, rendered.as_bytes())?;
+    Ok(true)
+}
+
+/// Atomically upsert Grok Build's `[[hooks.SubagentStart]]` entry inside `~/.grok/config.toml`
+/// without disturbing existing `[cli]`, `[marketplace]`, `[mcp_servers.*]`, or user comments.
+/// (In Grok Build, top-level `SessionStart` is currently passive while `SubagentStart` injects
+/// `hookSpecificOutput.additionalContext` into every subagent before its first model request.)
+/// Returns `Ok(true)` when the file was created or modified, `Ok(false)` when already up to date.
+pub fn ensure_grok_subagent_start_hook(
+    config_path: &Path,
+    kiroku_bin: &str,
+    data_dir: &Path,
+) -> Result<bool> {
+    if let Some(p) = config_path.parent() {
+        fs::create_dir_all(p)?;
+    }
+    let existing = if config_path.exists() {
+        fs::read_to_string(config_path)?
+    } else {
+        String::new()
+    };
+    let parsed: toml::Value = if existing.trim().is_empty() {
+        toml::Value::Table(toml::map::Map::new())
+    } else {
+        toml::from_str(&existing)
+            .map_err(|e| anyhow!("Invalid TOML in {}: {e}", config_path.display()))?
+    };
+    if !parsed.is_table() {
+        return Err(anyhow!(
+            "Grok config TOML root in {} is not a table",
+            config_path.display()
+        ));
+    }
+
+    let expected_cmd = build_grok_subagent_start_hook_command(kiroku_bin, data_dir);
+    let mut existing_kiroku_cmd: Option<String> = None;
+    if let Some(groups) = parsed
+        .get("hooks")
+        .and_then(|h| h.get("SubagentStart"))
+        .and_then(toml::Value::as_array)
+    {
+        for group in groups {
+            if let Some(inner) = group.get("hooks").and_then(toml::Value::as_array) {
+                for h in inner {
+                    if let Some(cmd) = h.get("command").and_then(toml::Value::as_str)
+                        && is_kiroku_session_start_command(cmd)
+                    {
+                        if cmd == expected_cmd {
+                            return Ok(false);
+                        }
+                        existing_kiroku_cmd = Some(cmd.to_string());
+                        break;
+                    }
+                }
+            }
+            if existing_kiroku_cmd.is_some() {
+                break;
+            }
+        }
+    }
+
+    let expected_cmd_toml = toml::Value::String(expected_cmd.clone()).to_string();
+    let updated = if let Some(old_cmd) = existing_kiroku_cmd {
+        let old_toml_double = toml::Value::String(old_cmd.clone()).to_string();
+        let old_toml_single = format!("'{old_cmd}'");
+        if existing.contains(&old_toml_double) {
+            existing.replacen(&old_toml_double, &expected_cmd_toml, 1)
+        } else if existing.contains(&old_toml_single) {
+            existing.replacen(&old_toml_single, &expected_cmd_toml, 1)
+        } else {
+            return Err(anyhow!(
+                "Found existing Kiroku SubagentStart hook in {} with non-standard TOML quoting; update it manually",
+                config_path.display()
+            ));
+        }
+    } else {
+        let block = format!(
+            "[[hooks.SubagentStart]]\nhooks = [\n  {{ type = \"command\", command = {expected_cmd_toml}, timeout = 10 }},\n]\n"
+        );
+        if existing.trim().is_empty() {
+            block
+        } else if existing.ends_with("\n\n") {
+            format!("{existing}{block}")
+        } else if existing.ends_with('\n') {
+            format!("{existing}\n{block}")
+        } else {
+            format!("{existing}\n\n{block}")
+        }
+    };
+
+    // Validate the resulting TOML before writing so we never corrupt config.toml.
+    let _: toml::Value = toml::from_str(&updated)
+        .map_err(|e| anyhow!("Refusing to write invalid Grok config TOML: {e}"))?;
+    atomic_write_preserving_mode(config_path, updated.as_bytes())?;
     Ok(true)
 }
 
@@ -5676,7 +5778,7 @@ fn run_lifecycle_hook_with_stdin_state(
 ) -> Result<String> {
     let harness_lc = harness.trim().to_ascii_lowercase();
     let fmt = format.trim().to_ascii_lowercase();
-    let use_claude_json = fmt == "claude-json" || (fmt == "auto" && harness_lc == "claude");
+    let apply_claude_size_cap = fmt == "claude-json" || (fmt == "auto" && harness_lc == "claude");
     let is_agy_harness = matches!(harness_lc.as_str(), "agy" | "antigravity" | "gemini");
 
     let explicit_clean = explicit_agent.map(str::trim).filter(|s| !s.is_empty());
@@ -5696,6 +5798,31 @@ fn run_lifecycle_hook_with_stdin_state(
         }
     };
 
+    let resolve_hook_event_name = |stdin_v: Option<&Value>| -> &'static str {
+        let raw_ev = stdin_v
+            .and_then(|v| {
+                v.get("hook_event_name")
+                    .or_else(|| v.get("hookEventName"))
+                    .and_then(Value::as_str)
+            })
+            .map(str::to_string)
+            .or_else(|| env::var("GROK_HOOK_EVENT").ok());
+        if let Some(ev) = raw_ev {
+            let norm = ev.trim().to_ascii_lowercase().replace(['_', '-'], "");
+            if norm == "subagentstart" {
+                return "SubagentStart";
+            }
+            if norm == "sessionstart" {
+                return "SessionStart";
+            }
+        }
+        if harness_lc == "grok" || fmt == "grok-json" {
+            "SubagentStart"
+        } else {
+            "SessionStart"
+        }
+    };
+
     // If stdin timed out before delivering a complete JSON payload and no explicit `--agent-id`
     // was given, emit a safe directive instead of guessing a lineage from the roster!
     if stdin_timed_out && explicit_clean.is_none() {
@@ -5703,13 +5830,19 @@ fn run_lifecycle_hook_with_stdin_state(
             "hook stdin payload did not complete within 250 ms",
             "<your_lineage>",
         );
-        return format_post_compact_output(&harness_lc, format, &directive);
+        return format_lifecycle_hook_output(
+            &harness_lc,
+            format,
+            resolve_hook_event_name(None),
+            &directive,
+        );
     }
 
     let stdin_val: Option<Value> = stdin_json
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let hook_event_name = resolve_hook_event_name(stdin_val.as_ref());
     let stdin_model = stdin_val.as_ref().and_then(extract_hook_stdin_model);
     let stdin_cwd = stdin_val.as_ref().and_then(|v| {
         v.get("cwd")
@@ -5804,7 +5937,7 @@ fn run_lifecycle_hook_with_stdin_state(
             config.db_path().display()
         );
         let directive = make_directive(&reason, hint_agent);
-        return format_post_compact_output(&harness_lc, format, &directive);
+        return format_lifecycle_hook_output(&harness_lc, format, hook_event_name, &directive);
     }
 
     let store = ChronicleStore::open(config.clone())?;
@@ -5840,7 +5973,12 @@ fn run_lifecycle_hook_with_stdin_state(
                     )
                 };
                 let directive = make_directive(&detail, "<your_lineage>");
-                return format_post_compact_output(&harness_lc, format, &directive);
+                return format_lifecycle_hook_output(
+                    &harness_lc,
+                    format,
+                    hook_event_name,
+                    &directive,
+                );
             }
         } else if is_agy_harness {
             let agy_lineages: Vec<String> = registered
@@ -5871,7 +6009,46 @@ fn run_lifecycle_hook_with_stdin_state(
                     )
                 };
                 let directive = make_directive(&detail, "<your_lineage>");
-                return format_post_compact_output(&harness_lc, format, &directive);
+                return format_lifecycle_hook_output(
+                    &harness_lc,
+                    format,
+                    hook_event_name,
+                    &directive,
+                );
+            }
+        } else if harness_lc == "grok" {
+            let grok_lineages: Vec<String> = registered
+                .iter()
+                .filter(|a| {
+                    let id = a.agent_id.to_ascii_lowercase();
+                    let fam = a.model_family.to_ascii_lowercase();
+                    let h = a.harness.to_ascii_lowercase();
+                    id == "grok"
+                        || id.starts_with("grok-")
+                        || fam.contains("grok")
+                        || fam.contains("xai")
+                        || h.contains("grok")
+                })
+                .map(|a| a.agent_id.clone())
+                .collect();
+            if grok_lineages.len() == 1 {
+                target_agent = Some(grok_lineages[0].clone());
+            } else {
+                let detail = if grok_lineages.is_empty() {
+                    "no Grok lineage could be inferred from the hook payload or roster".to_string()
+                } else {
+                    format!(
+                        "multiple Grok lineages are registered ({}) and the hook did not receive a model name",
+                        grok_lineages.join(", ")
+                    )
+                };
+                let directive = make_directive(&detail, "<your_lineage>");
+                return format_lifecycle_hook_output(
+                    &harness_lc,
+                    format,
+                    hook_event_name,
+                    &directive,
+                );
             }
         } else if harness_lc == "opencode" {
             let oc_lineages: Vec<String> = registered
@@ -5884,7 +6061,12 @@ fn run_lifecycle_hook_with_stdin_state(
             } else {
                 let detail = "OpenCode is a multi-model harness and the hook did not receive a concrete model ID";
                 let directive = make_directive(detail, "<your_lineage>");
-                return format_post_compact_output(&harness_lc, format, &directive);
+                return format_lifecycle_hook_output(
+                    &harness_lc,
+                    format,
+                    hook_event_name,
+                    &directive,
+                );
             }
         }
         if target_agent.is_none() {
@@ -5893,7 +6075,7 @@ fn run_lifecycle_hook_with_stdin_state(
     }
 
     let agent = target_agent.unwrap_or_else(|| config.default_agent_id.clone());
-    let default_cap = if use_claude_json { 7_000 } else { 8_192 };
+    let default_cap = if apply_claude_size_cap { 7_000 } else { 8_192 };
     let eff_budget = budget
         .unwrap_or(config.brief_budget_bytes.min(default_cap))
         .clamp(
@@ -5919,14 +6101,15 @@ fn run_lifecycle_hook_with_stdin_state(
     };
 
     let body = build_body(eff_budget);
-    let rendered = format_post_compact_output(&harness_lc, format, &body)?;
+    let rendered = format_lifecycle_hook_output(&harness_lc, format, hook_event_name, &body)?;
     // Claude Code measures JS `String.length` in UTF-16 code units (emoji = 2 units!).
-    if use_claude_json && rendered.encode_utf16().count() > CLAUDE_HOOK_MAX_OUTPUT_CHARS {
+    if apply_claude_size_cap && rendered.encode_utf16().count() > CLAUDE_HOOK_MAX_OUTPUT_CHARS {
         // Retry once at the minimum brief budget before trimming to a core-only voice anchor so
         // Claude Code NEVER truncates our JSON wrapper at its 10,000-unit hook output ceiling.
         if eff_budget > crate::config::MIN_BRIEF_BUDGET_BYTES {
             let tighter = build_body(crate::config::MIN_BRIEF_BUDGET_BYTES);
-            let tighter_rendered = format_post_compact_output(&harness_lc, format, &tighter)?;
+            let tighter_rendered =
+                format_lifecycle_hook_output(&harness_lc, format, hook_event_name, &tighter)?;
             if tighter_rendered.encode_utf16().count() <= CLAUDE_HOOK_MAX_OUTPUT_CHARS {
                 return Ok(tighter_rendered);
             }
@@ -5979,8 +6162,12 @@ fn run_lifecycle_hook_with_stdin_state(
             ));
         }
         core_lines.push(close_tag);
-        let core_rendered =
-            format_post_compact_output(&harness_lc, format, &core_lines.join("\n"))?;
+        let core_rendered = format_lifecycle_hook_output(
+            &harness_lc,
+            format,
+            hook_event_name,
+            &core_lines.join("\n"),
+        )?;
         if core_rendered.encode_utf16().count() <= CLAUDE_HOOK_MAX_OUTPUT_CHARS {
             return Ok(core_rendered);
         }
@@ -5997,20 +6184,27 @@ fn run_lifecycle_hook_with_stdin_state(
                  BEFORE any planning, analysis, or other tool calls, immediately emit `kiroku_boot(agent_id=\"{agent}\")` as your very first action (and `stage=\"context\"` if `[STAGE 2 AVAILABLE]` appears) so your voice and memory wake up warm."
             ),
         };
-        return format_post_compact_output(&harness_lc, format, &directive);
+        return format_lifecycle_hook_output(&harness_lc, format, hook_event_name, &directive);
     }
     Ok(rendered)
 }
 
-fn format_post_compact_output(harness_lc: &str, format: &str, body: &str) -> Result<String> {
+fn format_lifecycle_hook_output(
+    harness_lc: &str,
+    format: &str,
+    hook_event_name: &str,
+    body: &str,
+) -> Result<String> {
     let fmt = format.trim().to_ascii_lowercase();
-    let use_claude_json = fmt == "claude-json" || (fmt == "auto" && harness_lc == "claude");
+    let use_hook_specific_json = fmt == "claude-json"
+        || fmt == "grok-json"
+        || (fmt == "auto" && matches!(harness_lc, "claude" | "grok"));
     let use_agy_json = fmt == "agy-json"
         || (fmt == "auto" && matches!(harness_lc, "agy" | "antigravity" | "gemini"));
-    if use_claude_json {
+    if use_hook_specific_json {
         Ok(serde_json::to_string(&json!({
             "hookSpecificOutput": {
-                "hookEventName": "SessionStart",
+                "hookEventName": hook_event_name,
                 "additionalContext": body,
             }
         }))?)
@@ -6871,14 +7065,32 @@ pub fn run_install_mcp_full(
                 let data_dir_q = toml::Value::String(data_dir.clone()).to_string();
                 let agent_q = toml::Value::String(agent_id.to_string()).to_string();
                 let b_q = toml::Value::String(b).to_string();
+                let hook_cmd_q = toml::Value::String(build_grok_subagent_start_hook_command(
+                    &bin,
+                    &config.data_dir,
+                ))
+                .to_string();
                 let toml_snippet = format!(
                     "[mcp_servers.kiroku]\ncommand = {bin_q}\nargs = [\"mcp\"]\nenabled = true\n\n[mcp_servers.kiroku.env]\nKIROKU_DATA_DIR = {data_dir_q}\nKIROKU_AGENT_ID = {agent_q}\nKIROKU_BRIEF_BUDGET = {b_q}\n"
                 );
+                let subagent_start_hook_toml = format!(
+                    "[[hooks.SubagentStart]]\nhooks = [\n  {{ type = \"command\", command = {hook_cmd_q}, timeout = 10 }},\n]\n"
+                );
+                let mut applied = false;
+                let mut subagent_hook_installed = false;
+                if apply && path.is_file() {
+                    subagent_hook_installed =
+                        ensure_grok_subagent_start_hook(&path, &bin, &config.data_dir)?;
+                    applied = subagent_hook_installed;
+                }
                 json!({
                     "config_path": path.to_string_lossy(),
-                    "applied": false,
+                    "applied": applied,
+                    "subagent_hook_installed": subagent_hook_installed,
                     "auto_allow_note": "Pass `--allow \"mcp__kiroku__*\"` for headless `grok -p` sleep runs",
-                    "toml_snippet": toml_snippet
+                    "hook_note": "Grok Build's SubagentStart hook injects Kiroku Tier 1 before every subagent's first model request; top-level SessionStart is currently passive in Grok Build, so top-level sessions rely on the zero-cold-thinking rule in ~/.grok/AGENTS.md.",
+                    "toml_snippet": toml_snippet,
+                    "subagent_start_hook_toml": subagent_start_hook_toml,
                 })
             }
             "hermes" => {
