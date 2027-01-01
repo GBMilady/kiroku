@@ -1051,6 +1051,8 @@ pub struct PathsSection {
     pub claude_projects_dir: Option<String>,
     /// Optional override for OpenCode SQLite DB path.
     pub opencode_db_path: Option<String>,
+    /// Optional override for Berserker SQLite sessions DB path (default `$BERSERKER_DATA_DIR/sessions.db` or `~/.local/share/berserker/sessions.db`).
+    pub berserker_db_path: Option<String>,
     /// Optional override for the Hermes Agent SQLite DB (default `$HERMES_HOME/state.db` or `~/.hermes/state.db`; opened read-only).
     pub hermes_state_db: Option<String>,
     /// Hermes `sessions.source` values to ingest (default: local interactive sources, see
@@ -1579,6 +1581,30 @@ pub fn default_cursor_dir() -> PathBuf {
     }
 }
 
+pub fn default_berserker_db_path() -> PathBuf {
+    if let Some(dir) = env::var_os("BERSERKER_DATA_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir).join("sessions.db");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join("AppData").join("Local"))
+            .join("berserker")
+            .join("sessions.db")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home_dir().join(".local").join("share"))
+            .join("berserker")
+            .join("sessions.db")
+    }
+}
+
 pub fn default_opencode_db_path() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
@@ -1856,6 +1882,7 @@ pub struct ChronicleConfig {
     pub antigravity_dirs: Vec<PathBuf>,
     pub claude_projects_dir: PathBuf,
     pub opencode_db_path: PathBuf,
+    pub berserker_db_path: PathBuf,
     pub hermes_home: PathBuf,
     pub hermes_state_db: PathBuf,
     pub hermes_sources: Vec<String>,
@@ -2196,6 +2223,11 @@ impl ChronicleConfig {
             .filter(|s| !s.trim().is_empty())
             .map(|s| expand_tilde(&s))
             .unwrap_or_else(default_opencode_db_path);
+        let berserker_db_path = env_kiroku("BERSERKER_DB_PATH")
+            .or(file_cfg.paths.berserker_db_path.clone())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| expand_tilde(&s))
+            .unwrap_or_else(default_berserker_db_path);
         let hermes_home = env::var("HERMES_HOME")
             .ok()
             .map(|s| s.trim().to_string())
@@ -2389,6 +2421,7 @@ impl ChronicleConfig {
             antigravity_dirs: ag_dirs,
             claude_projects_dir,
             opencode_db_path,
+            berserker_db_path,
             hermes_home,
             hermes_state_db,
             hermes_sources,
@@ -2462,6 +2495,7 @@ impl ChronicleConfig {
             antigravity_dirs: vec![data_dir.join("__no_ag__")],
             claude_projects_dir: data_dir.join("__no_cc__"),
             opencode_db_path: data_dir.join("__no_oc.db"),
+            berserker_db_path: data_dir.join("__no_bsk.db"),
             hermes_home: data_dir.join("__no_hermes__"),
             hermes_state_db: data_dir.join("__no_hermes.db"),
             hermes_sources: default_hermes_sources(),
