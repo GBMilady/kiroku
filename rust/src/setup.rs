@@ -6050,17 +6050,24 @@ fn run_lifecycle_hook_with_stdin_state(
                     &directive,
                 );
             }
-        } else if harness_lc == "opencode" {
-            let oc_lineages: Vec<String> = registered
+        } else if matches!(harness_lc.as_str(), "opencode" | "pi" | "omp") {
+            let matching_lineages: Vec<String> = registered
                 .iter()
-                .filter(|a| a.harness.to_ascii_lowercase().contains("opencode"))
+                .filter(|a| a.harness.to_ascii_lowercase().contains(&harness_lc))
                 .map(|a| a.agent_id.clone())
                 .collect();
-            if oc_lineages.len() == 1 {
-                target_agent = Some(oc_lineages[0].clone());
+            if matching_lineages.len() == 1 {
+                target_agent = Some(matching_lineages[0].clone());
             } else {
-                let detail = "OpenCode is a multi-model harness and the hook did not receive a concrete model ID";
-                let directive = make_directive(detail, "<your_lineage>");
+                let label = match harness_lc.as_str() {
+                    "opencode" => "OpenCode",
+                    "omp" => "OMP",
+                    _ => "Pi",
+                };
+                let detail = format!(
+                    "{label} is a multi-model harness and the hook did not receive a concrete model ID"
+                );
+                let directive = make_directive(&detail, "<your_lineage>");
                 return format_lifecycle_hook_output(
                     &harness_lc,
                     format,
@@ -7203,6 +7210,10 @@ const OPENCODE_PLUGIN_PACKAGE_JSON: &str =
 const OPENCODE_PLUGIN_INDEX_JS: &str = include_str!("../../plugins/opencode/kiroku/index.js");
 const OPENCODE_PLUGIN_README_MD: &str = include_str!("../../plugins/opencode/kiroku/README.md");
 
+const PI_PLUGIN_PACKAGE_JSON: &str = include_str!("../../plugins/pi/kiroku/package.json");
+const PI_PLUGIN_INDEX_JS: &str = include_str!("../../plugins/pi/kiroku/index.js");
+const PI_PLUGIN_README_MD: &str = include_str!("../../plugins/pi/kiroku/README.md");
+
 fn yaml_double_quote(s: &str) -> String {
     let escaped = s
         .replace('\\', "\\\\")
@@ -7670,6 +7681,142 @@ pub fn run_install_opencode_plugin(
         "brief_budget": budget,
         "files": ["package.json", "index.js", "README.md", "config.json"],
         "next_step": "Restart OpenCode (`opencode service restart`) so the server loads ~/.config/opencode/plugins/kiroku/ automatically.",
+    }))
+}
+
+/// Install Kiroku's native zero-dependency Pi / Oh-My-Pi (OMP) extension (`plugins/pi/kiroku`)
+/// under `<agent_dir>/extensions/kiroku/` (`~/.pi/agent/extensions/kiroku/` and/or
+/// `~/.omp/agent/extensions/kiroku/`) so Pi and OMP auto-load Tier 1 Kiroku memory before
+/// Turn 1's opening thinking trace (KV-cache-safe per session) and refresh after compaction.
+pub fn run_install_pi_plugin(
+    config: &ChronicleConfig,
+    target: &str,
+    agent_dir_override: Option<&Path>,
+    budget_override: Option<usize>,
+    apply: bool,
+) -> Result<Value> {
+    let target_lc = target.trim().to_ascii_lowercase();
+    if !matches!(target_lc.as_str(), "pi" | "omp" | "both") {
+        return Err(anyhow!(
+            "Unsupported --target {target:?}; expected one of: pi, omp, both"
+        ));
+    }
+
+    let bin = env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "kiroku".to_string());
+    let data_dir = config.data_dir.to_string_lossy().to_string();
+    let budget = budget_override
+        .unwrap_or(config.brief_budget_bytes.min(8_192))
+        .clamp(
+            crate::config::MIN_BRIEF_BUDGET_BYTES,
+            crate::config::MAX_BRIEF_BUDGET_BYTES,
+        );
+
+    let targets: Vec<(&'static str, PathBuf)> = if let Some(dir) = agent_dir_override {
+        let label = if target_lc == "omp" { "omp" } else { "pi" };
+        vec![(label, dir.to_path_buf())]
+    } else {
+        let home = crate::config::home_dir();
+        let mut out = Vec::new();
+        if matches!(target_lc.as_str(), "pi" | "both") {
+            let pi_dir = env::var_os("PI_CODING_AGENT_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".pi").join("agent"));
+            out.push(("pi", pi_dir));
+        }
+        if matches!(target_lc.as_str(), "omp" | "both") {
+            let omp_dir = env::var_os("OMP_AGENT_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".omp").join("agent"));
+            out.push(("omp", omp_dir));
+        }
+        out
+    };
+
+    let mut sync_state = if apply {
+        Some(read_harness_sync_state(&config.data_dir))
+    } else {
+        None
+    };
+
+    let mut installed_targets = Vec::new();
+    for (harness_label, agent_dir) in &targets {
+        let plugin_dir = agent_dir.join("extensions").join("kiroku");
+        let cfg_path = plugin_dir.join("config.json");
+        if apply {
+            fs::create_dir_all(&plugin_dir)?;
+            for (fname, content) in [
+                ("package.json", PI_PLUGIN_PACKAGE_JSON),
+                ("index.js", PI_PLUGIN_INDEX_JS),
+                ("README.md", PI_PLUGIN_README_MD),
+            ] {
+                let fp = plugin_dir.join(fname);
+                fs::write(&fp, content)?;
+                if let Some(ref mut st) = sync_state {
+                    st.stock_plugin_hashes.insert(
+                        fp.to_string_lossy().to_string(),
+                        sha256_bytes_hex(content.as_bytes()),
+                    );
+                }
+            }
+
+            let mut cfg_obj = if cfg_path.is_file() {
+                fs::read_to_string(&cfg_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default()
+            } else {
+                serde_json::Map::new()
+            };
+            cfg_obj
+                .entry("enabled".to_string())
+                .or_insert_with(|| json!(true));
+            cfg_obj.insert("harness".to_string(), json!(harness_label));
+            cfg_obj.insert("kiroku_bin".to_string(), json!(bin));
+            cfg_obj.insert("data_dir".to_string(), json!(data_dir));
+            if budget_override.is_some() || !cfg_obj.contains_key("brief_budget") {
+                cfg_obj.insert("brief_budget".to_string(), json!(budget));
+            }
+
+            let tmp_cfg =
+                cfg_path.with_file_name(format!(".config.json.tmp.{}", std::process::id()));
+            fs::write(
+                &tmp_cfg,
+                serde_json::to_string_pretty(&Value::Object(cfg_obj))? + "\n",
+            )?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&tmp_cfg, fs::Permissions::from_mode(0o600));
+            }
+            fs::rename(&tmp_cfg, &cfg_path)?;
+        }
+
+        installed_targets.push(json!({
+            "harness": harness_label,
+            "agent_dir": agent_dir.to_string_lossy(),
+            "plugin_dir": plugin_dir.to_string_lossy(),
+            "config_path": cfg_path.to_string_lossy(),
+        }));
+    }
+
+    if let Some(st) = sync_state
+        && fs::create_dir_all(&config.data_dir).is_ok()
+    {
+        let _ = write_harness_sync_state(&config.data_dir, &st);
+    }
+
+    Ok(json!({
+        "applied": apply,
+        "target": target_lc,
+        "brief_budget": budget,
+        "files": ["package.json", "index.js", "README.md", "config.json"],
+        "targets": installed_targets,
+        "next_step": "Start a fresh `pi` or `omp` session — the Kiroku extension auto-discovers from ~/.pi/agent/extensions/kiroku/ and ~/.omp/agent/extensions/kiroku/.",
     }))
 }
 
