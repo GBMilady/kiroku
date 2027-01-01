@@ -263,10 +263,27 @@ pub fn infer_agent_from_model(model_name: Option<&str>, default: &str) -> String
         "deepseek".to_string()
     } else if m.contains("qwen") {
         "qwen".to_string()
-    } else if has_model_token(&m, "glm") {
+    } else if has_model_token(&m, "glm") || m.contains("chatglm") || m.contains("zhipu") {
         "glm".to_string()
     } else if has_model_token(&m, "kimi") || m.contains("moonshot") {
         "kimi".to_string()
+    } else if m.contains("mistral")
+        || m.contains("devstral")
+        || m.contains("codestral")
+        || m.contains("mixtral")
+        || m.contains("ministral")
+    {
+        "mistral".to_string()
+    } else if m.contains("minimax") {
+        "minimax".to_string()
+    } else if has_model_token(&m, "gemma") {
+        "gemma".to_string()
+    } else if m.contains("nemotron") {
+        "nemotron".to_string()
+    } else if m.contains("cohere") || m.contains("command-r") || m.contains("command-a") {
+        "cohere".to_string()
+    } else if has_model_token(&m, "phi") {
+        "phi".to_string()
     } else if m.contains("llama") {
         "llama".to_string()
     } else if m.contains("inkling") {
@@ -3539,6 +3556,50 @@ mod tests {
         );
         assert_eq!(
             infer_agent_from_model(Some("akimia-v1"), "opencode"),
+            "opencode"
+        );
+    }
+
+    #[test]
+    fn test_extended_open_weight_model_family_inference() {
+        assert_eq!(
+            infer_agent_from_model(Some("mistralai/devstral-small"), "opencode"),
+            "mistral"
+        );
+        assert_eq!(
+            infer_agent_from_model(Some("codestral-2501"), "opencode"),
+            "mistral"
+        );
+        assert_eq!(
+            infer_agent_from_model(Some("minimax/minimax-m2.5"), "opencode"),
+            "minimax"
+        );
+        assert_eq!(
+            infer_agent_from_model(Some("google/gemma-3-27b-it"), "opencode"),
+            "gemma"
+        );
+        assert_eq!(
+            infer_agent_from_model(Some("nvidia/llama-3.3-nemotron-super"), "opencode"),
+            "nemotron"
+        );
+        assert_eq!(
+            infer_agent_from_model(Some("cohere/command-a-03-2025"), "opencode"),
+            "cohere"
+        );
+        assert_eq!(
+            infer_agent_from_model(Some("microsoft/phi-4-reasoning"), "opencode"),
+            "phi"
+        );
+        assert_eq!(
+            infer_agent_from_model(Some("zhipu/chatglm-4"), "opencode"),
+            "glm"
+        );
+        assert_eq!(
+            infer_agent_from_model(Some("dolphin-3"), "opencode"),
+            "opencode"
+        );
+        assert_eq!(
+            infer_agent_from_model(Some("my-gemma2x-custom"), "opencode"),
             "opencode"
         );
     }

@@ -2508,10 +2508,11 @@ pub const UPGRADE_MILESTONES: &[UpgradeMilestone] = &[
     UpgradeMilestone {
         version: "1.4.13",
         schema_version: 4,
-        highlights: "Universal pre-Turn-1 warm-boot hooks (`kiroku hook session-start` for Antigravity/Claude/Grok), bundled OpenCode v2 & Pi/OMP auto-boot plugins, named Hermes profile binding & GLM/Kimi inference (#57-#64).",
+        highlights: "Universal warm-boot hooks & OpenCode/Pi/OMP plugins (#59-#64), Hermes profile binding + extended model families (#57), Daemon RAM Diet (#47), boot clock (#48), WAL fullfsync (#49), 120s IPC & macOS TCC warm-up/signing (#53).",
         required_actions: &[],
         optional_actions: &[
             "Run `kiroku sync-harnesses --apply` to auto-wire Claude/Antigravity/Grok warm-boot hooks, OpenCode/Pi/OMP plugins, stock `SKILL.md`, and hook-aware `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` protocol blocks.",
+            "Optional: tune `[embedder] idle_unload_secs` (default `300`s, `0` keeps ONNX resident) for Daemon RAM Diet.",
         ],
         one_way_boundary: None,
         do_not_stop: false,
@@ -6478,6 +6479,7 @@ fn infer_hermes_model_context_tokens(model: &str) -> Option<usize> {
         return Some(200_000);
     }
     if m.contains("gpt-5")
+        || m.contains("gpt-6")
         || m.contains("gpt-4o")
         || m.contains("codex")
         || m.starts_with("o3")
@@ -6488,10 +6490,16 @@ fn infer_hermes_model_context_tokens(model: &str) -> Option<usize> {
         || m.contains("deepseek")
         || m.contains("qwen")
         || m.contains("kimi")
+        || m.contains("moonshot")
         || m.contains("minimax")
-        || m.contains("glm-4")
-        || m.contains("llama-3")
+        || m.contains("glm-")
+        || m.contains("chatglm")
+        || m.contains("llama-")
         || m.contains("mistral")
+        || m.contains("devstral")
+        || m.contains("codestral")
+        || m.contains("nemotron")
+        || m.contains("gemma")
     {
         return Some(128_000);
     }
@@ -8063,7 +8071,9 @@ pub const PROTOCOL_MARKER_END: &str = "<!-- kiroku:protocol:end -->";
 /// can safely distinguish unmodified older Kiroku skills from customized/self-modified skills
 /// (such as Hermes Agent self-learning edits) and never clobber user customizations.
 const KNOWN_STOCK_SKILL_SHA256S: &[&str] = &[
-    "b8afd6e465ae460db8be4ed391e6df4c0b90f6285b52260efc7a6e3853326e9f", // v1.4.13
+    "2ff2c5d7b33392313f1c62098e38cd32b5de9dded441777ca54aace377622a29", // v1.4.13
+    "eaa3cc7c0635a198bffe86efa98bf5615b7ec36a0142a49d781a6fddb343f8c8", // dev 645b15a
+    "b8afd6e465ae460db8be4ed391e6df4c0b90f6285b52260efc7a6e3853326e9f", // v1.4.13 pre-ext-models
     "76b8dde2f858cffa08f4f179f35371c619cc6abd3f5251805c5001efec88a22f", // dev pre-1.4.13 reconcile
     "dec209f672600984132e7ef3c4e170c423d38cbf62d685b3bb51dad3ea05d0e1", // v1.4.12
     "60ebf22992f9f4c55ebe91bea53e8e5cda5ab745c214403083844c8862eddc71", // v1.4.11

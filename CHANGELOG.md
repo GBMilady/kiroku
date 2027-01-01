@@ -93,11 +93,22 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
   - Updated `canonical_protocol_block()` (`<!-- kiroku:protocol:begin -->`), `skills/kiroku/SKILL.md`, `BOOTSTRAP.md`, and `README.md` with hook-aware Turn-1 rules (skip redundant Stage 1 calls when `[KIROKU SESSION START]` is pre-injected; zero cold thinking when booting cold or post-compaction).
   - Wired `ensure_claude_session_start_hook` into `install-mcp --harness claude --apply` and `ensure_agy_session_start_hook` into `install-mcp --harness antigravity|gemini --apply`.
   - Extended `kiroku sync-harnesses --apply` (and `kiroku doctor`) to smoothly auto-install and refresh Claude `SessionStart[startup]`, Antigravity `hooks.json`, Grok `SubagentStart`, OpenCode v2 plugins, and Pi/OMP extensions alongside stock `SKILL.md`, Hermes plugins, and fenced protocol blocks—while strictly preserving locally customized files and other-store hooks.
+- **Daemon RAM Diet (`[embedder] idle_unload_secs`, [#47](https://github.com/GBMilady/kiroku/issues/47), `config.rs`, `embedder.rs`, `daemon.rs`, `storage.rs`, `setup.rs`):**
+  - Added `[embedder] idle_unload_secs = 300` (default; `KIROKU_EMBED_IDLE_UNLOAD_SECS`, `0` keeps ONNX resident), lazy ONNX loading on startup, disabled ONNX CPU memory arena, lowered `AUTO_INT8_VECTOR_THRESHOLD` (`50,000 → 15,000`), and added an idle memory diet reaper (`trim_idle_resources` + OS heap page release) cutting steady-state idle daemon RAM by **~86.7%**.
+- **Wall-clock boot & reflection grounding ([#48](https://github.com/GBMilady/kiroku/issues/48), `brief.rs`, `storage.rs`):**
+  - Added local wall-clock `now=` and caller `last_ep=` relative recency (`<1m ago`, `24m ago`, `3h12m ago`, `2d4h ago`, `none`) to `# KIROKU BOOT` and `kiroku_pending` payloads so agents wake up temporally grounded without extra tool calls.
 
 ### Fixed
-- **Named Hermes profile lineage binding & `glm`/`kimi` model inference ([#57](https://github.com/GBMilady/kiroku/issues/57) / PR [#58](https://github.com/GBMilady/kiroku/pull/58), `extractor.rs`):**
+- **Crash-safe SQLite WAL durability & integrity anchor fsync ([#49](https://github.com/GBMilady/kiroku/issues/49), `storage.rs`, `integrity.rs`):**
+  - Enforced `PRAGMA synchronous = FULL` and `PRAGMA fullfsync = ON` on the WAL writer connection and explicit `File::sync_all()` on `.integrity_heads.json` before atomic rename, eliminating false-positive `anchor_chain_forked` anomalies after OS crashes or sudden power loss.
+- **Daemon stdio IPC timeout resilience (`daemon.rs`):**
+  - Raised Unix-socket stdio IPC read timeout (`60s → 120s`), write timeout (`10s → 15s`), server write timeout (`30s → 60s`), and version probe timeout (`3s → 5s`) so active MCP sessions never drop while the daemon is busy indexing or embedding.
+- **macOS TCC volume/folder warm-up & stable code-signing ([#53](https://github.com/GBMilady/kiroku/issues/53), `daemon.rs`, `setup.rs`, `scripts/install-local.sh`):**
+  - Added non-blocking macOS daemon startup TCC probes for configured `/Volumes/<vol>`, `~/Desktop`, `~/Documents`, and `~/Downloads` paths so macOS surfaces permission prompts while the user is awake instead of silently stalling overnight backups/sleep cycles.
+  - Added `macos_tcc` ad-hoc/unsigned codesign diagnostics in `kiroku doctor`, automatic local re-signing (`KIROKU_CODESIGN_IDENTITY` or `"Kiroku Local Dev"`, `--identifier com.kiroku.cli`) during `kiroku upgrade`, and `scripts/install-local.sh` for signed atomic local installs.
+- **Named Hermes profile lineage binding & extended built-in model families ([#57](https://github.com/GBMilady/kiroku/issues/57) / PR [#58](https://github.com/GBMilady/kiroku/pull/58), `extractor.rs`, `setup.rs`):**
   - Bound opted-in `[paths] hermes_profiles` (`profile_ns = Some(p)`) directly via `config.resolve_agent(Some(p))` so named Hermes profiles never bleed into other lineages when switching models and no longer need global catch-all aliases like `deepseek = "<profile>"` that hijack OpenCode/other harnesses.
-  - Added whole-token `glm` and `kimi`/`moonshot` branches in `infer_agent_from_model` so GLM and Kimi sessions attribute directly instead of falling through to harness defaults.
+  - Added built-in lineage inference for `titanium` (Gemini), `glm` (`glm`/`chatglm`/`zhipu`), `kimi` (`kimi`/`moonshot`), `mistral` (`mistral`/`devstral`/`codestral`/`mixtral`/`ministral`), `minimax`, `gemma`, `nemotron`, `cohere` (`cohere`/`command-r`/`command-a`), and `phi` (whole-token), plus expanded Hermes context-window inference (`glm-5`, `llama-4`, `gpt-6`, `moonshot`, `nemotron`, `devstral`, `codestral`).
 - **Fixed `kiroku upgrade` daemon-stop argument order (`setup.rs`):**
   - Fixed swapped `stop_daemon_if_running(&config.socket_path, &config.data_dir)` arguments introduced in `v1.4.12` so `kiroku upgrade` cleanly stops any running daemon on `v1.4.13+`.
 

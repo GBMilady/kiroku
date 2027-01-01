@@ -252,7 +252,7 @@ By default, model versions within a family stay unified under one continuous age
 | **Gemini** | `neon`, `helium`, `carbon`, `argon`, `hydrogen`, `titanium`, `gemini` |
 | **Claude** | `fable`, `mythos`, `opus`, `sonnet`, `haiku`, `claude` |
 | **OpenAI** | `astra`, `sol`, `terra`, `luna`, `codex`, `openai` |
-| **Other** | `grok`, `deepseek`, `qwen`, `glm`, `kimi` *(incl. `moonshot`)*, `llama`, `inkling` *(incl. Inkling Mini 2)* |
+| **Other** | `grok`, `deepseek`, `qwen`, `glm` *(incl. `chatglm`/`zhipu`)*, `kimi` *(incl. `moonshot`)*, `mistral` *(incl. `devstral`/`codestral`/`mixtral`)*, `minimax`, `gemma`, `nemotron`, `cohere` *(incl. `command-r`/`command-a`)*, `phi`, `llama`, `inkling` *(incl. Inkling Mini 2)* |
 
 ---
 
