@@ -1124,6 +1124,186 @@ pub fn extract_opencode_transcripts(
     turns
 }
 
+/// Extract user/assistant dialogue turns from Berserker's SQLite session store
+/// (`~/.local/share/berserker/sessions.db`, opened strictly read-only).
+pub fn extract_berserker_transcripts(
+    config: &ChronicleConfig,
+    date_from: Option<&str>,
+    date_to: Option<&str>,
+) -> Vec<RawTurn> {
+    let db_path = &config.berserker_db_path;
+    if !db_path.is_file() {
+        return Vec::new();
+    }
+    let Ok(conn) = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+        return Vec::new();
+    };
+
+    let mut msgs_by_sess: HashMap<String, Vec<(i64, String, String)>> = HashMap::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT session_id, seq, role, json FROM messages WHERE role IN ('user', 'assistant') ORDER BY session_id ASC, seq ASC",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1).unwrap_or(0),
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        }) {
+            for (sid, seq, role, json_s) in rows.flatten() {
+                msgs_by_sess.entry(sid).or_default().push((seq, role, json_s));
+            }
+        }
+    }
+
+    let Ok(mut s_stmt) = conn.prepare(
+        "SELECT id, task, model, profile, created, updated FROM sessions ORDER BY created ASC",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(s_rows) = s_stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+            r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+            r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+        ))
+    }) else {
+        return Vec::new();
+    };
+
+    let extract_msg_text = |json_s: &str| -> String {
+        let Ok(v) = serde_json::from_str::<Value>(json_s) else {
+            return String::new();
+        };
+        match v.get("content") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(|it| it.get("text").and_then(Value::as_str))
+                .filter(|s| !s.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        }
+    };
+
+    let mut turns = Vec::new();
+    for (sid, task, model, profile, created, updated) in s_rows.flatten() {
+        let Some(s_msgs) = msgs_by_sess.get(&sid) else {
+            continue;
+        };
+        let ts_raw = if !created.trim().is_empty() {
+            created.trim()
+        } else {
+            updated.trim()
+        };
+        let dt = DateTime::parse_from_rfc3339(ts_raw)
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now());
+        let utc_iso = dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let local_date = to_local_date(&utc_iso, &config.timezone_name);
+        if let Some(df) = date_from
+            && local_date.as_str() < df
+        {
+            continue;
+        }
+        if let Some(dt_to) = date_to
+            && local_date.as_str() > dt_to
+        {
+            continue;
+        }
+
+        let model_trimmed = model.trim();
+        let profile_trimmed = profile.trim();
+        let default_lineage = if !profile_trimmed.is_empty() {
+            profile_trimmed
+        } else {
+            "berserker"
+        };
+        let author = resolve_extracted_agent(
+            (!model_trimmed.is_empty() && !model_trimmed.eq_ignore_ascii_case("auto"))
+                .then_some(model_trimmed),
+            default_lineage,
+            config,
+        );
+        let m_eff = if !model_trimmed.is_empty() {
+            model_trimmed.to_string()
+        } else {
+            default_lineage.to_string()
+        };
+        let cid = format!("bsk:{sid}");
+
+        let mut first_user_raw: Option<String> = None;
+        let mut first_user_clean: Option<String> = None;
+        let mut session_turns: Vec<(i64, String, String)> = Vec::new();
+        let mut has_assistant = false;
+
+        for (seq, role, json_s) in s_msgs {
+            let raw_text = extract_msg_text(json_s);
+            if role == "user" {
+                if first_user_raw.is_none() {
+                    first_user_raw = Some(raw_text.clone());
+                }
+                let cleaned = clean_user_content(&raw_text, 1600);
+                if cleaned.is_empty() {
+                    continue;
+                }
+                if first_user_clean.is_none() {
+                    first_user_clean = Some(cleaned.clone());
+                }
+                session_turns.push((*seq, "user".to_string(), cleaned));
+            } else {
+                let cleaned = clean_assistant_content(&raw_text);
+                if cleaned.is_empty() {
+                    continue;
+                }
+                has_assistant = true;
+                session_turns.push((*seq, "assistant".to_string(), cleaned));
+            }
+        }
+
+        if !has_assistant {
+            continue;
+        }
+
+        let title_opt = (!task.trim().is_empty()).then_some(task.trim());
+        let title = derive_title(&sid, title_opt, first_user_clean.as_deref());
+        let thread_kind = classify_thread_kind(first_user_raw.as_deref(), false);
+
+        for (seq, role, cleaned) in session_turns {
+            let char_count = cleaned.chars().count();
+            turns.push(RawTurn {
+                id: format!("{cid}:{seq}"),
+                conversation_id: cid.clone(),
+                step_index: seq,
+                role,
+                occurred_at: utc_iso.clone(),
+                local_date: local_date.clone(),
+                thread_title: title.clone(),
+                workspace: "berserker".to_string(),
+                content: cleaned,
+                author_agent: author.clone(),
+                model_name: m_eff.clone(),
+                thread_kind: thread_kind.to_string(),
+                is_subagent: false,
+                char_count,
+            });
+        }
+    }
+
+    turns.sort_by(|a, b| {
+        a.occurred_at
+            .cmp(&b.occurred_at)
+            .then_with(|| a.conversation_id.cmp(&b.conversation_id))
+            .then_with(|| a.step_index.cmp(&b.step_index))
+    });
+    turns
+}
+
 /// Return true when `table` has a column named `col` (lets optional Hermes columns degrade gracefully).
 fn sqlite_has_column(conn: &Connection, table: &str, col: &str) -> bool {
     let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) else {
@@ -3297,6 +3477,7 @@ pub fn extract_all_harnesses_with_known(
     let mut ag = extract_antigravity_transcripts(config, include_subagents, date_from, date_to);
     let mut cc = extract_claude_transcripts(config, include_subagents, date_from, date_to);
     let mut oc = extract_opencode_transcripts(config, include_subagents, date_from, date_to);
+    let bsk = extract_berserker_transcripts(config, date_from, date_to);
     let hm = extract_hermes_transcripts(config, include_subagents, date_from, date_to);
     let mut gk = extract_grok_transcripts(config, date_from, date_to);
     let mut cx = extract_codex_transcripts(config, include_subagents, date_from, date_to);
@@ -3333,7 +3514,7 @@ pub fn extract_all_harnesses_with_known(
             seen_cids.insert(cid.clone());
         }
     }
-    for slice in [&ag, &cc, &oc, &hm, &gk, &cx, &cur, &pi] {
+    for slice in [&ag, &cc, &oc, &bsk, &hm, &gk, &cx, &cur, &pi] {
         for t in slice {
             seen_cids.insert(t.conversation_id.clone());
             if t.role == "assistant" && first_asst_seen.insert(t.conversation_id.clone()) {
@@ -3351,6 +3532,7 @@ pub fn extract_all_harnesses_with_known(
         ag.len()
             + cc.len()
             + oc.len()
+            + bsk.len()
             + hm.len()
             + gk.len()
             + cx.len()
@@ -3359,10 +3541,11 @@ pub fn extract_all_harnesses_with_known(
             + t3.len()
             + extra.len(),
     );
-    let (ag_n, cc_n, oc_n, hm_n, gk_n, cx_n, cur_n, pi_n, t3_n, extra_n) = (
+    let (ag_n, cc_n, oc_n, bsk_n, hm_n, gk_n, cx_n, cur_n, pi_n, t3_n, extra_n) = (
         ag.len(),
         cc.len(),
         oc.len(),
+        bsk.len(),
         hm.len(),
         gk.len(),
         cx.len(),
@@ -3376,6 +3559,7 @@ pub fn extract_all_harnesses_with_known(
         ("antigravity", &ag),
         ("claude_code", &cc),
         ("opencode", &oc),
+        ("berserker", &bsk),
         ("hermes", &hm),
         ("grok", &gk),
         ("codex", &cx),
@@ -3393,6 +3577,7 @@ pub fn extract_all_harnesses_with_known(
     all.extend(ag);
     all.extend(cc);
     all.extend(oc);
+    all.extend(bsk);
     all.extend(hm);
     all.extend(gk);
     all.extend(cx);
@@ -3416,6 +3601,7 @@ pub fn extract_all_harnesses_with_known(
         "antigravity": ag_n,
         "claude_code": cc_n,
         "opencode": oc_n,
+        "berserker": bsk_n,
         "hermes": hm_n,
         "grok": gk_n,
         "codex": cx_n,
@@ -3699,5 +3885,109 @@ mod tests {
         cfg.agent_aliases.insert("leona".into(), "leona-alt".into());
         let aliased = extract_hermes_transcripts(&cfg, false, None, None);
         assert!(aliased.iter().all(|t| t.author_agent == "leona-alt"));
+    }
+
+    #[test]
+    fn test_extract_berserker_transcripts_and_lineage_routing() {
+        let td = tempfile::tempdir().unwrap();
+        let db_path = td.path().join("sessions.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY NOT NULL,
+                task TEXT NOT NULL,
+                model TEXT NOT NULL,
+                profile TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'running',
+                created TEXT NOT NULL,
+                updated TEXT NOT NULL,
+                last_step INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE messages (
+                session_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                role TEXT NOT NULL,
+                json TEXT NOT NULL,
+                PRIMARY KEY (session_id, seq)
+            );",
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO sessions VALUES (?1, ?2, ?3, ?4, 'done', ?5, ?5, 1)",
+            rusqlite::params![
+                "bsk-sess-1",
+                "Audit IDOR on orders endpoint",
+                "deepseek-v4.1-flash-1214-cyber",
+                "deepseek",
+                "2027-01-01T10:34:23.700404Z"
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages VALUES (?1, 0, 'user', ?2)",
+            rusqlite::params![
+                "bsk-sess-1",
+                r#"{"role":"user","content":"Check /api/orders/{id} for IDOR."}"#
+            ],
+        )
+        .unwrap();
+        // Tool-call-only assistant message (content: null) should be skipped cleanly.
+        conn.execute(
+            "INSERT INTO messages VALUES (?1, 1, 'assistant', ?2)",
+            rusqlite::params![
+                "bsk-sess-1",
+                r#"{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"http_fetch","arguments":"{}"}}]}"#
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages VALUES (?1, 2, 'tool', ?2)",
+            rusqlite::params!["bsk-sess-1", r#"{"role":"tool","content":"HTTP 200"}"#],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages VALUES (?1, 3, 'assistant', ?2)",
+            rusqlite::params![
+                "bsk-sess-1",
+                r#"{"role":"assistant","content":"Confirmed IDOR: account B reads account A order #42."}"#
+            ],
+        )
+        .unwrap();
+
+        // Session with no assistant text should be skipped.
+        conn.execute(
+            "INSERT INTO sessions VALUES ('bsk-empty', 'Empty', 'deepseek-flash', 'deepseek', 'running', '2027-01-01T11:00:00Z', '2027-01-01T11:00:00Z', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages VALUES ('bsk-empty', 0, 'user', '{\"role\":\"user\",\"content\":\"hello\"}')",
+            [],
+        )
+        .unwrap();
+
+        let mut cfg = ChronicleConfig::for_test(td.path().to_path_buf());
+        cfg.berserker_db_path = db_path;
+        cfg.agent_aliases.insert(
+            "deepseek-v4.1-flash-1214-cyber".into(),
+            "deepseek-cyber".into(),
+        );
+
+        let turns = extract_berserker_transcripts(&cfg, None, None);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].conversation_id, "bsk:bsk-sess-1");
+        assert_eq!(turns[0].role, "user");
+        assert_eq!(turns[0].author_agent, "deepseek-cyber");
+        assert_eq!(turns[0].model_name, "deepseek-v4.1-flash-1214-cyber");
+        assert_eq!(turns[0].workspace, "berserker");
+        assert_eq!(turns[0].thread_title, "Audit IDOR on orders endpoint");
+        assert_eq!(turns[1].role, "assistant");
+        assert!(turns[1].content.contains("Confirmed IDOR"));
+
+        // End-to-end extract_all_harnesses includes berserker counts cleanly.
+        let res = extract_all_harnesses(&cfg, false, None, None);
+        assert_eq!(res.counts["berserker"], 2);
+        assert_eq!(res.turns.len(), 2);
     }
 }

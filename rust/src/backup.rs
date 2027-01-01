@@ -1147,6 +1147,7 @@ pub fn backup_transcript_replays(
                 ("antigravity", (0, 0, 0)),
                 ("claude_code", (0, 0, 0)),
                 ("opencode", (0, 0, 0)),
+                ("berserker", (0, 0, 0)),
                 ("grok", (0, 0, 0)),
             ]);
 
@@ -1223,6 +1224,18 @@ pub fn backup_transcript_replays(
                     &tr_root.join("opencode").join("opencode.db"),
                 )?;
                 let e = stats.get_mut("opencode").unwrap();
+                e.0 += 1;
+                e.1 += 1;
+                e.2 += info["size_bytes"].as_u64().unwrap_or(0);
+            }
+
+            // 3b. Berserker
+            if config.berserker_db_path.exists() {
+                let info = online_backup_atomic(
+                    &config.berserker_db_path,
+                    &tr_root.join("berserker").join("sessions.db"),
+                )?;
+                let e = stats.get_mut("berserker").unwrap();
                 e.0 += 1;
                 e.1 += 1;
                 e.2 += info["size_bytes"].as_u64().unwrap_or(0);

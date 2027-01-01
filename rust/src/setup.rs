@@ -1358,6 +1358,7 @@ bind = "127.0.0.1:47717"
 # antigravity_dirs = ["~/.gemini/antigravity-cli", "/custom/antigravity"]
 # claude_projects_dir = "~/.claude/projects"
 # opencode_db_path = "~/.local/share/opencode/opencode.db"
+# berserker_db_path = "~/.local/share/berserker/sessions.db"
 # hermes_state_db = "~/.hermes/state.db"   # opened read-only (respects $HERMES_HOME); nothing else in ~/.hermes is read
 # hermes_sources = ["local", "cli", "tui", "gui", "desktop", "oneshot", "subagent"]  # add "cron" / chat platforms explicitly, ["*"], or [] to disable Hermes extraction
 # hermes_profiles = []                     # explicit opt-in list of named profiles under ~/.hermes/profiles/<name>/state.db (never auto-globbed)
@@ -3418,6 +3419,10 @@ pub fn run_doctor(config: &ChronicleConfig) -> Result<Value> {
             "opencode": {
                 "path": config.opencode_db_path.to_string_lossy(),
                 "exists": config.opencode_db_path.is_file(),
+            },
+            "berserker": {
+                "path": config.berserker_db_path.to_string_lossy(),
+                "exists": config.berserker_db_path.is_file(),
             },
             "hermes": {
                 "hermes_home": config.hermes_home.to_string_lossy(),
@@ -8452,6 +8457,7 @@ fn discover_harness_sync_paths(
         ("claude", ".claude/CLAUDE.md"),
         ("codex", ".codex/AGENTS.md"),
         ("opencode", ".config/opencode/AGENTS.md"),
+        ("berserker", ".config/berserker/BERSERKER.md"),
         ("grok", ".grok/AGENTS.md"),
         ("gemini", ".gemini/GEMINI.md"),
         ("omp", ".omp/agent/AGENTS.md"),
@@ -9452,6 +9458,7 @@ pub fn sleep_interval_elapsed(config: &ChronicleConfig) -> bool {
 /// - `opencode`: hermetic `HOME`/`XDG_*` + ephemeral `opencode.jsonc` (Kiroku-only MCP + `kiroku-sleep` agent denying `*` and allowing `kiroku_*`) + `opencode run --standalone --auto --archived --agent kiroku-sleep`
 /// - `pi`: hermetic `HOME`/`PI_CODING_AGENT_DIR` (Kiroku-only `mcp.json` with `"exposure": "direct"`, symlinked `auth.json`/`models.json`) + `--no-builtin-tools --no-extensions -e builtin:mcp --no-skills --no-context-files --no-prompt-templates --no-themes --no-session --no-approve --tools mcp__kiroku__*`
 /// - `agy` / `antigravity`: ephemeral `.agents/agents/kiroku-sleep/agent.md` (`mainAgent: true`, `excludeDefaultComponents: true`, `tools: []`, Kiroku-only `mcpServers`) + `agy --no-server --disable-slash-commands --agent kiroku-sleep --settings '{"permissions":{"allow":["mcp(kiroku/*)"]}}'`
+/// - `berserker` / `bsk`: native `--kiroku-only --no-tui --no-hooks --no-telegram` (Rust tool registry restricts tools strictly to `kiroku_*`, `compact`, and `context_usage`; disables shell, fs, network, skills, agent-bbs, Telegram, and project-context pickup)
 ///
 /// Harnesses without a verified Kiroku-MCP-only CLI restriction (`codex`,
 /// `omp`, `cursor`) require explicit `allow_unrestricted_tools = true` (or
@@ -9459,7 +9466,15 @@ pub fn sleep_interval_elapsed(config: &ChronicleConfig) -> bool {
 pub fn sleep_harness_is_mechanically_scoped(harness: &str) -> bool {
     matches!(
         harness.trim().to_lowercase().as_str(),
-        "claude" | "hermes" | "grok" | "opencode" | "pi" | "agy" | "antigravity"
+        "claude"
+            | "hermes"
+            | "grok"
+            | "opencode"
+            | "pi"
+            | "agy"
+            | "antigravity"
+            | "berserker"
+            | "bsk"
     )
 }
 
@@ -10843,9 +10858,40 @@ fn build_harness_sleep_command(
             args.push(prompt.into());
             "hermes".to_string()
         }
+        "berserker" | "bsk" => {
+            args.push("--no-tui".into());
+            args.push("--no-hooks".into());
+            args.push("--no-telegram".into());
+            if let Some(p) = profile
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+            {
+                args.push("--profile".into());
+                args.push(p.into());
+            }
+            if let Some(mv) = m {
+                args.push("--model".into());
+                args.push(mv.into());
+            }
+            match policy {
+                SleepToolPolicy::KirokuOnly => {
+                    // Mechanical Rust-enforced lockdown: exposes only `kiroku_*`,
+                    // `compact`, and `context_usage`; disables shell, fs, network,
+                    // remember, skills, agent-bbs, Telegram, and project-context.
+                    args.push("--kiroku-only".into());
+                }
+                SleepToolPolicy::ReadOnly => {
+                    args.push("--read-only".into());
+                }
+                SleepToolPolicy::Autonomous => {}
+            }
+            args.push("run".into());
+            args.push(prompt.into());
+            "berserker".to_string()
+        }
         other => {
             return Err(anyhow!(
-                "Unsupported sleep harness {other:?}; expected one of: agy, claude, codex, opencode, grok, omp, pi, cursor, hermes"
+                "Unsupported sleep harness {other:?}; expected one of: agy, claude, codex, opencode, grok, omp, pi, cursor, hermes, berserker"
             ));
         }
     };
@@ -15423,6 +15469,56 @@ mod release_hygiene_and_upgrade_tests {
                 "opencode {policy:?} must pass --standalone to prevent setsid PGID escape: {oc_args:?}"
             );
         }
+
+        // Berserker Pass 1 uses native `--kiroku-only` mechanical lockdown; Pass 2 omits it.
+        assert!(sleep_harness_is_mechanically_scoped("berserker"));
+        assert!(sleep_harness_is_mechanically_scoped("bsk"));
+        let (bsk_p1_prog, bsk_p1_args) = build_harness_sleep_command(
+            "berserker",
+            Some("deepseek-v4.1-flash-1214-cyber"),
+            Some("deepseek"),
+            600,
+            None,
+            None,
+            SleepToolPolicy::KirokuOnly,
+            false,
+            None,
+            "sleep prompt",
+        )
+        .unwrap();
+        assert_eq!(bsk_p1_prog, "berserker");
+        assert!(bsk_p1_args.iter().any(|a| a == "--kiroku-only"));
+        assert!(bsk_p1_args.iter().any(|a| a == "--no-tui"));
+        assert!(bsk_p1_args.iter().any(|a| a == "--no-hooks"));
+        assert!(bsk_p1_args.iter().any(|a| a == "--no-telegram"));
+        assert!(
+            bsk_p1_args
+                .windows(2)
+                .any(|w| w[0] == "--profile" && w[1] == "deepseek")
+        );
+        assert!(
+            bsk_p1_args
+                .windows(2)
+                .any(|w| w[0] == "--model" && w[1] == "deepseek-v4.1-flash-1214-cyber")
+        );
+        assert_eq!(bsk_p1_args[bsk_p1_args.len() - 2], "run");
+        assert_eq!(bsk_p1_args[bsk_p1_args.len() - 1], "sleep prompt");
+
+        let (_bsk_p2_prog, bsk_p2_args) = build_harness_sleep_command(
+            "berserker",
+            Some("deepseek-v4.1-flash-1214-cyber"),
+            Some("deepseek"),
+            600,
+            None,
+            None,
+            SleepToolPolicy::Autonomous,
+            false,
+            None,
+            "dream prompt",
+        )
+        .unwrap();
+        assert!(!bsk_p2_args.iter().any(|a| a == "--kiroku-only"));
+        assert!(!bsk_p2_args.iter().any(|a| a == "--read-only"));
 
         // Grok uses --leader-socket strictly in hermetic KirokuOnly Pass 1, not Pass 2 (Issue #53).
         let (gk_p1_prog, gk_p1_args) = build_harness_sleep_command(
