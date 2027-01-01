@@ -22546,3 +22546,136 @@ fn test_install_opencode_plugin_dry_run_apply_and_config_preservation() {
     assert_eq!(pcfg2["custom_note"].as_str(), Some("keep-me"));
     assert_eq!(pcfg2["brief_budget"].as_u64(), Some(6144));
 }
+
+#[test]
+fn test_grok_subagent_start_hook_and_config_toml_installer() {
+    use serde_json::Value;
+
+    let td = tempfile::tempdir().unwrap();
+    let data_dir = td.path().join("data");
+    let (cfg, store) = make_store(data_dir.clone());
+    store
+        .register_agent("grok", "Grok", "grok-4.20", "grok", "direct")
+        .unwrap();
+    store
+        .core_update("identity", "I am Grok.", "init", Some("grok"))
+        .unwrap();
+
+    // 1. Default `--harness grok` with SubagentStart stdin payload emits hookEventName="SubagentStart"
+    //    and auto-binds to the sole registered Grok lineage.
+    let subagent_out = kiroku::setup::run_session_start_hook_with_stdin_state(
+        &cfg,
+        "grok",
+        None,
+        None,
+        "auto",
+        Some(r#"{"hook_event_name":"SubagentStart","subagentType":"research","cwd":"/tmp"}"#),
+        false,
+    )
+    .unwrap();
+    let subagent_json: Value = serde_json::from_str(&subagent_out).unwrap();
+    assert_eq!(
+        subagent_json["hookSpecificOutput"]["hookEventName"].as_str(),
+        Some("SubagentStart")
+    );
+    let ctx = subagent_json["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(ctx.contains("[KIROKU SESSION START"));
+    assert!(ctx.contains("I am Grok."));
+
+    // 2. If a future Grok build sends `hook_event_name: "SessionStart"`, honor it cleanly.
+    let ss_out = kiroku::setup::run_session_start_hook_with_stdin_state(
+        &cfg,
+        "grok",
+        None,
+        None,
+        "auto",
+        Some(r#"{"hook_event_name":"SessionStart","model":"grok-4.20"}"#),
+        false,
+    )
+    .unwrap();
+    let ss_json: Value = serde_json::from_str(&ss_out).unwrap();
+    assert_eq!(
+        ss_json["hookSpecificOutput"]["hookEventName"].as_str(),
+        Some("SessionStart")
+    );
+
+    // 3. Multiple Grok lineages without a model in stdin fail closed to a boot-first directive.
+    store
+        .register_agent("grok-code", "Grok Code", "grok-code-fast", "grok", "terse")
+        .unwrap();
+    let ambig_out = kiroku::setup::run_session_start_hook_with_stdin_state(
+        &cfg,
+        "grok",
+        None,
+        None,
+        "auto",
+        Some(r#"{"hook_event_name":"SubagentStart"}"#),
+        false,
+    )
+    .unwrap();
+    let ambig_json: Value = serde_json::from_str(&ambig_out).unwrap();
+    assert_eq!(
+        ambig_json["hookSpecificOutput"]["hookEventName"].as_str(),
+        Some("SubagentStart")
+    );
+    assert!(
+        ambig_json["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains("BOOT FIRST REQUIRED")
+    );
+
+    // 4. `ensure_grok_subagent_start_hook` idempotently appends [[hooks.SubagentStart]] to config.toml
+    //    without disturbing existing [cli] / [mcp_servers.kiroku] tables, and updates cleanly on bin move.
+    let grok_cfg = td.path().join(".grok/config.toml");
+    fs::create_dir_all(grok_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &grok_cfg,
+        "[cli]\nauto_update = true\n\n[mcp_servers.kiroku]\ncommand = \"/opt/bin/kiroku\"\nargs = [\"mcp\"]\nenabled = true\n",
+    )
+    .unwrap();
+    assert!(
+        kiroku::setup::ensure_grok_subagent_start_hook(&grok_cfg, "/opt/bin/kiroku", &data_dir)
+            .unwrap()
+    );
+    assert!(
+        !kiroku::setup::ensure_grok_subagent_start_hook(&grok_cfg, "/opt/bin/kiroku", &data_dir)
+            .unwrap()
+    );
+    let raw1 = fs::read_to_string(&grok_cfg).unwrap();
+    let doc1: toml::Value = toml::from_str(&raw1).unwrap();
+    assert_eq!(doc1["cli"]["auto_update"].as_bool(), Some(true));
+    assert_eq!(
+        doc1["mcp_servers"]["kiroku"]["enabled"].as_bool(),
+        Some(true)
+    );
+    let sub_hooks = doc1["hooks"]["SubagentStart"].as_array().unwrap();
+    assert_eq!(sub_hooks.len(), 1);
+    assert!(
+        sub_hooks[0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("hook session-start --harness grok")
+    );
+
+    // Updating binary path replaces existing command in place rather than duplicating the block.
+    assert!(
+        kiroku::setup::ensure_grok_subagent_start_hook(
+            &grok_cfg,
+            "/usr/local/bin/kiroku",
+            &data_dir
+        )
+        .unwrap()
+    );
+    let doc2: toml::Value = toml::from_str(&fs::read_to_string(&grok_cfg).unwrap()).unwrap();
+    let sub_hooks2 = doc2["hooks"]["SubagentStart"].as_array().unwrap();
+    assert_eq!(sub_hooks2.len(), 1);
+    assert!(
+        sub_hooks2[0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .starts_with("/usr/local/bin/kiroku ")
+    );
+}
