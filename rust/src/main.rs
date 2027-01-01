@@ -386,7 +386,7 @@ enum Commands {
         /// Run in standalone in-process mode without connecting to the shared daemon
         #[arg(long)]
         standalone: bool,
-        /// Connect to a remote or local Kiroku Streamable HTTP daemon URL (e.g. `http://100.x.y.z:47717/mcp`; also `KIROKU_REMOTE_URL`)
+        /// Connect to a remote or local Kiroku Streamable HTTP daemon URL (e.g. `https://my-host.tailnet.ts.net/mcp` or `http://127.0.0.1:47717/mcp`; also `KIROKU_REMOTE_URL`)
         #[arg(long)]
         remote: Option<String>,
         /// Bearer token for `--remote` (or set `KIROKU_REMOTE_TOKEN` / `KIROKU_HTTP_TOKEN` / local `.http_token`)

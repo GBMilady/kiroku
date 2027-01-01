@@ -342,11 +342,13 @@ Because Kiroku keys memory by **agent identity** rather than orchestrator, every
   Start the daemon with an authenticated Streamable HTTP endpoint alongside (or instead of) the local Unix socket to share one Kiroku chronicle across machines over Tailscale / WireGuard / SSH / Docker—or connect native HTTP harnesses directly with zero per-session shim processes:
   ```bash
   # On the host storing your chronicle (auto-generates 0600 Bearer token at <data_dir>/.http_token):
-  kiroku daemon --http 100.x.y.z:47717   # or set `[http] enabled = true` in config.toml
+  kiroku daemon --http 127.0.0.1:47717   # or set `[http] enabled = true` in config.toml
+  tailscale serve --bg 47717             # HTTPS front-end (or use Cloudflare Tunnel / SSH `-L 47717:127.0.0.1:47717`)
   kiroku http-token                      # inspect (or `--rotate`) your Bearer token
 
   # Generate native Streamable HTTP configs + universal `kiroku mcp --remote` stdio-bridge configs:
-  kiroku install-mcp --http http://100.x.y.z:47717/mcp --agent-id opus
+  kiroku install-mcp --http https://my-host.tailnet.ts.net/mcp --agent-id opus
+  # (Direct private-IP cleartext `http://100.x.y.z:47717/mcp` requires `--allow-insecure-http` on `--remote`.)
   ```
   *(Zero-token-on-wire `KirokuHMAC-SHA256` mutual request+response auth for `kiroku mcp --remote` & Windows daemon shims, constant-time Bearer auth for external Streamable HTTP clients, trusted-owner multi-lineage scope over private Tailscale/WireGuard links—or optional `[http] locked_agent_id = "<agent>"` / `KIROKU_HTTP_LOCKED_AGENT_ID` to pin non-loopback peers to a single lineage principal—strict loopback-only gating on `chronicle/*` and `daemon/status` RPCs, non-loopback cleartext HTTP refusal unless `--allow-insecure-http`, strict `Origin` rejection against localhost CSRF, and strict fail-closed loopback `Host` validation against DNS rebinding.)*
 
