@@ -263,6 +263,10 @@ pub fn infer_agent_from_model(model_name: Option<&str>, default: &str) -> String
         "deepseek".to_string()
     } else if m.contains("qwen") {
         "qwen".to_string()
+    } else if has_model_token(&m, "glm") {
+        "glm".to_string()
+    } else if has_model_token(&m, "kimi") || m.contains("moonshot") {
+        "kimi".to_string()
     } else if m.contains("llama") {
         "llama".to_string()
     } else if m.contains("inkling") {
@@ -1526,7 +1530,15 @@ fn extract_hermes_db(
         if sleep_session_ids.contains(&sid) || (!is_sub && sleep_session_ids.contains(&root_sid)) {
             continue;
         }
-        let author = resolve_extracted_agent(Some(&sess.model), "hermes", config);
+        // Opted-in named Hermes profiles (`[paths] hermes_profiles`) represent distinct
+        // persona/agent instances (own SOUL.md, memory, and state.db): bind their turns to
+        // the profile lineage directly (honoring `[aliases]` on the profile name) so they
+        // never bleed out when switching models and never require global family catch-alls
+        // like `deepseek = "leona"` that hijack other harnesses.
+        let author = match profile_ns {
+            Some(p) if !p.trim().is_empty() => config.resolve_agent(Some(p)),
+            _ => resolve_extracted_agent(Some(&sess.model), "hermes", config),
+        };
         let root = sessions.get(&root_sid).unwrap_or(sess);
         let cid = match profile_ns {
             Some(p) => format!("hermes:{p}:{root_sid}"),
@@ -3496,5 +3508,135 @@ mod tests {
             infer_agent_from_model(Some("gemini-carbonara"), "default"),
             "gemini"
         );
+    }
+
+    #[test]
+    fn test_glm_and_kimi_lineage_inference() {
+        assert_eq!(
+            infer_agent_from_model(Some("inference/glm-5.3-flash"), "opencode"),
+            "glm"
+        );
+        assert_eq!(
+            infer_agent_from_model(Some("inference/glm-5.4"), "opencode"),
+            "glm"
+        );
+        assert_eq!(
+            infer_agent_from_model(Some("inference/moonshotai/kimi-k3.1-pro"), "opencode"),
+            "kimi"
+        );
+        assert_eq!(
+            infer_agent_from_model(Some("inference/kimi-k3.1-pro-cyber"), "opencode"),
+            "kimi"
+        );
+        assert_eq!(
+            infer_agent_from_model(Some("moonshot-v1-128k"), "opencode"),
+            "kimi"
+        );
+        // Whole tokens only for glm/kimi so unrelated substrings stay on default.
+        assert_eq!(
+            infer_agent_from_model(Some("my-aglm-model"), "opencode"),
+            "opencode"
+        );
+        assert_eq!(
+            infer_agent_from_model(Some("akimia-v1"), "opencode"),
+            "opencode"
+        );
+    }
+
+    #[test]
+    fn test_named_hermes_profile_binds_author_without_global_deepseek_bleed() {
+        let td = tempfile::tempdir().unwrap();
+        let data_dir = td.path().join("data");
+        let hermes_home = td.path().join("hermes");
+        let leona_dir = hermes_home.join("profiles/leona");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&leona_dir).unwrap();
+
+        let db_path = leona_dir.join("state.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY,
+                    source TEXT,
+                    parent_session_id TEXT,
+                    title TEXT,
+                    model TEXT,
+                    cwd TEXT,
+                    started_at REAL,
+                    archived INTEGER DEFAULT 0
+                );
+                CREATE TABLE messages (
+                    session_id TEXT,
+                    role TEXT,
+                    content TEXT,
+                    timestamp REAL,
+                    active INTEGER DEFAULT 1,
+                    compacted INTEGER DEFAULT 0
+                );
+                INSERT INTO sessions VALUES
+                    ('s-ds', 'local', NULL, 'DeepSeek chat', 'deepseek/deepseek-v4.1-flash-1017', '/tmp', 1795450000, 0),
+                    ('s-grok', 'local', NULL, 'Grok chat', 'grok-4.7', '/tmp', 1795450100, 0);
+                INSERT INTO messages VALUES
+                    ('s-ds', 'user', 'hi leona on deepseek', 1795450001, 1, 0),
+                    ('s-ds', 'assistant', 'hey', 1795450002, 1, 0),
+                    ('s-grok', 'user', 'hi leona on grok', 1795450101, 1, 0),
+                    ('s-grok', 'assistant', 'still me', 1795450102, 1, 0);
+                "#,
+            )
+            .unwrap();
+        }
+
+        let mut cfg = ChronicleConfig::for_test(data_dir);
+        cfg.hermes_home = hermes_home;
+        cfg.hermes_state_db = td.path().join("no-default.db");
+        cfg.hermes_profiles = vec!["leona".to_string()];
+        // No blanket `deepseek = "leona"` alias — OpenCode inference DeepSeek & Cyber stay separate!
+        cfg.agent_aliases.insert("opencode".into(), "savant".into());
+        cfg.agent_aliases.insert(
+            "inference/deepseek-v4.1-flash-1017-cyber".into(),
+            "deepseek-cyber".into(),
+        );
+        cfg.agent_aliases
+            .insert("inference/kimi-k3.1-pro-cyber".into(), "kimi-cyber".into());
+
+        let turns = extract_hermes_transcripts(&cfg, false, None, None);
+        assert_eq!(turns.len(), 4);
+        assert!(
+            turns.iter().all(|t| t.author_agent == "leona"),
+            "all named-profile Hermes turns (including grok-4.7 & deepseek) must bind to `leona`: {turns:#?}"
+        );
+
+        // Meanwhile OpenCode inference.net models never bleed into `leona` or `savant`.
+        assert_eq!(
+            resolve_extracted_agent(Some("inference/deepseek-v4.1-flash-1017"), "opencode", &cfg),
+            "deepseek"
+        );
+        assert_eq!(
+            resolve_extracted_agent(
+                Some("inference/deepseek-v4.1-flash-1017-cyber"),
+                "opencode",
+                &cfg
+            ),
+            "deepseek-cyber"
+        );
+        assert_eq!(
+            resolve_extracted_agent(Some("inference/glm-5.4"), "opencode", &cfg),
+            "glm"
+        );
+        assert_eq!(
+            resolve_extracted_agent(Some("inference/moonshotai/kimi-k3.1-pro"), "opencode", &cfg),
+            "kimi"
+        );
+        assert_eq!(
+            resolve_extracted_agent(Some("inference/kimi-k3.1-pro-cyber"), "opencode", &cfg),
+            "kimi-cyber"
+        );
+
+        // Explicit `[aliases]` on a profile name still works (e.g. profile `leona` -> `leona-alt`).
+        cfg.agent_aliases.insert("leona".into(), "leona-alt".into());
+        let aliased = extract_hermes_transcripts(&cfg, false, None, None);
+        assert!(aliased.iter().all(|t| t.author_agent == "leona-alt"));
     }
 }
