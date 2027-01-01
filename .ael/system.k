@@ -847,6 +847,7 @@ impl.Bind(ref.component("hermes_plugin")) {
         impl.glob("plugins/hermes/kiroku/__init__.py", "Hermes Agent native KirokuMemoryProvider plugin")
         impl.glob("plugins/hermes/kiroku/client.py", "Zero-dependency Unix socket, HMAC HTTP, and stdio Kiroku daemon client")
         impl.glob("plugins/hermes/kiroku/config_schema.py", "Declarative Hermes Desktop Memory & Context config schema")
+        impl.glob("plugins/opencode/kiroku/index.js", "Zero-dependency OpenCode v2 Kiroku auto-boot & post-compaction server plugin")
     ]
 }
 
