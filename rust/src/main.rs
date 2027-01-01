@@ -52,7 +52,7 @@ struct Cli {
 enum HookAction {
     /// Emit a fast, inline-safe post-compaction Tier 1 Kiroku re-boot payload (reads optional hook JSON from stdin)
     PostCompact {
-        /// Target harness format (`claude`, `codex`, `opencode`, `gemini`, `antigravity`, `generic`)
+        /// Target harness format (`claude`, `codex`, `opencode`, `gemini`, `antigravity`, `agy`, `generic`)
         #[arg(long, default_value = "generic")]
         harness: String,
         /// Explicit agent/lineage identity (overrides stdin model inference)
@@ -61,7 +61,22 @@ enum HookAction {
         /// Optional soft byte budget (default: min(config.brief_budget_bytes, 8192))
         #[arg(long)]
         budget: Option<usize>,
-        /// Output format: `auto` (claude-json for --harness claude, text otherwise), `claude-json`, or `text`
+        /// Output format: `auto` (`claude-json` for claude, `agy-json` for agy/antigravity, `text` otherwise), `claude-json`, `agy-json`, or `text`
+        #[arg(long, default_value = "auto")]
+        format: String,
+    },
+    /// Emit a fast, inline-safe pre-Turn-1 Tier 1 Kiroku auto-boot payload for SessionStart hooks (reads optional hook JSON from stdin)
+    SessionStart {
+        /// Target harness format (`agy`, `antigravity`, `claude`, `opencode`, `codex`, `gemini`, `generic`)
+        #[arg(long, default_value = "generic")]
+        harness: String,
+        /// Explicit agent/lineage identity (overrides stdin model inference)
+        #[arg(long)]
+        agent_id: Option<String>,
+        /// Optional soft byte budget (default: min(config.brief_budget_bytes, 8192))
+        #[arg(long)]
+        budget: Option<usize>,
+        /// Output format: `auto` (`agy-json` for agy/antigravity, `claude-json` for claude, `text` otherwise), `agy-json`, `claude-json`, or `text`
         #[arg(long, default_value = "auto")]
         format: String,
     },
@@ -981,99 +996,115 @@ fn run_cli() -> Result<()> {
                 }
             }
         }
-        Commands::Hook { action } => match action {
-            HookAction::PostCompact {
-                harness,
-                agent_id,
-                budget,
-                format,
-            } => {
+        Commands::Hook { action } => {
+            let read_hook_stdin_bounded = || -> (Option<String>, bool) {
                 use std::io::{IsTerminal, Read};
                 use std::sync::mpsc;
                 use std::time::{Duration, Instant};
-                // Incrementally read non-TTY stdin up to 64 KiB within 250 ms:
-                // - Stops immediately once a complete JSON object arrives (even if the pipe stays open!).
-                // - If the 250 ms deadline expires without complete JSON, passes `stdin_timed_out = true`
-                //   so `run_post_compact_hook` emits a safe re-boot directive instead of guessing a lineage.
-                let (stdin_json, stdin_timed_out) = if !std::io::stdin().is_terminal() {
-                    let (tx, rx) = mpsc::channel::<Vec<u8>>();
-                    std::thread::spawn(move || {
-                        let mut stdin = std::io::stdin().lock();
-                        let mut chunk = [0u8; 4096];
-                        let mut total = 0usize;
-                        while total < 65_536 {
-                            match stdin.read(&mut chunk) {
-                                Ok(0) | Err(_) => break,
-                                Ok(n) => {
-                                    let take = n.min(65_536 - total);
-                                    total += take;
-                                    if tx.send(chunk[..take].to_vec()).is_err() {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    });
-                    let deadline = Instant::now() + Duration::from_millis(250);
-                    let mut acc: Vec<u8> = Vec::new();
-                    let mut timed_out = false;
-                    loop {
-                        let rem = deadline.saturating_duration_since(Instant::now());
-                        if rem.is_zero() {
-                            timed_out = true;
-                            break;
-                        }
-                        match rx.recv_timeout(rem) {
-                            Ok(bytes) => {
-                                acc.extend_from_slice(&bytes);
-                                // Complete JSON value already arrived — return immediately even if EOF never comes!
-                                if let Ok(s) = std::str::from_utf8(&acc) {
-                                    let trimmed = s.trim();
-                                    if !trimmed.is_empty()
-                                        && serde_json::from_str::<serde_json::Value>(trimmed)
-                                            .is_ok()
-                                    {
-                                        break;
-                                    }
-                                }
-                                if acc.len() >= 65_536 {
+                if std::io::stdin().is_terminal() {
+                    return (None, false);
+                }
+                let (tx, rx) = mpsc::channel::<Vec<u8>>();
+                std::thread::spawn(move || {
+                    let mut stdin = std::io::stdin().lock();
+                    let mut chunk = [0u8; 4096];
+                    let mut total = 0usize;
+                    while total < 65_536 {
+                        match stdin.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let take = n.min(65_536 - total);
+                                total += take;
+                                if tx.send(chunk[..take].to_vec()).is_err() {
                                     break;
                                 }
                             }
-                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                            Err(mpsc::RecvTimeoutError::Timeout) => {
-                                timed_out = true;
+                        }
+                    }
+                });
+                let deadline = Instant::now() + Duration::from_millis(250);
+                let mut acc: Vec<u8> = Vec::new();
+                let mut timed_out = false;
+                loop {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        timed_out = true;
+                        break;
+                    }
+                    match rx.recv_timeout(rem) {
+                        Ok(bytes) => {
+                            acc.extend_from_slice(&bytes);
+                            if let Ok(s) = std::str::from_utf8(&acc) {
+                                let trimmed = s.trim();
+                                if !trimmed.is_empty()
+                                    && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+                                {
+                                    break;
+                                }
+                            }
+                            if acc.len() >= 65_536 {
                                 break;
                             }
                         }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            timed_out = true;
+                            break;
+                        }
                     }
-                    let got_bytes = acc.iter().any(|b| !b.is_ascii_whitespace());
-                    let parsed_text = String::from_utf8(acc).ok().filter(|s| !s.trim().is_empty());
-                    let has_valid_json = parsed_text.as_deref().is_some_and(|s| {
-                        serde_json::from_str::<serde_json::Value>(s.trim()).is_ok()
-                    });
-                    if has_valid_json {
-                        (parsed_text, false)
-                    } else if timed_out || got_bytes {
-                        (None, true)
-                    } else {
-                        (parsed_text, false)
-                    }
+                }
+                let got_bytes = acc.iter().any(|b| !b.is_ascii_whitespace());
+                let parsed_text = String::from_utf8(acc).ok().filter(|s| !s.trim().is_empty());
+                let has_valid_json = parsed_text
+                    .as_deref()
+                    .is_some_and(|s| serde_json::from_str::<serde_json::Value>(s.trim()).is_ok());
+                if has_valid_json {
+                    (parsed_text, false)
+                } else if timed_out || got_bytes {
+                    (None, true)
                 } else {
-                    (None, false)
-                };
-                let out = kiroku::setup::run_post_compact_hook_with_stdin_state(
-                    &cfg,
-                    &harness,
-                    agent_id.as_deref().or(cli.agent.as_deref()),
+                    (parsed_text, false)
+                }
+            };
+            match action {
+                HookAction::PostCompact {
+                    harness,
+                    agent_id,
                     budget,
-                    &format,
-                    stdin_json.as_deref(),
-                    stdin_timed_out,
-                )?;
-                println!("{out}");
+                    format,
+                } => {
+                    let (stdin_json, stdin_timed_out) = read_hook_stdin_bounded();
+                    let out = kiroku::setup::run_post_compact_hook_with_stdin_state(
+                        &cfg,
+                        &harness,
+                        agent_id.as_deref().or(cli.agent.as_deref()),
+                        budget,
+                        &format,
+                        stdin_json.as_deref(),
+                        stdin_timed_out,
+                    )?;
+                    println!("{out}");
+                }
+                HookAction::SessionStart {
+                    harness,
+                    agent_id,
+                    budget,
+                    format,
+                } => {
+                    let (stdin_json, stdin_timed_out) = read_hook_stdin_bounded();
+                    let out = kiroku::setup::run_session_start_hook_with_stdin_state(
+                        &cfg,
+                        &harness,
+                        agent_id.as_deref().or(cli.agent.as_deref()),
+                        budget,
+                        &format,
+                        stdin_json.as_deref(),
+                        stdin_timed_out,
+                    )?;
+                    println!("{out}");
+                }
             }
-        },
+        }
         Commands::Search {
             query,
             scopes,

@@ -22272,3 +22272,222 @@ fn test_issue_48_boot_header_wall_clock_and_last_ep_recency() {
         "expected ~24m ago: {hdr_24m}"
     );
 }
+
+#[test]
+fn test_session_start_hook_agy_claude_opencode_and_installers() {
+    use serde_json::Value;
+
+    let td = tempfile::tempdir().unwrap();
+    let data_dir = td.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let mut cfg = ChronicleConfig::for_test(data_dir.clone());
+    cfg.embedding_backend = "none".into();
+    cfg.agent_aliases
+        .insert("inference/kimi-k3.1-pro-cyber".into(), "kimi-cyber".into());
+
+    let store = ChronicleStore::open(cfg.clone()).unwrap();
+    store
+        .register_agent("neon", "Neon-chan", "antigravity", "gemini", "Neon voice")
+        .unwrap();
+    store
+        .register_agent(
+            "carbon",
+            "Carbon-chan",
+            "antigravity",
+            "gemini",
+            "Carbon voice",
+        )
+        .unwrap();
+    store
+        .register_agent("opus", "Opus", "claude", "claude", "Opus voice")
+        .unwrap();
+    store
+        .register_agent(
+            "kimi-cyber",
+            "Kimi-cyber",
+            "opencode",
+            "kimi",
+            "Kimi-cyber voice",
+        )
+        .unwrap();
+    store
+        .core_update(
+            "identity",
+            "Neon-chan distinct self_core anchor for Antigravity SessionStart.",
+            "init",
+            Some("neon"),
+        )
+        .unwrap();
+    store
+        .core_update(
+            "identity",
+            "Carbon-chan distinct self_core anchor for Antigravity SessionStart.",
+            "init",
+            Some("carbon"),
+        )
+        .unwrap();
+    store
+        .core_update(
+            "identity",
+            "Opus distinct self_core anchor for Claude SessionStart.",
+            "init",
+            Some("opus"),
+        )
+        .unwrap();
+    store
+        .core_update(
+            "identity",
+            "Kimi-cyber distinct self_core anchor for OpenCode SessionStart.",
+            "init",
+            Some("kimi-cyber"),
+        )
+        .unwrap();
+    drop(store);
+
+    // 1. Antigravity SessionStart with camelCase `modelName: "gemini-4-neon"` -> strict protojson `injectSteps`.
+    let out_neon = kiroku::setup::run_session_start_hook(
+        &cfg,
+        "agy",
+        None,
+        Some(8192),
+        "auto",
+        Some(r#"{"conversationId":"c-1","modelName":"gemini-4-neon","hookEventName":"SessionStart","workspacePaths":["/tmp/w"]}"#),
+    )
+    .unwrap();
+    let parsed_neon: Value = serde_json::from_str(&out_neon).unwrap();
+    assert_eq!(parsed_neon.as_object().unwrap().len(), 1);
+    let msg_neon = parsed_neon["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(msg_neon.contains("KIROKU SESSION START"));
+    assert!(msg_neon.contains("Neon-chan distinct self_core anchor"));
+    assert!(!msg_neon.contains("Carbon-chan distinct self_core anchor"));
+
+    // 2. Antigravity SessionStart with `modelName: "auto"` on a multi-lineage store -> fail-closed directive (zero bleed!).
+    let out_auto = kiroku::setup::run_session_start_hook(
+        &cfg,
+        "agy",
+        None,
+        Some(8192),
+        "auto",
+        Some(r#"{"conversationId":"c-2","modelName":"auto","hookEventName":"SessionStart"}"#),
+    )
+    .unwrap();
+    let parsed_auto: Value = serde_json::from_str(&out_auto).unwrap();
+    let msg_auto = parsed_auto["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(msg_auto.contains("BOOT FIRST REQUIRED"));
+    assert!(!msg_auto.contains("Neon-chan distinct self_core anchor"));
+    assert!(!msg_auto.contains("Carbon-chan distinct self_core anchor"));
+
+    // 3. Claude Code SessionStart with `model: "claude-opus-5-5"` -> `claude-json` under 9,500 UTF-16 units.
+    let out_opus = kiroku::setup::run_session_start_hook(
+        &cfg,
+        "claude",
+        None,
+        Some(8192),
+        "auto",
+        Some(r#"{"model":"claude-opus-5-5","source":"startup"}"#),
+    )
+    .unwrap();
+    assert!(out_opus.encode_utf16().count() <= 9_500);
+    let parsed_opus: Value = serde_json::from_str(&out_opus).unwrap();
+    let msg_opus = parsed_opus["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(msg_opus.contains("KIROKU SESSION START"));
+    assert!(msg_opus.contains("Opus distinct self_core anchor"));
+
+    // 4. OpenCode SessionStart with nested `{providerID, id}` model object -> exact alias `kimi-cyber` text payload.
+    let out_oc = kiroku::setup::run_session_start_hook(
+        &cfg,
+        "opencode",
+        None,
+        Some(8192),
+        "text",
+        Some(r#"{"model":{"providerID":"inference","id":"kimi-k3.1-pro-cyber"}}"#),
+    )
+    .unwrap();
+    assert!(out_oc.contains("Kimi-cyber distinct self_core anchor"));
+
+    // 5. `ensure_agy_session_start_hook` preserves sibling hooks & is idempotent.
+    let hooks_path = td.path().join(".gemini/config/hooks.json");
+    fs::create_dir_all(hooks_path.parent().unwrap()).unwrap();
+    fs::write(
+        &hooks_path,
+        serde_json::to_string_pretty(&json!({
+            "lint-checker": { "PostToolUse": [] }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        kiroku::setup::ensure_agy_session_start_hook(&hooks_path, "/opt/bin/kiroku", &data_dir)
+            .unwrap()
+    );
+    assert!(
+        !kiroku::setup::ensure_agy_session_start_hook(&hooks_path, "/opt/bin/kiroku", &data_dir)
+            .unwrap()
+    );
+    let hooks_doc: Value = serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
+    assert!(hooks_doc.get("lint-checker").is_some());
+    assert_eq!(
+        hooks_doc["kiroku-session-start"]["SessionStart"][0]["type"].as_str(),
+        Some("command")
+    );
+    assert!(
+        hooks_doc["kiroku-session-start"]["SessionStart"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("hook session-start --harness agy")
+    );
+
+    // 6. `ensure_claude_session_start_hook` coexists cleanly with `compact` & sibling `cc-status` hooks.
+    let claude_settings = td.path().join(".claude/settings.json");
+    fs::create_dir_all(claude_settings.parent().unwrap()).unwrap();
+    fs::write(
+        &claude_settings,
+        serde_json::to_string_pretty(&json!({
+            "hooks": {
+                "SessionStart": [
+                    { "hooks": [{ "type": "command", "command": "/usr/local/bin/cc-status" }] }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        kiroku::setup::ensure_claude_post_compact_hook(
+            &claude_settings,
+            "/opt/bin/kiroku",
+            &data_dir
+        )
+        .unwrap()
+    );
+    assert!(
+        kiroku::setup::ensure_claude_session_start_hook(
+            &claude_settings,
+            "/opt/bin/kiroku",
+            &data_dir
+        )
+        .unwrap()
+    );
+    assert!(
+        !kiroku::setup::ensure_claude_session_start_hook(
+            &claude_settings,
+            "/opt/bin/kiroku",
+            &data_dir
+        )
+        .unwrap()
+    );
+    let claude_doc: Value =
+        serde_json::from_str(&fs::read_to_string(&claude_settings).unwrap()).unwrap();
+    let ss = claude_doc["hooks"]["SessionStart"].as_array().unwrap();
+    assert_eq!(
+        ss.len(),
+        3,
+        "expected cc-status + compact + startup: {ss:#?}"
+    );
+}
